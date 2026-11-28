@@ -456,6 +456,8 @@ impl App {
         });
 
         if let Some((aid, rid)) = open_auto {
+            // A filter that hides it would put another automation in its place.
+            self.automation_filter = crate::automations::AutomationFilter::All;
             self.automation_sel = Some(aid.clone());
             self.automation_run_ix = self
                 .automations

@@ -3272,6 +3272,7 @@ impl App {
         use std::os::unix::process::CommandExt;
         // Nothing is lost on the way: hooks sent from now on wait in the socket, and output in
         // the terminals, for the new run; what already arrived is taken in first.
+        self.stop_background_automations();
         let hooks = self.hooks.take().and_then(|h| h.handoff().ok());
         for pane in self.panes.values() {
             pane.stop_reading();

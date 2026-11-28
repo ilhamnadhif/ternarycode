@@ -2,8 +2,8 @@
 # WebView2. Run it in the signed-in desktop (not over ssh: a window must show), after
 # `cargo build` (target\debug\ternarycode.exe and ternarycode-hook.exe), from the repository:
 #
-#   powershell -ExecutionPolicy Bypass -File scripts\e2e-web.ps1 [-Only NAME] [-Bin DIR]
-param([string]$Only = "", [string]$Bin = "")
+#   powershell -ExecutionPolicy Bypass -File scripts\e2e-web.ps1 [-Only NAME] [-Bin DIR] [-Pwsh DIR]
+param([string]$Only = "", [string]$Bin = "", [string]$Pwsh = "")
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 if (-not $Bin) { $Bin = Join-Path $Root "target\debug" }
@@ -287,6 +287,49 @@ foreach ($pair in @("claude:claude", "codex:codex", "opencode:opencode", "antigr
     if (Get-Command $program -ErrorAction SilentlyContinue) {
         Run "run-agent-$id" 60 "sleep 1000;; action add-project $P1;; sleep 1500;; wait-screen PS C:;; action run-agent $id;; wait-agent $id;; sleep 6000;; wait-agent $id;; expect-screen-count not recognized 0;; shot agent-$id;; quit"
     } else { "skip  run-agent-$id ($program is not installed)" }
+}
+
+# Automations. A live Antigravity automation's prompt with double quotes and two lines reaches
+# agy as ONE argument from Windows PowerShell: 5.1 split `Buat video "Tutorial di Remotion"`
+# into three (`unexpected argument "di"`, 0.3.32). A stand-in agy.exe writes the arguments it got.
+# A background shell command keeps its quotes (cmd /S /C), and a live script of two lines runs
+# whole (Invoke-Expression).
+$Auto = Join-Path $Work "auto"; $AgyDir = Join-Path $Work "fakeagy"
+New-Item -ItemType Directory -Force $Auto, $AgyDir | Out-Null
+$AgyExe = Join-Path $AgyDir "agy.exe"
+Add-Type -OutputAssembly $AgyExe -OutputType ConsoleApplication -TypeDefinition @'
+using System; using System.IO; using System.Text;
+public static class FakeAgy {
+    public static int Main(string[] args) {
+        string dir = Path.GetDirectoryName(typeof(FakeAgy).Assembly.Location);
+        File.WriteAllText(Path.Combine(dir, "agy-args.txt"), string.Join("\u0001", args), new UTF8Encoding(false));
+        Console.WriteLine("FAKE_AGY_DONE");
+        return 0;
+    }
+}
+'@
+$q1 = 'Buat video "Tutorial di Remotion" pendek $env:PATH `t ''q'' \x'
+$q2 = 'lalu "upload" ke fb'
+$out = Join-Path $Auto "out.txt"; $multi = Join-Path $Auto "multi.txt"
+# The editor is tested on macOS (scripts/e2e.sh); here the automations are added as its Save &
+# run does (an 800×600 screen is too small for it). With -Pwsh DIR, again with PowerShell 7 from
+# DIR as the panes' shell (it passes arguments the standard way).
+$shells = @(@{ Name = "automations-win"; Path = $env:Path })
+if ($Pwsh) { $shells += @{ Name = "automations-win-pwsh"; Path = "$Pwsh;$env:Path" } }
+foreach ($sh in $shells) {
+    $name = $sh.Name
+    if ($Only -and -not $name.Contains($Only)) { continue }
+    Remove-Item (Join-Path $AgyDir "agy-args.txt"), $out, $multi -ErrorAction SilentlyContinue
+    $d = Join-Path $Work "data-$name"; New-Item -ItemType Directory -Force $d | Out-Null
+    Write-Text (Join-Path $d "settings.json") ('{"presets":[{"id":"antigravity","name":"Antigravity CLI","agent":"antigravity","command":"' + ($AgyExe -replace '\\', '\\') + '"}]}')
+    $before = $env:Path; $env:Path = $sh.Path
+    Run $name 240 "sleep 1000;; action add-project $Auto;; sleep 1500;; wait-screen PS C:;; action automations;; sleep 800;; automation-add Quoted Prompt|antigravity|live|project|$q1\n$q2;; wait-automation Quoted Prompt|clean;; automation-add Quoted Shell|shell|bg|project|echo `"quoted words`" > out.txt;; wait-automation Quoted Shell|clean;; expect-file $out `"quoted words`";; automation-add Two Lines|shell|live|project|Start-Sleep 2\nSet-Content multi.txt done-two;; wait-automation Two Lines|clean;; expect-file $multi done-two;; quit"
+    $env:Path = $before
+    $got = Join-Path $AgyDir "agy-args.txt"
+    $want = (@("--dangerously-skip-permissions", "--prompt-interactive", "$q1`n$q2") -join [char]1)
+    $have = if (Test-Path $got) { [IO.File]::ReadAllText($got, [Text.Encoding]::UTF8) } else { "<none>" }
+    if ($have -ceq $want) { "ok    ${name}: agy got the prompt as one argument"; $script:Pass += 1 }
+    else { "FAIL  ${name}: agy arguments differ"; "        want: " + ($want -replace [char]1, ' | '); "        got:  " + ($have -replace [char]1, ' | '); $script:Fail += 1 }
 }
 
 Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue

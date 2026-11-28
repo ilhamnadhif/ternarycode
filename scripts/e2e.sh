@@ -845,6 +845,46 @@ mkdir -p "$LIVE_REPO"
 (cd "$LIVE_REPO" && git init -q -b main && printf 'base\n' > app.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm init)
 run automations-live 95 "sleep 1000;; action add-project $LIVE_REPO;; sleep 1200;; click nav:automations;; sleep 400;; expect-view automations;; click auto-new;; wait-shown auto-modal;; click auto-field-name;; sleep 100;; keys Live Worktree Job;; sleep 100;; click auto-agent:shell;; sleep 150;; scroll auto-modal-scroll -120;; sleep 150;; click auto-field-prompt;; sleep 100;; keys echo live-patched >> app.txt && echo LIVE_SESSION_DONE_OK;; sleep 150;; scroll auto-modal-scroll -260;; sleep 200;; click auto-exec:live;; sleep 150;; click auto-modal-save-run;; wait-hidden auto-modal;; wait-automation-live-pane Live Worktree Job;; wait-automation Live Worktree Job|needs-review;; expect-automation-files Live Worktree Job|1;; expect-not-file $LIVE_REPO/app.txt live-patched;; shot e2e-automations-live-detail;; click auto-run-open;; sleep 600;; expect-view focus;; wait-screen LIVE_SESSION_DONE_OK;; shot e2e-automations-live-focus;; click nav:automations;; sleep 400;; click auto-new;; wait-shown auto-modal;; click auto-field-name;; sleep 100;; keys Live Slow Stop;; sleep 100;; click auto-agent:shell;; sleep 150;; scroll auto-modal-scroll -120;; sleep 150;; click auto-field-prompt;; sleep 100;; keys sleep 30;; sleep 150;; scroll auto-modal-scroll -260;; sleep 200;; click auto-exec:live;; sleep 150;; click auto-ws:project;; sleep 150;; click auto-modal-save-run;; wait-hidden auto-modal;; wait-automation-live-pane Live Slow Stop;; expect-automation-live-pane Live Slow Stop;; shot e2e-automations-live-running;; click auto-stop-now;; wait-automation Live Slow Stop|cancelled;; quit"
 
+# 9c. Automation fixes (0.3.33):
+#     - A live agent automation's prompt with quotes, `$`, backticks, a leading `-` and two lines
+#       reaches the agent as ONE argument, unchanged: a stand-in `agy` writes the arguments it got
+#       (on Windows, PowerShell 5.1 split `Buat video "Tutorial di Remotion"` → `unexpected
+#       argument "di"`; scripts/e2e-web.ps1 checks that there).
+#     - A live shell script of several lines ends after its last line, not its first.
+#     - Cancel previous on a live run: the old run ends as Cancelled (it stayed Running), the new
+#       one runs. Inbox → Open shows that automation even when a filter hides it. The editor keeps
+#       Continue last with the Project folder (a worktree is a new folder every run).
+#     - A background run past its timeout ends as Failed "Timed out" and alerts (it was recorded as
+#       stopped by the user, with no alert).
+ARGS_REPO="$WORK/args-auto-repo"
+mkdir -p "$ARGS_REPO" "$WORK/fakeagy"
+(cd "$ARGS_REPO" && git init -q -b main && printf 'base\n' > app.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm init)
+AGY_ARGS="$WORK/agy-args.bin"
+printf '#!/bin/sh\n: > "%s"\nfor a in "$@"; do printf "%%s\\0" "$a" >> "%s"; done\necho FAKE_AGY_DONE\n' "$AGY_ARGS" "$AGY_ARGS" > "$WORK/fakeagy/agy"
+chmod +x "$WORK/fakeagy/agy"
+mkdir -p "$WORK/data-automations-live-args"
+printf '{"presets":[{"id":"antigravity","name":"Antigravity CLI","agent":"antigravity","command":"%s"}]}\n' "$WORK/fakeagy/agy" > "$WORK/data-automations-live-args/settings.json"
+Q_LINE1='- Buat video "Tutorial di Remotion" pendek $HOME `whoami` '"'"'q'"'"' \x'
+Q_LINE2='lalu "upload" ke fb'
+run automations-live-args 90 "sleep 1000;; action add-project $ARGS_REPO;; sleep 1200;; click nav:automations;; sleep 400;; click auto-new;; wait-shown auto-modal;; click auto-field-name;; sleep 100;; keys Quoted Prompt;; sleep 100;; click auto-agent:antigravity;; sleep 150;; scroll auto-modal-scroll -150;; sleep 150;; click auto-field-prompt;; sleep 100;; keys ${Q_LINE1}\\r${Q_LINE2};; sleep 150;; scroll auto-modal-scroll -260;; sleep 200;; click auto-ws:project;; sleep 150;; click auto-modal-save-run;; wait-hidden auto-modal;; wait-automation Quoted Prompt|clean;; click auto-new;; wait-shown auto-modal;; click auto-field-name;; sleep 100;; keys Multi Line Script;; sleep 100;; click auto-agent:shell;; sleep 150;; scroll auto-modal-scroll -120;; sleep 150;; click auto-field-prompt;; sleep 100;; keys sleep 2\\recho second-line >> app.txt && echo MULTI_LINE_DONE;; sleep 150;; scroll auto-modal-scroll -260;; sleep 200;; click auto-exec:live;; sleep 150;; click auto-modal-save-run;; wait-hidden auto-modal;; wait-automation-live-pane Multi Line Script;; wait-automation Multi Line Script|needs-review;; expect-automation-files Multi Line Script|1;; expect-not-file $ARGS_REPO/app.txt second-line;; quit"
+# The stand-in agy got exactly: the flag, the option, and the prompt as one argument (a space in
+# front of a prompt that starts with `-`, so no CLI reads it as an option).
+if [ -z "$ONLY" ] || [[ "automations-live-args" == *"$ONLY"* ]]; then
+    printf '%s\0' --dangerously-skip-permissions --prompt-interactive " ${Q_LINE1}"$'\n'"${Q_LINE2}" > "$WORK/agy-args.want"
+    if cmp -s "$AGY_ARGS" "$WORK/agy-args.want"; then
+        echo "ok    automations-live-args: agy got the prompt as one argument"; PASS=$((PASS + 1))
+    else
+        echo "FAIL  automations-live-args: agy arguments differ"; FAIL=$((FAIL + 1))
+        echo "        want: $(od -c "$WORK/agy-args.want" | head -8 | tr '\n' ' ')"
+        echo "        got:  $(od -c "$AGY_ARGS" 2>/dev/null | head -8 | tr '\n' ' ')"
+    fi
+fi
+FIX_REPO="$WORK/fix-auto-repo"
+mkdir -p "$FIX_REPO"
+(cd "$FIX_REPO" && git init -q -b main && printf 'base\n' > app.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm init)
+run automations-fixes 120 "sleep 1000;; action add-project $FIX_REPO;; sleep 1200;; click nav:automations;; sleep 400;; click auto-new;; wait-shown auto-modal;; scroll auto-modal-scroll -120;; sleep 150;; scroll auto-modal-scroll -260;; sleep 200;; click auto-session:continue;; sleep 200;; expect-automation-draft project continue;; click auto-ws:worktree;; sleep 200;; expect-automation-draft worktree fresh;; click auto-modal-cancel;; wait-hidden auto-modal;; click auto-new;; wait-shown auto-modal;; click auto-field-name;; sleep 100;; keys Replace Me;; sleep 100;; click auto-agent:shell;; sleep 150;; scroll auto-modal-scroll -120;; sleep 150;; click auto-field-prompt;; sleep 100;; keys sleep 40;; sleep 150;; scroll auto-modal-scroll -260;; sleep 200;; click auto-exec:live;; sleep 150;; click auto-ws:project;; sleep 150;; click auto-modal-save-run;; wait-hidden auto-modal;; wait-automation-live-pane Replace Me;; automation-overlap Replace Me|cancel;; sleep 300;; automation-run Replace Me;; wait-automation-run Replace Me|1|cancelled;; wait-automation-live-pane Replace Me;; expect-automation-run Replace Me|0|running;; click auto-stop-now;; wait-automation Replace Me|cancelled;; click auto-toggle-enabled;; sleep 250;; expect-automation-enabled Replace Me|false;; click auto-new;; wait-shown auto-modal;; click auto-field-name;; sleep 100;; keys Hidden Fail;; sleep 100;; click auto-agent:shell;; sleep 150;; scroll auto-modal-scroll -120;; sleep 150;; click auto-field-prompt;; sleep 100;; keys echo hidden-failure >&2 && exit 1;; sleep 150;; scroll auto-modal-scroll -260;; sleep 200;; click auto-exec:bg;; sleep 150;; click auto-ws:project;; sleep 150;; click auto-modal-save-run;; wait-hidden auto-modal;; wait-automation Hidden Fail|failed;; click auto-filter:paused;; sleep 300;; expect-automation-selected Replace Me;; click nav:inbox;; sleep 400;; wait-shown inbox-auto-row:0;; click inbox-auto-open:0;; sleep 500;; expect-view automations;; expect-automation-selected Hidden Fail;; quit"
+TERNARYCODE_AUTO_TIMEOUT_MS=4000 run automations-timeout 60 "sleep 1000;; action add-project $FIX_REPO;; sleep 1200;; click nav:automations;; sleep 400;; click auto-new;; wait-shown auto-modal;; click auto-field-name;; sleep 100;; keys Slow Timeout;; sleep 100;; click auto-agent:shell;; sleep 150;; scroll auto-modal-scroll -120;; sleep 150;; click auto-field-prompt;; sleep 100;; keys sleep 30;; sleep 150;; scroll auto-modal-scroll -260;; sleep 200;; click auto-exec:bg;; sleep 150;; click auto-ws:project;; sleep 150;; click auto-modal-save-run;; wait-hidden auto-modal;; wait-automation Slow Timeout|failed;; expect-automation-run Slow Timeout|0|failed|Timed out;; expect-automation-alerts 1;; sleep 1500;; expect-automation-run Slow Timeout|0|failed|Timed out;; quit"
+
 # 10. Real Antigravity CLI (`agy`) automation E2E (Live Session default + Background guard!):
 #     - Verifies silent exit-0 permission-denied detection (never false-green Clean)
 #     - Runs a REAL `agy --prompt-interactive --dangerously-skip-permissions` Live Session inside

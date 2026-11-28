@@ -151,6 +151,16 @@ fn status_slug(s: Status) -> &'static str {
     }
 }
 
+fn automation_status_word(status: crate::automations::RunStatus) -> &'static str {
+    match status {
+        crate::automations::RunStatus::Running => "running",
+        crate::automations::RunStatus::NeedsReview => "needs-review",
+        crate::automations::RunStatus::Clean => "clean",
+        crate::automations::RunStatus::Failed => "failed",
+        crate::automations::RunStatus::Cancelled => "cancelled",
+    }
+}
+
 pub fn screen_text(shared: &tc_term::core::TermShared) -> String {
     let term = shared.term.lock();
     (0..term.screen_lines() as i32)
@@ -228,6 +238,20 @@ impl App {
                         crate::automations::RunStatus::Cancelled => "cancelled",
                     });
                 Some(got == Some(want.trim())).filter(|ok| *ok)
+            }
+            // `wait-automation-run <name>|<index>|<status>`: like `wait-automation`, for the run at
+            // <index> in the history (0 = latest).
+            "wait-automation-run" => {
+                let mut it = arg.split('|');
+                let (name, ix, want) = (it.next().unwrap_or("").trim(), it.next().unwrap_or("0").trim(), it.next().unwrap_or("").trim());
+                let ix: usize = ix.parse().unwrap_or(0);
+                let got = self
+                    .automations
+                    .iter()
+                    .find(|a| a.name == name)
+                    .and_then(|a| a.runs.get(ix))
+                    .map(|r| automation_status_word(r.status));
+                Some(got == Some(want)).filter(|ok| *ok)
             }
             // `wait-automation-live-pane <name>`: waits until the latest run of <name> has spawned
             // its real interactive terminal tab and made its project Active in the sidebar.
@@ -806,7 +830,7 @@ impl App {
                 let want = devtest::unescape(content);
                 self.devtest.check(!disk.contains(&want), &format!("expect-not-file {path} lacks {want:?}"));
             }
-            "wait-screen" | "wait-status" | "wait-agent" | "wait-queue" | "wait-automation" | "wait-automation-live-pane" | "wait-relay" | "wait-editor" | "wait-conflict" | "wait-browser"
+            "wait-screen" | "wait-status" | "wait-agent" | "wait-queue" | "wait-automation" | "wait-automation-run" | "wait-automation-live-pane" | "wait-relay" | "wait-editor" | "wait-conflict" | "wait-browser"
             | "wait-review" | "wait-snapshot" | "wait-tree" | "wait-git" | "wait-open" | "wait-tabs" | "wait-pages" | "wait-page" | "wait-page-count" | "wait-panel" | "wait-popups" | "wait-popup" | "wait-popup-title" | "wait-dialog" | "wait-download" | "wait-page-find" | "wait-inspector" | "wait-find" | "wait-caret"
             | "wait-active" | "wait-diag" | "wait-completion" | "wait-hover" | "wait-signature" | "wait-rename" | "wait-locations"
             | "wait-lsp" | "wait-doc" | "wait-toast" | "wait-shown" | "wait-hidden" | "wait-project" | "wait-page-focus" | "wait-web" => {
@@ -1054,6 +1078,88 @@ impl App {
                     tc_core::model::View::Pairing => "pairing",
                 };
                 self.devtest.check(got == arg.trim(), &format!("expect-view {arg} (got {got})"));
+            }
+            // `expect-automation-run <name>|<index>|<status>[|<title part>]`: the run at <index>
+            // of the history (0 = latest) has <status>, and its summary title has <title part>.
+            "expect-automation-run" => {
+                let parts: Vec<&str> = arg.split('|').map(str::trim).collect();
+                let (name, ix, want) = (parts.first().copied().unwrap_or(""), parts.get(1).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0), parts.get(2).copied().unwrap_or(""));
+                let run = self.automations.iter().find(|a| a.name == name).and_then(|a| a.runs.get(ix));
+                let got = run.map(|r| (automation_status_word(r.status), r.summary_title.clone()));
+                let ok = got.as_ref().is_some_and(|(st, title)| *st == want && parts.get(3).is_none_or(|t| title.contains(t)));
+                self.devtest.check(ok, &format!("expect-automation-run {arg} (got {got:?})"));
+            }
+            // `expect-automation-selected <name>`: the Automations page shows <name>.
+            "expect-automation-selected" => {
+                let got = self
+                    .automation_sel
+                    .as_ref()
+                    .and_then(|id| self.automations.iter().find(|a| a.id == *id))
+                    .map(|a| a.name.clone());
+                self.devtest.check(got.as_deref() == Some(arg.trim()), &format!("expect-automation-selected {arg} (got {got:?})"));
+            }
+            // `expect-automation-draft <worktree|project> <fresh|continue>`: the open editor's
+            // workspace and session choices.
+            "expect-automation-draft" => {
+                let got = self.automation_draft.as_ref().map(|d| {
+                    format!(
+                        "{} {}",
+                        if d.workspace_mode == crate::automations::WorkspaceMode::Worktree { "worktree" } else { "project" },
+                        if d.session_mode == crate::automations::SessionMode::Continue { "continue" } else { "fresh" }
+                    )
+                });
+                self.devtest.check(got.as_deref() == Some(arg.trim()), &format!("expect-automation-draft {arg} (got {got:?})"));
+            }
+            // `automation-add <name>|<agent>|<live|bg>|<worktree|project>|<prompt>`: saves an
+            // automation for the active project and runs it, as the editor's Save & run does
+            // (`\n`, `\t` in the prompt; agent `shell` for a shell command). For screens too
+            // small for the editor (the Windows test machine's 800×600).
+            "automation-add" => {
+                let parts: Vec<&str> = arg.splitn(5, '|').collect();
+                let project = self.active.and_then(|id| self.project(id)).map(|p| (p.path.clone(), p.name.clone()));
+                if let ([name, agent, exec, ws, prompt], Some((path, pname))) = (parts.as_slice(), project) {
+                    let mut d = crate::automations::AutomationDraft::new_for(path, pname);
+                    d.name = name.trim().to_string();
+                    d.agent = if agent.trim() == "shell" {
+                        AgentKind::Custom
+                    } else {
+                        AgentKind::from_slug(agent.trim()).unwrap_or(AgentKind::Claude)
+                    };
+                    d.execution_mode = if exec.trim() == "bg" {
+                        crate::automations::ExecutionMode::Background
+                    } else {
+                        crate::automations::ExecutionMode::LiveSession
+                    };
+                    d.workspace_mode = if ws.trim() == "project" {
+                        crate::automations::WorkspaceMode::ProjectDir
+                    } else {
+                        crate::automations::WorkspaceMode::Worktree
+                    };
+                    d.prompt = devtest::unescape(prompt);
+                    if let Err(e) = self.save_automation_draft(d, true) {
+                        self.devtest.check(false, &format!("automation-add {name}: {e}"));
+                    }
+                } else {
+                    self.devtest.check(false, &format!("automation-add needs 5 fields and an active project: {arg}"));
+                }
+            }
+            // `automation-run <name>`: its schedule fires now (Run now is hidden while it runs).
+            "automation-run" => {
+                if let Some(id) = self.automations.iter().find(|a| a.name == arg.trim()).map(|a| a.id.clone()) {
+                    self.start_automation_run(&id, crate::automations::RunTrigger::Scheduled);
+                }
+            }
+            // `automation-overlap <name>|skip|queue|cancel`: sets an automation's overlap policy
+            // (the editor's dropdown).
+            "automation-overlap" => {
+                let (name, policy) = arg.split_once('|').unwrap_or((arg.trim(), "skip"));
+                if let Some(a) = self.automations.iter_mut().find(|a| a.name == name.trim()) {
+                    a.overlap = match policy.trim() {
+                        "queue" => crate::automations::OverlapPolicy::Queue,
+                        "cancel" => crate::automations::OverlapPolicy::CancelPrevious,
+                        _ => crate::automations::OverlapPolicy::Skip,
+                    };
+                }
             }
             "expect-automation-count" => {
                 let want: usize = arg.trim().parse().unwrap_or(0);

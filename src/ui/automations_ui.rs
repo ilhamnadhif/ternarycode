@@ -1589,9 +1589,10 @@ impl App {
                 ExecutionMode::LiveSession => t("Live session — interactive terminal tab listed under Active").to_string(),
                 ExecutionMode::Background => t("Background — silent headless run off the UI thread").to_string(),
             }),
-            (t("Workspace"), match auto.workspace_mode {
-                WorkspaceMode::Worktree => t("Isolated Git worktree (cleaned automatically if no diff)").to_string(),
-                WorkspaceMode::ProjectDir => t("Project folder directly").to_string(),
+            (t("Workspace"), match (auto.workspace_mode, auto.execution_mode) {
+                (WorkspaceMode::Worktree, ExecutionMode::Background) => t("Isolated Git worktree (cleaned automatically if no diff)").to_string(),
+                (WorkspaceMode::Worktree, ExecutionMode::LiveSession) => t("Isolated Git worktree (kept with its live tab for follow-up)").to_string(),
+                (WorkspaceMode::ProjectDir, _) => t("Project folder directly").to_string(),
             }),
             (t("Session"), match auto.session_mode {
                 SessionMode::Fresh => t("Fresh session per run").to_string(),
@@ -2162,6 +2163,11 @@ impl App {
                                                 } else {
                                                     SessionMode::Continue
                                                 };
+                                                // Each worktree run is a new folder, where the
+                                                // earlier conversation cannot be found.
+                                                if draft.session_mode == SessionMode::Continue && draft.agent != AgentKind::Custom {
+                                                    draft.workspace_mode = WorkspaceMode::ProjectDir;
+                                                }
                                             }
                                         },
                                     );
@@ -2192,6 +2198,9 @@ impl App {
                                                 } else {
                                                     WorkspaceMode::ProjectDir
                                                 };
+                                                if draft.workspace_mode == WorkspaceMode::Worktree && draft.agent != AgentKind::Custom {
+                                                    draft.session_mode = SessionMode::Fresh;
+                                                }
                                             }
                                         },
                                     );

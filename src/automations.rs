@@ -282,7 +282,12 @@ impl CronExpr {
                 let ts = match Local.from_local_datetime(&naive) {
                     LocalResult::Single(dt) => Some(dt.timestamp()),
                     LocalResult::Ambiguous(a, _) => Some(a.timestamp()),
-                    LocalResult::None => None,
+                    // The clock skips this time (daylight saving starts): run when it resumes,
+                    // as cron does, instead of skipping the day.
+                    LocalResult::None => Local
+                        .from_local_datetime(&(naive + chrono::Duration::hours(1)))
+                        .earliest()
+                        .map(|dt| dt.timestamp()),
                 };
                 if let Some(ts) = ts
                     && ts > after_epoch
@@ -626,6 +631,15 @@ impl Automation {
         }
     }
 
+    /// A one-shot whose time has passed is done: it is paused (true when that changed it).
+    pub fn pause_if_spent(&mut self) -> bool {
+        if self.enabled && self.next_run_at.is_none() && matches!(self.schedule, ScheduleKind::Once { .. }) {
+            self.enabled = false;
+            return true;
+        }
+        false
+    }
+
     pub fn next_run_number(&self) -> u32 {
         self.runs.iter().map(|r| r.run_number).max().unwrap_or(0) + 1
     }
@@ -806,6 +820,9 @@ pub struct AutomationDraft {
     pub timeout_mins: u32,
     pub missed: MissedPolicy,
     pub enabled: bool,
+    /// The edited one-shot's time: kept while its `HH:MM` is left as it was (that text alone
+    /// would mean the next such time, maybe days earlier).
+    pub once_at: Option<i64>,
 }
 
 impl AutomationDraft {
@@ -832,6 +849,7 @@ impl AutomationDraft {
             timeout_mins: 30,
             missed: MissedPolicy::Skip,
             enabled: false,
+            once_at: None,
         }
     }
 
@@ -889,6 +907,10 @@ impl AutomationDraft {
             timeout_mins: a.timeout_mins,
             missed: a.missed,
             enabled: a.enabled,
+            once_at: match a.schedule {
+                ScheduleKind::Once { at_epoch_secs } => Some(at_epoch_secs),
+                _ => None,
+            },
         }
     }
 
@@ -916,6 +938,9 @@ impl AutomationDraft {
                 Ok(ScheduleKind::Cron { expr: txt.to_string() })
             }
             CadenceKind::Once => {
+                if let Some(at) = self.once_at.filter(|at| *at > now_epoch && format_local_hm(*at) == txt) {
+                    return Ok(ScheduleKind::Once { at_epoch_secs: at });
+                }
                 let at = parse_once_epoch(txt, now_epoch)?;
                 Ok(ScheduleKind::Once { at_epoch_secs: at })
             }
@@ -929,17 +954,19 @@ impl AutomationDraft {
             return;
         }
         let lower = raw.to_ascii_lowercase();
-        // Agent hint
-        if lower.contains("codex") || lower.contains("chatgpt") {
-            self.agent = AgentKind::Codex;
-        } else if lower.contains("antigravity") || lower.contains("agy") {
-            self.agent = AgentKind::Antigravity;
-        } else if lower.contains("opencode") {
-            self.agent = AgentKind::OpenCode;
-        } else if lower.contains("shell") || lower.contains("bash") || lower.contains("script") {
-            self.agent = AgentKind::Custom;
-        } else if lower.contains("claude") {
+        // Agent hint, by whole words ("TypeScript" is not a shell script; "agy" not "agyle").
+        let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        let has = |keys: &[&str]| words.iter().any(|w| keys.contains(w));
+        if has(&["claude"]) {
             self.agent = AgentKind::Claude;
+        } else if has(&["codex", "chatgpt"]) {
+            self.agent = AgentKind::Codex;
+        } else if has(&["antigravity", "agy"]) {
+            self.agent = AgentKind::Antigravity;
+        } else if has(&["opencode"]) {
+            self.agent = AgentKind::OpenCode;
+        } else if has(&["shell", "bash", "zsh", "script", "powershell"]) {
+            self.agent = AgentKind::Custom;
         }
         // Cadence & time
         if let Some(mins) = extract_nl_interval(&lower) {
@@ -964,11 +991,12 @@ impl AutomationDraft {
         let edits = ["fix", "edit", "refactor", "update", "worktree", "commit", "upgrade", "changelog", "perbaiki"]
             .iter()
             .any(|k| lower.contains(k));
-        self.workspace_mode = if edits { WorkspaceMode::Worktree } else { WorkspaceMode::ProjectDir };
         let stateful = ["continue", "previous run", "compare against", "stateful", "lanjutkan sesi"]
             .iter()
             .any(|k| lower.contains(k));
         self.session_mode = if stateful { SessionMode::Continue } else { SessionMode::Fresh };
+        // Continuing a conversation needs the same folder every run (a worktree is new each time).
+        self.workspace_mode = if edits && !stateful { WorkspaceMode::Worktree } else { WorkspaceMode::ProjectDir };
         self.execution_mode = if self.agent == AgentKind::Custom || lower.contains("background") || lower.contains("headless") {
             ExecutionMode::Background
         } else {
@@ -1239,6 +1267,8 @@ pub struct ActiveAutomationRun {
     pub started: Instant,
     pub timeout: Duration,
     pub cancel: Arc<AtomicBool>,
+    /// Set once the run passed its timeout (it is then being stopped, and ends as Failed).
+    pub timed_out: Arc<AtomicBool>,
     pub child_pid: Arc<Mutex<Option<u32>>>,
     pub queued: Option<RunTrigger>,
 }
@@ -1271,10 +1301,13 @@ pub enum AutomationMsg {
         auto_id: String,
         run_id: String,
         work_dir: PathBuf,
+        /// The repository of the new worktree (`None`: the run works in the project folder).
+        repo: Option<PathBuf>,
         branch: Option<String>,
         base_commit: Option<String>,
         base_snap: Option<tc_git::Snapshot>,
-        note: Option<String>,
+        /// The isolated worktree could not be made: the run fails with this.
+        error: Option<String>,
     },
     AccountSwitched {
         auto_id: String,
@@ -1354,6 +1387,10 @@ struct RunSpec {
     data_dir: PathBuf,
     worktree_prefix: String,
     cancel: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
+    timeout_mins: u32,
+    /// Claude Code, Continue mode with no session yet: the id the new conversation gets.
+    new_session_id: Option<String>,
     child_pid: Arc<Mutex<Option<u32>>>,
 }
 
@@ -1384,6 +1421,74 @@ fn kill_pid(pid: u32) {
     }
 }
 
+/// The isolated worktree made for one run.
+struct RunWorktree {
+    repo: PathBuf,
+    dir: PathBuf,
+    branch: String,
+    base_commit: String,
+}
+
+/// Makes run `run_number` of automation `name` its own Git worktree: the folder
+/// `<automation worktrees>/<project>/<name>-r<n>` on a new branch `<prefix>auto-<name>-r<n>`,
+/// with `-2`, `-3`… when that name is taken (a deleted automation's kept branch, another
+/// automation of the same name). Copies the project's setup files and runs its setup command
+/// (stoppable through `child_pid`). `Ok(None)`: the project is not a Git repository.
+fn provision_worktree(
+    project_path: &Path,
+    name: &str,
+    run_number: u32,
+    prefix: &str,
+    setup: &WorktreeSetup,
+    path_env: Option<&std::ffi::OsString>,
+    child_pid: &Arc<Mutex<Option<u32>>>,
+) -> Result<Option<RunWorktree>, String> {
+    let Some(repo) = tc_git::repo_root(project_path) else { return Ok(None) };
+    let slug = profiles::sanitize_id(name);
+    let proj_slug = project_path
+        .file_name()
+        .map(|n| profiles::sanitize_id(&n.to_string_lossy()))
+        .unwrap_or_else(|| "project".into());
+    let root = paths::automation_worktrees_dir().join(&proj_slug);
+    let taken = tc_git::worktree::branches(&repo);
+    let first = format!("{slug}-r{run_number}");
+    let (dir, branch) = (1..100)
+        .map(|k| if k == 1 { first.clone() } else { format!("{first}-{k}") })
+        .map(|suffix| (root.join(&suffix), format!("{}auto-{suffix}", prefix.trim())))
+        .find(|(dir, branch)| !dir.exists() && !taken.contains(branch))
+        .ok_or_else(|| format!("every worktree name for {first} is taken"))?;
+    let base = tc_git::worktree::current_branch(&repo).unwrap_or_else(|| "HEAD".into());
+    let _ = std::fs::create_dir_all(&root);
+    let base_commit = tc_git::worktree::add(&repo, &dir, &branch, &base)?;
+    for rel in &setup.copy {
+        let from = repo.join(rel);
+        if from.exists() {
+            let _ = copy_worktree_path(&from, &dir.join(rel));
+        }
+    }
+    if !setup.run.trim().is_empty() {
+        let mut sc = build_command(AgentKind::Custom, setup.run.trim(), SessionArg::Fresh, true, None, None, None);
+        sc.current_dir(&dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        if let Some(p) = path_env {
+            sc.env("PATH", p);
+        }
+        if let Ok(mut child) = sc.spawn() {
+            *child_pid.lock().unwrap_or_else(|p| p.into_inner()) = Some(child.id());
+            let _ = child.wait();
+            *child_pid.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+    Ok(Some(RunWorktree { repo, dir, branch, base_commit }))
+}
+
+/// Removes a run's worktree and its branch that nothing was done in yet (off the UI thread).
+fn discard_fresh_worktree(repo: PathBuf, dir: PathBuf, branch: String) {
+    std::thread::spawn(move || {
+        let _ = tc_git::worktree::remove(&repo, &dir, true);
+        let _ = tc_git::worktree::delete_branch(&repo, &branch, true);
+    });
+}
+
 fn copy_worktree_path(from: &Path, to: &Path) -> std::io::Result<()> {
     let meta = std::fs::symlink_metadata(from)?;
     if let Some(parent) = to.parent() {
@@ -1410,22 +1515,96 @@ fn copy_worktree_path(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+/// The program to start for the agent CLI `name` and the prompt to give it (see [`prompt_arg`]).
+/// Windows: `Command` looks for `name.exe` only, but an agent installed with npm is `name.cmd`;
+/// a batch file cannot take a line break in an argument (cmd.exe would cut the command there),
+/// so the prompt's lines are joined with spaces for one.
+fn agent_program(name: &str, prompt: &str, path_env: Option<&std::ffi::OsString>) -> (std::ffi::OsString, String) {
+    let prompt = prompt_arg(prompt);
+    #[cfg(windows)]
+    {
+        let found = path_env
+            .cloned()
+            .or_else(|| std::env::var_os("PATH"))
+            .and_then(|p| tc_lsp::servers::resolve(name, &p));
+        if let Some(path) = found {
+            let batch = path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+            let prompt = if batch { prompt.lines().map(str::trim_end).collect::<Vec<_>>().join(" ") } else { prompt };
+            return (path.into_os_string(), prompt);
+        }
+    }
+    let _ = path_env;
+    (name.into(), prompt)
+}
+
+/// Which conversation a run's agent continues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionArg<'a> {
+    /// A new conversation.
+    Fresh,
+    /// The conversation with this id.
+    Resume(&'a str),
+    /// The agent's most recent conversation in the folder (`--continue`, `resume --last`).
+    Latest,
+    /// A new conversation that gets this id (Claude Code `--session-id`), so the next run can
+    /// resume it by id: `--continue` with no earlier conversation in the folder is an error.
+    New(&'a str),
+}
+
+impl<'a> SessionArg<'a> {
+    fn of(agent: AgentKind, mode: SessionMode, last: Option<&'a str>, new_id: Option<&'a str>) -> Self {
+        if mode == SessionMode::Fresh {
+            return Self::Fresh;
+        }
+        match (last.filter(|s| tc_agent::sessions::valid_session_id(s)), new_id) {
+            (Some(id), _) => Self::Resume(id),
+            (None, Some(id)) if agent == AgentKind::Claude => Self::New(id),
+            _ => Self::Latest,
+        }
+    }
+}
+
+/// A random (v4) UUID, the form Claude Code's `--session-id` takes.
+fn new_uuid() -> Option<String> {
+    let mut b = crate::companion::random_bytes(16);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    Some(format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]))
+}
+
+/// The session id a headless agent printed (Codex: `session id: …` in its header).
+fn printed_session_id(lines: &[String]) -> Option<String> {
+    lines.iter().find_map(|l| {
+        let t = l.trim();
+        let rest = t.get(..11).filter(|h| h.eq_ignore_ascii_case("session id:")).map(|_| t[11..].trim())?;
+        tc_agent::sessions::valid_session_id(rest).then(|| rest.to_string())
+    })
+}
+
 fn build_command(
     agent: AgentKind,
     prompt: &str,
-    session_mode: SessionMode,
-    last_session: Option<&str>,
+    session: SessionArg<'_>,
     auto_approve: bool,
     claude_mcp: Option<&(String, Option<String>)>,
     codex_mcp: Option<&(String, Option<String>)>,
+    path_env: Option<&std::ffi::OsString>,
 ) -> Command {
     #[allow(unused_mut)]
     let mut cmd = match agent {
         AgentKind::Custom => {
             #[cfg(windows)]
             {
+                // `cmd /S /C "…"` runs the text between the outer quotes as it is; `Command::arg`
+                // would escape its quotes the C way, which cmd.exe does not read. Its lines run
+                // one after another, as in a script.
+                use std::os::windows::process::CommandExt as _;
+                let line = prompt.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" & ");
                 let mut c = crate::platform::command("cmd");
-                c.args(["/C", prompt]);
+                c.args(["/D", "/S", "/C"]).raw_arg(format!("\"{line}\""));
                 c
             }
             #[cfg(not(windows))]
@@ -1436,18 +1615,25 @@ fn build_command(
             }
         }
         AgentKind::Claude => {
-            let mut c = crate::platform::command("claude");
+            let (program, prompt) = agent_program("claude", prompt, path_env);
+            let prompt = prompt.as_str();
+            let mut c = crate::platform::command(program);
             if let Some((mcp, settings)) = claude_mcp {
                 c.args(["--mcp-config", mcp]);
                 if let Some(s) = settings {
                     c.args(["--settings", s]);
                 }
             }
-            if session_mode == SessionMode::Continue {
-                if let Some(sid) = last_session {
-                    c.args(["--resume", sid]);
-                } else {
+            match session {
+                SessionArg::Fresh => {}
+                SessionArg::Resume(id) => {
+                    c.args(["--resume", id]);
+                }
+                SessionArg::Latest => {
                     c.arg("--continue");
+                }
+                SessionArg::New(id) => {
+                    c.args(["--session-id", id]);
                 }
             }
             if auto_approve {
@@ -1457,7 +1643,9 @@ fn build_command(
             c
         }
         AgentKind::Codex => {
-            let mut c = crate::platform::command("codex");
+            let (program, prompt) = agent_program("codex", prompt, path_env);
+            let prompt = prompt.as_str();
+            let mut c = crate::platform::command(program);
             if let Some((mcp, guide)) = codex_mcp {
                 c.args(["-c", mcp]);
                 if let Some(g) = guide {
@@ -1468,23 +1656,29 @@ fn build_command(
             if auto_approve {
                 c.arg("--dangerously-bypass-approvals-and-sandbox");
             }
-            if session_mode == SessionMode::Continue {
-                c.arg("resume");
-                if let Some(sid) = last_session {
-                    c.arg(sid);
-                } else {
-                    c.arg("--last");
+            match session {
+                SessionArg::Fresh => {}
+                SessionArg::Resume(id) => {
+                    c.args(["resume", id]);
+                }
+                SessionArg::Latest | SessionArg::New(_) => {
+                    c.args(["resume", "--last"]);
                 }
             }
             c.arg(prompt);
             c
         }
         AgentKind::Antigravity => {
-            let mut c = crate::platform::command("agy");
-            if session_mode == SessionMode::Continue {
-                if let Some(sid) = last_session {
-                    c.args(["--resume", sid]);
-                } else {
+            let (program, prompt) = agent_program("agy", prompt, path_env);
+            let prompt = prompt.as_str();
+            let mut c = crate::platform::command(program);
+            match session {
+                SessionArg::Fresh => {}
+                // agy has no `--resume`: a conversation is picked with `--conversation <id>`.
+                SessionArg::Resume(id) => {
+                    c.args(["--conversation", id]);
+                }
+                SessionArg::Latest | SessionArg::New(_) => {
                     c.arg("--continue");
                 }
             }
@@ -1497,12 +1691,19 @@ fn build_command(
             c
         }
         AgentKind::OpenCode => {
-            let mut c = crate::platform::command("opencode");
+            let (program, prompt) = agent_program("opencode", prompt, path_env);
+            let prompt = prompt.as_str();
+            let mut c = crate::platform::command(program);
             c.args(["run", prompt]);
             c
         }
         AgentKind::Gemini => {
-            let mut c = crate::platform::command("gemini");
+            let (program, prompt) = agent_program("gemini", prompt, path_env);
+            let prompt = prompt.as_str();
+            let mut c = crate::platform::command(program);
+            if let SessionArg::Resume(id) = session {
+                c.args(["--resume", id]);
+            }
             if auto_approve {
                 c.arg("--yolo");
             }
@@ -1525,6 +1726,20 @@ fn build_command(
     cmd
 }
 
+/// The PATH background runs and worktree setups get: the login shell's (`lsp.path_env`), and
+/// on Windows the one a new pane gets (fresh from the registry, with `~/.local/bin`), so an
+/// agent installed after TernaryCode started is found as it is in a terminal.
+fn automation_path_env(lsp_path: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    #[cfg(windows)]
+    {
+        crate::cli::pane_path().or(lsp_path)
+    }
+    #[cfg(not(windows))]
+    {
+        lsp_path
+    }
+}
+
 fn is_fish_shell() -> bool {
     !cfg!(windows)
         && std::env::var_os("SHELL")
@@ -1532,12 +1747,98 @@ fn is_fish_shell() -> bool {
             .is_some_and(|s| s.ends_with("/fish") || s == "fish")
 }
 
+/// The prompt as an agent CLI gets it: trailing whitespace dropped, and a space in front of one
+/// that starts with `-` so the CLI never reads it as an option (`- fix tests` as a Markdown list
+/// is `error: unknown option` for Claude Code and Codex).
+fn prompt_arg(prompt: &str) -> String {
+    let p = prompt.trim_end();
+    if p.starts_with('-') { format!(" {p}") } else { p.to_string() }
+}
+
+/// The PowerShell-encoded twin of a live run's prompt file (`run-1-….txt` → `run-1-….ps5.txt`).
+fn legacy_prompt_path(raw: &Path) -> PathBuf {
+    raw.with_extension("ps5.txt")
+}
+
+/// Removes a live run's prompt file and its PowerShell-encoded twin.
+fn remove_prompt_files(raw: &Path) {
+    let _ = std::fs::remove_file(raw);
+    let _ = std::fs::remove_file(legacy_prompt_path(raw));
+}
+
+/// `prompt` as the string to hand a native program from Windows PowerShell 5.1 (or pwsh in its
+/// Legacy argument mode) so that the program reads `prompt` back as one argument.
+///
+/// Those PowerShells pass a string on as `"…"` when it has whitespace outside an even count of
+/// `"`, else as it is, and never escape the `"` inside: `Buat video "Tutorial di Remotion"`
+/// reached `agy` as three arguments (`unexpected argument "di"`). So the quotes and the
+/// backslashes before them are escaped here as the program's argument parser reads them, and a
+/// leading space makes sure PowerShell adds the outer quotes when the escaped text would not get
+/// them. A prompt never ends with `\` here: pwsh 7's Legacy mode doubles trailing backslashes
+/// and 5.1 does not.
+fn powershell_legacy_arg(prompt: &str) -> String {
+    let mut text = prompt.to_string();
+    if text.ends_with('\\') {
+        text.push(' ');
+    }
+    let mut body = String::with_capacity(text.len() + 8);
+    let mut slashes = 0usize;
+    for c in text.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                body.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
+                body.push('"');
+                slashes = 0;
+            }
+            _ => {
+                body.extend(std::iter::repeat_n('\\', slashes));
+                body.push(c);
+                slashes = 0;
+            }
+        }
+    }
+    body.extend(std::iter::repeat_n('\\', slashes));
+    // PowerShell 5.1 counts every `"`; pwsh 7 (Legacy) skips a `"` after `\`. Either must see
+    // plain whitespace outside "quotes" to wrap the text, else it gets a leading space.
+    let wraps = |skip_escaped: bool| {
+        let mut quotes = 0usize;
+        let mut after_slash = false;
+        for c in body.chars() {
+            if c == '"' && !(skip_escaped && after_slash) {
+                quotes += 1;
+            } else if matches!(c, ' ' | '\t' | '\n' | '\r') && quotes.is_multiple_of(2) {
+                return true;
+            }
+            after_slash = c == '\\';
+        }
+        false
+    };
+    if wraps(false) && wraps(true) { body } else { format!(" {body}") }
+}
+
+/// Writes a live run's prompt to `raw` (and, for PowerShell, its encoded twin beside it).
+fn write_prompt_files(raw: &Path, prompt: &str, powershell: bool) {
+    let text = prompt_arg(prompt);
+    let _ = paths::write_private(raw, text.as_bytes());
+    if powershell {
+        let _ = paths::write_private(&legacy_prompt_path(raw), powershell_legacy_arg(&text).as_bytes());
+    }
+}
+
 /// Shell-safe single-argument expression that reads a UTF-8 prompt file verbatim (preserving
 /// arbitrary newlines, quotes, `$`, backticks, and Unicode across PowerShell, zsh/bash, and fish).
+/// PowerShell reads the encoded twin (`legacy_prompt_path`) unless it passes arguments to
+/// programs the standard way (pwsh 7.3+: `$PSNativeCommandArgumentPassing` Windows/Standard).
 fn prompt_shell_expr(path: &Path, powershell: bool, fish: bool) -> String {
     let raw = path.to_string_lossy();
     if powershell {
-        format!("(Get-Content -Raw -Encoding UTF8 '{}').TrimEnd()", raw.replace('\'', "''"))
+        let ps = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        format!(
+            "(Get-Content -Raw -Encoding UTF8 ({},{})[[int](-not ((Get-Variable PSNativeCommandArgumentPassing -ValueOnly -ErrorAction Ignore) -in 'Standard','Windows'))])",
+            ps(&raw),
+            ps(&legacy_prompt_path(path).to_string_lossy())
+        )
     } else if fish {
         format!("(string collect < '{}')", raw.replace('\\', "\\\\").replace('\'', "\\'"))
     } else {
@@ -1551,8 +1852,7 @@ fn build_live_base_command(
     preset_cmd: &str,
     prompt_expr: &str,
     raw_prompt: &str,
-    session_mode: SessionMode,
-    last_session: Option<&str>,
+    session: SessionArg<'_>,
     auto_approve: bool,
 ) -> String {
     if agent == AgentKind::Custom {
@@ -1563,17 +1863,14 @@ fn build_live_base_command(
         if trimmed.is_empty() { profiles::default_command(agent) } else { trimmed }
     };
     let has_flag = |flag: &str| base.split_whitespace().any(|w| w == flag);
-    let sid = last_session.filter(|s| tc_agent::sessions::valid_session_id(s));
     let mut parts: Vec<String> = vec![base.to_string()];
 
     match agent {
         AgentKind::Antigravity => {
-            if session_mode == SessionMode::Continue {
-                if let Some(id) = sid {
-                    parts.push(format!("--conversation {id}"));
-                } else {
-                    parts.push("--continue".into());
-                }
+            match session {
+                SessionArg::Fresh => {}
+                SessionArg::Resume(id) => parts.push(format!("--conversation {id}")),
+                SessionArg::Latest | SessionArg::New(_) => parts.push("--continue".into()),
             }
             if auto_approve && !has_flag("--dangerously-skip-permissions") {
                 parts.push("--dangerously-skip-permissions".into());
@@ -1581,12 +1878,11 @@ fn build_live_base_command(
             parts.push(format!("--prompt-interactive {prompt_expr}"));
         }
         AgentKind::Claude => {
-            if session_mode == SessionMode::Continue {
-                if let Some(id) = sid {
-                    parts.push(format!("--resume {id}"));
-                } else {
-                    parts.push("--continue".into());
-                }
+            match session {
+                SessionArg::Fresh => {}
+                SessionArg::Resume(id) => parts.push(format!("--resume {id}")),
+                SessionArg::Latest => parts.push("--continue".into()),
+                SessionArg::New(id) => parts.push(format!("--session-id {id}")),
             }
             if auto_approve && !has_flag("--dangerously-skip-permissions") {
                 parts.push("--dangerously-skip-permissions".into());
@@ -1594,35 +1890,29 @@ fn build_live_base_command(
             parts.push(prompt_expr.to_string());
         }
         AgentKind::Codex => {
-            if session_mode == SessionMode::Continue {
+            if session != SessionArg::Fresh {
                 parts.push("resume".into());
-                if auto_approve && !has_flag("--dangerously-bypass-approvals-and-sandbox") {
-                    parts.push("--dangerously-bypass-approvals-and-sandbox".into());
-                }
-                if let Some(id) = sid {
-                    parts.push(id.into());
-                } else {
-                    parts.push("--last".into());
-                }
-            } else if auto_approve && !has_flag("--dangerously-bypass-approvals-and-sandbox") {
+            }
+            if auto_approve && !has_flag("--dangerously-bypass-approvals-and-sandbox") {
                 parts.push("--dangerously-bypass-approvals-and-sandbox".into());
+            }
+            match session {
+                SessionArg::Fresh => {}
+                SessionArg::Resume(id) => parts.push(id.into()),
+                SessionArg::Latest | SessionArg::New(_) => parts.push("--last".into()),
             }
             parts.push(prompt_expr.to_string());
         }
         AgentKind::OpenCode => {
-            if session_mode == SessionMode::Continue {
-                if let Some(id) = sid {
-                    parts.push(format!("--session {id}"));
-                } else {
-                    parts.push("--continue".into());
-                }
+            match session {
+                SessionArg::Fresh => {}
+                SessionArg::Resume(id) => parts.push(format!("--session {id}")),
+                SessionArg::Latest | SessionArg::New(_) => parts.push("--continue".into()),
             }
             parts.push(format!("--prompt {prompt_expr}"));
         }
         AgentKind::Gemini => {
-            if session_mode == SessionMode::Continue
-                && let Some(id) = sid
-            {
+            if let SessionArg::Resume(id) = session {
                 parts.push(format!("--resume {id}"));
             }
             if auto_approve && !has_flag("--yolo") {
@@ -1633,6 +1923,24 @@ fn build_live_base_command(
         AgentKind::Custom => unreachable!(),
     }
     parts.join(" ")
+}
+
+/// The line a live run types for a Shell-command automation. One line goes as it is; a script of
+/// several lines is read from `file` and run as one command, so the run ends after its last line
+/// (typed line by line, the first line's prompt would end the run while the rest still ran).
+fn live_shell_line(script: &str, file: &Path, powershell: bool, fish: bool) -> String {
+    let script = script.trim();
+    if !script.contains('\n') {
+        return script.to_string();
+    }
+    let raw = file.to_string_lossy();
+    if powershell {
+        format!("Invoke-Expression (Get-Content -Raw -Encoding UTF8 '{}')", raw.replace('\'', "''"))
+    } else if fish {
+        format!("eval (string collect < '{}')", raw.replace('\\', "\\\\").replace('\'', "\\'"))
+    } else {
+        format!("eval \"$(cat '{}')\"", raw.replace('\'', "'\\''"))
+    }
 }
 
 /// Detects headless agent failures where the CLI exited with code 0 despite blocking/denying tools
@@ -1669,7 +1977,7 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
                 status: RunStatus::Failed,
                 duration_secs: started.elapsed().as_secs(),
                 account_used: "none".into(),
-                session_id: spec.last_session_id,
+                session_id: None,
                 workspace_path: spec.project_path.clone(),
                 worktree_branch: None,
                 worktree_base_commit: None,
@@ -1691,55 +1999,60 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
     let mut wt_branch: Option<String> = None;
     let mut wt_base_commit: Option<String> = None;
 
-    if spec.workspace_mode == WorkspaceMode::Worktree
-        && let Some(repo) = tc_git::repo_root(&spec.project_path)
-    {
-        let slug = profiles::sanitize_id(&spec.name);
-        let proj_slug = spec
-            .project_path
-            .file_name()
-            .map(|n| profiles::sanitize_id(&n.to_string_lossy()))
-            .unwrap_or_else(|| "project".into());
-        let suffix = format!("{slug}-r{}", spec.run_number);
-        let branch = format!("{}auto-{suffix}", spec.worktree_prefix.trim());
-        let wt_dir = paths::automation_worktrees_dir().join(&proj_slug).join(&suffix);
-        let base = tc_git::worktree::current_branch(&repo).unwrap_or_else(|| "HEAD".into());
-        if let Some(parent) = wt_dir.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    if spec.workspace_mode == WorkspaceMode::Worktree {
+        if !spec.worktree_setup.run.trim().is_empty() {
+            emit_log(format!("Running worktree setup: {}", spec.worktree_setup.run.trim()));
         }
-        emit_log(format!("Provisioning isolated worktree ({branch})…"));
-        match tc_git::worktree::add(&repo, &wt_dir, &branch, &base) {
-            Ok(commit) => {
-                for rel in &spec.worktree_setup.copy {
-                    let from = repo.join(rel);
-                    if from.exists() {
-                        let _ = copy_worktree_path(&from, &wt_dir.join(rel));
-                    }
-                }
-                if !spec.worktree_setup.run.trim().is_empty() {
-                    emit_log(format!("Running worktree setup: {}", spec.worktree_setup.run.trim()));
-                    let mut sc = build_command(AgentKind::Custom, spec.worktree_setup.run.trim(), SessionMode::Fresh, None, true, None, None);
-                    sc.current_dir(&wt_dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-                    if let Some(p) = &spec.path_env {
-                        sc.env("PATH", p);
-                    }
-                    let _ = sc.status();
-                }
-                work_dir = wt_dir.clone();
-                wt_repo_root = Some(repo);
-                wt_branch = Some(branch.clone());
-                wt_base_commit = Some(commit.clone());
+        match provision_worktree(
+            &spec.project_path,
+            &spec.name,
+            spec.run_number,
+            &spec.worktree_prefix,
+            &spec.worktree_setup,
+            spec.path_env.as_ref(),
+            &spec.child_pid,
+        ) {
+            Ok(Some(wt)) => {
+                emit_log(format!("Isolated worktree ready ({})", wt.branch));
+                work_dir = wt.dir.clone();
                 let _ = tx.send(AppMsg::Automation(AutomationMsg::WorktreeReady {
                     auto_id: spec.auto_id.clone(),
                     run_id: spec.run_id.clone(),
-                    path: wt_dir,
-                    branch,
-                    base_commit: commit,
+                    path: wt.dir,
+                    branch: wt.branch.clone(),
+                    base_commit: wt.base_commit.clone(),
                 }));
                 ctx.request_repaint();
+                wt_repo_root = Some(wt.repo);
+                wt_branch = Some(wt.branch);
+                wt_base_commit = Some(wt.base_commit);
             }
+            Ok(None) => emit_log("Not a Git repository: running in the project folder.".into()),
+            // Never fall back to the project itself: the agent was meant to work apart from it
+            // (with its tools approved).
             Err(e) => {
-                emit_log(format!("Worktree setup failed ({e}); falling back to project folder."));
+                emit_log(format!("Could not create the isolated worktree: {e}"));
+                let _ = tx.send(AppMsg::Automation(AutomationMsg::Finished {
+                    auto_id: spec.auto_id,
+                    run_id: spec.run_id,
+                    outcome: RunOutcome {
+                        status: RunStatus::Failed,
+                        duration_secs: started.elapsed().as_secs(),
+                        account_used: "none".into(),
+                        session_id: None,
+                        workspace_path: spec.project_path.clone(),
+                        worktree_branch: None,
+                        worktree_base_commit: None,
+                        files_changed: 0,
+                        additions: 0,
+                        deletions: 0,
+                        summary_title: "Could not create the isolated worktree".into(),
+                        summary_body: format!("{e} — the run did not start. Choose Project folder to run without isolation."),
+                        notified_inbox: true,
+                    },
+                }));
+                ctx.request_repaint();
+                return;
             }
         }
     }
@@ -1754,10 +2067,26 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
     let mut last_err: Option<String> = None;
 
     let candidates = if spec.candidates.is_empty() { vec![None] } else { spec.candidates.clone() };
+    // The conversation the agent was told to continue or start (Continue mode), and the agent.
+    let mut used_session: Option<String> = None;
+    let mut ran_agent = spec.agent;
     for (attempt_idx, cand) in candidates.iter().enumerate() {
         if spec.cancel.load(Ordering::SeqCst) {
             break;
         }
+        // A cross-provider fallback account runs its own agent's CLI, in a new conversation.
+        let agent = cand.as_ref().map_or(spec.agent, |p| p.agent);
+        let same_agent = agent == spec.agent;
+        ran_agent = agent;
+        let session = if same_agent {
+            SessionArg::of(agent, spec.session_mode, spec.last_session_id.as_deref(), spec.new_session_id.as_deref())
+        } else {
+            SessionArg::Fresh
+        };
+        used_session = match session {
+            SessionArg::Resume(id) | SessionArg::New(id) => Some(id.to_string()),
+            SessionArg::Fresh | SessionArg::Latest => None,
+        };
         let acc_name = match cand {
             Some(p) => p.id.clone(),
             None if spec.agent == AgentKind::Custom => "shell".into(),
@@ -1768,19 +2097,19 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
         }
         emit_log(format!(
             "Starting {} ({acc_name}, {} session) in {}",
-            automation_agent_label(spec.agent),
-            if spec.session_mode == SessionMode::Fresh { "fresh" } else { "continue" },
+            automation_agent_label(agent),
+            if session == SessionArg::Fresh { "fresh" } else { "continue" },
             paths::contract_tilde(&work_dir)
         ));
 
         let mut cmd = build_command(
-            spec.agent,
+            agent,
             &spec.prompt,
-            spec.session_mode,
-            spec.last_session_id.as_deref(),
+            session,
             spec.auto_approve,
-            spec.claude_mcp.as_ref(),
-            spec.codex_mcp.as_ref(),
+            spec.claude_mcp.as_ref().filter(|_| agent == AgentKind::Claude),
+            spec.codex_mcp.as_ref().filter(|_| agent == AgentKind::Codex),
+            spec.path_env.as_ref(),
         );
         cmd.current_dir(&work_dir)
             .stdin(Stdio::null())
@@ -1811,7 +2140,7 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                let msg = format!("Failed to start {}: {e}", automation_agent_label(spec.agent));
+                let msg = format!("Failed to start {}: {e}", automation_agent_label(agent));
                 emit_log(msg.clone());
                 last_err = Some(msg);
                 break;
@@ -1970,7 +2299,8 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
     }
 
     // 4. Derive status, summary, and Inbox routing.
-    let cancelled = spec.cancel.load(Ordering::SeqCst);
+    let timed_out = spec.timed_out.load(Ordering::SeqCst);
+    let cancelled = !timed_out && spec.cancel.load(Ordering::SeqCst);
     let non_empty: Vec<&str> = collected_lines
         .iter()
         .map(|s| s.trim())
@@ -1978,7 +2308,14 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
         .collect();
     let tail_snippet = non_empty.iter().rev().take(2).rev().copied().collect::<Vec<_>>().join(" · ");
 
-    let (status, notified_inbox, summary_title, summary_body) = if cancelled {
+    let (status, notified_inbox, summary_title, summary_body) = if timed_out {
+        (
+            RunStatus::Failed,
+            true,
+            format!("Timed out after {}m", spec.timeout_mins),
+            if tail_snippet.is_empty() { "The run was stopped at its time limit.".into() } else { tail_snippet },
+        )
+    } else if cancelled {
         (
             RunStatus::Cancelled,
             false,
@@ -2025,10 +2362,19 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
         )
     };
 
-    // Only keep a real CLI session ID if known; never fabricate a synthetic ID that would break `--resume`.
-    let session_id = spec
-        .last_session_id
-        .filter(|s| spec.session_mode == SessionMode::Continue && !s.starts_with("auto-"));
+    // Continue mode: the conversation the next run resumes. One it resumed (a failed run makes
+    // `on_automation_msg` forget it), one it started under a chosen id once that worked, or one
+    // the agent printed (Codex). Never a made-up id that would break `--resume`.
+    let session_id = if spec.session_mode != SessionMode::Continue {
+        None
+    } else if let Some(id) = used_session {
+        let resumed = spec.last_session_id.as_deref() == Some(id.as_str());
+        (resumed || exit_ok).then_some(id)
+    } else if ran_agent == spec.agent {
+        printed_session_id(&collected_lines)
+    } else {
+        None
+    };
 
     let _ = tx.send(AppMsg::Automation(AutomationMsg::Finished {
         auto_id: spec.auto_id,
@@ -2136,7 +2482,7 @@ impl App {
         for active in self.active_automation_runs.values() {
             active.cancel_now();
             if let Some(pf) = active.live.as_ref().and_then(|l| l.prompt_file.as_ref()) {
-                let _ = std::fs::remove_file(pf);
+                remove_prompt_files(pf);
             }
         }
         self.active_automation_runs.clear();
@@ -2149,6 +2495,35 @@ impl App {
         for p in panes {
             self.cleanup_automation_mcp(Some(p));
         }
+    }
+
+    /// Before a restart in place (an update): a background run's process cannot be handed over
+    /// to the new run, so it stops now and is recorded as Cancelled. Live runs go on in their
+    /// tabs, which the new run takes over.
+    pub fn stop_background_automations(&mut self) {
+        let ids: Vec<String> = self
+            .active_automation_runs
+            .iter()
+            .filter(|(_, a)| a.live.is_none())
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let now = now_epoch_secs();
+        for id in ids {
+            let Some(active) = self.active_automation_runs.remove(&id) else { continue };
+            active.cancel_now();
+            if let Some(a) = self.automations.iter_mut().find(|x| x.id == id)
+                && let Some(r) = a.runs.iter_mut().find(|r| r.id == active.run_id)
+            {
+                r.status = RunStatus::Cancelled;
+                r.finished_at = Some(now);
+                r.summary_title = "Stopped for the update restart".into();
+            }
+            self.cleanup_automation_mcp(active.mcp_pane);
+        }
+        self.mark_automations_dirty();
     }
 
     /// Maps an active background automation's virtual MCP pane ID to its project ID (for Built-in Browser MCP).
@@ -2223,12 +2598,13 @@ impl App {
     /// Periodic scheduler tick called from `frame_logic`: checks timeouts, polls live sessions, and fires scheduled triggers.
     pub fn automations_tick(&mut self, ctx: &egui::Context) {
         let now_inst = Instant::now();
-        // 1. Check active run timeouts.
-        let timed_out: Vec<(String, bool, u32)> = self
+        // 1. Check active run timeouts (each run once: it is then being stopped).
+        let timed_out: Vec<(String, String, bool, u32)> = self
             .active_automation_runs
             .iter()
             .filter(|(_, r)| {
                 now_inst.duration_since(r.started) >= r.timeout
+                    && !r.timed_out.load(Ordering::SeqCst)
                     && r.live.as_ref().is_none_or(|l| !l.finishing)
             })
             .map(|(id, r)| {
@@ -2237,15 +2613,21 @@ impl App {
                     .iter()
                     .find(|x| x.id == *id)
                     .map_or(30, |x| x.timeout_mins);
-                (id.clone(), r.live.is_some(), mins)
+                (id.clone(), r.run_id.clone(), r.live.is_some(), mins)
             })
             .collect();
-        for (id, is_live, mins) in timed_out {
+        for (id, run_id, is_live, mins) in timed_out {
             if let Some(a) = self.automations.iter_mut().find(|x| x.id == id)
-                && let Some(r) = a.runs.first_mut()
+                && let Some(r) = a.runs.iter_mut().find(|r| r.id == run_id)
                 && r.status == RunStatus::Running
             {
                 r.log_lines.push(format!("Timed out after {}m — terminating run.", mins));
+            }
+            if let Some(active) = self.active_automation_runs.get(&id) {
+                active.timed_out.store(true, Ordering::SeqCst);
+                // Background: the run ends as Failed once its process is gone. Live: this also
+                // stops a worktree setup command still running.
+                active.cancel_now();
             }
             if is_live {
                 if let Some(pid) = self.active_automation_runs.get(&id).and_then(|r| r.live_pane)
@@ -2255,8 +2637,6 @@ impl App {
                     pane.write(vec![0x03]);
                 }
                 self.finalize_live_run(&id, false, false, Some(format!("Timed out after {}m", mins)));
-            } else if let Some(active) = self.active_automation_runs.get(&id) {
-                active.cancel_now();
             }
         }
 
@@ -2286,8 +2666,12 @@ impl App {
             let due = match a.next_run_at {
                 Some(t) => t,
                 None => {
+                    // Saved only when something changed: a schedule with no next time (a cron
+                    // that never comes round) would otherwise rewrite the file every second.
                     a.recompute_next(now_epoch);
-                    dirty = true;
+                    if a.next_run_at.is_some() || a.pause_if_spent() {
+                        dirty = true;
+                    }
                     continue;
                 }
             };
@@ -2297,6 +2681,7 @@ impl App {
                     match a.missed {
                         MissedPolicy::Skip => {
                             a.recompute_next(now_epoch);
+                            a.pause_if_spent();
                             dirty = true;
                             continue;
                         }
@@ -2352,23 +2737,25 @@ impl App {
                     }
                     return;
                 }
-                OverlapPolicy::CancelPrevious => {
-                    let prev_live = active.live_pane;
-                    active.cancel_now();
-                    if let Some(pf) = active.live.as_ref().and_then(|l| l.prompt_file.as_ref()) {
-                        let _ = std::fs::remove_file(pf);
-                    }
-                    let prev_mcp = active.mcp_pane;
-                    self.active_automation_runs.remove(auto_id);
-                    if let Some(pid) = prev_live
-                        && let Some(pane) = self.panes.get_mut(&pid)
-                    {
-                        pane.clear_pending_command();
-                        pane.write(vec![0x03]);
-                    }
-                    self.cleanup_automation_mcp(prev_mcp);
-                }
+                OverlapPolicy::CancelPrevious => {}
             }
+        }
+        // Cancel previous: the active run stops and is recorded as Cancelled (a live one through
+        // `finalize_live_run`; a background one when its thread sees the cancel).
+        if let Some(active) = self.active_automation_runs.get(auto_id) {
+            let (prev_live, is_live, prev_mcp) = (active.live_pane, active.live.is_some(), active.mcp_pane);
+            active.cancel_now();
+            if let Some(pid) = prev_live
+                && let Some(pane) = self.panes.get_mut(&pid)
+            {
+                pane.clear_pending_command();
+                pane.write(vec![0x03]);
+            }
+            if is_live {
+                self.finalize_live_run(auto_id, true, false, Some("Replaced by a newer run".into()));
+            }
+            self.active_automation_runs.remove(auto_id);
+            self.cleanup_automation_mcp(prev_mcp);
         }
 
         let now_epoch = now_epoch_secs();
@@ -2408,6 +2795,10 @@ impl App {
                     candidates.push(Some(p));
                 }
             }
+        }
+        // A live run types its own agent's command: only that agent's accounts can be used.
+        if auto.execution_mode == ExecutionMode::LiveSession {
+            candidates.retain(|c| c.as_ref().is_none_or(|p| p.agent == auto.agent));
         }
         if candidates.is_empty() {
             candidates.push(None);
@@ -2465,11 +2856,16 @@ impl App {
             slot.runs.truncate(MAX_RUNS_PER_AUTOMATION);
         }
         slot.last_triggered_at = Some(now_epoch);
-        self.automation_sel = Some(auto.id.clone());
-        self.automation_run_ix = 0;
+        // Run now shows the new run; a scheduled one does not take the selection (a key pressed
+        // just then would act on it), it only keeps the open automation's run list in place.
+        if trigger == RunTrigger::Manual || self.automation_sel.as_deref() == Some(auto.id.as_str()) {
+            self.automation_sel = Some(auto.id.clone());
+            self.automation_run_ix = 0;
+        }
         self.mark_automations_dirty();
 
         let cancel = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(AtomicBool::new(false));
         let child_pid = Arc::new(Mutex::new(None));
         let timeout = {
             #[cfg(debug_assertions)]
@@ -2508,6 +2904,7 @@ impl App {
                 secrets,
                 timeout,
                 cancel,
+                timed_out,
                 child_pid,
             );
             return;
@@ -2579,11 +2976,17 @@ impl App {
                 started: Instant::now(),
                 timeout,
                 cancel: cancel.clone(),
+                timed_out: timed_out.clone(),
                 child_pid: child_pid.clone(),
                 queued: None,
             },
         );
 
+        let new_session_id = (auto.agent == AgentKind::Claude
+            && auto.session_mode == SessionMode::Continue
+            && !auto.last_session_id.as_deref().is_some_and(tc_agent::sessions::valid_session_id))
+        .then(new_uuid)
+        .flatten();
         let spec = RunSpec {
             auto_id: auto.id.clone(),
             run_id,
@@ -2601,7 +3004,7 @@ impl App {
             auto_failover,
             candidates,
             secrets,
-            path_env: self.lsp.path_env.clone(),
+            path_env: automation_path_env(self.lsp.path_env.clone()),
             extra_env,
             hook_env,
             claude_mcp,
@@ -2610,6 +3013,9 @@ impl App {
             data_dir: paths::data_dir().to_path_buf(),
             worktree_prefix: self.settings.worktrees.prefix.clone(),
             cancel,
+            timed_out,
+            timeout_mins: auto.timeout_mins.max(1),
+            new_session_id,
             child_pid,
         };
 
@@ -2638,13 +3044,14 @@ impl App {
         secrets: Vec<String>,
         timeout: Duration,
         cancel: Arc<AtomicBool>,
+        timed_out: Arc<AtomicBool>,
         child_pid: Arc<Mutex<Option<u32>>>,
     ) {
         let auto_id = auto.id.clone();
         let auto_name = auto.name.clone();
         let project_path = auto.project_path.clone();
         let workspace_mode = auto.workspace_mode;
-        let path_env = self.lsp.path_env.clone();
+        let path_env = automation_path_env(self.lsp.path_env.clone());
         let worktree_prefix = self.settings.worktrees.prefix.clone();
 
         self.active_automation_runs.insert(
@@ -2680,7 +3087,8 @@ impl App {
                 started: Instant::now(),
                 timeout,
                 cancel,
-                child_pid,
+                timed_out,
+                child_pid: child_pid.clone(),
                 queued: None,
             },
         );
@@ -2695,7 +3103,7 @@ impl App {
                     status: RunStatus::Failed,
                     duration_secs: 0,
                     account_used,
-                    session_id: auto.last_session_id,
+                    session_id: None,
                     workspace_path: project_path.clone(),
                     worktree_branch: None,
                     worktree_base_commit: None,
@@ -2715,68 +3123,37 @@ impl App {
         // snapshot off the UI thread so spawning the live PTY tab never blocks rendering.
         self.rt.spawn_blocking(move || {
             let mut work_dir = project_path.clone();
-            let mut branch: Option<String> = None;
-            let mut base_commit: Option<String> = None;
-            let mut note: Option<String> = None;
-
-            if workspace_mode == WorkspaceMode::Worktree
-                && let Some(repo) = tc_git::repo_root(&project_path)
-            {
-                let slug = profiles::sanitize_id(&auto_name);
-                let proj_slug = project_path
-                    .file_name()
-                    .map(|n| profiles::sanitize_id(&n.to_string_lossy()))
-                    .unwrap_or_else(|| "project".into());
-                let suffix = format!("{slug}-r{run_number}");
-                let br = format!("{}auto-{suffix}", worktree_prefix.trim());
-                let wt_dir = paths::automation_worktrees_dir().join(&proj_slug).join(&suffix);
-                let base = tc_git::worktree::current_branch(&repo).unwrap_or_else(|| "HEAD".into());
-                if let Some(parent) = wt_dir.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                match tc_git::worktree::add(&repo, &wt_dir, &br, &base) {
-                    Ok(commit) => {
-                        for rel in &worktree_setup.copy {
-                            let from = repo.join(rel);
-                            if from.exists() {
-                                let _ = copy_worktree_path(&from, &wt_dir.join(rel));
-                            }
-                        }
-                        if !worktree_setup.run.trim().is_empty() {
-                            let mut sc = build_command(
-                                AgentKind::Custom,
-                                worktree_setup.run.trim(),
-                                SessionMode::Fresh,
-                                None,
-                                true,
-                                None,
-                                None,
-                            );
-                            sc.current_dir(&wt_dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-                            if let Some(p) = &path_env {
-                                sc.env("PATH", p);
-                            }
-                            let _ = sc.status();
-                        }
-                        work_dir = wt_dir;
-                        branch = Some(br);
-                        base_commit = Some(commit);
+            let (mut repo, mut branch, mut base_commit, mut error) = (None, None, None, None);
+            if workspace_mode == WorkspaceMode::Worktree {
+                match provision_worktree(
+                    &project_path,
+                    &auto_name,
+                    run_number,
+                    &worktree_prefix,
+                    &worktree_setup,
+                    path_env.as_ref(),
+                    &child_pid,
+                ) {
+                    Ok(Some(wt)) => {
+                        work_dir = wt.dir;
+                        repo = Some(wt.repo);
+                        branch = Some(wt.branch);
+                        base_commit = Some(wt.base_commit);
                     }
-                    Err(e) => {
-                        note = Some(format!("Worktree setup failed ({e}); running live session in project folder."));
-                    }
+                    Ok(None) => {}
+                    Err(e) => error = Some(e),
                 }
             }
-
-            let base_snap = tc_git::snapshot(&work_dir).ok();
+            let base_snap = if error.is_none() { tc_git::snapshot(&work_dir).ok() } else { None };
             let _ = tx.send(AppMsg::Automation(AutomationMsg::LiveWorktreeReady {
                 auto_id,
                 run_id,
                 work_dir,
+                repo,
                 branch,
                 base_commit,
                 base_snap,
-                note,
+                error,
             }));
             ctx.request_repaint();
         });
@@ -2796,12 +3173,20 @@ impl App {
         auto_id: &str,
         run_id: &str,
         work_dir: PathBuf,
+        repo: Option<PathBuf>,
         branch: Option<String>,
         base_commit: Option<String>,
         base_snap: Option<tc_git::Snapshot>,
-        note: Option<String>,
+        error: Option<String>,
     ) {
-        let Some((auto, run_number, profile, account_used, cancelled)) = self
+        // The worktree made for a run that is over already (stopped, timed out, replaced) or
+        // that cannot start: nothing was done in it yet.
+        let discard = |dir: &Path| {
+            if let (Some(repo), Some(branch)) = (repo.clone(), branch.clone()) {
+                discard_fresh_worktree(repo, dir.to_path_buf(), branch);
+            }
+        };
+        let Some((auto, run_number, profile, account_used, over)) = self
             .active_automation_runs
             .get(auto_id)
             .filter(|a| a.run_id == run_id)
@@ -2812,15 +3197,22 @@ impl App {
                     l.run_number,
                     l.profile.clone(),
                     l.account_used.clone(),
-                    a.cancel.load(Ordering::SeqCst),
+                    a.cancel.load(Ordering::SeqCst) || l.finishing,
                 ))
             })
         else {
+            discard(&work_dir);
             return;
         };
 
-        if cancelled {
+        if over {
+            // Already finalized (timeout) or stopped while the worktree was being made.
             self.finalize_live_run(auto_id, true, false, Some("Run stopped by user".into()));
+            discard(&work_dir);
+            return;
+        }
+        if let Some(e) = error {
+            self.finalize_live_run(auto_id, false, false, Some(format!("Could not create the isolated worktree: {e}")));
             return;
         }
 
@@ -2914,6 +3306,7 @@ impl App {
                 false,
                 Some("Project is no longer in the workspace.".into()),
             );
+            discard(&work_dir);
             return;
         };
 
@@ -2937,21 +3330,32 @@ impl App {
 
         // Persist prompt verbatim as UTF-8 for safe multiline delivery across PowerShell & POSIX shells.
         let mut prompt_file: Option<PathBuf> = None;
+        let mut new_session: Option<String> = None;
+        let pfile = paths::automation_prompts_dir().join(format!("{run_id}.txt"));
         let (preset_id, full_cmd) = if auto.agent == AgentKind::Custom {
-            (None, auto.prompt.trim().to_string())
+            let script = auto.prompt.trim();
+            if script.contains('\n') {
+                let _ = paths::write_private(&pfile, script.as_bytes());
+                prompt_file = Some(pfile.clone());
+            }
+            (None, live_shell_line(script, &pfile, cfg!(windows), is_fish_shell()))
         } else {
-            let pfile = paths::automation_prompts_dir().join(format!("{run_id}.txt"));
-            let _ = paths::write_private(&pfile, auto.prompt.as_bytes());
+            write_prompt_files(&pfile, &auto.prompt, cfg!(windows));
             let prompt_expr = prompt_shell_expr(&pfile, cfg!(windows), is_fish_shell());
             prompt_file = Some(pfile);
             let preset = self.preset_for_agent(auto.agent);
+            new_session = (auto.agent == AgentKind::Claude
+                && auto.session_mode == SessionMode::Continue
+                && !auto.last_session_id.as_deref().is_some_and(tc_agent::sessions::valid_session_id))
+            .then(new_uuid)
+            .flatten();
+            let session = SessionArg::of(auto.agent, auto.session_mode, auto.last_session_id.as_deref(), new_session.as_deref());
             let base_cmd = build_live_base_command(
                 auto.agent,
                 &preset.command,
                 &prompt_expr,
                 &auto.prompt,
-                auto.session_mode,
-                auto.last_session_id.as_deref(),
+                session,
                 auto.auto_approve,
             );
             let typed = self.launch_command_for_profile_ex(&preset, &base_cmd, profile.as_ref(), false);
@@ -2991,6 +3395,10 @@ impl App {
                 live.worktree_branch = branch.clone();
                 live.worktree_base_commit = base_commit.clone();
                 live.prompt_file = prompt_file;
+                // The conversation this run starts, should no hook report its id.
+                if new_session.is_some() {
+                    live.auto.last_session_id = new_session;
+                }
             }
         }
         if let Some(a) = self.automations.iter_mut().find(|x| x.id == auto_id)
@@ -3000,9 +3408,6 @@ impl App {
             r.workspace_path = canonical_dir.clone();
             r.worktree_branch = branch;
             r.worktree_base_commit = base_commit;
-            if let Some(n) = note {
-                r.log_lines.push(n);
-            }
             r.log_lines.push(format!(
                 "Started live {} ({account_used}) in tab \"{tab_title}\" · {}",
                 automation_agent_label(auto.agent),
@@ -3146,7 +3551,7 @@ impl App {
         let hook_message = live.hook_message.clone();
         let hook_session = live.hook_session.clone();
         if let Some(pf) = live.prompt_file.take() {
-            let _ = std::fs::remove_file(pf);
+            remove_prompt_files(&pf);
         }
 
         let mut final_lines: Vec<String> = Vec::new();
@@ -3324,7 +3729,9 @@ impl App {
     pub fn stop_automation_run(&mut self, auto_id: &str) {
         let live_info = self.active_automation_runs.get(auto_id).map(|a| (a.live.is_some(), a.live_pane));
         let Some((is_live, live_pane)) = live_info else { return };
-        if let Some(active) = self.active_automation_runs.get(auto_id) {
+        if let Some(active) = self.active_automation_runs.get_mut(auto_id) {
+            // Stop means stop: a run queued behind this one does not start in its place.
+            active.queued = None;
             active.cancel_now();
         }
         if is_live {
@@ -3369,12 +3776,13 @@ impl App {
                 auto_id,
                 run_id,
                 work_dir,
+                repo,
                 branch,
                 base_commit,
                 base_snap,
-                note,
+                error,
             } => {
-                self.launch_live_pane(&auto_id, &run_id, work_dir, branch, base_commit, base_snap, note);
+                self.launch_live_pane(&auto_id, &run_id, work_dir, repo, branch, base_commit, base_snap, error);
             }
             AutomationMsg::AccountSwitched { auto_id, run_id, account_used, limited_profile, retry_after } => {
                 let now = Instant::now();
@@ -3406,8 +3814,13 @@ impl App {
 
                 let mut notify_info: Option<(String, String, String)> = None;
                 if let Some(a) = self.automations.iter_mut().find(|x| x.id == auto_id) {
-                    if let Some(sid) = &outcome.session_id {
-                        a.last_session_id = Some(sid.clone());
+                    match (&outcome.session_id, outcome.status) {
+                        // A run that failed on the conversation it resumed (gone, or from
+                        // another agent) does not hand it on: the next run starts or picks the
+                        // latest one instead of failing the same way.
+                        (Some(sid), RunStatus::Failed) if a.last_session_id.as_ref() == Some(sid) => a.last_session_id = None,
+                        (Some(sid), _) => a.last_session_id = Some(sid.clone()),
+                        (None, _) => {}
                     }
                     if let Some(r) = a.runs.iter_mut().find(|r| r.id == run_id) {
                         r.status = outcome.status;
@@ -3584,6 +3997,12 @@ impl App {
         if let Some(a) = self.automations.iter_mut().find(|x| x.id == auto_id) {
             a.enabled = !a.enabled;
             a.recompute_next(now);
+            if a.enabled && a.next_run_at.is_none() {
+                // A one-shot whose time passed, or a cron that never comes round.
+                a.enabled = false;
+                self.toast(t("This schedule has no time left to run. Edit it to pick a new time.").into());
+                return;
+            }
             let msg = if a.enabled {
                 tf("Enabled automation \"{}\".", &[&a.name])
             } else {
@@ -3598,7 +4017,7 @@ impl App {
         if let Some(active) = self.active_automation_runs.remove(auto_id) {
             active.cancel_now();
             if let Some(pf) = active.live.as_ref().and_then(|l| l.prompt_file.as_ref()) {
-                let _ = std::fs::remove_file(pf);
+                remove_prompt_files(pf);
             }
             if let Some(pid) = active.live_pane
                 && let Some(pane) = self.panes.get_mut(&pid)
@@ -3634,9 +4053,19 @@ impl App {
         }
         let schedule = draft.build_schedule(now)?;
         schedule.validate()?;
+        if draft.agent != AgentKind::Custom
+            && draft.session_mode == SessionMode::Continue
+            && draft.workspace_mode == WorkspaceMode::Worktree
+        {
+            return Err("Continue last session needs the Project folder workspace: each worktree run starts in a new folder, where the agent cannot find the earlier session.".into());
+        }
 
         let id = if let Some(edit_id) = draft.editing_id.clone() {
             if let Some(slot) = self.automations.iter_mut().find(|a| a.id == edit_id) {
+                // Another agent or folder cannot resume this one's conversation.
+                if slot.agent != draft.agent || slot.project_path != draft.project_path {
+                    slot.last_session_id = None;
+                }
                 slot.name = name.to_string();
                 slot.project_path = draft.project_path;
                 slot.project_name = draft.project_name;
@@ -3656,10 +4085,17 @@ impl App {
                     slot.enabled = true;
                 }
                 slot.recompute_next(now);
+                slot.pause_if_spent();
             }
             edit_id
         } else {
-            let new_id = format!("auto-{}-{}", profiles::sanitize_id(name), now);
+            let base_id = format!("auto-{}-{}", profiles::sanitize_id(name), now);
+            let mut new_id = base_id.clone();
+            let mut k = 2;
+            while self.automations.iter().any(|a| a.id == new_id) {
+                new_id = format!("{base_id}-{k}");
+                k += 1;
+            }
             let mut item = Automation {
                 id: new_id.clone(),
                 name: name.to_string(),
@@ -3832,6 +4268,9 @@ mod tests {
                 data_dir: paths::data_dir().to_path_buf(),
                 worktree_prefix: "tc/".into(),
                 cancel: Arc::new(AtomicBool::new(false)),
+                timed_out: Arc::new(AtomicBool::new(false)),
+                timeout_mins: 30,
+                new_session_id: None,
                 child_pid: Arc::new(Mutex::new(None)),
             },
             tx,
@@ -3877,6 +4316,9 @@ mod tests {
                 data_dir: paths::data_dir().to_path_buf(),
                 worktree_prefix: "tc/".into(),
                 cancel: Arc::new(AtomicBool::new(false)),
+                timed_out: Arc::new(AtomicBool::new(false)),
+                timeout_mins: 30,
+                new_session_id: None,
                 child_pid: Arc::new(Mutex::new(None)),
             },
             tx2,
@@ -3911,24 +4353,24 @@ mod tests {
         };
 
         // Antigravity with auto_approve passes --dangerously-skip-permissions and never passes --mode auto.
-        let agy_on = build_command(AgentKind::Antigravity, "check repo", SessionMode::Fresh, None, true, None, None);
+        let agy_on = build_command(AgentKind::Antigravity, "check repo", SessionArg::Fresh, true, None, None, None);
         let a_on = args_of(&agy_on);
         assert!(a_on.contains(&"--dangerously-skip-permissions".to_string()), "{a_on:?}");
         assert!(!a_on.contains(&"auto".to_string()), "must not emit --mode auto: {a_on:?}");
 
-        let agy_off = build_command(AgentKind::Antigravity, "check repo", SessionMode::Continue, None, false, None, None);
+        let agy_off = build_command(AgentKind::Antigravity, "check repo", SessionArg::Latest, false, None, None, None);
         let a_off = args_of(&agy_off);
         assert!(!a_off.contains(&"--dangerously-skip-permissions".to_string()));
         assert!(a_off.contains(&"--continue".to_string()));
 
         // Claude & Codex auto-approve + Built-in Browser MCP flags.
         let cmcp = ("/tmp/claude-mcp.json".to_string(), Some("/tmp/claude-settings.json".to_string()));
-        let claude_on = args_of(&build_command(AgentKind::Claude, "hi", SessionMode::Fresh, None, true, Some(&cmcp), None));
+        let claude_on = args_of(&build_command(AgentKind::Claude, "hi", SessionArg::Fresh, true, Some(&cmcp), None, None));
         assert!(claude_on.contains(&"--dangerously-skip-permissions".to_string()));
         assert!(claude_on.contains(&"--mcp-config".to_string()));
         assert!(claude_on.contains(&"/tmp/claude-mcp.json".to_string()));
         let xm = ("mcp_servers.ternarycode={}".to_string(), Some("developer_instructions=\"use browser\"".to_string()));
-        let codex_on = args_of(&build_command(AgentKind::Codex, "hi", SessionMode::Fresh, None, true, None, Some(&xm)));
+        let codex_on = args_of(&build_command(AgentKind::Codex, "hi", SessionArg::Fresh, true, None, Some(&xm), None));
         assert!(codex_on.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
         assert!(codex_on.contains(&"mcp_servers.ternarycode={}".to_string()));
 
@@ -3958,7 +4400,7 @@ mod tests {
         let p = Path::new("/tmp/it's/run-1.txt");
         assert_eq!(
             prompt_shell_expr(p, true, false),
-            "(Get-Content -Raw -Encoding UTF8 '/tmp/it''s/run-1.txt').TrimEnd()"
+            "(Get-Content -Raw -Encoding UTF8 ('/tmp/it''s/run-1.txt','/tmp/it''s/run-1.ps5.txt')[[int](-not ((Get-Variable PSNativeCommandArgumentPassing -ValueOnly -ErrorAction Ignore) -in 'Standard','Windows'))])"
         );
         assert_eq!(
             prompt_shell_expr(p, false, false),
@@ -3972,50 +4414,391 @@ mod tests {
         let expr = "\"$(cat '/tmp/p.txt')\"";
         // Antigravity interactive fresh + continue + auto_approve toggle.
         assert_eq!(
-            build_live_base_command(AgentKind::Antigravity, "agy", expr, "hi", SessionMode::Fresh, None, true),
+            build_live_base_command(AgentKind::Antigravity, "agy", expr, "hi", SessionArg::Fresh, true),
             "agy --dangerously-skip-permissions --prompt-interactive \"$(cat '/tmp/p.txt')\""
         );
         assert_eq!(
-            build_live_base_command(AgentKind::Antigravity, "agy", expr, "hi", SessionMode::Continue, Some("conv-42"), false),
+            build_live_base_command(AgentKind::Antigravity, "agy", expr, "hi", SessionArg::Resume("conv-42"), false),
             "agy --conversation conv-42 --prompt-interactive \"$(cat '/tmp/p.txt')\""
         );
         assert_eq!(
-            build_live_base_command(AgentKind::Antigravity, "agy", expr, "hi", SessionMode::Continue, None, true),
+            build_live_base_command(AgentKind::Antigravity, "agy", expr, "hi", SessionArg::Latest, true),
             "agy --continue --dangerously-skip-permissions --prompt-interactive \"$(cat '/tmp/p.txt')\""
         );
 
         // Claude interactive fresh + continue.
         assert_eq!(
-            build_live_base_command(AgentKind::Claude, "claude", expr, "hi", SessionMode::Fresh, None, true),
+            build_live_base_command(AgentKind::Claude, "claude", expr, "hi", SessionArg::Fresh, true),
             "claude --dangerously-skip-permissions \"$(cat '/tmp/p.txt')\""
         );
         assert_eq!(
-            build_live_base_command(AgentKind::Claude, "claude", expr, "hi", SessionMode::Continue, Some("sess-1"), false),
+            build_live_base_command(AgentKind::Claude, "claude", expr, "hi", SessionArg::Resume("sess-1"), false),
             "claude --resume sess-1 \"$(cat '/tmp/p.txt')\""
         );
 
         // Codex interactive fresh + continue.
         assert_eq!(
-            build_live_base_command(AgentKind::Codex, "codex", expr, "hi", SessionMode::Fresh, None, true),
+            build_live_base_command(AgentKind::Codex, "codex", expr, "hi", SessionArg::Fresh, true),
             "codex --dangerously-bypass-approvals-and-sandbox \"$(cat '/tmp/p.txt')\""
         );
         assert_eq!(
-            build_live_base_command(AgentKind::Codex, "codex", expr, "hi", SessionMode::Continue, None, true),
+            build_live_base_command(AgentKind::Codex, "codex", expr, "hi", SessionArg::Latest, true),
             "codex resume --dangerously-bypass-approvals-and-sandbox --last \"$(cat '/tmp/p.txt')\""
         );
 
         // OpenCode & Gemini & Custom shell.
         assert_eq!(
-            build_live_base_command(AgentKind::OpenCode, "opencode", expr, "hi", SessionMode::Continue, None, true),
+            build_live_base_command(AgentKind::OpenCode, "opencode", expr, "hi", SessionArg::Latest, true),
             "opencode --continue --prompt \"$(cat '/tmp/p.txt')\""
         );
         assert_eq!(
-            build_live_base_command(AgentKind::Gemini, "gemini", expr, "hi", SessionMode::Fresh, None, true),
+            build_live_base_command(AgentKind::Gemini, "gemini", expr, "hi", SessionArg::Fresh, true),
             "gemini --yolo -i \"$(cat '/tmp/p.txt')\""
         );
         assert_eq!(
-            build_live_base_command(AgentKind::Custom, "", expr, "  echo hello  ", SessionMode::Fresh, None, true),
+            build_live_base_command(AgentKind::Custom, "", expr, "  echo hello  ", SessionArg::Fresh, true),
             "echo hello"
         );
+    }
+
+    /// The command line Windows PowerShell 5.1 builds for one argument `arg` of a native program.
+    fn ps51_pass(arg: &str) -> String {
+        let mut quotes = 0;
+        let need = arg.chars().any(|c| {
+            if c == '"' {
+                quotes += 1;
+                false
+            } else {
+                c.is_whitespace() && quotes % 2 == 0
+            }
+        });
+        if need { format!("\"{arg}\"") } else { arg.to_string() }
+    }
+
+    /// The same for pwsh 7 in its Legacy mode: a `"` after `\` does not count, and trailing
+    /// backslashes are doubled inside the added quotes.
+    fn ps7_legacy_pass(arg: &str) -> String {
+        let (mut quotes, mut after_slash, mut need) = (0, false, false);
+        for c in arg.chars() {
+            if c == '"' && !after_slash {
+                quotes += 1;
+            } else if c.is_whitespace() && quotes % 2 == 0 {
+                need = true;
+            }
+            after_slash = c == '\\';
+        }
+        if !need {
+            return arg.to_string();
+        }
+        let trailing = arg.len() - arg.trim_end_matches('\\').len();
+        format!("\"{arg}{}\"", "\\".repeat(trailing))
+    }
+
+    /// Splits a Windows command line as a C program does (MSVC 2008+: `""` inside quotes is a `"`)
+    /// or as Go does (`agy`; the pre-2008 rule: `""` inside quotes is a `"` and ends them).
+    fn parse_cmdline(line: &str, go: bool) -> Vec<String> {
+        let chars: Vec<char> = line.chars().collect();
+        let (mut args, mut cur, mut in_arg, mut quoted) = (Vec::new(), String::new(), false, false);
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '\\' {
+                let mut n = 0;
+                while i < chars.len() && chars[i] == '\\' {
+                    n += 1;
+                    i += 1;
+                }
+                in_arg = true;
+                if i < chars.len() && chars[i] == '"' {
+                    cur.extend(std::iter::repeat_n('\\', n / 2));
+                    if n % 2 == 1 {
+                        cur.push('"');
+                        i += 1;
+                    }
+                } else {
+                    cur.extend(std::iter::repeat_n('\\', n));
+                }
+                continue;
+            }
+            if c == '"' {
+                in_arg = true;
+                if quoted && chars.get(i + 1) == Some(&'"') {
+                    cur.push('"');
+                    i += 2;
+                    if go {
+                        quoted = false;
+                    }
+                    continue;
+                }
+                quoted = !quoted;
+                i += 1;
+                continue;
+            }
+            if (c == ' ' || c == '\t') && !quoted {
+                if in_arg {
+                    args.push(std::mem::take(&mut cur));
+                    in_arg = false;
+                }
+                i += 1;
+                continue;
+            }
+            cur.push(c);
+            in_arg = true;
+            i += 1;
+        }
+        if in_arg {
+            args.push(cur);
+        }
+        args
+    }
+
+    #[test]
+    fn windows_powershell_prompts_reach_the_agent_as_one_argument() {
+        let mut prompts: Vec<String> = [
+            "Buat video \"Tutorial di Remotion\" pendek",
+            "\"a b\"",
+            "say \"hi\"",
+            "\"",
+            "x",
+            "no-space\"quote",
+            "ends with backslash\\",
+            "ends with \\\"quote\\\"",
+            "C:\\Users\\ilham\\Videos\\ \"dir with space\\\"",
+            "line one \"quoted words\" here\nback\\slash \\\"pre-escaped\\\" trailing\\\ntab\tand $env:PATH `tick` 'single' & | < > ^ % !x! ; (paren) @{}",
+            "unicode: Ñandú — “smart” 日本語 🎬 \u{a0}nbsp\u{3000}ideo",
+            "- buat video\n- upload ke \"fb\"",
+            "\"\"\"\" four quotes \"\"",
+            "trailing quote then slash \"\\",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // Deterministic fuzz over the characters that matter to the parsers.
+        let alphabet = ['a', ' ', '"', '\\', '\t', '\n', 'é', '%', '\''];
+        let mut seed: u64 = 0x5eed;
+        for _ in 0..4000 {
+            let len = 1 + (seed % 14) as usize;
+            let mut s = String::new();
+            for _ in 0..len {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s.push(alphabet[(seed >> 33) as usize % alphabet.len()]);
+            }
+            prompts.push(s);
+        }
+        for prompt in prompts {
+            let want = prompt_arg(&prompt);
+            if want.trim().is_empty() {
+                continue;
+            }
+            let arg = powershell_legacy_arg(&want);
+            for (shell, line) in [("5.1", ps51_pass(&arg)), ("7-legacy", ps7_legacy_pass(&arg))] {
+                for go in [false, true] {
+                    let got = parse_cmdline(&line, go);
+                    assert_eq!(got.len(), 1, "{shell} go={go}: {prompt:?} → {line:?} → {got:?}");
+                    let got = &got[0];
+                    // A leading space may be added (harmless to an agent), and one after a
+                    // trailing backslash; nothing else changes.
+                    let core = got.strip_prefix(' ').filter(|_| !want.starts_with(' ')).unwrap_or(got);
+                    let core = if want.ends_with('\\') { core.strip_suffix(' ').unwrap_or(core) } else { core };
+                    assert_eq!(core, want, "{shell} go={go}: {prompt:?} → {line:?}");
+                }
+            }
+        }
+        // The prompt from the bug report reaches agy unchanged (no leading space needed).
+        let arg = powershell_legacy_arg("Buat video \"Tutorial di Remotion\" pendek");
+        assert_eq!(arg, "Buat video \\\"Tutorial di Remotion\\\" pendek");
+        assert_eq!(parse_cmdline(&ps51_pass(&arg), true), ["Buat video \"Tutorial di Remotion\" pendek"]);
+        // What 0.3.32 sent: the raw prompt through 5.1 → split at the quotes.
+        let old = parse_cmdline(&ps51_pass("Buat video \"Tutorial di Remotion\" pendek"), true);
+        assert_eq!(old, ["Buat video Tutorial", "di", "Remotion pendek"]);
+        // A Markdown list is not an option to the CLI.
+        assert_eq!(prompt_arg("- fix tests\n- lint\n\n"), " - fix tests\n- lint");
+        assert_eq!(prompt_arg("fix tests  \n"), "fix tests");
+    }
+
+    #[test]
+    fn prompt_files_are_written_and_removed_together() {
+        let dir = std::env::temp_dir().join(format!("tc-prompt-files-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let raw = dir.join("run-7-1.txt");
+        write_prompt_files(&raw, "Buat video \"X di Y\"\n", true);
+        assert_eq!(std::fs::read_to_string(&raw).unwrap(), "Buat video \"X di Y\"");
+        assert_eq!(legacy_prompt_path(&raw), dir.join("run-7-1.ps5.txt"));
+        assert_eq!(std::fs::read_to_string(legacy_prompt_path(&raw)).unwrap(), "Buat video \\\"X di Y\\\"");
+        remove_prompt_files(&raw);
+        assert!(!raw.exists() && !legacy_prompt_path(&raw).exists());
+        write_prompt_files(&raw, "posix only", false);
+        assert!(raw.exists() && !legacy_prompt_path(&raw).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_agy_continue_uses_conversation_flag() {
+        let args_of = |c: &Command| -> Vec<String> { c.get_args().map(|a| a.to_string_lossy().into_owned()).collect() };
+        let a = args_of(&build_command(AgentKind::Antigravity, "- next step", SessionArg::Resume("conv-42"), true, None, None, None));
+        assert_eq!(&a[..2], ["--conversation", "conv-42"], "{a:?}");
+        assert!(!a.iter().any(|x| x == "--resume"), "{a:?}");
+        // A prompt starting with `-` gets a leading space so it is never read as a flag.
+        assert!(a.iter().any(|x| x == " - next step"), "{a:?}");
+        let c = args_of(&build_command(AgentKind::Claude, "-v please", SessionArg::Fresh, false, None, None, None));
+        assert!(c.iter().any(|x| x == " -v please"), "{c:?}");
+    }
+
+    #[test]
+    fn continue_mode_session_flags_per_agent() {
+        // Mapping from the automation's mode and saved id.
+        assert_eq!(SessionArg::of(AgentKind::Claude, SessionMode::Fresh, Some("abc"), Some("new")), SessionArg::Fresh);
+        assert_eq!(SessionArg::of(AgentKind::Claude, SessionMode::Continue, Some("abc"), Some("new")), SessionArg::Resume("abc"));
+        assert_eq!(SessionArg::of(AgentKind::Claude, SessionMode::Continue, None, Some("new")), SessionArg::New("new"));
+        assert_eq!(SessionArg::of(AgentKind::Codex, SessionMode::Continue, None, Some("new")), SessionArg::Latest);
+        assert_eq!(SessionArg::of(AgentKind::Claude, SessionMode::Continue, Some("--bad id"), None), SessionArg::Latest);
+
+        let args_of = |c: &Command| -> Vec<String> { c.get_args().map(|a| a.to_string_lossy().into_owned()).collect() };
+        let id = new_uuid().unwrap();
+        assert_eq!(id.len(), 36);
+        assert_eq!(&id[14..15], "4", "v4 uuid: {id}");
+        let c = args_of(&build_command(AgentKind::Claude, "hi", SessionArg::New(&id), false, None, None, None));
+        assert_eq!(&c[..2], ["--session-id", id.as_str()]);
+        let c = args_of(&build_command(AgentKind::Claude, "hi", SessionArg::Latest, false, None, None, None));
+        assert_eq!(c[0], "--continue");
+        let x = args_of(&build_command(AgentKind::Codex, "hi", SessionArg::Resume("s-1"), true, None, None, None));
+        assert_eq!(x, ["exec", "--dangerously-bypass-approvals-and-sandbox", "resume", "s-1", "hi"]);
+        let x = args_of(&build_command(AgentKind::Codex, "hi", SessionArg::Latest, false, None, None, None));
+        assert_eq!(x, ["exec", "resume", "--last", "hi"]);
+        let a = args_of(&build_command(AgentKind::Antigravity, "hi", SessionArg::Latest, false, None, None, None));
+        assert_eq!(a, ["--continue", "-p", "hi", "--output-format", "text"]);
+
+        // Live: Claude starts a new conversation under a chosen id instead of `--continue`.
+        let expr = "\"$(cat '/tmp/p.txt')\"";
+        assert_eq!(
+            build_live_base_command(AgentKind::Claude, "claude", expr, "hi", SessionArg::New("1234"), false),
+            "claude --session-id 1234 \"$(cat '/tmp/p.txt')\""
+        );
+        assert_eq!(
+            build_live_base_command(AgentKind::Codex, "codex", expr, "hi", SessionArg::Resume("s-9"), false),
+            "codex resume s-9 \"$(cat '/tmp/p.txt')\""
+        );
+
+        // Codex prints its session id in the header of `codex exec`.
+        let lines = vec!["--------".to_string(), "workdir: /x".into(), "session id: 0199a213-81c0-7800-8aa1-bbab2a035a53".into()];
+        assert_eq!(printed_session_id(&lines).as_deref(), Some("0199a213-81c0-7800-8aa1-bbab2a035a53"));
+        assert_eq!(printed_session_id(&["Session ID: nope nope".to_string()]), None);
+    }
+
+    #[test]
+    fn live_shell_scripts_of_several_lines_run_as_one_command() {
+        let f = Path::new("/tmp/run 1.txt");
+        assert_eq!(live_shell_line("  echo one  ", f, false, false), "echo one");
+        assert_eq!(live_shell_line("echo one\necho two", f, false, false), "eval \"$(cat '/tmp/run 1.txt')\"");
+        assert_eq!(live_shell_line("echo one\necho two", f, false, true), "eval (string collect < '/tmp/run 1.txt')");
+        assert_eq!(
+            live_shell_line("echo one\r\necho two", Path::new("C:\\tmp\\it's.txt"), true, false),
+            "Invoke-Expression (Get-Content -Raw -Encoding UTF8 'C:\\tmp\\it''s.txt')"
+        );
+        // The eval line runs the whole script in a real shell, with the last line's status.
+        let dir = std::env::temp_dir().join(format!("tc-live-sh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("script.txt");
+        std::fs::write(&file, "printf 'a'\nprintf 'b'\nexit 3").unwrap();
+        let line = live_shell_line("x\ny", &file, false, false);
+        let out = Command::new("/bin/sh").args(["-c", &line]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ab");
+        assert_eq!(out.status.code(), Some(3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn natural_language_agent_words_and_continue_needs_project_folder() {
+        let mut d = AutomationDraft::new_for(PathBuf::from("/tmp/demo"), "demo".into());
+        d.nl_input = "Every day at 9am fix TypeScript lint errors using claude".into();
+        d.apply_natural_language();
+        assert_eq!(d.agent, AgentKind::Claude, "TypeScript is not a shell script");
+        assert_eq!(d.execution_mode, ExecutionMode::LiveSession);
+
+        let mut d = AutomationDraft::new_for(PathBuf::from("/tmp/demo"), "demo".into());
+        d.nl_input = "Run a bash script to clean caches every 2 hours".into();
+        d.apply_natural_language();
+        assert_eq!(d.agent, AgentKind::Custom);
+
+        let mut d = AutomationDraft::new_for(PathBuf::from("/tmp/demo"), "demo".into());
+        d.nl_input = "Every 4 hours continue previous run and fix new lint warnings with codex".into();
+        d.apply_natural_language();
+        assert_eq!(d.agent, AgentKind::Codex);
+        assert_eq!(d.session_mode, SessionMode::Continue);
+        assert_eq!(d.workspace_mode, WorkspaceMode::ProjectDir, "a worktree is a new folder every run");
+    }
+
+    #[test]
+    fn one_shots_keep_their_time_when_edited_and_pause_when_spent() {
+        let now = now_epoch_secs();
+        let at = now + 48 * 3600 + 120;
+        let auto = Automation {
+            id: "a".into(),
+            name: "Later".into(),
+            schedule: ScheduleKind::Once { at_epoch_secs: at },
+            enabled: true,
+            ..Default::default()
+        };
+        let mut d = AutomationDraft::from_automation(&auto);
+        assert_eq!(d.build_schedule(now).unwrap(), ScheduleKind::Once { at_epoch_secs: at }, "not moved to the next HH:MM");
+        // A new time typed in is resolved as before.
+        d.time_text = "90m".into();
+        assert_eq!(d.build_schedule(now).unwrap(), ScheduleKind::Once { at_epoch_secs: now + 90 * 60 });
+
+        let mut spent = Automation {
+            schedule: ScheduleKind::Once { at_epoch_secs: now - 600 },
+            enabled: true,
+            ..Default::default()
+        };
+        spent.recompute_next(now);
+        assert_eq!(spent.next_run_at, None);
+        assert!(spent.pause_if_spent());
+        assert!(!spent.enabled);
+        assert!(!spent.pause_if_spent(), "only once");
+        // A cron that never comes round stays as it is (and is not saved again and again).
+        let mut never = Automation { schedule: ScheduleKind::Cron { expr: "0 0 31 2 *".into() }, enabled: true, ..Default::default() };
+        never.recompute_next(now);
+        assert_eq!(never.next_run_at, None);
+        assert!(!never.pause_if_spent());
+    }
+
+    #[test]
+    fn worktree_names_never_collide_with_kept_branches() {
+        let root = std::env::temp_dir().join(format!("tc-auto-wt-{}-{}", std::process::id(), now_epoch_secs()));
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .unwrap();
+            assert!(st.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&st.stderr));
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+        // A branch kept from a deleted automation of the same name and run number.
+        let name = format!("Collide {}", std::process::id());
+        let slug = profiles::sanitize_id(&name);
+        git(&["branch", &format!("tc/auto-{slug}-r1")]);
+        let pid = Arc::new(Mutex::new(None));
+        let wt = provision_worktree(&root, &name, 1, "tc/", &WorktreeSetup::default(), None, &pid)
+            .expect("worktree made")
+            .expect("git repo");
+        assert_eq!(wt.branch, format!("tc/auto-{slug}-r1-2"));
+        assert!(wt.dir.join("a.txt").is_file());
+        let _ = tc_git::worktree::remove(&wt.repo, &wt.dir, true);
+        let _ = tc_git::worktree::delete_branch(&wt.repo, &wt.branch, true);
+        // Not a repository: no worktree, no error.
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let _ = std::fs::remove_dir_all(root.join(".git"));
+        assert!(provision_worktree(&plain, &name, 1, "tc/", &WorktreeSetup::default(), None, &pid).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

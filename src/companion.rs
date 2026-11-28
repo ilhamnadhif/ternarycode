@@ -532,7 +532,7 @@ pub fn random_relay_secret() -> String {
     out
 }
 
-fn random_bytes(len: usize) -> Vec<u8> {
+pub(crate) fn random_bytes(len: usize) -> Vec<u8> {
     let mut buf = vec![0u8; len];
     #[cfg(unix)]
     {
