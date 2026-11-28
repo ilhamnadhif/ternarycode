@@ -4696,15 +4696,18 @@ mod tests {
             "Invoke-Expression (Get-Content -Raw -Encoding UTF8 'C:\\tmp\\it''s.txt')"
         );
         // The eval line runs the whole script in a real shell, with the last line's status.
-        let dir = std::env::temp_dir().join(format!("tc-live-sh-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("script.txt");
-        std::fs::write(&file, "printf 'a'\nprintf 'b'\nexit 3").unwrap();
-        let line = live_shell_line("x\ny", &file, false, false);
-        let out = Command::new("/bin/sh").args(["-c", &line]).output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "ab");
-        assert_eq!(out.status.code(), Some(3));
-        let _ = std::fs::remove_dir_all(&dir);
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("tc-live-sh-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("script.txt");
+            std::fs::write(&file, "printf 'a'\nprintf 'b'\nexit 3").unwrap();
+            let line = live_shell_line("x\ny", &file, false, false);
+            let out = Command::new("/bin/sh").args(["-c", &line]).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "ab");
+            assert_eq!(out.status.code(), Some(3));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
