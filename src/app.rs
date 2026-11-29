@@ -565,6 +565,8 @@ pub struct App {
     /// Running embedded Mobile Companion HTTP/SSE server (when Phone Pairing is enabled).
     pub companion: Option<crate::companion::CompanionHandle>,
     pub companion_last_push: Instant,
+    /// Answers to agents' questions given on the phone, being typed in (`prompt_answer`).
+    pub answer_jobs: HashMap<PaneId, crate::prompt_answer::AnswerJob>,
     /// Active add/edit form draft in the Profiles & Accounts view.
     pub profile_draft: Option<crate::ade::ProfileDraft>,
     /// Last workspace view (`Focus` or `Grid`) before opening Profiles / Monitor / Pairing.
@@ -898,6 +900,7 @@ impl App {
             was_pointer_down: false,
             companion: None,
             companion_last_push: Instant::now(),
+            answer_jobs: HashMap::new(),
             profile_draft: None,
             prev_view: View::Focus,
             logs_filter: String::new(),
@@ -5082,6 +5085,7 @@ impl App {
         self.history_follow();
         self.update_attention();
         self.ade_tick(ctx);
+        self.answer_jobs_tick(ctx);
         self.automations_tick(ctx);
         self.take_run_snapshots();
         self.lsp_tick(ctx);

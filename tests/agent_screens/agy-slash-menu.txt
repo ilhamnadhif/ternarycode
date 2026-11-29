@@ -1,0 +1,37 @@
+dev@macbook proj-agy % agy
+
+      ▄▀▀▄
+     ▀▀▀▀▀▀
+    ▀▀▀▀▀▀▀▀
+   ▄▀▀    ▀▀▄
+  ▄▀▀      ▀▀▄
+
+  Antigravity CLI 1.5.20
+  user@example.com (Google AI Pro)
+  Gemini 4 Neon (XHigh)
+  /Users/dev/projects/demo/proj-
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> /new
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> /clear (new)                                 Clear conversation and start a new one
+  /open-code-review:open-code-review           Review workspace changes, PRs, commits, or branch comparisons with OCR's na...
+  /open-code-review:open-code-review-delegate  Review workspace changes, PRs, commits, or branch comparisons with the host...
+
+  ↑/↓ Navigate · enter Select · tab Complete
+esc to cancel                                                                                     auto · Gemini 4 Neon · xhigh
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

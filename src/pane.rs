@@ -449,6 +449,13 @@ impl Pane {
         pane
     }
 
+    /// The whole screen's text and its width in columns (to read an agent's question from it).
+    pub fn screen_and_cols(&self) -> (String, usize) {
+        use tc_term::alacritty_terminal::grid::Dimensions;
+        let cols = self.shared.term.lock().columns();
+        (self.screen_tail(usize::MAX), cols)
+    }
+
     /// Plain-text snapshot of the last `max_lines` visible lines of this terminal (trimmed), used
     /// for rate-limit detection, failover handoff context, and Mobile Companion live streaming.
     pub fn screen_tail(&self, max_lines: usize) -> String {

@@ -1,0 +1,35 @@
+
+ ▐▛███▛█   Claude Code v2.1.332
+▝▜██████▀  Opus 5.5 with xhigh effort · Claude Ultra
+ ▝▝   ▝▝   /…/Users/dev/projects/demo/proj-claude
+
+
+❯ Use the AskUserQuestion tool now (no other tools) to ask me two questions at once. Question 1, header Color: Which color do
+  you like? single choice with options Red, Green, Blue (each with a short description). Question 2, header Toppings: Which
+  toppings? multiSelect true with options Cheese, Ham, Olives.
+
+
+
+
+
+
+
+
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+←  ☒ Color  ☐ Toppings  ✔ Submit  →
+
+Which toppings do you want?
+
+❯ 1. [ ] Cheese
+         Melty, savory cheese.
+  2. [ ] Ham
+         Thin slices of salty ham.
+  3. [ ] Olives
+         Briny sliced olives.
+  4. [ ] Type something
+     Submit
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  5. Chat about this
+
+Enter to select · Tab/Arrow keys to navigate · Esc to cancel

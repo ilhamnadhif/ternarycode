@@ -40,7 +40,7 @@ Tanpa Electron dan tanpa server perantara: terbuka ~0,2 detik, CPU 0% saat diam,
 - **Akun tanpa repot logout.** Beberapa akun Claude Code dan Codex dengan login terpisah, pemakaian 5 jam dan mingguan asli dari server, dan failover 1-klik (atau otomatis) yang melanjutkan percakapan yang sama di akun berikutnya.
 - **Browser yang bisa dikendalikan agent** — WebKit, WebView2, atau WebKitGTK — sementara Anda menonton, plus PDF, Word, PowerPoint, Excel, CSV, dan gambar di tempat.
 - **Review lalu kirim.** Diff per run, per branch, atau per commit, pesan commit ditulis dari tugas agent, dan Commit & Push / pull request dengan satu tombol. Worktree memberi tiap agent branch sendiri.
-- **Ponsel Anda** mengikuti agent lewat Wi-Fi: output live, Approve/Reject, instruksi lanjutan, dan pindah akun.
+- **Ponsel Anda** mengikuti agent lewat Wi-Fi: output live, setiap pertanyaan agent sebagai kartu dengan tombol, instruksi lanjutan, dan pindah akun.
 
 ## Instalasi
 
@@ -110,7 +110,7 @@ TernaryCode memperbarui dirinya sendiri (`.deb`, `.rpm`, dan `.zip` portabel lew
 
 ### Ponsel
 
-Nyalakan **Settings → Phone**, pindai kode QR, dan ikuti setiap agent dari ponsel di Wi-Fi yang sama (atau tunnel Anda sendiri): output live, Approve / Reject, instruksi lanjutan, dan pindah akun. Setiap ponsel mendapat token sendiri yang bisa dicabut.
+Nyalakan **Settings → Phone**, pindai kode QR, dan ikuti setiap agent dari ponsel di Wi-Fi yang sama (atau tunnel Anda sendiri): output live, instruksi lanjutan, dan pindah akun. Apa pun yang ditanyakan Claude Code, Codex, atau Antigravity CLI di terminalnya muncul di ponsel sebagai kartu dengan tombol: perintah atau edit untuk diizinkan (sekali, selalu, atau tidak dengan catatan untuk agent), pertanyaan pilihan (satu, beberapa, atau jawaban sendiri), plan untuk disetujui atau diubah, folder untuk dipercaya, dan menu seperti `/model`. TernaryCode membaca pertanyaan dari layar agent dan mengetikkan tombol untuk jawaban Anda, serta menolak jawaban untuk pertanyaan yang sudah berubah. Setiap ponsel mendapat token sendiri yang bisa dicabut.
 
 ## Shortcut keyboard
 

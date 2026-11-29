@@ -1,0 +1,37 @@
+
+      ▄▀▀▄
+     ▀▀▀▀▀▀
+    ▀▀▀▀▀▀▀▀
+   ▄▀▀    ▀▀▄
+  ▄▀▀      ▀▀▄
+
+  Antigravity CLI 1.5.20
+  user@example.com (Google AI Pro)
+  Gemini 4 Neon (XHigh)
+  /Users/dev/projects/demo/proj-
+
+────────────────────────────────────────────────────────────
+> Run this exact shell command using your command tool: curl -sI https://example.com
+⣯  Generating...
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                                                             accept-edits · Gemini 4 Neon · xhigh
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

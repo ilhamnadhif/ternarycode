@@ -40,7 +40,7 @@ No Electron, no cloud middleman: it launches in ~0.2 s, idles at 0% CPU, and kee
 - **Accounts without the logout dance.** Several Claude Code and Codex accounts with isolated logins, real server-reported 5-hour and weekly usage, and one-click (or automatic) failover that resumes the same conversation on the next account.
 - **A browser your agents can drive** — WebKit, WebView2 or WebKitGTK — while you watch, plus PDF, Word, PowerPoint, Excel, CSV and images in place.
 - **Review and ship.** Diffs per run, branch or commit, a commit message written from the agent's task, and Commit & Push / pull request in one button. Worktrees give each agent its own branch.
-- **Your phone** follows the agents over your Wi-Fi: live output, Approve/Reject, follow-ups, account switches.
+- **Your phone** follows the agents over your Wi-Fi: live output, every question an agent asks as a card with buttons, follow-ups, account switches.
 
 ## Install
 
@@ -112,7 +112,7 @@ TernaryCode updates itself (the `.deb`, `.rpm`, and portable `.zip` through a ne
 
 ### Phone
 
-Turn on **Settings → Phone**, scan the QR code, and follow every agent from your phone on the same Wi-Fi (or your own tunnel): live output, Approve / Reject, follow-ups and account switches. Each phone gets its own revocable token.
+Turn on **Settings → Phone**, scan the QR code, and follow every agent from your phone on the same Wi-Fi (or your own tunnel): live output, follow-ups and account switches. Whatever Claude Code, Codex or Antigravity CLI asks on its terminal shows on the phone as a card with buttons: a command or an edit to allow (once, always, or no with a note for the agent), a question with choices (one, several, or your own words), a plan to approve or change, a folder to trust, a menu such as `/model`. TernaryCode reads the question from the agent's screen and types the keys for your answer, and refuses an answer to a question that changed in the meantime. Each phone gets its own revocable token.
 
 ## Keyboard shortcuts
 

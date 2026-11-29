@@ -1,0 +1,38 @@
+● Ran (curl -sI https://example.com) (ctrl+o to expand)
+
+────────────────────────────────────────────────────────────
+> Use your ask_question tool now to ask me: Which color do you like? with options Red, Green, Blue.
+
+▸ Thought for 3s, 194 tokens
+  Request explicitly specifies querying color preferences with designated options. Formulating the structured prompt param...
+
+? Which color do you like?
+> Green
+
+  Got it — you chose Green.
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Switch Model
+
+  Search:
+          ────────────────────
+
+> Gemini 4 Neon         (current)
+  Gemini 4 Carbon
+  Gemini 4 Argon
+  Gemini 4 Hydrogen
+  Orchestrator
+  Gemini 3.8 Flash
+  Claude Opus 5.5
+  Claude Sonnet 5.5
+  GPT-OSS 120B (Medium)
+
+  Effort  ◂      ●━━━━━━━━━━●━━━━━━━━━━●━━━━━━━━━━◉      ▸
+                low      medium      high       xhigh
+            Extra-deep reasoning for demanding problems — slower than high
+
+Keyboard: ↑/↓ Navigate  ←/→ Effort  enter Select  esc Go Back
+
+                                                                                          accept-edits · Gemini 4 Neon · xhigh

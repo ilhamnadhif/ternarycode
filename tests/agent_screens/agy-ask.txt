@@ -1,0 +1,35 @@
+    ▀▀▀▀▀▀▀▀
+   ▄▀▀    ▀▀▄
+  ▄▀▀      ▀▀▄
+
+  Antigravity CLI 1.5.20
+  user@example.com (Google AI Pro)
+  Gemini 4 Neon (XHigh)
+  /Users/dev/projects/demo/proj-
+
+────────────────────────────────────────────────────────────
+> Run this exact shell command using your command tool: curl -sI https://example.com
+
+○ Thought for 5.1s (Request explicitly mandates a direct shell execution targeting an external address. System guidelines...)
+● Ran (curl -sI https://example.com) (ctrl+o to expand)
+
+────────────────────────────────────────────────────────────
+> Use your ask_question tool now to ask me: Which color do you like? with options Red, Green, Blue.
+
+▸ Thought for 3s, 194 tokens
+  Request explicitly specifies querying color preferences with designated options. Formulating the structured prompt param...
+
+? Which color do you like?
+
+Question
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+Question 1/1: Which color do you like?
+
+> 1. Red
+  2. Green
+  3. Blue
+  4. Write-in...
+
+  ↑/↓ Navigate · enter Select · esc Skip
+esc to cancel                                                                             accept-edits · Gemini 4 Neon · xhigh

@@ -239,6 +239,8 @@ impl App {
                     });
                 Some(got == Some(want.trim())).filter(|ok| *ok)
             }
+            // `wait-file <path>`: waits until a file exists (a helper script's result).
+            "wait-file" => Some(std::path::Path::new(arg.trim()).exists()).filter(|ok| *ok),
             // `wait-automation-run <name>|<index>|<status>`: like `wait-automation`, for the run at
             // <index> in the history (0 = latest).
             "wait-automation-run" => {
@@ -585,6 +587,21 @@ impl App {
         match cmd {
             "key" => devtest::key(arg),
             "keys" => devtest::type_text(&devtest::unescape(arg)),
+            // `dump-screen <path>`: writes the current pane's screen text (as the companion sends it).
+            "dump-screen" => {
+                let text = self.current_screen();
+                if let Err(e) = std::fs::write(crate::app::absolute(arg.trim()), text) {
+                    self.devtest.check(false, &format!("dump-screen {arg}: {e}"));
+                }
+            }
+            // `pane-input <text>`: writes bytes straight to the current pane's program (`\e`,
+            // `\r`, `\n`, `\t`), as the companion's raw input does.
+            "pane-input" => {
+                let bytes = devtest::unescape(arg).into_bytes();
+                if let Some(p) = self.current_pane().and_then(|id| self.panes.get_mut(&id)) {
+                    p.input(bytes);
+                }
+            }
             // `mouse down|drag|up <widget>[@fx,fy]`: one event at a point of a widget (fractions
             // of its size; the centre by default). A drag is several steps a frame apart.
             "mouse" => {
@@ -830,7 +847,7 @@ impl App {
                 let want = devtest::unescape(content);
                 self.devtest.check(!disk.contains(&want), &format!("expect-not-file {path} lacks {want:?}"));
             }
-            "wait-screen" | "wait-status" | "wait-agent" | "wait-queue" | "wait-automation" | "wait-automation-run" | "wait-automation-live-pane" | "wait-relay" | "wait-editor" | "wait-conflict" | "wait-browser"
+            "wait-screen" | "wait-status" | "wait-agent" | "wait-queue" | "wait-automation" | "wait-automation-run" | "wait-file" | "wait-automation-live-pane" | "wait-relay" | "wait-editor" | "wait-conflict" | "wait-browser"
             | "wait-review" | "wait-snapshot" | "wait-tree" | "wait-git" | "wait-open" | "wait-tabs" | "wait-pages" | "wait-page" | "wait-page-count" | "wait-panel" | "wait-popups" | "wait-popup" | "wait-popup-title" | "wait-dialog" | "wait-download" | "wait-page-find" | "wait-inspector" | "wait-find" | "wait-caret"
             | "wait-active" | "wait-diag" | "wait-completion" | "wait-hover" | "wait-signature" | "wait-rename" | "wait-locations"
             | "wait-lsp" | "wait-doc" | "wait-toast" | "wait-shown" | "wait-hidden" | "wait-project" | "wait-page-focus" | "wait-web" => {

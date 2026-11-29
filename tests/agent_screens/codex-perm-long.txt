@@ -1,0 +1,38 @@
+
+  >_ OpenAI Codex (v0.172.0)
+     /Users/dev/projects/…/demo/proj-codex
+
+
+› Create the file /Users/dev-nonexistent/very/long/directory/name/for/testing/wrapping/behaviour/in/codex/approval/prompts/
+  x.py containing print(1) using a python3 -c one-liner that makes the parent directories; it is outside the workspace so
+  request approval.
+
+
+• I’ll use the requested Python one-liner to create the directory tree and file. Since the destination is outside the writable
+  workspace, I’ll request the required filesystem approval.
+
+• Running python3 -c 'from pathlib import Path; p=Path("/Users/dev-nonexistent/very/long/directory/name/for/testing/wrapping/…
+    + Show details
+
+
+
+
+
+  Would you like to run the following command?
+
+  Environment: local
+
+  Reason: May I create the requested file and its parent directories outside the workspace?
+
+  $ python3 -c 'from pathlib import Path;
+  p=Path("/Users/dev-nonexistent/very/long/directory/name/for/testing/wrapping/behaviour/in/codex/approval/prompts/x.py");
+  p.parent.mkdir(parents=True, exist_ok=True); p.write_text("print(1)\n")'
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with `python3 -c "from pathlib import Path; p=Path(\"/Users/dev-
+     nonexistent/very/long/directory/name/for/testing/wrapping/behaviour/in/codex/approval/prompts/x.py\");
+     p.parent.mkdir(parents=True, exist_ok=True); p.write_text(\"print(1)\\n\")"` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel

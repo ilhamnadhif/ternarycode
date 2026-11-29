@@ -48,6 +48,8 @@ pub enum CompanionCmd {
     SendInput { pane: PaneId, text: String, enter: bool },
     QuickAction { pane: PaneId, kind: QuickRemoteAction },
     SwitchProfile { pane: PaneId, profile_id: String },
+    /// An answer to the question on the pane's screen (`agent_prompt`).
+    Answer { pane: PaneId, prompt_id: String, form_id: Option<String>, option: Option<usize>, text: Option<String>, checked: Option<Vec<usize>>, cancel: bool },
     ResumeSession { project: ProjectId, agent: AgentKind, session_id: String, profile_id: Option<String> },
     SpawnAgent { project: ProjectId, agent: Option<AgentKind>, profile_id: Option<String> },
     ClosePane { pane: PaneId },
@@ -121,6 +123,15 @@ pub struct CompanionPane {
     pub rate_limit: Option<CompanionRateLimit>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub remote_opened: bool,
+    /// The agent (`claude`, `codex`, `antigravity`), when it is one the phone wraps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// What the agent asks now, read from its screen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<crate::agent_prompt::AgentPrompt>,
+    /// What it is doing (working, mode, model).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<crate::agent_prompt::AgentActivity>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -709,6 +720,26 @@ struct InputReq {
 }
 
 #[derive(Deserialize)]
+struct AnswerReq {
+    prompt_id: String,
+    #[serde(default)]
+    option: Option<usize>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    checked: Option<Vec<usize>>,
+    #[serde(default)]
+    cancel: bool,
+}
+
+/// The id and form id of the question pane `pane` shows in the last published snapshot.
+fn published_prompt_id(snapshot: &str, pane: PaneId) -> Option<(String, Option<String>)> {
+    let v: serde_json::Value = serde_json::from_str(snapshot).ok()?;
+    let prompt = &v["panes"].as_array()?.iter().find(|p| p["id"].as_u64() == Some(pane))?["prompt"];
+    Some((prompt["id"].as_str()?.to_string(), prompt["form_id"].as_str().map(str::to_string)))
+}
+
+#[derive(Deserialize)]
 struct SwitchProfileReq {
     profile_id: String,
 }
@@ -1133,6 +1164,36 @@ pub(crate) async fn dispatch_http_request(
             state.ctx.request_repaint();
             json(200, r#"{"ok":true}"#.into())
         }
+        ("POST", p) if p.strip_prefix("/api/pane/").and_then(|s| s.strip_suffix("/answer")).is_some() => {
+            let id_str = p.strip_prefix("/api/pane/").and_then(|s| s.strip_suffix("/answer")).unwrap_or("");
+            let Ok(pane) = id_str.parse::<PaneId>() else {
+                return json(400, r#"{"error":"bad pane id"}"#.into());
+            };
+            let Ok(req) = serde_json::from_slice::<AnswerReq>(body) else {
+                return json(400, r#"{"error":"invalid JSON"}"#.into());
+            };
+            if req.option.is_none() && req.checked.is_none() && !req.cancel {
+                return json(400, r#"{"error":"no answer"}"#.into());
+            }
+            // Checked against what the phone was shown: an answer to a question no longer
+            // asked is refused (the screen changed since).
+            let form_id = match published_prompt_id(&state.snapshot.read(), pane) {
+                None => return json(409, r#"{"error":"nothing is asked now"}"#.into()),
+                Some((id, _)) if id != req.prompt_id => return json(409, r#"{"error":"the question changed"}"#.into()),
+                Some((_, form)) => form,
+            };
+            let _ = state.tx.send(AppMsg::Companion(CompanionCmd::Answer {
+                pane,
+                prompt_id: req.prompt_id,
+                form_id,
+                option: req.option,
+                text: req.text,
+                checked: req.checked,
+                cancel: req.cancel,
+            }));
+            state.ctx.request_repaint();
+            json(200, r#"{"ok":true}"#.into())
+        }
         ("POST", p) if p.strip_prefix("/api/pane/").and_then(|s| s.strip_suffix("/switch-profile")).is_some() => {
             let id_str = p.strip_prefix("/api/pane/").and_then(|s| s.strip_suffix("/switch-profile")).unwrap_or("");
             let Ok(pane) = id_str.parse::<PaneId>() else {
@@ -1527,6 +1588,85 @@ mod tests {
         assert!(saw_sync, "connecting while dirty must trigger SyncSnapshot");
         let first_frame = sse_thread.join().unwrap();
         assert!(first_frame.contains("fresh-on-connect"), "{first_frame}");
+    }
+
+    #[test]
+    fn answer_route_checks_the_published_question() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = CompanionHandle::start(rt.handle(), 0, &[], None, tx, egui::Context::default()).unwrap();
+        let port = handle.port;
+        let screen = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/agent_screens/claude-perm-bash.txt")).unwrap();
+        let asked = crate::agent_prompt::parse(Some(AgentKind::Claude), &screen, 126).unwrap();
+        let pane = |id: PaneId, prompt: Option<crate::agent_prompt::AgentPrompt>| CompanionPane {
+            id,
+            project_id: 1,
+            parent_project_id: None,
+            project_name: "demo".into(),
+            label: "Claude Code".into(),
+            task: None,
+            branch: None,
+            provider: None,
+            profile: None,
+            supports_profiles: false,
+            status: "needs_input".into(),
+            status_label: "Needs input".into(),
+            message: None,
+            output: String::new(),
+            rate_limit: None,
+            remote_opened: false,
+            agent: Some("claude".into()),
+            prompt,
+            activity: None,
+        };
+        handle.publish(&CompanionSnapshot { panes: vec![pane(1, Some(asked.clone())), pane(2, None)], ..Default::default() });
+        let body = format!(r#"{{"token":"{}","device_name":"Phone"}}"#, handle.pair_token());
+        let paired = http_req(port, &format!("POST /api/pair HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
+        let parsed: serde_json::Value = serde_json::from_str(paired.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let token = parsed["device_token"].as_str().unwrap().to_string();
+        let post = |pane: &str, body: &str| {
+            http_req(
+                port,
+                &format!("POST /api/pane/{pane}/answer HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}", body.len()),
+            )
+        };
+        let id = &asked.id;
+
+        // Wrong requests.
+        assert!(post("1", "{nope").starts_with("HTTP/1.1 400"));
+        assert!(post("x", &format!(r#"{{"prompt_id":"{id}","option":0}}"#)).starts_with("HTTP/1.1 400"));
+        let empty = post("1", &format!(r#"{{"prompt_id":"{id}"}}"#));
+        assert!(empty.starts_with("HTTP/1.1 400") && empty.contains("no answer"), "{empty}");
+        // Nothing asked on pane 2, another question on pane 1: refused, nothing sent on.
+        let none = post("2", &format!(r#"{{"prompt_id":"{id}","option":0}}"#));
+        assert!(none.starts_with("HTTP/1.1 409") && none.contains("nothing is asked"), "{none}");
+        let stale = post("1", r#"{"prompt_id":"0000","option":0}"#);
+        assert!(stale.starts_with("HTTP/1.1 409") && stale.contains("changed"), "{stale}");
+        assert!(rx.try_iter().all(|m| !matches!(m, AppMsg::Companion(CompanionCmd::Answer { .. }))));
+
+        // The question shown: sent on with its form id for the UI thread's own check.
+        let ok = post("1", &format!(r#"{{"prompt_id":"{id}","option":3,"text":"use npm"}}"#));
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        let ticked = post("1", &format!(r#"{{"prompt_id":"{id}","checked":[0,2]}}"#));
+        assert!(ticked.starts_with("HTTP/1.1 200"), "{ticked}");
+        let esc = post("1", &format!(r#"{{"prompt_id":"{id}","cancel":true}}"#));
+        assert!(esc.starts_with("HTTP/1.1 200"), "{esc}");
+        let sent: Vec<_> = rx
+            .try_iter()
+            .filter_map(|m| match m {
+                AppMsg::Companion(CompanionCmd::Answer { pane, prompt_id, form_id, option, text, checked, cancel }) => Some((pane, prompt_id, form_id, option, text, checked, cancel)),
+                _ => None,
+            })
+            .collect();
+        let form = Some(asked.form_id.clone());
+        assert_eq!(
+            sent,
+            vec![
+                (1, id.clone(), form.clone(), Some(3), Some("use npm".to_string()), None, false),
+                (1, id.clone(), form.clone(), None, None, Some(vec![0, 2]), false),
+                (1, id.clone(), form, None, None, None, true),
+            ]
+        );
     }
 
     #[test]

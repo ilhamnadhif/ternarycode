@@ -1519,6 +1519,23 @@ impl App {
                     self.dismiss_pane_rate_limit(pane, Instant::now());
                     return;
                 }
+                // Approve and Reject on a question the screen shows pick its Yes or No line:
+                // Enter takes whichever line the cursor is on (Claude Code's trust question
+                // starts on "No, exit").
+                if matches!(kind, QuickRemoteAction::Approve | QuickRemoteAction::Reject)
+                    && let Some(q) = self.pane_prompt(pane)
+                {
+                    let option = if kind == QuickRemoteAction::Approve {
+                        crate::agent_prompt::approve_option(&q)
+                    } else {
+                        crate::agent_prompt::reject_option(&q)
+                    };
+                    let cancel = option.is_none() && kind == QuickRemoteAction::Reject;
+                    if (option.is_some() || cancel) && self.start_answer(ctx, pane, None, option, None, None, cancel).is_ok() {
+                        self.push_companion_now();
+                        return;
+                    }
+                }
                 self.wake(ctx, pane);
                 if let Some(p) = self.panes.get_mut(&pane) {
                     let now = Instant::now();
@@ -1535,6 +1552,12 @@ impl App {
                         }
                         QuickRemoteAction::DismissLimit => unreachable!(),
                     }
+                }
+                self.push_companion_now();
+            }
+            CompanionCmd::Answer { pane, prompt_id, form_id, option, text, checked, cancel } => {
+                if let Err(e) = self.start_answer(ctx, pane, Some((&prompt_id, form_id.as_deref())), option, text.as_deref(), checked.as_deref(), cancel) {
+                    self.push_agent_log(LogLevel::Warn, None, Some(pane), None, format!("Phone answer not sent: {e}"));
                 }
                 self.push_companion_now();
             }
@@ -1696,6 +1719,21 @@ impl App {
                     .or(p.last_agent)
                     .or_else(|| p.preset.as_deref().and_then(AgentKind::from_slug));
                 let supports_profiles = pane_agent.is_some_and(profiles::supports_profile);
+                // The agents the phone wraps: what they ask and what they are doing.
+                let wrapped = pane_agent.filter(|a| matches!(a, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity));
+                let (prompt, activity) = if wrapped.is_some() || p.tracker.status == Status::NeedsInput {
+                    let (screen, cols) = p.screen_and_cols();
+                    let prompt = crate::agent_prompt::parse(wrapped, &screen, cols).map(|mut q| {
+                        q.title = profiles::redact_secrets(&q.title, &secrets);
+                        q.detail = q.detail.map(|d| profiles::redact_secrets(&d, &secrets));
+                        q.notes = q.notes.into_iter().map(|n| profiles::redact_secrets(&n, &secrets)).collect();
+                        q
+                    });
+                    let activity = wrapped.map(|a| crate::agent_prompt::activity(Some(a), &screen));
+                    (prompt, activity)
+                } else {
+                    (None, None)
+                };
                 let task = p
                     .title
                     .clone()
@@ -1719,6 +1757,9 @@ impl App {
                     output,
                     rate_limit,
                     remote_opened: p.remote_opened,
+                    agent: wrapped.map(|a| a.slug().to_string()),
+                    prompt,
+                    activity,
                 }
             })
             .collect();

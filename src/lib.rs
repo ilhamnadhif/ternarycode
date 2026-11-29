@@ -3,6 +3,7 @@
 
 pub mod actions;
 pub mod ade;
+pub mod agent_prompt;
 pub mod app;
 pub mod automations;
 pub mod browser;
@@ -56,6 +57,7 @@ pub mod paths;
 pub mod platform;
 pub mod profiles;
 pub mod project;
+pub mod prompt_answer;
 pub mod qr;
 pub mod ship;
 pub mod ui;

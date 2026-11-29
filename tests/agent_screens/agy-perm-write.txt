@@ -1,0 +1,37 @@
+dev@macbook proj-agy % agy
+
+      ▄▀▀▄
+     ▀▀▀▀▀▀
+    ▀▀▀▀▀▀▀▀
+   ▄▀▀    ▀▀▄
+  ▄▀▀      ▀▀▄
+
+  Antigravity CLI 1.5.20
+  user@example.com (Google AI Pro)
+  Gemini 4 Neon (XHigh)
+  /Users/dev/projects/demo/proj-
+
+────────────────────────────────────────────────────────────
+> Create a file named hello.py containing exactly: print('hi')
+
+○ Thought for 6.0s (Request specifies creating `hello.py` containing literally `print('hi')`. Ambiguity surrounds the pre...)
+● Edited 1 file (hello.py) (ctrl+o to expand)
+
+  Created hello.py containing:
+
+    print('hi')
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                                                                   auto · Gemini 4 Neon · xhigh
+
+
+
+
+
+
+
+
+
+

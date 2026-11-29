@@ -1,0 +1,35 @@
+     │                                                                                                                     │
+     │ Context                                                                                                             │
+     │                                                                                                                     │
+     │ Add a small script, greet.py, that prints a greeting. When asked which name to use (Ana or Budi), the user chose a  │
+     │ different one: Citra.                                                                                               │
+     │                                                                                                                     │
+     │ The project root holds only hello.py (print('hi')) and notes.txt. There are no helpers to reuse, and greet.py will  │
+     │ follow the same one-line style as hello.py.                                                                         │
+     │                                                                                                                     │
+     │ Change                                                                                                              │
+     │                                                                                                                     │
+     │ Create greet.py in the project root with:                                                                           │
+     │                                                                                                                     │
+     │ print('Hello Citra')                                                                                                │
+     │                                                                                                                     │
+     │ No other files change. hello.py and notes.txt stay as they are.                                                     │
+     │                                                                                                                     │
+     │ Verification                                                                                                        │
+     │                                                                                                                     │
+     │ Run python3 greet.py and check that the output is exactly Hello Citra.                                              │
+     ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Select model
+  Your pick is the default for new sessions. For other models, use --model.
+
+    1.  Default (recommended)  Opus 5.5 · Best for everyday, complex tasks
+  ❯ 2.  Opus 5.5 ✔             For complex work and everyday tasks
+    3.  Fable 5.2              For your toughest challenges
+    4.  Sonnet 5.5             Most efficient for simpler tasks
+    5.  Haiku 5.5              Fastest for quick answers
+    ▸   More models
+
+  ◉ xHigh effort ←/→ to adjust
+
+  s to use this session only · Enter to save · Esc to cancel

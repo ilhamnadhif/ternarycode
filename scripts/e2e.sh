@@ -945,5 +945,35 @@ PY
     kill "$B_SRV_PID" 2>/dev/null || true
 fi
 
+# 12. The phone's wrapper of agents' questions, with REAL agents (opt-in: uses their sign-ins):
+#     scripts/e2e.sh agent-prompts-claude | agent-prompts-codex | agent-prompts-antigravity
+#     The companion API is driven as the phone does (scripts/e2e_agent_prompts.py): the agent
+#     is started in a fresh folder, then trust, permissions (yes; no with a note), questions (one,
+#     several ticked, typed in, review), Claude Code's plan (change it, then approve) and a stale
+#     answer are answered through `/api/pane/<id>/answer`, and each answer's effect is checked.
+for AGP in claude codex antigravity; do
+    case "$AGP" in claude) BINP=claude; START="claude --permission-mode default";; codex) BINP=codex; START="codex -a on-request -s workspace-write";; *) BINP=agy; START="agy --mode accept-edits";; esac
+    if [ "$ONLY" = "agent-prompts-$AGP" ] && command -v "$BINP" >/dev/null 2>&1; then
+        AP_REPO="$WORK/prompts-$AGP"
+        mkdir -p "$AP_REPO"
+        (cd "$AP_REPO" && git init -q -b main && printf 'hi\n' > notes.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm init)
+        AP_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+        mkdir -p "$WORK/data-agent-prompts-$AGP"
+        printf '{"companion":{"port":%s}}\n' "$AP_PORT" > "$WORK/data-agent-prompts-$AGP/settings.json"
+        AP_INFO="$WORK/prompts-$AGP.json"
+        # The agents' own homes: real sign-ins.
+        SAVED_AGENT_HOME="$TERNARYCODE_AGENT_HOME"; unset TERNARYCODE_AGENT_HOME
+        TERNARYCODE_DEV_WAIT=1500 run "agent-prompts-$AGP" 1700 "sleep 1000;; action add-project $AP_REPO;; sleep 1500;; pane-input $START\\r;; sleep 500;; action toggle-companion;; sleep 1200;; expect-companion-url $AP_INFO;; spawn python3 $ROOT/scripts/e2e_agent_prompts.py $AP_INFO $AGP $AP_REPO;; wait-file $AP_INFO.$AGP.result;; sleep 500;; quit"
+        export TERNARYCODE_AGENT_HOME="$SAVED_AGENT_HOME"
+        grep -E '^(PASS|FAIL)' "$AP_INFO.$AGP.result" 2>/dev/null | sed 's/^/        /'
+        if [ -f "$AP_INFO.$AGP.result" ]; then
+            AP_OK=$(grep -c '^PASS' "$AP_INFO.$AGP.result"); AP_BAD=$(grep -c '^FAIL' "$AP_INFO.$AGP.result")
+        else
+            AP_OK=0; AP_BAD=1
+        fi
+        PASS=$((PASS + AP_OK)); FAIL=$((FAIL + AP_BAD))
+    fi
+done
+
 echo "---- $PASS passed, $FAIL failed (logs: $WORK)"
 [ "$FAIL" -eq 0 ]
