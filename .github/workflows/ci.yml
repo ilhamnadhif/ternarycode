@@ -70,7 +70,7 @@ jobs:
       - name: Build the page helper (Ubuntu 22.04, WebKitGTK 4.1)
         run: |
           docker run --rm -e HOME=/tmp/home -v "$PWD:/src" -w /src ubuntu:22.04 bash -ec '
-              apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl build-essential pkg-config libwebkit2gtk-4.1-dev >/dev/null
+              scripts/ci-container-apt.sh --no-install-recommends ca-certificates curl build-essential pkg-config libwebkit2gtk-4.1-dev
               curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable >/dev/null
               . "$HOME/.cargo/env"
               CARGO_TARGET_DIR=target/web cargo build --release --locked -p tc-web
@@ -86,12 +86,12 @@ jobs:
           check='ternarycode --version && test -x /usr/bin/ternarycode-hook && test -x /usr/lib/ternarycode/ternarycode-web && for b in ternarycode ternarycode-hook; do if ldd /usr/bin/$b | grep "not found"; then exit 1; fi; done'
           # With WebKitGTK (the package recommends it), the page helper starts.
           echo "== ubuntu:24.04 with WebKitGTK"
-          docker run --rm -v "$PWD:/pkg:ro" ubuntu:24.04 bash -ec \
-            "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /pkg/$deb >/dev/null && /usr/lib/ternarycode/ternarycode-web --check"
+          docker run --rm -v "$PWD:/pkg:ro" -v "$GITHUB_WORKSPACE/scripts:/ci:ro" ubuntu:24.04 bash -ec \
+            "/ci/ci-container-apt.sh /pkg/$deb && /usr/lib/ternarycode/ternarycode-web --check"
           for image in ubuntu:22.04 ubuntu:24.04 debian:12; do
             echo "== $image"
-            docker run --rm -v "$PWD:/pkg:ro" "$image" bash -ec \
-              "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends /pkg/$deb >/dev/null && $check"
+            docker run --rm -v "$PWD:/pkg:ro" -v "$GITHUB_WORKSPACE/scripts:/ci:ro" "$image" bash -ec \
+              "/ci/ci-container-apt.sh --no-install-recommends /pkg/$deb && $check"
           done
           for image in fedora:41 rockylinux:8; do
             echo "== $image"
