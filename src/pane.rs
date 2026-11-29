@@ -197,6 +197,9 @@ pub struct Server {
 pub const SERVER_MISSES: u8 = 3;
 /// How often listed servers are probed.
 pub const SERVER_PROBE_EVERY: Duration = Duration::from_secs(5);
+/// How long after a conversation's first prompt its agent's name for it is read (Claude Code
+/// and Codex make one in a few seconds).
+pub const TITLE_AFTER_PROMPT: Duration = Duration::from_secs(6);
 
 /// What a probe of `port` found, in a pane's `servers`; whether what is shown changed.
 fn probed(servers: &mut Vec<Server>, port: u16, answers: bool) -> bool {
@@ -272,6 +275,15 @@ pub struct Pane {
     /// only.
     pub task: Option<String>,
     pub last_words: Option<String>,
+    /// What the conversation here is called: the name the agent gives it (its own list of
+    /// conversations to resume shows it), read from its files ([`tc_agent::sessions::title`]);
+    /// until it has one, the first task given here. Unlike `task` it does not follow each
+    /// prompt. In memory only.
+    pub session_title: Option<String>,
+    pub first_task: Option<String>,
+    /// The agent's name for the conversation is read again then (it makes one a little after
+    /// the first prompt).
+    pub title_due: Option<Instant>,
     /// Local servers its program named, at most three, the ones that answer shown.
     pub servers: Vec<Server>,
     /// The next probe of `servers` is due.
@@ -401,6 +413,9 @@ impl Pane {
             agent_session: None,
             task: None,
             last_words: None,
+            session_title: None,
+            first_task: None,
+            title_due: None,
             servers: Vec::new(),
             servers_probe_at: None,
             last_agent: None,
@@ -534,6 +549,7 @@ impl Pane {
             self.active_profile = None;
             self.task = None;
             self.last_words = None;
+            self.forget_conversation_name();
         }
         self.rate_limit = None;
         self.last_limit_sig = None;
@@ -1042,6 +1058,7 @@ impl Pane {
                 self.dismissed_limit_patterns.clear();
                 self.task = None;
                 self.last_words = None;
+                self.forget_conversation_name();
                 let code = match info {
                     _ if self.closing => Some(0),
                     ExitInfo::Code(c) => Some(c),
@@ -1251,6 +1268,7 @@ impl Pane {
             self.dismissed_limit_patterns.clear();
             self.task = None;
             self.last_words = None;
+            self.forget_conversation_name();
         }
         self.tracker.apply(Event::Foreground(fg), now)
     }
@@ -1270,13 +1288,35 @@ impl Pane {
         self.resume = None;
         if msg.event == "SessionEnd" {
             self.agent_session = None;
-        } else if let Some(session) = &msg.session {
+            self.forget_conversation_name();
+        } else if let Some(session) = &msg.session
+            && self.agent_session.as_ref() != Some(session)
+        {
+            // Another conversation (`/clear`, `/resume`): named anew.
+            if self.agent_session.is_some() {
+                self.forget_conversation_name();
+            }
             self.agent_session = Some(session.clone());
+            self.title_due = Some(now);
         }
         // A new task: the last words were about the one before.
         if let Some(prompt) = &msg.prompt {
             self.task = Some(prompt.clone());
+            self.first_task.get_or_insert_with(|| prompt.clone());
             self.last_words = None;
+            // The agent names a conversation a few seconds after its first prompt.
+            if self.session_title.is_none() {
+                self.title_due = Some(now + TITLE_AFTER_PROMPT);
+            }
+        }
+        // Read again as a turn ends (it may have been renamed: Claude Code's `/rename`).
+        if self.title_due.is_none()
+            && matches!(
+                tc_agent::protocol::classify(agent, &msg.event, msg.kind.as_deref()),
+                Some(tc_core::status::HookSignal::TurnDone | tc_core::status::HookSignal::SessionStart)
+            )
+        {
+            self.title_due = Some(now);
         }
         let Some(signal) = tc_agent::protocol::classify(agent, &msg.event, msg.kind.as_deref())
         else {
@@ -1465,10 +1505,23 @@ impl Pane {
             return t.clone();
         }
         let agent_here = self.tracker.agent.is_some() || matches!(self.tracker.fg, Foreground::Program { agent: Some(_), .. });
-        match &self.task {
-            Some(task) if agent_here && !task.trim().is_empty() => task.clone(),
+        match self.conversation_name() {
+            Some(name) if agent_here => name.to_string(),
             _ => self.label(),
         }
+    }
+
+    /// What the agent's conversation here is called, steady while it lasts: the agent's own
+    /// name for it, else the first task given in it (not the latest).
+    pub fn conversation_name(&self) -> Option<&str> {
+        self.session_title.as_deref().or(self.first_task.as_deref()).map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    /// Another conversation (or none) is in this pane now.
+    pub fn forget_conversation_name(&mut self) {
+        self.session_title = None;
+        self.first_task = None;
+        self.title_due = None;
     }
 
     pub fn label(&self) -> String {
@@ -1935,6 +1988,46 @@ mod place_tests {
         // A Stop hook arriving right after a fresh rate limit must not erase/suppress it.
         pane.on_hook(&hook("Stop", None), now);
         assert!(!pane.limit_wait_new_turn);
+    }
+
+    #[test]
+    fn a_conversation_keeps_its_name_while_prompts_follow() {
+        let mut pane = test_pane(80, 20);
+        pane.tracker.agent = Some(AgentKind::Antigravity);
+        let now = Instant::now();
+        let prompt = |text: &str| HookMsg { prompt: Some(text.into()), ..hook("PreInvocation", None) };
+        pane.on_hook(&hook("SessionStart", None), now);
+        assert_eq!(pane.agent_session.as_deref(), Some("conv-1"));
+        // Its agent's name for it is read at once (none yet) and again after the first prompt.
+        assert_eq!(pane.title_due, Some(now));
+        pane.title_due = None;
+        assert_eq!(pane.name(), "Antigravity CLI");
+        pane.on_hook(&prompt("fix the login form"), now);
+        assert_eq!(pane.title_due, Some(now + TITLE_AFTER_PROMPT));
+        pane.on_hook(&prompt("now the signup form"), now);
+        // The first task names it, not the latest (which a commit message is made from).
+        assert_eq!((pane.name().as_str(), pane.task.as_deref()), ("fix the login form", Some("now the signup form")));
+        // Then the agent's own name for it.
+        pane.session_title = Some("Auth forms".into());
+        pane.on_hook(&prompt("and the reset form"), now);
+        assert_eq!(pane.name(), "Auth forms");
+        // A name the user gave the pane wins.
+        pane.title = Some("mine".into());
+        assert_eq!(pane.name(), "mine");
+        pane.title = None;
+        // Another conversation in the pane (`/clear`): named anew.
+        pane.on_hook(&HookMsg { session: Some("conv-2".into()), ..hook("SessionStart", None) }, now);
+        assert_eq!((pane.name().as_str(), pane.session_title.as_ref()), ("Antigravity CLI", None));
+        let conv2 = |event: &str, text: Option<&str>| HookMsg { session: Some("conv-2".into()), prompt: text.map(str::to_string), ..hook(event, None) };
+        pane.on_hook(&conv2("PreInvocation", Some("write the docs")), now);
+        pane.on_hook(&conv2("PreInvocation", Some("and the changelog")), now);
+        assert_eq!(pane.name(), "write the docs");
+        // Read again as a turn ends (a rename), the name kept meanwhile.
+        pane.title_due = None;
+        pane.on_hook(&conv2("Stop", None), now);
+        assert_eq!((pane.name().as_str(), pane.title_due), ("write the docs", Some(now)));
+        pane.on_hook(&HookMsg { session: None, ..hook("SessionEnd", None) }, now);
+        assert_eq!(pane.name(), "Antigravity CLI");
     }
 
     #[test]

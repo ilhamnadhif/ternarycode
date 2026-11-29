@@ -547,6 +547,12 @@ fn antigravity(project: &Path, root: &Path, limit: usize) -> Vec<Session> {
         .collect();
     out.sort_by_key(|s| std::cmp::Reverse(s.updated));
     out.truncate(limit);
+    // Named as Antigravity CLI names them, once it has.
+    for s in &mut out {
+        if let Some(t) = antigravity_title(root, &s.id) {
+            s.title = one_line(&t);
+        }
+    }
     out
 }
 
@@ -654,32 +660,14 @@ pub fn begun_with(agent: AgentKind, project: &Path, roots: &Roots, prompt: &str,
             }
         }
         AgentKind::Antigravity => {
-            // Its own log of each conversation (`brain/<id>/.system_generated/logs`), the first
-            // step being the user's request.
-            let base = &roots.antigravity;
-            for brain in [base.join("brain"), base.join("antigravity-cli").join("brain"), base.join(".gemini").join("antigravity-cli").join("brain")] {
+            for brain in antigravity_dirs(&roots.antigravity, "brain") {
                 for dir in fs::read_dir(&brain).into_iter().flatten().flatten() {
-                    let log = dir.path().join(".system_generated").join("logs").join("transcript.jsonl");
+                    let log = antigravity_log(&dir.path());
                     if !log.is_file() || !written_since(&log) {
                         continue;
                     }
                     let Some(id) = dir.file_name().to_str().map(str::to_string) else { continue };
-                    let (head, _) = edges(&log, 32 * 1024, 0);
-                    let first = head.iter().find_map(|l| {
-                        let v: Value = serde_json::from_str(l).ok()?;
-                        if v["type"] != "USER_INPUT" {
-                            return None;
-                        }
-                        let content = v["content"].as_str()?;
-                        let request = content
-                            .split_once("<USER_REQUEST>")
-                            .and_then(|(_, r)| r.split_once("</USER_REQUEST>"))
-                            .map_or(content, |(r, _)| r)
-                            .trim()
-                            .to_string();
-                        Some((v["created_at"].as_str().and_then(parse_iso_unix), request))
-                    });
-                    if let Some((at, t)) = first {
+                    if let Some((at, t)) = antigravity_first_request(&log) {
                         consider(at, Some(t), id);
                     }
                 }
@@ -688,6 +676,139 @@ pub fn begun_with(agent: AgentKind, project: &Path, roots: &Roots, prompt: &str,
         _ => {}
     }
     best.map(|(_, id)| id)
+}
+
+/// `name` under Antigravity CLI's folder, or under the home or `.gemini` folder given instead.
+fn antigravity_dirs(base: &Path, name: &str) -> [PathBuf; 3] {
+    [base.join(name), base.join("antigravity-cli").join(name), base.join(".gemini").join("antigravity-cli").join(name)]
+}
+
+/// Antigravity CLI's own log of a conversation (`brain/<id>`).
+fn antigravity_log(conversation: &Path) -> PathBuf {
+    conversation.join(".system_generated").join("logs").join("transcript.jsonl")
+}
+
+/// The request a conversation's log begins with (its first step), and when it was made.
+fn antigravity_first_request(log: &Path) -> Option<(Option<i64>, String)> {
+    let (head, _) = edges(log, 32 * 1024, 0);
+    head.iter().find_map(|l| {
+        let v: Value = serde_json::from_str(l).ok()?;
+        if v["type"] != "USER_INPUT" {
+            return None;
+        }
+        let content = v["content"].as_str()?;
+        let request = content
+            .split_once("<USER_REQUEST>")
+            .and_then(|(_, r)| r.split_once("</USER_REQUEST>"))
+            .map_or(content, |(r, _)| r)
+            .trim()
+            .to_string();
+        Some((v["created_at"].as_str().and_then(parse_iso_unix), request))
+    })
+}
+
+/// The title Antigravity CLI gave conversation `id` (`annotations/<id>.pbtxt`: `title:"…"`, a
+/// text-format protobuf string).
+fn antigravity_title(base: &Path, id: &str) -> Option<String> {
+    let file = format!("{id}.pbtxt");
+    let text = antigravity_dirs(base, "annotations").iter().find_map(|d| fs::read(d.join(&file)).ok())?;
+    let at = text.windows(7).position(|w| w == b"title:\"")? + 7;
+    let mut out = Vec::new();
+    let mut bytes = text[at..].iter().copied();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'"' => return String::from_utf8(out).ok().filter(|s| !s.trim().is_empty()),
+            b'\\' => match bytes.next()? {
+                b'n' => out.push(b'\n'),
+                b't' => out.push(b'\t'),
+                b'r' => out.push(b'\r'),
+                d @ b'0'..=b'7' => {
+                    // `\ooo`: one byte (a UTF-8 character is written as several).
+                    let mut v = u32::from(d - b'0');
+                    let mut more = bytes.clone();
+                    for _ in 0..2 {
+                        match more.next() {
+                            Some(d @ b'0'..=b'7') => {
+                                v = v * 8 + u32::from(d - b'0');
+                                bytes.next();
+                            }
+                            _ => break,
+                        }
+                    }
+                    out.push(u8::try_from(v).ok()?);
+                }
+                b'x' => {
+                    let hex = |b: u8| char::from(b).to_digit(16);
+                    let hi = hex(bytes.next()?)?;
+                    let mut more = bytes.clone();
+                    let v = match more.next().and_then(hex) {
+                        Some(lo) => {
+                            bytes.next();
+                            hi * 16 + lo
+                        }
+                        None => hi,
+                    };
+                    out.push(u8::try_from(v).ok()?);
+                }
+                other => out.push(other),
+            },
+            b'\n' => return None,
+            _ => out.push(b),
+        }
+    }
+    None
+}
+
+/// The name the agent itself gives conversation `id` (what its own list of conversations to
+/// resume shows): for Claude Code its `/rename` title or the one it made, for Codex its thread
+/// name, for Antigravity CLI its title; else the conversation's first prompt. `None` while its
+/// files don't tell (not written yet). `cwd`: where it runs (Claude Code keeps it under that
+/// folder's name).
+pub fn title(agent: AgentKind, cwd: &Path, roots: &Roots, id: &str) -> Option<String> {
+    if !valid_session_id(id) {
+        return None;
+    }
+    let title = match agent {
+        AgentKind::Claude => {
+            let path = crate::transcript::find(agent, roots, cwd, id)?;
+            claude_session(&path, SystemTime::UNIX_EPOCH).map(|s| s.title)
+        }
+        AgentKind::Codex => {
+            let named = File::open(roots.codex.join("session_index.jsonl")).ok().and_then(|f| {
+                // The last entry for an id wins (a rename).
+                BufReader::new(f)
+                    .lines()
+                    .map_while(Result::ok)
+                    .filter(|l| l.contains(id))
+                    .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
+                    .filter(|v| v["id"].as_str() == Some(id))
+                    .filter_map(|v| text(&v["thread_name"]))
+                    .last()
+            });
+            named.or_else(|| {
+                let path = crate::transcript::find(agent, roots, cwd, id)?;
+                let f = File::open(path).ok()?;
+                BufReader::new(f).lines().map_while(Result::ok).take(600).find_map(|l| {
+                    if !l.contains("\"user_message\"") {
+                        return None;
+                    }
+                    let v: Value = serde_json::from_str(&l).ok()?;
+                    text(&v["payload"]["message"]).filter(|s| typed_prompt(s))
+                })
+            })
+        }
+        AgentKind::Antigravity => antigravity_title(&roots.antigravity, id).or_else(|| {
+            antigravity_dirs(&roots.antigravity, "brain")
+                .iter()
+                .map(|b| antigravity_log(&b.join(id)))
+                .find(|l| l.is_file())
+                .and_then(|l| antigravity_first_request(&l))
+                .map(|(_, t)| t)
+                .filter(|t| typed_prompt(t))
+        }),
+        _ => None,
+    }?;
+    Some(one_line(&title)).filter(|t| !t.is_empty())
 }
 
 /// Token consumption summed from real agent session logs under a profile's config folder.
@@ -2568,6 +2689,100 @@ mod begun_with_tests {
             begun_with(AgentKind::Antigravity, Path::new("/anywhere"), &roots, PROMPT, at(0), Some(at(300))).as_deref(),
             Some("95eaec6d-8234-44c8-ac04-9fcd338a0dd4")
         );
+        let _ = fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("tc-title-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn write(path: &Path, lines: &[Value]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, lines.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
+    }
+
+    #[test]
+    fn claude_names_a_conversation_as_its_resume_list_does() {
+        let home = tmp("claude");
+        let roots = Roots::under(&home);
+        let project = Path::new("/work/app");
+        let id = "aaaaaaaa-0000-4000-8000-000000000001";
+        let path = home.join(".claude/projects").join(claude_dir_name(project)).join(format!("{id}.jsonl"));
+        // Nothing written yet: no name.
+        assert_eq!(title(AgentKind::Claude, project, &roots, id), None);
+        let mut lines = vec![
+            json!({"type":"user","message":{"content":"fix the login form"}}),
+            json!({"type":"user","message":{"content":"now the signup form too"}}),
+            json!({"type":"last-prompt","lastPrompt":"now the signup form too"}),
+        ];
+        write(&path, &lines);
+        // Before it makes a title: the first prompt, not the latest.
+        assert_eq!(title(AgentKind::Claude, project, &roots, id).as_deref(), Some("fix the login form"));
+        lines.push(json!({"type":"ai-title","aiTitle":"Login form fix"}));
+        write(&path, &lines);
+        assert_eq!(title(AgentKind::Claude, project, &roots, id).as_deref(), Some("Login form fix"));
+        lines.push(json!({"type":"custom-title","customTitle":"Auth forms"}));
+        lines.push(json!({"type":"ai-title","aiTitle":"Signup form"}));
+        write(&path, &lines);
+        assert_eq!(title(AgentKind::Claude, project, &roots, id).as_deref(), Some("Auth forms"));
+        // Ran in another folder (the shell moved since): found there.
+        assert_eq!(title(AgentKind::Claude, Path::new("/work/app/src"), &roots, id).as_deref(), Some("Auth forms"));
+        assert_eq!(title(AgentKind::Claude, project, &roots, "../etc"), None);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn codex_names_a_conversation_by_its_thread_name_else_its_first_prompt() {
+        let home = tmp("codex");
+        let roots = Roots::under(&home);
+        let id = "01a22646-57d4-7422-b286-9d3b54d1f20d";
+        write(
+            &home.join(".codex/sessions/2026/11/29").join(format!("rollout-2026-11-29T07-47-00-{id}.jsonl")),
+            &[
+                json!({"type":"session_meta","payload":{"id":id,"cwd":"/work/app"}}),
+                json!({"type":"event_msg","payload":{"type":"user_message","message":"list the numbers 1 to 150"}}),
+                json!({"type":"event_msg","payload":{"type":"user_message","message":"and now backwards"}}),
+            ],
+        );
+        let cwd = Path::new("/work/app");
+        assert_eq!(title(AgentKind::Codex, cwd, &roots, id).as_deref(), Some("list the numbers 1 to 150"));
+        write(
+            &home.join(".codex/session_index.jsonl"),
+            &[
+                json!({"id":"01a22649-031b-7590-a905-3ef9901060e8","thread_name":"Another one"}),
+                json!({"id":id,"thread_name":"List whole numbers 1–150"}),
+                json!({"id":id,"thread_name":"Numbers, renamed"}),
+            ],
+        );
+        assert_eq!(title(AgentKind::Codex, cwd, &roots, id).as_deref(), Some("Numbers, renamed"));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn antigravity_names_a_conversation_by_its_annotation_else_its_first_request() {
+        let home = tmp("agy");
+        let roots = Roots::under(&home);
+        let base = home.join(".gemini/antigravity-cli");
+        let id = "1b619112-94ee-41de-a9e4-59b695ac02d6";
+        write(
+            &antigravity_log(&base.join("brain").join(id)),
+            &[json!({"type":"USER_INPUT","created_at":"2026-11-29T07:51:00Z","content":"<USER_REQUEST>\nrun curl -sI https://example.com\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"})],
+        );
+        let cwd = Path::new("/work/app");
+        assert_eq!(title(AgentKind::Antigravity, cwd, &roots, id).as_deref(), Some("run curl -sI https://example.com"));
+        fs::create_dir_all(base.join("annotations")).unwrap();
+        fs::write(base.join("annotations").join(format!("{id}.pbtxt")), "title:\"Run \\\"Curl\\\" Check \\303\\251t\\xc3\\xa9\"\n").unwrap();
+        assert_eq!(title(AgentKind::Antigravity, cwd, &roots, id).as_deref(), Some("Run \"Curl\" Check été"));
+        assert_eq!(title(AgentKind::Antigravity, cwd, &roots, "0200291e-797f-4b1d-91f6-89b4d7cf9a46"), None);
         let _ = fs::remove_dir_all(&home);
     }
 }

@@ -84,6 +84,8 @@ pub enum AppMsg {
     ProfileUsages(Vec<(String, tc_agent::sessions::ProfileUsageReport)>),
     /// Aggregated historical sessions for a project across all configured profiles.
     ProjectSessions(ProjectId, Vec<crate::profiles::ProjectSessionItem>),
+    /// What the agent calls the conversation in a pane (that pane, the conversation's id).
+    SessionTitle(PaneId, String, Option<String>),
     /// Remote command received from a paired smartphone via the Mobile Companion server.
     Companion(crate::companion::CompanionCmd),
     /// Files/folders copied from the OS clipboard (or dropped) into a folder of the file tree.
@@ -1704,6 +1706,32 @@ impl App {
         }
     }
 
+    /// Reads, off the UI thread, what the agents call the conversations in panes that are due
+    /// (`Pane::title_due`): the name their own list of conversations to resume shows.
+    fn read_session_titles(&mut self, ctx: &egui::Context, now: Instant) {
+        let due: Vec<PaneId> = self.panes.values().filter(|p| p.title_due.is_some_and(|d| d <= now)).map(|p| p.id).collect();
+        for id in due {
+            // The agent, or the one it was started as (a resumed session is named before its
+            // agent shows: Codex tells nothing until its first turn ends).
+            let agent = self.pane_agent(id);
+            let Some(p) = self.panes.get_mut(&id) else { continue };
+            p.title_due = None;
+            let (Some(agent), Some(session)) = (agent, p.agent_session.clone()) else { continue };
+            let (cwd, profile) = (p.cwd.clone(), p.active_profile.clone());
+            let profile = profile.and_then(|id| self.profile_by_id(&id));
+            let roots = crate::profiles::session_roots(profile.as_ref(), &paths::home_dir(), paths::data_dir());
+            let (tx, ctx) = (self.app_tx.clone(), ctx.clone());
+            self.rt.spawn_blocking(move || {
+                let title = tc_agent::sessions::title(agent, &cwd, &roots, &session);
+                let _ = tx.send(AppMsg::SessionTitle(id, session, title));
+                ctx.request_repaint();
+            });
+        }
+        if let Some(due) = self.panes.values().filter_map(|p| p.title_due).min() {
+            ctx.request_repaint_after(due.saturating_duration_since(now));
+        }
+    }
+
     /// The local servers of a project's panes that answer, in pane order: the pane and its
     /// server.
     pub fn project_servers(&self, project: ProjectId) -> Vec<(PaneId, crate::pane::Server)> {
@@ -2071,6 +2099,15 @@ impl App {
                 AppMsg::ServerProbe(pane, port, answers) => {
                     if let Some(p) = self.panes.get_mut(&pane) {
                         p.probed(port, answers);
+                    }
+                }
+                AppMsg::SessionTitle(pane, session, title) => {
+                    if let Some(p) = self.panes.get_mut(&pane).filter(|p| p.agent_session.as_deref() == Some(session.as_str()))
+                        && title.is_some()
+                        && p.session_title != title
+                    {
+                        p.session_title = title;
+                        self.push_companion_now();
                     }
                 }
                 AppMsg::Review(msg) => self.on_review_msg(msg),
@@ -2968,7 +3005,10 @@ impl App {
             p.preset = Some(preset.id.clone());
             p.active_profile = profile.as_ref().map(|x| x.id.clone());
             if let crate::actions::Launch::Session(id) = &launch {
+                // Named at once as the session lists name it.
+                p.forget_conversation_name();
                 p.agent_session = Some(id.clone());
+                p.title_due = Some(Instant::now());
             }
             p.resume = None;
             p.rate_limit = None;
@@ -5245,6 +5285,7 @@ impl App {
             ctx.request_repaint_after(due.saturating_duration_since(now));
         }
         self.probe_servers(ctx, now);
+        self.read_session_titles(ctx, now);
         self.ship_tick(ctx);
         // A write that failed (disk full, folder gone) is tried again a little later.
         for path in self.saver.take_failed() {

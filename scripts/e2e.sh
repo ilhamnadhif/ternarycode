@@ -978,9 +978,12 @@ done
 # 13. Open in Focus continues a run's conversation, with REAL agents (opt-in: uses their sign-ins):
 #     scripts/e2e.sh automations-open-claude | automations-open-codex | automations-open-antigravity
 #     A live run in a worktree (its trust question answered Yes, wherever the cursor starts)
-#     finishes; its tab is closed; Open in Focus starts the agent on the run's conversation
-#     (the reply shows again, and the tab holds the run's conversation id). Then as for a run
-#     recorded before runs kept the id: found again by the automation's prompt.
+#     finishes, and its agent is quit in the run's tab (Ctrl-C twice). Open in Focus starts the
+#     agent on the run's conversation in a tab of its own (the run's tab stays, a shell), named as
+#     the agent names that conversation, and the name stays through another prompt. Open in Focus
+#     again goes to that tab. Then an agent started in the run's tab (the shell it left) keeps
+#     running when the run (as one recorded before runs kept the id: found by its prompt) is
+#     opened: the conversation opens in a new tab beside it.
 for AGO in claude codex antigravity; do
     case "$AGO" in claude) BINO=claude;; codex) BINO=codex;; *) BINO=agy;; esac
     if [ "$ONLY" = "automations-open-$AGO" ] && command -v "$BINO" >/dev/null 2>&1; then
@@ -988,7 +991,8 @@ for AGO in claude codex antigravity; do
         mkdir -p "$O_REPO"
         (cd "$O_REPO" && git init -q -b main && printf 'hi\n' > notes.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm init)
         SAVED_AGENT_HOME="$TERNARYCODE_AGENT_HOME"; unset TERNARYCODE_AGENT_HOME
-        TERNARYCODE_DEV_WAIT=240 run "automations-open-$AGO" 900 "sleep 1000;; action add-project $O_REPO;; sleep 1500;; automation-add Conv|$AGO|live|worktree|Reply with only the word ZEBRA-7 and nothing else. Do not use any tools.;; wait-automation-live-pane Conv;; wait-automation Conv|clean;; close-run-tab Conv|0;; sleep 1000;; click nav:automations;; sleep 600;; click auto-run-open;; sleep 1500;; expect-view focus;; wait-screen ZEBRA-7;; expect-run-conversation Conv|0;; shot e2e-open-conversation-$AGO;; close-focused;; sleep 1500;; automation-forget-conversation Conv|0;; click nav:automations;; sleep 600;; click auto-run-open;; sleep 1500;; expect-view focus;; wait-screen ZEBRA-7;; quit"
+        OPEN_RUN="click nav:automations;; sleep 600;; click auto-run-open;; sleep 1500;; expect-view focus"
+        TERNARYCODE_DEV_WAIT=240 run "automations-open-$AGO" 900 "sleep 1000;; action add-project $O_REPO;; sleep 1500;; automation-add Conv|$AGO|live|worktree|Reply with only the word ZEBRA-7 and nothing else. Do not use any tools.;; wait-automation-live-pane Conv;; wait-automation Conv|clean;; sleep 1500;; run-tab-input Conv|0|\\x03;; sleep 500;; run-tab-input Conv|0|\\x03;; wait-run-tab-shell Conv|0;; sleep 800;; $OPEN_RUN;; wait-screen ZEBRA-7;; expect-run-conversation Conv|0;; expect-tab-count 2;; wait-session-title;; expect-session-named;; shot e2e-open-conversation-$AGO;; mark-pane;; sleep 2000;; pane-input Reply with only the word QUAIL-3 and nothing else. Do not use any tools.;; sleep 700;; pane-input \\r;; wait-screen QUAIL-3;; sleep 9000;; expect-session-named;; $OPEN_RUN;; expect-focused-marked;; expect-tab-count 2;; close-focused;; sleep 1500;; action run-agent $AGO;; wait-agent $AGO;; mark-pane;; sleep 3000;; automation-forget-conversation Conv|0;; $OPEN_RUN;; wait-screen ZEBRA-7;; expect-marked $AGO;; expect-tab-count 2;; shot e2e-open-beside-agent-$AGO;; quit"
         export TERNARYCODE_AGENT_HOME="$SAVED_AGENT_HOME"
     fi
 done

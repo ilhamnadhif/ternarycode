@@ -89,7 +89,8 @@ impl Script {
 }
 
 pub fn unescape(s: &str) -> String {
-    s.replace("\\r", "\r")
+    s.replace("\\x03", "\x03")
+        .replace("\\r", "\r")
         .replace("\\n", "\n")
         .replace("\\e", "\x1b")
         .replace("\\t", "\t")

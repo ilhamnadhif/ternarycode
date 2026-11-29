@@ -48,6 +48,8 @@ static WEB_ANSWER: parking_lot::Mutex<(Option<(String, String)>, bool)> = parkin
 thread_local! {
     static WAIT: RefCell<Option<Wait>> = const { RefCell::new(None) };
     static SHOT: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// `mark-pane`: a pane remembered, for `expect-marked`.
+    static MARKED: std::cell::Cell<Option<tc_core::PaneId>> = const { std::cell::Cell::new(None) };
     /// `frames N label`: how long building the UI takes, over the next N frames.
     static FRAMES: RefCell<Option<(usize, Vec<std::time::Duration>, String)>> = const { RefCell::new(None) };
 }
@@ -254,6 +256,22 @@ impl App {
                     .and_then(|a| a.runs.get(ix))
                     .map(|r| automation_status_word(r.status));
                 Some(got == Some(want)).filter(|ok| *ok)
+            }
+            // `wait-run-tab-shell <name>|<ix>`: the agent of run <ix>'s tab quit there (its shell is
+            // back at its prompt).
+            "wait-run-tab-shell" => {
+                let (name, ix) = arg.split_once('|').unwrap_or((arg.trim(), "0"));
+                let ix: usize = ix.trim().parse().unwrap_or(0);
+                let pane = self.automations.iter().find(|a| a.name == name.trim()).and_then(|a| a.runs.get(ix)).and_then(|r| r.live_pane);
+                let shell = pane.and_then(|id| self.panes.get(&id)).is_some_and(|p| {
+                    p.alive() && p.tracker.agent.is_none() && matches!(p.tracker.fg, tc_core::status::Foreground::Shell)
+                });
+                Some(shell).filter(|ok| *ok)
+            }
+            // `wait-session-title`: the focused pane has its agent's name for its conversation.
+            "wait-session-title" => {
+                let named = self.current_pane().and_then(|id| self.panes.get(&id)).is_some_and(|p| p.session_title.is_some());
+                Some(named).filter(|ok| *ok)
             }
             // `wait-automation-live-pane <name>`: waits until the latest run of <name> has spawned
             // its real interactive terminal tab and made its project Active in the sidebar.
@@ -847,7 +865,7 @@ impl App {
                 let want = devtest::unescape(content);
                 self.devtest.check(!disk.contains(&want), &format!("expect-not-file {path} lacks {want:?}"));
             }
-            "wait-screen" | "wait-status" | "wait-agent" | "wait-queue" | "wait-automation" | "wait-automation-run" | "wait-file" | "wait-automation-live-pane" | "wait-relay" | "wait-editor" | "wait-conflict" | "wait-browser"
+            "wait-screen" | "wait-status" | "wait-agent" | "wait-queue" | "wait-automation" | "wait-run-tab-shell" | "wait-session-title" | "wait-automation-run" | "wait-file" | "wait-automation-live-pane" | "wait-relay" | "wait-editor" | "wait-conflict" | "wait-browser"
             | "wait-review" | "wait-snapshot" | "wait-tree" | "wait-git" | "wait-open" | "wait-tabs" | "wait-pages" | "wait-page" | "wait-page-count" | "wait-panel" | "wait-popups" | "wait-popup" | "wait-popup-title" | "wait-dialog" | "wait-download" | "wait-page-find" | "wait-inspector" | "wait-find" | "wait-caret"
             | "wait-active" | "wait-diag" | "wait-completion" | "wait-hover" | "wait-signature" | "wait-rename" | "wait-locations"
             | "wait-lsp" | "wait-doc" | "wait-toast" | "wait-shown" | "wait-hidden" | "wait-project" | "wait-page-focus" | "wait-web" => {
@@ -1170,6 +1188,66 @@ impl App {
                     Some(p) => self.close_pane(ctx, p),
                     None => self.devtest.check(false, &format!("close-run-tab {arg}: the run has no tab")),
                 }
+            }
+            // `run-tab-input <name>|<ix>|<text>`: writes to the program in run <ix>'s tab, as the
+            // user typing there (`\x03`: Ctrl-C).
+            "run-tab-input" => {
+                let mut parts = arg.splitn(3, '|');
+                let (name, ix, text) = (parts.next().unwrap_or("").trim(), parts.next().unwrap_or("0"), parts.next().unwrap_or(""));
+                let ix: usize = ix.trim().parse().unwrap_or(0);
+                let pane = self.automations.iter().find(|a| a.name == name).and_then(|a| a.runs.get(ix)).and_then(|r| r.live_pane);
+                match pane.and_then(|id| self.panes.get_mut(&id)) {
+                    Some(p) => p.input(devtest::unescape(text).into_bytes()),
+                    None => self.devtest.check(false, &format!("run-tab-input {arg}: the run has no tab")),
+                }
+            }
+            // `mark-pane`: remembers the focused pane.
+            "mark-pane" => MARKED.with(|m| m.set(self.current_pane())),
+            // `expect-marked <agent slug>`: the pane `mark-pane` remembered still runs that agent,
+            // and is not the one in focus (nothing was started in it).
+            "expect-marked" => {
+                let marked = MARKED.with(std::cell::Cell::get);
+                let runs = marked.and_then(|id| self.panes.get(&id)).and_then(|p| match &p.tracker.fg {
+                    tc_core::status::Foreground::Program { agent: Some(a), .. } if p.alive() => Some(a.slug()),
+                    _ => None,
+                });
+                let focused = self.current_pane();
+                self.devtest.check(
+                    runs == Some(arg.trim()) && focused != marked,
+                    &format!("expect-marked {arg} (marked {marked:?} runs {runs:?}, focused {focused:?})"),
+                );
+            }
+            // `expect-focused-marked`: the pane in focus is the one `mark-pane` remembered.
+            "expect-focused-marked" => {
+                let marked = MARKED.with(std::cell::Cell::get);
+                let focused = self.current_pane();
+                self.devtest.check(marked.is_some() && focused == marked, &format!("expect-focused-marked (marked {marked:?}, focused {focused:?})"));
+            }
+            // `expect-tab-count <n>`: the open project has n tabs.
+            "expect-tab-count" => {
+                let n = self.active_project().map(|p| p.tabs.len());
+                self.devtest.check(n.map(|n| n.to_string()).as_deref() == Some(arg.trim()), &format!("expect-tab-count {arg} (got {n:?})"));
+            }
+            // `expect-session-named`: the focused pane is called (tab, sidebar, phone) what its
+            // agent calls its conversation, read now from the agent's files; not its latest task.
+            "expect-session-named" => {
+                let Some((id, p)) = self.current_pane().and_then(|id| self.panes.get(&id).map(|p| (id, p))) else {
+                    self.devtest.check(false, "expect-session-named: no pane");
+                    return;
+                };
+                let agent = p.tracker.agent.or(p.last_agent);
+                let profile = p.active_profile.clone().and_then(|x| self.profile_by_id(&x));
+                let roots = crate::profiles::session_roots(profile.as_ref(), &crate::paths::home_dir(), crate::paths::data_dir());
+                let want = agent.zip(p.agent_session.clone()).and_then(|(a, s)| tc_agent::sessions::title(a, &p.cwd, &roots, &s));
+                let name = p.name();
+                let sidebar = self.active.zip(self.active_project().map(|pr| pr.active_tab)).and_then(|(pid, tab)| self.session_row(pid, tab, id)).map(|r| r.title);
+                let latest = p.task.clone();
+                let steady = latest.as_deref().is_none_or(|t| p.first_task.as_deref() == Some(t) || name != t || want.as_deref() == Some(t));
+                eprintln!("DEVTEST SESSION NAME pane {id}: name {name:?} agent's {want:?} sidebar {sidebar:?} first {:?} latest {latest:?}", p.first_task);
+                self.devtest.check(
+                    want.as_deref() == Some(name.as_str()) && sidebar.as_deref() == Some(name.as_str()) && steady,
+                    &format!("expect-session-named (name {name:?}, agent's {want:?}, sidebar {sidebar:?}, latest task {latest:?})"),
+                );
             }
             // `close-focused`: closes the focused terminal.
             "close-focused" => {

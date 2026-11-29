@@ -30,6 +30,13 @@ use crate::profiles::{self, LogLevel};
 pub const MAX_RUNS_PER_AUTOMATION: usize = 30;
 /// Maximum log lines retained per run.
 pub const MAX_LOG_LINES_PER_RUN: usize = 400;
+/// How long an auto-approved run waits for the options of an agent's trust question to be read
+/// before it presses Enter instead.
+const TRUST_UNREAD_ENTER: Duration = Duration::from_secs(4);
+/// How long after answering a trust question it is looked at again (answered again if it is
+/// still asked), and how many times at most.
+const TRUST_RETRY: Duration = Duration::from_secs(3);
+const TRUST_TRIES: u8 = 3;
 
 /// How an automation is scheduled.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1239,6 +1246,11 @@ pub struct LiveRunState {
     pub cmd_sent: bool,
     pub seen_running: bool,
     pub trust_confirmed: bool,
+    /// When the agent's trust question was first seen (answered once its options are read).
+    pub trust_seen_at: Option<Instant>,
+    /// Answers given to it so far, and when the last was (it is answered again while it stays).
+    pub trust_tries: u8,
+    pub trust_last_try: Option<Instant>,
     pub hook_done: bool,
     pub hook_message: Option<String>,
     pub hook_session: Option<String>,
@@ -3101,6 +3113,9 @@ impl App {
                     cmd_sent: false,
                     seen_running: false,
                     trust_confirmed: false,
+                    trust_seen_at: None,
+                    trust_tries: 0,
+                    trust_last_try: None,
                     hook_done: false,
                     hook_message: None,
                     hook_session: None,
@@ -3466,7 +3481,8 @@ impl App {
         }
         let now = Instant::now();
         let mut to_finish: Vec<(String, bool, bool, Option<String>)> = Vec::new();
-        let mut to_trust: Vec<tc_core::PaneId> = Vec::new();
+        // Panes whose trust question shows, and since when.
+        let mut to_trust: Vec<(String, tc_core::PaneId, Instant)> = Vec::new();
 
         for id in live_ids {
             let Some(act) = self.active_automation_runs.get_mut(&id) else { continue };
@@ -3494,8 +3510,8 @@ impl App {
                     && !live.trust_confirmed
                     && profiles::detect_trust_prompt(&tail).is_some()
                 {
-                    live.trust_confirmed = true;
-                    to_trust.push(pane_id);
+                    let seen = *live.trust_seen_at.get_or_insert(now);
+                    to_trust.push((id.clone(), pane_id, seen));
                 }
                 if !tail.trim().is_empty()
                     && let Some(a) = self.automations.iter_mut().find(|x| x.id == id)
@@ -3543,16 +3559,50 @@ impl App {
             }
         }
 
-        for pid in to_trust {
-            // The Yes line, wherever the cursor starts (Claude Code's starts on "No, exit"),
-            // typed as the phone's answers are; Enter when the question is not read.
-            let yes = self
-                .pane_prompt(pid)
-                .filter(|q| q.kind == crate::agent_prompt::PromptKind::Trust)
-                .and_then(|q| crate::agent_prompt::approve_option(&q));
-            let answered = yes.is_some_and(|o| self.start_answer(ctx, pid, None, Some(o), None, None, false).is_ok());
-            if !answered && let Some(pane) = self.panes.get(&pid) {
-                pane.write(b"\r".to_vec());
+        for (auto_id, pid, seen) in to_trust {
+            // Being answered.
+            if self.answer_jobs.contains_key(&pid) {
+                continue;
+            }
+            let Some((tries, last)) = self.active_automation_runs.get(&auto_id).and_then(|a| a.live.as_ref()).map(|l| (l.trust_tries, l.trust_last_try)) else {
+                continue;
+            };
+            let asked = self.pane_prompt(pid).filter(|q| q.kind == crate::agent_prompt::PromptKind::Trust);
+            let settled = last.is_none_or(|t| now.duration_since(t) >= TRUST_RETRY);
+            let (mut tried, mut done) = (false, false);
+            if tries > 0 && asked.is_none() && settled {
+                // Answered: the question is gone (its words may stay above a while).
+                done = true;
+            } else if tries >= TRUST_TRIES {
+                done = true;
+            } else if settled {
+                // The Yes line, wherever the cursor starts (Claude Code's starts on "No, exit"),
+                // typed as the phone's answers are. The question's words show before its
+                // options: it is read again on the next ticks; Enter only when it still is not
+                // read after a while (a layout not known). Answered again while it stays.
+                let yes = asked.as_ref().and_then(crate::agent_prompt::approve_option);
+                if yes.is_some_and(|o| self.start_answer(ctx, pid, None, Some(o), None, None, false).is_ok()) {
+                    tried = true;
+                } else if tries == 0
+                    && now.duration_since(seen) >= TRUST_UNREAD_ENTER
+                    && let Some(pane) = self.panes.get(&pid)
+                {
+                    pane.write(b"\r".to_vec());
+                    tried = true;
+                }
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "auto-trust pane {pid}: try {} asked {:?} yes {yes:?} tried {tried}",
+                    tries + 1,
+                    asked.as_ref().map(|q| (q.selected, q.options.len()))
+                );
+            }
+            if let Some(live) = self.active_automation_runs.get_mut(&auto_id).and_then(|a| a.live.as_mut()) {
+                if tried {
+                    live.trust_tries += 1;
+                    live.trust_last_try = Some(now);
+                }
+                live.trust_confirmed |= done;
             }
         }
         if !to_finish.is_empty() {
@@ -3903,6 +3953,8 @@ impl App {
                     && let Some(pane) = self.panes.get_mut(&pid)
                     && pane.alive()
                     && pane.agent_session.is_none()
+                    // Its agent still there (a shell it left holds no conversation).
+                    && (pane.tracker.agent.is_some() || matches!(pane.tracker.fg, tc_core::status::Foreground::Program { agent: Some(_), .. }))
                 {
                     pane.agent_session = Some(sid);
                 }
@@ -3959,10 +4011,29 @@ impl App {
         }) else {
             return;
         };
-        // If this run has a live interactive terminal tab still open, jump straight to it!
-        if let Some(live_pid) = run.live_pane
-            && let Some(live_proj) = self.panes.get(&live_pid).map(|p| p.project)
-        {
+        // The run's tab, still open, and whether it holds the run's own agent, there since the
+        // run (still running, or started before it finished) with a conversation no hook told:
+        // a second agent on that conversation would write over the first.
+        let running = run.finished_at.is_none();
+        let finished = run.finished_at.and_then(|f| {
+            let ago = SystemTime::now().duration_since(UNIX_EPOCH + Duration::from_secs(u64::try_from(f).unwrap_or(0))).ok()?;
+            Instant::now().checked_sub(ago)
+        });
+        let live = run.live_pane.and_then(|id| {
+            let p = self.panes.get(&id)?;
+            let agent_there = p.alive()
+                && (p.tracker.agent.is_some() || matches!(p.tracker.fg, tc_core::status::Foreground::Program { agent: Some(_), .. }));
+            let since_run = running || p.agent_started_at.zip(finished).is_some_and(|(started, finished)| started <= finished);
+            Some((id, p.project, agent_there && since_run && p.agent_session.is_none()))
+        });
+        let own_agent = running || live.is_some_and(|(_, _, own)| own);
+        // The run's conversation, continued where it ran (Focus opens on it, not on a shell): in
+        // the tab that has it open (the run's own while its agent is still there: tagged with it
+        // as the run finished), else in a tab of its own.
+        let conversation = if open_review || own_agent { None } else { self.run_conversation(auto_id, &run) };
+        // The run's tab: for Review, while it runs or holds the run's own agent, or when the
+        // run's conversation is not known.
+        if let Some((live_pid, live_proj, _)) = live.filter(|_| open_review || own_agent || conversation.is_none()) {
             if open_review {
                 self.active = Some(live_proj);
                 self.view = tc_core::model::View::Focus;
@@ -3978,8 +4049,6 @@ impl App {
             );
             return;
         }
-        // The run's conversation, continued where it ran (Focus opens on it, not on a shell).
-        let conversation = if open_review { None } else { self.run_conversation(auto_id, &run) };
         let raw_dir = if run.workspace_path.is_dir() { run.workspace_path.clone() } else { proj_path.clone() };
         let target_dir = crate::paths::canonical(&raw_dir);
         let canonical_proj = crate::paths::canonical(&proj_path);

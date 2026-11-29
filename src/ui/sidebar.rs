@@ -124,8 +124,8 @@ enum Line {
 }
 
 /// What a session row shows.
-struct SessionRow {
-    title: String,
+pub(crate) struct SessionRow {
+    pub(crate) title: String,
     agent: Option<tc_core::agent::AgentKind>,
     meta: String,
     status: Option<Status>,
@@ -1015,7 +1015,7 @@ impl App {
 
     /// A pane inside a project's tab as a sidebar session row: who works there, its title/task,
     /// how long it has been at it (or the port its server listens on), and its own live status.
-    fn session_row(&self, project: tc_core::ProjectId, k: usize, pane_id: tc_core::PaneId) -> Option<SessionRow> {
+    pub(crate) fn session_row(&self, project: tc_core::ProjectId, k: usize, pane_id: tc_core::PaneId) -> Option<SessionRow> {
         let pr = self.project(project)?;
         let tab = pr.tabs.get(k)?;
         let pane = self.panes.get(&pane_id);

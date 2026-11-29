@@ -824,7 +824,7 @@ impl App {
                 let title = pane
                     .title
                     .clone()
-                    .or_else(|| pane.task.clone())
+                    .or_else(|| pane.conversation_name().map(str::to_string))
                     .or_else(|| pane.program_title.clone())
                     .unwrap_or_else(|| pane.label());
                 out.push(ProjectSessionItem {
@@ -1164,7 +1164,13 @@ impl App {
             p.active_profile = Some(prof_id.clone());
         }
         let preset = self.preset_for_agent(agent);
-        self.run_agent_preset_with_profile(ctx, preset, Launch::Session(session_id), Some(0), valid_profile_id);
+        // A conversation opens in a tab of its own, a new session in the sidebar: never in a
+        // shell in use (one whose agent quit included). Only a shell nobody used yet is taken.
+        let place = if self.fresh_command_pane().is_some() { 0 } else { 3 };
+        // Run Agent keeps offering the place the user picked there.
+        let picked = self.last_agent_place;
+        self.run_agent_preset_with_profile(ctx, preset, Launch::Session(session_id), Some(place), valid_profile_id);
+        self.last_agent_place = picked;
     }
 
     /// Spawns a new agent (or plain terminal when `agent` is `None`) inside `project` from Mobile Companion.
@@ -1734,10 +1740,12 @@ impl App {
                 } else {
                     (None, None)
                 };
+                // What the pane is called (as in the sidebar): the conversation's name, which
+                // does not follow each prompt.
                 let task = p
                     .title
                     .clone()
-                    .or_else(|| p.task.clone())
+                    .or_else(|| p.conversation_name().map(str::to_string))
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
                 CompanionPane {
