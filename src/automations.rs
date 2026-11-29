@@ -1328,7 +1328,10 @@ pub struct RunOutcome {
     pub status: RunStatus,
     pub duration_secs: u64,
     pub account_used: String,
+    /// The conversation the next run continues (Continue mode).
     pub session_id: Option<String>,
+    /// The conversation this run had, whatever the mode (opened again from the run).
+    pub run_session: Option<String>,
     pub workspace_path: PathBuf,
     pub worktree_branch: Option<String>,
     pub worktree_base_commit: Option<String>,
@@ -1582,6 +1585,12 @@ fn printed_session_id(lines: &[String]) -> Option<String> {
         let rest = t.get(..11).filter(|h| h.eq_ignore_ascii_case("session id:")).map(|_| t[11..].trim())?;
         tc_agent::sessions::valid_session_id(rest).then(|| rest.to_string())
     })
+}
+
+/// The conversation an agent that told no id had in `dir` during a run: the one begun with the
+/// run's prompt since the run started (none rather than another, maybe the user's own).
+fn conversation_since(agent: AgentKind, dir: &Path, roots: &tc_agent::sessions::Roots, since: SystemTime, prompt: &str) -> Option<String> {
+    tc_agent::sessions::begun_with(agent, dir, roots, prompt, since, None)
 }
 
 fn build_command(
@@ -1978,6 +1987,7 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
                 duration_secs: started.elapsed().as_secs(),
                 account_used: "none".into(),
                 session_id: None,
+                run_session: None,
                 workspace_path: spec.project_path.clone(),
                 worktree_branch: None,
                 worktree_base_commit: None,
@@ -2040,6 +2050,7 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
                         duration_secs: started.elapsed().as_secs(),
                         account_used: "none".into(),
                         session_id: None,
+                        run_session: None,
                         workspace_path: spec.project_path.clone(),
                         worktree_branch: None,
                         worktree_base_commit: None,
@@ -2070,6 +2081,7 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
     // The conversation the agent was told to continue or start (Continue mode), and the agent.
     let mut used_session: Option<String> = None;
     let mut ran_agent = spec.agent;
+    let mut ran_profile: Option<AgentProfile> = None;
     for (attempt_idx, cand) in candidates.iter().enumerate() {
         if spec.cancel.load(Ordering::SeqCst) {
             break;
@@ -2078,6 +2090,7 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
         let agent = cand.as_ref().map_or(spec.agent, |p| p.agent);
         let same_agent = agent == spec.agent;
         ran_agent = agent;
+        ran_profile = cand.clone();
         let session = if same_agent {
             SessionArg::of(agent, spec.session_mode, spec.last_session_id.as_deref(), spec.new_session_id.as_deref())
         } else {
@@ -2367,13 +2380,28 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
     // the agent printed (Codex). Never a made-up id that would break `--resume`.
     let session_id = if spec.session_mode != SessionMode::Continue {
         None
-    } else if let Some(id) = used_session {
+    } else if let Some(id) = used_session.clone() {
         let resumed = spec.last_session_id.as_deref() == Some(id.as_str());
         (resumed || exit_ok).then_some(id)
     } else if ran_agent == spec.agent {
         printed_session_id(&collected_lines)
     } else {
         None
+    };
+    // This run's own conversation, to open again from the run: the one it was told to use, the
+    // one the agent printed, or the one it wrote to in the folder since the run started.
+    let run_session = if ran_agent == AgentKind::Custom {
+        None
+    } else {
+        // A chosen id (`--session-id`) is a conversation only once the agent ran on it.
+        used_session
+            .filter(|id| exit_ok || spec.last_session_id.as_deref() == Some(id.as_str()))
+            .or_else(|| (ran_agent == AgentKind::Codex).then(|| printed_session_id(&collected_lines)).flatten())
+            .or_else(|| {
+                let roots = profiles::session_roots(ran_profile.as_ref(), &spec.home, &spec.data_dir);
+                let since = SystemTime::now().checked_sub(started.elapsed() + Duration::from_secs(3))?;
+                conversation_since(ran_agent, &work_dir, &roots, since, &spec.prompt)
+            })
     };
 
     let _ = tx.send(AppMsg::Automation(AutomationMsg::Finished {
@@ -2384,6 +2412,7 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
             duration_secs: started.elapsed().as_secs(),
             account_used: accounts_chain.join(" → "),
             session_id,
+            run_session,
             workspace_path: work_dir,
             worktree_branch: wt_branch,
             worktree_base_commit: wt_base_commit,
@@ -3104,6 +3133,7 @@ impl App {
                     duration_secs: 0,
                     account_used,
                     session_id: None,
+                    run_session: None,
                     workspace_path: project_path.clone(),
                     worktree_branch: None,
                     worktree_base_commit: None,
@@ -3514,7 +3544,14 @@ impl App {
         }
 
         for pid in to_trust {
-            if let Some(pane) = self.panes.get(&pid) {
+            // The Yes line, wherever the cursor starts (Claude Code's starts on "No, exit"),
+            // typed as the phone's answers are; Enter when the question is not read.
+            let yes = self
+                .pane_prompt(pid)
+                .filter(|q| q.kind == crate::agent_prompt::PromptKind::Trust)
+                .and_then(|q| crate::agent_prompt::approve_option(&q));
+            let answered = yes.is_some_and(|o| self.start_answer(ctx, pid, None, Some(o), None, None, false).is_ok());
+            if !answered && let Some(pane) = self.panes.get(&pid) {
                 pane.write(b"\r".to_vec());
             }
         }
@@ -3539,6 +3576,9 @@ impl App {
         let run_id = act.run_id.clone();
         let work_dir = act.work_dir.clone();
         let duration_secs = act.started.elapsed().as_secs();
+        let run_since = SystemTime::now().checked_sub(act.started.elapsed() + Duration::from_secs(3));
+        let run_agent = live.auto.agent;
+        let run_prompt = live.auto.prompt.clone();
         let pane_id = act.live_pane;
         let secrets = live.secrets.clone();
         let base_snap = live.base_snap.clone();
@@ -3584,10 +3624,17 @@ impl App {
             last_err = Some(reason);
         }
 
-        let session_id = hook_session
-            .or(pane_session)
+        let told = hook_session.or(pane_session).filter(|s| tc_agent::sessions::valid_session_id(s) && !s.starts_with("auto-"));
+        let session_id = told
+            .clone()
             .or(last_session_id)
             .filter(|s| session_mode == SessionMode::Continue && !s.starts_with("auto-"));
+        // This run's own conversation (opened again from the run), found below when no hook
+        // told it (Antigravity CLI).
+        let run_roots = {
+            let profile = self.profile_by_id(&account_used);
+            profiles::session_roots(profile.as_ref(), &paths::home_dir(), paths::data_dir())
+        };
 
         let preferred_snippet = hook_message
             .or(pane_last_words)
@@ -3703,6 +3750,11 @@ impl App {
                 )
             };
 
+            let run_session = if run_agent == AgentKind::Custom {
+                None
+            } else {
+                told.or_else(|| run_since.and_then(|since| conversation_since(run_agent, &work_dir, &run_roots, since, &run_prompt)))
+            };
             let _ = tx.send(AppMsg::Automation(AutomationMsg::Finished {
                 auto_id: auto_id_owned,
                 run_id,
@@ -3711,6 +3763,7 @@ impl App {
                     duration_secs,
                     account_used,
                     session_id,
+                    run_session,
                     workspace_path: work_dir,
                     worktree_branch: wt_branch,
                     worktree_base_commit: wt_base_commit,
@@ -3813,6 +3866,7 @@ impl App {
                 self.cleanup_automation_mcp(finished_mcp_pane);
 
                 let mut notify_info: Option<(String, String, String)> = None;
+                let mut live_conversation: Option<(tc_core::PaneId, String)> = None;
                 if let Some(a) = self.automations.iter_mut().find(|x| x.id == auto_id) {
                     match (&outcome.session_id, outcome.status) {
                         // A run that failed on the conversation it resumed (gone, or from
@@ -3827,7 +3881,8 @@ impl App {
                         r.finished_at = Some(now_epoch_secs());
                         r.duration_secs = outcome.duration_secs;
                         r.account_used = outcome.account_used;
-                        r.session_id = outcome.session_id;
+                        r.session_id = outcome.run_session.or(outcome.session_id);
+                        live_conversation = r.live_pane.zip(r.session_id.clone());
                         r.workspace_path = outcome.workspace_path;
                         r.worktree_branch = outcome.worktree_branch;
                         r.worktree_base_commit = outcome.worktree_base_commit;
@@ -3841,6 +3896,15 @@ impl App {
                             notify_info = Some((a.name.clone(), a.project_name.clone(), outcome.summary_title));
                         }
                     }
+                }
+                // The run's tab still open: it holds that conversation (no hook said so for
+                // Antigravity CLI), so opening the run goes to it instead of a second agent.
+                if let Some((pid, sid)) = live_conversation
+                    && let Some(pane) = self.panes.get_mut(&pid)
+                    && pane.alive()
+                    && pane.agent_session.is_none()
+                {
+                    pane.agent_session = Some(sid);
                 }
                 self.mark_automations_dirty();
                 let notify_ok = self.settings.notifications.done || self.settings.notifications.failed;
@@ -3914,6 +3978,8 @@ impl App {
             );
             return;
         }
+        // The run's conversation, continued where it ran (Focus opens on it, not on a shell).
+        let conversation = if open_review { None } else { self.run_conversation(auto_id, &run) };
         let raw_dir = if run.workspace_path.is_dir() { run.workspace_path.clone() } else { proj_path.clone() };
         let target_dir = crate::paths::canonical(&raw_dir);
         let canonical_proj = crate::paths::canonical(&proj_path);
@@ -3982,6 +4048,14 @@ impl App {
         self.ensure_terminals_visible();
         if open_review {
             self.actions.push(crate::actions::Action::Review);
+        } else if let Some((agent, session, profile)) = conversation {
+            self.resume_project_session(ctx, pid, agent, session, profile);
+            self.toast_with(
+                ToastKind::Ok,
+                tf("Opened run #{}'s conversation in {}", &[&run.run_number.to_string(), &self.project_label(pid)]),
+                None,
+            );
+            return;
         } else {
             self.focus_request = self.current_pane();
         }
@@ -3990,6 +4064,37 @@ impl App {
             tf("Opened run #{} in {}", &[&run.run_number.to_string(), &self.project_label(pid)]),
             None,
         );
+    }
+
+    /// The agent, conversation id and account of a run's conversation, when it can be continued:
+    /// the one the run recorded, or (a run from before runs recorded it) the one begun with the
+    /// automation's prompt in the run's folder since the run started.
+    fn run_conversation(&self, auto_id: &str, run: &AutomationRun) -> Option<(AgentKind, String, Option<String>)> {
+        let auto = self.automations.iter().find(|a| a.id == auto_id)?;
+        if auto.agent == AgentKind::Custom {
+            return None;
+        }
+        // The account the run ended on ("a → b": the last); a fallback account may be another
+        // agent's.
+        let account = run.account_used.rsplit(" → ").next().unwrap_or("").trim();
+        let profile = self.profile_by_id(account);
+        let agent = profile.as_ref().map_or(auto.agent, |p| p.agent);
+        let dir = if run.workspace_path.is_dir() { run.workspace_path.as_path() } else { auto.project_path.as_path() };
+        let session = run.session_id.clone().filter(|s| !s.starts_with("auto-") && !s.starts_with("pane-")).or_else(|| {
+            // Begun with the prompt while the run ran (a later run's has the same prompt).
+            let roots = profiles::session_roots(profile.as_ref(), &paths::home_dir(), paths::data_dir());
+            let at = |secs: i64| UNIX_EPOCH + Duration::from_secs(u64::try_from(secs).unwrap_or(0));
+            let since = at(run.started_at.saturating_sub(5));
+            let until = run.finished_at.map(|f| at(f.saturating_add(120)));
+            tc_agent::sessions::begun_with(agent, dir, &roots, &auto.prompt, since, until)
+        })?;
+        tc_agent::sessions::resume_command(agent, "agent", &session)?;
+        // Claude Code keeps a conversation under the folder it ran in: one from a worktree
+        // removed since cannot be continued elsewhere.
+        if agent == AgentKind::Claude && !run.workspace_path.is_dir() {
+            return None;
+        }
+        Some((agent, session, profile.map(|p| p.id)))
     }
 
     pub fn toggle_automation_enabled(&mut self, auto_id: &str) {

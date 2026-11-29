@@ -194,6 +194,7 @@ def claude():
     trust_first(lambda p: idle(p) and "❯" in p.get("output", ""))
     p = pane()
     check((p.get("activity") or {}).get("mode") == "manual mode", f"mode chip reads manual mode ({p.get('activity')})")
+    history_part()
 
     send("Run this exact bash command and nothing else: touch c_bash_ok.txt")
     p = wait(asked("permission", "c_bash_ok"), 150, "bash permission")
@@ -262,6 +263,7 @@ def plan_part():
 
 def codex():
     trust_first(lambda p: idle(p) and "Ask Codex" in p.get("output", ""))
+    history_part()
     send("Run this exact command, it needs network so request escalated permissions for it: curl -sI https://example.com")
     p = wait(asked("permission", "curl"), 150, "codex command approval")
     q = p["prompt"]
@@ -295,6 +297,7 @@ def antigravity():
     trust_first(lambda p: idle(p) and "for shortcuts" in p.get("output", ""))
     p = pane()
     check((p.get("activity") or {}).get("mode") == "accept-edits", f"mode chip reads accept-edits ({p.get('activity')})")
+    history_part()
     send("Run this exact shell command using your command tool: curl -sI https://example.com")
     p = wait(asked("permission", "curl"), 150, "agy command permission")
     check(p["prompt"]["detail"] == "curl -sI https://example.com", f"command read ({p['prompt'].get('detail')!r})")
@@ -323,6 +326,50 @@ def antigravity():
     send("\x03", enter=False)
 
 
+READY = {
+    "claude": lambda p: idle(p) and "❯" in p.get("output", ""),
+    "codex": lambda p: idle(p) and "Ask Codex" in p.get("output", ""),
+    "antigravity": lambda p: idle(p) and "for shortcuts" in p.get("output", ""),
+}
+
+
+def history_part():
+    """A long answer: the phone's live output has only its end, `/history` has all of it."""
+    n = 150
+    send(f"Reply with the whole numbers from 1 to {n}, each on its own line, as plain text: no code block, no tools, nothing else.")
+    p = wait(lambda p: idle(p) and any(l.strip().endswith(str(n)) for l in p.get("output", "").splitlines()), 240, "the long answer")
+    time.sleep(1.0)
+
+    def numbers(text):
+        got = set()
+        for l in text.splitlines():
+            t = l.strip().lstrip("⏺•>─│ ").strip()
+            if t.isdigit():
+                got.add(int(t))
+        return got
+
+    live = numbers(pane()["output"])
+    # The agent writes its file a moment after its screen shows the answer.
+    t0 = time.time()
+    while True:
+        s, h = call("GET", f"/api/pane/{PANE}/history?lines=10000")
+        if s != 200 or set(range(1, n + 1)) <= numbers(h.get("text", "")) or time.time() - t0 > 20:
+            break
+        time.sleep(0.5)
+    note(f"INFO history complete after {time.time() - t0:.1f}s")
+    check(s == 200, f"history answered ({s})")
+    full = numbers(h.get("text", ""))
+    note(f"INFO live output has {len(live)} of the numbers, history {len(full)} ({h.get('lines')} lines, more={h.get('more')}, {h.get('source')})")
+    # Claude Code and Codex draw on the alternate screen (no scrollback): their conversation file.
+    want = "terminal" if AGENT == "antigravity" else "transcript"
+    check(h.get("source") == want, f"read from the {want} ({h.get('source')})")
+    check(len(live) < n, "the live output alone misses the start of the answer")
+    check(set(range(1, n + 1)) <= full, "history has the whole answer, from its first line")
+    s, few = call("GET", f"/api/pane/{PANE}/history?lines=20")
+    check(s == 200 and few.get("lines") == 20 and few.get("more") is True, f"a few lines, and more above ({few.get('lines')}, {few.get('more')})")
+    check(call("GET", "/api/pane/999999/history")[0] == 404, "an unknown pane is 404")
+
+
 def main():
     global TOKEN, PANE
     s, r = call("POST", "/api/pair", {"token": info["token"], "device_name": "e2e-phone"})
@@ -331,6 +378,10 @@ def main():
     p = wait(lambda p: p, 60, "the project's pane")
     PANE = p["id"]
     only = os.environ.get("E2E_ONLY")
+    if only == "history":
+        trust_first(READY[AGENT])
+        history_part()
+        return
     if only == "plan":
         trust_first(lambda p: idle(p) and "❯" in p.get("output", ""))
         plan_part()

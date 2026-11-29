@@ -218,7 +218,7 @@ fn strip_verbatim_str(s: &str) -> String {
     }
 }
 
-fn strip_verbatim(path: &Path) -> PathBuf {
+pub(crate) fn strip_verbatim(path: &Path) -> PathBuf {
     PathBuf::from(strip_verbatim_str(&path.to_string_lossy()))
 }
 
@@ -340,7 +340,7 @@ fn claude_session(path: &Path, updated: SystemTime) -> Option<Session> {
 // ----- Codex ----------------------------------------------------------------------------------
 
 /// The folders under `dir` (or its files), newest name first.
-fn names_desc(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn names_desc(dir: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = fs::read_dir(dir).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
     v.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
     v
@@ -548,6 +548,146 @@ fn antigravity(project: &Path, root: &Path, limit: usize) -> Vec<Session> {
     out.sort_by_key(|s| std::cmp::Reverse(s.updated));
     out.truncate(limit);
     out
+}
+
+// ----- A run's conversation, by its prompt -----------------------------------------------------
+
+/// The start of a prompt, to tell conversations apart by (spaces and case aside).
+fn prompt_key(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase().chars().take(48).collect()
+}
+
+/// The conversation the agent began with `prompt` in `project` between `since` and `until`: the
+/// one begun first. For a run that kept no conversation id (Antigravity CLI tells none; runs
+/// before TernaryCode 0.3.36 kept none): each conversation's own start is read, its first
+/// prompt and when it was written.
+pub fn begun_with(agent: AgentKind, project: &Path, roots: &Roots, prompt: &str, since: SystemTime, until: Option<SystemTime>) -> Option<String> {
+    let want = prompt_key(prompt);
+    if want.is_empty() {
+        return None;
+    }
+    let (lo, hi) = (unix_secs(since), until.map_or(i64::MAX, unix_secs));
+    let mut best: Option<(i64, String)> = None;
+    let mut consider = |at: Option<i64>, first: Option<String>, id: String| {
+        if let (Some(at), Some(first)) = (at, first)
+            && at >= lo
+            && at <= hi
+            && prompt_key(&first) == want
+            && valid_session_id(&id)
+            && best.as_ref().is_none_or(|(t, _)| at < *t)
+        {
+            best = Some((at, id));
+        }
+    };
+    let written_since = |p: &Path| modified(p) >= since;
+    match agent {
+        AgentKind::Claude => {
+            let mut dirs = vec![roots.claude.join("projects").join(claude_dir_name(project))];
+            if let Ok(real) = fs::canonicalize(project) {
+                let dir = roots.claude.join("projects").join(claude_dir_name(&strip_verbatim(&real)));
+                if !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
+            for path in dirs.iter().filter_map(|d| fs::read_dir(d).ok()).flat_map(|r| r.flatten()).map(|e| e.path()) {
+                if path.extension().is_none_or(|x| x != "jsonl") || !written_since(&path) {
+                    continue;
+                }
+                let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+                let (head, _) = edges(&path, 64 * 1024, 0);
+                let first = head.iter().filter(|l| l.contains("\"type\":\"user\"")).find_map(|l| {
+                    let v: Value = serde_json::from_str(l).ok()?;
+                    if v["isMeta"].as_bool() == Some(true) || v["isSidechain"].as_bool() == Some(true) {
+                        return None;
+                    }
+                    let t = content_text(&v["message"]["content"]).filter(|s| typed_prompt(s))?;
+                    Some((v["timestamp"].as_str().and_then(parse_iso_unix), t))
+                });
+                if let Some((at, t)) = first {
+                    consider(at, Some(t), id);
+                }
+            }
+        }
+        AgentKind::Codex => {
+            let project_canon = fs::canonicalize(project).ok();
+            let mut looked = 0;
+            'days: for year in names_desc(&roots.codex.join("sessions")) {
+                for month in names_desc(&year) {
+                    for day in names_desc(&month) {
+                        for path in names_desc(&day) {
+                            looked += 1;
+                            if looked > 600 {
+                                break 'days;
+                            }
+                            if path.extension().is_none_or(|x| x != "jsonl") || !written_since(&path) {
+                                continue;
+                            }
+                            let Ok(f) = File::open(&path) else { continue };
+                            let mut lines = BufReader::new(f).lines().map_while(Result::ok);
+                            let Some(meta) = lines.next().and_then(|l| serde_json::from_str::<Value>(&l).ok()) else { continue };
+                            let payload = &meta["payload"];
+                            let Some(cwd) = text(&payload["cwd"]) else { continue };
+                            if !same_folder_canon(Path::new(&cwd), project, project_canon.as_deref()) {
+                                continue;
+                            }
+                            let Some(id) = text(&payload["id"]).or_else(|| text(&payload["session_id"])) else { continue };
+                            let at = payload["timestamp"].as_str().or(meta["timestamp"].as_str()).and_then(parse_iso_unix);
+                            let first = lines.take(600).find_map(|l| {
+                                if !l.contains("UserMessage") && !l.contains("user_message") {
+                                    return None;
+                                }
+                                let v: Value = serde_json::from_str(&l).ok()?;
+                                let p = &v["payload"];
+                                let t = if p["type"] == "item_completed" && p["item"]["type"] == "UserMessage" {
+                                    p["item"]["content"].as_array()?.iter().find_map(|b| text(&b["text"]))
+                                } else if p["type"] == "user_message" {
+                                    text(&p["message"])
+                                } else {
+                                    None
+                                }?;
+                                typed_prompt(&t).then_some(t)
+                            });
+                            consider(at, first, id);
+                        }
+                    }
+                }
+            }
+        }
+        AgentKind::Antigravity => {
+            // Its own log of each conversation (`brain/<id>/.system_generated/logs`), the first
+            // step being the user's request.
+            let base = &roots.antigravity;
+            for brain in [base.join("brain"), base.join("antigravity-cli").join("brain"), base.join(".gemini").join("antigravity-cli").join("brain")] {
+                for dir in fs::read_dir(&brain).into_iter().flatten().flatten() {
+                    let log = dir.path().join(".system_generated").join("logs").join("transcript.jsonl");
+                    if !log.is_file() || !written_since(&log) {
+                        continue;
+                    }
+                    let Some(id) = dir.file_name().to_str().map(str::to_string) else { continue };
+                    let (head, _) = edges(&log, 32 * 1024, 0);
+                    let first = head.iter().find_map(|l| {
+                        let v: Value = serde_json::from_str(l).ok()?;
+                        if v["type"] != "USER_INPUT" {
+                            return None;
+                        }
+                        let content = v["content"].as_str()?;
+                        let request = content
+                            .split_once("<USER_REQUEST>")
+                            .and_then(|(_, r)| r.split_once("</USER_REQUEST>"))
+                            .map_or(content, |(r, _)| r)
+                            .trim()
+                            .to_string();
+                        Some((v["created_at"].as_str().and_then(parse_iso_unix), request))
+                    });
+                    if let Some((at, t)) = first {
+                        consider(at, Some(t), id);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    best.map(|(_, id)| id)
 }
 
 /// Token consumption summed from real agent session logs under a profile's config folder.
@@ -2327,5 +2467,107 @@ mod tests {
         let sess = claude_session(&file, SystemTime::UNIX_EPOCH).expect("session parsed");
         assert_eq!(sess.branch.as_deref(), Some("feat/fix"));
         assert!(sess.title.starts_with("Investigate"));
+    }
+}
+
+#[cfg(test)]
+mod begun_with_tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("tc-begun-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn write(path: &Path, lines: &[Value]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, lines.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
+    }
+
+    /// 2026-01-01T10:00:00Z plus `secs`.
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_261_600 + secs)
+    }
+
+    const PROMPT: &str = "Run the nightly checks\nand report.";
+
+    #[test]
+    fn claude_by_its_first_prompt_and_start() {
+        let home = tmp("claude");
+        let roots = Roots::under(&home);
+        let project = Path::new("/work/app");
+        let dir = home.join(".claude/projects").join(claude_dir_name(project));
+        let conv = |id: &str, ts: &str, prompt: &str| {
+            write(
+                &dir.join(format!("{id}.jsonl")),
+                &[
+                    json!({"type":"user","isMeta":true,"timestamp":ts,"message":{"content":"<local-command-caveat>x</local-command-caveat>"}}),
+                    json!({"type":"user","timestamp":ts,"message":{"content":prompt}}),
+                    json!({"type":"ai-title","aiTitle":"Nightly checks"}),
+                ],
+            )
+        };
+        conv("aaaaaaaa-0000-4000-8000-000000000001", "2026-01-01T10:00:30Z", "Run the nightly  checks and report.");
+        conv("aaaaaaaa-0000-4000-8000-000000000002", "2026-01-01T10:00:10Z", "Something else entirely");
+        conv("aaaaaaaa-0000-4000-8000-000000000003", "2026-01-01T12:00:00Z", PROMPT);
+        // The run's (10:00–10:05): the one begun with its prompt then, whatever its title.
+        assert_eq!(begun_with(AgentKind::Claude, project, &roots, PROMPT, at(0), Some(at(300))).as_deref(), Some("aaaaaaaa-0000-4000-8000-000000000001"));
+        // A later run (11:59–): its own, not the earlier one.
+        assert_eq!(begun_with(AgentKind::Claude, project, &roots, PROMPT, at(7140), None).as_deref(), Some("aaaaaaaa-0000-4000-8000-000000000003"));
+        // Another prompt: none rather than a guess.
+        assert_eq!(begun_with(AgentKind::Claude, project, &roots, "Fix the flaky test", at(0), None), None);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn codex_by_folder_prompt_and_start() {
+        let home = tmp("codex");
+        let roots = Roots::under(&home);
+        let day = home.join(".codex/sessions/2026/01/01");
+        let conv = |id: &str, cwd: &str, ts: &str, prompt: &str| {
+            write(
+                &day.join(format!("rollout-2026-01-01T10-00-00-{id}.jsonl")),
+                &[
+                    json!({"type":"session_meta","timestamp":ts,"payload":{"id":id,"cwd":cwd,"timestamp":ts}}),
+                    json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>x</environment_context>"}]}}),
+                    json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":prompt}]}}}),
+                ],
+            )
+        };
+        conv("01a20000-0000-7000-8000-000000000001", "/work/other", "2026-01-01T10:00:05Z", PROMPT);
+        conv("01a20000-0000-7000-8000-000000000002", "/work/app", "2026-01-01T10:00:20Z", PROMPT);
+        assert_eq!(
+            begun_with(AgentKind::Codex, Path::new("/work/app"), &roots, PROMPT, at(0), Some(at(300))).as_deref(),
+            Some("01a20000-0000-7000-8000-000000000002")
+        );
+        assert_eq!(begun_with(AgentKind::Codex, Path::new("/work/app"), &roots, PROMPT, at(600), None), None, "begun before the run");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn antigravity_by_its_request() {
+        let home = tmp("agy");
+        let roots = Roots::under(&home);
+        let brain = home.join(".gemini/antigravity-cli/brain");
+        let conv = |id: &str, ts: &str, request: &str| {
+            write(
+                &brain.join(id).join(".system_generated/logs/transcript.jsonl"),
+                &[
+                    json!({"step_index":0,"type":"USER_INPUT","created_at":ts,"content":format!("<USER_REQUEST>\n{request}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: x.\n</ADDITIONAL_METADATA>")}),
+                    json!({"step_index":1,"type":"SYSTEM_MESSAGE","created_at":ts,"content":"x"}),
+                ],
+            )
+        };
+        conv("95eaec6d-8234-44c8-ac04-9fcd338a0dd4", "2026-01-01T10:00:40Z", PROMPT);
+        conv("95eaec6d-8234-44c8-ac04-9fcd338a0dd5", "2026-01-01T10:00:50Z", "Reply with only DONE");
+        assert_eq!(
+            begun_with(AgentKind::Antigravity, Path::new("/anywhere"), &roots, PROMPT, at(0), Some(at(300))).as_deref(),
+            Some("95eaec6d-8234-44c8-ac04-9fcd338a0dd4")
+        );
+        let _ = fs::remove_dir_all(&home);
     }
 }

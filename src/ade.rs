@@ -1763,6 +1763,34 @@ impl App {
                 }
             })
             .collect();
+        // The phone reads these panes' earlier output (`/history`) straight from their terminals,
+        // or for Claude Code and Codex (full-screen: no scrollback) from their conversation files.
+        if let Some(c) = &self.companion {
+            let home = paths::home_dir();
+            let data = paths::data_dir().to_path_buf();
+            let shown: Vec<&crate::pane::Pane> = panes.iter().filter_map(|cp| self.panes.get(&cp.id)).collect();
+            let agent_of = |p: &crate::pane::Pane| p.tracker.agent.filter(|a| matches!(a, AgentKind::Claude | AgentKind::Codex));
+            let sources = shown
+                .iter()
+                .map(|p| {
+                    let transcript = agent_of(p).map(|agent| {
+                        let profile = p.active_profile.as_deref().and_then(|id| profiles_cfg.iter().find(|x| x.id == id && x.agent == agent));
+                        // Without the id a hook tells, the conversation written to last in the
+                        // folder: only when no other pane runs this agent there.
+                        let alone = shown.iter().filter(|o| agent_of(o) == Some(agent) && o.cwd == p.cwd).count() == 1;
+                        crate::companion::TranscriptRef {
+                            agent,
+                            session: p.agent_session.clone().filter(|s| tc_agent::sessions::valid_session_id(s)),
+                            cwd: p.cwd.clone(),
+                            roots: profiles::session_roots(profile, &home, &data),
+                            since: p.agent_started_at.filter(|_| alone).and_then(|t| std::time::SystemTime::now().checked_sub(t.elapsed())),
+                        }
+                    });
+                    (p.id, crate::companion::HistorySource { term: p.shared.clone(), transcript })
+                })
+                .collect();
+            c.set_history_sources(sources, secrets.clone());
+        }
         panes.sort_by_key(|p| {
             (
                 p.rate_limit.is_none(),

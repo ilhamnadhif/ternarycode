@@ -11,6 +11,7 @@ pub mod proc;
 pub mod protocol;
 pub mod server;
 pub mod sessions;
+pub mod transcript;
 pub mod shell;
 
 /// Environment variables every pane gets, read by `ternarycode-hook`.

@@ -975,5 +975,23 @@ for AGP in claude codex antigravity; do
     fi
 done
 
+# 13. Open in Focus continues a run's conversation, with REAL agents (opt-in: uses their sign-ins):
+#     scripts/e2e.sh automations-open-claude | automations-open-codex | automations-open-antigravity
+#     A live run in a worktree (its trust question answered Yes, wherever the cursor starts)
+#     finishes; its tab is closed; Open in Focus starts the agent on the run's conversation
+#     (the reply shows again, and the tab holds the run's conversation id). Then as for a run
+#     recorded before runs kept the id: found again by the automation's prompt.
+for AGO in claude codex antigravity; do
+    case "$AGO" in claude) BINO=claude;; codex) BINO=codex;; *) BINO=agy;; esac
+    if [ "$ONLY" = "automations-open-$AGO" ] && command -v "$BINO" >/dev/null 2>&1; then
+        O_REPO="$WORK/open-$AGO"
+        mkdir -p "$O_REPO"
+        (cd "$O_REPO" && git init -q -b main && printf 'hi\n' > notes.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm init)
+        SAVED_AGENT_HOME="$TERNARYCODE_AGENT_HOME"; unset TERNARYCODE_AGENT_HOME
+        TERNARYCODE_DEV_WAIT=240 run "automations-open-$AGO" 900 "sleep 1000;; action add-project $O_REPO;; sleep 1500;; automation-add Conv|$AGO|live|worktree|Reply with only the word ZEBRA-7 and nothing else. Do not use any tools.;; wait-automation-live-pane Conv;; wait-automation Conv|clean;; close-run-tab Conv|0;; sleep 1000;; click nav:automations;; sleep 600;; click auto-run-open;; sleep 1500;; expect-view focus;; wait-screen ZEBRA-7;; expect-run-conversation Conv|0;; shot e2e-open-conversation-$AGO;; close-focused;; sleep 1500;; automation-forget-conversation Conv|0;; click nav:automations;; sleep 600;; click auto-run-open;; sleep 1500;; expect-view focus;; wait-screen ZEBRA-7;; quit"
+        export TERNARYCODE_AGENT_HOME="$SAVED_AGENT_HOME"
+    fi
+done
+
 echo "---- $PASS passed, $FAIL failed (logs: $WORK)"
 [ "$FAIL" -eq 0 ]

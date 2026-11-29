@@ -112,7 +112,7 @@ TernaryCode updates itself (the `.deb`, `.rpm`, and portable `.zip` through a ne
 
 ### Phone
 
-Turn on **Settings → Phone**, scan the QR code, and follow every agent from your phone on the same Wi-Fi (or your own tunnel): live output, follow-ups and account switches. Whatever Claude Code, Codex or Antigravity CLI asks on its terminal shows on the phone as a card with buttons: a command or an edit to allow (once, always, or no with a note for the agent), a question with choices (one, several, or your own words), a plan to approve or change, a folder to trust, a menu such as `/model`. TernaryCode reads the question from the agent's screen and types the keys for your answer, and refuses an answer to a question that changed in the meantime. Each phone gets its own revocable token.
+Turn on **Settings → Phone**, scan the QR code, and follow every agent from your phone on the same Wi-Fi (or your own tunnel): live output, follow-ups and account switches. Whatever Claude Code, Codex or Antigravity CLI asks on its terminal shows on the phone as a card with buttons: a command or an edit to allow (once, always, or no with a note for the agent), a question with choices (one, several, or your own words), a plan to approve or change, a folder to trust, a menu such as `/model`. TernaryCode reads the question from the agent's screen and types the keys for your answer, and refuses an answer to a question that changed in the meantime. Scroll up past the top of the live output to read further back: the terminal's scrollback, or for Claude Code and Codex (which draw full-screen) their own conversation log. Each phone gets its own revocable token.
 
 ## Keyboard shortcuts
 

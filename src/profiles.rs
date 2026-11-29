@@ -333,6 +333,19 @@ pub fn detect_agy_plan(screen: &str) -> Option<String> {
     None
 }
 
+/// Where the agent keeps its conversations for `profile` (the agents' own folders without one,
+/// or for an account on the default sign-in): what `tc_agent::sessions` lists and reads.
+pub fn session_roots(profile: Option<&AgentProfile>, home: &Path, data_dir: &Path) -> tc_agent::sessions::Roots {
+    if let Some(p) = profile.filter(|p| !p.use_default_auth || has_custom_config_dir(p)) {
+        let dir = resolved_config_dir(p, home, data_dir);
+        return tc_agent::sessions::Roots { claude: dir.clone(), codex: dir.clone(), gemini: dir.clone(), antigravity: dir };
+    }
+    match std::env::var_os("TERNARYCODE_AGENT_HOME").filter(|_| cfg!(debug_assertions)) {
+        Some(h) => tc_agent::sessions::Roots::under(Path::new(&h)),
+        None => tc_agent::sessions::Roots::from_env(home),
+    }
+}
+
 pub fn has_custom_config_dir(profile: &AgentProfile) -> bool {
     profile.config_dir.as_ref().is_some_and(|d| !d.as_os_str().is_empty())
 }

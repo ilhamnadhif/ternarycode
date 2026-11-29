@@ -1160,6 +1160,41 @@ impl App {
                     self.devtest.check(false, &format!("automation-add needs 5 fields and an active project: {arg}"));
                 }
             }
+            // `close-run-tab <name>|<ix>`: closes the live tab of run <ix> (0: the latest) of
+            // automation <name>, as the user may.
+            "close-run-tab" => {
+                let (name, ix) = arg.split_once('|').unwrap_or((arg.trim(), "0"));
+                let ix: usize = ix.trim().parse().unwrap_or(0);
+                let pane = self.automations.iter().find(|a| a.name == name.trim()).and_then(|a| a.runs.get(ix)).and_then(|r| r.live_pane);
+                match pane.filter(|p| self.panes.contains_key(p)) {
+                    Some(p) => self.close_pane(ctx, p),
+                    None => self.devtest.check(false, &format!("close-run-tab {arg}: the run has no tab")),
+                }
+            }
+            // `close-focused`: closes the focused terminal.
+            "close-focused" => {
+                if let Some(p) = self.current_pane() {
+                    self.close_pane(ctx, p);
+                }
+            }
+            // `automation-forget-conversation <name>|<ix>`: the run keeps no conversation id, as
+            // runs recorded before 0.3.36 (Fresh ones) did not.
+            "automation-forget-conversation" => {
+                let (name, ix) = arg.split_once('|').unwrap_or((arg.trim(), "0"));
+                let ix: usize = ix.trim().parse().unwrap_or(0);
+                if let Some(r) = self.automations.iter_mut().find(|a| a.name == name.trim()).and_then(|a| a.runs.get_mut(ix)) {
+                    r.session_id = None;
+                }
+            }
+            // `expect-run-conversation <name>|<ix>`: run <ix> of automation <name> recorded its
+            // conversation, and the focused terminal holds it (Open in Focus continued it).
+            "expect-run-conversation" => {
+                let (name, ix) = arg.split_once('|').unwrap_or((arg.trim(), "0"));
+                let ix: usize = ix.trim().parse().unwrap_or(0);
+                let run = self.automations.iter().find(|a| a.name == name.trim()).and_then(|a| a.runs.get(ix)).and_then(|r| r.session_id.clone());
+                let pane = self.current_pane().and_then(|id| self.panes.get(&id)).and_then(|p| p.agent_session.clone());
+                self.devtest.check(run.is_some() && run == pane, &format!("expect-run-conversation {arg} (run {run:?}, pane {pane:?})"));
+            }
             // `automation-run <name>`: its schedule fires now (Run now is hidden while it runs).
             "automation-run" => {
                 if let Some(id) = self.automations.iter().find(|a| a.name == arg.trim()).map(|a| a.id.clone()) {

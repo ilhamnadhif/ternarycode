@@ -1401,8 +1401,10 @@ impl App {
                     if open_b
                         .on_hover_text(if has_live_tab {
                             t("Jump directly to this automation's live interactive terminal tab")
+                        } else if sel_run.session_id.is_some() && auto.agent != AgentKind::Custom {
+                            t("Continue this run's conversation in Focus")
                         } else {
-                            t("Open this run's project or worktree in Focus")
+                            t("Open this run's project or worktree in Focus (with its conversation, when it can be found)")
                         })
                         .clicked()
                     {

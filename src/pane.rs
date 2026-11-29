@@ -459,28 +459,7 @@ impl Pane {
     /// Plain-text snapshot of the last `max_lines` visible lines of this terminal (trimmed), used
     /// for rate-limit detection, failover handoff context, and Mobile Companion live streaming.
     pub fn screen_tail(&self, max_lines: usize) -> String {
-        use tc_term::alacritty_terminal::grid::Dimensions;
-        use tc_term::alacritty_terminal::index::{Column, Line};
-        let term = self.shared.term.lock();
-        let rows = term.screen_lines();
-        let cols = term.columns();
-        let mut lines: Vec<String> = (0..rows as i32)
-            .map(|l| {
-                let row = &term.grid()[Line(l)];
-                (0..cols)
-                    .map(|c| row[Column(c)].c)
-                    .collect::<String>()
-                    .trim_end()
-                    .to_string()
-            })
-            .collect();
-        while lines.last().is_some_and(|l| l.is_empty()) {
-            lines.pop();
-        }
-        if lines.len() > max_lines {
-            lines.drain(..lines.len() - max_lines);
-        }
-        lines.join("\n")
+        terminal_text(&self.shared, max_lines, false).0
     }
 
     /// No shell has been started in this pane yet (restored, not shown since).
@@ -1787,6 +1766,33 @@ pub(crate) fn normalize_limit_sig(sig: &str) -> String {
         }
     }
     out
+}
+
+/// The terminal's text as rows (trailing spaces and the blank rows at the bottom left out): the
+/// last `max_lines` of the screen, or with `scrollback` of the scrollback and the screen, and
+/// whether rows above them were left out. A full-screen program's screen has no scrollback.
+pub fn terminal_text(shared: &SharedTerm, max_lines: usize, scrollback: bool) -> (String, bool) {
+    use tc_term::alacritty_terminal::grid::Dimensions;
+    use tc_term::alacritty_terminal::index::{Column, Line};
+    let term = shared.term.lock();
+    let cols = term.columns();
+    let top = if scrollback { -(term.grid().history_size() as i32) } else { 0 };
+    let row = |l: i32| {
+        let row = &term.grid()[Line(l)];
+        (0..cols).map(|c| row[Column(c)].c).collect::<String>().trim_end().to_string()
+    };
+    // From the bottom up, so that only the rows sent are read.
+    let mut l = term.screen_lines() as i32 - 1;
+    while l >= top && row(l).is_empty() {
+        l -= 1;
+    }
+    let mut lines = Vec::new();
+    while l >= top && lines.len() < max_lines {
+        lines.push(row(l));
+        l -= 1;
+    }
+    lines.reverse();
+    (lines.join("\n"), l >= top)
 }
 
 #[cfg(test)]

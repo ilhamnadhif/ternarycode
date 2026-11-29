@@ -228,6 +228,83 @@ pub(crate) struct ServerState {
     pub(crate) relay_status: RwLock<RelayStatus>,
     pub(crate) tx: Sender<AppMsg>,
     pub(crate) ctx: egui::Context,
+    /// The terminals of the panes in the last snapshot, for their scrollback (`/history`).
+    history: RwLock<HistorySources>,
+}
+
+#[derive(Default)]
+struct HistorySources {
+    panes: HashMap<PaneId, HistorySource>,
+    secrets: Vec<String>,
+}
+
+/// Where a pane's earlier output is read from.
+#[derive(Clone)]
+pub struct HistorySource {
+    pub term: tc_term::core::SharedTerm,
+    /// The agent's own conversation, read while it draws on the alternate screen (no scrollback).
+    pub transcript: Option<TranscriptRef>,
+}
+
+/// A full-screen agent's conversation file: by its id, or (none told) the one it wrote to last
+/// in its folder since it started.
+#[derive(Clone)]
+pub struct TranscriptRef {
+    pub agent: AgentKind,
+    pub session: Option<String>,
+    pub cwd: std::path::PathBuf,
+    pub roots: tc_agent::sessions::Roots,
+    pub since: Option<std::time::SystemTime>,
+}
+
+/// How much of a conversation file is read, from its end.
+const TRANSCRIPT_BUDGET: u64 = 32 * 1024 * 1024;
+
+/// The conversation of a full-screen agent as lines, and whether its start was left out.
+fn transcript_lines(src: &HistorySource) -> Option<(Vec<String>, bool)> {
+    let t = src.transcript.as_ref()?;
+    if !tc_term::core::in_alt_screen(&src.term) {
+        return None;
+    }
+    let path = t
+        .session
+        .as_deref()
+        .and_then(|id| tc_agent::transcript::find(t.agent, &t.roots, &t.cwd, id))
+        .or_else(|| t.since.and_then(|since| tc_agent::transcript::latest_since(t.agent, &t.roots, &t.cwd, since)))?;
+    let (lines, cut) = tc_agent::transcript::render(t.agent, &path, TRANSCRIPT_BUDGET);
+    (!lines.is_empty()).then_some((lines, cut))
+}
+
+/// The most rows `/history` sends, and the most text (a relay carries it in one message).
+const HISTORY_MAX_LINES: usize = 10_000;
+const HISTORY_MAX_BYTES: usize = 400 * 1024;
+
+/// The JSON `/history` answers with: the pane's scrollback and screen, or for a full-screen agent
+/// its conversation (at most `want` rows and `HISTORY_MAX_BYTES`), secrets taken out.
+fn history_json(src: &HistorySource, want: usize, secrets: &[String]) -> String {
+    let (text, mut more, source) = match transcript_lines(src) {
+        Some((lines, cut)) => {
+            let from = lines.len().saturating_sub(want);
+            (lines[from..].join("\n"), cut || from > 0, "transcript")
+        }
+        None => {
+            let (text, more) = crate::pane::terminal_text(&src.term, want, true);
+            (text, more, "terminal")
+        }
+    };
+    let mut text = crate::profiles::redact_secrets(&text, secrets);
+    if text.len() > HISTORY_MAX_BYTES {
+        let mut cut = text.len() - HISTORY_MAX_BYTES;
+        while !text.is_char_boundary(cut) {
+            cut += 1;
+        }
+        // Whole rows only.
+        let start = text[cut..].find('\n').map_or(text.len(), |i| cut + i + 1);
+        text.drain(..start);
+        more = true;
+    }
+    let lines = if text.is_empty() { 0 } else { text.matches('\n').count() + 1 };
+    serde_json::json!({ "text": text, "lines": lines, "more": more, "source": source }).to_string()
 }
 
 impl ServerState {
@@ -320,6 +397,7 @@ impl CompanionHandle {
             relay_status: RwLock::new(initial_relay_status),
             tx,
             ctx,
+            history: RwLock::new(HistorySources::default()),
         });
         let mut attempts = 0u8;
         let std_listener = loop {
@@ -451,6 +529,12 @@ impl CompanionHandle {
     /// When false, the UI loop skips snapshot serialization for zero idle CPU overhead.
     pub fn has_active_clients(&self) -> bool {
         self.shared.has_active_clients()
+    }
+
+    /// The panes' terminals (and the secrets to take out of their text) a phone may read the
+    /// scrollback of: those of the snapshot being published.
+    pub fn set_history_sources(&self, panes: HashMap<PaneId, HistorySource>, secrets: Vec<String>) {
+        *self.shared.history.write() = HistorySources { panes, secrets };
     }
 
     /// Marks the cached snapshot stale without building JSON when no mobile client is connected.
@@ -1023,7 +1107,7 @@ pub(crate) async fn dispatch_http_request(
     state: &Arc<ServerState>,
     method: &str,
     path: &str,
-    _query: &str,
+    query: &str,
     auth_header: Option<&str>,
     client_ip: IpAddr,
     body: &[u8],
@@ -1163,6 +1247,27 @@ pub(crate) async fn dispatch_http_request(
             let _ = state.tx.send(AppMsg::Companion(cmd));
             state.ctx.request_repaint();
             json(200, r#"{"ok":true}"#.into())
+        }
+        ("GET", p) if p.strip_prefix("/api/pane/").and_then(|s| s.strip_suffix("/history")).is_some() => {
+            let id_str = p.strip_prefix("/api/pane/").and_then(|s| s.strip_suffix("/history")).unwrap_or("");
+            let Ok(pane) = id_str.parse::<PaneId>() else {
+                return json(400, r#"{"error":"bad pane id"}"#.into());
+            };
+            let want = query_param(query, "lines").and_then(|v| v.parse::<usize>().ok()).unwrap_or(2000).clamp(1, HISTORY_MAX_LINES);
+            // Taken out of the lock: the UI thread replaces these with each snapshot.
+            let source = {
+                let h = state.history.read();
+                h.panes.get(&pane).cloned().map(|src| (src, h.secrets.clone()))
+            };
+            let Some((src, secrets)) = source else {
+                return json(404, r#"{"error":"no such pane"}"#.into());
+            };
+            // A long scrollback or conversation takes a moment to read: not on the server's own
+            // workers.
+            match tokio::task::spawn_blocking(move || history_json(&src, want, &secrets)).await {
+                Ok(body) => json(200, body),
+                Err(_) => json(500, r#"{"error":"could not read the terminal"}"#.into()),
+            }
         }
         ("POST", p) if p.strip_prefix("/api/pane/").and_then(|s| s.strip_suffix("/answer")).is_some() => {
             let id_str = p.strip_prefix("/api/pane/").and_then(|s| s.strip_suffix("/answer")).unwrap_or("");
@@ -1588,6 +1693,79 @@ mod tests {
         assert!(saw_sync, "connecting while dirty must trigger SyncSnapshot");
         let first_frame = sse_thread.join().unwrap();
         assert!(first_frame.contains("fresh-on-connect"), "{first_frame}");
+    }
+
+    fn term_with(text: &str, cols: usize) -> tc_term::core::SharedTerm {
+        let (shared, rx) = tc_term::core::new_terminal(
+            tc_term::core::term_config(10_000, tc_term::prefs::CursorStyle::Block, false),
+            tc_term::core::GridSize { cols, rows: 10 },
+            (&tc_term::scheme::SCHEMES[0]).into(),
+        );
+        let mut f = tc_term::core::Feeder::new(shared.clone(), rx);
+        f.feed(text.as_bytes());
+        shared
+    }
+
+    fn history(src: &HistorySource, want: usize, secrets: &[String]) -> serde_json::Value {
+        serde_json::from_str(&history_json(src, want, secrets)).unwrap()
+    }
+
+    #[test]
+    fn history_reads_the_scrollback_or_a_full_screen_agents_conversation() {
+        let lines: String = (1..=120).map(|i| format!("line {i}\r\n")).collect();
+        let term = term_with(&format!("{lines}token sk-secret-123\r\n"), 40);
+        let src = HistorySource { term: term.clone(), transcript: None };
+        // The live output is the screen only; the history goes back to the first line.
+        assert!(!crate::pane::terminal_text(&term, 1000, false).0.contains("line 1\n"));
+        let all = history(&src, 1000, &["sk-secret-123".into()]);
+        assert_eq!(all["source"], "terminal");
+        assert_eq!(all["more"], false);
+        assert_eq!(all["lines"], 121);
+        let text = all["text"].as_str().unwrap();
+        assert!(text.starts_with("line 1\nline 2\n"), "{text}");
+        assert!(!text.contains("sk-secret-123"), "secrets taken out");
+        // The last rows only, and more above them.
+        let few = history(&src, 20, &[]);
+        assert_eq!((few["lines"].as_u64(), few["more"].as_bool()), (Some(20), Some(true)));
+        assert!(few["text"].as_str().unwrap().starts_with("line 102\n"));
+
+        // Too much text for one relay message: whole rows from the end.
+        let wide: String = (0..3000).map(|i| format!("{i:05} {}\r\n", "x".repeat(180))).collect();
+        let big = history(&HistorySource { term: term_with(&wide, 200), transcript: None }, 10_000, &[]);
+        let text = big["text"].as_str().unwrap();
+        assert!(text.len() <= HISTORY_MAX_BYTES && big["more"] == true);
+        assert!(text.lines().all(|l| l.len() == 186), "no row cut");
+        assert!(text.ends_with(&format!("02999 {}", "x".repeat(180))));
+
+        // Claude Code on the alternate screen: its conversation file.
+        let home = std::env::temp_dir().join(format!("tc-history-{}", std::process::id()));
+        let cwd = std::path::PathBuf::from("/work/app");
+        let id = "0b5a3e4c-1111-4222-8333-444455556666";
+        let dir = home.join(".claude/projects").join(tc_agent::sessions::claude_dir_name(&cwd));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows: String = [
+            serde_json::json!({"type":"user","message":{"role":"user","content":"Count to 3"}}),
+            serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"1\n2\n3"}]}}),
+        ]
+        .iter()
+        .map(|v| format!("{v}\n"))
+        .collect();
+        std::fs::write(dir.join(format!("{id}.jsonl")), rows).unwrap();
+        let transcript = TranscriptRef {
+            agent: AgentKind::Claude,
+            session: Some(id.into()),
+            cwd,
+            roots: tc_agent::sessions::Roots::under(&home),
+            since: None,
+        };
+        let full_screen = HistorySource { term: term_with("\x1b[?1049h3", 40), transcript: Some(transcript.clone()) };
+        let conv = history(&full_screen, 1000, &[]);
+        assert_eq!(conv["source"], "transcript");
+        assert_eq!(conv["text"], "> Count to 3\n\n⏺ 1\n  2\n  3");
+        // Back on the main screen (the agent quit): the terminal again.
+        let main_screen = HistorySource { term: term_with("$ ls\r\n", 40), transcript: Some(transcript) };
+        assert_eq!(history(&main_screen, 1000, &[])["source"], "terminal");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
