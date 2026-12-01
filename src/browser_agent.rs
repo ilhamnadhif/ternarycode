@@ -808,6 +808,18 @@ impl App {
         ids
     }
 
+    /// Answers the jobs acting on page `page` with `why` and takes them away (the page is built
+    /// again: what they wait for from it never comes).
+    pub(crate) fn end_browser_jobs_on(&mut self, page: PaneId, why: &str) {
+        let mut i = self.browser_jobs.len();
+        while i > 0 {
+            i -= 1;
+            if self.browser_jobs[i].browser == page {
+                self.end_job(i, Some(why.to_string()));
+            }
+        }
+    }
+
     /// Answers job `i` and takes it away.
     fn end_job(&mut self, i: usize, error: Option<String>) {
         let mut job = self.browser_jobs.remove(i);

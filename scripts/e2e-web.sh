@@ -236,6 +236,25 @@ if [ "$(uname)" = Linux ] && command -v xdotool >/dev/null; then
     run web-focus 60 "sleep 1000;; action add-project $P1;; sleep 1500;; action open-web $W/keys.html;; wait-browser Keys Page;; wait-pages 3*;; sleep 1500;; spawn sh $WORK/xclick.sh;; wait-page-focus;; sleep 600;; expect-page-keyboard yes;; focus-pane 0;; sleep 800;; expect-page-focus no;; expect-page-keyboard no;; spawn sh $WORK/xtype.sh;; wait-screen kept-42;; wait-web document.getElementById('k').value => \"\";; quit"
 fi
 
+# Browser profiles: logins of their own. who.html shows the cookie and the storage it finds
+# ("?set=X" keeps X, then goes back to the plain address). alpha keeps "a" in Default, then gets
+# a profile of its own (Client Acme), empty, where it keeps "b"; switching back and forth (an
+# action, and the chip's menu) shows each one's; a sign-in pop-up and an agent's page see the
+# page's (its own, or the user's it borrows: the page in front after). After a restart alpha is
+# still in Client Acme; Clear empties only it; Delete sends
+# alpha back to Default and the profile's folder goes (Linux).
+printf '<!doctype html><title>Who</title><body><script>var q = new URLSearchParams(location.search).get("set"); if (q) { document.cookie = "who=" + q + "; path=/; max-age=3600"; localStorage.setItem("who", q); location.replace("/who.html"); } else { var m = document.cookie.match(/(?:^|; )who=([^;]*)/); document.title = "Who: " + (m ? m[1] : "none") + " / " + (localStorage.getItem("who") || "none"); }</script></body>\n' > "$SITE/who.html"
+printf '<!doctype html><title>Popup Who</title><button id="go" style="font:30px sans-serif;margin:40px;padding:20px">Sign in</button><script>document.getElementById("go").onclick = function () { window.open("/whopopup.html", "who", "width=420,height=420"); }; window.addEventListener("message", function (e) { if (e.origin === location.origin) document.title = "Popup saw: " + e.data; });</script>\n' > "$SITE/whopop.html"
+printf '<!doctype html><title>Who Popup</title><script>var m = document.cookie.match(/(?:^|; )who=([^;]*)/); setTimeout(function () { window.opener.postMessage(m ? m[1] : "none", "*"); window.close(); }, 600);</script>\n' > "$SITE/whopopup.html"
+call wnav browser_navigate "{\"url\":\"localhost:$WEBPORT/who.html\"}"
+ASK=false preset web-profiles prof 'm wnav'
+run web-profiles 150 "sleep 1000;; action add-project $P1;; sleep 1500;; action web-profile-clear default;; sleep 1000;; action open-web $W/who.html?set=a;; wait-pages 3*;; wait-browser Who: a / a;; wait-store default;; expect-hidden browser-profile:3;; action web-profile-new Client Acme;; wait-store Client Acme;; wait-browser Who: none / none;; sleep 500;; expect-shown browser-profile:3;; save-web-profile-id Client Acme $WORK/acme-id.txt;; action browser-address;; sleep 300;; keys $W/who.html?set=b\\r;; wait-browser Who: b / b;; action web-profile-use default;; wait-store default;; wait-browser Who: a / a;; click browser-profile:3;; sleep 600;; shot web-profile-menu;; click-web-profile Client Acme;; wait-store Client Acme;; wait-browser Who: b / b;; action browser-address;; sleep 300;; keys $W/whopop.html\\r;; wait-browser Popup Who;; sleep 800;; web-click document.getElementById('go');; wait-browser Popup saw: b;; action run prof;; wait-screen ok-wnav;; expect-file $MCP/wnav.out Who: b / b;; quit"
+# The whole data folder: on Linux the profiles' logins are in it (WebKit's stores on macOS).
+rm -rf "$WORK/data-web-profiles-2"; cp -R "$WORK/data-web-profiles" "$WORK/data-web-profiles-2" 2>/dev/null
+GONE=""; [ "$(uname)" = Linux ] && GONE="expect-web-store-dir $WORK/acme-id.txt yes;; "
+GONE_AFTER=""; [ "$(uname)" = Linux ] && GONE_AFTER="expect-web-store-dir $WORK/acme-id.txt no;; "
+run web-profiles-2 120 "sleep 2000;; wait-store Client Acme;; wait-browser Who: b / b;; ${GONE}action web-profile-clear Client Acme;; sleep 2000;; action browser-reload;; wait-browser Who: none / none;; action web-profile-use default;; wait-store default;; wait-browser Who: a / a;; action web-profile-delete Client Acme;; wait-store default;; expect-web-profiles 0 1;; expect-hidden browser-profile:3;; wait-doomed 0;; ${GONE_AFTER}quit"
+
 # Run Agent starts each agent and its own screen opens: the pane's program is that agent, still
 # running seconds later (it did not stop at once on an error), and no "command not found". The
 # agents run as installed here, with your sign-ins (a pane's home is yours: on macOS `login` sets

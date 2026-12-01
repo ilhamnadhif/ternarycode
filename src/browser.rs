@@ -3,8 +3,8 @@
 //! address). Its page is the system's web view (WebKit on macOS), laid over the window where
 //! the pane is drawn. Out of view, or under something drawn over it (a dialog, the palette, a
 //! menu), it is hidden but keeps running; after a while out of view and unused its page is let
-//! go (asleep) and loaded again when it is shown. Logins are kept: one profile, on disk, for
-//! every project.
+//! go (asleep) and loaded again when it is shown. Logins are kept on disk, in the browser
+//! profile of the page's project (Default, or one of the user's: `Store`).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -76,14 +76,14 @@ pub type Page = objc2_web_kit::WKWebView;
 pub type PageRc = objc2::rc::Retained<Page>;
 #[cfg(windows)]
 pub use crate::browser_win::{
-    PageRc, View, back_in, bounds, build_view, clear_data, clicked_in, css_size, dim, edit_command, has_keyboard, is_loading, loading_in, page_key, print, run_js, run_js_in,
+    PageRc, View, back_in, bounds, build_view, clear_data, clicked_in, forget_store, remove_store, css_size, dim, edit_command, has_keyboard, is_loading, loading_in, page_key, print, run_js, run_js_in,
     snapshot_at, snapshot_view, turn_back, url_in, view_has_keyboard, web_pid, web_view_of,
 };
 #[cfg(windows)]
 pub use crate::browser_win::Page;
 #[cfg(target_os = "linux")]
 pub use crate::browser_linux::{
-    Page, PageRc, View, back_in, bounds, build_view, clear_data, clicked_in, css_size, dim, edit_command, has_keyboard, is_loading, loading_in, page_key, print, run_js, run_js_in,
+    Page, PageRc, View, back_in, bounds, build_view, clear_data, clicked_in, remove_store, css_size, dim, edit_command, has_keyboard, is_loading, loading_in, page_key, print, run_js, run_js_in,
     snapshot_at, snapshot_view, turn_back, url_in, view_has_keyboard, web_pid, web_view_of,
 };
 
@@ -281,6 +281,49 @@ pub struct ClosedPage {
 /// Closed pages kept to reopen (the oldest go first).
 pub const CLOSED_PAGES: usize = 25;
 
+/// Where a page keeps its logins, cookies and site data: Default (none), or a browser profile of
+/// the user's, by its id (`tc_core::model::WebProfile`).
+pub type Store = Option<String>;
+
+/// Whether pages can be kept in browser profiles besides Default here: macOS 14 and later
+/// (WebKit keeps one store per app before), Windows with a WebView2 Runtime that has profiles,
+/// and Linux.
+pub fn profiles_supported() -> bool {
+    // Tests see what an older system shows.
+    let off = cfg!(debug_assertions) && std::env::var_os("TERNARYCODE_NO_WEB_PROFILES").is_some();
+    !off && engine_profiles()
+}
+
+/// Whether this system's web view keeps pages in stores of their own (`profiles_supported`).
+fn engine_profiles() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *OK.get_or_init(|| objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion().majorVersion >= 14)
+    }
+    #[cfg(windows)]
+    {
+        crate::browser_win::profiles_supported()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        true
+    }
+}
+
+/// Browser profiles whose data an engine reported gone (`remove_store`), taken by the app.
+static REMOVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Notes that the data of profile `id` is gone from disk.
+pub(crate) fn store_removed(id: &str) {
+    REMOVED.lock().push(id.to_string());
+}
+
+/// The profiles whose data went since the last call.
+pub fn removed_stores() -> Vec<String> {
+    std::mem::take(&mut *REMOVED.lock())
+}
+
 /// Where a page's callbacks put what they report, and wake the window.
 #[derive(Clone)]
 pub struct Sink {
@@ -315,6 +358,9 @@ pub struct Browser {
     pub last_seen: Instant,
     /// The page was let go to save memory (loaded again when shown).
     pub asleep: bool,
+    /// The browser profile its web view was built in (it is built again when its project's
+    /// changes).
+    pub store: Store,
     /// Since when it has had no web view (asleep, or never shown yet).
     pub asleep_since: Option<Instant>,
     /// What the page does that sleeping would end (sound, camera, a form being filled in).
@@ -403,6 +449,7 @@ impl Browser {
             address: url.to_string(),
             last_seen: Instant::now(),
             asleep: true,
+            store: None,
             asleep_since: Some(Instant::now()),
             state: PageState::default(),
             muted: false,
@@ -877,18 +924,25 @@ pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_1
 
 /// The page as a web view laid over the window at `bounds` (logical points from the top left of
 /// the window's content), in a window of its own (`browser_host`).
+/// It keeps its logins in `store`'s data store (WebKit's store by identifier, macOS 14 and
+/// later), else in WebKit's default one; its pop-ups share it (they get its configuration).
 #[cfg(target_os = "macos")]
 pub fn build_view(
     window: &impl raw_window_handle::HasWindowHandle,
     url: &str,
     bounds: wry::Rect,
+    store: Option<&str>,
     sink: Sink,
 ) -> Option<View> {
-    use wry::{NewWindowResponse, PageLoadEvent, PermissionResponse, WebViewBuilder};
+    use wry::{NewWindowResponse, PageLoadEvent, PermissionResponse, WebViewBuilder, WebViewBuilderExtDarwin};
     let (s1, s2, s3, s4, s5, s6) = (sink.clone(), sink.clone(), sink.clone(), sink.clone(), sink.clone(), sink.clone());
     let url = if url.is_empty() { "about:blank" } else { url };
     watch_clicks();
-    let view = WebViewBuilder::new()
+    let builder = match store.and_then(tc_core::model::WebProfile::uuid).filter(|_| profiles_supported()) {
+        Some(uuid) => WebViewBuilder::new().with_data_store_identifier(uuid),
+        None => WebViewBuilder::new(),
+    };
+    let view = builder
         .with_url(url)
         .with_bounds(bounds)
         .with_user_agent(USER_AGENT)
@@ -1367,21 +1421,72 @@ pub fn dim(view: &View, dimmed: bool) {
     }
 }
 
-/// Forgets the pages' cookies, logins, cache and storage: WebKit's default store, the one
-/// profile every browser pane shares (live or asleep). Main thread only.
+/// Forgets the cookies, logins, cache and storage of a browser profile (`store`; none: WebKit's
+/// default store), for its pages live or asleep; `_views`: its live pages. Main thread only.
 #[cfg(target_os = "macos")]
-pub fn clear_data(_views: &[&View]) {
-    use objc2_foundation::NSDate;
+pub fn clear_data(store: Option<&str>, _views: &[&View]) {
+    use objc2_foundation::{NSDate, NSUUID};
     use objc2_web_kit::WKWebsiteDataStore;
     let Some(mtm) = objc2::MainThreadMarker::new() else { return };
-    // SAFETY: on the main thread; every kind of data, since 1970, with a block that does nothing.
+    let uuid = match store {
+        Some(id) => match tc_core::model::WebProfile::uuid(id).filter(|_| profiles_supported()) {
+            Some(u) => Some(u),
+            // Not a store this system has.
+            None => return,
+        },
+        None => None,
+    };
+    // SAFETY: on the main thread; a store by a valid (non-zero) identifier, on macOS 14 and
+    // later; every kind of data, since 1970, with a block that does nothing.
     unsafe {
-        let store = WKWebsiteDataStore::defaultDataStore(mtm);
+        let data = match uuid {
+            Some(u) => WKWebsiteDataStore::dataStoreForIdentifier(&NSUUID::from_bytes(u), mtm),
+            None => WKWebsiteDataStore::defaultDataStore(mtm),
+        };
         let kinds = WKWebsiteDataStore::allWebsiteDataTypes(mtm);
         let since = NSDate::dateWithTimeIntervalSince1970(0.0);
         let done = block2::RcBlock::new(|| {});
-        store.removeDataOfTypes_modifiedSince_completionHandler(&kinds, &since, &done);
+        data.removeDataOfTypes_modifiedSince_completionHandler(&kinds, &since, &done);
     }
+}
+
+/// Forgets browser profile `id` for good (it was deleted): its data goes now; its store from
+/// disk once nothing holds it (`remove_store`).
+#[cfg(not(windows))]
+pub fn forget_store(id: &str) {
+    clear_data(Some(id), &[]);
+}
+
+/// Deletes the data store of browser profile `id` from disk (its pages must be gone: WebKit
+/// refuses a store in use, and it is tried again later). `store_removed` says when it went.
+/// Main thread only.
+#[cfg(target_os = "macos")]
+pub fn remove_store(id: &str, _starting: bool) {
+    use objc2_foundation::{NSError, NSUUID};
+    use objc2_web_kit::WKWebsiteDataStore;
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+    let Some(u) = tc_core::model::WebProfile::uuid(id).filter(|_| profiles_supported()) else { return };
+    let id = id.to_string();
+    let done = block2::RcBlock::new(move |err: *mut NSError| {
+        if err.is_null() {
+            store_removed(&id);
+            return;
+        }
+        // Refused: still in use (tried again later), or never made (no page ever used it).
+        let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+        let id = id.clone();
+        let listed = block2::RcBlock::new(move |ids: std::ptr::NonNull<objc2_foundation::NSArray<NSUUID>>| {
+            // SAFETY: WebKit hands a valid array for the call's length.
+            let ids = unsafe { ids.as_ref() };
+            if !ids.iter().any(|x| x.as_bytes() == u) {
+                store_removed(&id);
+            }
+        });
+        // SAFETY: on the main thread (WebKit calls back there), macOS 14 and later.
+        unsafe { WKWebsiteDataStore::fetchAllDataStoreIdentifiers(&listed, mtm) };
+    });
+    // SAFETY: on the main thread, a valid (non-zero) identifier, macOS 14 and later.
+    unsafe { WKWebsiteDataStore::removeDataStoreForIdentifier_completionHandler(&NSUUID::from_bytes(u), &done, mtm) };
 }
 
 #[cfg(test)]

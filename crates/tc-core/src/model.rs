@@ -321,6 +321,10 @@ pub struct ProjectSave {
     /// Preferred agent profile id for this project (e.g. `claude1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_profile: Option<String>,
+    /// The browser profile its pages use (a [`WebProfile::id`], or [`WEB_DEFAULT`]); none: the
+    /// Global one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_profile: Option<String>,
 }
 
 /// What a project's commit button does (its ▾ menu), and whether its pull requests start as
@@ -613,6 +617,80 @@ pub struct Settings {
     /// Phone pairing and mobile companion server settings.
     #[serde(default)]
     pub companion: CompanionSettings,
+    /// Browser profiles besides Default: logins, cookies and site data of their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub web_profiles: Vec<WebProfile>,
+    /// The Global browser profile, which every project uses unless it picks its own (a
+    /// [`WebProfile::id`]; none: Default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_profile: Option<String>,
+    /// The name the user gave the Default profile (none: "Default").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_default_name: Option<String>,
+    /// Deleted profiles whose data is not gone from disk yet (the engine still held it): tried
+    /// again, at the latest when the app starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub web_profiles_doomed: Vec<String>,
+}
+
+/// A browser profile: logins, cookies, site permissions and storage of its own, which the
+/// projects that use it share (Default is the store pages used before profiles existed, and is
+/// not one of these).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebProfile {
+    /// 32 hex digits, never all zeros: the store's identifier on macOS (a UUID), its WebView2
+    /// profile's name on Windows (`tc<id>`), its folder on Linux.
+    pub id: String,
+    pub name: String,
+    /// Index into the profile colours.
+    #[serde(default)]
+    pub color: u8,
+}
+
+/// A project's choice of browser profile that means Default even when Global is another one
+/// (no choice at all means Global).
+pub const WEB_DEFAULT: &str = "default";
+
+impl WebProfile {
+    /// Whether `id` is a profile's identifier as made by [`WebProfile::new_id`]: 32 hex digits,
+    /// not all zeros (anything else is never handed to an engine).
+    pub fn valid_id(id: &str) -> bool {
+        id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) && id.bytes().any(|b| b != b'0')
+    }
+
+    /// A new identifier from 16 random bytes (a version 4 UUID, so never all zeros).
+    pub fn new_id(mut bytes: [u8; 16]) -> String {
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The identifier as the 16 bytes of a UUID (none when it is not a valid one).
+    pub fn uuid(id: &str) -> Option<[u8; 16]> {
+        if !Self::valid_id(id) {
+            return None;
+        }
+        let mut out = [0u8; 16];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&id[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        Some(out)
+    }
+}
+
+/// The browser profile a project's pages use: its own choice (`chosen`: a profile's id, or
+/// [`WEB_DEFAULT`]), else the Global one; a choice of a profile that is gone counts as none.
+/// `None`: Default.
+pub fn web_profile_of<'a>(chosen: Option<&str>, global: Option<&str>, profiles: &'a [WebProfile]) -> Option<&'a WebProfile> {
+    // Some(None): Default chosen; None: no (known) choice.
+    let pick = |c: Option<&str>| -> Option<Option<&'a WebProfile>> {
+        let c = c?;
+        if c == WEB_DEFAULT {
+            return Some(None);
+        }
+        profiles.iter().find(|p| p.id == c && WebProfile::valid_id(&p.id)).map(Some)
+    };
+    pick(chosen).or_else(|| pick(global)).flatten()
 }
 
 /// The sites agents open without asking unless the user changes the list: this machine's.
@@ -722,6 +800,10 @@ impl Default for Settings {
             drawer_size: default_drawer_size(),
             editor_first: false,
             companion: CompanionSettings::default(),
+            web_profiles: Vec::new(),
+            web_profile: None,
+            web_default_name: None,
+            web_profiles_doomed: Vec::new(),
         }
     }
 }
@@ -745,6 +827,13 @@ impl Settings {
         self.failover.default_cooldown_mins = self.failover.default_cooldown_mins.clamp(1, 1440);
         self.companion.port = self.companion.port.clamp(1024, 65535);
         self.companion.normalize();
+        // Browser profiles no engine may be handed (an identifier typed by hand), or twice.
+        let mut ids = std::collections::HashSet::new();
+        self.web_profiles.retain(|p| WebProfile::valid_id(&p.id) && ids.insert(p.id.clone()));
+        if self.web_profile.as_ref().is_some_and(|g| !ids.contains(g)) {
+            self.web_profile = None;
+        }
+        self.web_profiles_doomed.retain(|d| WebProfile::valid_id(d) && !ids.contains(d));
         // Claude Code and ChatGPT / Codex support multi-account profiles; Antigravity CLI is
         // strictly limited to 1 profile using its single system sign-in (Google policy).
         // Legacy Gemini / OpenCode / Custom profiles are dropped cleanly.
@@ -903,6 +992,82 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wp(id: &str, name: &str) -> WebProfile {
+        WebProfile { id: id.into(), name: name.into(), color: 0 }
+    }
+
+    #[test]
+    fn a_project_uses_its_own_browser_profile_else_the_global_one_else_default() {
+        let acme = "0123456789abcdef4123456789abcdef";
+        let side = "fedcba98765432104edcba9876543210";
+        let profiles = vec![wp(acme, "Client Acme"), wp(side, "Side project")];
+        let name = |p: Option<&WebProfile>| p.map(|p| p.name.clone());
+        // Nothing chosen anywhere: Default.
+        assert_eq!(name(web_profile_of(None, None, &profiles)), None);
+        // Global only.
+        assert_eq!(name(web_profile_of(None, Some(side), &profiles)).as_deref(), Some("Side project"));
+        // Its own choice wins over Global.
+        assert_eq!(name(web_profile_of(Some(acme), Some(side), &profiles)).as_deref(), Some("Client Acme"));
+        // Default chosen on purpose, while Global is another.
+        assert_eq!(name(web_profile_of(Some(WEB_DEFAULT), Some(side), &profiles)), None);
+        // A choice of a profile that is gone: Global; a Global that is gone: Default.
+        let gone = "11111111111141111111111111111111";
+        assert_eq!(name(web_profile_of(Some(gone), Some(side), &profiles)).as_deref(), Some("Side project"));
+        assert_eq!(name(web_profile_of(Some(gone), Some(gone), &profiles)), None);
+        // An identifier no engine may get is never used.
+        let bad = vec![wp("00000000000000000000000000000000", "Zero"), wp("../x", "Path")];
+        assert_eq!(name(web_profile_of(Some("00000000000000000000000000000000"), None, &bad)), None);
+        assert_eq!(name(web_profile_of(Some("../x"), None, &bad)), None);
+    }
+
+    #[test]
+    fn browser_profile_identifiers_are_uuids_never_zero() {
+        let id = WebProfile::new_id([0; 16]);
+        assert!(WebProfile::valid_id(&id), "{id}");
+        assert_eq!(id.len(), 32);
+        let bytes = WebProfile::uuid(&id).unwrap();
+        assert!(bytes.iter().any(|b| *b != 0));
+        assert_eq!(WebProfile::new_id(bytes), id);
+        assert!(!WebProfile::valid_id("00000000000000000000000000000000"));
+        assert!(!WebProfile::valid_id("0123456789ABCDEF0123456789ABCDEF"));
+        assert!(!WebProfile::valid_id("0123"));
+        assert!(!WebProfile::valid_id("0123456789abcdef0123456789abcdeg"));
+        assert_eq!(WebProfile::uuid("nope"), None);
+    }
+
+    #[test]
+    fn browser_profiles_typed_by_hand_are_made_safe() {
+        let good = "0123456789abcdef4123456789abcdef";
+        let mut s = Settings {
+            web_profiles: vec![wp(good, "Acme"), wp(good, "Twice"), wp("../../etc", "Path"), wp("00000000000000000000000000000000", "Zero")],
+            web_profile: Some("../../etc".into()),
+            web_profiles_doomed: vec!["nope".into(), good.into(), "fedcba98765432104edcba9876543210".into()],
+            ..Default::default()
+        };
+        assert!(s.sanitize());
+        assert_eq!(s.web_profiles, vec![wp(good, "Acme")]);
+        assert_eq!(s.web_profile, None);
+        // A profile still in use is not deleted.
+        assert_eq!(s.web_profiles_doomed, vec!["fedcba98765432104edcba9876543210".to_string()]);
+    }
+
+    #[test]
+    fn settings_and_projects_without_browser_profiles_read_as_before() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert!(s.web_profiles.is_empty() && s.web_profile.is_none() && s.web_default_name.is_none() && s.web_profiles_doomed.is_empty());
+        // Nothing new is written while nothing is set.
+        let out = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(!out.contains("web_profile") && !out.contains("web_default_name"), "{out}");
+        let p: ProjectSave = serde_json::from_str(r#"{"name": "a"}"#).unwrap();
+        assert_eq!(p.web_profile, None);
+        assert!(!serde_json::to_string(&p).unwrap().contains("web_profile"));
+        // And what is set comes back.
+        let s = Settings { web_profiles: vec![wp("0123456789abcdef4123456789abcdef", "Acme")], web_profile: Some("0123456789abcdef4123456789abcdef".into()), ..Default::default() };
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.web_profiles, s.web_profiles);
+        assert_eq!(back.web_profile, s.web_profile);
+    }
 
     #[test]
     fn empty_and_partial_files_load_with_defaults() {

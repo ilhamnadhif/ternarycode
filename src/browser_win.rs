@@ -95,9 +95,33 @@ const DATA: &str = "WebView2";
 /// What gets a script's answer.
 type Answer = Box<dyn FnOnce(Result<String, String>)>;
 
+/// WebView2's name for a browser profile of the user's (`tc_core::model::WebProfile`): letters
+/// and digits, as WebView2 takes them. Default is WebView2's own default profile.
+fn profile_name(id: &str) -> Option<String> {
+    tc_core::model::WebProfile::valid_id(id).then(|| format!("tc{id}"))
+}
+
+/// Whether the WebView2 Runtime keeps pages in profiles of their own (`ProfileName`, runtime 101
+/// and later; 110 here, from 2023, also clears one profile's data).
+pub fn profiles_supported() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| wry::webview_version().ok().and_then(|v| v.split('.').next().and_then(|m| m.parse::<u32>().ok())).is_some_and(|major| major >= 110))
+}
+
+/// A hidden page clearing its profile: the page, whether it is cleared, since when.
+type Clearing = (wry::WebView, Rc<Cell<bool>>, Instant);
+
 thread_local! {
-    /// The pages' profile (logins, cookies) in the app's data folder, for every page.
+    /// The pages' data folder (logins, cookies) in the app's data folder, for every page: one
+    /// browser process; each browser profile is a WebView2 profile in it.
     static CONTEXT: RefCell<wry::WebContext> = RefCell::new(wry::WebContext::new(Some(crate::paths::data_dir().join(DATA))));
+    /// Browser profiles to clear while none of their pages is up (`clear_data`), cleared through
+    /// a hidden page of their own (`run_pending`).
+    /// With whether the profile goes too (deleted: WebView2 removes it from its list and its
+    /// folder when its browser process ends).
+    static PENDING_CLEAR: RefCell<Vec<(Option<String>, bool)>> = const { RefCell::new(Vec::new()) };
+    /// Those hidden pages, until their profile is cleared (or a while passed).
+    static CLEARING: RefCell<Vec<Clearing>> = const { RefCell::new(Vec::new()) };
     /// Scripts waiting for their answer (the page posts it back), by their token.
     static RETURNS: RefCell<HashMap<u64, (Instant, Answer)>> = RefCell::new(HashMap::new());
     /// Dialogs waiting for an answer.
@@ -108,8 +132,10 @@ thread_local! {
 
 /// The page as a web view laid over the window at `bounds` (logical points from the top left of
 /// the window's content).
-pub fn build_view(window: &impl raw_window_handle::HasWindowHandle, url: &str, bounds: wry::Rect, sink: Sink) -> Option<View> {
-    use wry::{PageLoadEvent, PermissionResponse, WebViewBuilder};
+/// It keeps its logins in `store`'s WebView2 profile (Default's when none); its pop-ups too.
+pub fn build_view(window: &impl raw_window_handle::HasWindowHandle, url: &str, bounds: wry::Rect, store: Option<&str>, sink: Sink) -> Option<View> {
+    use wry::{PageLoadEvent, PermissionResponse, WebViewBuilder, WebViewBuilderExtWindows};
+    let profile = store.and_then(profile_name).filter(|_| profiles_supported());
     let (s1, s2, s4, s5, s6) = (sink.clone(), sink.clone(), sink.clone(), sink.clone(), sink.clone());
     let url = if url.is_empty() { "about:blank" } else { url };
     let owner = match window.window_handle().ok()?.as_raw() {
@@ -117,7 +143,11 @@ pub fn build_view(window: &impl raw_window_handle::HasWindowHandle, url: &str, b
         _ => return None,
     };
     let web = CONTEXT.with_borrow_mut(|ctx| {
-        WebViewBuilder::new_with_web_context(ctx)
+        let builder = match &profile {
+            Some(name) => WebViewBuilder::new_with_web_context(ctx).with_profile_name(name.as_str()),
+            None => WebViewBuilder::new_with_web_context(ctx),
+        };
+        builder
             .with_url(url)
             .with_bounds(bounds)
             .with_initialization_script(crate::browser::FOCUS_SCRIPT)
@@ -162,7 +192,7 @@ pub fn build_view(window: &impl raw_window_handle::HasWindowHandle, url: &str, b
     let keyboard = Rc::new(Cell::new(false));
     let page = Rc::new(Page { wv, controller, hwnd, loading: loading.clone(), id: sink.page, emulating: Cell::new(false), keyboard: keyboard.clone() });
     KEYS.with_borrow_mut(|k| k.insert(page_key(&page), sink.page));
-    new_windows(&page, HWND(owner as *mut _), web.environment(), sink.clone());
+    new_windows(&page, HWND(owner as *mut _), web.environment(), profile, sink.clone());
     watch(&page, loading, Some(sink));
     Some(View { web, page, devtools: Cell::new(false) })
 }
@@ -512,13 +542,101 @@ pub fn web_pid(_view: &View) -> Option<i32> {
     None
 }
 
-/// Forgets the pages' cookies, logins, cache and storage (the one profile every page shares).
-pub fn clear_data(views: &[&View]) {
-    if let Some(v) = views.first() {
-        let _ = v.web.clear_all_browsing_data();
-    } else {
-        // No page up: the profile's folder goes (made again with the next page).
-        let _ = std::fs::remove_dir_all(crate::paths::data_dir().join(DATA));
+/// Forgets the cookies, logins, cache and storage of a browser profile (`store`; none:
+/// Default), through one of its pages up (`views`), else through a hidden page of its own
+/// (`run_pending`, the next frame): WebView2 clears a profile only through a page of it.
+pub fn clear_data(store: Option<&str>, views: &[&View]) {
+    if store.is_some_and(|id| profile_name(id).is_none()) {
+        return;
+    }
+    match views.first() {
+        Some(v) => clear_profile_of(&v.page.wv, None, false),
+        None => PENDING_CLEAR.with_borrow_mut(|p| p.push((store.map(str::to_string), false))),
+    }
+}
+
+/// Forgets browser profile `id` for good (it was deleted): its data is cleared now, through a
+/// hidden page of its own, then WebView2 deletes the profile (its list of profiles and its
+/// folder, when its browser process ends; runtime 120 and later; else the folder goes when the
+/// app starts again, `remove_store`).
+pub fn forget_store(id: &str) {
+    if profile_name(id).is_some() {
+        PENDING_CLEAR.with_borrow_mut(|p| p.push((Some(id.to_string()), true)));
+    }
+}
+
+/// Clears the whole profile a page is in (`done` set once it is cleared), and deletes it after
+/// (`delete`: the page closes with it).
+fn clear_profile_of(wv: &ICoreWebView2, done: Option<Rc<Cell<bool>>>, delete: bool) {
+    use webview2_com::ClearBrowsingDataCompletedHandler;
+    // SAFETY: the page's own profile (runtime 104 and later, `profiles_supported`), on the
+    // window's thread; the handler is called back on it.
+    let Some(profile) = (unsafe { wv.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()).ok() }) else { return };
+    let deleting = profile.clone();
+    let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |_| {
+        if delete {
+            // SAFETY: the profile's own call (runtime 120 and later; older ones keep it, and
+            // its folder goes when the app starts again), on the window's thread.
+            unsafe {
+                if let Ok(p8) = deleting.cast::<ICoreWebView2Profile8>() {
+                    let _ = p8.Delete();
+                }
+            }
+        }
+        if let Some(d) = &done {
+            d.set(true);
+        }
+        Ok(())
+    }));
+    // SAFETY: as above.
+    unsafe {
+        if let Ok(p2) = profile.cast::<ICoreWebView2Profile2>() {
+            let _ = p2.ClearBrowsingDataAll(&handler);
+        }
+    }
+}
+
+/// Clears the profiles waiting for it (`clear_data` with none of their pages up), each through a
+/// hidden blank page of its own, let go once it is cleared. Each frame, on the window's thread.
+pub fn run_pending(window: &impl raw_window_handle::HasWindowHandle) {
+    use wry::{WebViewBuilder, WebViewBuilderExtWindows};
+    CLEARING.with_borrow_mut(|c| c.retain(|(_, done, at)| !done.get() && at.elapsed() < Duration::from_secs(30)));
+    let pending = PENDING_CLEAR.with_borrow_mut(std::mem::take);
+    for (store, delete) in pending {
+        let profile = store.as_deref().and_then(profile_name);
+        let built = CONTEXT.with_borrow_mut(|ctx| {
+            let builder = match &profile {
+                Some(name) => WebViewBuilder::new_with_web_context(ctx).with_profile_name(name.as_str()),
+                None => WebViewBuilder::new_with_web_context(ctx),
+            };
+            let tiny = wry::Rect { position: wry::dpi::PhysicalPosition::new(0, 0).into(), size: wry::dpi::PhysicalSize::new(1, 1).into() };
+            builder.with_url("about:blank").with_visible(false).with_bounds(tiny).build_as_child(window).ok()
+        });
+        if let Some(web) = built {
+            let done = Rc::new(Cell::new(false));
+            clear_profile_of(&web.webview(), Some(done.clone()), delete);
+            CLEARING.with_borrow_mut(|c| c.push((web, done, Instant::now())));
+        }
+    }
+}
+
+/// The folder of browser profile `id` in the pages' data folder (WebView2 names a profile's
+/// folder `WV2Profile_<name>`, beside Default's).
+pub(crate) fn profile_dir(id: &str) -> Option<std::path::PathBuf> {
+    Some(crate::paths::data_dir().join(DATA).join("EBWebView").join(format!("WV2Profile_{}", profile_name(id)?)))
+}
+
+/// Deletes the folder of browser profile `id` (its data was cleared when it was deleted): only
+/// when the app starts, before a page is up (the browser process holds the folders it has
+/// open). `browser::store_removed` says when it went.
+pub fn remove_store(id: &str, starting: bool) {
+    let Some(dir) = profile_dir(id) else { return };
+    if !dir.exists() {
+        crate::browser::store_removed(id);
+        return;
+    }
+    if starting && std::fs::remove_dir_all(&dir).is_ok() {
+        crate::browser::store_removed(id);
     }
 }
 
@@ -853,7 +971,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: windows::Win3
 /// pop-up window of the app's, tied to the page (`window.opener`), where an agent's steps act
 /// too; anything else (a link to a new tab) a new page in the panel. The pop-up's WebView2 is
 /// made while the page waits (a deferral), not in the event: making it there blocks.
-fn new_windows(page: &Page, owner: HWND, env: ICoreWebView2Environment, sink: Sink) {
+fn new_windows(page: &Page, owner: HWND, env: ICoreWebView2Environment, profile: Option<String>, sink: Sink) {
     use webview2_com::NewWindowRequestedEventHandler;
     let opener = page.id;
     let mut token = 0i64;
@@ -885,7 +1003,7 @@ fn new_windows(page: &Page, owner: HWND, env: ICoreWebView2Environment, sink: Si
             return unsafe { args.SetHandled(true) };
         }
         let size = sized.as_bool().then_some((f64::from(w), f64::from(h)));
-        new_popup(owner, opener, &env, args, size, agent.is_some());
+        new_popup(owner, opener, &env, profile.as_deref(), args, size, agent.is_some());
         Ok(())
     }));
     // SAFETY: the page's own event, on the window's thread; the handler lives with the page.
@@ -896,8 +1014,9 @@ fn new_windows(page: &Page, owner: HWND, env: ICoreWebView2Environment, sink: Si
 
 /// A pop-up window over the app's (`owner`), `size` (CSS pixels) or a sign-in window's; its
 /// WebView2 (in the opener's environment) is handed to the page when it is made. An agent's
-/// pop-up does not take the keyboard.
-fn new_popup(owner: HWND, opener: PaneId, env: &ICoreWebView2Environment, args: ICoreWebView2NewWindowRequestedEventArgs, size: Option<(f64, f64)>, agent: bool) {
+/// pop-up does not take the keyboard. It is in the opener's browser profile (`profile`: its
+/// WebView2 profile's name; none: Default), as WebView2 wants a new window to be.
+fn new_popup(owner: HWND, opener: PaneId, env: &ICoreWebView2Environment, profile: Option<&str>, args: ICoreWebView2NewWindowRequestedEventArgs, size: Option<(f64, f64)>, agent: bool) {
     use webview2_com::{AddScriptToExecuteOnDocumentCreatedCompletedHandler, CreateCoreWebView2ControllerCompletedHandler, DocumentTitleChangedEventHandler, WebMessageReceivedEventHandler, WindowCloseRequestedEventHandler};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -1005,8 +1124,19 @@ fn new_popup(owner: HWND, opener: PaneId, env: &ICoreWebView2Environment, args: 
         // SAFETY: the event's deferral, completed once.
         unsafe { done.Complete() }
     }));
-    // SAFETY: the opener's environment makes the new controller in the pop-up's window.
-    if unsafe { env.CreateCoreWebView2Controller(window, &handler) }.is_err() {
+    // SAFETY: the opener's environment makes the new controller in the pop-up's window, in the
+    // opener's profile.
+    let made = unsafe {
+        match profile {
+            Some(name) => env.cast::<ICoreWebView2Environment10>().and_then(|env10| {
+                let options = env10.CreateCoreWebView2ControllerOptions()?;
+                options.SetProfileName(&HSTRING::from(name))?;
+                env10.CreateCoreWebView2ControllerWithOptions(window, &options, &handler)
+            }),
+            None => env.CreateCoreWebView2Controller(window, &handler),
+        }
+    };
+    if made.is_err() {
         // SAFETY: as above.
         unsafe {
             let _ = DestroyWindow(window);

@@ -30,6 +30,25 @@ pub enum Action {
     RenamePane(PaneId, String),
     SetProjectColor(ProjectId, u8),
     SetProjectPreset(ProjectId, Option<String>),
+    /// The browser profile a project's pages use (a worktree's: its project's): a profile's id,
+    /// `WEB_DEFAULT`, or none for the Global one.
+    SetWebProfile(ProjectId, Option<String>),
+    /// The Global browser profile (none: Default).
+    SetGlobalWebProfile(Option<String>),
+    /// Asks for a new browser profile's name and colour (to use for this project, when given).
+    NewWebProfile(Option<ProjectId>),
+    /// Asks for a browser profile's new name and colour (none: Default).
+    EditWebProfile(Option<String>),
+    CreateWebProfile { name: String, color: u8, project: Option<ProjectId> },
+    SaveWebProfile { store: Option<String>, name: String, color: u8 },
+    /// Asks before forgetting a browser profile's logins, cookies and history (none: Default).
+    ClearWebProfile(Option<String>),
+    ClearWebProfileNow(Option<String>),
+    /// Asks before deleting a browser profile.
+    DeleteWebProfile(String),
+    DeleteWebProfileNow(String),
+    /// Settings → Browser, where the profiles are.
+    ManageWebProfiles,
     RevealProject(ProjectId),
     NewTab,
     SelectTab(usize),

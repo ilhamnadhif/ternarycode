@@ -312,8 +312,19 @@ fn ensure_helper() -> bool {
     })
 }
 
-/// The page as a web view laid over the window at `bounds`.
-pub fn build_view(window: &impl raw_window_handle::HasWindowHandle, url: &str, bounds: Bounds, sink: Sink) -> Option<View> {
+/// The folder a browser profile keeps its data in (`store`; none: Default's).
+fn store_dir(store: Option<&str>) -> Option<std::path::PathBuf> {
+    let base = crate::paths::data_dir();
+    match store {
+        None => Some(base.join("WebKitGTK")),
+        Some(id) => tc_core::model::WebProfile::valid_id(id).then(|| base.join("WebKitGTK-profiles").join(id)),
+    }
+}
+
+/// The page as a web view laid over the window at `bounds`, keeping its logins in `store`'s
+/// folder (a WebKit context of its own in the helper; its pop-ups share it).
+pub fn build_view(window: &impl raw_window_handle::HasWindowHandle, url: &str, bounds: Bounds, store: Option<&str>, sink: Sink) -> Option<View> {
+    let data = store_dir(store)?;
     let parent = match window.window_handle().ok()?.as_raw() {
         raw_window_handle::RawWindowHandle::Xlib(h) => h.window,
         raw_window_handle::RawWindowHandle::Xcb(h) => u64::from(h.window.get()),
@@ -332,7 +343,7 @@ pub fn build_view(window: &impl raw_window_handle::HasWindowHandle, url: &str, b
     send(json!({
         "op": "new", "id": n, "parent": parent, "url": url,
         "x": bounds.x, "y": bounds.y, "w": bounds.w, "h": bounds.h,
-        "data": crate::paths::data_dir().join("WebKitGTK").to_string_lossy(),
+        "data": data.to_string_lossy(),
         "downloads": downloads,
         "scripts": [crate::browser::AGENT_JS],
     }));
@@ -611,13 +622,28 @@ pub fn web_pid(_view: &View) -> Option<i32> {
     None
 }
 
-/// Forgets the pages' cookies, logins, cache and storage (the one profile every page shares).
-pub fn clear_data(_views: &[&View]) {
-    let dir = crate::paths::data_dir().join("WebKitGTK");
+/// Forgets the cookies, logins, cache and storage of a browser profile (`store`; none: Default),
+/// for its pages live or asleep.
+pub fn clear_data(store: Option<&str>, _views: &[&View]) {
+    let Some(dir) = store_dir(store) else { return };
     if HELPER.with_borrow(Option::is_some) {
         send(json!({ "op": "clear", "data": dir.to_string_lossy() }));
     } else {
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Deletes the folder of browser profile `id` (none of its pages is up): the helper lets go of
+/// its WebKit context first. `browser::store_removed` says when it went (the next try sees it
+/// gone).
+pub fn remove_store(id: &str, _starting: bool) {
+    let Some(dir) = store_dir(Some(id)) else { return };
+    if !dir.exists() {
+        crate::browser::store_removed(id);
+    } else if HELPER.with_borrow(Option::is_some) {
+        send(json!({ "op": "forget", "data": dir.to_string_lossy() }));
+    } else if std::fs::remove_dir_all(&dir).is_ok() {
+        crate::browser::store_removed(id);
     }
 }
 

@@ -63,4 +63,5 @@ pub mod ship;
 pub mod ui;
 pub mod update;
 pub mod watch;
+pub mod web_profiles;
 pub mod worktree;

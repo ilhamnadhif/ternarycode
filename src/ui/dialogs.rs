@@ -362,6 +362,72 @@ fn busy_list(ui: &mut Ui, items: &[Busy]) {
         });
 }
 
+/// Projects in an inset well (rows of 28: a folder, the name, a quiet note at the right).
+fn project_list(ui: &mut Ui, rows: &[(String, String)]) {
+    let p = style::pal(ui);
+    egui::Frame::NONE.fill(p.inset).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(4)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        egui::ScrollArea::vertical().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (name, note) in rows {
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+                let painter = ui.painter();
+                let cy = r.center().y;
+                painter.text(pos2(r.left() + 10.0 + 7.0, cy), Align2::CENTER_CENTER, icons::FOLDER_SIMPLE, style::icon_fill(14.0), p.folder);
+                let g = painter.layout_no_wrap(note.clone(), FontId::proportional(style::SMALL), p.text_faint);
+                let right = r.right() - 10.0 - g.size().x;
+                painter.galley(pos2(right, cy - g.size().y / 2.0), g, p.text_faint);
+                let x = r.left() + 10.0 + 14.0 + 8.0;
+                let mut job = egui::text::LayoutJob::simple_singleline(name.clone(), FontId::proportional(style::SMALL), p.text);
+                job.wrap = egui::text::TextWrapping::truncate_at_width((right - 8.0 - x).max(20.0));
+                let g = painter.layout_job(job);
+                painter.galley(pos2(x, cy - g.size().y / 2.0), g, p.text);
+            }
+        });
+    });
+}
+
+/// A browser profile's colours to pick from (the one picked ringed).
+fn colour_swatches(ui: &mut Ui, color: &mut u8) {
+    let p = style::pal(ui);
+    let dark = ui.visuals().dark_mode;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        field_label(ui, t("Colour"));
+        ui.add_space(4.0);
+        for i in 1..crate::web_profiles::COLORS {
+            let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+            #[cfg(debug_assertions)]
+            crate::devtest::record(format!("web-profile-color:{i}"), r);
+            let c = crate::web_profiles::color(i, &p, dark);
+            if *color == i {
+                ui.painter().circle_stroke(r.center(), 12.5, Stroke::new(2.0, p.text_muted));
+            }
+            ui.painter().circle_filled(r.center(), if *color == i { 9.0 } else { 10.0 }, c);
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                *color = i;
+            }
+        }
+    });
+}
+
+/// A checkbox and its label, the whole row clickable.
+fn checkbox_row(ui: &mut Ui, on: &mut bool, text: &str, key: &str) {
+    let p = style::pal(ui);
+    let g = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(style::SMALL), p.text);
+    let (r, resp) = ui.allocate_exact_size(vec2(16.0 + 9.0 + g.size().x, 20.0), Sense::click());
+    #[cfg(debug_assertions)]
+    crate::devtest::record(key.to_string(), r);
+    #[cfg(not(debug_assertions))]
+    let _ = key;
+    let bx = Rect::from_center_size(pos2(r.left() + 8.0, r.center().y), vec2(16.0, 16.0));
+    kit::paint_checkbox(ui.painter(), bx, *on, resp.hovered(), &p);
+    ui.painter().galley(pos2(r.left() + 25.0, r.center().y - g.size().y / 2.0), g, p.text);
+    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        *on = !*on;
+    }
+}
+
 /// A quiet sentence under a dialog's body (Small, tertiary).
 fn note(ui: &mut Ui, text: &str) {
     let p = style::pal(ui);
@@ -741,24 +807,114 @@ impl App {
                         keep = false;
                     }
                 }
-                Dialog::ConfirmClearBrowsing => {
+                Dialog::ConfirmClearBrowsing(store) => {
                     begin(ui, W_CONFIRM);
-                    if header(
-                        ui,
-                        icons::TRASH,
-                        p.err,
-                        t("Clear logins, cookies and history?"),
-                        Some(t("Every browser page is signed out of every site, in every project. This can't be undone.")),
-                    ) {
+                    // With Default the only profile: every page; else the one profile's.
+                    let only = self.settings.web_profiles.is_empty() || !crate::browser::profiles_supported();
+                    let (title, sub) = if only {
+                        (t("Clear logins, cookies and history?").to_string(), t("Every browser page is signed out of every site, in every project. This can't be undone."))
+                    } else {
+                        (
+                            tf("Clear {}'s logins, cookies and history?", &[&self.web_profile_name(store.as_deref())]),
+                            t("Its pages are signed out of every site. Other profiles keep theirs. This can't be undone."),
+                        )
+                    };
+                    if header(ui, icons::TRASH, p.err, &title, Some(sub)) {
                         keep = false;
                     }
-                    body(ui, |_| {});
+                    let rows: Vec<(String, String)> = if only {
+                        Vec::new()
+                    } else {
+                        self.projects_on_store(store.as_deref())
+                            .into_iter()
+                            .map(|(id, name)| {
+                                let n = self.panel_of(id).map_or(0, |panel| panel.pages.len());
+                                (name, crate::i18n::count(n, "1 page", "{} pages"))
+                            })
+                            .collect()
+                    };
+                    body(ui, |ui| {
+                        if !rows.is_empty() {
+                            project_list(ui, &rows);
+                        }
+                    });
                     let (cancel, ok) = footer(ui, None, t("Clear"), Confirm::Danger, true);
                     if cancel {
                         keep = false;
                     }
                     if ok {
-                        self.clear_browsing_data();
+                        self.actions.push(Action::ClearWebProfileNow(store.clone()));
+                        keep = false;
+                    }
+                }
+                Dialog::ConfirmDeleteWebProfile(id) => {
+                    begin(ui, W_CONFIRM);
+                    let name = self.web_profile_name(Some(id));
+                    // Where its projects go: Global, or Default when it is Global itself.
+                    let global = self.global_web_store();
+                    let to = if global.as_deref() == Some(id.as_str()) { self.web_profile_name(None) } else { self.web_profile_name(global.as_deref()) };
+                    let sub = if global.as_deref() == Some(id.as_str()) {
+                        tf("Its logins and cookies are deleted. The projects that use it go back to {}.", &[&to])
+                    } else {
+                        tf("Its logins and cookies are deleted. The projects that use it go back to Global ({}).", &[&to])
+                    };
+                    if header(ui, icons::TRASH, p.err, &tf("Delete {}?", &[&name]), Some(&sub)) {
+                        keep = false;
+                    }
+                    let rows: Vec<(String, String)> = self.projects_on_store(Some(id)).into_iter().map(|(_, n)| (n, format!("→ {to}"))).collect();
+                    body(ui, |ui| {
+                        if !rows.is_empty() {
+                            project_list(ui, &rows);
+                        }
+                    });
+                    let (cancel, ok) = footer(ui, None, t("Delete"), Confirm::Danger, true);
+                    if cancel {
+                        keep = false;
+                    }
+                    if ok {
+                        self.actions.push(Action::DeleteWebProfileNow(id.clone()));
+                        keep = false;
+                    }
+                }
+                Dialog::WebProfile { editing, name, color, project, use_it } => {
+                    begin(ui, W_CONFIRM);
+                    let new = editing.is_none();
+                    let is_default = matches!(editing, Some(None));
+                    let (icon, title, sub) = if new {
+                        (icons::USER_PLUS, t("New browser profile"), Some(t("Its own logins, cookies and site permissions. Sign in once; every project that uses it stays signed in.")))
+                    } else {
+                        (icons::PENCIL_SIMPLE, t("Rename browser profile"), None)
+                    };
+                    if header(ui, icon, p.accent, title, sub) {
+                        keep = false;
+                    }
+                    let project_name = project.and_then(|id| self.project(id)).map(|x| x.name.clone());
+                    body(ui, |ui| {
+                        let r = text_field(ui, name, t("Name, like Work or Client Acme"), 0.0);
+                        let init_id = egui::Id::new("web-profile-init-focus");
+                        if !ui.data(|d| d.get_temp::<bool>(init_id).unwrap_or(false)) {
+                            ui.data_mut(|d| d.insert_temp(init_id, true));
+                            r.request_focus();
+                        }
+                        if !is_default {
+                            ui.add_space(14.0);
+                            colour_swatches(ui, color);
+                        }
+                        if let Some(pname) = &project_name {
+                            ui.add_space(14.0);
+                            checkbox_row(ui, use_it, &tf("Use for {}", &[pname]), "web-profile-use");
+                        }
+                    });
+                    let ready = !name.trim().is_empty();
+                    let (cancel, ok) = footer(ui, None, if new { t("Create") } else { t("Save") }, Confirm::Primary, ready);
+                    if cancel {
+                        keep = false;
+                    }
+                    if (ok || enter) && ready {
+                        match editing {
+                            None => self.actions.push(Action::CreateWebProfile { name: name.trim().to_string(), color: *color, project: project.filter(|_| *use_it) }),
+                            Some(store) => self.actions.push(Action::SaveWebProfile { store: store.clone(), name: name.trim().to_string(), color: *color }),
+                        }
                         keep = false;
                     }
                 }
@@ -954,6 +1110,7 @@ impl App {
                 d.remove::<bool>(egui::Id::new("add-project-init-focus"));
                 d.remove::<bool>(egui::Id::new("rename-init-focus"));
                 d.remove::<bool>(egui::Id::new("rename-pane-init-focus"));
+                d.remove::<bool>(egui::Id::new("web-profile-init-focus"));
                 d.remove::<Vec<(String, bool)>>(egui::Id::new(NO_HOOKS_ID));
             });
             if matches!(dialog, Dialog::Settings(_)) {

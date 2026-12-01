@@ -81,6 +81,8 @@ param($port, $site)
 $l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, [int]$port); $l.Start()
 while ($true) {
     $c = $l.AcceptTcpClient()
+    # A connection opened ahead of a request (browsers do) that sends none would hold the server.
+    $c.ReceiveTimeout = 3000
     try {
         $s = $c.GetStream(); $r = New-Object IO.StreamReader($s)
         $line = $r.ReadLine(); while (($h = $r.ReadLine()) -ne "" -and $null -ne $h) {}
@@ -277,6 +279,29 @@ if (Get-Command codex -ErrorAction SilentlyContinue) {
     $flags = '-c "$env:TC_CODEX_HOOKS" -c "$env:TC_CODEX_NOTIFY" -c "$env:TC_CODEX_MCP" -c "$env:TC_CODEX_GUIDE"'
     Run "codex-flags" 90 "sleep 1000;; action add-project $P1;; sleep 1500;; wait-screen PS C:;; keys codex $flags mcp list\r;; wait-screen mcp codex;; expect-screen-count invalid type 0;; keys cls\r;; sleep 1500;; action run-agent codex;; wait-screen OpenAI;; expect-screen-count invalid type 0;; expect-screen-count failed to load 0;; quit"
 } else { "skip  codex-flags (Codex is not installed)" }
+
+# Browser profiles (as in scripts/e2e-web.sh): WebView2 profiles in one data folder; the
+# sign-in pop-up in the page's profile. A deleted profile's folder goes when the app starts again.
+Write-Text (Join-Path $Site "who.html") '<!doctype html><title>Who</title><body><script>var q = new URLSearchParams(location.search).get("set"); if (q) { document.cookie = "who=" + q + "; path=/; max-age=3600"; localStorage.setItem("who", q); location.replace("/who.html"); } else { var m = document.cookie.match(/(?:^|; )who=([^;]*)/); document.title = "Who: " + (m ? m[1] : "none") + " / " + (localStorage.getItem("who") || "none"); }</script></body>'
+Write-Text (Join-Path $Site "whopop.html") '<!doctype html><title>Popup Who</title><button id="go" style="font:30px sans-serif;margin:40px;padding:20px">Sign in</button><script>document.getElementById("go").onclick = function () { window.open("/whopopup.html", "who", "width=420,height=420"); }; window.addEventListener("message", function (e) { if (e.origin === location.origin) document.title = "Popup saw: " + e.data; });</script>'
+Write-Text (Join-Path $Site "whopopup.html") '<!doctype html><title>Who Popup</title><script>var m = document.cookie.match(/(?:^|; )who=([^;]*)/); setTimeout(function () { window.opener.postMessage(m ? m[1] : "none", "*"); window.close(); }, 600);</script>'
+Call "wnav" "browser_navigate" ('{"url":"localhost:' + $Port + '/who.html"}')
+Preset "web-profiles" "prof" @("wnav") -Ask "false"
+$AcmeId = Join-Path $Work "acme-id.txt"
+Run "web-profiles" 150 "sleep 1000;; action add-project $P1;; sleep 1500;; action web-profile-clear default;; sleep 1500;; action open-web $W/who.html?set=a;; wait-pages 3*;; wait-browser Who: a / a;; wait-store default;; expect-hidden browser-profile:3;; action web-profile-new Client Acme;; wait-store Client Acme;; wait-browser Who: none / none;; sleep 500;; expect-shown browser-profile:3;; save-web-profile-id Client Acme $AcmeId;; action browser-address;; sleep 300;; keys $W/who.html?set=b\r;; wait-browser Who: b / b;; action web-profile-use default;; wait-store default;; wait-browser Who: a / a;; click browser-profile:3;; sleep 800;; shot web-profile-menu;; click-web-profile Client Acme;; wait-store Client Acme;; wait-browser Who: b / b;; action browser-address;; sleep 300;; keys $W/whopop.html\r;; wait-browser Popup Who;; sleep 1000;; web-click document.getElementById('go');; wait-browser Popup saw: b;; wait-screen PS C:;; action run prof;; wait-screen ok-wnav;; expect-file $Mcp\wnav.out Who: b / b;; quit"
+# The whole data folder (the WebView2 profiles are in it), once WebView2's processes are gone.
+function Copy-Data($from, $to) {
+    # WebView2's browser process writes its last cookies and storage as it ends, after the app.
+    $until = (Get-Date).AddSeconds(60)
+    while ((Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { $_.CommandLine -like "*$Work*" }) -and (Get-Date) -lt $until) { Start-Sleep 1 }
+    Start-Sleep 1
+    Remove-Item -Recurse -Force (Join-Path $Work $to) -ErrorAction SilentlyContinue
+    Copy-Item -Recurse -Force (Join-Path $Work $from) (Join-Path $Work $to) -ErrorAction SilentlyContinue
+}
+Copy-Data "data-web-profiles" "data-web-profiles-2"
+Run "web-profiles-2" 120 "sleep 2000;; wait-pages 3*;; wait-store Client Acme;; sleep 3000;; web-log document.title + ' @ ' + location.href + ' @ ' + document.cookie;; wait-browser Who: b / b;; expect-web-store-dir $AcmeId yes;; action web-profile-clear Client Acme;; sleep 2500;; action browser-reload;; wait-browser Who: none / none;; action web-profile-use default;; wait-store default;; wait-browser Who: a / a;; action web-profile-delete Client Acme;; wait-store default;; expect-web-profiles 0 1;; expect-hidden browser-profile:3;; sleep 1500;; quit"
+Copy-Data "data-web-profiles-2" "data-web-profiles-3"
+Run "web-profiles-3" 60 "sleep 2000;; wait-doomed 0;; expect-web-store-dir $AcmeId no;; wait-pages 3*;; wait-store default;; sleep 3000;; web-log document.title + ' @ ' + location.href + ' @ ' + document.cookie;; wait-browser Who: a / a;; quit"
 
 # Run Agent starts each agent and its own screen opens: the pane's program is that agent, still
 # running seconds later (it did not stop at once on an error), and nothing "not recognized". The

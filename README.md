@@ -108,6 +108,7 @@ TernaryCode updates itself (the `.deb`, `.rpm`, and portable `.zip` through a ne
 ![The project's sign-in page in the Browser panel, beside Claude Code asking to run the tests](docs/screenshots/browser.png)
 
 - A native web view your agents drive through MCP tools (navigate, click, type, read, screenshot) while you watch; take over any time.
+- **Browser profiles** keep logins apart: a client's Google and GitHub in one, yours in another. Projects follow the Global profile unless they pick their own (the profile chip in the browser's toolbar, or the project's menu); a worktree uses its project's, and agents' pages and sign-in pop-ups use the project's too. Settings → Browser → Profiles (macOS 14 or later, Windows, Linux).
 - PDF, Word, PowerPoint, Excel, CSV (as a table) and images open in the Files panel beside the agent that wrote them.
 
 ### Phone

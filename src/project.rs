@@ -49,6 +49,9 @@ pub struct Project {
     pub sessions_expanded: bool,
     /// Preferred account profile id for this project.
     pub active_profile: Option<String>,
+    /// The browser profile its pages use (a `WebProfile` id, or `WEB_DEFAULT`); none: the
+    /// Global one. A worktree's pages use its project's.
+    pub web_profile: Option<String>,
 }
 
 /// A project's Browser panel: at the right of the terminals in Focus, like the Code drawer
@@ -412,6 +415,7 @@ impl Project {
             ship: saved.ship.unwrap_or_default(),
             sessions_expanded: saved.sessions_expanded.unwrap_or(false),
             active_profile: saved.active_profile.clone(),
+            web_profile: saved.web_profile.clone(),
             panel: saved.browser_panel.as_ref().map_or_else(Panel::default, |b| Panel {
                 open: b.open,
                 width: b.width,
@@ -486,6 +490,7 @@ impl Project {
             ship: (self.ship != tc_core::model::ShipPrefs::default()).then_some(self.ship),
             sessions_expanded: Some(self.sessions_expanded),
             active_profile: self.active_profile.clone(),
+            web_profile: self.web_profile.clone(),
             browser_panel: (!self.panel.pages.is_empty() || self.panel.width > 0.0).then_some(tc_core::model::PanelSave {
                 open: self.panel.open && !self.panel.pages.is_empty(),
                 width: self.panel.width,

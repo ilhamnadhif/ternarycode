@@ -490,6 +490,24 @@ impl App {
             add(icons::GLOBE, t("Browser"), Action::ShowBrowser);
             add(icons::GLOBE, t("New Browser Page"), Action::NewBrowserTab);
             add(icons::CLOCK_COUNTER_CLOCKWISE, t("Reopen Closed Page"), Action::ReopenClosedPage);
+            // The browser profile of the project in view (a worktree: its project's).
+            if crate::browser::profiles_supported()
+                && let Some((pid, pname)) = self.active_project().map(|x| x.parent.and_then(|pp| self.project(pp)).unwrap_or(x)).map(|x| (x.id, x.name.clone()))
+            {
+                let choice = self.web_choice(pid);
+                let mut options: Vec<(String, String)> = vec![(tc_core::model::WEB_DEFAULT.to_string(), self.web_profile_name(None))];
+                options.extend(self.settings.web_profiles.iter().map(|w| (w.id.clone(), w.name.clone())));
+                for (key, name) in options {
+                    if choice.as_deref() != Some(key.as_str()) {
+                        add(icons::USER_SWITCH, &tf("Browser Profile: Use {} for {}", &[&name, &pname]), Action::SetWebProfile(pid, Some(key)));
+                    }
+                }
+                if choice.is_some() {
+                    add(icons::GLOBE, &tf("Browser Profile: Use Global for {}", &[&pname]), Action::SetWebProfile(pid, None));
+                }
+                add(icons::USER_PLUS, t("New Browser Profile…"), Action::NewWebProfile(Some(pid)));
+                add(icons::GEAR_SIX, t("Browser Profiles…"), Action::ManageWebProfiles);
+            }
             add(icons::SQUARE_SPLIT_HORIZONTAL, t("Split Right"), Action::SplitRight);
             add(icons::SQUARE_SPLIT_VERTICAL, t("Split Down"), Action::SplitDown);
             add(icons::X, t("Close Pane"), Action::ClosePane);

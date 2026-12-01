@@ -359,6 +359,15 @@ impl App {
             "wait-page-focus" => Some(self.browser_focus.is_some()).filter(|ok| *ok),
             // `wait-web EXPR => WANT`: a script in the open project's front page gives WANT (as
             // JSON: `"text"`, `true`).
+            // `wait-doomed N`: N deleted browser profiles still have data on disk.
+            "wait-doomed" => Some(self.settings.web_profiles_doomed.len().to_string() == arg.trim()).filter(|ok| *ok),
+            // `wait-store NAME`: the open project's front page is up in browser profile NAME
+            // ("default": Default).
+            "wait-store" => {
+                let want = self.web_store_named(arg.trim())?;
+                let front = self.active_project().and_then(|p| p.panel.front);
+                Some(front.and_then(|id| self.browsers.get(&id)).is_some_and(|b| b.view.is_some() && b.store == want)).filter(|ok| *ok)
+            }
             "wait-web" => {
                 let (expr, want) = arg.split_once(" => ")?;
                 let (expr, want) = (expr.trim().to_string(), want.trim());
@@ -690,6 +699,45 @@ impl App {
                 Some(r) => devtest::click(r.center(), 1, false),
                 None => self.devtest.check(false, &format!("click: no widget named {arg}")),
             },
+            // `click-web-profile NAME`: the profile's row in an open profiles list ("global",
+            // "default", or a profile's name); `click-web-profile-more NAME`: its ⋯ in Settings.
+            "click-web-profile" | "click-web-profile-more" => {
+                let key = match arg.trim() {
+                    "global" => Some("global".to_string()),
+                    name => self.web_store_named(name).map(|s| s.unwrap_or_else(|| tc_core::model::WEB_DEFAULT.to_string())),
+                };
+                let prefix = if cmd == "click-web-profile" { "web-profile-item" } else { "web-profile-more" };
+                match key.and_then(|k| devtest::rect_of(&format!("{prefix}:{k}"))) {
+                    Some(r) => devtest::click(r.center(), 1, false),
+                    None => self.devtest.check(false, &format!("{cmd}: no row for {arg}")),
+                }
+            }
+            // `expect-web-profiles N D`: N profiles besides Default, D deleted ones whose data is
+            // not gone yet.
+            "expect-web-profiles" => {
+                let got = format!("{} {}", self.settings.web_profiles.len(), self.settings.web_profiles_doomed.len());
+                self.devtest.check(got == arg.trim(), &format!("expect-web-profiles {arg} (got {got})"));
+            }
+            // `expect-store-gone NAME_ID_FILE`: the data of the profile whose id the file holds is
+            // gone from this system's disk where the app keeps it (Linux, Windows: its folder).
+            "expect-web-store-dir" => {
+                let (id, want) = arg.trim().split_once(' ').unwrap_or((arg.trim(), "yes"));
+                let id = std::fs::read_to_string(crate::app::absolute(id)).map(|s| s.trim().to_string()).unwrap_or_else(|_| id.to_string());
+                #[cfg(windows)]
+                let dir = crate::browser_win::profile_dir(&id).unwrap_or_default();
+                #[cfg(not(windows))]
+                let dir = crate::paths::data_dir().join("WebKitGTK-profiles").join(&id);
+                let there = dir.exists();
+                self.devtest.check(there == (want == "yes"), &format!("expect-web-store-dir {} exists: {there}, want {want}", dir.display()));
+            }
+            // `save-web-profile-id NAME FILE`: writes the profile's id to FILE (to check its data
+            // on disk later).
+            "save-web-profile-id" => {
+                let (pname, file) = arg.trim().rsplit_once(' ').unwrap_or((arg.trim(), ""));
+                let id = self.web_store_named(pname).flatten().unwrap_or_default();
+                let ok = !id.is_empty() && std::fs::write(crate::app::absolute(file), &id).is_ok();
+                self.devtest.check(ok, &format!("save-web-profile-id {pname} -> {file}"));
+            }
             "focus-pane" => {
                 let n: usize = arg.trim().parse().unwrap_or(0);
                 let pane = self
@@ -765,6 +813,24 @@ impl App {
                     "browser-address" => Some(Action::BrowserAddress),
                     "browser-reload" => Some(Action::BrowserReload),
                     "open-web" => Some(Action::OpenWeb(rest.trim().to_string())),
+                    // Browser profiles, by name ("default": Default; "global": the Global
+                    // choice), for the project in view.
+                    "web-profile-new" => Some(Action::CreateWebProfile { name: rest.trim().to_string(), color: 3, project: self.active }),
+                    "web-profile-use" => self.active.map(|pid| {
+                        let key = match rest.trim() {
+                            "global" => None,
+                            "default" => Some(tc_core::model::WEB_DEFAULT.to_string()),
+                            name => Some(self.web_store_named(name).flatten().unwrap_or_else(|| "missing".into())),
+                        };
+                        Action::SetWebProfile(pid, key)
+                    }),
+                    "web-profile-global" => Some(Action::SetGlobalWebProfile(self.web_store_named(rest.trim()).flatten())),
+                    "web-profile-clear" => self.web_store_named(rest.trim()).map(Action::ClearWebProfileNow),
+                    "web-profile-ask-clear" => self.web_store_named(rest.trim()).map(Action::ClearWebProfile),
+                    "web-profile-delete" => self.web_store_named(rest.trim()).flatten().map(Action::DeleteWebProfileNow),
+                    "web-profile-ask-delete" => self.web_store_named(rest.trim()).flatten().map(Action::DeleteWebProfile),
+                    "web-profile-dialog" => Some(Action::NewWebProfile(self.active)),
+                    "web-profiles" => Some(Action::ManageWebProfiles),
                     "force-save" => Some(Action::ForceSave),
                     "reload" => Some(Action::ReloadFile),
                     "editor" => Some(Action::ToggleEditor),
@@ -868,7 +934,7 @@ impl App {
             "wait-screen" | "wait-status" | "wait-agent" | "wait-queue" | "wait-automation" | "wait-run-tab-shell" | "wait-session-title" | "wait-automation-run" | "wait-file" | "wait-automation-live-pane" | "wait-relay" | "wait-editor" | "wait-conflict" | "wait-browser"
             | "wait-review" | "wait-snapshot" | "wait-tree" | "wait-git" | "wait-open" | "wait-tabs" | "wait-pages" | "wait-page" | "wait-page-count" | "wait-panel" | "wait-popups" | "wait-popup" | "wait-popup-title" | "wait-dialog" | "wait-download" | "wait-page-find" | "wait-inspector" | "wait-find" | "wait-caret"
             | "wait-active" | "wait-diag" | "wait-completion" | "wait-hover" | "wait-signature" | "wait-rename" | "wait-locations"
-            | "wait-lsp" | "wait-doc" | "wait-toast" | "wait-shown" | "wait-hidden" | "wait-project" | "wait-page-focus" | "wait-web" => {
+            | "wait-lsp" | "wait-doc" | "wait-toast" | "wait-shown" | "wait-hidden" | "wait-project" | "wait-page-focus" | "wait-web" | "wait-store" | "wait-doomed" => {
                 WAIT.with(|w| {
                     *w.borrow_mut() = Some(Wait {
                         step: step.clone(),

@@ -198,6 +198,9 @@ impl App {
         let mut right = inner.right();
         let more_r = Rect::from_min_max(pos2(right - ICON_S, cy - ICON_S / 2.0), pos2(right, cy + ICON_S / 2.0));
         right = more_r.left() - BAR_GAP;
+        // The browser profile the page's project uses (once the user has more than Default):
+        // its name, or only its mark where room is short.
+        let profile_w = self.web_profiles_shown().then(|| (self.web_profile_chip_width(ui, id, true), self.web_profile_chip_width(ui, id, false)));
         let mut chip = |w: f32| {
             (right - w - BAR_GAP - field_left >= MIN_FIELD).then(|| {
                 let r = Rect::from_min_max(pos2(right - w, cy - ICON_S / 2.0), pos2(right, cy + ICON_S / 2.0));
@@ -205,6 +208,7 @@ impl App {
                 r
             })
         };
+        let profile_rect = profile_w.and_then(|(full, mini)| chip(full).map(|r| (r, true)).or_else(|| chip(mini).map(|r| (r, false))));
         let count_w = |n: usize| ui.painter().layout_no_wrap(n.to_string(), style::mono(style::DATA), p.text).size().x;
         // The console's warnings and errors, when there are any (a click opens its drawer).
         let issues = errors + warnings;
@@ -270,6 +274,9 @@ impl App {
         crate::devtest::record(format!("browser-more:{id}"), more.rect);
         egui::Popup::menu(&more).align(egui::RectAlign::BOTTOM_END).width(250.0).show(|ui| self.browser_menu(ui, id));
         bar_resp.context_menu(|ui| self.browser_menu(ui, id));
+        if let Some((r, full)) = profile_rect {
+            self.web_profile_chip(ui, id, r, full);
+        }
         // The chips.
         if let Some(r) = cons_rect {
             let resp = ui.interact(r, egui::Id::new(("browser-console", id)), Sense::click());
@@ -1012,6 +1019,15 @@ impl App {
             self.actions.push(Action::FocusPane(pane));
             ui.close();
         }
+        // While Default is the only browser profile: the way to another (its chip after).
+        if crate::browser::profiles_supported() && self.settings.web_profiles.is_empty() {
+            let project = self.browsers.get(&id).map(|b| b.project);
+            kit::menu_sep(ui);
+            if kit::menu_item(ui, Some(icons::USER_SWITCH), t("Use Another Account…"), None, false).clicked() {
+                self.actions.push(Action::NewWebProfile(project));
+                ui.close();
+            }
+        }
         kit::menu_sep(ui);
         if kit::menu_item(ui, Some(icons::MAGNIFYING_GLASS), t("Find…"), Some(if mac { "⌘F" } else { "Ctrl+F" }), false).clicked() {
             self.open_page_find(id);
@@ -1243,13 +1259,6 @@ impl App {
         self.mark_dirty();
     }
 
-    /// Forgets every page's cookies, logins, cache and history (one profile for all).
-    pub fn clear_browsing_data(&mut self) {
-        let views: Vec<&crate::browser::View> = self.browsers.values().filter_map(|b| b.view.as_ref()).collect();
-        crate::browser::clear_data(&views);
-        self.toast_ok(t("Logins, cookies and history were cleared.").to_string());
-    }
-
     /// The page that has the keyboard gives it back to the app.
     pub fn release_page_keyboard(&mut self) {
         if let Some(id) = self.browser_focus.take()
@@ -1420,6 +1429,11 @@ impl App {
         crate::browser_linux::note_window(frame, ctx);
         #[cfg(windows)]
         crate::browser_win::note_window(ctx);
+        // Profiles cleared while none of their pages is up (Windows: through a hidden page of
+        // their own), and deleted ones' data, once nothing holds it.
+        #[cfg(windows)]
+        crate::browser_win::run_pending(frame);
+        self.sweep_web_stores(ctx, std::time::Instant::now());
         if self.browsers.is_empty() {
             self.browser_pages.clear();
             self.run_browser_jobs(ctx);
@@ -1445,10 +1459,14 @@ impl App {
         let pressure = self.memory_pressure(now);
         // A page with a pop-up open (a sign-in) keeps it: it stays awake.
         let popups: std::collections::HashSet<PaneId> = self.browsers.keys().copied().filter(|id| crate::browser_popup::popup_of(*id).is_some()).collect();
+        // Each project's browser profile: a page built in another one is built again in it.
+        let stores = self.web_stores();
+        self.reconcile_web_stores(&stores);
         let pages = std::mem::take(&mut self.browser_pages);
         let mut wake: Option<Duration> = None;
         for b in self.browsers.values_mut() {
             b.pick_up_picture(ctx);
+            let store = stores.get(&b.project).cloned().flatten();
             // The page helper went away (Linux): the page loads again in a new one.
             #[cfg(target_os = "linux")]
             if b.view.as_ref().is_some_and(crate::browser::View::dead) {
@@ -1503,7 +1521,8 @@ impl App {
                     b.offscreen = false;
                     // A page with no address yet has no web view (the pane says so).
                     if b.view.is_none() && !b.url.is_empty() {
-                        b.view = crate::browser::build_view(frame, &b.url, crate::browser::bounds(*rect, zoom), b.sink(ctx));
+                        b.view = crate::browser::build_view(frame, &b.url, crate::browser::bounds(*rect, zoom), store.as_deref(), b.sink(ctx));
+                        b.store = store;
                         b.asleep = b.view.is_none();
                         if b.view.is_some() {
                             b.asleep_since = None;
@@ -1551,7 +1570,8 @@ impl App {
                     let size = b.placed.map_or(vec2(1200.0, 800.0), |r| r.size());
                     let off = crate::browser::bounds(Rect::from_min_size(pos2(-30000.0, 0.0), size), zoom);
                     if b.view.is_none() && !b.url.is_empty() {
-                        b.view = crate::browser::build_view(frame, &b.url, off, b.sink(ctx));
+                        b.view = crate::browser::build_view(frame, &b.url, off, store.as_deref(), b.sink(ctx));
+                        b.store = store;
                         b.asleep = b.view.is_none();
                         if b.view.is_some() {
                             b.asleep_since = None;
@@ -1820,7 +1840,10 @@ fn address_field(ui: &mut Ui, id: egui::Id, text: &mut String, icon: &str, rect:
         if cut < s.len() {
             job.append(&s[cut..], 0.0, egui::TextFormat::simple(font, path_c));
         }
-        job.wrap.max_width = wrap;
+        // At rest a long address ends in "…" where the field ends; while typing it is whole (the
+        // field scrolls): an elided galley would hold only what shows, and a select-all then
+        // typed over would replace only that part of the address.
+        job.wrap.max_width = if typing { f32::INFINITY } else { wrap };
         job.wrap.max_rows = 1;
         ui.fonts_mut(|f| f.layout_job(job))
     };

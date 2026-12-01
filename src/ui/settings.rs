@@ -81,7 +81,7 @@ fn page_rows(page: SettingsPage) -> &'static [&'static str] {
         }
         SettingsPage::Agents | SettingsPage::Integrations => &["Command", "Resume", "Environment", "Status signals", "Browser tools", "Add preset", "Hook program"],
         SettingsPage::Accounts => &["Agents running", "Healthy accounts", "Rate-limited", "When an account hits its limit", "Switch", "Fall back to another provider", "Retry a limited account after", "Accounts, in failover order", "Add account", "Active sessions", "Recent events"],
-        SettingsPage::Browser => &["Open web pages in TernaryCode", "When an agent opens a page", "Put pages to sleep after", "Pages in Grid tiles", "Logins & cookies", "Agents can use the browser", "Ask before agents open a site", "Sites agents may open without asking", "Agents may run JavaScript in pages", "Sites added for a project"],
+        SettingsPage::Browser => &["Open web pages in TernaryCode", "When an agent opens a page", "Put pages to sleep after", "Pages in Grid tiles", "Profiles", "Global profile", "New profile", "Logins & cookies", "Agents can use the browser", "Ask before agents open a site", "Sites agents may open without asking", "Agents may run JavaScript in pages", "Sites added for a project"],
         SettingsPage::Editor => &["Language features", "Start servers only when needed", "Completion while typing", "Format on save", "Found on this computer"],
         SettingsPage::Notifications => {
             if cfg!(target_os = "macos") {
@@ -199,6 +199,13 @@ pub(super) fn raised(ui: &mut Ui, pad: i8, add: impl FnOnce(&mut Ui)) -> egui::R
 
 /// Rows in a card: each the setting's name and a line about it at the left, its control at the
 /// right (padding 12 / 16, 14 between), a hairline between rows.
+/// What leads a row: a status icon, or a browser profile's mark.
+#[derive(Clone, Copy)]
+enum Lead {
+    Icon(&'static str, Color32),
+    Avatar(Color32),
+}
+
 pub(super) struct Card<'a> {
     pub ui: &'a mut Ui,
     search: String,
@@ -213,7 +220,12 @@ impl Card<'_> {
 
     /// A row with a status icon before its name (Notifications).
     pub fn row_icon(&mut self, icon: &'static str, color: Color32, label: &str, note: &str, control: impl FnOnce(&mut Ui)) {
-        self.row_full(Some((icon, color)), label, note, None, false, control);
+        self.row_full(Some(Lead::Icon(icon, color)), label, note, None, false, control);
+    }
+
+    /// A row led by a browser profile's mark (its colour, its name's first letter).
+    pub fn row_avatar(&mut self, color: Color32, label: &str, note: &str, control: impl FnOnce(&mut Ui)) {
+        self.row_full(Some(Lead::Avatar(color)), label, note, None, false, control);
     }
 
     /// A row whose note is in `color` (an error under a field).
@@ -259,7 +271,7 @@ impl Card<'_> {
     /// one it had last frame), the control at the right, both centred in the row.
     fn row_full(
         &mut self,
-        icon: Option<(&'static str, Color32)>,
+        icon: Option<Lead>,
         label: &str,
         note: &str,
         note_color: Option<Color32>,
@@ -277,7 +289,11 @@ impl Card<'_> {
         let w = ui.available_width();
         let key = ui.id().with(("settings-row", row_idx, label));
         let ctrl: Vec2 = ui.data(|d| d.get_temp(key)).unwrap_or(Vec2::ZERO);
-        let icon_w = if icon.is_some() { 16.0 + 14.0 } else { 0.0 };
+        let icon_w = match icon {
+            Some(Lead::Icon(..)) => 16.0 + 14.0,
+            Some(Lead::Avatar(_)) => 26.0 + 12.0,
+            None => 0.0,
+        };
         let ctrl_room = if ctrl.x > 0.0 { ctrl.x + 14.0 } else { 0.0 };
         let text_w = (w - 32.0 - icon_w - ctrl_room).max(80.0);
         let label_c = if disabled { p.text_muted } else { p.text };
@@ -289,9 +305,16 @@ impl Card<'_> {
         let inner_h = text_h.max(ctrl.y);
         let (rect, _) = ui.allocate_exact_size(vec2(w, inner_h + 24.0), Sense::hover());
         let mut x = rect.left() + 16.0;
-        if let Some((i, c)) = icon {
-            ui.painter().text(pos2(x + 8.0, rect.center().y), Align2::CENTER_CENTER, i, style::icon_fill(16.0), c);
-            x += icon_w;
+        match icon {
+            Some(Lead::Icon(i, c)) => {
+                ui.painter().text(pos2(x + 8.0, rect.center().y), Align2::CENTER_CENTER, i, style::icon_fill(16.0), c);
+                x += icon_w;
+            }
+            Some(Lead::Avatar(c)) => {
+                crate::web_profiles::paint_avatar(ui.painter(), pos2(x + 13.0, rect.center().y), 13.0, label, c, ui.visuals().dark_mode);
+                x += icon_w;
+            }
+            None => {}
         }
         let ty = rect.top() + 12.0 + (inner_h - text_h) / 2.0;
         ui.painter().galley(pos2(x, ty), lg, label_c);
@@ -353,6 +376,13 @@ fn no_match(ui: &mut Ui, search: &str) {
 
 /// A site in the list agents may open without asking, with × to take it out. Returns whether ×
 /// was clicked.
+/// Asks for `action` from inside a card's row (where `self` is not at hand): the page takes it
+/// in after (`take_settings_actions`).
+fn c_push(ui: &mut Ui, action: Action) {
+    let id = egui::Id::new("settings-actions");
+    ui.data_mut(|d| d.get_temp_mut_or_default::<Vec<Action>>(id).push(action));
+}
+
 fn site_chip(ui: &mut Ui, site: &str) -> bool {
     let p = style::pal(ui);
     let g = ui.painter().layout_no_wrap(site.to_string(), style::mono(11.0), p.text);
@@ -941,7 +971,6 @@ impl App {
             (t("When an agent opens a page"), t("Its page goes in the project's Browser panel. The keyboard never moves.")),
             (t("Put pages to sleep after"), t("Never while they play sound, use the camera, have a form being filled in, or an agent uses them.")),
             (t("Pages in Grid tiles"), t("Smaller, a page keeps the layout it has in Focus. Fitting the tile, a site may switch to its phone layout.")),
-            (t("Logins & cookies"), t("One profile for every project: sign in once.")),
         ];
         section(ui, search, None, None, &labels, |c| {
             c.row(labels[0].0, labels[0].1, |ui| {
@@ -971,12 +1000,8 @@ impl App {
                     self.settings.browser_grid_zoom = i == 0;
                 }
             });
-            c.row(labels[4].0, labels[4].1, |ui| {
-                if kit::button_ex(ui, kit::Kind::Secondary, None, t("Clear…"), true).clicked() {
-                    self.dialog = Some(crate::app::Dialog::ConfirmClearBrowsing);
-                }
-            });
         });
+        self.browser_profiles_section(ui, search);
 
         // Agents: whether they get the tools, whether they ask before a site (and which sites
         // they open without asking then), scripts.
@@ -1063,6 +1088,96 @@ impl App {
             p.sites.retain(|s| *s != site);
             self.mark_dirty();
         }
+    }
+
+    /// Browser profiles: the Global one, each profile with the projects that use it (rename,
+    /// clear, delete), a new one. Where profiles can't be had: one, to clear.
+    fn browser_profiles_section(&mut self, ui: &mut Ui, search: &str) {
+        if !crate::browser::profiles_supported() {
+            let why = if cfg!(windows) {
+                t("One profile for every project: browser profiles need a newer Microsoft Edge WebView2 Runtime.")
+            } else {
+                t("One profile for every project: browser profiles need macOS 14 or later.")
+            };
+            let labels = [(t("Logins & cookies"), why)];
+            section(ui, search, Some(t("Profiles")), None, &labels, |c| {
+                c.row(labels[0].0, labels[0].1, |ui| {
+                    if kit::button_ex(ui, kit::Kind::Secondary, None, t("Clear…"), true).clicked() {
+                        c_push(ui, Action::ClearWebProfile(None));
+                    }
+                });
+            });
+            self.take_settings_actions(ui);
+            return;
+        }
+        let global = self.global_web_store();
+        let mut rows: Vec<(Option<String>, String, u8)> = vec![(None, self.web_profile_name(None), 0)];
+        rows.extend(self.settings.web_profiles.iter().map(|w| (Some(w.id.clone()), w.name.clone(), w.color)));
+        let notes: Vec<String> = rows
+            .iter()
+            .map(|(store, ..)| {
+                let used: Vec<String> = self.projects_on_store(store.as_deref()).into_iter().map(|(_, n)| n).collect();
+                let used = if used.is_empty() { t("No project uses it").to_string() } else { used.join(", ") };
+                if *store == global { format!("{} · {used}", t("Global")) } else { used }
+            })
+            .collect();
+        let global_note = t("Every project uses it unless the project picks its own: from its browser's profile chip, or its menu in the sidebar.");
+        let new_note = t("Logins of its own, for a client or another account.");
+        let mut labels: Vec<(&str, &str)> = vec![(t("Global profile"), global_note), (t("Logins & cookies"), ""), (t("New profile"), new_note)];
+        labels.extend(rows.iter().zip(&notes).map(|((_, name, _), note)| (name.as_str(), note.as_str())));
+        let dark = ui.visuals().dark_mode;
+        let pal = style::pal(ui);
+        section(ui, search, Some(t("Profiles")), None, &labels, |c| {
+            c.row(labels[0].0, labels[0].1, |ui| {
+                let names: Vec<&str> = rows.iter().map(|(_, n, _)| n.as_str()).collect();
+                let at = rows.iter().position(|(s, ..)| *s == global).unwrap_or(0);
+                if let Some(i) = kit::select(ui, "web-profile-global", names[at], &names, 170.0) {
+                    c_push(ui, Action::SetGlobalWebProfile(rows[i].0.clone()));
+                }
+            });
+            for ((store, name, color), note) in rows.iter().zip(&notes) {
+                let key = store.as_deref().unwrap_or(tc_core::model::WEB_DEFAULT).to_string();
+                c.row_avatar(crate::web_profiles::color(*color, &pal, dark), name, note, |ui| {
+                    let more = kit::icon_button_ex(ui, icons::DOTS_THREE, t("More"), false, 26.0);
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record(format!("web-profile-more:{key}"), more.rect);
+                    egui::Popup::menu(&more).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+                        kit::menu_body(ui);
+                        ui.set_min_width(220.0);
+                        if kit::menu_item(ui, Some(icons::PENCIL_SIMPLE), t("Rename…"), None, false).clicked() {
+                            c_push(ui, Action::EditWebProfile(store.clone()));
+                            ui.close();
+                        }
+                        if kit::menu_item(ui, Some(icons::BROOM), t("Clear Logins and Cookies…"), None, false).clicked() {
+                            c_push(ui, Action::ClearWebProfile(store.clone()));
+                            ui.close();
+                        }
+                        if let Some(id) = store {
+                            kit::menu_sep(ui);
+                            if kit::menu_item(ui, Some(icons::TRASH), t("Delete…"), None, true).clicked() {
+                                c_push(ui, Action::DeleteWebProfile(id.clone()));
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+            }
+            c.row(labels[2].0, labels[2].1, |ui| {
+                let r = kit::button_ex(ui, kit::Kind::Secondary, Some(icons::PLUS), t("New Profile…"), true);
+                #[cfg(debug_assertions)]
+                crate::devtest::record("web-profile-new".to_string(), r.rect);
+                if r.clicked() {
+                    c_push(ui, Action::NewWebProfile(None));
+                }
+            });
+        });
+        self.take_settings_actions(ui);
+    }
+
+    /// Takes the actions the Settings page asked for this frame (`c_push`) into the app's.
+    fn take_settings_actions(&mut self, ui: &mut Ui) {
+        let asked: Vec<Action> = ui.data_mut(|d| d.remove_temp::<Vec<Action>>(egui::Id::new("settings-actions"))).unwrap_or_default();
+        self.actions.extend(asked);
     }
 
     /// Whether `agent` gets the browser tools, and how that reads (Settings → Agents).

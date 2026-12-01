@@ -163,8 +163,13 @@ pub enum Dialog {
     /// Moving a file or folder (or several selected items) to the Trash.
     ConfirmTrash(PathBuf),
     ConfirmTrashMany(Vec<PathBuf>),
-    /// Forgetting every page's logins, cookies, cache and history (Settings → Browser).
-    ConfirmClearBrowsing,
+    /// Forgetting a browser profile's logins, cookies, cache and history (none: Default's).
+    ConfirmClearBrowsing(Option<String>),
+    /// Deleting a browser profile (by its id).
+    ConfirmDeleteWebProfile(String),
+    /// A new browser profile (`editing` none), or one renamed (`Some(store)`; `Some(None)`:
+    /// Default): its name, its colour; a new one may be for a project (`use_it`: ticked).
+    WebProfile { editing: Option<Option<String>>, name: String, color: u8, project: Option<ProjectId>, use_it: bool },
     /// Closing a tab (index in the active project) would stop these programs.
     ConfirmCloseTab(Vec<PaneId>, Vec<Busy>),
     /// ⌘W on a pane where a program runs.
@@ -424,6 +429,8 @@ pub struct App {
     pub browser_seq: u64,
     /// The page each agent (by its pane) acts on now: its own, or a page of the user's it uses.
     pub agent_pages: HashMap<PaneId, PaneId>,
+    /// Deleting the data of browser profiles that were deleted (`web_profiles`).
+    pub web_sweep: crate::web_profiles::Sweep,
     /// When the Browser panel was last shown for an agent's browser call (by its pane): once per
     /// prompt (`show_for_prompt`).
     pub agent_panel_shown: HashMap<PaneId, Instant>,
@@ -824,6 +831,7 @@ impl App {
             browser_done: Default::default(),
             browser_seq: 0,
             agent_pages: HashMap::new(),
+            web_sweep: Default::default(),
             agent_panel_shown: HashMap::new(),
             agent_page_sessions: HashMap::new(),
             closed_pages: Vec::new(),
@@ -3532,6 +3540,17 @@ impl App {
                 }
                 self.mark_dirty();
             }
+            a @ (Action::SetWebProfile(..)
+            | Action::SetGlobalWebProfile(_)
+            | Action::NewWebProfile(_)
+            | Action::EditWebProfile(_)
+            | Action::CreateWebProfile { .. }
+            | Action::SaveWebProfile { .. }
+            | Action::ClearWebProfile(_)
+            | Action::ClearWebProfileNow(_)
+            | Action::DeleteWebProfile(_)
+            | Action::DeleteWebProfileNow(_)
+            | Action::ManageWebProfiles) => self.web_profile_action(a),
             Action::SetProjectPreset(id, preset) => {
                 if let Some(p) = self.project_mut(id) {
                     p.preset = preset;

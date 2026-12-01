@@ -56,6 +56,8 @@ mod linux {
 
     struct Page {
         web: wry::WebView,
+        /// The folder its browser profile keeps its data in (its WebKit context's).
+        data: String,
         /// The app's window (the keyboard goes back there).
         parent: std::ffi::c_ulong,
         /// Files an agent gave the next file chooser.
@@ -85,7 +87,9 @@ mod linux {
         static POPUPS: RefCell<HashMap<u64, Popup>> = RefCell::new(HashMap::new());
         static ACTING: RefCell<Option<Acting>> = const { RefCell::new(None) };
         static DIALOGS: RefCell<HashMap<u64, ScriptDialog>> = RefCell::new(HashMap::new());
-        static CONTEXT: RefCell<Option<wry::WebContext>> = const { RefCell::new(None) };
+        /// A WebKit context per browser profile, by its data folder: its own cookies, storage
+        /// and network process. With GTK's own context of it (its data manager clears it).
+        static CONTEXTS: RefCell<HashMap<String, (wry::WebContext, Option<webkit2gtk::WebContext>)>> = RefCell::new(HashMap::new());
         static XLIB: Option<x11_dl::xlib::Xlib> = x11_dl::xlib::Xlib::open().ok();
     }
 
@@ -250,29 +254,34 @@ mod linux {
                 PAGES.with_borrow_mut(|p| p.remove(&id));
             }
             "clear" => {
-                let done = PAGES.with_borrow(|p| p.values().next().map(|p| p.web.clear_all_browsing_data().is_ok()));
-                if done != Some(true) {
-                    let cleared_popup = POPUPS.with_borrow(|p| {
-                        p.values()
-                            .next()
-                            .and_then(|pop| pop.view.context())
-                            .and_then(|ctx| ctx.website_data_manager())
-                            .map(|wdm| {
-                                wdm.clear(
-                                    WebsiteDataTypes::ALL,
-                                    glib::TimeSpan::from_seconds(0),
-                                    None::<&gtk::gio::Cancellable>,
-                                    |_| {},
-                                );
-                                true
-                            })
-                    });
-                    if cleared_popup != Some(true) {
-                        // Drop the cached WebContext before deleting the data directory so no
-                        // live WebKitNetworkProcess retains stale in-memory cookies or unlinked fds.
-                        CONTEXT.with_borrow_mut(|c| *c = None);
-                        let _ = std::fs::remove_dir_all(s("data"));
+                let data = s("data");
+                // Through the profile's WebKit context when there is one (its pages and pop-ups
+                // live or not), else its folder goes (made again with its next page).
+                let wdm = CONTEXTS.with_borrow(|c| c.get(&data).and_then(|(_, gtk_ctx)| gtk_ctx.as_ref()).and_then(|ctx| ctx.website_data_manager()));
+                match wdm {
+                    Some(wdm) => wdm.clear(WebsiteDataTypes::ALL, glib::TimeSpan::from_seconds(0), None::<&gtk::gio::Cancellable>, |_| {}),
+                    None => {
+                        // Drop a context left without its GTK one before deleting the folder, so
+                        // no live WebKitNetworkProcess keeps stale cookies or unlinked files.
+                        CONTEXTS.with_borrow_mut(|c| c.remove(&data));
+                        let _ = std::fs::remove_dir_all(&data);
                     }
+                }
+            }
+            // A deleted browser profile: its context goes and its folder with it, once none of
+            // its pages is left.
+            "forget" => {
+                let data = s("data");
+                let used = PAGES.with_borrow(|p| p.values().any(|p| p.data == data));
+                if !used {
+                    let gone = CONTEXTS.with_borrow_mut(|c| c.remove(&data));
+                    if let Some((_, Some(ctx))) = &gone
+                        && let Some(wdm) = ctx.website_data_manager()
+                    {
+                        wdm.clear(WebsiteDataTypes::ALL, glib::TimeSpan::from_seconds(0), None::<&gtk::gio::Cancellable>, |_| {});
+                    }
+                    drop(gone);
+                    let _ = std::fs::remove_dir_all(&data);
                 }
             }
             "dialog" => answer(c["did"].as_u64().unwrap_or(0), c["accept"].as_bool().unwrap_or(false), &s("text")),
@@ -335,8 +344,9 @@ mod linux {
         let parent = c["parent"].as_u64().unwrap_or(0) as std::ffi::c_ulong;
         let url = Some(s("url")).filter(|u| !u.is_empty()).unwrap_or_else(|| "about:blank".into());
         let dl = Some(s("downloads")).filter(|d| !d.is_empty());
-        let built = CONTEXT.with_borrow_mut(|ctx| {
-            let ctx = ctx.get_or_insert_with(|| wry::WebContext::new(Some(std::path::PathBuf::from(s("data")))));
+        let data = s("data");
+        let built = CONTEXTS.with_borrow_mut(|contexts| {
+            let (ctx, _) = contexts.entry(data.clone()).or_insert_with(|| (wry::WebContext::new(Some(std::path::PathBuf::from(&data))), None));
             let mut b = WebViewBuilder::new_with_web_context(ctx)
                 .with_url(&url)
                 .with_bounds(rect(c))
@@ -367,6 +377,16 @@ mod linux {
             }
         };
         let wv = web.webview();
+        // GTK's own context of the profile (to clear it while none of its pages is up).
+        if let Some(gtk_ctx) = wv.context() {
+            CONTEXTS.with_borrow_mut(|c| {
+                if let Some((_, slot)) = c.get_mut(&data)
+                    && slot.is_none()
+                {
+                    *slot = Some(gtk_ctx);
+                }
+            });
+        }
         // The page's window inside the app's (wry's, made by Xlib) hears the pointer: without
         // asking, X hands it to the app's window around it. Keys only once it has the keyboard
         // (`keys_to`).
@@ -390,7 +410,7 @@ mod linux {
         keys_to(&wv, false);
         wv.connect_realize(|wv| keys_to(wv, false));
         watch(id, &wv);
-        PAGES.with_borrow_mut(|p| p.insert(id, Page { web, parent, upload: None }));
+        PAGES.with_borrow_mut(|p| p.insert(id, Page { web, data, parent, upload: None }));
     }
 
     /// WebKit's signals wry does not hand on.

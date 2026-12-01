@@ -235,6 +235,11 @@ impl App {
             self.actions.push(Action::MergeWorktree(id));
             ui.close();
         }
+        // Its pages use its project's browser profile (chosen there).
+        if self.web_profiles_shown() && parent.is_some() {
+            let name = self.web_profile_name(self.web_store_of(id).as_deref());
+            ui.add_enabled_ui(false, |ui| kit::menu_item(ui, Some(icons::USER_SWITCH), &tf("Browser Profile: {} (from {})", &[&name, &parent_name]), None, false));
+        }
         kit::menu_sep(ui);
         if kit::menu_item(ui, Some(icons::COPY), t("Copy Path"), None, false).clicked() {
             if let Some(path) = self.project(id).map(|x| x.path.to_string_lossy().into_owned()) {

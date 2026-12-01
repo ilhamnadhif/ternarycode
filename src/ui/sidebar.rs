@@ -1393,6 +1393,13 @@ impl App {
             self.actions.push(Action::PickPreset);
             ui.close();
         }
+        // The browser profile its pages use.
+        if crate::browser::supported() && crate::browser::profiles_supported() {
+            let r = kit::submenu_item(ui, Some(icons::USER_SWITCH), t("Browser Profile"));
+            #[cfg(debug_assertions)]
+            crate::devtest::record(format!("project-web-profile:{id}"), r.rect);
+            egui::containers::menu::SubMenu::new().show(ui, &r, |ui| self.web_profile_menu(ui, id, false));
+        }
         kit::menu_sep(ui);
         if kit::menu_item(ui, Some(icons::PENCIL_SIMPLE), t("Rename…"), None, false).clicked() {
             self.dialog = Some(Dialog::Rename(id, name.to_string()));
