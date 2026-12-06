@@ -241,7 +241,7 @@ impl Tracker {
     /// The tracker [`Tracker::save`] kept, in this run. Its asks stay unique: new ones are
     /// numbered after it.
     pub fn restore(save: TrackerSave, now: Instant) -> Self {
-        ASKS.fetch_max(save.ask, Ordering::Relaxed);
+        ASKS.fetch_max(save.ask.min(u64::MAX - 1), Ordering::Relaxed);
         Self {
             status: save.status,
             source: save.source,
@@ -259,7 +259,10 @@ impl Tracker {
             command_started: save.command_ms.map(|ms| back(now, ms)),
             focused: false,
             long_command: Duration::from_millis(save.long_command_ms),
-            provisional: save.provisional.map(|(ms, s)| (now + Duration::from_millis(ms), s)),
+            provisional: save.provisional.and_then(|(ms, s)| {
+                let capped = Duration::from_millis(ms.min(ENTER_CONFIRM.as_millis() as u64));
+                now.checked_add(capped).map(|at| (at, s))
+            }),
         }
     }
 
@@ -306,7 +309,12 @@ impl Tracker {
                     _ => self.unseen,
                 };
             if !again {
-                self.ask = ASKS.fetch_add(1, Ordering::Relaxed) + 1;
+                let next = ASKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                self.ask = if next == 0 {
+                    ASKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+                } else {
+                    next
+                };
             }
             self.asked_at = Some(now);
         }
@@ -951,5 +959,15 @@ mod tests {
         assert_eq!(t.deadline(), None);
         assert!(!t.expire(t0 + Duration::from_secs(30)));
         assert_eq!(t.status, Status::Running);
+    }
+
+    #[test]
+    fn restore_handles_huge_provisional_and_max_ask_without_panic() {
+        let now = Instant::now();
+        let mut save = Tracker::new(now).save(now);
+        save.ask = u64::MAX;
+        save.provisional = Some((u64::MAX, Status::Idle));
+        let t = Tracker::restore(save, now);
+        assert_eq!(t.deadline(), Some(now + ENTER_CONFIRM));
     }
 }

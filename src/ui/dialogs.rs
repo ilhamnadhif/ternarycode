@@ -1263,7 +1263,7 @@ fn install_preview(ui: &mut Ui, path: &std::path::Path, before: Option<&str>, di
                 };
                 let mut folded = 0;
                 for (i, line) in lines.iter().enumerate() {
-                    let (sign, text) = line.split_at(line.len().min(2));
+                    let (sign, text) = line.split_at(line.floor_char_boundary(line.len().min(2)));
                     let add = sign == "+ ";
                     let del = sign == "- ";
                     if !add && !del && !near(i) {
@@ -1425,17 +1425,54 @@ impl App {
         *session = (*session).min(count);
 
         // The new worktree: what the repository has, a free name for the agent chosen, where
-        // it starts from.
-        let facts = root.as_ref().and_then(|r| self.worktree_facts(&r.2).cloned());
+        // it starts from. Cache filesystem-probing name suggestion & validation across frames.
+        let facts_has = root.as_ref().is_some_and(|r| self.worktree_facts(&r.2).is_some());
+        let projects_len = self.projects.len();
+        let facts_key = root
+            .as_ref()
+            .and_then(|r| self.worktree_facts(&r.2))
+            .map(|f| (f.current.clone(), f.branches.len(), projects_len));
         if let Some(r) = &root
             && !wt.typed
         {
             let stem = chosen.as_ref().map(|x| x.agent.map_or(x.name.clone(), |a| a.slug().to_string())).unwrap_or_default();
-            wt.name = self.suggest_worktree_name(r.0, &stem);
+            let suggest_id = egui::Id::new("run-agent-wt-suggest");
+            let suggest_key = (r.0, stem.clone(), facts_key.clone());
+            let cached = ui.data(|d| {
+                d.get_temp::<((tc_core::ProjectId, String, Option<(Option<String>, usize, usize)>), String)>(suggest_id)
+                    .filter(|(k, _)| *k == suggest_key)
+                    .map(|(_, v)| v)
+            });
+            wt.name = match cached {
+                Some(name) => name,
+                None => {
+                    let name = self.suggest_worktree_name(r.0, &stem);
+                    ui.data_mut(|d| d.insert_temp(suggest_id, (suggest_key, name.clone())));
+                    name
+                }
+            };
         }
-        let base = wt.base.clone().or_else(|| facts.as_ref().and_then(|f| f.current.clone())).unwrap_or_default();
-        let problem = root.as_ref().and_then(|r| self.worktree_name_problem(r.0, &wt.name));
-        let wt_ready = facts.is_some() && problem.is_none() && !base.is_empty();
+        let base = wt
+            .base
+            .clone()
+            .or_else(|| facts_key.as_ref().and_then(|(c, _, _)| c.clone()))
+            .unwrap_or_default();
+        let problem = root.as_ref().and_then(|r| {
+            let prob_id = egui::Id::new("run-agent-wt-problem");
+            let prob_key = (r.0, wt.name.clone(), facts_key.clone());
+            if let Some(cached) = ui.data(|d| {
+                d.get_temp::<((tc_core::ProjectId, String, Option<(Option<String>, usize, usize)>), Option<String>)>(prob_id)
+                    .filter(|(k, _)| *k == prob_key)
+                    .map(|(_, v)| v)
+            }) {
+                return cached;
+            }
+            let res = self.worktree_name_problem(r.0, &wt.name);
+            ui.data_mut(|d| d.insert_temp(prob_id, (prob_key, res.clone())));
+            res
+        });
+        let facts = root.as_ref().and_then(|r| self.worktree_facts(&r.2).cloned());
+        let wt_ready = facts_has && problem.is_none() && !base.is_empty();
         let mut edit_setup = false;
         // What will be typed, exactly, and where.
         let command_line = chosen.as_ref().map(|preset| {
@@ -1852,7 +1889,24 @@ impl App {
         let found = self.presets().into_iter().find(|x| x.id == preset);
         let name = found.as_ref().map_or_else(|| program.to_string(), |x| x.name.clone());
         let install = found.as_ref().and_then(|x| x.agent).and_then(tc_core::agent::install_command);
-        let brew = cfg!(target_os = "macos") && ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].iter().any(|b| std::path::Path::new(b).exists());
+        let brew = if cfg!(target_os = "macos") {
+            let brew_id = egui::Id::new("missing-tool-brew");
+            let cached = ui.data(|d| {
+                d.get_temp::<(std::time::Instant, bool)>(brew_id)
+                    .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(5))
+                    .map(|(_, ok)| ok)
+            });
+            match cached {
+                Some(ok) => ok,
+                None => {
+                    let ok = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].iter().any(|b| std::path::Path::new(b).exists());
+                    ui.data_mut(|d| d.insert_temp(brew_id, (std::time::Instant::now(), ok)));
+                    ok
+                }
+            }
+        } else {
+            false
+        };
         let node = if npm { tc_core::agent::node_install_command(brew) } else { None };
         // What Install in terminal types: Node.js first when npm is missing, else the agent.
         let now = if npm { node } else { install };

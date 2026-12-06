@@ -89,16 +89,18 @@ impl LineIndex {
         if line >= self.starts.len() {
             return self.chars;
         }
+        let target = pos.character as usize;
         let mut units = 0usize;
         let mut chars = 0usize;
         for c in self.line_text(text, line).chars() {
-            if units >= pos.character as usize {
-                break;
-            }
-            units += match enc {
+            let w = match enc {
                 Encoding::Utf16 => c.len_utf16(),
                 Encoding::Utf8 => c.len_utf8(),
             };
+            if units + w > target {
+                break;
+            }
+            units += w;
             chars += 1;
         }
         self.line_start(line) + chars
@@ -175,12 +177,18 @@ pub fn path(uri: &Uri) -> Option<PathBuf> {
     let bytes = rest.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let Ok(v) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?, 16)
+            && let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
         {
-            out.push(v);
+            out.push((hi << 4) | lo);
             i += 3;
         } else {
             out.push(bytes[i]);

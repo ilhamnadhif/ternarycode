@@ -174,13 +174,29 @@ type Shot = Box<dyn FnOnce(Option<Vec<u8>>)>;
 
 struct Helper {
     epoch: u64,
-    child: std::process::Child,
-    stdin: std::process::ChildStdin,
+    child: Option<std::process::Child>,
+    stdin: Option<std::process::ChildStdin>,
 }
 
 impl Drop for Helper {
     fn drop(&mut self) {
-        let _ = self.child.try_wait();
+        // Close stdin first so `ternarycode-web` sees EOF and exits cleanly before reaping.
+        drop(self.stdin.take());
+        if let Some(mut child) = self.child.take()
+            && !matches!(child.try_wait(), Ok(Some(_)))
+        {
+            let _ = std::thread::Builder::new().name("browser-helper-reap".into()).spawn(move || {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(2) {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+        }
     }
 }
 
@@ -222,7 +238,8 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 fn send(v: Value) {
     HELPER.with_borrow_mut(|h| {
         if let Some(h) = h
-            && writeln!(h.stdin, "{v}").and_then(|_| h.stdin.flush()).is_err()
+            && let Some(stdin) = h.stdin.as_mut()
+            && writeln!(stdin, "{v}").and_then(|_| stdin.flush()).is_err()
         {
             // It is gone: the next page starts another.
         }
@@ -272,7 +289,7 @@ pub fn available() -> bool {
 fn ensure_helper() -> bool {
     HELPER.with_borrow_mut(|h| {
         if let Some(helper) = h
-            && helper.child.try_wait().ok().flatten().is_none()
+            && helper.child.as_mut().is_some_and(|c| c.try_wait().ok().flatten().is_none())
         {
             return true;
         }
@@ -307,7 +324,7 @@ fn ensure_helper() -> bool {
                 ctx.request_repaint();
             }
         });
-        *h = Some(Helper { epoch, child, stdin });
+        *h = Some(Helper { epoch, child: Some(child), stdin: Some(stdin) });
         true
     })
 }

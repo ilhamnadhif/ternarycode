@@ -157,9 +157,9 @@ fn sections(out: &[u8]) -> Result<Vec<Section>, String> {
         if line.starts_with(b"@@ ") {
             let hunk = hunk(line, &lines, &mut i)?;
             section.diff.hunks.push(hunk);
-        } else if let Some(name) = line.strip_prefix(b"rename from ") {
+        } else if let Some(name) = line.strip_prefix(b"rename from ").or_else(|| line.strip_prefix(b"copy from ")) {
             section.old = Some(lossy(&unquote(name)));
-        } else if let Some(name) = line.strip_prefix(b"rename to ") {
+        } else if let Some(name) = line.strip_prefix(b"rename to ").or_else(|| line.strip_prefix(b"copy to ")) {
             section.new = Some(lossy(&unquote(name)));
         } else if (line.starts_with(b"Binary files ") && line.ends_with(b" differ"))
             || line == b"GIT binary patch"

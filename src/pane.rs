@@ -466,9 +466,8 @@ impl Pane {
 
     /// The whole screen's text and its width in columns (to read an agent's question from it).
     pub fn screen_and_cols(&self) -> (String, usize) {
-        use tc_term::alacritty_terminal::grid::Dimensions;
-        let cols = self.shared.term.lock().columns();
-        (self.screen_tail(usize::MAX), cols)
+        let (text, _, cols) = terminal_text_with_cols(&self.shared, usize::MAX, false);
+        (text, cols)
     }
 
     /// Plain-text snapshot of the last `max_lines` visible lines of this terminal (trimmed), used
@@ -1825,27 +1824,54 @@ pub(crate) fn normalize_limit_sig(sig: &str) -> String {
 /// last `max_lines` of the screen, or with `scrollback` of the scrollback and the screen, and
 /// whether rows above them were left out. A full-screen program's screen has no scrollback.
 pub fn terminal_text(shared: &SharedTerm, max_lines: usize, scrollback: bool) -> (String, bool) {
+    let (text, truncated, _) = terminal_text_with_cols(shared, max_lines, scrollback);
+    (text, truncated)
+}
+
+/// Like [`terminal_text`], also returning the grid column count under the same lock.
+pub fn terminal_text_with_cols(shared: &SharedTerm, max_lines: usize, scrollback: bool) -> (String, bool, usize) {
     use tc_term::alacritty_terminal::grid::Dimensions;
     use tc_term::alacritty_terminal::index::{Column, Line};
+    use tc_term::alacritty_terminal::term::cell::Flags;
     let term = shared.term.lock();
     let cols = term.columns();
     let top = if scrollback { -(term.grid().history_size() as i32) } else { 0 };
-    let row = |l: i32| {
+    let row_end = |l: i32| -> usize {
         let row = &term.grid()[Line(l)];
-        (0..cols).map(|c| row[Column(c)].c).collect::<String>().trim_end().to_string()
+        let mut end = cols;
+        while end > 0 {
+            let cell = &row[Column(end - 1)];
+            if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) && !cell.c.is_whitespace() && cell.c != '\0' {
+                break;
+            }
+            end -= 1;
+        }
+        end
     };
-    // From the bottom up, so that only the rows sent are read.
+    // From the bottom up, skipping blank rows without allocating.
     let mut l = term.screen_lines() as i32 - 1;
-    while l >= top && row(l).is_empty() {
+    while l >= top && row_end(l) == 0 {
         l -= 1;
     }
-    let mut lines = Vec::new();
-    while l >= top && lines.len() < max_lines {
-        lines.push(row(l));
-        l -= 1;
+    let last = l;
+    let count = if last >= top { ((last - top + 1) as usize).min(max_lines) } else { 0 };
+    let first = last - count as i32 + 1;
+    let truncated = count > 0 && first > top;
+    let mut out = String::with_capacity(count * cols.min(80));
+    for row_idx in first..=last {
+        if row_idx > first {
+            out.push('\n');
+        }
+        let end = row_end(row_idx);
+        let row = &term.grid()[Line(row_idx)];
+        for c in 0..end {
+            let cell = &row[Column(c)];
+            if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                out.push(cell.c);
+            }
+        }
     }
-    lines.reverse();
-    (lines.join("\n"), l >= top)
+    (out, truncated, cols)
 }
 
 #[cfg(test)]

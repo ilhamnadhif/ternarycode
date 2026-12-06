@@ -53,7 +53,10 @@ impl Layout {
     }
 
     pub fn contains(&self, id: PaneId) -> bool {
-        self.panes().contains(&id)
+        match self {
+            Layout::Pane(p) => *p == id,
+            Layout::Split { a, b, .. } => a.contains(id) || b.contains(id),
+        }
     }
 
     /// Splits pane `target`, putting `new` after it. Returns whether `target` was found.
@@ -156,7 +159,9 @@ impl Layout {
                 Layout::Pane(_) => return,
             }
         }
-        if let Layout::Split { ratio, .. } = node {
+        if let Layout::Split { ratio, .. } = node
+            && value.is_finite()
+        {
             *ratio = value.clamp(0.1, 0.9);
         }
     }
@@ -197,22 +202,27 @@ impl Layout {
 }
 
 fn split_rect(rect: Rect, dir: SplitDir, ratio: f32) -> (Rect, Rect, Rect) {
+    let ratio = if ratio.is_finite() { ratio.clamp(0.05, 0.95) } else { 0.5 };
     let half = DIVIDER / 2.0;
     match dir {
         SplitDir::Horizontal => {
             let x = (rect.left() + rect.width() * ratio).round();
+            let a_max = (x - half).clamp(rect.left(), rect.right());
+            let b_min = (x + half).clamp(a_max, rect.right());
             (
-                Rect::from_min_max(rect.min, pos2(x - half, rect.bottom())),
-                Rect::from_min_max(pos2(x - half, rect.top()), pos2(x + half, rect.bottom())),
-                Rect::from_min_max(pos2(x + half, rect.top()), rect.max),
+                Rect::from_min_max(rect.min, pos2(a_max, rect.bottom())),
+                Rect::from_min_max(pos2(a_max, rect.top()), pos2(b_min, rect.bottom())),
+                Rect::from_min_max(pos2(b_min, rect.top()), rect.max),
             )
         }
         SplitDir::Vertical => {
             let y = (rect.top() + rect.height() * ratio).round();
+            let a_max = (y - half).clamp(rect.top(), rect.bottom());
+            let b_min = (y + half).clamp(a_max, rect.bottom());
             (
-                Rect::from_min_max(rect.min, pos2(rect.right(), y - half)),
-                Rect::from_min_max(pos2(rect.left(), y - half), pos2(rect.right(), y + half)),
-                Rect::from_min_max(pos2(rect.left(), y + half), rect.max),
+                Rect::from_min_max(rect.min, pos2(rect.right(), a_max)),
+                Rect::from_min_max(pos2(rect.left(), a_max), pos2(rect.right(), b_min)),
+                Rect::from_min_max(pos2(rect.left(), b_min), rect.max),
             )
         }
     }
@@ -291,5 +301,22 @@ mod tests {
         let (_, original) = l.arrange(area);
         assert_eq!(dividers.iter().map(|d| d.path.clone()).collect::<Vec<_>>(), original.iter().map(|d| d.path.clone()).collect::<Vec<_>>());
         assert!(!Layout::Pane(4).has_columns());
+    }
+
+    #[test]
+    fn nan_ratio_and_tiny_area_never_corrupt_layout() {
+        let mut l = Layout::Pane(1);
+        l.split(1, 2, SplitDir::Horizontal);
+        l.set_ratio(&[], f32::NAN);
+        l.set_ratio(&[], f32::INFINITY);
+        let tiny = Rect::from_min_max(pos2(0.0, 0.0), pos2(2.0, 2.0));
+        let (panes, dividers) = l.arrange(tiny);
+        for (_, r) in panes {
+            assert!(r.width().is_finite() && r.width() >= 0.0);
+            assert!(r.height().is_finite() && r.height() >= 0.0);
+        }
+        for d in dividers {
+            assert!(d.rect.width().is_finite() && d.rect.width() >= 0.0);
+        }
     }
 }

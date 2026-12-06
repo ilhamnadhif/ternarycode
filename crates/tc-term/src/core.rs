@@ -5,7 +5,8 @@
 //! after `advance` (outside the lock): replies such as device attributes, cursor position and
 //! colour queries go straight back to the program even when the window is not repainting.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -13,7 +14,7 @@ use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Row};
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::cell::Cell;
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{
     ClearMode, CursorShape, CursorStyle, Handler, KeyboardModes, Processor, Rgb,
@@ -152,6 +153,21 @@ pub struct TermShared {
     pub palette: Mutex<QueryPalette>,
     /// The options the terminal has (alacritty does not say), for `clear_keyboard_modes`.
     config: Mutex<Config>,
+    /// Monotonic revision bumped on every mutation to the terminal grid, cursor, scroll, or
+    /// selection so the renderer can reuse cached shapes on unchanged frames.
+    pub revision: AtomicU64,
+}
+
+impl TermShared {
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn bump_revision(&self) {
+        self.revision.fetch_add(1, Ordering::Release);
+    }
 }
 
 pub type SharedTerm = Arc<TermShared>;
@@ -226,6 +242,7 @@ pub fn new_terminal(
         }),
         palette: Mutex::new(palette),
         config: Mutex::new(config),
+        revision: AtomicU64::new(1),
     });
     (shared, rx)
 }
@@ -404,7 +421,11 @@ impl Feeder {
             let (chunk, rest) = bytes.split_at(len);
             bytes = rest;
             let was_sync = self.parser.sync_bytes_count() > 0;
-            let has_sync_end = chunk.windows(8).any(|w| w == b"\x1b[?2026l");
+            static SYNC_END: OnceLock<memchr::memmem::Finder<'static>> = OnceLock::new();
+            let has_sync_end = SYNC_END
+                .get_or_init(|| memchr::memmem::Finder::new(b"\x1b[?2026l"))
+                .find(chunk)
+                .is_some();
             let mut term = self.shared.term.lock();
             let room = self.make_room(&mut term);
             self.parser.advance(&mut *term, chunk);
@@ -435,6 +456,7 @@ impl Feeder {
                 }
             }
             drop(term);
+            self.shared.bump_revision();
             let now_sync = self.parser.sync_bytes_count() > 0;
             if has_sync_end || (was_sync && !now_sync) {
                 sync_ended = true;
@@ -525,6 +547,7 @@ impl Feeder {
             self.parser.stop_sync(&mut *term);
             self.count_dropped(&mut term, room);
         }
+        self.shared.bump_revision();
         self.drain_events()
     }
 
@@ -566,17 +589,30 @@ impl Feeder {
 pub fn tail_text(shared: &TermShared, max: usize) -> Vec<String> {
     use alacritty_terminal::index::{Column, Line};
     let term = shared.term.lock();
-    let mut lines: Vec<String> = (0..term.screen_lines() as i32)
-        .map(|l| {
-            let row = &term.grid()[Line(l)];
-            (0..term.columns())
-                .map(|c| row[Column(c)].c)
-                .collect::<String>()
-                .trim_end()
-                .to_string()
-        })
-        .filter(|l| !l.trim().is_empty())
-        .collect();
+    let cols = term.columns();
+    let mut lines: Vec<String> = Vec::new();
+    for l in 0..term.screen_lines() as i32 {
+        let row = &term.grid()[Line(l)];
+        let mut end = cols;
+        while end > 0 {
+            let cell = &row[Column(end - 1)];
+            if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) && !cell.c.is_whitespace() {
+                break;
+            }
+            end -= 1;
+        }
+        if end == 0 {
+            continue;
+        }
+        let mut s = String::with_capacity(end);
+        for c in 0..end {
+            let cell = &row[Column(c)];
+            if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                s.push(cell.c);
+            }
+        }
+        lines.push(s);
+    }
     let skip = lines.len().saturating_sub(max);
     lines.drain(..skip);
     lines
@@ -599,6 +635,7 @@ pub fn limit_scrollback(shared: &TermShared, lines: usize, cursor: CursorPref, b
     prompt.dropped(before.saturating_sub(term.grid().history_size()));
     prompt.limit = lines;
     prompt.raised = false;
+    shared.bump_revision();
 }
 
 /// Most rows a prompt may span for the resize to clear it (more means the recorded position is
@@ -614,9 +651,11 @@ pub fn resize(shared: &TermShared, size: GridSize, cell_w: f32, cell_h: f32) -> 
         cols: size.cols.max(MIN_COLS),
         rows: size.rows.max(MIN_ROWS),
     };
-    let mut window = shared.window.lock();
-    window.cell_width = cell_w.round() as u16;
-    window.cell_height = cell_h.round() as u16;
+    {
+        let mut window = shared.window.lock();
+        window.cell_width = cell_w.round() as u16;
+        window.cell_height = cell_h.round() as u16;
+    }
     let mut term = shared.term.lock();
     if term.columns() == size.cols && term.screen_lines() == size.rows {
         return false;
@@ -646,8 +685,14 @@ pub fn resize(shared: &TermShared, size: GridSize, cell_w: f32, cell_h: f32) -> 
         // with its line. Those a full history had no room for were dropped.
         prompt.dropped(before.saturating_sub(cursor_at(&term)));
     }
-    window.num_cols = size.cols as u16;
-    window.num_lines = size.rows as u16;
+    drop(prompt);
+    drop(term);
+    shared.bump_revision();
+    {
+        let mut window = shared.window.lock();
+        window.num_cols = size.cols as u16;
+        window.num_lines = size.rows as u16;
+    }
     true
 }
 
@@ -714,6 +759,7 @@ pub fn settle_prompt(shared: &TermShared, same: bool) {
     }
     let line = (row + saved.offset).min(lines - 1);
     term.grid_mut().cursor.point = Point::new(Line(line as i32), Column(saved.cursor_col.min(term.columns() - 1)));
+    shared.bump_revision();
 }
 
 /// Writes a local status line (e.g. "connection closed") into the terminal in dim text.

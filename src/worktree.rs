@@ -459,7 +459,7 @@ impl App {
         if let Some(pane) = self.current_pane()
             && let Some(p) = self.panes.get_mut(&pane)
         {
-            p.type_command(format!("git merge --no-ff --no-edit {branch}"));
+            p.type_command(format!("git merge --no-ff --no-edit {}", crate::ship::quote(&branch)));
         }
     }
 }

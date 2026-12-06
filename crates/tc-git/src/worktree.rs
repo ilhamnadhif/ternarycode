@@ -23,7 +23,7 @@ pub struct Commit {
 pub fn add(repo: &Path, dir: &Path, branch: &str, base: &str) -> Result<String, String> {
     check_rev(base)?;
     check_branch(branch)?;
-    run(git(repo).args(["worktree", "add", "-b", branch]).arg(dir).arg(base)).map_err(reason)?;
+    run(git(repo).args(["worktree", "add", "-b", branch, "--"]).arg(dir).arg(base)).map_err(reason)?;
     let out = run(git(dir).args(["rev-parse", "HEAD"])).map_err(reason)?;
     parse_oid(&out)
 }
@@ -164,14 +164,28 @@ pub fn commits(repo: &Path, from: &str, to: &str) -> Result<Vec<Commit>, String>
 pub fn last_commit_by_file(repo: &Path, from: &str, to: &str) -> Result<HashMap<String, String>, String> {
     check_rev(from)?;
     check_rev(to)?;
-    let out = run(git(repo).args(["log", "--max-count=500", "--format=%x01%h", "--name-only", "--no-renames", &format!("{from}..{to}"), "--"]))?;
+    let out = run(git(repo).args(["log", "--max-count=500", "--format=%x01%h", "--name-only", "--no-renames", "-z", &format!("{from}..{to}"), "--"]))?;
     let mut by_file = HashMap::new();
     let mut current = String::new();
-    for line in String::from_utf8_lossy(&out).lines() {
-        if let Some(short) = line.strip_prefix('\u{1}') {
+    let mut after_header = false;
+    for raw in out.split(|b| *b == 0) {
+        let rec = String::from_utf8_lossy(raw);
+        if let Some(short) = rec.strip_prefix('\u{1}')
+            && !short.is_empty()
+            && short.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             current = short.to_string();
-        } else if !line.is_empty() && !current.is_empty() {
-            by_file.entry(line.to_string()).or_insert_with(|| current.clone());
+            after_header = true;
+        } else if !current.is_empty() {
+            let path = if after_header {
+                after_header = false;
+                rec.strip_prefix('\n').unwrap_or(&rec)
+            } else {
+                &rec
+            };
+            if !path.is_empty() {
+                by_file.entry(path.to_string()).or_insert_with(|| current.clone());
+            }
         }
     }
     Ok(by_file)

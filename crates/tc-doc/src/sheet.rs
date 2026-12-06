@@ -6,6 +6,8 @@ use calamine::{Data, Reader, Sheets, open_workbook_auto};
 
 /// Cells kept per sheet; the rest is cut (the viewer says so).
 pub const MAX_CELLS: usize = 2_000_000;
+/// Total cells kept across all sheets of one workbook.
+const WORKBOOK_MAX_CELLS: usize = 4_000_000;
 /// Rows looked at to size the columns.
 const WIDTH_SAMPLE: usize = 1000;
 
@@ -64,6 +66,10 @@ impl Sheet {
     }
 
     fn from_rows(name: String, origin: (u32, u32), rows: impl Iterator<Item = Vec<Cell>>) -> Self {
+        Self::from_rows_with_cap(name, origin, rows, MAX_CELLS)
+    }
+
+    fn from_rows_with_cap(name: String, origin: (u32, u32), rows: impl Iterator<Item = Vec<Cell>>, cap: usize) -> Self {
         let mut cells = Vec::new();
         let mut grid: Vec<Vec<Cell>> = Vec::new();
         let mut cols = 0;
@@ -71,7 +77,7 @@ impl Sheet {
         for row in rows {
             let new_cols = cols.max(row.len());
             let eff_cols = new_cols.max(1);
-            if (grid.len() + 1).checked_mul(eff_cols).is_none_or(|t| t > MAX_CELLS) {
+            if (grid.len() + 1).checked_mul(eff_cols).is_none_or(|t| t > cap) {
                 truncated = true;
                 break;
             }
@@ -180,6 +186,7 @@ type Placed = ((u32, u32), Cell);
 /// The cells that hold something, from `next` (a sheet's cell reader), at most `MAX_CELLS` of
 /// them; and whether there were more.
 fn used_cells<E: ToString>(
+    cap: usize,
     mut next: impl FnMut() -> Result<Option<((u32, u32), Data)>, E>,
 ) -> Result<(Vec<Placed>, bool), String> {
     let mut cells = Vec::new();
@@ -188,7 +195,7 @@ fn used_cells<E: ToString>(
         if cell == Cell::Empty {
             continue;
         }
-        if cells.len() == MAX_CELLS {
+        if cells.len() >= cap {
             return Ok((cells, true));
         }
         cells.push((pos, cell));
@@ -198,15 +205,15 @@ fn used_cells<E: ToString>(
 
 /// A sheet from the cells that hold something: its rows are made one by one, as many as
 /// `from_rows` keeps (never the whole rectangle at once).
-fn sheet_of_cells(name: String, mut cells: Vec<Placed>, more: bool) -> Sheet {
+fn sheet_of_cells(name: String, mut cells: Vec<Placed>, more: bool, cap: usize) -> Sheet {
     cells.sort_by_key(|(pos, _)| *pos);
     let (Some(first), Some(last)) = (cells.first().map(|c| c.0.0), cells.last().map(|c| c.0.0)) else {
-        return Sheet::from_rows(name, (0, 0), std::iter::empty());
+        return Sheet::from_rows_with_cap(name, (0, 0), std::iter::empty(), cap);
     };
     let c0 = cells.iter().map(|c| c.0.1).min().unwrap_or(0);
     let max_c = cells.iter().map(|c| c.0.1).max().unwrap_or(0);
     let full_width = u64::from(max_c - c0) + 1;
-    let width = full_width.min(MAX_CELLS as u64) as usize;
+    let width = full_width.min(cap.max(1) as u64) as usize;
     let col_truncated = full_width > width as u64;
     let mut it = cells.into_iter().peekable();
     let rows = (first..=last).map(move |r| {
@@ -219,7 +226,7 @@ fn sheet_of_cells(name: String, mut cells: Vec<Placed>, more: bool) -> Sheet {
         }
         row
     });
-    let mut sheet = Sheet::from_rows(name, (first, c0), rows);
+    let mut sheet = Sheet::from_rows_with_cap(name, (first, c0), rows, cap);
     sheet.truncated |= more || col_truncated;
     sheet
 }
@@ -228,25 +235,33 @@ fn sheet_of_cells(name: String, mut cells: Vec<Placed>, more: bool) -> Sheet {
 pub fn read_workbook(path: &Path) -> Result<Workbook, String> {
     let mut book = open_workbook_auto(path).map_err(|e| e.to_string())?;
     let mut sheets = Vec::new();
+    let mut budget = WORKBOOK_MAX_CELLS;
     for name in book.sheet_names() {
+        let cap = MAX_CELLS.min(budget);
+        if cap == 0 {
+            sheets.push(Sheet { name, truncated: true, ..Default::default() });
+            continue;
+        }
         // xlsx and xlsb: read cell by cell. Their range would be the whole rectangle from the
         // first cell used to the last, every cell of it made at once (a file of a few KB with
         // A1 and XFD1048576 filled: 17 billion cells).
         let sparse = match &mut book {
             Sheets::Xlsx(x) => Some(match x.worksheet_cells_reader(&name) {
-                Ok(mut r) => used_cells(|| r.next_cell().map(|c| c.map(|c| (c.get_position(), Data::from(c.get_value().clone()))))),
+                Ok(mut r) => used_cells(cap, || r.next_cell().map(|c| c.map(|c| (c.get_position(), Data::from(c.get_value().clone()))))),
                 // A chart sheet: no cells (as its range would say).
                 Err(calamine::XlsxError::NotAWorksheet(_)) => Ok((Vec::new(), false)),
                 Err(e) => Err(e.to_string()),
             }),
             Sheets::Xlsb(x) => Some(x.worksheet_cells_reader(&name).map_err(|e| e.to_string()).and_then(|mut r| {
-                used_cells(|| r.next_cell().map(|c| c.map(|c| (c.get_position(), Data::from(c.get_value().clone())))))
+                used_cells(cap, || r.next_cell().map(|c| c.map(|c| (c.get_position(), Data::from(c.get_value().clone())))))
             })),
             _ => None,
         };
         match sparse {
             Some(Ok((cells, more))) => {
-                sheets.push(sheet_of_cells(name, cells, more));
+                let sheet = sheet_of_cells(name, cells, more, cap);
+                budget = budget.saturating_sub(sheet.cells.len());
+                sheets.push(sheet);
                 continue;
             }
             Some(Err(e)) => {
@@ -259,7 +274,9 @@ pub fn read_workbook(path: &Path) -> Result<Workbook, String> {
             Ok(range) => {
                 let origin = range.start().unwrap_or((0, 0));
                 let rows = range.rows().map(|r| r.iter().map(cell_of).collect::<Vec<_>>());
-                sheets.push(Sheet::from_rows(name, origin, rows));
+                let sheet = Sheet::from_rows_with_cap(name, origin, rows, cap);
+                budget = budget.saturating_sub(sheet.cells.len());
+                sheets.push(sheet);
             }
             Err(e) => sheets.push(Sheet { name, error: Some(e.to_string()), ..Default::default() }),
         }
@@ -301,15 +318,20 @@ fn csv_cell(field: &[u8]) -> Cell {
 }
 
 pub fn read_csv(path: &Path) -> Result<Workbook, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut head = Vec::with_capacity(16 * 1024);
+    file.by_ref().take(16 * 1024).read_to_end(&mut head).map_err(|e| e.to_string())?;
+    let bom = if head.starts_with(b"\xEF\xBB\xBF") { 3u64 } else { 0u64 };
+    let sample = &head[bom as usize..];
     let tsv = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tsv"));
-    let delimiter = sniff_delimiter(&bytes[..bytes.len().min(16 * 1024)], tsv);
+    let delimiter = sniff_delimiter(sample, tsv);
+    file.seek(SeekFrom::Start(bom)).map_err(|e| e.to_string())?;
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
         .delimiter(delimiter)
-        .from_reader(bytes);
+        .from_reader(BufReader::new(file.take(crate::MAX_BYTES)));
     // A record that cannot be read ends the sheet there, marked as cut (not shortened silently).
     let mut broken = false;
     let rows = reader

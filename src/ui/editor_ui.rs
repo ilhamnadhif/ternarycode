@@ -415,14 +415,10 @@ impl App {
         }
         let text = parts.join(" · ");
         let left_painter = ui.painter_at(Rect::from_min_max(rect.min, pos2((rect.right() - 12.0).max(rect.left()), rect.max.y)));
-        let text_w = left_painter.layout_no_wrap(text.clone(), style::mono(style::DATA), p.text_faint).size().x;
-        left_painter.text(
-            pos2(rect.left() + 12.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            text,
-            style::mono(style::DATA),
-            p.text_faint,
-        );
+        let left_galley = left_painter.layout_no_wrap(text, style::mono(style::DATA), p.text_faint);
+        let text_w = left_galley.size().x;
+        let left_y = rect.center().y - left_galley.size().y / 2.0;
+        left_painter.galley(pos2(rect.left() + 12.0, left_y), left_galley, p.text_faint);
         let dirty = file.dirty() && !file.read_only;
         // The language server and the file's problems at the right; Save for unsaved edits.
         let path = file.path.clone();
@@ -777,14 +773,7 @@ impl App {
             let syntax = file.syntax.clone();
             let cache = &mut file.highlight;
             let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
-                let mut job = crate::editor::cached_layout(cache, buf.as_str(), &syntax, dark, font.clone(), plain);
-                // No wrapping: one row per line, so the line numbers line up.
-                job.wrap.max_width = f32::INFINITY;
-                for section in &mut job.sections {
-                    section.format.line_height = Some(line_h);
-                    section.format.valign = egui::Align::Center;
-                }
-                ui.fonts_mut(|f| f.layout_job(job))
+                crate::editor::cached_galley(ui, cache, buf.as_str(), &syntax, dark, font.clone(), plain, line_h)
             };
             // A read-only file is shown through a `&str`, which no key can change: it still
             // takes the keyboard, so it can be selected, copied, searched and navigated.

@@ -563,12 +563,22 @@ pub fn has_real_face(choice: &FontChoice, bold: bool, italic: bool) -> bool {
     preset(choice).is_some_and(|p| p.name == JETBRAINS.name || (p.path.is_some() && p.faces[idx].is_some()))
 }
 
+static FONT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Monotonic counter incremented every time [`apply`] replaces the egui font atlas, so cached
+/// `Arc<egui::Galley>` entries invalidate immediately on font changes.
+#[inline]
+pub fn epoch() -> u64 {
+    FONT_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Installs the fonts. Returns false when a font file the user picked could not be used (the
 /// built-in Hack font is used instead).
 pub fn apply(ctx: &egui::Context, choice: &FontChoice, load_cjk: bool) -> bool {
     let defs = definitions(choice, load_cjk);
     let ok = preset(choice).is_some() || defs.font_data.contains_key(TERM_REGULAR);
     ctx.set_fonts(defs);
+    FONT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     ok
 }
 

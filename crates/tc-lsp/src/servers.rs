@@ -186,7 +186,7 @@ fn is_executable(p: &Path) -> bool {
 pub fn user_path() -> OsString {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
-        .unwrap_or_default();
+        .filter(|h| !h.as_os_str().is_empty() && h.is_absolute());
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(p) = login_shell_path() {
         dirs.extend(std::env::split_paths(&p));
@@ -194,14 +194,16 @@ pub fn user_path() -> OsString {
     if let Some(p) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&p));
     }
-    for extra in [
-        home.join(".cargo/bin"),
-        home.join("go/bin"),
-        home.join(".local/bin"),
-        home.join(".bun/bin"),
-        home.join(".deno/bin"),
-    ] {
-        dirs.push(extra);
+    if let Some(home) = &home {
+        for extra in [
+            home.join(".cargo/bin"),
+            home.join("go/bin"),
+            home.join(".local/bin"),
+            home.join(".bun/bin"),
+            home.join(".deno/bin"),
+        ] {
+            dirs.push(extra);
+        }
     }
     if cfg!(windows) {
         // npm's global programs.
@@ -210,7 +212,9 @@ pub fn user_path() -> OsString {
         for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/local/go/bin"] {
             dirs.push(PathBuf::from(extra));
         }
-        dirs.push(home.join(".npm-global/bin"));
+        if let Some(home) = &home {
+            dirs.push(home.join(".npm-global/bin"));
+        }
     }
     let mut seen = std::collections::HashSet::new();
     dirs.retain(|d| !d.as_os_str().is_empty() && seen.insert(d.clone()));
@@ -314,18 +318,24 @@ pub fn login_shell_path() -> Option<OsString> {
         .ok()?;
     // Read on a thread: a background job started by a startup file can keep the output open
     // after the shell is gone, and reading would then never end.
+    const START_MARK: &[u8] = b"__TC_PATH__";
+    const END_MARK: &[u8] = b"__TC_END__";
+    const MAX_OUT: usize = 256 * 1024;
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         use std::io::Read;
-        let mut out = String::new();
+        let mut out: Vec<u8> = Vec::new();
         let mut buf = [0u8; 4096];
         while let Ok(n) = stdout.read(&mut buf) {
             if n == 0 {
                 break;
             }
-            out.push_str(&String::from_utf8_lossy(&buf[..n]));
-            if out.contains("__TC_END__") {
+            let prev = out.len();
+            let take = n.min(MAX_OUT.saturating_sub(prev));
+            out.extend_from_slice(&buf[..take]);
+            let scan_from = prev.saturating_sub(END_MARK.len());
+            if out[scan_from..].windows(END_MARK.len()).any(|w| w == END_MARK) || out.len() >= MAX_OUT {
                 break;
             }
         }
@@ -337,9 +347,10 @@ pub fn login_shell_path() -> Option<OsString> {
     }
     let _ = child.wait();
     let out = out.ok()?;
-    let start = out.find("__TC_PATH__")? + "__TC_PATH__".len();
-    let end = out[start..].find("__TC_END__")? + start;
-    Some(OsString::from(&out[start..end]))
+    let start = out.windows(START_MARK.len()).position(|w| w == START_MARK)? + START_MARK.len();
+    let end = out[start..].windows(END_MARK.len()).position(|w| w == END_MARK)? + start;
+    use std::os::unix::ffi::OsStringExt;
+    Some(OsString::from_vec(out[start..end].to_vec()))
 }
 
 #[cfg(test)]

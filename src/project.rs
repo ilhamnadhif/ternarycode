@@ -23,6 +23,8 @@ pub struct Project {
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
     pub git: Option<std::sync::Arc<GitInfo>>,
+    /// Monotonic revision bumped whenever `git` changes (avoids pointer-reuse ABA in caches).
+    pub git_rev: u64,
     /// What kind of project it is (its icon in the sidebar), found with the git summary.
     pub kind: Kind,
     /// The project this one is a worktree of (listed under it).
@@ -403,6 +405,7 @@ impl Project {
             tabs: Vec::new(),
             active_tab: 0,
             git: None,
+            git_rev: 0,
             kind: Kind::default(),
             parent: saved.parent,
             worktree: saved.worktree.clone(),

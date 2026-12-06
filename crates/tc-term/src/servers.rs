@@ -29,6 +29,7 @@ pub struct Found {
 #[derive(Default)]
 pub struct ServerScanner {
     tail: Vec<u8>,
+    scratch: Vec<u8>,
 }
 
 impl ServerScanner {
@@ -45,38 +46,38 @@ impl ServerScanner {
         // complete without this one; or its `://` is at the start of this one, its scheme
         // (`ht` | `tp://`) in the last, which this chunk alone does not see. The rest is found
         // below.
-        let mut joint = if !self.tail.is_empty() {
-            let mut j = std::mem::take(&mut self.tail);
-            let from_tail = j.len();
-            j.extend_from_slice(&bytes[..bytes.len().min(TAIL)]);
-            for at in scheme_end().find_iter(&j) {
+        let used_joint = !self.tail.is_empty();
+        if used_joint {
+            self.scratch.clear();
+            self.scratch.extend_from_slice(&self.tail);
+            let from_tail = self.scratch.len();
+            self.scratch.extend_from_slice(&bytes[..bytes.len().min(TAIL)]);
+            for at in scheme_end().find_iter(&self.scratch) {
                 let missed = if at < from_tail {
-                    parse(&j[..from_tail], at).is_none()
+                    parse(&self.scratch[..from_tail], at).is_none()
                 } else {
                     parse(bytes, at - from_tail).is_none()
                 };
-                if missed && let Some(f) = parse(&j, at) {
+                if missed && let Some(f) = parse(&self.scratch, at) {
                     out.push(f);
                 }
             }
-            Some(j)
-        } else {
-            None
-        };
+        }
         for at in scheme_end().find_iter(bytes) {
             if let Some(f) = parse(bytes, at) {
                 out.push(f);
             }
         }
+        self.tail.clear();
         if bytes.len() >= TAIL {
-            self.tail = bytes[bytes.len() - TAIL..].to_vec();
-        } else if let Some(j) = joint.take() {
+            self.tail.extend_from_slice(&bytes[bytes.len() - TAIL..]);
+        } else if used_joint {
             // Preserve prior tail bytes when small chunks arrive one after another (e.g. an
             // address split across 3+ reads).
-            let keep = j.len().min(TAIL);
-            self.tail = j[j.len() - keep..].to_vec();
+            let keep = self.scratch.len().min(TAIL);
+            self.tail.extend_from_slice(&self.scratch[self.scratch.len() - keep..]);
         } else {
-            self.tail = bytes.to_vec();
+            self.tail.extend_from_slice(bytes);
         }
     }
 }
@@ -129,6 +130,9 @@ fn parse(b: &[u8], at: usize) -> Option<Found> {
         b'/' | b'?' | b'#' => {
             while let Some(&c) = b.get(i) {
                 if c == 0x1b {
+                    if incomplete_sgr(b, i) {
+                        return None;
+                    }
                     let next = skip_sgr(b, i);
                     if next == i {
                         break;
@@ -150,6 +154,7 @@ fn parse(b: &[u8], at: usize) -> Option<Found> {
                 path.pop();
             }
         }
+        0x1b if incomplete_sgr(b, i) => return None,
         c if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'~') => return None,
         _ => {}
     }
@@ -171,6 +176,28 @@ fn ends_sgr(b: &[u8], end: usize) -> bool {
         j -= 1;
     }
     j >= 2 && b[j - 1] == b'[' && b[j - 2] == 0x1b
+}
+
+/// Whether `b[i..]` ends mid-SGR sequence (`ESC`, `ESC [`, or `ESC [ <params>`) without a terminator.
+fn incomplete_sgr(b: &[u8], i: usize) -> bool {
+    if b.get(i) != Some(&0x1b) {
+        return false;
+    }
+    let Some(&next) = b.get(i + 1) else {
+        return true;
+    };
+    if next != b'[' {
+        return false;
+    }
+    let mut j = i + 2;
+    while let Some(&c) = b.get(j) {
+        if c.is_ascii_digit() || c == b';' || c == b':' {
+            j += 1;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 /// Past the SGR sequences (`ESC [ … m`) at `i`: a port printed in bold is still a port.
@@ -259,6 +286,14 @@ mod tests {
                 ("http://localhost:3000/".into(), 3000),
                 ("http://localhost:4000/".into(), 4000),
             ]
+        );
+    }
+
+    #[test]
+    fn split_sgr_after_port_waits_for_path() {
+        assert_eq!(
+            found(&[b"http://localhost:5173\x1b[", b"22m/app\r\n"]),
+            vec![("http://localhost:5173/app".into(), 5173)]
         );
     }
 }

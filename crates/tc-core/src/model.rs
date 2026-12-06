@@ -948,9 +948,17 @@ impl Settings {
             && !self.profiles.is_empty()
             && !self.profiles.iter().any(|p| p.agent == AgentKind::Antigravity)
         {
-            let next_order = self.profiles.iter().map(|p| p.fallback_order).max().unwrap_or(0) + 1;
+            let next_order = self.profiles.iter().map(|p| p.fallback_order).max().unwrap_or(0).saturating_add(1);
+            let mut n = 1usize;
+            let id = loop {
+                let candidate = format!("agy{n}");
+                if !self.profiles.iter().any(|p| p.id == candidate) {
+                    break candidate;
+                }
+                n += 1;
+            };
             self.profiles.push(AgentProfile {
-                id: "agy1".into(),
+                id,
                 name: "Antigravity".into(),
                 agent: AgentKind::Antigravity,
                 fallback_order: next_order,

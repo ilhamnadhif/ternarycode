@@ -83,7 +83,7 @@ fn tail_records(path: &Path, budget: u64) -> (Vec<String>, bool) {
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let from = len.saturating_sub(budget);
     let mut bytes = Vec::new();
-    if f.seek(SeekFrom::Start(from)).is_err() || f.read_to_end(&mut bytes).is_err() {
+    if f.seek(SeekFrom::Start(from)).is_err() || (&mut f).take(budget).read_to_end(&mut bytes).is_err() {
         return (Vec::new(), false);
     }
     if from > 0 {

@@ -141,8 +141,8 @@ impl Item {
 }
 
 /// Quick Open's rows: what they were made for (query, project, file list, how many files, git
-/// letters, theme) and the best of them.
-type FileRowsKey = (String, Option<tc_core::ProjectId>, u64, usize, usize, bool);
+/// revision, theme) and the best of them.
+type FileRowsKey = (String, Option<tc_core::ProjectId>, u64, usize, u64, bool);
 type FileRows = Option<(FileRowsKey, Rc<Vec<(i32, Item)>>)>;
 /// All's files: the best few of every project's (query, file lists, theme).
 type AllFiles = Option<((String, u64, bool), Rc<Vec<Item>>)>;
@@ -308,10 +308,14 @@ impl App {
         match mode {
             PaletteMode::Search => {
                 if let Some(pal) = &self.palette {
+                    let mut counts: std::collections::HashMap<PaneId, usize> = std::collections::HashMap::new();
+                    for (pane, _, _) in &pal.results {
+                        *counts.entry(*pane).or_insert(0) += 1;
+                    }
                     for (pane, m, text) in &pal.results {
                         let Some(x) = self.panes.get(pane) else { continue };
                         let project = self.project_label(x.project);
-                        let n = pal.results.iter().filter(|r| r.0 == *pane).count();
+                        let n = counts.get(pane).copied().unwrap_or(0);
                         let mut it = Item::new(Lead::Icon(icons::TERMINAL, None), text.trim_end(), Action::RevealMatch(*pane, m.clone()));
                         it.mono = true;
                         it.group = format!("{project} · {}  —  {}", x.label(), crate::i18n::count(n, t("1 match"), t("{} matches")));
@@ -324,9 +328,13 @@ impl App {
             PaletteMode::Locations => {
                 if let Some(pal) = &self.palette {
                     let root = self.active_project().map(|x| x.path.clone()).unwrap_or_default();
+                    let mut counts: std::collections::HashMap<&std::path::Path, usize> = std::collections::HashMap::new();
+                    for l in &pal.locations {
+                        *counts.entry(l.path.as_path()).or_insert(0) += 1;
+                    }
                     for l in &pal.locations {
                         let rel = l.path.strip_prefix(&root).unwrap_or(&l.path).to_string_lossy().into_owned();
-                        let n = pal.locations.iter().filter(|x| x.path == l.path).count();
+                        let n = counts.get(l.path.as_path()).copied().unwrap_or(0);
                         let lead = if l.error { Lead::Icon(icons::X_CIRCLE, Some(p.err)) } else { Lead::Icon(icons::FILE_CODE, None) };
                         let mut it = Item::new(lead, l.label.clone(), Action::GotoLocation(l.path.clone(), l.line, l.col));
                         it.mono = !l.error;
@@ -808,8 +816,8 @@ impl App {
         // Quick Open lists up to 20 000 files: its rows are made and scored again only when the
         // query, the file list or their git letters change, not on every frame it is open.
         let files_key = (mode == PaletteMode::Files).then(|| {
-            let git = self.active_project().and_then(|x| x.git.as_ref()).map_or(0, |g| std::sync::Arc::as_ptr(g) as usize);
-            (pal_ref.query.clone(), self.active, self.files_rev, pal_ref.files.len(), git, self.ctx.global_style().visuals.dark_mode)
+            let git_rev = self.active_project().map_or(0, |x| x.git_rev);
+            (pal_ref.query.clone(), self.active, self.files_rev, pal_ref.files.len(), git_rev, self.ctx.global_style().visuals.dark_mode)
         });
         let kept = files_key.as_ref().and_then(|k| FILE_ROWS.with(|c| c.borrow().as_ref().filter(|(key, _)| key == k).map(|(_, rows)| Rc::clone(rows))));
         let all = if kept.is_some() { Vec::new() } else { self.palette_items(mode, &query) };
@@ -1086,6 +1094,9 @@ impl App {
                             ui.add_space(ROW_GAP);
                             let rect = Rect::from_min_size(pos2(full.left() + LIST_PAD, full.top()), vec2(row_w, ROW_H));
                             let resp = ui.interact(rect, egui::Id::new(("pal-row", i)), Sense::click());
+                            if ui.is_rect_visible(rect) && resp.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+                                pal.selected = i;
+                            }
                             let selected = i == pal.selected;
                             if selected && moved {
                                 ui.scroll_to_rect(full.expand2(vec2(0.0, GROUP_H)), None);
@@ -1102,9 +1113,6 @@ impl App {
                                 ui.painter().rect(rect, CornerRadius::same(8), p.surface, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
                             } else if resp.hovered() {
                                 ui.painter().rect_filled(rect, CornerRadius::same(8), p.hover);
-                            }
-                            if resp.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
-                                pal.selected = i;
                             }
                             let cy = rect.center().y;
                             // The lead: an icon, a project's avatar, a status and an avatar, an

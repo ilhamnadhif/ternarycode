@@ -301,20 +301,13 @@ impl App {
     }
 
     pub fn on_review_msg(&mut self, msg: ReviewMsg) {
-        // Folders git status lists as new as a whole: their files are folded under them.
-        let new_folders: Vec<PathBuf> = self
-            .review
-            .as_ref()
-            .and_then(|r| self.project(r.project))
-            .and_then(|p| p.git.clone())
-            .map(|g| g.changes.iter().filter(|(path, c)| **c == crate::project::Change::Untracked && path.is_dir()).map(|(path, _)| path.clone()).collect())
-            .unwrap_or_default();
         let Some(r) = self.review.as_mut() else { return };
         match msg {
             ReviewMsg::Loaded { load, root, from, to, files, branch, base, counts, fell_back, uncommitted, head_short } => {
                 if load != r.load {
                     return;
                 }
+                let project_id = r.project;
                 r.loading = false;
                 r.head_short = head_short;
                 r.uncommitted = uncommitted.into_iter().collect();
@@ -334,9 +327,24 @@ impl App {
                         r.selected = want
                             .and_then(|w| r.files.iter().position(|f| root.join(&f.path) == w || std::path::Path::new(&f.path) == w))
                             .unwrap_or(0);
-                        group_new_folders(r, &new_folders);
                         let first = r.selected;
-                        if !r.files.is_empty() {
+                        let has_files = !r.files.is_empty();
+                        // Folders git status lists as new as a whole: their files are folded under them.
+                        let new_folders: Vec<PathBuf> = self
+                            .project(project_id)
+                            .and_then(|p| p.git.as_ref())
+                            .map(|g| {
+                                g.changes
+                                    .iter()
+                                    .filter(|(path, c)| **c == crate::project::Change::Untracked && path.is_dir())
+                                    .map(|(path, _)| path.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if let Some(r) = self.review.as_mut() {
+                            group_new_folders(r, &new_folders);
+                        }
+                        if has_files {
                             self.load_review_diff(first);
                         }
                     }
@@ -827,6 +835,9 @@ impl App {
                     let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), FILE_ROW_H), Sense::click());
                     #[cfg(debug_assertions)]
                     crate::devtest::record(format!("review-file:{}", f.path), row);
+                    if !ui.is_rect_visible(row) {
+                        continue;
+                    }
                     let mut check = None;
                     if cb_col && r.uncommitted.contains(&f.path) {
                         let cb = checkbox_rect(row, indent);

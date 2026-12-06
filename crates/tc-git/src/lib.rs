@@ -265,7 +265,7 @@ pub fn parse_line_marks(diff: &str) -> Vec<LineMark> {
             let (new_at, new_n) = range(it.next()?)?;
             Some(match (old_n, new_n) {
                 (0, n) => LineMark { line: new_at, count: n, kind: MarkKind::Added },
-                (n, 0) => LineMark { line: new_at + 1, count: n, kind: MarkKind::Deleted },
+                (n, 0) => LineMark { line: new_at.saturating_add(1), count: n, kind: MarkKind::Deleted },
                 (_, n) => LineMark { line: new_at, count: n, kind: MarkKind::Modified },
             })
         })

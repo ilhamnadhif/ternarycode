@@ -13,37 +13,61 @@ pub fn score(label: &str, typed: &str) -> Option<i32> {
     // One lower-case char per char of the label (some lower to two, "İ" → "i̇": the first
     // stands in), so positions in `l` are positions in `chars`.
     let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
-    let chars: Vec<char> = label.chars().collect();
-    let l: Vec<char> = chars.iter().map(|c| lower(*c)).collect();
-    let t: Vec<char> = typed.chars().map(lower).collect();
-    if l.starts_with(&t) {
-        // Exact case prefix ranks a little higher.
-        let exact = label.starts_with(typed) as i32;
-        return Some(1000 - l.len() as i32 + exact * 50);
+    let mut t_stack = ['\0'; 32];
+    let mut t_heap = Vec::new();
+    let mut t_len = 0usize;
+    for c in typed.chars().map(lower) {
+        if t_len < t_stack.len() && t_heap.is_empty() {
+            t_stack[t_len] = c;
+            t_len += 1;
+        } else {
+            if t_heap.is_empty() {
+                t_heap.extend_from_slice(&t_stack[..t_len]);
+            }
+            t_heap.push(c);
+        }
     }
-    // Subsequence, rewarding matches at word starts (after _ or a lower→upper change).
-    let mut ti = 0;
-    let mut s = 0;
-    for (i, c) in l.iter().enumerate() {
-        if ti < t.len() && *c == t[ti] {
-            let start = i == 0
-                || matches!(chars[i - 1], '_' | '-' | '.' | ':')
-                || (chars[i].is_uppercase() && chars[i - 1].is_lowercase());
+    let t: &[char] = if t_heap.is_empty() { &t_stack[..t_len] } else { &t_heap };
+
+    let mut label_len = 0usize;
+    let mut prefix_ok = true;
+    let mut ti = 0usize;
+    let mut s = 0i32;
+    let mut prev: Option<char> = None;
+    for c in label.chars() {
+        let lc = lower(c);
+        if label_len < t.len() && lc != t[label_len] {
+            prefix_ok = false;
+        }
+        if ti < t.len() && lc == t[ti] {
+            let start = match prev {
+                None => true,
+                Some(p) => matches!(p, '_' | '-' | '.' | ':') || (c.is_uppercase() && p.is_lowercase()),
+            };
             s += if start { 30 } else { 5 };
             ti += 1;
         }
+        prev = Some(c);
+        label_len += 1;
     }
-    (ti == t.len()).then_some(s - l.len() as i32)
+    if prefix_ok && label_len >= t.len() {
+        // Exact case prefix ranks a little higher.
+        let exact = label.starts_with(typed) as i32;
+        return Some(1000 - label_len as i32 + exact * 50);
+    }
+    (ti == t.len()).then_some(s - label_len as i32)
 }
 
 /// A snippet (`foo(${1:a}, $2)$0`) as the text to insert and where the cursor goes (char offset
 /// in that text): placeholders keep their default text (nested ones too), a choice its first
 /// option, variables (`$TM_FILENAME`) their default or nothing; the first tab stop takes the
 /// cursor ($0, the final position, only when there is no other).
+const MAX_RECURSION: usize = 64;
+
 pub fn snippet_text(snippet: &str) -> (String, Option<usize>) {
     let chars: Vec<char> = snippet.chars().collect();
     let mut p = Snippet { chars: &chars, at: 0, out: String::new(), count: 0, first: None };
-    p.parse(false);
+    p.parse(false, 0);
     (p.out, p.first.map(|(_, at)| at))
 }
 
@@ -91,7 +115,7 @@ impl Snippet<'_> {
     }
 
     /// Text up to the end (or, inside `${…}`, up to its closing brace, which it takes).
-    fn parse(&mut self, inside: bool) {
+    fn parse(&mut self, inside: bool, depth: usize) {
         while let Some(c) = self.peek() {
             self.at += 1;
             match c {
@@ -105,13 +129,13 @@ impl Snippet<'_> {
                     _ => self.emit('\\'),
                 },
                 '}' if inside => return,
-                '$' => self.dollar(),
+                '$' if depth < MAX_RECURSION => self.dollar(depth),
                 _ => self.emit(c),
             }
         }
     }
 
-    fn dollar(&mut self) {
+    fn dollar(&mut self, depth: usize) {
         match self.peek() {
             Some(d) if d.is_ascii_digit() => {
                 let n = self.number().unwrap_or(0);
@@ -124,7 +148,7 @@ impl Snippet<'_> {
                     match self.peek() {
                         Some(':') => {
                             self.at += 1;
-                            self.parse(true);
+                            self.parse(true, depth + 1);
                         }
                         Some('|') => {
                             self.at += 1;
@@ -138,7 +162,7 @@ impl Snippet<'_> {
                     match self.peek() {
                         Some(':') => {
                             self.at += 1;
-                            self.parse(true);
+                            self.parse(true, depth + 1);
                         }
                         Some('}') => self.at += 1,
                         _ => self.skip_to_brace(),
@@ -261,12 +285,16 @@ fn simplify(line: &str) -> String {
     };
     let chars: Vec<char> = line.chars().collect();
     let mut out = String::with_capacity(line.len());
-    inline(&chars, &mut out);
+    inline(&chars, &mut out, 0);
     out
 }
 
 /// Appends `s` without its inline markup.
-fn inline(s: &[char], out: &mut String) {
+fn inline(s: &[char], out: &mut String, depth: usize) {
+    if depth >= MAX_RECURSION {
+        out.extend(s);
+        return;
+    }
     let mut i = 0;
     while i < s.len() {
         match s[i] {
@@ -295,7 +323,7 @@ fn inline(s: &[char], out: &mut String) {
                 let n = run(s, i);
                 match emphasis_end(s, i, n) {
                     Some(end) => {
-                        inline(&s[i + n..end], out);
+                        inline(&s[i + n..end], out, depth + 1);
                         i = end + n;
                     }
                     None => {
@@ -306,7 +334,7 @@ fn inline(s: &[char], out: &mut String) {
             }
             '[' => match link_end(s, i) {
                 Some((text_end, end)) => {
-                    inline(&s[i + 1..text_end], out);
+                    inline(&s[i + 1..text_end], out, depth + 1);
                     i = end + 1;
                 }
                 None => {

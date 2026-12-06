@@ -655,7 +655,7 @@ fn claude(lines: &[&str], cols: usize) -> Option<AgentPrompt> {
                 .map(str::to_string)
                 .collect();
         } else {
-            p.notes = block[1..q].iter().filter(|l| !l.starts_with("Tip:")).cloned().collect();
+            p.notes = block.get(1..q).unwrap_or_default().iter().filter(|l| !l.starts_with("Tip:")).cloned().collect();
         }
         if p.title.starts_with("Do you want to") {
             p.title = "Permission".into();
@@ -811,7 +811,9 @@ fn codex(lines: &[&str], cols: usize) -> Option<AgentPrompt> {
         p.title = "Trust this folder?".into();
         let path_from = block.iter().position(|l| l == "Folder access");
         let trust_at = block.iter().position(|l| l.starts_with("Trust this folder?")).unwrap_or(block.len());
-        if let Some(f) = path_from {
+        if let Some(f) = path_from
+            && f < trust_at
+        {
             let path = block[f + 1..trust_at].join("");
             if !path.is_empty() {
                 p.detail = Some(path);
@@ -890,7 +892,10 @@ fn antigravity(lines: &[&str], cols: usize) -> Option<AgentPrompt> {
         p.kind = PromptKind::Trust;
         p.title = "Trust this folder?".into();
         if let Some(w) = block.iter().position(|l| l == "Accessing workspace:") {
-            let q = block.iter().position(|l| l.starts_with("Do you trust")).unwrap_or(block.len());
+            let q = block[w + 1..]
+                .iter()
+                .position(|l| l.starts_with("Do you trust"))
+                .map_or(block.len(), |off| w + 1 + off);
             let path = block[w + 1..q].join("");
             if !path.is_empty() {
                 p.detail = Some(path);
@@ -1439,6 +1444,24 @@ mod tests {
         let ai = activity(Some(AgentKind::Antigravity), &screen("agy-idle-default"));
         assert!(!ai.working);
         assert_eq!(ai.mode.as_deref(), Some("auto"));
+    }
+
+    #[test]
+    fn edge_case_malformed_screens_never_panic_on_slice_bounds() {
+        // Claude permission where ask_line is at index 0 with another line after it.
+        let claude_q0 = "Do you want to proceed?\nextra note\n❯ 1. Yes\n  2. No\nEsc to cancel";
+        let _ = parse(Some(AgentKind::Claude), claude_q0, 80);
+
+        // Codex trust screen where "Folder access" appears AFTER "Trust this folder?".
+        let codex_rev = "Trust this folder?\nFolder access\n/tmp/work\n› 1. Trust\n  2. Quit\nPress enter to confirm";
+        let p = parse(Some(AgentKind::Codex), codex_rev, 80).expect("codex trust parses without panic");
+        assert_eq!(p.kind, PromptKind::Trust);
+
+        // Antigravity trust screen where "Do you trust" appears BEFORE "Accessing workspace:".
+        let agy_rev = "Do you trust the contents of this folder?\nAccessing workspace:\n/tmp/work\n> 1. Yes, I trust this folder\n  2. No\n↑/↓ navigate";
+        let p = parse(Some(AgentKind::Antigravity), agy_rev, 80).expect("agy trust parses without panic");
+        assert_eq!(p.kind, PromptKind::Trust);
+        assert_eq!(p.detail.as_deref(), Some("/tmp/work"));
     }
 }
 #[cfg(test)]

@@ -66,8 +66,12 @@ impl Framer {
             if self.buf.len() < start + len {
                 break;
             }
-            let body: Vec<u8> = self.buf.drain(..start + len).skip(start).collect();
-            out.push(serde_json::from_slice(&body).map_err(|e| e.to_string()));
+            let parsed = serde_json::from_slice(&self.buf[start..start + len]).map_err(|e| e.to_string());
+            self.buf.drain(..start + len);
+            out.push(parsed);
+        }
+        if self.buf.is_empty() && self.buf.capacity() > 1024 * 1024 {
+            self.buf.shrink_to(64 * 1024);
         }
         out
     }

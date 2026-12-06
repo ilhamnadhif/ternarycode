@@ -21,6 +21,7 @@ const MAX_ANSWER: Duration = Duration::from_secs(25);
 
 pub struct AnswerJob {
     prompt_id: String,
+    form_id: String,
     steps: VecDeque<Step>,
     next_at: Instant,
     deadline: Instant,
@@ -86,6 +87,7 @@ impl App {
             pane,
             AnswerJob {
                 prompt_id: prompt.id,
+                form_id: prompt.form_id,
                 steps: steps.into(),
                 next_at: now,
                 deadline: now + MAX_ANSWER,
@@ -166,14 +168,17 @@ impl App {
             }
         };
         let job_prompt_id = job.prompt_id.clone();
+        let job_form_id = job.form_id.clone();
         let since = job.step_since;
         let (moves, moved_from, in_prompt) = (job.moves, job.moved_from, job.in_prompt);
         let mut advance = true;
         let mut wait = Duration::ZERO;
-        let was_keys = matches!(step, Step::Keys(_));
         match step {
             Step::Goto(target) => {
                 let Some(p) = prompt else { return Next::Failed("the question is gone".into()) };
+                if !p.answers(&job_prompt_id, Some(&job_form_id)) {
+                    return Next::Failed("the question changed".into());
+                }
                 if p.selected == target {
                     // There.
                 } else if moves > p.options.len() + 4 {
@@ -195,9 +200,14 @@ impl App {
                 }
             }
             Step::Keys(bytes) => {
-                if in_prompt && prompt.is_none() {
-                    // Keys meant for the question would go to the agent's prompt.
-                    return Next::Failed("the question is gone".into());
+                if in_prompt {
+                    let Some(p) = prompt.as_ref() else {
+                        // Keys meant for the question would go to the agent's prompt.
+                        return Next::Failed("the question is gone".into());
+                    };
+                    if !p.answers(&job_prompt_id, Some(&job_form_id)) {
+                        return Next::Failed("the question changed".into());
+                    }
                 }
                 if bytes == agent_prompt::ENTER
                     && let Some(p) = self.panes.get_mut(&pane)
@@ -208,8 +218,13 @@ impl App {
                 wait = AFTER_KEY;
             }
             Step::Type(text) => {
-                if in_prompt && prompt.is_none() {
-                    return Next::Failed("the question is gone".into());
+                if in_prompt {
+                    let Some(p) = prompt.as_ref() else {
+                        return Next::Failed("the question is gone".into());
+                    };
+                    if !p.answers(&job_prompt_id, Some(&job_form_id)) {
+                        return Next::Failed("the question changed".into());
+                    }
                 }
                 input(self, text.as_bytes());
                 wait = Duration::from_millis(60);
@@ -242,12 +257,6 @@ impl App {
             job.step_since = now;
             job.moves = 0;
             job.moved_from = None;
-            // The question as it stands now: later steps check against it.
-            if let Some(p) = self.pane_prompt(pane).filter(|_| was_keys)
-                && let Some(job) = self.answer_jobs.get_mut(&pane)
-            {
-                job.prompt_id = p.id;
-            }
         }
         let Some(job) = self.answer_jobs.get_mut(&pane) else { return Next::Done };
         if job.steps.is_empty() {

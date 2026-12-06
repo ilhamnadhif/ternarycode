@@ -163,13 +163,17 @@ pub const MAX_MATCHES: usize = 10_000;
 impl Find {
     /// Brings the matches up to date with the query and text; returns whether they changed.
     pub fn refresh(&mut self, file: &OpenFile) -> bool {
-        let key = (self.query.clone(), file.path.clone(), file.rev, self.case);
-        if self.key.as_ref() == Some(&key) {
+        if let Some((q, p, rev, case)) = self.key.as_ref()
+            && q == &self.query
+            && p == &file.path
+            && *rev == file.rev
+            && *case == self.case
+        {
             return false;
         }
         self.matches = if self.query.starts_with(':') { Vec::new() } else { find_all_case(&file.text, &self.query, self.case) };
         self.current = None;
-        self.key = Some(key);
+        self.key = Some((self.query.clone(), file.path.clone(), file.rev, self.case));
         true
     }
 
@@ -434,7 +438,11 @@ pub fn save(file: &mut OpenFile, force: bool) -> Result<(), SaveError> {
             file.conflict = true;
             return Err(SaveError::ChangedOnDisk);
         }
-        let disk = std::fs::read(&file.path).unwrap_or_default();
+        let disk = match std::fs::read(&file.path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(SaveError::Io(e.to_string())),
+        };
         if !is_saved(file, &disk) {
             file.conflict = true;
             return Err(SaveError::ChangedOnDisk);
@@ -753,22 +761,52 @@ fn ternary_theme(dark: bool) -> Theme {
 
 /// The colours of one line of code (coloured on its own, from the start state): for diffs.
 /// Lines longer than [`MAX_HIGHLIGHT_LINE_LEN`] skip regex tokenization to avoid hangs.
+/// Backed by a bounded thread-local cache so diff/virtual-viewer frames never re-run syntect
+/// regexes or lock the global syntax set on unchanged lines.
 pub fn line_colors(line: &str, syntax: &str, dark: bool, plain: Color32) -> Vec<(Color32, String)> {
     if line.len() > MAX_HIGHLIGHT_LINE_LEN {
         return vec![(plain, line.to_string())];
+    }
+    const LINE_CACHE_CAP: usize = 2048;
+    type LineCacheEntry = (String, String, bool, Color32, Vec<(Color32, String)>);
+    thread_local! {
+        static LINE_CACHE: std::cell::RefCell<std::collections::HashMap<u64, LineCacheEntry>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let hash = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        syntax.hash(&mut h);
+        dark.hash(&mut h);
+        plain.to_array().hash(&mut h);
+        line.hash(&mut h);
+        h.finish()
+    };
+    if let Some(hit) = LINE_CACHE.with_borrow(|c| {
+        c.get(&hash)
+            .filter(|(s, l, d, p, _)| s == syntax && l == line && *d == dark && *p == plain)
+            .map(|(_, _, _, _, spans)| spans.clone())
+    }) {
+        return hit;
     }
     let h = highlighting();
     let Some(syntax_ref) = h.syntaxes.find_syntax_by_extension(syntax).or_else(|| h.syntaxes.find_syntax_by_token(syntax)) else {
         return vec![(plain, line.to_string())];
     };
     let mut hl = syntect::easy::HighlightLines::new(syntax_ref, theme(&h, dark));
-    match hl.highlight_line(line, &h.syntaxes) {
+    let spans = match hl.highlight_line(line, &h.syntaxes) {
         Ok(ranges) => ranges
             .into_iter()
             .map(|(style, piece)| (Color32::from_rgb(style.foreground.r, style.foreground.g, style.foreground.b), piece.to_string()))
             .collect(),
         Err(_) => vec![(plain, line.to_string())],
-    }
+    };
+    LINE_CACHE.with_borrow_mut(|c| {
+        if c.len() >= LINE_CACHE_CAP {
+            c.clear();
+        }
+        c.insert(hash, (syntax.to_string(), line.to_string(), dark, plain, spans.clone()));
+    });
+    spans
 }
 
 /// The layout of `text` with syntax colours (plain above `HIGHLIGHT_AT_MOST`), coloured whole:
@@ -819,6 +857,9 @@ pub struct Highlight {
     end: Option<HlState>,
     /// The layout of the text it was made for (its text is that text).
     job: Option<LayoutJob>,
+    /// Cached shaped galley for `job` keyed by `(font_epoch, line_h_bits, ppp_bits)` so unchanged
+    /// frames return an O(1) `Arc::clone` without cloning the `LayoutJob` or re-shaping the file.
+    galley: Option<((u64, u32, u32), std::sync::Arc<egui::Galley>)>,
 }
 
 type HlState = (syntect::parsing::ParseState, syntect::highlighting::HighlightState);
@@ -877,6 +918,7 @@ pub fn cached_layout(
         let mut job = LayoutJob::default();
         job.append(text, 0.0, egui::TextFormat::simple(font, plain));
         cache.job = Some(job.clone());
+        cache.galley = None;
         return job;
     };
     let highlighter = syntect::highlighting::Highlighter::new(theme(&h, dark));
@@ -887,6 +929,15 @@ pub fn cached_layout(
     // kept state at or before it (or from the end, for text added after the last line).
     let mut old = std::mem::take(&mut cache.lines);
     let first = old.iter().zip(&hashes).take_while(|(o, n)| o.hash == **n).count();
+    // Verify the unchanged suffix from the end so multi-hunk updates never skip re-highlighting
+    // later changed lines when parser state converges between hunks.
+    let suffix = old[first..]
+        .iter()
+        .rev()
+        .zip(hashes[first..].iter().rev())
+        .take_while(|(o, n)| o.hash == **n)
+        .count();
+    let reuse_from = lines.len().saturating_sub(suffix);
     let (resume, mut state) = if first > 0 && first == old.len() && cache.end.is_some() {
         (first, cache.end.clone().unwrap_or_else(|| initial(syntax_ref, &highlighter)))
     } else {
@@ -904,9 +955,9 @@ pub fn cached_layout(
     let mut reused = false;
     let mut j = resume;
     while j < lines.len() {
-        // Past the changed lines, an old line with the same text that kept its starting state,
-        // and the same state now: it and everything after it are as they were.
-        if j > first {
+        // Past all changed lines (inside the verified unchanged suffix), an old line with the
+        // same starting state guarantees it and every line after it are unchanged.
+        if j > first && j >= reuse_from {
             let k = j as isize - delta - first as isize;
             if k >= 0
                 && let Some(cand) = tail.get(k as usize)
@@ -950,7 +1001,47 @@ pub fn cached_layout(
         }
     }
     cache.job = Some(job.clone());
+    cache.galley = None;
     job
+}
+
+/// Shaped [`egui::Galley`] for `text` with syntax colours and fixed `line_h`, returning a cached
+/// `Arc<Galley>` in O(1) whenever text, syntax, theme, font size, line height, and DPI scale are
+/// unchanged (avoiding both `LayoutJob::clone()` and full-file text shaping every frame).
+#[allow(clippy::too_many_arguments)]
+pub fn cached_galley(
+    ui: &egui::Ui,
+    cache: &mut Highlight,
+    text: &str,
+    syntax: &str,
+    dark: bool,
+    font: FontId,
+    plain: Color32,
+    line_h: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let ppp = ui.ctx().pixels_per_point();
+    let gkey = (tc_term::fonts::epoch(), line_h.to_bits(), ppp.to_bits());
+    let same_key = cache
+        .key
+        .as_ref()
+        .is_some_and(|(s, d, f)| s == syntax && *d == dark && *f == font.size.to_bits());
+    if same_key
+        && cache.job.as_ref().is_some_and(|j| j.text == text)
+        && let Some((k, g)) = &cache.galley
+        && *k == gkey
+    {
+        return std::sync::Arc::clone(g);
+    }
+    let mut job = cached_layout(cache, text, syntax, dark, font, plain);
+    // No wrapping: one row per line, so the line numbers line up.
+    job.wrap.max_width = f32::INFINITY;
+    for section in &mut job.sections {
+        section.format.line_height = Some(line_h);
+        section.format.valign = egui::Align::Center;
+    }
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    cache.galley = Some((gkey, std::sync::Arc::clone(&galley)));
+    galley
 }
 
 fn initial(syntax: &syntect::parsing::SyntaxReference, highlighter: &syntect::highlighting::Highlighter) -> HlState {
@@ -990,9 +1081,10 @@ pub fn project_files(root: &Path, limit: usize) -> Vec<PathBuf> {
             if name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules" | "dist" | "build") {
                 continue;
             }
-            if p.is_dir() {
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
                 stack.push(p);
-            } else if let Ok(rel) = p.strip_prefix(root) {
+            } else if ft.is_file() && let Ok(rel) = p.strip_prefix(root) {
                 out.push(rel.to_path_buf());
                 if out.len() >= limit {
                     return out;
@@ -1357,7 +1449,31 @@ mod incremental_highlight {
         // Text appended at the end, then all of it removed.
         text.push_str("fn last() {}");
         check(&text, &mut cache);
+        // Multi-hunk change in one update (e.g. git checkout / LSP format / agent edit):
+        // changing lines near top AND near bottom simultaneously must re-highlight the second hunk
+        // even though parser state converges in the unchanged middle section.
+        let mut multi: String = (0..120).map(|i| format!("fn m{i}() -> i32 {{ let v = {i}; v }}\n")).collect();
+        check(&multi, &mut cache);
+        let h1 = multi.find("fn m5").unwrap();
+        multi.replace_range(h1..h1 + 5, "fn a5");
+        let h2 = multi.find("fn m90").unwrap();
+        multi.replace_range(h2..h2 + 6, "/* c */ fn m90");
+        check(&multi, &mut cache);
+
         text.clear();
         check(&text, &mut cache);
+    }
+
+    #[test]
+    fn save_propagates_read_io_error_instead_of_silently_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("target.rs");
+        std::fs::write(&path, "fn main() {}\n").unwrap();
+        let mut f = super::load(&path).ok().unwrap();
+        f.text = "fn main() { 1 }\n".into();
+        // Replace file with a directory so fs::read fails with EISDIR (non-NotFound).
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(super::save(&mut f, false), Err(super::SaveError::Io(_))));
     }
 }

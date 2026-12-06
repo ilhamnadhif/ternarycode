@@ -358,8 +358,10 @@ impl App {
     /// Reads the user's PATH in the background (servers are looked up on it).
     pub fn lsp_find_path(&self) {
         let tx = self.app_tx.clone();
+        let ctx = self.ctx.clone();
         self.rt.spawn_blocking(move || {
             let _ = tx.send(AppMsg::LspPath(servers::user_path()));
+            ctx.request_repaint();
         });
     }
 
@@ -388,7 +390,8 @@ impl App {
         let project = self
             .projects
             .iter()
-            .find(|p| path.starts_with(&p.path))
+            .filter(|p| path.starts_with(&p.path))
+            .max_by_key(|p| p.path.as_os_str().len())
             .map(|p| p.path.clone())
             .unwrap_or_else(|| path.parent().unwrap_or(path).to_path_buf());
         let key = ServerKey {
@@ -515,6 +518,8 @@ impl App {
         }
         self.lsp.pending.clear();
         self.lsp.diagnostics.clear();
+        self.lsp.outline.clear();
+        self.lsp.outline_asked.clear();
         self.lsp.ide = Ide::default();
         self.lsp.incomplete = None;
     }
@@ -1224,12 +1229,14 @@ impl App {
                         Some((a, a + s.chars().count()))
                     }
                     lt::ParameterLabel::LabelOffsets([a, b]) => {
-                        // UTF-16 offsets in the label.
                         let to_char = |u: u32| {
                             let mut units = 0;
                             sig.label.chars().take_while(|c| {
                                 let take = units < u as usize;
-                                units += c.len_utf16();
+                                units += match enc {
+                                    Encoding::Utf16 => c.len_utf16(),
+                                    Encoding::Utf8 => c.len_utf8(),
+                                };
                                 take
                             }).count()
                         };
@@ -1237,9 +1244,14 @@ impl App {
                         (a <= b).then_some((a, b))
                     }
                 });
-                self.lsp.ide.signature = Some(SignaturePopup { path, label: sig.label.clone(), active });
+                if self.ide_target().is_some_and(|(cur, _)| cur == path) {
+                    self.lsp.ide.signature = Some(SignaturePopup { path, label: sig.label.clone(), active });
+                }
             }
             Pending::PrepareRename { path, at } => {
+                if self.ide_target().is_none_or(|(cur, _)| cur != path) {
+                    return;
+                }
                 let word = match serde_json::from_value::<Option<lt::PrepareRenameResponse>>(v) {
                     Ok(Some(lt::PrepareRenameResponse::RangeWithPlaceholder { placeholder, .. })) => Some(placeholder),
                     Ok(Some(lt::PrepareRenameResponse::Range(r))) => {
@@ -1272,6 +1284,9 @@ impl App {
                 }
             }
             Pending::CodeActions { path, revs } => {
+                if self.ide_target().is_none_or(|(cur, _)| cur != path) {
+                    return;
+                }
                 let mut items = serde_json::from_value::<Option<Vec<lt::CodeActionOrCommand>>>(v).ok().flatten().unwrap_or_default();
                 if items.is_empty() {
                     self.toast(t("No code actions here.").into());
@@ -1302,6 +1317,7 @@ impl App {
                                 f.text = text;
                                 f.rev += 1;
                                 f.lines = crate::editor::count_lines(&f.text);
+                                f.max_line_bytes = crate::editor::max_line_len(&f.text);
                                 f.refresh_dirty();
                             }
                             Ok(_) => {}
@@ -1383,7 +1399,10 @@ impl App {
                     }
                     _ => {}
                 }
-                self.lsp.outline.insert(path, (rev, items));
+                let stale = self.lsp.outline.get(&path).is_some_and(|(cur_rev, _)| *cur_rev > rev);
+                if !stale {
+                    self.lsp.outline.insert(path, (rev, items));
+                }
             }
             Pending::WorkspaceSymbols => {
                 let syms: Vec<(String, lt::SymbolKind, lt::Location)> = match serde_json::from_value::<Option<lt::WorkspaceSymbolResponse>>(v) {
@@ -1439,16 +1458,17 @@ impl App {
 
     /// Locations as list items: the line's text as the label, the file and line as detail.
     fn loc_items(&self, locs: &[(PathBuf, lt::Range)], enc: Encoding) -> Vec<LocItem> {
-        let mut texts: HashMap<PathBuf, String> = HashMap::new();
+        let mut texts: HashMap<PathBuf, (String, LineIndex)> = HashMap::new();
         let root = self.active_project().map(|p| p.path.clone()).unwrap_or_default();
         locs.iter()
             .map(|(path, range)| {
-                let text = texts.entry(path.clone()).or_insert_with(|| {
-                    open_text(&self.editors, path)
+                let (text, ix) = texts.entry(path.clone()).or_insert_with(|| {
+                    let t = open_text(&self.editors, path)
                         .map(|(t, _)| t.to_string())
-                        .unwrap_or_else(|| std::fs::read_to_string(path).unwrap_or_default())
+                        .unwrap_or_else(|| std::fs::read_to_string(path).unwrap_or_default());
+                    let ix = LineIndex::new(&t);
+                    (t, ix)
                 });
-                let ix = LineIndex::new(text);
                 let line = range.start.line as usize;
                 let at = ix.char_index(text, range.start, enc);
                 let col = at.saturating_sub(ix.line_start(line));
@@ -1597,6 +1617,7 @@ impl App {
                     f.text = after.clone();
                     f.rev += 1;
                     f.lines = crate::editor::count_lines(&f.text);
+                    f.max_line_bytes = crate::editor::max_line_len(&f.text);
                     f.refresh_dirty();
                     if was_clean {
                         let _ = crate::editor::save(f, false);
@@ -1772,9 +1793,19 @@ fn is_ident(c: char) -> bool {
 /// Where the identifier ending at `at` starts.
 fn word_start(editors: &HashMap<u64, crate::editor::Editor>, path: &Path, at: usize) -> usize {
     let Some((text, _)) = open_text(editors, path) else { return at };
-    let before: Vec<char> = text.chars().take(at).collect();
-    let n = before.iter().rev().take_while(|c| is_ident(**c)).count();
-    at - n
+    let mut byte = text.len();
+    let mut total_chars = 0usize;
+    for (ci, (bi, _)) in text.char_indices().enumerate() {
+        if ci == at {
+            byte = bi;
+            total_chars = at;
+            break;
+        }
+        total_chars = ci + 1;
+    }
+    let clamped_at = at.min(total_chars);
+    let n = text[..byte].chars().rev().take_while(|c| is_ident(*c)).count();
+    clamped_at - n
 }
 
 /// The identifier around `at`.

@@ -60,27 +60,34 @@ pub fn upload_unused(web: &WKWebView) -> bool {
 }
 
 unsafe extern "C-unwind" fn open_panel(this: *mut AnyObject, cmd: Sel, web: *mut WKWebView, params: *mut AnyObject, frame: *mut WKFrameInfo, done: *mut Block<dyn Fn(*const NSArray<NSURL>)>) {
-    // SAFETY: WebKit hands a live web view (or null) for the length of the call.
-    let files = unsafe { web.as_ref() }.and_then(|w| UPLOADS.with_borrow_mut(|u| u.remove(&key(w))));
-    match files {
-        Some(files) => {
-            // SAFETY: the parameters WebKit hands; `allowsMultipleSelection` is a plain getter.
-            let many: bool = unsafe { objc2::msg_send![&*params, allowsMultipleSelection] };
-            let urls: Vec<Retained<NSURL>> = files.iter().take(if many { usize::MAX } else { 1 }).map(|f| NSURL::fileURLWithPath(&NSString::from_str(&f.to_string_lossy()))).collect();
-            let list = NSArray::from_retained_slice(&urls);
-            // SAFETY: WebKit's completion handler, called once with the chosen files.
-            if let Some(done) = unsafe { done.as_ref() } {
-                done.call((Retained::as_ptr(&list),));
+    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: WebKit hands a live web view (or null) for the length of the call.
+        let files = unsafe { web.as_ref() }.and_then(|w| UPLOADS.with_borrow_mut(|u| u.remove(&key(w))));
+        match files {
+            Some(files) => {
+                // SAFETY: null-checked parameters WebKit hands; `allowsMultipleSelection` is a plain getter.
+                let many: bool = unsafe { params.as_ref() }.is_some_and(|p| unsafe { objc2::msg_send![p, allowsMultipleSelection] });
+                let urls: Vec<Retained<NSURL>> = files.iter().take(if many { usize::MAX } else { 1 }).map(|f| NSURL::fileURLWithPath(&NSString::from_str(&f.to_string_lossy()))).collect();
+                let list = NSArray::from_retained_slice(&urls);
+                // SAFETY: WebKit's completion handler, called once with the chosen files.
+                if let Some(done) = unsafe { done.as_ref() } {
+                    done.call((Retained::as_ptr(&list),));
+                }
+            }
+            None => {
+                if let Some(imp) = WRY_OPEN_PANEL.get() {
+                    // SAFETY: wry's own method for this selector, with the arguments WebKit gave.
+                    unsafe { std::mem::transmute::<Imp, OpenPanel>(*imp)(this, cmd, web, params, frame, done) };
+                } else if let Some(done) = unsafe { done.as_ref() } {
+                    done.call((std::ptr::null(),));
+                }
             }
         }
-        None => {
-            if let Some(imp) = WRY_OPEN_PANEL.get() {
-                // SAFETY: wry's own method for this selector, with the arguments WebKit gave.
-                unsafe { std::mem::transmute::<Imp, OpenPanel>(*imp)(this, cmd, web, params, frame, done) };
-            } else if let Some(done) = unsafe { done.as_ref() } {
-                done.call((std::ptr::null(),));
-            }
-        }
+    }));
+    if ok.is_err()
+        && let Some(done) = unsafe { done.as_ref() }
+    {
+        done.call((std::ptr::null(),));
     }
 }
 
@@ -192,19 +199,40 @@ fn open(web: *mut WKWebView, kind: DialogKind, message: *mut NSString, default: 
 }
 
 unsafe extern "C-unwind" fn alert(_this: *mut AnyObject, _cmd: Sel, web: *mut WKWebView, message: *mut NSString, _frame: *mut WKFrameInfo, done: *mut Block<dyn Fn()>) {
-    // SAFETY: WebKit hands a live block; it is copied to be kept until answered.
-    let Some(done) = (unsafe { done.as_ref() }) else { return };
-    open(web, DialogKind::Alert, message, std::ptr::null_mut(), Reply::Alert(done.copy()));
+    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: WebKit hands a live block; it is copied to be kept until answered.
+        let Some(done) = (unsafe { done.as_ref() }) else { return };
+        open(web, DialogKind::Alert, message, std::ptr::null_mut(), Reply::Alert(done.copy()));
+    }));
+    if ok.is_err()
+        && let Some(done) = unsafe { done.as_ref() }
+    {
+        done.call(());
+    }
 }
 
 unsafe extern "C-unwind" fn confirm(_this: *mut AnyObject, _cmd: Sel, web: *mut WKWebView, message: *mut NSString, _frame: *mut WKFrameInfo, done: *mut Block<dyn Fn(Bool)>) {
-    // SAFETY: as in `alert`.
-    let Some(done) = (unsafe { done.as_ref() }) else { return };
-    open(web, DialogKind::Confirm, message, std::ptr::null_mut(), Reply::Confirm(done.copy()));
+    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: as in `alert`.
+        let Some(done) = (unsafe { done.as_ref() }) else { return };
+        open(web, DialogKind::Confirm, message, std::ptr::null_mut(), Reply::Confirm(done.copy()));
+    }));
+    if ok.is_err()
+        && let Some(done) = unsafe { done.as_ref() }
+    {
+        done.call((Bool::NO,));
+    }
 }
 
 unsafe extern "C-unwind" fn prompt(_this: *mut AnyObject, _cmd: Sel, web: *mut WKWebView, message: *mut NSString, default: *mut NSString, _frame: *mut WKFrameInfo, done: *mut Block<dyn Fn(*mut NSString)>) {
-    // SAFETY: as in `alert`.
-    let Some(done) = (unsafe { done.as_ref() }) else { return };
-    open(web, DialogKind::Prompt, message, default, Reply::Prompt(done.copy()));
+    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: as in `alert`.
+        let Some(done) = (unsafe { done.as_ref() }) else { return };
+        open(web, DialogKind::Prompt, message, default, Reply::Prompt(done.copy()));
+    }));
+    if ok.is_err()
+        && let Some(done) = unsafe { done.as_ref() }
+    {
+        done.call((std::ptr::null_mut(),));
+    }
 }

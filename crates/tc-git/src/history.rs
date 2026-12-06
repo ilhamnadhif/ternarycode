@@ -49,7 +49,7 @@ pub fn log(
     if rev_parse(root, "HEAD").is_none() {
         return Ok(LogPage { commits: Vec::new(), has_more: false, branch });
     }
-    let unpushed = unpushed_hashes(root, remote);
+    let unpushed = unpushed_hashes(root, remote, branch.as_deref());
     let q = query.map(str::trim).filter(|s| !s.is_empty());
 
     // Exact commit hash lookup when query looks like a 7..=64 hex SHA prefix (supports SHA-1 & SHA-256
@@ -125,7 +125,7 @@ pub fn log(
 }
 
 /// Resolves the branch's configured remote (or `origin` / first remote) when caller passes `None`.
-fn resolve_remote(root: &Path, remote: Option<&str>) -> Option<String> {
+fn resolve_remote(root: &Path, remote: Option<&str>, branch: Option<&str>) -> Option<String> {
     if let Some(r) = remote.filter(|r| !r.is_empty() && !r.starts_with('-') && *r != ".") {
         return Some(r.to_string());
     }
@@ -139,7 +139,7 @@ fn resolve_remote(root: &Path, remote: Option<&str>) -> Option<String> {
     if names.is_empty() {
         return None;
     }
-    if let Some(b) = super::worktree::current_branch(root)
+    if let Some(b) = branch
         && let Ok(out) = run(git(root).args(["config", "--get", &format!("branch.{b}.remote")]))
     {
         let s = String::from_utf8_lossy(&out).trim().to_string();
@@ -155,8 +155,8 @@ fn resolve_remote(root: &Path, remote: Option<&str>) -> Option<String> {
 }
 
 /// Full hashes of commits reachable from `HEAD` that `remote` does not have on any branch.
-fn unpushed_hashes(root: &Path, remote: Option<&str>) -> HashSet<String> {
-    let Some(remote) = resolve_remote(root, remote) else {
+fn unpushed_hashes(root: &Path, remote: Option<&str>, branch: Option<&str>) -> HashSet<String> {
+    let Some(remote) = resolve_remote(root, remote, branch) else {
         return HashSet::new();
     };
     let Ok(out) = run(git(root).args([

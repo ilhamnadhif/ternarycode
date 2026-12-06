@@ -764,13 +764,20 @@ impl crate::app::App {
         if let Some(text) = self.updater.tick(ctx, &mut self.settings, can_popup) {
             self.toast(text);
         }
-        // The projects where an agent works now (they keep running through a restart in place).
-        let mut running: Vec<String> = self.panes.values().filter(|x| x.tracker.agent.is_some() && x.alive()).map(|x| self.project_label(x.project)).collect();
-        let running_count = running.len();
-        running.sort();
-        running.dedup();
-        if let UpdateEvent::Restart = self.updater.show_dialog(ctx, &mut self.settings, running_count, &running) {
-            self.actions.push(crate::actions::Action::RestartToUpdate);
+        // Only gather running agent projects when the update dialog is actually open.
+        if self.updater.dialog_open {
+            let mut running: Vec<String> = self
+                .panes
+                .values()
+                .filter(|x| x.tracker.agent.is_some() && x.alive())
+                .map(|x| self.project_label(x.project))
+                .collect();
+            let running_count = running.len();
+            running.sort();
+            running.dedup();
+            if let UpdateEvent::Restart = self.updater.show_dialog(ctx, &mut self.settings, running_count, &running) {
+                self.actions.push(crate::actions::Action::RestartToUpdate);
+            }
         }
         if (self.settings.skipped_version.clone(), self.settings.last_update_check) != before {
             self.settings_changed();

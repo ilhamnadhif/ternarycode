@@ -243,26 +243,40 @@ impl Drop for Client {
 
 /// A response, a notification or a request, by its fields.
 fn classify(msg: Value) -> Option<Incoming> {
-    let method = msg.get("method").and_then(Value::as_str).map(str::to_string);
-    let id = msg.get("id").cloned().filter(|v| !v.is_null());
+    let Value::Object(mut obj) = msg else { return None };
+    let method = obj.remove("method").and_then(|v| match v {
+        Value::String(s) => Some(s),
+        _ => None,
+    });
+    let id = obj.remove("id").filter(|v| !v.is_null());
     match (method, id) {
         (Some(method), Some(id)) => Some(Incoming::Request {
             id,
             method,
-            params: msg.get("params").cloned().unwrap_or(Value::Null),
+            params: obj.remove("params").unwrap_or(Value::Null),
         }),
         (Some(method), None) => Some(Incoming::Notification {
             method,
-            params: msg.get("params").cloned().unwrap_or(Value::Null),
+            params: obj.remove("params").unwrap_or(Value::Null),
         }),
         (None, Some(id)) => {
             let id = id.as_i64()?;
-            let result = match msg.get("error") {
-                Some(e) if !e.is_null() => Err(RpcError {
-                    code: e.get("code").and_then(Value::as_i64).unwrap_or(0),
-                    message: e.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
+            let result = match obj.remove("error") {
+                Some(Value::Object(mut e)) => Err(RpcError {
+                    code: e.remove("code").and_then(|v| v.as_i64()).unwrap_or(0),
+                    message: e
+                        .remove("message")
+                        .and_then(|v| match v {
+                            Value::String(s) => Some(s),
+                            _ => None,
+                        })
+                        .unwrap_or_default(),
                 }),
-                _ => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
+                Some(v) if !v.is_null() => Err(RpcError {
+                    code: 0,
+                    message: String::new(),
+                }),
+                _ => Ok(obj.remove("result").unwrap_or(Value::Null)),
             };
             Some(Incoming::Response { id, result })
         }

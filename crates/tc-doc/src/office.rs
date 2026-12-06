@@ -169,10 +169,10 @@ impl Package {
         let mut out = Vec::with_capacity(f.size().min(1024 * 1024) as usize);
         // The size the zip says is not trusted: reading stops past the limit.
         f.take(limit + 1).read_to_end(&mut out).ok()?;
+        self.left = self.left.saturating_sub(out.len() as u64);
         if out.len() as u64 > limit {
             return None;
         }
-        self.left -= out.len() as u64;
         Some(out)
     }
 
@@ -600,9 +600,13 @@ impl Counters {
         if num == "0" {
             return None;
         }
+        let level = level.min(8);
         let Level { fmt, text, start } =
             numbering.get(&(num.to_string(), level)).cloned().unwrap_or_else(|| Level { fmt: "bullet".into(), ..Default::default() });
-        if fmt == "bullet" || fmt == "none" {
+        if fmt == "none" {
+            return None;
+        }
+        if fmt == "bullet" {
             return Some(match level % 3 {
                 0 => "•",
                 1 => "◦",
@@ -615,7 +619,7 @@ impl Counters {
         // Deeper levels start again under a new item.
         self.counts.retain(|(k, l), _| k != num || *l <= level);
         let mut out = if text.is_empty() { format!("%{}.", u16::from(level) + 1) } else { text };
-        for l in 0..=level {
+        for l in (0..=level).rev() {
             let f = numbering.get(&(num.to_string(), l));
             let v = if l == level { n } else { self.counts.get(&(num.to_string(), l)).copied().unwrap_or(f.map_or(1, |f| f.start)) };
             let f = f.map_or("decimal", |f| f.fmt.as_str());
@@ -669,7 +673,7 @@ pub fn read_docx(path: &Path) -> Result<RichDoc, String> {
     let mut skipped = Vec::new();
     while let Ok(ev) = r.read_event_into(&mut buf) {
         if let Event::Start(e) = &ev
-            && alternates.skip(e)
+            && (alternates.skip(e) || matches!(local(e.name().as_ref()), b"pPrChange" | b"rPrChange"))
         {
             let _ = r.read_to_end_into(e.name(), &mut skipped);
             skipped.clear();
@@ -680,8 +684,8 @@ pub fn read_docx(path: &Path) -> Result<RichDoc, String> {
         let is_empty = matches!(ev, Event::Empty(_));
         match ev {
             Event::Start(e) | Event::Empty(e) => {
-                let name = local(e.name().as_ref()).to_vec();
-                match name.as_slice() {
+                let is_empty_p = is_empty && local(e.name().as_ref()) == b"p";
+                match local(e.name().as_ref()) {
                     b"p" => paras.push(WordPara { tables: tables.len(), ..Default::default() }),
                     b"pPr" if !is_empty => in_ppr = true,
                     b"rPr" if !is_empty => {
@@ -776,7 +780,7 @@ pub fn read_docx(path: &Path) -> Result<RichDoc, String> {
                     _ => {}
                 }
                 // `<w:p/>`: an empty paragraph, ended at once.
-                if is_empty && name.as_slice() == b"p" {
+                if is_empty_p {
                     finish_para(&mut paras, &mut blocks, &mut tables, &numbering, &mut counters);
                 }
             }
@@ -786,6 +790,14 @@ pub fn read_docx(path: &Path) -> Result<RichDoc, String> {
                 {
                     let s = t.decode().map(|s| s.into_owned()).unwrap_or_default();
                     let s = quick_xml::escape::unescape(&s).map(|c| c.into_owned()).unwrap_or(s);
+                    push_text(&mut p.para.spans, &props, link_depth > 0, &s);
+                }
+            }
+            Event::CData(c) => {
+                if text_mode == Some("t")
+                    && let Some(p) = paras.last_mut()
+                {
+                    let s = String::from_utf8_lossy(&c);
                     push_text(&mut p.para.spans, &props, link_depth > 0, &s);
                 }
             }
@@ -929,7 +941,7 @@ fn find_main_part(pkg: &mut Package, usual: &str) -> String {
                     if attr(&e, b"Type").is_some_and(|t| t.ends_with("/officeDocument"))
                         && let Some(t) = attr(&e, b"Target")
                     {
-                        return t.trim_start_matches('/').to_string();
+                        return join("", &t);
                     }
                 }
                 Ok(Event::Eof) | Err(_) => break,
@@ -1101,6 +1113,12 @@ fn read_slide(pkg: &mut Package, part: &str, images: &mut Images) -> Slide {
                     push_text(&mut p.spans, &props, false, &s);
                 }
             }
+            Event::CData(c) if in_t => {
+                if let Some(p) = para.as_mut() {
+                    let s = String::from_utf8_lossy(&c);
+                    push_text(&mut p.spans, &props, false, &s);
+                }
+            }
             Event::GeneralRef(g) if in_t => {
                 if let Some(p) = para.as_mut() {
                     let s = resolve_entity(&String::from_utf8_lossy(&g));
@@ -1176,7 +1194,9 @@ pub fn read_pptx(path: &Path) -> Result<Slides, String> {
     let main = find_main_part(&mut pkg, "ppt/presentation.xml");
     let xml = pkg.read(&main).ok_or("the presentation has no slides part")?;
     let rels = pkg.rels(&main);
+    const MAX_SLIDES: usize = 2_000;
     let mut order: Vec<String> = Vec::new();
+    let mut seen_slides = std::collections::HashSet::new();
     let mut aspect = 16.0 / 9.0;
     let mut r = Reader::from_reader(xml.as_slice());
     let mut buf = Vec::new();
@@ -1184,7 +1204,10 @@ pub fn read_pptx(path: &Path) -> Result<Slides, String> {
         match r.read_event_into(&mut buf) {
             Ok(Event::Start(e) | Event::Empty(e)) => match local(e.name().as_ref()) {
                 b"sldId" => {
-                    if let Some(part) = attr_ns_r(&e).and_then(|id| rels.get(&id).cloned()) {
+                    if order.len() < MAX_SLIDES
+                        && let Some(part) = attr_ns_r(&e).and_then(|id| rels.get(&id).cloned())
+                        && seen_slides.insert(part.clone())
+                    {
                         order.push(part);
                     }
                 }

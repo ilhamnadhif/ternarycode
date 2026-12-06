@@ -37,44 +37,61 @@ impl ProcInfo {
 }
 
 #[cfg(target_os = "macos")]
+fn kern_argmax() -> usize {
+    static ARGMAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ARGMAX.get_or_init(|| {
+        let mut argmax: libc::c_int = 0;
+        let mut size = std::mem::size_of::<libc::c_int>();
+        let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+        // SAFETY: sysctl with correctly sized buffers.
+        let ok = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                2,
+                (&mut argmax as *mut libc::c_int).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        } == 0;
+        if ok && argmax > 4096 {
+            argmax as usize
+        } else {
+            262_144
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
 pub fn info(pid: i32) -> Option<ProcInfo> {
-    // Size of the argument area, then the area: argc, the executable path, padding, argv, env.
-    let mut argmax: libc::c_int = 0;
-    let mut size = std::mem::size_of::<libc::c_int>();
-    let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
-    // SAFETY: sysctl with correctly sized buffers.
-    if unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            2,
-            (&mut argmax as *mut libc::c_int).cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    } != 0
-    {
+    let argmax = kern_argmax();
+    let mut cap = 8192usize.min(argmax);
+    loop {
+        let mut buf = vec![0u8; cap];
+        let mut size = buf.len();
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        // SAFETY: sysctl with valid buffer and length.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            buf.truncate(size);
+            return parse_procargs2(pid, &buf);
+        }
+        let err = std::io::Error::last_os_error().raw_os_error();
+        if err == Some(libc::ENOMEM) && cap < argmax {
+            cap = (cap.saturating_mul(4)).min(argmax);
+            continue;
+        }
         return None;
     }
-    let mut buf = vec![0u8; argmax.max(4096) as usize];
-    let mut size = buf.len();
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-    // SAFETY: as above.
-    if unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            buf.as_mut_ptr().cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    } != 0
-    {
-        return None;
-    }
-    buf.truncate(size);
-    parse_procargs2(pid, &buf)
 }
 
 /// Parses the `KERN_PROCARGS2` layout.
@@ -91,7 +108,7 @@ fn parse_procargs2(pid: i32, buf: &[u8]) -> Option<ProcInfo> {
     while i < rest.len() && rest[i] == 0 {
         i += 1;
     }
-    let mut argv = Vec::with_capacity(argc);
+    let mut argv = Vec::with_capacity(argc.min(1024));
     while argv.len() < argc && i < rest.len() {
         let e = rest[i..].iter().position(|b| *b == 0).map_or(rest.len(), |p| i + p);
         argv.push(String::from_utf8_lossy(&rest[i..e]).into_owned());
@@ -292,6 +309,12 @@ mod win {
     }
 
     fn image_name(h: HANDLE) -> Option<String> {
+        let mut stack = [0u16; 512];
+        let mut len = stack.len() as u32;
+        // SAFETY: `len` is the buffer's size in characters; it gets the length written.
+        if unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, stack.as_mut_ptr(), &mut len) } != 0 {
+            return Some(String::from_utf16_lossy(&stack[..len as usize]));
+        }
         let mut buf = vec![0u16; 32 * 1024];
         let mut len = buf.len() as u32;
         // SAFETY: `len` is the buffer's size in characters; it gets the length written.
@@ -302,6 +325,8 @@ mod win {
     /// The command line the process was started with (Windows 8.1 and later).
     fn command_line(h: HANDLE) -> Option<String> {
         const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+        const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023_u32 as i32;
+        const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005_u32 as i32;
         let mut size = 4096u32;
         for _ in 0..3 {
             // u64 storage: the UNICODE_STRING at its start is pointer-aligned.
@@ -317,7 +342,11 @@ mod win {
                     &mut needed,
                 )
             };
-            if status == STATUS_INFO_LENGTH_MISMATCH && needed > size {
+            if matches!(
+                status,
+                STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_TOO_SMALL | STATUS_BUFFER_OVERFLOW
+            ) && needed > size
+            {
                 size = needed;
                 continue;
             }

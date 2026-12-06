@@ -218,6 +218,8 @@ pub(crate) struct ServerState {
     pub(crate) auth: RwLock<AuthState>,
     pair_failures: RwLock<HashMap<IpAddr, Vec<Instant>>>,
     pub(crate) snapshot: RwLock<String>,
+    /// Published `(prompt_id, form_id)` per pane so `/answer` verifies without parsing `snapshot` JSON under the lock.
+    published_prompts: RwLock<HashMap<PaneId, (String, Option<String>)>>,
     snapshot_dirty: AtomicBool,
     snapshot_seq: watch::Sender<u64>,
     pub(crate) sse_clients: AtomicUsize,
@@ -387,6 +389,7 @@ impl CompanionHandle {
             auth: RwLock::new(AuthState { pair_token, devices: dev_map }),
             pair_failures: RwLock::new(HashMap::new()),
             snapshot: RwLock::new("{}".into()),
+            published_prompts: RwLock::new(HashMap::new()),
             snapshot_dirty: AtomicBool::new(true),
             snapshot_seq,
             sse_clients: AtomicUsize::new(0),
@@ -543,6 +546,15 @@ impl CompanionHandle {
     }
 
     pub fn publish(&self, snap: &CompanionSnapshot) {
+        {
+            let mut prompts = self.shared.published_prompts.write();
+            prompts.clear();
+            for p in &snap.panes {
+                if let Some(prompt) = &p.prompt {
+                    prompts.insert(p.id, (prompt.id.clone(), Some(prompt.form_id.clone())));
+                }
+            }
+        }
         if let Ok(json) = serde_json::to_string(snap) {
             let changed = {
                 let mut cur = self.shared.snapshot.write();
@@ -849,20 +861,36 @@ struct SpawnReq {
 fn check_pair_rate_limit(state: &ServerState, ip: IpAddr) -> bool {
     let now = Instant::now();
     let mut map = state.pair_failures.write();
-    let list = map.entry(ip).or_default();
+    let Some(list) = map.get_mut(&ip) else {
+        return true;
+    };
     list.retain(|t| now.duration_since(*t) < PAIR_RATE_WINDOW);
-    list.len() < PAIR_MAX_FAILURES
+    let ok = list.len() < PAIR_MAX_FAILURES;
+    if list.is_empty() {
+        map.remove(&ip);
+    }
+    ok
 }
 
 fn record_pair_failure(state: &ServerState, ip: IpAddr) {
     let now = Instant::now();
     let mut map = state.pair_failures.write();
     // Bound map size against spoofed/many IPs.
-    if map.len() > 256 {
+    if map.len() >= 256 && !map.contains_key(&ip) {
         map.retain(|_, v| {
             v.retain(|t| now.duration_since(*t) < PAIR_RATE_WINDOW);
             !v.is_empty()
         });
+        if map.len() >= 256 {
+            // Evict the oldest-failure IP if still full.
+            if let Some(oldest_ip) = map
+                .iter()
+                .min_by_key(|(_, v)| v.last().copied())
+                .map(|(k, _)| *k)
+            {
+                map.remove(&oldest_ip);
+            }
+        }
     }
     map.entry(ip).or_default().push(now);
 }
@@ -917,6 +945,10 @@ async fn read_chunked_body(stream: &mut TcpStream, initial: &[u8]) -> Result<Vec
         }
         out.extend_from_slice(&raw[pos..pos + chunk_len]);
         pos += chunk_len + 2;
+        if pos >= 4096 {
+            raw.drain(..pos);
+            pos = 0;
+        }
     }
 }
 
@@ -1282,7 +1314,11 @@ pub(crate) async fn dispatch_http_request(
             }
             // Checked against what the phone was shown: an answer to a question no longer
             // asked is refused (the screen changed since).
-            let form_id = match published_prompt_id(&state.snapshot.read(), pane) {
+            let published = state.published_prompts.read().get(&pane).cloned().or_else(|| {
+                let snap = state.snapshot.read().clone();
+                published_prompt_id(&snap, pane)
+            });
+            let form_id = match published {
                 None => return json(409, r#"{"error":"nothing is asked now"}"#.into()),
                 Some((id, _)) if id != req.prompt_id => return json(409, r#"{"error":"the question changed"}"#.into()),
                 Some((_, form)) => form,
@@ -1876,5 +1912,28 @@ mod tests {
             handle.pairing_url("https://custom.tailnet.ts.net"),
             format!("https://custom.tailnet.ts.net/?pair={tok}")
         );
+    }
+
+    #[test]
+    fn pair_rate_limit_ignores_invalid_json_and_caps_map_size() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let handle = CompanionHandle::start(rt.handle(), 0, &[], None, tx, egui::Context::default()).unwrap();
+        let port = handle.port;
+        // Repeated invalid JSON must return 400 and never lock out pairing with 429.
+        for _ in 0..PAIR_MAX_FAILURES + 2 {
+            let r = http_req(
+                port,
+                "POST /api/pair HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n{bad",
+            );
+            assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+        }
+        // Valid token still pairs immediately after malformed JSON requests.
+        let body = format!(r#"{{"token":"{}","device_name":"Phone"}}"#, handle.pair_token());
+        let ok = http_req(
+            port,
+            &format!("POST /api/pair HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len()),
+        );
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
     }
 }

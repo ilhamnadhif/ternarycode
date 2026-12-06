@@ -197,6 +197,9 @@ fn env_block(env: &HashMap<String, String>) -> Vec<u16> {
     let mut own: Vec<(&String, &String)> = env.iter().collect();
     own.sort();
     for (k, v) in own {
+        if k.is_empty() || k.contains(['\0', '=']) || v.contains('\0') {
+            continue;
+        }
         if seen.insert(k.to_uppercase()) {
             vars.push((k.into(), v.into()));
         }
@@ -358,6 +361,7 @@ impl LocalPty {
         let mut cmd: Vec<u16> = wide(OsStr::new(&cmdline));
         let block = env_block(&env);
         let cwd = wide(opts.cwd.as_os_str());
+        let cwd_ptr = if opts.cwd.is_dir() { cwd.as_ptr() } else { std::ptr::null() };
         // SAFETY: all-zero is a valid PROCESS_INFORMATION; CreateProcessW fills it.
         let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: NUL-terminated strings and blocks that outlive the call.
@@ -370,7 +374,7 @@ impl LocalPty {
                 0,
                 EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
                 block.as_ptr() as *const std::ffi::c_void,
-                cwd.as_ptr(),
+                cwd_ptr,
                 &si.StartupInfo,
                 &mut pi,
             )
@@ -432,10 +436,18 @@ impl LocalPty {
         if self.poll_exit().is_some() {
             return None;
         }
+        let mut snapshot: Vec<(u32, u32, String)> = Vec::new();
+        for_each_process(|entry| {
+            let pid = entry.th32ProcessID;
+            let ppid = entry.th32ParentProcessID;
+            if pid != 0 && pid != ppid {
+                snapshot.push((pid, ppid, exe_name(&entry.szExeFile)));
+            }
+        });
         let mut current = (self.pid, self.started);
         let mut found = self.pid;
         for _ in 0..3 {
-            let Some((child, started, name)) = newest_child(current.0, current.1) else {
+            let Some((child, started, name)) = newest_child_in(&snapshot, current.0, current.1) else {
                 break;
             };
             found = child;
@@ -526,23 +538,38 @@ impl Drop for LocalPty {
         // nobody reads.
         drop(self.pipes.lock().take());
         self.close_console();
+        if self.poll_exit().is_none()
+            && let Ok(proc_handle) = self.process.try_clone()
+        {
+            let _ = std::thread::Builder::new()
+                .name("ternarycode-pty-reap".into())
+                .stack_size(64 * 1024)
+                .spawn(move || {
+                    let raw = proc_handle.as_raw_handle() as HANDLE;
+                    // SAFETY: duplicated owned process handle; escalate if CTRL_CLOSE_EVENT was ignored.
+                    unsafe {
+                        if WaitForSingleObject(raw, 2_000) == WAIT_TIMEOUT {
+                            TerminateProcess(raw, 1);
+                        }
+                    }
+                });
+        }
     }
 }
 
-/// The newest running child of `parent` (which started at `parent_started`): its pid, start
-/// time and executable name. Prompt helpers that run between commands are not programs the
-/// user started.
-fn newest_child(parent: u32, parent_started: u64) -> Option<(u32, u64, String)> {
+/// The newest running child of `parent` (which started at `parent_started`) from a single
+/// process snapshot: its pid, start time and executable name. Prompt helpers that run between
+/// commands are not programs the user started.
+fn newest_child_in(snapshot: &[(u32, u32, String)], parent: u32, parent_started: u64) -> Option<(u32, u64, String)> {
     const NOT_PROGRAMS: &[&str] = &["conhost.exe", "OpenConsole.exe", "starship.exe", "oh-my-posh.exe"];
     let mut best: Option<(u32, u64, String)> = None;
-    for_each_process(|entry| {
-        let pid = entry.th32ProcessID;
-        if entry.th32ParentProcessID != parent || pid == parent || pid == 0 {
-            return;
+    for (pid, ppid, name) in snapshot {
+        let pid = *pid;
+        if *ppid != parent || pid == parent || pid == 0 {
+            continue;
         }
-        let name = exe_name(&entry.szExeFile);
         if NOT_PROGRAMS.iter().any(|n| name.eq_ignore_ascii_case(n)) {
-            return;
+            continue;
         }
         // SAFETY: OpenProcess returns null on failure; the handle is closed below.
         let handle = unsafe {
@@ -550,19 +577,19 @@ fn newest_child(parent: u32, parent_started: u64) -> Option<(u32, u64, String)> 
             if h.is_null() { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) } else { h }
         };
         if handle.is_null() {
-            return;
+            continue;
         }
         // SAFETY: an owned handle from OpenProcess.
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
         let raw = handle.as_raw_handle() as HANDLE;
-        let Some(started) = start_time(raw) else { return };
+        let Some(started) = start_time(raw) else { continue };
         if started < parent_started || !running(raw) {
-            return;
+            continue;
         }
         if best.as_ref().is_none_or(|(_, t, _)| started > *t) {
-            best = Some((pid, started, name));
+            best = Some((pid, started, name.clone()));
         }
-    });
+    }
     best
 }
 
@@ -611,13 +638,13 @@ pub enum SessionEvent {
 #[derive(Clone)]
 pub struct Session {
     pub pty: Arc<LocalPty>,
-    input: mpsc::UnboundedSender<Vec<u8>>,
+    input: mpsc::Sender<Vec<u8>>,
 }
 
 impl Session {
     pub fn write(&self, bytes: Vec<u8>) {
         if !bytes.is_empty() {
-            let _ = self.input.send(bytes);
+            let _ = self.input.try_send(bytes);
         }
     }
 }
@@ -643,7 +670,7 @@ pub fn start(
         .take()
         .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
     let waiter = pty.process.try_clone()?;
-    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(512);
     let session = Session {
         pty: pty.clone(),
         input: tx.clone(),
@@ -701,21 +728,17 @@ pub fn start(
     rt.spawn(async move {
         let deliver = |fed: Fed| {
             if !fed.reply.is_empty() {
-                let _ = tx.send(fed.reply.clone());
+                let _ = tx.try_send(fed.reply.clone());
             }
             on_event(SessionEvent::Output(fed));
         };
-        let mut fg_seen = pty.foreground_pgid();
+        let pty_init = pty.clone();
+        let mut fg_seen = tokio::task::spawn_blocking(move || pty_init.foreground_pgid())
+            .await
+            .ok()
+            .flatten();
         let mut fg_checked = tokio::time::Instant::now();
         let mut fg_due: Option<tokio::time::Instant> = None;
-        let check_fg = |seen: &mut Option<i32>, checked: &mut tokio::time::Instant| {
-            *checked = tokio::time::Instant::now();
-            let now = pty.foreground_pgid();
-            if now != *seen {
-                *seen = now;
-                on_event(SessionEvent::Foreground);
-            }
-        };
         let mut exited = false;
         let mut close_at: Option<tokio::time::Instant> = None;
         loop {
@@ -754,7 +777,7 @@ pub fn start(
                     if fg_due.is_none() && !exited {
                         let at = fg_checked + FG_INTERVAL;
                         if at <= tokio::time::Instant::now() {
-                            check_fg(&mut fg_seen, &mut fg_checked);
+                            check_fg_win(&pty, &mut fg_seen, &mut fg_checked, &on_event).await;
                         }
                         fg_due = Some((fg_checked + FG_INTERVAL).max(at));
                     }
@@ -766,7 +789,7 @@ pub fn start(
                 _ = fg_timer => {
                     fg_due = None;
                     if !exited {
-                        check_fg(&mut fg_seen, &mut fg_checked);
+                        check_fg_win(&pty, &mut fg_seen, &mut fg_checked, &on_event).await;
                     }
                 }
                 _ = exit_rx.changed(), if !exited => {
@@ -796,6 +819,24 @@ pub fn start(
         on_event(SessionEvent::Exited(status.unwrap_or(ExitInfo::Unknown)));
     });
     Ok(session)
+}
+
+async fn check_fg_win(
+    pty: &Arc<LocalPty>,
+    seen: &mut Option<i32>,
+    checked: &mut tokio::time::Instant,
+    on_event: &Arc<dyn Fn(SessionEvent) + Send + Sync>,
+) {
+    *checked = tokio::time::Instant::now();
+    let pty_fg = pty.clone();
+    let now = tokio::task::spawn_blocking(move || pty_fg.foreground_pgid())
+        .await
+        .ok()
+        .flatten();
+    if now != *seen {
+        *seen = now;
+        on_event(SessionEvent::Foreground);
+    }
 }
 
 #[cfg(test)]

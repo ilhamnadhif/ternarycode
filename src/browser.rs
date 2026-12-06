@@ -406,8 +406,10 @@ pub struct Browser {
     pub down: bool,
     /// The terminal last seen serving the page.
     pub served_by: Option<PaneId>,
-    /// Whether the server answered, from the last check (filled by another thread).
-    probe: Arc<Mutex<Option<bool>>>,
+    /// Whether the server answered, from the last check (generation-tagged so stale probes from
+    /// an earlier URL are ignored).
+    probe: Arc<Mutex<Option<(u64, bool)>>>,
+    probe_gen: u64,
     probing: bool,
     /// When to check again while it is down.
     probe_due: Option<Instant>,
@@ -415,6 +417,8 @@ pub struct Browser {
     was_loading: bool,
     events: Arc<Mutex<Vec<Event>>>,
     pub(crate) view: Option<View>,
+    /// Native web view construction failed for the current URL/store; do not retry every frame.
+    pub(crate) build_failed: bool,
     /// Drawn (shown on screen) after the last frame.
     pub(crate) shown: bool,
     /// Where its web view was last laid (moved only when that or the DPI scale changes).
@@ -473,11 +477,13 @@ impl Browser {
             down: false,
             served_by: None,
             probe: Arc::default(),
+            probe_gen: 0,
             probing: false,
             probe_due: None,
             was_loading: false,
             events: Arc::default(),
             view: None,
+            build_failed: false,
             shown: false,
             placed: None,
             placed_ppp: 0,
@@ -520,7 +526,9 @@ impl Browser {
     pub fn watch_server(&mut self, loading: bool, ctx: &eframe::egui::Context) {
         let ended = self.was_loading && !loading;
         self.was_loading = loading;
-        if let Some(up) = self.probe.lock().take() {
+        if let Some((gen_id, up)) = self.probe.lock().take()
+            && gen_id == self.probe_gen
+        {
             self.probing = false;
             if up {
                 if self.down {
@@ -536,12 +544,14 @@ impl Browser {
         if (ended || due) && !self.probing {
             match local_server(&self.url) {
                 Some(addr) => {
+                    self.probe_gen = self.probe_gen.wrapping_add(1);
+                    let gen_id = self.probe_gen;
                     self.probing = true;
                     self.probe_due = None;
                     let (slot, ctx) = (self.probe.clone(), ctx.clone());
                     let _ = std::thread::Builder::new().name("browser-probe".into()).spawn(move || {
                         let up = answers(&addr);
-                        *slot.lock() = Some(up);
+                        *slot.lock() = Some((gen_id, up));
                         ctx.request_repaint();
                     });
                 }
@@ -645,8 +655,10 @@ impl Browser {
         }
         self.url = url.clone();
         self.address = url.clone();
+        self.build_failed = false;
         self.title.clear();
         self.down = false;
+        self.probe_gen = self.probe_gen.wrapping_add(1);
         self.probe_due = None;
         self.probing = false;
         *self.probe.lock() = None;
@@ -713,6 +725,7 @@ impl Browser {
         self.still = None;
         self.covered_since = None;
         self.down = false;
+        self.probe_gen = self.probe_gen.wrapping_add(1);
         self.probe_due = None;
         self.probing = false;
         *self.probe.lock() = None;

@@ -414,16 +414,21 @@ pub fn snapshot_view(page: &Page, _width: Option<f64>, done: impl FnOnce(Option<
     // SAFETY: a new stream in memory.
     let Some(stream) = (unsafe { SHCreateMemStream(None) }) else { return done(None) };
     let s = stream.clone();
-    let done = RefCell::new(Some(done));
+    let done = Rc::new(RefCell::new(Some(done)));
+    let done_cb = done.clone();
     let handler = CapturePreviewCompletedHandler::create(Box::new(move |result| {
         let png = result.ok().and_then(|_| read_stream(&s));
-        if let Some(f) = done.borrow_mut().take() {
+        if let Some(f) = done_cb.borrow_mut().take() {
             f(png);
         }
         Ok(())
     }));
     // SAFETY: WebView2's capture on the window's thread, into the stream.
-    let _ = unsafe { page.wv.CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &stream, &handler) };
+    if unsafe { page.wv.CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &stream, &handler) }.is_err()
+        && let Some(f) = done.borrow_mut().take()
+    {
+        f(None);
+    }
 }
 
 fn read_stream(stream: &windows::Win32::System::Com::IStream) -> Option<Vec<u8>> {
@@ -571,8 +576,14 @@ fn clear_profile_of(wv: &ICoreWebView2, done: Option<Rc<Cell<bool>>>, delete: bo
     use webview2_com::ClearBrowsingDataCompletedHandler;
     // SAFETY: the page's own profile (runtime 104 and later, `profiles_supported`), on the
     // window's thread; the handler is called back on it.
-    let Some(profile) = (unsafe { wv.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()).ok() }) else { return };
+    let Some(profile) = (unsafe { wv.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()).ok() }) else {
+        if let Some(d) = &done {
+            d.set(true);
+        }
+        return;
+    };
     let deleting = profile.clone();
+    let done_cb = done.clone();
     let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |_| {
         if delete {
             // SAFETY: the profile's own call (runtime 120 and later; older ones keep it, and
@@ -583,16 +594,22 @@ fn clear_profile_of(wv: &ICoreWebView2, done: Option<Rc<Cell<bool>>>, delete: bo
                 }
             }
         }
-        if let Some(d) = &done {
+        if let Some(d) = &done_cb {
             d.set(true);
         }
         Ok(())
     }));
     // SAFETY: as above.
-    unsafe {
-        if let Ok(p2) = profile.cast::<ICoreWebView2Profile2>() {
-            let _ = p2.ClearBrowsingDataAll(&handler);
-        }
+    let started = unsafe {
+        profile
+            .cast::<ICoreWebView2Profile2>()
+            .and_then(|p2| p2.ClearBrowsingDataAll(&handler))
+            .is_ok()
+    };
+    if !started
+        && let Some(d) = &done
+    {
+        d.set(true);
     }
 }
 
@@ -656,12 +673,13 @@ fn dialog_opening(id: PaneId, wv: Option<ICoreWebView2>, args: ICoreWebView2Scri
     let (message, text, uri) = (webview2_com::take_pwstr(message), webview2_com::take_pwstr(text), webview2_com::take_pwstr(uri));
     let _ = wv;
     let Ok(deferral) = deferral else { return };
+    let is_before_unload = kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD;
     let kind = match kind {
         COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM | COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD => DialogKind::Confirm,
         COREWEBVIEW2_SCRIPT_DIALOG_KIND_PROMPT => DialogKind::Prompt,
         _ => DialogKind::Alert,
     };
-    let message = if message.is_empty() && kind == DialogKind::Confirm { crate::i18n::t("Leave this page? Changes you made may not be saved.").to_string() } else { message };
+    let message = if message.is_empty() && is_before_unload { crate::i18n::t("Leave this page? Changes you made may not be saved.").to_string() } else { message };
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let did = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     WAITING.with_borrow_mut(|d| d.insert(did, (id, args, deferral)));

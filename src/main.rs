@@ -44,7 +44,10 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let (lock, inbox) = match ternarycode::instance::acquire(&targets) {
-        Instance::Forwarded => return Ok(()),
+        Instance::Forwarded if !restarted => return Ok(()),
+        // After an in-place restart (`exec`), this process owns the handed-over live child PTYs
+        // and open master fds: never abandon them if another launch raced the lock during `exec`.
+        Instance::Forwarded => (None, None),
         Instance::Primary { lock, inbox } => (lock, inbox),
     };
     let open: Vec<std::path::PathBuf> = targets.into_iter().map(Into::into).collect();
@@ -196,7 +199,13 @@ fn install_crash_log() {
                 chrono::Local::now().to_rfc3339(),
                 std::backtrace::Backtrace::force_capture(),
             );
-            let name = format!("panic-{}.log", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let name = format!(
+                "panic-{}-{}-{seq}.log",
+                chrono::Local::now().format("%Y%m%d-%H%M%S"),
+                std::process::id(),
+            );
             let _ = std::fs::write(dir.join(name), report);
         }
         default(info);

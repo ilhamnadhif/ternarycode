@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::{git, git_dir_path, literal_pathspec, rev_parse, run, trim_line};
+use super::{git, literal_pathspec, rev_parse, run, trim_line};
 
 /// How long a push, fetch, `gh`, or `glab` call may take before it is given up.
 pub(crate) const NETWORK_TIMEOUT: Duration = Duration::from_secs(180);
@@ -193,7 +193,7 @@ pub fn facts(root: &Path) -> Facts {
     let names: Vec<String> = text(run(git(root).arg("remote")).ok())
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && !l.starts_with('-'))
         .map(String::from)
         .collect();
     let own = branch.as_ref().and_then(|b| config(root, &format!("branch.{b}.remote")));
@@ -203,7 +203,7 @@ pub fn facts(root: &Path) -> Facts {
         .or_else(|| names.first().cloned());
     let remote = name.map(|name| {
         // Its pages from where it is fetched (a push address may be a mirror's).
-        let url = text(run(git(root).args(["remote", "get-url", &name])).ok()).trim().to_string();
+        let url = text(run(git(root).args(["remote", "get-url", "--", &name])).ok()).trim().to_string();
         let web = parse_remote_url(&url);
         Remote { name, url, web }
     });
@@ -219,11 +219,15 @@ pub fn facts(root: &Path) -> Facts {
     let behind = if upstream.is_some() { count(&["rev-list", "--count", "HEAD..@{upstream}"]) } else { 0 };
     let default_branch = remote.as_ref().and_then(|r| default_branch(root, &r.name));
     let busy = busy(root);
-    let conflicts = text(run(git(root).args(["diff", "--name-only", "--diff-filter=U"])).ok())
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(String::from)
-        .collect();
+    let conflicts = run(git(root).args(["diff", "--name-only", "--diff-filter=U", "-z"]))
+        .ok()
+        .map(|out| {
+            out.split(|b| *b == 0)
+                .filter(|r| !r.is_empty())
+                .map(|r| String::from_utf8_lossy(r).into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
     Facts { branch, has_commits, remote, upstream, unpushed, behind, default_branch, busy, conflicts }
 }
 
@@ -244,7 +248,10 @@ fn default_branch(root: &Path, remote: &str) -> Option<String> {
 }
 
 fn busy(root: &Path) -> Option<Busy> {
-    let exists = |name: &str| git_dir_path(root, name).is_ok_and(|p| p.exists());
+    let dir = run(git(root).args(["rev-parse", "--git-dir"]))
+        .ok()
+        .map(|out| root.join(super::path_from_bytes(trim_line(&out))))?;
+    let exists = |name: &str| dir.join(name).exists();
     if exists("rebase-merge") || exists("rebase-apply") {
         Some(Busy::Rebase)
     } else if exists("MERGE_HEAD") {
@@ -278,13 +285,15 @@ pub fn commit(root: &Path, paths: &[String], message: &str) -> Result<String, St
     }
     let specs: Vec<String> = paths.iter().map(|p| literal_pathspec(p)).collect();
     let mut add = git(root);
+    add.env("GIT_TERMINAL_PROMPT", "0");
     add.args(["add", "-A", "--"]).args(&specs);
-    output_of(&mut add, None, None)?;
+    output_of(&mut add, None, Some(Duration::from_secs(120)))?;
     let mut commit = git(root);
+    commit.env("GIT_TERMINAL_PROMPT", "0");
     // `--cleanup=whitespace` preserves lines starting with `#` (e.g. `#123 Fix auth`), since GUI
     // messages never include git's commented editor template.
     commit.args(["commit", "--cleanup=whitespace", "-F", "-", "--"]).args(&specs);
-    output_of(&mut commit, Some(message.as_bytes()), None)?;
+    output_of(&mut commit, Some(message.as_bytes()), Some(Duration::from_secs(120)))?;
     let out = run(git(root).args(["rev-parse", "--short", "HEAD"]))?;
     Ok(String::from_utf8_lossy(trim_line(&out)).into_owned())
 }
@@ -446,6 +455,9 @@ fn gh_error(out: String) -> GhError {
 
 /// The pull request whose head is `branch`, if there is one (`gh` at the path given).
 pub fn find_pr(gh_bin: &Path, root: &Path, web: &Web, branch: &str, path: Option<&OsStr>) -> Result<Option<Pr>, GhError> {
+    if branch.is_empty() || branch.starts_with('-') {
+        return Ok(None);
+    }
     let mut cmd = gh(gh_bin, root, path);
     cmd.args(["pr", "view", branch, "-R", &web.gh_repo(), "--json", "number,url,state,isDraft,statusCheckRollup", "--jq", PR_JQ]);
     match output_of(&mut cmd, None, Some(NETWORK_TIMEOUT)) {
@@ -562,6 +574,9 @@ pub fn classify_gitlab_pipeline(status: &str) -> Checks {
 
 /// The merge request whose source branch is `branch`, if there is one (`glab` at the path given).
 pub fn find_mr(glab_bin: &Path, root: &Path, web: &Web, branch: &str, path: Option<&OsStr>) -> Result<Option<Pr>, GhError> {
+    if branch.is_empty() || branch.starts_with('-') {
+        return Ok(None);
+    }
     let mut cmd = glab(glab_bin, root, web, path);
     cmd.args(["mr", "view", branch, "-R", &web.glab_repo(), "-F", "json"]);
     match output_of(&mut cmd, None, Some(NETWORK_TIMEOUT)) {
@@ -1228,12 +1243,39 @@ pub fn diff_text(root: &Path, from: &str, to: &str, paths: &[String], max: usize
     super::check_rev(from)?;
     super::check_rev(to)?;
     let specs: Vec<String> = paths.iter().map(|p| literal_pathspec(p)).collect();
-    let out = run(git(root).args(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--stat", "--patch", from, to, "--"]).args(&specs))?;
+    let mut cmd = git(root);
+    cmd.args(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--stat", "--patch", from, to, "--"])
+        .args(&specs)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("could not run git: {e}"))?;
+    let cap = max.saturating_add(4096);
+    let mut out = Vec::with_capacity(cap.min(64 * 1024));
+    let mut truncated_stream = false;
+    if let Some(stdout) = child.stdout.take() {
+        let mut limited = stdout.take((cap + 1) as u64);
+        let _ = limited.read_to_end(&mut out);
+        if out.len() > cap {
+            out.truncate(cap);
+            truncated_stream = true;
+            let _ = child.kill();
+        }
+    }
+    let mut err_buf = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        let _ = stderr.take(64 * 1024).read_to_end(&mut err_buf);
+    }
+    let status = child.wait().map_err(|e| format!("git failed: {e}"))?;
+    if !truncated_stream && !status.success() {
+        let msg = String::from_utf8_lossy(&err_buf).trim().to_string();
+        return Err(if msg.is_empty() { "git diff failed".into() } else { msg });
+    }
     let text = String::from_utf8_lossy(&out).into_owned();
-    if text.len() <= max {
+    if !truncated_stream && text.len() <= max {
         return Ok(text);
     }
-    let mut cut = max;
+    let mut cut = max.min(text.len());
     while !text.is_char_boundary(cut) {
         cut -= 1;
     }
@@ -1244,6 +1286,7 @@ pub fn diff_text(root: &Path, from: &str, to: &str, paths: &[String], max: usize
 /// Runs `cmd` (stdin: `input`, or nothing), at most `timeout` long. Ok: its stdout. Err: what
 /// it printed (stderr after stdout: hooks write to either), or why it could not run.
 pub(crate) fn output_of(cmd: &mut Command, input: Option<&[u8]>, timeout: Option<Duration>) -> Result<String, String> {
+    const MAX_CMD_OUT: u64 = 16 * 1024 * 1024;
     cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     let program = cmd.get_program().to_string_lossy().into_owned();
     let mut child = cmd.spawn().map_err(|e| format!("could not run {program}: {e}"))?;
@@ -1256,32 +1299,39 @@ pub(crate) fn output_of(cmd: &mut Command, input: Option<&[u8]>, timeout: Option
     }
     let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
     let reader = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut buf);
+            if let Some(p) = pipe {
+                let _ = p.take(MAX_CMD_OUT).read_to_end(&mut buf);
             }
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     };
-    let out_t = reader(out.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let err_t = reader(err.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {}
-            Err(_) => break None,
+    let out_rx = reader(out.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err_rx = reader(err.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let status = match timeout {
+        None => child.wait().ok(),
+        Some(limit) => {
+            let started = Instant::now();
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Some(status),
+                    Ok(None) => {}
+                    Err(_) => break None,
+                }
+                if started.elapsed() > limit {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{program} did not answer in {} s and was stopped.", limit.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
         }
-        if timeout.is_some_and(|t| started.elapsed() > t) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("{program} did not answer in {} s and was stopped.", timeout.map_or(0, |t| t.as_secs())));
-        }
-        std::thread::sleep(Duration::from_millis(30));
     };
-    let stdout = String::from_utf8_lossy(&out_t.join().unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&err_t.join().unwrap_or_default()).into_owned();
+    let stdout = String::from_utf8_lossy(&out_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()).into_owned();
+    let stderr = String::from_utf8_lossy(&err_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()).into_owned();
     match status {
         Some(s) if s.success() => Ok(stdout),
         _ => {

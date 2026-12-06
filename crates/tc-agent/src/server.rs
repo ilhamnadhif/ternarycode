@@ -250,6 +250,7 @@ impl HookServer {
         let answer = calls.clone();
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let sem = Arc::new(tokio::sync::Semaphore::new(128));
         let accept = rt.spawn(async move {
             loop {
                 tokio::select! {
@@ -261,7 +262,14 @@ impl HookServer {
                     res = listener.accept() => {
                         match res {
                             Ok((stream, _)) => {
-                                tokio::spawn(serve_connection(stream, known.clone(), on_msg.clone(), answer.clone()));
+                                let Ok(permit) = sem.clone().acquire_owned().await else {
+                                    return;
+                                };
+                                let (known, on_msg, answer) = (known.clone(), on_msg.clone(), answer.clone());
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    serve_connection(stream, known, on_msg, answer).await;
+                                });
                             }
                             Err(_) => {
                                 // Out of file descriptors, say: wait instead of spinning on the error.
@@ -377,6 +385,7 @@ impl HookServer {
         let known = tokens.clone();
         let calls: Calls = Arc::default();
         let answers = calls.clone();
+        let sem = Arc::new(tokio::sync::Semaphore::new(128));
         let accept = rt.spawn(async move {
             let mut server = first;
             loop {
@@ -390,7 +399,14 @@ impl HookServer {
                 };
                 let done = std::mem::replace(&mut server, next);
                 if connected.is_ok() {
-                    tokio::spawn(serve_connection(done, known.clone(), on_msg.clone(), answers.clone()));
+                    let Ok(permit) = sem.clone().acquire_owned().await else {
+                        return;
+                    };
+                    let (known, on_msg, answers) = (known.clone(), on_msg.clone(), answers.clone());
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        serve_connection(done, known, on_msg, answers).await;
+                    });
                 }
             }
         });

@@ -1380,15 +1380,48 @@ impl App {
             }
         }
         // Dialogs of pages that went away are answered (WebKit wants each answered).
+        // Include open pop-up web views so their pending uploads/dialogs are never swept, and
+        // only sweep when the live set changes rather than allocating every frame.
         #[cfg(target_os = "macos")]
         {
-            let live: Vec<objc2::rc::Retained<objc2_web_kit::WKWebView>> = self.browsers.values().filter_map(|b| b.view.as_ref()).map(crate::browser::web_view_of).collect();
-            crate::browser_dialog::tidy(&live.iter().map(|w| &**w).collect::<Vec<_>>());
+            thread_local! {
+                static LAST_LIVE: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let mut live: Vec<objc2::rc::Retained<objc2_web_kit::WKWebView>> =
+                self.browsers.values().filter_map(|b| b.view.as_ref()).map(crate::browser::web_view_of).collect();
+            live.extend(crate::browser_popup::live_views());
+            let mut keys: Vec<usize> = live.iter().map(|w| std::ptr::from_ref(&**w) as usize).collect();
+            keys.sort_unstable();
+            let changed = LAST_LIVE.with_borrow_mut(|prev| {
+                if *prev == keys {
+                    false
+                } else {
+                    *prev = keys;
+                    true
+                }
+            });
+            if changed {
+                crate::browser_dialog::tidy(&live.iter().map(|w| &**w).collect::<Vec<_>>());
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let live: Vec<PaneId> = self.browsers.values().filter(|b| b.view.is_some()).map(|b| b.id).collect();
-            crate::browser_dialog::tidy(&live);
+            thread_local! {
+                static LAST_LIVE: std::cell::RefCell<Vec<PaneId>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let mut live: Vec<PaneId> = self.browsers.values().filter(|b| b.view.is_some()).map(|b| b.id).collect();
+            live.sort_unstable();
+            let changed = LAST_LIVE.with_borrow_mut(|prev| {
+                if *prev == live {
+                    false
+                } else {
+                    *prev = live.clone();
+                    true
+                }
+            });
+            if changed {
+                crate::browser_dialog::tidy(&live);
+            }
         }
         for (id, url, before) in began {
             self.stop_unasked_load(id, &url, &before);
@@ -1520,9 +1553,10 @@ impl App {
                     }
                     b.offscreen = false;
                     // A page with no address yet has no web view (the pane says so).
-                    if b.view.is_none() && !b.url.is_empty() {
+                    if b.view.is_none() && !b.url.is_empty() && !b.build_failed {
                         b.view = crate::browser::build_view(frame, &b.url, crate::browser::bounds(*rect, zoom), store.as_deref(), b.sink(ctx));
                         b.store = store;
+                        b.build_failed = b.view.is_none();
                         b.asleep = b.view.is_none();
                         if b.view.is_some() {
                             b.asleep_since = None;
@@ -1724,12 +1758,17 @@ impl App {
         // A pane asked to be focused: its page takes the keyboard once it is visible (if an
         // asleep or newly promoted tab is waking on the next frame, keep the request until then).
         if let Some(id) = self.browser_focus_request {
-            let active_front = self.active.and_then(|p| self.panel_page(p)) == Some(id);
+            let active_front = self.view == tc_core::model::View::Focus
+                && self.active.and_then(|p| self.panel_page(p)) == Some(id)
+                && pages.get(&id).is_some_and(|r| r.width() >= 8.0 && r.height() >= 8.0);
             match self.browsers.get(&id) {
                 None => {
                     self.browser_focus_request = None;
                 }
                 Some(_) if covered => {
+                    self.browser_focus_request = None;
+                }
+                Some(b) if b.build_failed => {
                     self.browser_focus_request = None;
                 }
                 Some(b) if b.shown => {

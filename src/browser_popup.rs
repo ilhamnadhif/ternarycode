@@ -129,6 +129,11 @@ pub fn popup_of(page: tc_core::PaneId) -> Option<Retained<WKWebView>> {
     POPUPS.with_borrow(|p| p.iter().rev().find(|p| p.sink.page == page).map(|p| p.web.clone()))
 }
 
+/// All currently open pop-up web views (included in dialog/upload liveness checks).
+pub fn live_views() -> Vec<Retained<WKWebView>> {
+    POPUPS.with_borrow(|p| p.iter().map(|p| p.web.clone()).collect())
+}
+
 /// The size of a pop-up asked for `asked` points (the page's own size when it gave none), kept
 /// on a screen of `room` points.
 pub fn fit(asked: Option<(f64, f64)>, room: (f64, f64)) -> (f64, f64) {

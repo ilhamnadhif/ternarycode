@@ -779,16 +779,24 @@ fn advance_toml_multiline(line: &str, delim: &mut Option<&'static str>) {
                     continue;
                 }
                 if bytes[i..].starts_with(b"\"\"\"") {
+                    let mut q = 3;
+                    while q < 5 && i + q < bytes.len() && bytes[i + q] == b'"' {
+                        q += 1;
+                    }
                     *delim = None;
-                    i += 3;
+                    i += q;
                     continue;
                 }
                 i += 1;
             }
             Some("'''") => {
                 if bytes[i..].starts_with(b"'''") {
+                    let mut q = 3;
+                    while q < 5 && i + q < bytes.len() && bytes[i + q] == b'\'' {
+                        q += 1;
+                    }
                     *delim = None;
-                    i += 3;
+                    i += q;
                     continue;
                 }
                 i += 1;
@@ -1504,12 +1512,13 @@ pub fn uninstall(record: &InstallRecord, hooks: &Hooks) -> Result<Uninstalled, S
                 // If the backup file was deleted or is unreadable, fall through to `remove_ours`
                 // so the user can still cleanly strip TernaryCode's hooks from `current`.
                 if let Ok(original) = std::fs::read(b) {
-                    let text = String::from_utf8_lossy(&original);
-                    // Installed again after the record was lost, the backup has our hooks too:
-                    // written back as it is, it would bring them back.
-                    if has_ours(record.agent, &text, hooks) {
-                        remove_ours(record, &text, hooks)?;
-                        return Ok(Uninstalled::Removed);
+                    if let Ok(text) = std::str::from_utf8(&original) {
+                        // Installed again after the record was lost, the backup has our hooks too:
+                        // written back as it is, it would bring them back.
+                        if has_ours(record.agent, text, hooks) {
+                            remove_ours(record, text, hooks)?;
+                            return Ok(Uninstalled::Removed);
+                        }
                     }
                     tc_core::persist::write_private(&record.path, &original)
                         .map_err(|e| e.to_string())?;
@@ -1525,7 +1534,8 @@ pub fn uninstall(record: &InstallRecord, hooks: &Hooks) -> Result<Uninstalled, S
     let Some(current) = current else {
         return Ok(Uninstalled::Removed);
     };
-    remove_ours(record, &String::from_utf8_lossy(&current), hooks)?;
+    let text = std::str::from_utf8(&current).map_err(|_| "configuration file is not valid UTF-8".to_string())?;
+    remove_ours(record, text, hooks)?;
     Ok(Uninstalled::Removed)
 }
 
@@ -1534,7 +1544,27 @@ pub fn uninstall(record: &InstallRecord, hooks: &Hooks) -> Result<Uninstalled, S
 fn toml_table(line: &str) -> Option<String> {
     let t = line.trim();
     let inner = t.strip_prefix('[')?;
-    let close = inner.rfind(']')?;
+    // Find the closing `]` outside strings, stopping at unquoted `#` comments.
+    let bytes = inner.as_bytes();
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut close = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_dq => {
+                i += 2;
+                continue;
+            }
+            b'"' if !in_sq => in_dq = !in_dq,
+            b'\'' if !in_dq => in_sq = !in_sq,
+            b'#' if !in_dq && !in_sq => break,
+            b']' if !in_dq && !in_sq => close = Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    let close = close?;
     // After the `]`: nothing, or a comment (else it is a line of an array).
     if !inner[close + 1..].trim().is_empty() && !inner[close + 1..].trim_start().starts_with('#') {
         return None;
@@ -1554,6 +1584,7 @@ fn without_marked(text: &str) -> String {
     // In a marked block; a table started yet (in the file); the table the line is in is ours.
     let (mut marked, mut in_table, mut ours) = (false, false, false);
     let mut multiline = None;
+    let mut drop_ml = false;
     for line in text.lines() {
         let in_ml = multiline.is_some();
         if !in_ml && line == MARK_BEGIN {
@@ -1569,9 +1600,19 @@ fn without_marked(text: &str) -> String {
             in_table = true;
             ours = marked && (name == "hooks" || name.starts_with("hooks.") || name == "mcp_servers.ternarycode" || name.starts_with("mcp_servers.ternarycode."));
         }
-        let drop = marked
-            && !in_ml
-            && if in_table { ours || line.trim().is_empty() } else { toml_key(line, "notify", &['=']) || line.trim().is_empty() };
+        let drop = if in_ml {
+            drop_ml
+        } else {
+            let d = marked
+                && if in_table { ours || line.trim().is_empty() } else { toml_key(line, "notify", &['=']) || line.trim().is_empty() };
+            if multiline.is_some() {
+                drop_ml = d;
+            }
+            d
+        };
+        if multiline.is_none() {
+            drop_ml = false;
+        }
         if !drop {
             out.push_str(line);
             out.push('\n');

@@ -146,7 +146,7 @@ pub fn paint_spinner(painter: &egui::Painter, center: egui::Pos2, size: f32, col
     }
 
     painter.add(egui::Shape::mesh(mesh));
-    ctx.request_repaint();
+    ctx.request_repaint_after(std::time::Duration::from_millis(33));
 }
 
 pub fn source(src: Source) -> String {

@@ -607,7 +607,8 @@ impl App {
         let main = Rect::from_min_max(pos2(body.left(), body.top() + PAD_TOP + head_h + GAP), body.max);
         #[cfg(debug_assertions)]
         crate::devtest::record("settings-body", main);
-        let before = self.settings.clone();
+        let had_input = ui.input(|i| !i.events.is_empty() || i.pointer.any_down() || i.pointer.any_released());
+        let before = had_input.then(|| self.settings.clone());
         ui.scope_builder(egui::UiBuilder::new().max_rect(main), |ui| {
             ui.set_clip_rect(main.intersect(ui.clip_rect()));
             egui::ScrollArea::vertical()
@@ -640,7 +641,9 @@ impl App {
         });
 
         ui.allocate_rect(full, Sense::hover());
-        if self.settings != before {
+        if let Some(before) = before
+            && self.settings != before
+        {
             if self.settings.theme != before.theme {
                 style::apply(ui.ctx(), self.settings.theme);
             }
@@ -695,10 +698,17 @@ impl App {
                 }
                 None => {
                     #[cfg(target_os = "macos")]
-                    if kit::button_ex(ui, kit::Kind::Secondary, None, t("Install ternarycode Command…"), true).clicked() {
-                        match crate::cli::install_with_admin() {
-                            Ok(path) => self.toast_ok(tf("Installed: {}", &[&path.display().to_string()])),
-                            Err(e) => self.toast_err(e),
+                    {
+                        let label = if self.cli_installing { t("Installing…") } else { t("Install ternarycode Command…") };
+                        if kit::button_ex(ui, kit::Kind::Secondary, None, label, !self.cli_installing).clicked() {
+                            self.cli_installing = true;
+                            let tx = self.app_tx.clone();
+                            let ctx = ui.ctx().clone();
+                            self.rt.spawn_blocking(move || {
+                                let res = crate::cli::install_with_admin();
+                                let _ = tx.send(crate::app::AppMsg::CliInstalled(res));
+                                ctx.request_repaint();
+                            });
                         }
                     }
                     #[cfg(not(target_os = "macos"))]
@@ -803,9 +813,16 @@ impl App {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             let mut c = Card { ui, search: search.clone(), first: true, row_idx: 0 };
                             c.row(t("Font"), "", |ui| {
-                                let fonts: Vec<&'static str> = tc_term::fonts::PRESETS.iter().filter(|f| tc_term::fonts::is_available(f)).map(|f| f.name).collect();
+                                static AVAIL_FONTS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+                                let fonts = AVAIL_FONTS.get_or_init(|| {
+                                    tc_term::fonts::PRESETS
+                                        .iter()
+                                        .filter(|f| tc_term::fonts::is_available(f))
+                                        .map(|f| f.name)
+                                        .collect()
+                                });
                                 let current = tc_term::fonts::effective_choice(&tc_term::prefs::FontChoice { name: self.settings.font_name.clone(), path: self.settings.font_path.clone(), index: 0 }).name;
-                                if let Some(i) = kit::select(ui, "font", &current, &fonts, 180.0) {
+                                if let Some(i) = kit::select(ui, "font", &current, fonts, 180.0) {
                                     self.settings.font_name = fonts[i].to_string();
                                     self.settings.font_path = None;
                                 }
@@ -1183,6 +1200,25 @@ impl App {
     /// Whether `agent` gets the browser tools, and how that reads (Settings → Agents).
     fn browser_tools_status(&self, agent: AgentKind) -> (bool, &'static str) {
         let mode = self.settings.integration(agent);
+        let rev = self.installed_rev.get();
+        let mode_id = match mode {
+            Integration::PerLaunch => 0u8,
+            Integration::Installed => 1u8,
+            Integration::Off => 2u8,
+        };
+        type BrowserToolsCache = std::collections::HashMap<(AgentKind, u8, u64), (std::time::Instant, (bool, &'static str))>;
+        thread_local! {
+            static CACHE: std::cell::RefCell<BrowserToolsCache> =
+                std::cell::RefCell::new(std::collections::HashMap::new());
+        }
+        let key = (agent, mode_id, rev);
+        if let Some(hit) = CACHE.with_borrow(|c| {
+            c.get(&key)
+                .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(5))
+                .map(|(_, v)| *v)
+        }) {
+            return hit;
+        }
         let installed = self.installed(agent);
         let has_server = |rec: &Option<InstallRecord>| {
             rec.as_ref().is_some_and(|r| {
@@ -1201,7 +1237,7 @@ impl App {
                 })
             })
         };
-        match (agent, mode) {
+        let res = match (agent, mode) {
             (AgentKind::Claude | AgentKind::Codex, Integration::PerLaunch) => (true, t("Added to each run")),
             (AgentKind::Claude, Integration::Installed) => (true, t("Added to each run")),
             (AgentKind::Claude, _) => (false, t("Hooks off")),
@@ -1210,7 +1246,14 @@ impl App {
             (_, Integration::Installed) if has_server(&installed) => (true, t("Browser tools installed")),
             (_, Integration::Installed) => (false, t("Installed before the browser tools: install again")),
             _ => (false, t("Hooks not installed")),
-        }
+        };
+        CACHE.with_borrow_mut(|c| {
+            if c.len() > 32 {
+                c.clear();
+            }
+            c.insert(key, (std::time::Instant::now(), res));
+        });
+        res
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1241,10 +1284,26 @@ impl App {
         });
 
         let path = self.lsp.path_env.clone().or_else(|| std::env::var_os("PATH")).unwrap_or_default();
+        let lsp_cache_id = egui::Id::new("settings-lsp-found");
+        let found_list: Vec<bool> = match ui.data(|d| {
+            d.get_temp::<(std::time::Instant, std::ffi::OsString, Vec<bool>)>(lsp_cache_id)
+                .filter(|(at, p, list)| at.elapsed() < std::time::Duration::from_secs(5) && *p == path && list.len() == tc_lsp::servers::SERVERS.len())
+                .map(|(_, _, list)| list)
+        }) {
+            Some(list) => list,
+            None => {
+                let list: Vec<bool> = tc_lsp::servers::SERVERS
+                    .iter()
+                    .map(|spec| tc_lsp::servers::resolve(spec.program, &path).is_some())
+                    .collect();
+                ui.data_mut(|d| d.insert_temp(lsp_cache_id, (std::time::Instant::now(), path, list.clone())));
+                list
+            }
+        };
         let servers: Vec<(&'static tc_lsp::servers::Spec, bool, Option<bool>)> = tc_lsp::servers::SERVERS
             .iter()
-            .map(|spec| {
-                let found = tc_lsp::servers::resolve(spec.program, &path).is_some();
+            .zip(found_list)
+            .map(|(spec, found)| {
                 let running = self.lsp.servers.values().find(|s| s.spec.name == spec.name).map(|s| s.state == crate::lsp::ServerState::Ready);
                 (spec, found, running)
             })
@@ -1926,13 +1985,21 @@ fn note_lines(notes: &str) -> Vec<(String, String)> {
             continue;
         };
         let mut s = item.replace("**", "").replace('`', "");
-        // [text](url) → text.
-        while let (Some(a), Some(b)) = (s.find('['), s.find("](")) {
-            let Some(c) = s[b..].find(')') else { break };
-            if b < a {
-                break;
+        // [text](url) → text (search backward from `](` for its matching `[` so earlier `[tag]` prefixes are kept).
+        let mut cursor = 0;
+        while let Some(rel_b) = s[cursor..].find("](") {
+            let b = cursor + rel_b;
+            let Some(rel_c) = s[b + 2..].find(')') else { break };
+            let c = b + 2 + rel_c;
+            if let Some(a) = s[..b].rfind('[')
+                && !s[a + 1..b].contains(']')
+            {
+                let text = s[a + 1..b].to_string();
+                s.replace_range(a..=c, &text);
+                cursor = a + text.len();
+            } else {
+                cursor = b + 2;
             }
-            s = format!("{}{}{}", &s[..a], &s[a + 1..b], &s[b + c + 1..]);
         }
         out.push((tag.clone(), s));
     }
@@ -2241,5 +2308,19 @@ pub fn paint_logo(painter: &egui::Painter, r: Rect, _p: &style::Palette) {
     }
     for (x, y) in [(312.0, 312.0), (512.0, 512.0), (712.0, 512.0), (312.0, 712.0), (712.0, 712.0)] {
         painter.circle_filled(at(x, y), 30.0 * s, cream.gamma_multiply(0.32));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::note_lines;
+
+    #[test]
+    fn note_lines_strips_markdown_links_without_eating_prefix_brackets() {
+        let md = "## Fixed\n- [UI] Fixed [bug #1](https://example.com/1) and [docs](https://example.com/2)\n- Plain [tag] text\n";
+        let rows = note_lines(md);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], ("FIXED".into(), "[UI] Fixed bug #1 and docs".into()));
+        assert_eq!(rows[1], ("FIXED".into(), "Plain [tag] text".into()));
     }
 }

@@ -118,14 +118,18 @@ impl App {
             let mut x = foot.left() + g.size().x;
             painter.galley(pos2(foot.left(), cy - g.size().y / 2.0), g, p.text_faint);
             // How many of them an agent changed (the one that changed most of them).
-            let touched: Vec<tc_core::agent::AgentKind> = self
-                .agent_touched
-                .get(&pid)
-                .map(|t| t.iter().filter(|(path, _)| git.as_ref().is_some_and(|g| g.changes.contains_key(*path))).map(|(_, k)| *k).collect())
-                .unwrap_or_default();
-            let by = touched.iter().copied().max_by_key(|k| touched.iter().filter(|x| *x == k).count());
-            if let Some(k) = by {
-                let n = touched.iter().filter(|x| **x == k).count();
+            let mut counts = [0usize; tc_core::agent::AgentKind::ALL.len()];
+            if let (Some(t), Some(g)) = (self.agent_touched.get(&pid), git.as_ref()) {
+                for (path, k) in t {
+                    if g.changes.contains_key(path)
+                        && let Some(idx) = tc_core::agent::AgentKind::ALL.iter().position(|a| a == k)
+                    {
+                        counts[idx] += 1;
+                    }
+                }
+            }
+            if let Some((idx, &n)) = counts.iter().enumerate().max_by_key(|(_, c)| **c).filter(|(_, c)| **c > 0) {
+                let k = tc_core::agent::AgentKind::ALL[idx];
                 let name = k.label().split(' ').next().unwrap_or(k.label());
                 let tg = painter.layout_no_wrap(crate::i18n::tf("{} by {}", &[&n.to_string(), name]), mono, p.text_faint);
                 let logo = super::agent_logo::has(k);
@@ -342,7 +346,6 @@ impl App {
             .filter(|e| e.visible)
             .and_then(|e| e.file())
             .map(|f| f.path.clone());
-        let touched = self.agent_touched.get(&pid).cloned().unwrap_or_default();
         let Some(explorer) = self.explorer_mut(pid) else { return };
         let count = explorer.rows().len();
         let multi_set = explorer.selected_many.clone();
@@ -524,7 +527,7 @@ impl App {
                                     right -= 6.0;
                                     // Changed by an agent while it worked: its logo (only when room allows).
                                     if right - 17.0 > x + 24.0
-                                        && let Some(k) = touched.get(&entry.path).copied().filter(|k| super::agent_logo::has(*k))
+                                        && let Some(k) = self.agent_touched.get(&pid).and_then(|t| t.get(&entry.path).copied()).filter(|k| super::agent_logo::has(*k))
                                     {
                                         super::agent_logo::paint(&painter, Rect::from_min_size(pos2(right - 11.0, rect.center().y - 5.5), vec2(11.0, 11.0)), k, p.text, false);
                                         right -= 11.0 + 6.0;
@@ -601,7 +604,7 @@ impl App {
                 r.context_menu(|ui| {
                     kit::menu_body(ui);
                     new_items_menu(ui, &root, &mut menu_actions);
-                    let has_clip_files = !crate::platform::clipboard_files().is_empty();
+                    let has_clip_files = crate::platform::has_clipboard_files_cached();
                     if ui
                         .add_enabled_ui(has_clip_files, |ui| {
                             kit::menu_item(ui, Some(icons::CLIPBOARD_TEXT), t("Paste"), kit::keys(&Action::Paste), false)
@@ -864,7 +867,7 @@ fn tree_menu(ui: &mut Ui, entry: &Entry, root: &Path, out: &mut Vec<Action>) {
     item_keys(ui, Some(icons::TERMINAL), t("Insert Path in Terminal"), None, Action::InsertPath(entry.path.clone()), false);
     kit::menu_sep(ui);
     item_keys(ui, Some(icons::COPY), t("Copy"), kit::keys(&Action::Copy), Action::CopyFiles(vec![entry.path.clone()]), false);
-    let has_clip_files = !crate::platform::clipboard_files().is_empty();
+    let has_clip_files = crate::platform::has_clipboard_files_cached();
     ui.add_enabled_ui(has_clip_files, |ui| {
         item_keys(ui, Some(icons::CLIPBOARD_TEXT), t("Paste"), kit::keys(&Action::Paste), Action::PasteFilesInto(dir), false);
     });

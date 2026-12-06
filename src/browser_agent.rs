@@ -1342,7 +1342,10 @@ impl App {
                                 return None;
                             };
                             let done = self.browser_done.clone();
-                            done.lock().insert(seq, None);
+                            let uses_done = matches!(op, Op::Act(..) | Op::Aim(..) | Op::Eval(_) | Op::Read | Op::Shot);
+                            if uses_done {
+                                done.lock().insert(seq, None);
+                            }
                             let page = move |r: Result<String, String>| {
                                 if let Some(slot) = done.lock().get_mut(&seq) {
                                     *slot = Some(r);

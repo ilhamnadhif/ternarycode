@@ -1,9 +1,12 @@
 //! Searching a terminal's screen and scrollback (FR-T6): plain text, case-insensitive unless the
 //! query has capitals, from the bottom up as terminals usually do.
 
+use std::collections::HashSet;
+
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Direction, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::Term;
 use alacritty_terminal::term::search::{Match, RegexSearch};
 
@@ -78,10 +81,12 @@ pub fn find_all(shared: &TermShared, query: &str, limit: usize) -> Vec<(Match, S
         return out;
     };
     let term = shared.term.lock();
+    let mut seen: HashSet<(i32, usize, i32, usize)> = HashSet::new();
     let mut from: Option<Match> = None;
     while out.len() < limit {
         let Some(m) = next(&term, &mut regex, from.as_ref(), true) else { break };
-        if out.iter().any(|(x, _)| x == &m) {
+        let key = (m.start().line.0, m.start().column.0, m.end().line.0, m.end().column.0);
+        if !seen.insert(key) {
             break; // wrapped around
         }
         let text = line_text(&term, m.start().line.0);
@@ -93,11 +98,31 @@ pub fn find_all(shared: &TermShared, query: &str, limit: usize) -> Vec<(Match, S
 
 fn line_text(term: &Term<Listener>, line: i32) -> String {
     let row = &term.grid()[alacritty_terminal::index::Line(line)];
-    (0..term.columns())
-        .map(|c| row[Column(c)].c)
-        .collect::<String>()
-        .trim()
-        .to_string()
+    let cols = term.columns();
+    let mut start = 0;
+    while start < cols {
+        let cell = &row[Column(start)];
+        if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) && !cell.c.is_whitespace() {
+            break;
+        }
+        start += 1;
+    }
+    let mut end = cols;
+    while end > start {
+        let cell = &row[Column(end - 1)];
+        if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) && !cell.c.is_whitespace() {
+            break;
+        }
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end.saturating_sub(start));
+    for c in start..end {
+        let cell = &row[Column(c)];
+        if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            out.push(cell.c);
+        }
+    }
+    out
 }
 
 /// Selects the match and scrolls it into view.
@@ -111,6 +136,7 @@ pub fn reveal(shared: &TermShared, m: &Match) {
     sel.update(*m.end(), Side::Right);
     term.selection = Some(sel);
     term.scroll_to_point(*m.start());
+    shared.bump_revision();
 }
 
 #[cfg(test)]

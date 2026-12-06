@@ -348,13 +348,17 @@ impl App {
 
                     egui::Frame::NONE
                         .inner_margin(Margin {
-                            left: pad_x.round() as i8,
-                            right: pad_x.round() as i8,
+                            left: 0,
+                            right: 0,
                             top: 28,
                             bottom: 24,
                         })
                         .show(ui, |ui| {
-                            ui.set_width(w);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.add_space(pad_x);
+                                ui.vertical(|ui| {
+                                    ui.set_width(w);
                             // Hero card.
                             let hero = egui::Frame::NONE
                                 .fill(p.surface)
@@ -446,6 +450,8 @@ impl App {
                             if let Some(ix) = draw_templates_grid(ui, w, &p, dark) {
                                 use_tpl = Some(ix);
                             }
+                                });
+                            });
                         });
                 });
         });
@@ -806,11 +812,10 @@ impl App {
             return;
         }
 
-        let Some(auto) = self
+        let Some(sel_ix) = self
             .automation_sel
             .as_ref()
-            .and_then(|id| self.automations.iter().find(|a| &a.id == id))
-            .cloned()
+            .and_then(|id| self.automations.iter().position(|a| &a.id == id))
         else {
             kit::empty_state_at(
                 ui,
@@ -823,13 +828,15 @@ impl App {
             return;
         };
 
-        let is_running = self.active_automation_runs.contains_key(&auto.id);
+        let auto = &self.automations[sel_ix];
+        let auto_id = auto.id.clone();
+        let is_running = self.active_automation_runs.contains_key(&auto_id);
         let status = auto.status(is_running);
         let now = now_epoch_secs();
 
         let confirm_del_id = egui::Id::new("auto-confirm-delete");
         let mut confirm_del: Option<String> = ui.data(|d| d.get_temp(confirm_del_id));
-        if confirm_del.as_deref() != Some(auto.id.as_str()) {
+        if confirm_del.as_deref() != Some(auto_id.as_str()) {
             confirm_del = None;
         }
 
@@ -841,6 +848,7 @@ impl App {
         let mut act_review_run: Option<String> = None;
         let mut act_open_run: Option<String> = None;
         let mut act_mark_reviewed: Option<String> = None;
+        let mut toast_msg: Option<&'static str> = None;
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
             ui.set_clip_rect(rect.shrink(1.0).intersect(ui.clip_rect()));
@@ -1082,14 +1090,27 @@ impl App {
 
                         match self.automation_tab {
                             AutomationDetailTab::Runs => {
-                                let (rev, open, mark) = self.draw_runs_tab(ui, &auto, content_w);
+                                let (rev, open, mark, copied) = draw_runs_tab(
+                                    &self.panes,
+                                    &mut self.automation_run_ix,
+                                    ui,
+                                    auto,
+                                    content_w,
+                                );
                                 act_review_run = rev;
                                 act_open_run = open;
                                 act_mark_reviewed = mark;
+                                if copied {
+                                    toast_msg = Some("Copied run log.");
+                                }
                             }
                             AutomationDetailTab::Config => {
-                                if self.draw_config_tab(ui, &auto) {
+                                let (edit, copied) = draw_config_tab(ui, auto);
+                                if edit {
                                     act_edit = true;
+                                }
+                                if copied {
+                                    toast_msg = Some("Copied prompt.");
                                 }
                             }
                             AutomationDetailTab::Templates => {}
@@ -1110,49 +1131,68 @@ impl App {
         });
 
         // Dispatch mutations cleanly after UI closures.
+        if let Some(msg) = toast_msg {
+            self.toast_ok(t(msg).into());
+        }
         if act_run {
             self.automation_run_ix = 0;
-            self.start_automation_run(&auto.id, RunTrigger::Manual);
+            self.start_automation_run(&auto_id, RunTrigger::Manual);
         }
         if act_stop {
-            self.stop_automation_run(&auto.id);
+            self.stop_automation_run(&auto_id);
         }
         if act_toggle {
-            self.toggle_automation_enabled(&auto.id);
+            self.toggle_automation_enabled(&auto_id);
         }
         if act_edit {
             self.automation_modal_err = None;
             self.automation_modal_seq = self.automation_modal_seq.wrapping_add(1);
-            self.automation_draft = Some(AutomationDraft::from_automation(&auto));
+            if let Some(auto) = self.automations.iter().find(|a| a.id == auto_id) {
+                self.automation_draft = Some(AutomationDraft::from_automation(auto));
+            }
         }
         if act_delete {
-            self.delete_automation(&auto.id);
+            self.delete_automation(&auto_id);
         }
         if let Some(run_id) = act_review_run {
             let ctx = ui.ctx().clone();
-            self.open_automation_run_workspace(&ctx, &auto.id, &run_id, true);
+            self.open_automation_run_workspace(&ctx, &auto_id, &run_id, true);
         }
         if let Some(run_id) = act_open_run {
             let ctx = ui.ctx().clone();
-            self.open_automation_run_workspace(&ctx, &auto.id, &run_id, false);
+            self.open_automation_run_workspace(&ctx, &auto_id, &run_id, false);
         }
         if let Some(run_id) = act_mark_reviewed {
-            self.mark_automation_run_reviewed(&auto.id, &run_id);
+            self.mark_automation_run_reviewed(&auto_id, &run_id);
         }
     }
+}
 
-    /// Runs & live session tab: run timeline + selected run inspector + live log output.
-    fn draw_runs_tab(
-        &mut self,
-        ui: &mut Ui,
-        auto: &Automation,
-        content_w: f32,
-    ) -> (Option<String>, Option<String>, Option<String>) {
+/// Zero-allocation ASCII case-insensitive substring check for automation log highlighting.
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let b = haystack.as_bytes();
+    b.len() >= needle_lower.len()
+        && b.windows(needle_lower.len())
+            .any(|w| w.iter().zip(needle_lower).all(|(x, y)| x.to_ascii_lowercase() == *y))
+}
+
+/// Runs & live session tab: run timeline + selected run inspector + live log output.
+fn draw_runs_tab(
+    panes: &std::collections::HashMap<tc_core::PaneId, crate::pane::Pane>,
+    run_ix: &mut usize,
+    ui: &mut Ui,
+    auto: &Automation,
+    content_w: f32,
+) -> (Option<String>, Option<String>, Option<String>, bool) {
         let p = style::pal(ui);
         let dark = ui.visuals().dark_mode;
         let mut act_review = None;
         let mut act_open = None;
         let mut act_mark = None;
+        let mut copied_log = false;
 
         if auto.runs.is_empty() {
             let (box_r, _) = ui.allocate_exact_size(vec2(content_w, 190.0), Sense::hover());
@@ -1171,13 +1211,13 @@ impl App {
                 t("Click Run now (or press R) to test this automation right away, or wait for its next scheduled trigger."),
                 None,
             );
-            return (None, None, None);
+            return (None, None, None, false);
         }
 
-        if self.automation_run_ix >= auto.runs.len() {
-            self.automation_run_ix = 0;
+        if *run_ix >= auto.runs.len() {
+            *run_ix = 0;
         }
-        let sel_run = &auto.runs[self.automation_run_ix];
+        let sel_run = &auto.runs[*run_ix];
 
         // Run timeline horizontal/vertical list (compact rows, max 6 visible with scroll).
         ui.horizontal(|ui| {
@@ -1209,7 +1249,7 @@ impl App {
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         for (ix, run) in auto.runs.iter().enumerate() {
-                            let selected = ix == self.automation_run_ix;
+                            let selected = ix == *run_ix;
                             let (rr, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
                             #[cfg(debug_assertions)]
                             crate::devtest::record(format!("auto-run-item:{ix}"), rr);
@@ -1277,7 +1317,7 @@ impl App {
                             rp.galley(pos2(x, rr.center().y - sg.size().y / 2.0), sg, p.text_muted);
 
                             if resp.clicked() {
-                                self.automation_run_ix = ix;
+                                *run_ix = ix;
                             }
                         }
                     });
@@ -1321,14 +1361,18 @@ impl App {
                     if !sel_run.account_used.is_empty() {
                         paint_mono_chip(ui, icons::USER_CIRCLE, &sel_run.account_used, p.text_muted, p.hover, &p);
                     }
-                    let has_live_tab = sel_run.live_pane.is_some_and(|pid| self.panes.contains_key(&pid));
+                    let has_live_tab = sel_run.live_pane.is_some_and(|pid| panes.contains_key(&pid));
                     if has_live_tab {
                         paint_mono_chip(ui, icons::TERMINAL, t("Live tab"), p.info, style::tint(p.info, dark), &p);
                     }
                     if auto.agent != AgentKind::Custom
                         && let Some(sid) = &sel_run.session_id
                     {
-                        let short = if sid.len() > 14 { format!("{}…", &sid[..14]) } else { sid.clone() };
+                        let short = if sid.chars().count() > 14 {
+                            format!("{}…", sid.chars().take(14).collect::<String>())
+                        } else {
+                            sid.clone()
+                        };
                         paint_mono_chip(ui, icons::SPARKLE, &short, p.text_faint, p.hover, &p);
                     }
                 });
@@ -1378,7 +1422,7 @@ impl App {
                             act_review = Some(sel_run.id.clone());
                         }
                     }
-                    let has_live_tab = sel_run.live_pane.is_some_and(|pid| self.panes.contains_key(&pid));
+                    let has_live_tab = sel_run.live_pane.is_some_and(|pid| panes.contains_key(&pid));
                     let open_kind = if sel_run.files_changed > 0 || sel_run.worktree_branch.is_some() {
                         kit::Kind::Secondary
                     } else {
@@ -1430,7 +1474,7 @@ impl App {
                         let copy_b = kit::button_ex(ui, kit::Kind::Ghost, Some(icons::COPY), t("Copy log"), false);
                         if copy_b.clicked() {
                             ui.ctx().copy_text(sel_run.log_lines.join("\n"));
-                            self.toast_ok(t("Copied run log.").into());
+                            copied_log = true;
                         }
                     }
                 });
@@ -1487,9 +1531,7 @@ impl App {
                                 for line in &sel_run.log_lines {
                                     let col = if line.starts_with('[') && line.contains(']') {
                                         p.info
-                                    } else if line.to_ascii_lowercase().contains("error")
-                                        || line.to_ascii_lowercase().contains("failed")
-                                    {
+                                    } else if contains_ascii_ci(line, b"error") || contains_ascii_ci(line, b"failed") {
                                         p.err
                                     } else {
                                         p.text_muted
@@ -1507,13 +1549,14 @@ impl App {
                 let _ = log_resp;
             });
 
-        (act_review, act_open, act_mark)
+        (act_review, act_open, act_mark, copied_log)
     }
 
-    /// Configuration & prompt tab (read-only overview + Edit CTA).
-    fn draw_config_tab(&mut self, ui: &mut Ui, auto: &Automation) -> bool {
+/// Configuration & prompt tab (read-only overview + Edit CTA).
+fn draw_config_tab(ui: &mut Ui, auto: &Automation) -> (bool, bool) {
         let p = style::pal(ui);
         let mut edit_clicked = false;
+        let mut copied_prompt = false;
 
         // Prompt card.
         egui::Frame::NONE
@@ -1548,7 +1591,7 @@ impl App {
                         }
                         if kit::button_ex(ui, kit::Kind::Ghost, Some(icons::COPY), t("Copy"), true).clicked() {
                             ui.ctx().copy_text(auto.prompt.clone());
-                            self.toast_ok(t("Copied prompt.").into());
+                            copied_prompt = true;
                         }
                     });
                 });
@@ -1649,9 +1692,10 @@ impl App {
                 }
             });
 
-        edit_clicked
-    }
+        (edit_clicked, copied_prompt)
+}
 
+impl App {
     fn automations_footer_hints(&self, ui: &mut Ui, foot: Rect) {
         let p = style::pal(ui);
         let hints = [

@@ -36,7 +36,7 @@ mod linux {
     use gtk::prelude::*;
     use serde_json::{Value, json};
     use webkit2gtk::{
-        FileChooserRequestExt, ScriptDialog, ScriptDialogType, SnapshotOptions, SnapshotRegion,
+        FileChooserRequestExt, PrintOperationExt, ScriptDialog, ScriptDialogType, SnapshotOptions, SnapshotRegion,
         UserContentInjectedFrames, UserContentManager, UserContentManagerExt, UserScript,
         UserScriptInjectionTime, WebContextExt, WebViewExt, WebsiteDataManagerExtManual,
         WebsiteDataTypes, WindowPropertiesExt,
@@ -69,6 +69,8 @@ mod linux {
         view: webkit2gtk::WebView,
         window: gtk::Window,
         opener: u64,
+        /// The opener's browser profile data folder (shared via `related_view`).
+        data: String,
         /// Files an agent gave the next file chooser in this pop-up.
         upload: Option<Vec<String>>,
     }
@@ -86,7 +88,7 @@ mod linux {
         static PAGES: RefCell<HashMap<u64, Page>> = RefCell::new(HashMap::new());
         static POPUPS: RefCell<HashMap<u64, Popup>> = RefCell::new(HashMap::new());
         static ACTING: RefCell<Option<Acting>> = const { RefCell::new(None) };
-        static DIALOGS: RefCell<HashMap<u64, ScriptDialog>> = RefCell::new(HashMap::new());
+        static DIALOGS: RefCell<HashMap<u64, (u64, ScriptDialog)>> = RefCell::new(HashMap::new());
         /// A WebKit context per browser profile, by its data folder: its own cookies, storage
         /// and network process. With GTK's own context of it (its data manager clears it).
         static CONTEXTS: RefCell<HashMap<String, (wry::WebContext, Option<webkit2gtk::WebContext>)>> = RefCell::new(HashMap::new());
@@ -140,12 +142,25 @@ mod linux {
                 gtk::main_quit();
                 return glib::ControlFlow::Break;
             }
+            const MAX_PENDING: usize = 16 * 1024 * 1024;
+            if pending.len().saturating_add(n) > MAX_PENDING {
+                pending.clear();
+                return glib::ControlFlow::Continue;
+            }
             pending.extend_from_slice(&buf[..n]);
-            while let Some(i) = pending.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = pending.drain(..=i).collect();
-                if let Ok(cmd) = serde_json::from_slice::<Value>(&line) {
+            let mut start = 0usize;
+            while let Some(rel) = pending[start..].iter().position(|b| *b == b'\n') {
+                let end = start + rel;
+                if let Ok(cmd) = serde_json::from_slice::<Value>(&pending[start..end]) {
                     handle(&cmd);
                 }
+                start = end + 1;
+            }
+            if start > 0 {
+                pending.drain(..start);
+            }
+            if pending.is_empty() && pending.capacity() > 256 * 1024 {
+                pending.shrink_to(64 * 1024);
             }
             glib::ControlFlow::Continue
         });
@@ -248,10 +263,22 @@ mod linux {
                 with(id, |p| p.web.open_devtools());
             }
             "print" => {
-                with(id, |p| p.web.print());
+                if let Some(wv) = view_of(id) {
+                    glib::idle_add_local_once(move || {
+                        let print = webkit2gtk::PrintOperation::new(&wv);
+                        print.run_dialog(None::<&gtk::Window>);
+                    });
+                }
             }
             "close" => {
                 PAGES.with_borrow_mut(|p| p.remove(&id));
+                let stale: Vec<ScriptDialog> = DIALOGS.with_borrow_mut(|m| {
+                    let keys: Vec<u64> = m.iter().filter_map(|(&did, (pid, _))| (*pid == id).then_some(did)).collect();
+                    keys.into_iter().filter_map(|did| m.remove(&did).map(|(_, d)| d)).collect()
+                });
+                for d in stale {
+                    d.close();
+                }
             }
             "clear" => {
                 let data = s("data");
@@ -269,19 +296,25 @@ mod linux {
                 }
             }
             // A deleted browser profile: its context goes and its folder with it, once none of
-            // its pages is left.
+            // its pages or pop-ups is left.
             "forget" => {
                 let data = s("data");
-                let used = PAGES.with_borrow(|p| p.values().any(|p| p.data == data));
+                let used = PAGES.with_borrow(|p| p.values().any(|p| p.data == data))
+                    || POPUPS.with_borrow(|p| p.values().any(|p| p.data == data));
                 if !used {
                     let gone = CONTEXTS.with_borrow_mut(|c| c.remove(&data));
                     if let Some((_, Some(ctx))) = &gone
                         && let Some(wdm) = ctx.website_data_manager()
                     {
-                        wdm.clear(WebsiteDataTypes::ALL, glib::TimeSpan::from_seconds(0), None::<&gtk::gio::Cancellable>, |_| {});
+                        let dir = data.clone();
+                        wdm.clear(WebsiteDataTypes::ALL, glib::TimeSpan::from_seconds(0), None::<&gtk::gio::Cancellable>, move |_| {
+                            let _ = std::fs::remove_dir_all(&dir);
+                        });
+                        drop(gone);
+                    } else {
+                        drop(gone);
+                        let _ = std::fs::remove_dir_all(&data);
                     }
-                    drop(gone);
-                    let _ = std::fs::remove_dir_all(&data);
                 }
             }
             "dialog" => answer(c["did"].as_u64().unwrap_or(0), c["accept"].as_bool().unwrap_or(false), &s("text")),
@@ -303,7 +336,7 @@ mod linux {
                         "move" => input::moved(&wv, f("x"), f("y"), false),
                         "click" => {
                             take_keyboard(&wv);
-                            input::click(&wv, f("x"), f("y"), c["count"].as_i64().unwrap_or(1).max(1) as i32);
+                            input::click(&wv, f("x"), f("y"), c["count"].as_i64().unwrap_or(1).clamp(1, 3) as i32);
                         }
                         "drag" => input::drag(&wv, (f("x"), f("y")), (f("x2"), f("y2"))),
                         _ => {}
@@ -455,7 +488,7 @@ mod linux {
             };
             let message = d.message().map(|m| m.to_string()).unwrap_or_default();
             let text = if kind == "prompt" { d.prompt_get_default_text().map(|m| m.to_string()).unwrap_or_default() } else { String::new() };
-            DIALOGS.with_borrow_mut(|m| m.insert(did, d.clone()));
+            DIALOGS.with_borrow_mut(|m| m.insert(did, (id, d.clone())));
             ev(id, "dialog", json!({ "did": did, "kind": kind, "message": message, "text": text, "before_unload": d.dialog_type() == ScriptDialogType::BeforeUnloadConfirm }));
             true
         });
@@ -471,7 +504,7 @@ mod linux {
     }
 
     fn answer(did: u64, accept: bool, text: &str) {
-        let Some(d) = DIALOGS.with_borrow_mut(|m| m.remove(&did)) else { return };
+        let Some((_, d)) = DIALOGS.with_borrow_mut(|m| m.remove(&did)) else { return };
         match d.dialog_type() {
             ScriptDialogType::Confirm | ScriptDialogType::BeforeUnloadConfirm => d.confirm_set_confirmed(accept),
             ScriptDialogType::Prompt if accept => d.prompt_set_text(text),
@@ -604,7 +637,7 @@ mod linux {
         let Some(rest) = after.strip_prefix("//") else { return false };
         let host = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
         let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
-        let host = if let Some(v6) = host.strip_prefix('[') { format!("[{}]", v6.split(']').next().unwrap_or("")) } else { host.split(':').next().unwrap_or("").to_ascii_lowercase() };
+        let host = if let Some(v6) = host.strip_prefix('[') { format!("[{}]", v6.split(']').next().unwrap_or("").to_ascii_lowercase()) } else { host.split(':').next().unwrap_or("").to_ascii_lowercase() };
         if host.is_empty() {
             return false;
         }
@@ -670,8 +703,12 @@ mod linux {
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
         window.set_title(&url);
         window.add(&popup);
+        let opener_data = PAGES
+            .with_borrow(|p| p.get(&id).map(|p| p.data.clone()))
+            .or_else(|| POPUPS.with_borrow(|p| p.get(&id).map(|p| p.data.clone())))
+            .unwrap_or_default();
         let shown = Rc::new(std::cell::Cell::new(false));
-        let (w, s, u) = (window.clone(), shown.clone(), url.clone());
+        let (w, s, u, data) = (window.clone(), shown.clone(), url.clone(), opener_data);
         popup.connect_ready_to_show(move |pv| {
             // A window opened with a size (`window.open(url, name, "width=480,height=560")`) is a
             // pop-up; a link to a new window comes with WebKit's 100×100 (or none).
@@ -684,7 +721,7 @@ mod linux {
                     w.set_focus_on_map(agent.is_none());
                     w.show_all();
                     s.set(true);
-                    POPUPS.with_borrow_mut(|p| p.insert(pid, Popup { view: pv.clone(), window: w.clone(), opener: id, upload: None }));
+                    POPUPS.with_borrow_mut(|p| p.insert(pid, Popup { view: pv.clone(), window: w.clone(), opener: id, data: data.clone(), upload: None }));
                     ev(id, "popup", json!({ "pid": pid, "url": u }));
                 }
                 None if !u.is_empty() && u != "about:blank" => {
@@ -700,7 +737,7 @@ mod linux {
                     w.set_focus_on_map(agent.is_none());
                     w.show_all();
                     s.set(true);
-                    POPUPS.with_borrow_mut(|p| p.insert(pid, Popup { view: pv.clone(), window: w.clone(), opener: id, upload: None }));
+                    POPUPS.with_borrow_mut(|p| p.insert(pid, Popup { view: pv.clone(), window: w.clone(), opener: id, data: data.clone(), upload: None }));
                     ev(id, "popup", json!({ "pid": pid, "url": u }));
                 }
             }
@@ -805,6 +842,8 @@ mod linux {
                 button(wv, gdk::EventType::ButtonPress, x, y, n);
                 if n == 2 {
                     button(wv, gdk::EventType::DoubleButtonPress, x, y, n);
+                } else if n == 3 {
+                    button(wv, gdk::EventType::TripleButtonPress, x, y, n);
                 }
                 button(wv, gdk::EventType::ButtonRelease, x, y, n);
             }

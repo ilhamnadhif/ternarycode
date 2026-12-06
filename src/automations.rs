@@ -288,7 +288,13 @@ impl CronExpr {
             if let Some(naive) = date.and_hms_opt(hour, m, 0) {
                 let ts = match Local.from_local_datetime(&naive) {
                     LocalResult::Single(dt) => Some(dt.timestamp()),
-                    LocalResult::Ambiguous(a, _) => Some(a.timestamp()),
+                    LocalResult::Ambiguous(a, b) => {
+                        if a.timestamp() > after_epoch {
+                            Some(a.timestamp())
+                        } else {
+                            Some(b.timestamp())
+                        }
+                    }
                     // The clock skips this time (daylight saving starts): run when it resumes,
                     // as cron does, instead of skipping the day.
                     LocalResult::None => Local
@@ -1072,7 +1078,7 @@ fn extract_nl_interval(lower: &str) -> Option<u32> {
                 return Some(60);
             }
             if let Some(v) = next.strip_suffix('h').and_then(|s| s.parse::<u32>().ok()).filter(|v| *v > 0) {
-                return Some(v * 60);
+                return Some(v.saturating_mul(60));
             }
             if let Some(v) = next.strip_suffix('m').and_then(|s| s.parse::<u32>().ok()).filter(|v| *v > 0) {
                 return Some(v);
@@ -1082,7 +1088,7 @@ fn extract_nl_interval(lower: &str) -> Option<u32> {
                 && let Some(unit) = words.get(i + 2)
             {
                 if unit.starts_with("hour") || unit.starts_with("jam") {
-                    return Some(v * 60);
+                    return Some(v.saturating_mul(60));
                 }
                 if unit.starts_with("min") || unit.starts_with("menit") {
                     return Some(v);
@@ -1289,7 +1295,7 @@ impl ActiveAutomationRun {
     pub fn cancel_now(&self) {
         self.cancel.store(true, Ordering::SeqCst);
         if let Some(pid) = *self.child_pid.lock().unwrap_or_else(|p| p.into_inner()) {
-            kill_pid(pid);
+            kill_pid(pid, false);
         }
     }
 }
@@ -1301,6 +1307,11 @@ pub enum AutomationMsg {
         auto_id: String,
         run_id: String,
         line: String,
+    },
+    Logs {
+        auto_id: String,
+        run_id: String,
+        lines: Vec<String>,
     },
     WorktreeReady {
         auto_id: String,
@@ -1409,31 +1420,73 @@ struct RunSpec {
     child_pid: Arc<Mutex<Option<u32>>>,
 }
 
-fn kill_pid(pid: u32) {
+fn kill_pid(pid: u32, force: bool) {
     #[cfg(unix)]
     {
-        // SAFETY: sending signals to the spawned child process group / pid.
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGTERM);
-            libc::kill(pid as i32, libc::SIGTERM);
+        if pid <= 1 || pid > i32::MAX as u32 {
+            return;
         }
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(400));
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-                libc::kill(pid as i32, libc::SIGKILL);
-            }
-        });
+        let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+        // SAFETY: sending signals to a validated spawned child process group / pid.
+        unsafe {
+            libc::kill(-(pid as i32), sig);
+            libc::kill(pid as i32, sig);
+        }
     }
     #[cfg(windows)]
     {
-        let _ = crate::platform::command("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = force;
+        if pid == 0 {
+            return;
+        }
+        // Run `taskkill` off the calling thread so Stop / timeout never stalls the UI loop.
+        std::thread::spawn(move || {
+            let _ = crate::platform::command("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        });
     }
+}
+
+/// Waits for `child` while honoring `cancel`: registers `child.id()`, immediately kills if
+/// `cancel` raced `spawn()`, and on Unix escalates to `SIGKILL` after a 400 ms grace period
+/// **before** reaping `child` (preventing recycled-PID kills).
+fn wait_child_cancellable(
+    child: &mut std::process::Child,
+    cancel: &AtomicBool,
+    child_pid: &Mutex<Option<u32>>,
+) -> std::io::Result<std::process::ExitStatus> {
+    let pid = child.id();
+    *child_pid.lock().unwrap_or_else(|p| p.into_inner()) = Some(pid);
+    let mut term_sent_at: Option<Instant> = None;
+    let mut kill_sent = false;
+    let res = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {}
+            Err(e) => break Err(e),
+        }
+        if cancel.load(Ordering::SeqCst) {
+            match term_sent_at {
+                None => {
+                    kill_pid(pid, false);
+                    term_sent_at = Some(Instant::now());
+                }
+                Some(at) if !kill_sent && at.elapsed() >= Duration::from_millis(400) => {
+                    kill_pid(pid, true);
+                    let _ = child.kill();
+                    kill_sent = true;
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    *child_pid.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    res
 }
 
 /// The isolated worktree made for one run.
@@ -1449,6 +1502,7 @@ struct RunWorktree {
 /// with `-2`, `-3`… when that name is taken (a deleted automation's kept branch, another
 /// automation of the same name). Copies the project's setup files and runs its setup command
 /// (stoppable through `child_pid`). `Ok(None)`: the project is not a Git repository.
+#[allow(clippy::too_many_arguments)]
 fn provision_worktree(
     project_path: &Path,
     name: &str,
@@ -1456,6 +1510,7 @@ fn provision_worktree(
     prefix: &str,
     setup: &WorktreeSetup,
     path_env: Option<&std::ffi::OsString>,
+    cancel: &AtomicBool,
     child_pid: &Arc<Mutex<Option<u32>>>,
 ) -> Result<Option<RunWorktree>, String> {
     let Some(repo) = tc_git::repo_root(project_path) else { return Ok(None) };
@@ -1481,16 +1536,14 @@ fn provision_worktree(
             let _ = copy_worktree_path(&from, &dir.join(rel));
         }
     }
-    if !setup.run.trim().is_empty() {
+    if !setup.run.trim().is_empty() && !cancel.load(Ordering::SeqCst) {
         let mut sc = build_command(AgentKind::Custom, setup.run.trim(), SessionArg::Fresh, true, None, None, None);
         sc.current_dir(&dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         if let Some(p) = path_env {
             sc.env("PATH", p);
         }
         if let Ok(mut child) = sc.spawn() {
-            *child_pid.lock().unwrap_or_else(|p| p.into_inner()) = Some(child.id());
-            let _ = child.wait();
-            *child_pid.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            let _ = wait_child_cancellable(&mut child, cancel, child_pid);
         }
     }
     Ok(Some(RunWorktree { repo, dir, branch, base_commit }))
@@ -2032,6 +2085,7 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
             &spec.worktree_prefix,
             &spec.worktree_setup,
             spec.path_env.as_ref(),
+            &spec.cancel,
             &spec.child_pid,
         ) {
             Ok(Some(wt)) => {
@@ -2171,14 +2225,13 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
                 break;
             }
         };
-        *spec.child_pid.lock().unwrap_or_else(|p| p.into_inner()) = Some(child.id());
-
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let attempt_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let attempt_lines: Arc<Mutex<std::collections::VecDeque<String>>> =
+            Arc::new(Mutex::new(std::collections::VecDeque::new()));
 
         let spawn_reader = |stream: Box<dyn std::io::Read + Send>,
-                            lines_acc: Arc<Mutex<Vec<String>>>,
+                            lines_acc: Arc<Mutex<std::collections::VecDeque<String>>>,
                             tx_r: std::sync::mpsc::Sender<AppMsg>,
                             ctx_r: egui::Context,
                             auto_id: String,
@@ -2186,22 +2239,36 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
                             secrets: Vec<String>| {
             std::thread::spawn(move || {
                 let reader = BufReader::new(stream);
+                let mut batch: Vec<String> = Vec::with_capacity(32);
+                let mut last_flush = Instant::now();
+                let flush = |batch: &mut Vec<String>, last: &mut Instant| {
+                    if batch.is_empty() {
+                        return;
+                    }
+                    let lines = std::mem::take(batch);
+                    let _ = tx_r.send(AppMsg::Automation(AutomationMsg::Logs {
+                        auto_id: auto_id.clone(),
+                        run_id: run_id.clone(),
+                        lines,
+                    }));
+                    ctx_r.request_repaint_after(Duration::from_millis(60));
+                    *last = Instant::now();
+                };
                 for line in reader.lines().map_while(Result::ok) {
                     let clean = profiles::redact_secrets(&strip_ansi(&line), &secrets);
                     {
                         let mut acc = lines_acc.lock().unwrap_or_else(|p| p.into_inner());
                         if acc.len() >= MAX_LOG_LINES_PER_RUN {
-                            acc.remove(0);
+                            acc.pop_front();
                         }
-                        acc.push(clean.clone());
+                        acc.push_back(clean.clone());
                     }
-                    let _ = tx_r.send(AppMsg::Automation(AutomationMsg::Log {
-                        auto_id: auto_id.clone(),
-                        run_id: run_id.clone(),
-                        line: clean,
-                    }));
-                    ctx_r.request_repaint();
+                    batch.push(clean);
+                    if batch.len() >= 32 || last_flush.elapsed() >= Duration::from_millis(60) {
+                        flush(&mut batch, &mut last_flush);
+                    }
                 }
+                flush(&mut batch, &mut last_flush);
             })
         };
 
@@ -2228,15 +2295,14 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
             )
         });
 
-        let status = child.wait();
-        *spec.child_pid.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let status = wait_child_cancellable(&mut child, &spec.cancel, &spec.child_pid);
         if let Some(h) = h_out {
             let _ = h.join();
         }
         if let Some(h) = h_err {
             let _ = h.join();
         }
-        let lines_now = attempt_lines.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let lines_now: Vec<String> = attempt_lines.lock().unwrap_or_else(|p| p.into_inner()).iter().cloned().collect();
         collected_lines.extend(lines_now.iter().cloned());
 
         if spec.cancel.load(Ordering::SeqCst) {
@@ -2689,8 +2755,20 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(if has_live { 250 } else { 1000 }));
         }
 
-        // 2. Check scheduled triggers once per second.
+        // 2. Check scheduled triggers once per second. Even on early return, re-issue the
+        // wakeup timer so intermediate frames (mouse/terminal) never cancel a scheduled trigger.
         if self.automations_checked_at.is_some_and(|t| now_inst.duration_since(t) < Duration::from_secs(1)) {
+            let now_epoch = now_epoch_secs();
+            if let Some(secs) = self
+                .automations
+                .iter()
+                .filter(|a| a.enabled)
+                .filter_map(|a| a.next_run_at)
+                .map(|due| due.saturating_sub(now_epoch))
+                .min()
+            {
+                ctx.request_repaint_after(Duration::from_secs((secs.clamp(1, 30)) as u64));
+            }
             return;
         }
         self.automations_checked_at = Some(now_inst);
@@ -3130,7 +3208,7 @@ impl App {
                 work_dir: project_path.clone(),
                 started: Instant::now(),
                 timeout,
-                cancel,
+                cancel: cancel.clone(),
                 timed_out,
                 child_pid: child_pid.clone(),
                 queued: None,
@@ -3177,6 +3255,7 @@ impl App {
                     &worktree_prefix,
                     &worktree_setup,
                     path_env.as_ref(),
+                    &cancel,
                     &child_pid,
                 ) {
                     Ok(Some(wt)) => {
@@ -3366,6 +3445,7 @@ impl App {
             && let Ok(record) = tc_agent::integrate::sync_antigravity_plugin(&self.hook_bin, &hooks_path)
         {
             let _ = tc_core::persist::save_json(&Self::install_record_path(AgentKind::Antigravity), &record);
+            self.invalidate_installed_cache(Some(AgentKind::Antigravity));
             if !self.settings.integrations.contains_key(AgentKind::Antigravity.slug()) {
                 self.settings
                     .integrations
@@ -3859,6 +3939,25 @@ impl App {
                         r.log_lines.remove(0);
                     }
                     r.log_lines.push(line);
+                }
+            }
+            AutomationMsg::Logs { auto_id, run_id, lines } => {
+                if !lines.is_empty()
+                    && let Some(a) = self.automations.iter_mut().find(|x| x.id == auto_id)
+                    && let Some(r) = a.runs.iter_mut().find(|r| r.id == run_id)
+                {
+                    let total = r.log_lines.len() + lines.len();
+                    if total > MAX_LOG_LINES_PER_RUN {
+                        let drop_n = total - MAX_LOG_LINES_PER_RUN;
+                        if drop_n >= r.log_lines.len() {
+                            r.log_lines.clear();
+                            let skip = lines.len().saturating_sub(MAX_LOG_LINES_PER_RUN);
+                            r.log_lines.extend(lines.into_iter().skip(skip));
+                            return;
+                        }
+                        r.log_lines.drain(..drop_n);
+                    }
+                    r.log_lines.extend(lines);
                 }
             }
             AutomationMsg::WorktreeReady { auto_id, run_id, path, branch, base_commit } => {
@@ -4964,7 +5063,8 @@ mod tests {
         let slug = profiles::sanitize_id(&name);
         git(&["branch", &format!("tc/auto-{slug}-r1")]);
         let pid = Arc::new(Mutex::new(None));
-        let wt = provision_worktree(&root, &name, 1, "tc/", &WorktreeSetup::default(), None, &pid)
+        let cancel = AtomicBool::new(false);
+        let wt = provision_worktree(&root, &name, 1, "tc/", &WorktreeSetup::default(), None, &cancel, &pid)
             .expect("worktree made")
             .expect("git repo");
         assert_eq!(wt.branch, format!("tc/auto-{slug}-r1-2"));
@@ -4975,7 +5075,8 @@ mod tests {
         let plain = root.join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         let _ = std::fs::remove_dir_all(root.join(".git"));
-        assert!(provision_worktree(&plain, &name, 1, "tc/", &WorktreeSetup::default(), None, &pid).unwrap().is_none());
+        let cancel = AtomicBool::new(false);
+        assert!(provision_worktree(&plain, &name, 1, "tc/", &WorktreeSetup::default(), None, &cancel, &pid).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -284,10 +284,10 @@ where
                     continue;
                 }
                 let args: Vec<String> = serde_json::from_slice(&data).unwrap_or_default();
-                let _ = stream.write_all(b"1");
                 if tx.send(args).is_err() {
                     return;
                 }
+                let _ = stream.write_all(b"1");
                 if let Some(ctx) = &*ctx.lock() {
                     // Back from the Dock or the taskbar when it was put away.
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));

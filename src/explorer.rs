@@ -234,14 +234,18 @@ impl Explorer {
     /// are folders that were read) are read again when shown next.
     pub fn invalidate(&mut self, changed: &[PathBuf]) {
         for path in changed {
-            let mut hit = self.dirs.remove(path.as_path()).is_some();
+            let before = self.dirs.len();
+            self.dirs.retain(|k, _| !k.starts_with(path.as_path()));
+            let mut hit = self.dirs.len() != before;
             if let Some(parent) = path.parent() {
                 hit |= self.dirs.remove(parent).is_some();
             }
             if hit {
                 self.rows = None;
             }
-            if path.symlink_metadata().is_err() {
+            let touches_selection = self.selected.as_ref().is_some_and(|s| s.starts_with(path))
+                || self.selected_many.iter().any(|p| p.starts_with(path));
+            if touches_selection && path.symlink_metadata().is_err() {
                 self.selected_many.retain(|p| !p.starts_with(path));
                 if self.selected.as_ref().is_some_and(|s| s.starts_with(path)) {
                     self.selected = self.selected_many.iter().next().cloned();
@@ -541,12 +545,7 @@ fn read(root: &Path, dir: &Path) -> Listing {
             })
         })
         .collect();
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase(), e.name.clone()));
     let more = entries.len().saturating_sub(MAX_ENTRIES);
     entries.truncate(MAX_ENTRIES);
     Listing { entries, more }

@@ -114,6 +114,7 @@ pub use tc_term::prefs::{contract_tilde, expand_tilde};
 pub struct Saver {
     pending: std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<u8>>>,
     writing: std::sync::Mutex<()>,
+    scheduled: std::sync::atomic::AtomicBool,
     /// Files whose last write failed: the app writes them again.
     failed: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
 }
@@ -123,25 +124,33 @@ impl Saver {
         if let Ok(mut p) = self.pending.lock() {
             p.insert(path, data);
         }
-        let me = self.clone();
-        rt.spawn_blocking(move || me.flush());
+        if !self.scheduled.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let me = self.clone();
+            rt.spawn_blocking(move || me.flush());
+        }
     }
 
     /// Writes what is waiting, after any write in progress (also used at quit, on the UI
     /// thread, so nothing is lost).
     pub fn flush(&self) {
         let _one_at_a_time = self.writing.lock();
-        let jobs: Vec<(PathBuf, Vec<u8>)> = match self.pending.lock() {
-            Ok(mut p) => p.drain().collect(),
-            Err(_) => return,
-        };
-        for (path, data) in jobs {
-            let ok = write_private(&path, &data).is_ok();
-            if let Ok(mut failed) = self.failed.lock() {
-                if ok {
-                    failed.remove(&path);
-                } else {
-                    failed.insert(path);
+        loop {
+            self.scheduled.store(false, std::sync::atomic::Ordering::Release);
+            let jobs: Vec<(PathBuf, Vec<u8>)> = match self.pending.lock() {
+                Ok(mut p) => p.drain().collect(),
+                Err(_) => return,
+            };
+            if jobs.is_empty() {
+                return;
+            }
+            for (path, data) in jobs {
+                let ok = write_private(&path, &data).is_ok();
+                if let Ok(mut failed) = self.failed.lock() {
+                    if ok {
+                        failed.remove(&path);
+                    } else {
+                        failed.insert(path);
+                    }
                 }
             }
         }

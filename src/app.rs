@@ -97,6 +97,8 @@ pub enum AppMsg {
     },
     /// Background automation lifecycle, live output chunks, worktree info, and completion.
     Automation(crate::automations::AutomationMsg),
+    /// macOS admin-prompt CLI install finished on a background thread.
+    CliInstalled(Result<PathBuf, String>),
 }
 
 /// Where files currently dragged over the window will land if dropped.
@@ -288,7 +290,6 @@ pub struct PaneSearch {
 const GIT_AT_ONCE: usize = 4;
 
 pub struct App {
-    pub rt: tokio::runtime::Runtime,
     /// The UI's context (to wake it from other threads).
     pub ctx: egui::Context,
     pub tx: Sender<UiMsg>,
@@ -594,8 +595,18 @@ pub struct App {
     pub automation_draft: Option<crate::automations::AutomationDraft>,
     pub automation_modal_err: Option<String>,
     pub automation_modal_seq: u64,
+    /// In-memory cache for [`App::installed`] so UI draw loops never hit disk every frame.
+    installed_cache: std::cell::RefCell<HashMap<AgentKind, Option<InstallRecord>>>,
+    pub(crate) installed_rev: std::cell::Cell<u64>,
+    /// True while macOS `osascript` admin prompt for CLI install is running off the UI thread.
+    pub(crate) cli_installing: bool,
     #[cfg(debug_assertions)]
     pub devtest: crate::devtest::Script,
+    /// Kept last so `companion`, `hooks`, and all other fields drop before the runtime; shut down
+    /// with a bounded timeout in [`App::shutdown_runtime`] so stuck `spawn_blocking` tasks can
+    /// never hang process exit.
+    rt_shut_down: bool,
+    pub rt: std::mem::ManuallyDrop<tokio::runtime::Runtime>,
 }
 
 impl App {
@@ -746,7 +757,6 @@ impl App {
         let menu = Some((ui::menu::AppMenu::install(), ui::menu::event_channel(ctx)));
 
         let mut app = Self {
-            rt,
             ctx: ctx.clone(),
             tx,
             rx,
@@ -925,8 +935,13 @@ impl App {
             automation_draft: None,
             automation_modal_err: None,
             automation_modal_seq: 0,
+            installed_cache: std::cell::RefCell::new(HashMap::new()),
+            installed_rev: std::cell::Cell::new(0),
+            cli_installing: false,
             #[cfg(debug_assertions)]
             devtest: crate::devtest::Script::from_env(),
+            rt_shut_down: false,
+            rt: std::mem::ManuallyDrop::new(rt),
         };
         #[cfg(target_os = "macos")]
         {
@@ -2014,6 +2029,7 @@ impl App {
         }
         // File events, merged per project (an agent writing a file sends several).
         let mut files_changed: HashMap<ProjectId, Vec<PathBuf>> = HashMap::new();
+        let mut companion_dirty = false;
         while let Ok(msg) = self.app_rx.try_recv() {
             match msg {
                 AppMsg::DoneStats(pane, since, stats) => {
@@ -2052,6 +2068,7 @@ impl App {
                     }
                     if let Some(p) = self.project_mut(id) {
                         p.git = info.map(std::sync::Arc::new);
+                        p.git_rev = p.git_rev.wrapping_add(1);
                         p.kind = kind;
                     }
                     self.offer_merged_removal(id);
@@ -2115,7 +2132,7 @@ impl App {
                         && p.session_title != title
                     {
                         p.session_title = title;
-                        self.push_companion_now();
+                        companion_dirty = true;
                     }
                 }
                 AppMsg::Review(msg) => self.on_review_msg(msg),
@@ -2177,13 +2194,13 @@ impl App {
                         self.clear_profile_rate_limit(&id, now);
                     }
                     self.recompute_usage_totals();
-                    self.push_companion_now();
+                    companion_dirty = true;
                 }
                 AppMsg::ProjectSessions(pid, list) => {
                     self.sessions_running.remove(&pid);
                     if self.project(pid).is_some() {
                         self.project_sessions.insert(pid, list);
-                        self.push_companion_now();
+                        companion_dirty = true;
                     }
                 }
                 AppMsg::Companion(cmd) => self.handle_companion_cmd(ctx, cmd),
@@ -2223,7 +2240,17 @@ impl App {
                     }
                 }
                 AppMsg::Automation(msg) => self.on_automation_msg(msg),
+                AppMsg::CliInstalled(res) => {
+                    self.cli_installing = false;
+                    match res {
+                        Ok(path) => self.toast_ok(crate::i18n::tf("Installed: {}", &[&path.display().to_string()])),
+                        Err(e) => self.toast_err(e),
+                    }
+                }
             }
+        }
+        if companion_dirty {
+            self.push_companion_now();
         }
         for (id, mut paths) in files_changed {
             paths.sort();
@@ -2691,6 +2718,20 @@ impl App {
         self.project_sessions.remove(&id);
         self.sessions_scan_at.remove(&id);
         self.sessions_running.remove(&id);
+        self.ship.remove(&id);
+        self.ship_checks_at.remove(&id);
+        self.worktree_dirty.remove(&id);
+        self.tab_history.remove(&id);
+        self.sidebar_active_until.remove(&id);
+        self.grid_pick.remove(&id);
+        self.agent_touched.remove(&id);
+        self.watch_later.retain(|(pid, _)| *pid != id);
+        if self.review.as_ref().is_some_and(|r| r.project == id) {
+            self.review = None;
+        }
+        if self.history.as_ref().is_some_and(|h| h.project == id) {
+            self.history = None;
+        }
         self.agent_logs.retain(|e| e.project != Some(id));
         for pane in project.panes().into_iter().chain(project.panel.pages.iter().copied()) {
             self.drop_pane(pane);
@@ -3003,6 +3044,7 @@ impl App {
             && let Ok(record) = integrate::sync_antigravity_plugin(&self.hook_bin, &hooks_path)
         {
             let _ = tc_core::persist::save_json(&Self::install_record_path(AgentKind::Antigravity), &record);
+            self.invalidate_installed_cache(Some(AgentKind::Antigravity));
             if !self.settings.integrations.contains_key(AgentKind::Antigravity.slug()) {
                 self.settings.integrations.insert(AgentKind::Antigravity.slug().into(), Integration::Installed);
             }
@@ -3441,8 +3483,26 @@ impl App {
     }
 
     pub fn installed(&self, agent: AgentKind) -> Option<InstallRecord> {
-        let data = std::fs::read(Self::install_record_path(agent)).ok()?;
-        serde_json::from_slice(&data).ok()
+        let mut cache = self.installed_cache.borrow_mut();
+        if let Some(cached) = cache.get(&agent) {
+            return cached.clone();
+        }
+        let rec = std::fs::read(Self::install_record_path(agent))
+            .ok()
+            .and_then(|data| serde_json::from_slice::<InstallRecord>(&data).ok());
+        cache.insert(agent, rec.clone());
+        rec
+    }
+
+    pub(crate) fn invalidate_installed_cache(&self, agent: Option<AgentKind>) {
+        let mut cache = self.installed_cache.borrow_mut();
+        match agent {
+            Some(a) => {
+                cache.remove(&a);
+            }
+            None => cache.clear(),
+        }
+        self.installed_rev.set(self.installed_rev.get().wrapping_add(1));
     }
 
     pub fn dispatch(&mut self, ctx: &egui::Context, action: Action) {
@@ -4003,6 +4063,7 @@ impl App {
                                 &Self::install_record_path(plan.agent),
                                 &record,
                             );
+                            self.invalidate_installed_cache(Some(plan.agent));
                             // The agent reads its hooks when it starts: the ones running now
                             // connect after a restart.
                             let running = self.unconnected_agents().iter().filter(|(_, a)| *a == plan.agent).count();
@@ -4051,6 +4112,7 @@ impl App {
                     match integrate::uninstall(&record, &self.hook_bin) {
                         Ok(how) => {
                             let _ = std::fs::remove_file(Self::install_record_path(agent));
+                            self.invalidate_installed_cache(Some(agent));
                             self.toast(match how {
                                 integrate::Uninstalled::Restored => tf(
                                     "{} restored exactly as it was.",
@@ -4825,6 +4887,9 @@ impl App {
     /// Ctrl belongs to the terminal); on macOS the menu has them, except ⌘1–9.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, KeyboardShortcut, Modifiers};
+        if !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))) {
+            return;
+        }
         let cmd = if cfg!(target_os = "macos") {
             Modifiers::MAC_CMD
         } else {
@@ -4866,15 +4931,15 @@ impl App {
         // The editor's text keeps Ctrl+Shift+- for its own Forward (as in VS Code on Linux).
         let forward = self.settings.lsp && self.editor_has_keyboard(ctx);
         for (mods, key, action) in shortcuts() {
-            if action == Action::FontSmaller && forward {
+            if *action == Action::FontSmaller && forward {
                 continue;
             }
             // Elsewhere Ctrl+Shift+Enter stays the terminal's.
-            if action == Action::OpenGridTile && (self.view != View::Grid || self.grid_focus.is_none()) {
+            if *action == Action::OpenGridTile && (self.view != View::Grid || self.grid_focus.is_none()) {
                 continue;
             }
-            if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(mods, key))) {
-                self.actions.push(action);
+            if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(*mods, *key))) {
+                self.actions.push(action.clone());
             }
         }
     }
@@ -5194,6 +5259,7 @@ impl App {
                 continue;
             };
             let tx = self.app_tx.clone();
+            let ctx = self.ctx.clone();
             // Finding the repository runs git too: all of it off the UI thread.
             self.rt.spawn_blocking(move || {
                 let result = match tc_git::repo_root(&folder) {
@@ -5201,6 +5267,7 @@ impl App {
                     None => Err("not a git repository".into()),
                 };
                 let _ = tx.send(AppMsg::Snapshot(pane, agent, result));
+                ctx.request_repaint();
             });
         }
     }
@@ -5312,6 +5379,8 @@ impl App {
                 self.saved_workspace.clear();
             } else if path == paths::settings_file() {
                 self.settings_dirty = true;
+            } else if path == paths::automations_file() {
+                self.automations_dirty = true;
             }
             self.save_due.get_or_insert(now + Duration::from_secs(5));
         }
@@ -5429,69 +5498,75 @@ impl App {
 
 /// The app's action for a key pressed with `mods` (Windows, Linux), if it has one.
 pub(crate) fn shortcut_for(mods: egui::Modifiers, key: egui::Key) -> Option<Action> {
-    shortcuts().into_iter().find(|(m, k, _)| *k == key && m.ctrl == mods.ctrl && m.shift == mods.shift && m.alt == mods.alt).map(|(_, _, a)| a)
+    shortcuts()
+        .iter()
+        .find(|(m, k, _)| *k == key && m.ctrl == mods.ctrl && m.shift == mods.shift && m.alt == mods.alt)
+        .map(|(_, _, a)| a.clone())
 }
 
 /// The app's own keys on Windows and Linux: Ctrl+Shift where macOS has ⌘ (⌥ stays Alt), as
 /// `kit::keys` names them. Most specific first: `consume_shortcut` ignores an extra Shift or
 /// Alt, so Ctrl+Shift+J would also take Ctrl+Shift+Alt+J.
-fn shortcuts() -> Vec<(egui::Modifiers, egui::Key, Action)> {
-    use egui::{Key, Modifiers};
-    let cmd = Modifiers::CTRL | Modifiers::SHIFT;
-    let mut keys = vec![
-        (cmd | Modifiers::ALT, Key::J, Action::ToggleAttention),
-        (cmd | Modifiers::ALT, Key::A, Action::ToggleAutomations),
-        (cmd | Modifiers::ALT, Key::K, Action::ClearScrollback),
-        (cmd | Modifiers::ALT, Key::B, Action::ShowBrowser),
-        (cmd | Modifiers::ALT, Key::T, Action::ReopenClosedPage),
-        (cmd | Modifiers::ALT, Key::C, Action::Commit),
-    ];
-    let map = [
-        (Key::J, Action::NextAttention),
-        (Key::K, Action::Palette),
-        (Key::P, Action::SwitchProject),
-        (Key::A, Action::PickPreset),
-        (Key::B, Action::ToggleSidebar),
-        (Key::T, Action::NewTab),
-        (Key::W, Action::ClosePane),
-        (Key::D, Action::SplitRight),
-        (Key::E, Action::SplitDown),
-        (Key::C, Action::Copy),
-        (Key::V, Action::Paste),
-        (Key::N, Action::AddProject),
-        (Key::O, Action::QuickOpen),
-        (Key::Comma, Action::Settings),
-        (Key::Q, Action::Quit),
-        (Key::Num0, Action::ToggleGrid),
-        (Key::Enter, Action::OpenGridTile),
-        (Key::S, Action::SaveFile),
-        (Key::F, Action::Find),
-        (Key::G, Action::FindAll),
-        (Key::R, Action::Review),
-        (Key::Y, Action::ToggleEditor),
-        (Key::L, Action::ToggleDrawer),
-        // GNOME Terminal's tab keys, with Shift (Shift+PageUp alone still scrolls).
-        (Key::PageDown, Action::NextTab),
-        (Key::PageUp, Action::PrevTab),
-        // As kitty has them. Shift turns `]` into `}` where the layout has it there; else
-        // the key comes as itself.
-        (Key::CloseBracket, Action::NextPane),
-        (Key::CloseCurlyBracket, Action::NextPane),
-        (Key::OpenBracket, Action::PrevPane),
-        (Key::OpenCurlyBracket, Action::PrevPane),
-        (Key::Equals, Action::FontBigger),
-        (Key::Plus, Action::FontBigger),
-        (Key::Minus, Action::FontSmaller),
-        (Key::Backspace, Action::FontReset),
-    ];
-    keys.extend(map.map(|(key, action)| (cmd, key, action)));
-    keys.push((Modifiers::CTRL | Modifiers::ALT, Key::J, Action::BackAttention));
-    keys.push((Modifiers::CTRL | Modifiers::ALT, Key::B, Action::ToggleCompactSidebar));
-    keys.push((Modifiers::CTRL | Modifiers::ALT, Key::Z, Action::ToggleZenMode));
-    keys.push((Modifiers::CTRL | Modifiers::ALT, Key::E, Action::TogglePanelExpanded));
-    keys.push((Modifiers::CTRL | Modifiers::ALT, Key::ArrowUp, Action::MoveActiveProject(true)));
-    keys.push((Modifiers::CTRL | Modifiers::ALT, Key::ArrowDown, Action::MoveActiveProject(false)));
-    keys
+fn shortcuts() -> &'static [(egui::Modifiers, egui::Key, Action)] {
+    static SHORTCUTS: std::sync::OnceLock<Vec<(egui::Modifiers, egui::Key, Action)>> = std::sync::OnceLock::new();
+    SHORTCUTS.get_or_init(|| {
+        use egui::{Key, Modifiers};
+        let cmd = Modifiers::CTRL | Modifiers::SHIFT;
+        let mut keys = vec![
+            (cmd | Modifiers::ALT, Key::J, Action::ToggleAttention),
+            (cmd | Modifiers::ALT, Key::A, Action::ToggleAutomations),
+            (cmd | Modifiers::ALT, Key::K, Action::ClearScrollback),
+            (cmd | Modifiers::ALT, Key::B, Action::ShowBrowser),
+            (cmd | Modifiers::ALT, Key::T, Action::ReopenClosedPage),
+            (cmd | Modifiers::ALT, Key::C, Action::Commit),
+        ];
+        let map = [
+            (Key::J, Action::NextAttention),
+            (Key::K, Action::Palette),
+            (Key::P, Action::SwitchProject),
+            (Key::A, Action::PickPreset),
+            (Key::B, Action::ToggleSidebar),
+            (Key::T, Action::NewTab),
+            (Key::W, Action::ClosePane),
+            (Key::D, Action::SplitRight),
+            (Key::E, Action::SplitDown),
+            (Key::C, Action::Copy),
+            (Key::V, Action::Paste),
+            (Key::N, Action::AddProject),
+            (Key::O, Action::QuickOpen),
+            (Key::Comma, Action::Settings),
+            (Key::Q, Action::Quit),
+            (Key::Num0, Action::ToggleGrid),
+            (Key::Enter, Action::OpenGridTile),
+            (Key::S, Action::SaveFile),
+            (Key::F, Action::Find),
+            (Key::G, Action::FindAll),
+            (Key::R, Action::Review),
+            (Key::Y, Action::ToggleEditor),
+            (Key::L, Action::ToggleDrawer),
+            // GNOME Terminal's tab keys, with Shift (Shift+PageUp alone still scrolls).
+            (Key::PageDown, Action::NextTab),
+            (Key::PageUp, Action::PrevTab),
+            // As kitty has them. Shift turns `]` into `}` where the layout has it there; else
+            // the key comes as itself.
+            (Key::CloseBracket, Action::NextPane),
+            (Key::CloseCurlyBracket, Action::NextPane),
+            (Key::OpenBracket, Action::PrevPane),
+            (Key::OpenCurlyBracket, Action::PrevPane),
+            (Key::Equals, Action::FontBigger),
+            (Key::Plus, Action::FontBigger),
+            (Key::Minus, Action::FontSmaller),
+            (Key::Backspace, Action::FontReset),
+        ];
+        keys.extend(map.map(|(key, action)| (cmd, key, action)));
+        keys.push((Modifiers::CTRL | Modifiers::ALT, Key::J, Action::BackAttention));
+        keys.push((Modifiers::CTRL | Modifiers::ALT, Key::B, Action::ToggleCompactSidebar));
+        keys.push((Modifiers::CTRL | Modifiers::ALT, Key::Z, Action::ToggleZenMode));
+        keys.push((Modifiers::CTRL | Modifiers::ALT, Key::E, Action::TogglePanelExpanded));
+        keys.push((Modifiers::CTRL | Modifiers::ALT, Key::ArrowUp, Action::MoveActiveProject(true)));
+        keys.push((Modifiers::CTRL | Modifiers::ALT, Key::ArrowDown, Action::MoveActiveProject(false)));
+        keys
+    })
 }
 
 impl App {
@@ -5593,7 +5668,21 @@ impl eframe::App for App {
         #[cfg(target_os = "macos")]
         {
             self.sync_option_as_alt(ui.ctx(), frame);
-            crate::platform::place_window_buttons(frame, f64::from(crate::ui::sidebar::TOP_H));
+            let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+            let win_key = ui.ctx().input(|i| {
+                let sz = i.viewport().inner_rect.map(|r| (r.width().to_bits(), r.height().to_bits()));
+                let fs = i.viewport().fullscreen;
+                (sz, fs, ppp_bits)
+            });
+            type WinBtnKey = (Option<(u32, u32)>, Option<bool>, u32);
+            thread_local! {
+                static LAST_BTN_KEY: std::cell::Cell<Option<WinBtnKey>> =
+                    const { std::cell::Cell::new(None) };
+            }
+            if self.first_frame || LAST_BTN_KEY.get() != Some(win_key) {
+                LAST_BTN_KEY.set(Some(win_key));
+                crate::platform::place_window_buttons(frame, f64::from(crate::ui::sidebar::TOP_H));
+            }
         }
         #[cfg(not(target_os = "macos"))]
         let _ = frame;
@@ -5606,6 +5695,7 @@ impl eframe::App for App {
         // Language servers too, whichever way the app ends (they would outlive it).
         self.lsp_stop_all();
         self.end_programs();
+        self.shutdown_runtime();
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -5613,6 +5703,26 @@ impl eframe::App for App {
         self.save_and_wait();
         self.lsp_stop_all();
         self.end_programs();
+        self.shutdown_runtime();
+    }
+}
+
+impl App {
+    fn shutdown_runtime(&mut self) {
+        self.companion = None;
+        self.hooks = None;
+        if !self.rt_shut_down {
+            self.rt_shut_down = true;
+            // SAFETY: taken at most once during exit/drop after stopping servers.
+            let rt = unsafe { std::mem::ManuallyDrop::take(&mut self.rt) };
+            rt.shutdown_timeout(Duration::from_millis(500));
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.shutdown_runtime();
     }
 }
 
@@ -5647,7 +5757,7 @@ mod shortcut_tests {
     #[test]
     fn windows_and_linux_keys_are_the_ones_shown() {
         let keys = shortcuts();
-        for (mods, key, action) in &keys {
+        for (mods, key, action) in keys {
             let mut chord = String::new();
             for (on, name) in [(mods.ctrl, "Ctrl+"), (mods.shift, "Shift+"), (mods.alt, "Alt+")] {
                 if on {

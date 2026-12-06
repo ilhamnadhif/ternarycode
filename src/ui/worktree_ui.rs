@@ -312,16 +312,26 @@ impl App {
         if header(ui, icons::GIT_MERGE, p.accent, &tf("Merge {} into {}", &[&name, &wt.base]), Some(&sub)) {
             keep = false;
         }
-        // What the merge brings: commits, files, lines (read once, when the dialog opens).
-        let stat_id = egui::Id::new(("merge-stat", id));
-        let stat = match ui.data(|d| d.get_temp::<(usize, u32, u32)>(stat_id)) {
-            Some(s) => s,
+        // What the merge brings: commits, files, lines (loaded asynchronously on dialog open).
+        let stat_id = egui::Id::new(("merge-stat", id, &wt.base));
+        let stat_slot = match ui.data(|d| d.get_temp::<std::sync::Arc<parking_lot::Mutex<Option<(usize, u32, u32)>>>>(stat_id)) {
+            Some(slot) => slot,
             None => {
-                let s = tc_git::worktree::diff_stat(&path, &wt.base, "HEAD").unwrap_or((0, 0, 0));
-                ui.data_mut(|d| d.insert_temp(stat_id, s));
-                s
+                let slot = std::sync::Arc::new(parking_lot::Mutex::new(None));
+                ui.data_mut(|d| d.insert_temp(stat_id, slot.clone()));
+                let slot_bg = slot.clone();
+                let path = path.clone();
+                let base = wt.base.clone();
+                let ctx = ui.ctx().clone();
+                self.rt.spawn_blocking(move || {
+                    let s = tc_git::worktree::diff_stat(&path, &base, "HEAD").unwrap_or((0, 0, 0));
+                    *slot_bg.lock() = Some(s);
+                    ctx.request_repaint();
+                });
+                slot
             }
         };
+        let stat = stat_slot.lock().unwrap_or((0, 0, 0));
         body(ui, |ui| {
             let full = ui.available_width();
             let files = git.as_ref().map_or(0, |g| g.branch_files.max(stat.0));
@@ -594,19 +604,29 @@ impl App {
             if header(ui, icons::TRASH, p.err, &title, Some(&sub)) {
                 keep = false;
             }
-            // Its commits not merged (read once, when the dialog opens).
-            let commits_id = egui::Id::new(("remove-commits", id));
-            let commits: Vec<(String, String)> = match ui.data(|d| d.get_temp::<Vec<(String, String)>>(commits_id)) {
-                Some(c) => c,
+            // Its commits not merged (loaded asynchronously when the dialog opens).
+            let commits_id = egui::Id::new(("remove-commits", id, &wt.base));
+            let commits_slot = match ui.data(|d| d.get_temp::<std::sync::Arc<parking_lot::Mutex<Option<Vec<(String, String)>>>>>(commits_id)) {
+                Some(slot) => slot,
                 None => {
-                    let c: Vec<(String, String)> = tc_git::worktree::merge_base(&w_path, &wt.base, "HEAD")
-                        .and_then(|fork| tc_git::worktree::commits(&w_path, &fork, "HEAD"))
-                        .map(|cs| cs.into_iter().map(|c| (c.short, c.subject)).collect())
-                        .unwrap_or_default();
-                    ui.data_mut(|d| d.insert_temp(commits_id, c.clone()));
-                    c
+                    let slot = std::sync::Arc::new(parking_lot::Mutex::new(None));
+                    ui.data_mut(|d| d.insert_temp(commits_id, slot.clone()));
+                    let slot_bg = slot.clone();
+                    let w_path_bg = w_path.clone();
+                    let base_bg = wt.base.clone();
+                    let ctx = ui.ctx().clone();
+                    self.rt.spawn_blocking(move || {
+                        let c: Vec<(String, String)> = tc_git::worktree::merge_base(&w_path_bg, &base_bg, "HEAD")
+                            .and_then(|fork| tc_git::worktree::commits(&w_path_bg, &fork, "HEAD"))
+                            .map(|cs| cs.into_iter().map(|c| (c.short, c.subject)).collect())
+                            .unwrap_or_default();
+                        *slot_bg.lock() = Some(c);
+                        ctx.request_repaint();
+                    });
+                    slot
                 }
             };
+            let commits: Vec<(String, String)> = commits_slot.lock().clone().unwrap_or_default();
             let git_changes = self.project(id).and_then(|x| x.git.clone());
             let max_list_h = (ui.ctx().content_rect().height() - 300.0).clamp(160.0, 380.0);
             body(ui, |ui| {

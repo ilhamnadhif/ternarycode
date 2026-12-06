@@ -123,6 +123,8 @@ pub struct Ship {
     pub undo: Option<String>,
     /// ✦ is writing (the agent that does it).
     pub writing: Option<AgentKind>,
+    /// Generation counter for in-flight ✦ write requests (drops stale answers after commit).
+    write_load: u64,
     pub written_by: Option<AgentKind>,
     /// Why ✦ could not write it.
     pub write_error: Option<String>,
@@ -651,7 +653,7 @@ pub enum ShipMsg {
     /// The pull request made, or the form to open.
     Pr { project: ProjectId, run: u64, pr: Option<Pr>, form: Option<String> },
     Finished { project: ProjectId, run: u64 },
-    Written { project: ProjectId, agent: AgentKind, result: Result<String, String> },
+    Written { project: ProjectId, load: u64, agent: AgentKind, result: Result<String, String> },
     /// A pull request's state read again (its checks).
     PrState { project: ProjectId, branch: String, pr: Option<Pr> },
 }
@@ -775,16 +777,20 @@ impl App {
                 }
             }
             ShipMsg::Pr { project, run, pr, form } => {
-                if let Some(url) = &form {
-                    self.actions.push(Action::OpenWeb(url.clone()));
+                let mut open_form = None;
+                {
+                    let s = self.ship_mut(project);
+                    if let Some(r) = s.run.as_mut().filter(|r| r.id == run) {
+                        open_form = form.clone();
+                        r.pr = pr.clone();
+                        r.form = form;
+                        if pr.is_some() {
+                            s.pr = pr;
+                        }
+                    }
                 }
-                let s = self.ship_mut(project);
-                if let Some(r) = s.run.as_mut().filter(|r| r.id == run) {
-                    r.pr = pr.clone();
-                    r.form = form;
-                }
-                if pr.is_some() {
-                    s.pr = pr;
+                if let Some(url) = open_form {
+                    self.actions.push(Action::OpenWeb(url));
                 }
             }
             ShipMsg::Finished { project, run } => {
@@ -811,6 +817,8 @@ impl App {
                         s.auto = false;
                         s.auto_from = None;
                         s.undo = None;
+                        s.writing = None;
+                        s.write_load = next_work();
                         s.written_by = None;
                         s.new_branch = None;
                         s.out.clear();
@@ -834,8 +842,11 @@ impl App {
                     self.toast_with(crate::app::ToastKind::Ok, format!("{name} · {title}"), Some((t("Show").to_string(), Action::SelectProject(project))));
                 }
             }
-            ShipMsg::Written { project, agent, result } => {
+            ShipMsg::Written { project, load, agent, result } => {
                 let s = self.ship_mut(project);
+                if s.write_load != load {
+                    return;
+                }
                 s.writing = None;
                 match result {
                     Ok(message) => {
@@ -859,6 +870,9 @@ impl App {
 
     /// Runs what the button does now: its steps one after the other, off the UI thread.
     pub fn ship_run(&mut self, project: ProjectId, req: RunReq) {
+        if self.ship.get(&project).and_then(|s| s.run.as_ref()).is_some_and(|r| !r.finished) {
+            return;
+        }
         let id = next_work();
         let (title, _) = tc_git::ship::split_message(&req.message);
         let steps = req.steps.iter().map(|k| Step { kind: k.clone(), state: StepState::Todo, detail: String::new(), took: None }).collect();
@@ -951,7 +965,9 @@ impl App {
         if s.writing.is_some() {
             return;
         }
+        let load = next_work();
         s.writing = Some(agent);
+        s.write_load = load;
         s.write_error = None;
         let tx = self.app_tx.clone();
         let ctx = self.ctx.clone();
@@ -964,7 +980,7 @@ impl App {
             let result = from
                 .and_then(|from| tc_git::ship::diff_text(&root, &from, &to, &paths, 60_000))
                 .and_then(|diff| write_message(agent, &root, &diff, path.as_ref()));
-            let _ = tx.send(AppMsg::Ship(ShipMsg::Written { project, agent, result }));
+            let _ = tx.send(AppMsg::Ship(ShipMsg::Written { project, load, agent, result }));
             ctx.request_repaint();
         });
     }
@@ -999,18 +1015,24 @@ impl App {
     pub fn ship_poll_checks(&mut self) {
         let Some(project) = self.active else { return };
         let Some(s) = self.ship.get(&project) else { return };
-        let (Some(pr), Some(facts), Some(root)) = (s.pr.clone(), s.facts.clone(), s.root.clone()) else { return };
-        let web_opt = facts.remote.as_ref().and_then(|r| r.web.as_ref());
-        let Some(cli) = cli_for(web_opt, &s.gh, &s.glab).cloned() else { return };
-        if pr.checks != Checks::Pending || s.loading {
+        if s.loading {
             return;
         }
+        let (Some(pr), Some(facts), Some(root)) = (s.pr.as_ref(), s.facts.as_ref(), s.root.as_ref()) else {
+            return;
+        };
+        if pr.checks != Checks::Pending {
+            return;
+        }
+        let web_opt = facts.remote.as_ref().and_then(|r| r.web.as_ref());
+        let Some(cli) = cli_for(web_opt, &s.gh, &s.glab) else { return };
         let due = self.ship_checks_at.get(&project).is_none_or(|t| t.elapsed() >= CHECKS_EVERY);
         if !due {
             return;
         }
+        let (Some(web), Some(branch)) = (web_opt.cloned(), facts.branch.clone()) else { return };
+        let (cli, root) = (cli.clone(), root.clone());
         self.ship_checks_at.insert(project, Instant::now());
-        let (Some(web), Some(branch)) = (facts.remote.and_then(|r| r.web), facts.branch) else { return };
         let path = self.lsp.path_env.clone();
         let tx = self.app_tx.clone();
         let ctx = self.ctx.clone();

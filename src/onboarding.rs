@@ -62,9 +62,8 @@ impl Onboarding {
     /// `path`: the PATH the panes get.
     pub fn scan(&mut self, ctx: &eframe::egui::Context, agents: Vec<(AgentKind, String)>, path: Option<std::ffi::OsString>) {
         let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
         let ctx = ctx.clone();
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("onboarding-scan".into())
             .spawn(move || {
                 let home = crate::paths::home_dir();
@@ -75,8 +74,8 @@ impl Onboarding {
                 };
                 let _ = tx.send(found);
                 ctx.request_repaint();
-            })
-            .ok();
+            });
+        self.rx = spawned.ok().map(|_| rx);
     }
 
     /// Whether a scan is under way.
@@ -88,11 +87,19 @@ impl Onboarding {
     /// weeks are ticked (at most six).
     pub fn poll(&mut self) {
         let Some(rx) = &self.rx else { return };
-        if let Ok(found) = rx.try_recv() {
-            let recent = SystemTime::now() - Duration::from_secs(14 * 86_400);
-            self.picked = found.repos.iter().filter(|r| r.touched.is_some_and(|t| t >= recent)).take(6).map(|r| r.path.clone()).collect();
-            self.found = Some(found);
-            self.rx = None;
+        match rx.try_recv() {
+            Ok(found) => {
+                let recent = SystemTime::now()
+                    .checked_sub(Duration::from_secs(14 * 86_400))
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                self.picked = found.repos.iter().filter(|r| r.touched.is_some_and(|t| t >= recent)).take(6).map(|r| r.path.clone()).collect();
+                self.found = Some(found);
+                self.rx = None;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.rx = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
         }
     }
 }

@@ -18,7 +18,8 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use serde_json::Value;
@@ -146,11 +147,17 @@ fn edges(path: &Path, head: u64, tail: u64) -> (Vec<String>, Vec<String>) {
     if !whole_head {
         // Never overlap the already-read `head` slice (prevents double-counting in usage scans).
         let from = len.saturating_sub(tail).max(head);
+        let aligned_start = if from > 0 && from < len && f.seek(SeekFrom::Start(from - 1)).is_ok() {
+            let mut prev = [0u8; 1];
+            f.read_exact(&mut prev).is_ok() && prev[0] == b'\n'
+        } else {
+            false
+        };
         if from < len && f.seek(SeekFrom::Start(from)).is_ok() {
-            let _ = f.read_to_end(&mut last);
+            let _ = (&mut f).take(tail).read_to_end(&mut last);
         }
-        // The first line of the tail may be cut.
-        if from > 0 && !last.is_empty() {
+        // The first line of the tail may be cut unless `from` landed right after a newline.
+        if from > 0 && !aligned_start && !last.is_empty() {
             match last.iter().position(|b| *b == b'\n') {
                 Some(i) => last.drain(..=i),
                 None => last.drain(..),
@@ -872,12 +879,11 @@ pub struct ProfileUsageReport {
     pub quota_fetched_at_unix: Option<i64>,
 }
 
-/// Bounded in-memory per-file cache for parsed JSONL usage logs, keyed by path + file size +
-/// nanosecond mtime. Eliminates redundant disk reads & JSON parsing across unchanged historical
-/// session logs while preserving exact sliding-window filtering (`cached_min_cut <= requested`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct UsageFileKey {
-    path: PathBuf,
+/// Bounded in-memory per-file cache for parsed JSONL usage logs, keyed by path and validated by
+/// `(len, mtime_ns)`. Updates overwrite the same path in place (no stale key accumulation) and
+/// hits return an `Arc` without deep-cloning under the lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
     len: u64,
     mtime_ns: i128,
 }
@@ -904,9 +910,9 @@ struct CachedAgyFile {
 
 #[derive(Default)]
 struct UsageParseCache {
-    claude: HashMap<UsageFileKey, CachedClaudeFile>,
-    codex: HashMap<UsageFileKey, CachedCodexFile>,
-    agy: HashMap<UsageFileKey, CachedAgyFile>,
+    claude: HashMap<PathBuf, (FileStamp, Arc<CachedClaudeFile>)>,
+    codex: HashMap<PathBuf, (FileStamp, Arc<CachedCodexFile>)>,
+    agy: HashMap<PathBuf, (FileStamp, Arc<CachedAgyFile>)>,
 }
 
 fn usage_cache() -> &'static Mutex<UsageParseCache> {
@@ -914,25 +920,25 @@ fn usage_cache() -> &'static Mutex<UsageParseCache> {
     CACHE.get_or_init(|| Mutex::new(UsageParseCache::default()))
 }
 
-fn usage_file_key(path: &Path) -> Option<UsageFileKey> {
+fn file_stamp(path: &Path) -> Option<FileStamp> {
     let meta = fs::metadata(path).ok()?;
     let mtime_ns = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos() as i128);
-    Some(UsageFileKey {
-        path: path.to_path_buf(),
+    Some(FileStamp {
         len: meta.len(),
         mtime_ns,
     })
 }
 
-fn parse_claude_usage_file(path: &Path, fallback_ts: i64, min_cut_unix: i64) -> CachedClaudeFile {
-    let key = usage_file_key(path);
-    if let Some(ref k) = key
+fn parse_claude_usage_file(path: &Path, fallback_ts: i64, min_cut_unix: i64) -> Arc<CachedClaudeFile> {
+    let stamp = file_stamp(path);
+    if let Some(st) = stamp
         && let Ok(guard) = usage_cache().lock()
-        && let Some(hit) = guard.claude.get(k)
+        && let Some((cached_st, hit)) = guard.claude.get(path)
+        && *cached_st == st
         && hit.min_cut <= min_cut_unix
     {
         return hit.clone();
@@ -968,27 +974,28 @@ fn parse_claude_usage_file(path: &Path, fallback_ts: i64, min_cut_unix: i64) -> 
             anons.push((entry, ts));
         }
     }
-    let parsed = CachedClaudeFile {
+    let parsed = Arc::new(CachedClaudeFile {
         min_cut: min_cut_unix,
         by_id: by_id.into_iter().map(|(k, (u, ts))| (k, u, ts)).collect(),
         anons,
-    };
-    if let Some(k) = key
+    });
+    if let Some(st) = stamp
         && let Ok(mut guard) = usage_cache().lock()
     {
-        if guard.claude.len() >= 512 {
+        if guard.claude.len() >= 512 && !guard.claude.contains_key(path) {
             guard.claude.clear();
         }
-        guard.claude.insert(k, parsed.clone());
+        guard.claude.insert(path.to_path_buf(), (st, parsed.clone()));
     }
     parsed
 }
 
-fn parse_codex_usage_file(path: &Path, fallback_ts: i64, min_cut_unix: i64) -> CachedCodexFile {
-    let key = usage_file_key(path);
-    if let Some(ref k) = key
+fn parse_codex_usage_file(path: &Path, fallback_ts: i64, min_cut_unix: i64) -> Arc<CachedCodexFile> {
+    let stamp = file_stamp(path);
+    if let Some(st) = stamp
         && let Ok(guard) = usage_cache().lock()
-        && let Some(hit) = guard.codex.get(k)
+        && let Some((cached_st, hit)) = guard.codex.get(path)
+        && *cached_st == st
         && hit.min_cut <= min_cut_unix
     {
         return hit.clone();
@@ -1068,27 +1075,28 @@ fn parse_codex_usage_file(path: &Path, fallback_ts: i64, min_cut_unix: i64) -> C
             turns.push((ev_ts, delta));
         }
     }
-    let parsed = CachedCodexFile {
+    let parsed = Arc::new(CachedCodexFile {
         min_cut: min_cut_unix,
         turns,
         best_rl,
-    };
-    if let Some(k) = key
+    });
+    if let Some(st) = stamp
         && let Ok(mut guard) = usage_cache().lock()
     {
-        if guard.codex.len() >= 512 {
+        if guard.codex.len() >= 512 && !guard.codex.contains_key(path) {
             guard.codex.clear();
         }
-        guard.codex.insert(k, parsed.clone());
+        guard.codex.insert(path.to_path_buf(), (st, parsed.clone()));
     }
     parsed
 }
 
-fn parse_agy_usage_file(path: &Path, fallback_ts: i64, cut_7d: i64) -> CachedAgyFile {
-    let key = usage_file_key(path);
-    if let Some(ref k) = key
+fn parse_agy_usage_file(path: &Path, fallback_ts: i64, cut_7d: i64) -> Arc<CachedAgyFile> {
+    let stamp = file_stamp(path);
+    if let Some(st) = stamp
         && let Ok(guard) = usage_cache().lock()
-        && let Some(hit) = guard.agy.get(k)
+        && let Some((cached_st, hit)) = guard.agy.get(path)
+        && *cached_st == st
         && hit.min_cut <= cut_7d
     {
         return hit.clone();
@@ -1116,14 +1124,14 @@ fn parse_agy_usage_file(path: &Path, fallback_ts: i64, cut_7d: i64) -> CachedAgy
         }
         events.push((ts, false, TokenUsage { input: inp, output: out, cache_read: cr }));
     }
-    let parsed = CachedAgyFile { min_cut: cut_7d, events };
-    if let Some(k) = key
+    let parsed = Arc::new(CachedAgyFile { min_cut: cut_7d, events });
+    if let Some(st) = stamp
         && let Ok(mut guard) = usage_cache().lock()
     {
-        if guard.agy.len() >= 512 {
+        if guard.agy.len() >= 512 && !guard.agy.contains_key(path) {
             guard.agy.clear();
         }
-        guard.agy.insert(k, parsed.clone());
+        guard.agy.insert(path.to_path_buf(), (st, parsed.clone()));
     }
     parsed
 }
@@ -1141,8 +1149,10 @@ fn copy_if_newer(src: &Path, dst: &Path) -> bool {
     if fs::create_dir_all(dir).is_err() {
         return false;
     }
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(
-        ".tc-copy-{}-{}.tmp",
+        ".tc-copy-{}-{seq}-{}.tmp",
         std::process::id(),
         dst.file_name().and_then(|n| n.to_str()).unwrap_or("session")
     ));
@@ -1643,19 +1653,22 @@ fn recent_jsonl_lines(path: &Path, max_full: u64, max_scan: u64, min_cut_unix: i
     if len <= max_full {
         let mut lines = Vec::new();
         let mut reader = BufReader::new(f);
-        let mut buf = String::new();
-        while reader.read_line(&mut buf).unwrap_or(0) > 0 {
-            if match_line(&buf) {
-                lines.push(buf.trim_end_matches(['\r', '\n']).to_string());
+        let mut raw = Vec::new();
+        while reader.read_until(b'\n', &mut raw).unwrap_or(0) > 0 {
+            let s = String::from_utf8_lossy(&raw);
+            if match_line(&s) {
+                lines.push(s.trim_end_matches(['\r', '\n']).to_string());
             }
-            buf.clear();
+            raw.clear();
         }
         return lines;
     }
     const CHUNK: u64 = 256 * 1024;
+    const MAX_CARRY_LINE: usize = 4 * 1024 * 1024;
     let floor = len.saturating_sub(max_scan);
     let mut pos = len;
     let mut carry = Vec::<u8>::new();
+    let mut skip_oversized = false;
     let mut rev_lines = Vec::<String>::new();
     let stop_before = min_cut_unix.saturating_sub(3_600);
     while pos > floor {
@@ -1669,18 +1682,36 @@ fn recent_jsonl_lines(path: &Path, max_full: u64, max_scan: u64, min_cut_unix: i
             break;
         }
         pos = start;
-        chunk.extend_from_slice(&carry);
-        carry.clear();
+        if skip_oversized {
+            if let Some(nl) = chunk.iter().rposition(|&b| b == b'\n') {
+                chunk.truncate(nl);
+                skip_oversized = false;
+            } else {
+                continue;
+            }
+        }
+        if !carry.is_empty() {
+            chunk.extend_from_slice(&carry);
+            carry.clear();
+        }
         let mut end = chunk.len();
         let first_nl = chunk.iter().position(|&b| b == b'\n');
         let slice_start = if pos > 0 {
             match first_nl {
                 Some(nl) => {
-                    carry.extend_from_slice(&chunk[..nl]);
+                    if nl <= MAX_CARRY_LINE {
+                        carry.extend_from_slice(&chunk[..nl]);
+                    } else {
+                        skip_oversized = true;
+                    }
                     nl + 1
                 }
                 None => {
-                    carry = chunk;
+                    if chunk.len() <= MAX_CARRY_LINE {
+                        carry = chunk;
+                    } else {
+                        skip_oversized = true;
+                    }
                     continue;
                 }
             }
@@ -1869,14 +1900,14 @@ pub fn profile_usage(agent: AgentKind, root: &Path) -> ProfileUsageReport {
             for (mtime, path) in files.into_iter().take(128) {
                 let fallback_ts = unix_secs(mtime);
                 let parsed = parse_claude_usage_file(&path, fallback_ts, min_cut_unix);
-                for (id, entry, ts) in parsed.by_id {
-                    let slot = by_id.entry(id).or_insert((TokenUsage::default(), ts));
+                for (id, entry, ts) in &parsed.by_id {
+                    let slot = by_id.entry(id.clone()).or_insert((TokenUsage::default(), *ts));
                     slot.0.input = slot.0.input.max(entry.input);
                     slot.0.output = slot.0.output.max(entry.output);
                     slot.0.cache_read = slot.0.cache_read.max(entry.cache_read);
-                    slot.1 = slot.1.max(ts);
+                    slot.1 = slot.1.max(*ts);
                 }
-                anons.extend(parsed.anons);
+                anons.extend(parsed.anons.iter().copied());
             }
             for (u, ts) in by_id.into_values().chain(anons) {
                 if ts >= cut_7d {
@@ -1928,7 +1959,8 @@ pub fn profile_usage(agent: AgentKind, root: &Path) -> ProfileUsageReport {
             for (mtime, path) in files.into_iter().take(64) {
                 let fallback_ts = unix_secs(mtime);
                 let parsed = parse_codex_usage_file(&path, fallback_ts, min_codex_cut);
-                if let Some((ev_ts, is_primary_id, rl)) = parsed.best_rl {
+                if let Some((ev_ts, is_primary_id, rl)) = &parsed.best_rl {
+                    let (ev_ts, is_primary_id) = (*ev_ts, *is_primary_id);
                     let pt = rl["plan_type"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
                     let mut tmp = ProfileUsageReport::default();
                     let (e5a, ela) = apply_codex_window(&mut tmp, &rl["primary"], now_unix, true);
@@ -1955,7 +1987,7 @@ pub fn profile_usage(agent: AgentKind, root: &Path) -> ProfileUsageReport {
                         }
                     }
                 }
-                turn_tokens.extend(parsed.turns);
+                turn_tokens.extend(parsed.turns.iter().copied());
             }
 
             let mut server_5h = WindowQuota::default();
@@ -2114,7 +2146,7 @@ pub fn profile_usage(agent: AgentKind, root: &Path) -> ProfileUsageReport {
             for (mtime, path) in transcripts.into_iter().take(128) {
                 let fallback_ts = unix_secs(mtime);
                 let parsed = parse_agy_usage_file(&path, fallback_ts, cut_7d);
-                for (ts, is_user, u) in parsed.events {
+                for &(ts, is_user, u) in &parsed.events {
                     if is_user {
                         saw_user_turns = true;
                         if ts >= cut_7d {

@@ -886,7 +886,9 @@ impl App {
         let ghost = Rect::from_min_size(pos + vec2(12.0, 10.0), g.size() + vec2(20.0, 10.0));
         fg.rect(ghost, CornerRadius::same(style::RADIUS), p.surface, Stroke::new(1.0, p.border_strong), egui::StrokeKind::Inside);
         fg.galley(ghost.min + vec2(10.0, 5.0), g, p.text);
-        ui.ctx().request_repaint();
+        if self.tab_spring.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+        }
         if released {
             self.tab_drag = None;
             self.pane_drag = None;
@@ -1566,6 +1568,9 @@ impl App {
                 } else {
                     let rem_dur = banner.reset_at.saturating_duration_since(now);
                     let rem = rem_dur.as_secs() + u64::from(rem_dur.subsec_nanos() > 0);
+                    if rem > 0 {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                    }
                     let mut body = if rem > 0 { tf("Resets in {}", &[&crate::profiles::format_countdown(rem)]) } else { String::new() };
                     if let Some(first) = next.first() {
                         if !body.is_empty() {

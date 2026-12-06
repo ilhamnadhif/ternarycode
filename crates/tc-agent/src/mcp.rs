@@ -7,7 +7,7 @@
 //! (only macOS for now), it lists no tools.
 
 use std::io::{BufRead, Write};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -40,8 +40,18 @@ in a window of its own; the tools act in it until it closes. When the user asks 
 browser or its tab, browser_close closes the page you work in. Never type the user's passwords \
 or one-time codes: ask the user to type them there.";
 
+/// Cached schema value for [`tools`].
+fn tools_cached() -> &'static Value {
+    static TOOLS: OnceLock<Value> = OnceLock::new();
+    TOOLS.get_or_init(build_tools)
+}
+
 /// The tools, as `tools/list` gives them.
 pub fn tools() -> Value {
+    tools_cached().clone()
+}
+
+fn build_tools() -> Value {
     let r#ref = json!({"type": "string", "description": "The element's ref from the last snapshot (e.g. e12)."});
     let element = json!({"type": "string", "description": "What the element is, in a few words (shown to the user, e.g. “Add to cart” button)."});
     json!([
@@ -193,7 +203,7 @@ fn answer_with(
         "tools/call" => {
             let name = msg["params"]["name"].as_str().unwrap_or("");
             let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
-            let known = tools().as_array().is_some_and(|t| t.iter().any(|x| x["name"] == name));
+            let known = tools_cached().as_array().is_some_and(|t| t.iter().any(|x| x["name"] == name));
             match env {
                 Some(pane) if available && known => tool_result(&call(pane, name, &args)),
                 _ => return Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": format!("Unknown tool: {name}")}})),
@@ -232,14 +242,18 @@ pub(crate) struct Pane {
 #[cfg(unix)]
 pub(crate) fn call_app(p: &Pane, name: &str, args: &Value) -> Value {
     use std::io::Read;
+    use std::time::Duration;
+    const MAX_REPLY: u64 = 32 * 1024 * 1024;
     let msg = crate::protocol::CallMsg { pane: p.pane, token: p.token.clone(), agent: p.agent.clone(), call: name.to_string(), args: args.clone() };
     let result = (|| -> std::io::Result<Value> {
         let mut stream = std::os::unix::net::UnixStream::connect(&p.sock)?;
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(15 * 60 + 10)));
         let mut line = serde_json::to_vec(&msg)?;
         line.push(b'\n');
         stream.write_all(&line)?;
         let mut answer = Vec::new();
-        stream.read_to_end(&mut answer)?;
+        stream.take(MAX_REPLY).read_to_end(&mut answer)?;
         Ok(serde_json::from_slice(&answer)?)
     })();
     result.unwrap_or_else(|_| json!({"error": "TernaryCode did not answer: is it still running?"}))
@@ -294,6 +308,7 @@ pub fn run(args: &[String]) -> i32 {
         let _ = writeln!(o, "{v}");
         let _ = o.flush();
     };
+    const MAX_CONCURRENT_CALLS: usize = 32;
     let mut calls = Vec::new();
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
@@ -306,18 +321,26 @@ pub fn run(args: &[String]) -> i32 {
         // A tool call can wait long (a page loading, the user asked): each runs on its own
         // thread, so pings and other calls are answered meanwhile.
         if msg["method"] == "tools/call" {
+            calls.retain(|c: &std::thread::JoinHandle<()>| !c.is_finished());
+            if calls.len() >= MAX_CONCURRENT_CALLS {
+                if let Some(id) = msg.get("id").cloned() {
+                    write(&out, &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "Too many concurrent browser tool calls"}}));
+                }
+                continue;
+            }
             let (out, env) = (out.clone(), env.clone());
             calls.push(std::thread::spawn(move || {
                 if let Some(a) = answer(&msg, &env, &call_app) {
                     write(&out, &a);
                 }
             }));
-            calls.retain(|c| !c.is_finished());
         } else if let Some(a) = answer(&msg, &env, &call_app) {
             write(&out, &a);
         }
     }
-    // The input ended: the calls still running are answered before it exits.
+    // Wait for in-flight calls to write their JSON-RPC responses (e.g. one-shot piped requests
+    // where stdin closes immediately after sending the call). Each call is bounded by
+    // `call_app`'s socket timeout and exits promptly if the app closes its socket.
     for c in calls {
         let _ = c.join();
     }

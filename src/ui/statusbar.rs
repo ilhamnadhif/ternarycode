@@ -279,8 +279,10 @@ impl App {
         for i in held {
             if let Some(t) = self.toasts.get_mut(i) {
                 let keep = life(t).saturating_sub(Duration::from_millis(1500));
-                if now.duration_since(t.at) > keep {
-                    t.at = now - keep;
+                if now.duration_since(t.at) > keep
+                    && let Some(at) = now.checked_sub(keep)
+                {
+                    t.at = at;
                 }
             }
         }

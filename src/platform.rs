@@ -646,6 +646,8 @@ pub fn parse_file_uri_list(text: &str) -> Vec<std::path::PathBuf> {
     out
 }
 
+static CLIPBOARD_FILES_CACHE: std::sync::Mutex<Option<(std::time::Instant, bool)>> = std::sync::Mutex::new(None);
+
 /// Reads copied files/folders from the OS clipboard (e.g. `⌘C` in Finder, `Ctrl+C` in Explorer/Files).
 pub fn clipboard_files() -> Vec<std::path::PathBuf> {
     #[cfg(debug_assertions)]
@@ -654,7 +656,33 @@ pub fn clipboard_files() -> Vec<std::path::PathBuf> {
     {
         return paths.clone();
     }
-    os_clipboard_files()
+    let files = os_clipboard_files();
+    if let Ok(mut c) = CLIPBOARD_FILES_CACHE.lock() {
+        *c = Some((std::time::Instant::now(), !files.is_empty()));
+    }
+    files
+}
+
+/// Fast TTL-cached check for whether the OS clipboard currently contains files/folders, so open
+/// context menus never spawn `wl-paste`/`xclip` or poll `NSPasteboard`/`OpenClipboard` at 60-120 Hz.
+pub fn has_clipboard_files_cached() -> bool {
+    #[cfg(debug_assertions)]
+    if let Ok(guard) = E2E_CLIPBOARD_FILES.lock()
+        && let Some(paths) = guard.as_ref()
+    {
+        return !paths.is_empty();
+    }
+    if let Ok(c) = CLIPBOARD_FILES_CACHE.lock()
+        && let Some((at, has)) = *c
+        && at.elapsed() < std::time::Duration::from_millis(500)
+    {
+        return has;
+    }
+    let has = !os_clipboard_files().is_empty();
+    if let Ok(mut c) = CLIPBOARD_FILES_CACHE.lock() {
+        *c = Some((std::time::Instant::now(), has));
+    }
+    has
 }
 
 /// Writes files/folders to the OS clipboard so they can be pasted into folders in TernaryCode or Finder.
@@ -669,7 +697,11 @@ pub fn copy_files_to_clipboard(paths: &[std::path::PathBuf]) -> bool {
         set_e2e_clipboard_files(Some(paths.to_vec()));
         return true;
     }
-    os_copy_files_to_clipboard(paths)
+    let ok = os_copy_files_to_clipboard(paths);
+    if ok && let Ok(mut c) = CLIPBOARD_FILES_CACHE.lock() {
+        *c = Some((std::time::Instant::now(), true));
+    }
+    ok
 }
 
 #[cfg(target_os = "macos")]
@@ -751,11 +783,21 @@ fn os_clipboard_files() -> Vec<std::path::PathBuf> {
         fn DragQueryFileW(hdrop: *mut c_void, i_file: u32, lpsz_file: *mut u16, cch: u32) -> u32;
     }
     let mut out = Vec::new();
-    // SAFETY: OpenClipboard is paired with CloseClipboard on success; DragQueryFileW reads CF_HDROP.
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            // SAFETY: Constructed only after a successful `OpenClipboard`.
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+    // SAFETY: OpenClipboard is paired with RAII `ClipboardGuard` on success; DragQueryFileW reads CF_HDROP.
     unsafe {
         if OpenClipboard(std::ptr::null_mut()) == 0 {
             return out;
         }
+        let _guard = ClipboardGuard;
         let hdrop = GetClipboardData(CF_HDROP);
         if !hdrop.is_null() {
             let count = DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0);
@@ -771,7 +813,6 @@ fn os_clipboard_files() -> Vec<std::path::PathBuf> {
                 }
             }
         }
-        CloseClipboard();
     }
     out
 }

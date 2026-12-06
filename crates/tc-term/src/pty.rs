@@ -18,6 +18,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -247,6 +248,9 @@ impl LocalPty {
     /// through `exec` (see [`LocalPty::prepare_handoff`]), and `pid` its program, still this
     /// process's child (exec keeps the pid). Fails when either is not what it should be.
     pub fn adopt(master: RawFd, pid: u32) -> io::Result<Arc<Self>> {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid child pid"));
+        }
         // SAFETY: fcntl and isatty on an fd number; nothing is assumed about it until checked.
         unsafe {
             if libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC) == -1 || libc::isatty(master) == 0 {
@@ -351,7 +355,10 @@ impl LocalPty {
                 libc::CLD_KILLED | libc::CLD_DUMPED => Some(ExitInfo::Signal(status)),
                 _ => None,
             }
-        } else if io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+        } else if matches!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD | libc::EINVAL)
+        ) {
             Some(ExitInfo::Unknown)
         } else {
             None
@@ -366,7 +373,7 @@ impl LocalPty {
 
     /// Sends a signal to the program's process group and to the foreground job's.
     pub fn signal(&self, sig: i32) {
-        if self.poll_exit().is_some() {
+        if self.pid == 0 || self.pid > i32::MAX as u32 || self.poll_exit().is_some() {
             return;
         }
         let fg = self.foreground_pgid();
@@ -423,7 +430,12 @@ impl Drop for LocalPty {
         // SIGHUP the shell and its foreground job, close the master fd right away so the slave
         // side sees EOF/HUP without waiting 2 seconds, then reap (escalating to SIGKILL if it
         // ignores SIGHUP). Never blocks the UI thread.
+        let unknown = *self.exit.lock() == Some(ExitInfo::Unknown);
         if let Some(file) = self.pty.lock().take() {
+            if unknown || self.pid == 0 || self.pid > i32::MAX as u32 {
+                drop(file);
+                return;
+            }
             let pid = self.pid as libc::pid_t;
             // SAFETY: tcgetpgrp on our still-open master fd.
             let fg = unsafe {
@@ -516,13 +528,14 @@ pub enum SessionEvent {
 #[derive(Clone)]
 pub struct Session {
     pub pty: Arc<LocalPty>,
-    input: mpsc::UnboundedSender<Vec<u8>>,
+    input: mpsc::Sender<Vec<u8>>,
     stop: Arc<Stop>,
 }
 
 /// Asks the reader to stop, and tells when it has.
 #[derive(Default)]
 struct Stop {
+    requested: AtomicBool,
     asked: tokio::sync::Notify,
     done: std::sync::Mutex<bool>,
     ended: std::sync::Condvar,
@@ -531,7 +544,7 @@ struct Stop {
 impl Session {
     pub fn write(&self, bytes: Vec<u8>) {
         if !bytes.is_empty() {
-            let _ = self.input.send(bytes);
+            let _ = self.input.try_send(bytes);
         }
     }
 
@@ -539,6 +552,7 @@ impl Session {
     /// terminal for whoever reads it after (the app restarting in place). Waits up to `wait`
     /// for the reader to finish what it was doing; true once it has. No `Exited` event follows.
     pub fn stop_reading(&self, wait: Duration) -> bool {
+        self.stop.requested.store(true, Ordering::Release);
         self.stop.asked.notify_one();
         let done = self.stop.done.lock().unwrap_or_else(|e| e.into_inner());
         let (done, _) = self
@@ -565,8 +579,9 @@ pub fn start(
 ) -> io::Result<Session> {
     let read_file = pty.dup_master()?;
     let write_file = pty.dup_master()?;
-    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(512);
     let stop = Arc::new(Stop::default());
+    let writer_stop = Arc::new(tokio::sync::Notify::new());
     let session = Session {
         pty: pty.clone(),
         input: tx.clone(),
@@ -574,22 +589,37 @@ pub fn start(
     };
 
     // Writer.
+    let writer_cancel = writer_stop.clone();
     rt.spawn(async move {
         // SAFETY: the `File` owns its (duplicated) fd for as long as the AsyncFd lives.
         let Ok(writer) = (unsafe { AsyncFd::register_with_interest(write_file, Interest::WRITABLE) })
         else {
             return;
         };
-        while let Some(data) = rx.recv().await {
+        loop {
+            let data = tokio::select! {
+                biased;
+                _ = writer_cancel.notified() => return,
+                msg = rx.recv() => match msg {
+                    Some(d) => d,
+                    None => return,
+                },
+            };
             let mut off = 0;
             while off < data.len() {
-                let Ok(mut guard) = writer.writable().await else {
-                    return;
+                let mut guard = tokio::select! {
+                    biased;
+                    _ = writer_cancel.notified() => return,
+                    res = writer.writable() => match res {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    },
                 };
                 match guard.try_io(|inner| {
                     let mut f: &File = inner.get_ref();
                     f.write(&data[off..])
                 }) {
+                    Ok(Ok(0)) => return,
                     Ok(Ok(n)) => off += n,
                     Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {}
                     Ok(Err(_)) => return,
@@ -601,17 +631,25 @@ pub fn start(
 
     // Reader.
     rt.spawn(async move {
-        struct StopGuard(Arc<Stop>);
+        struct StopGuard {
+            stop: Arc<Stop>,
+            writer_stop: Arc<tokio::sync::Notify>,
+        }
         impl Drop for StopGuard {
             fn drop(&mut self) {
-                *self.0.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                self.0.ended.notify_all();
+                self.writer_stop.notify_one();
+                *self.stop.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                self.stop.ended.notify_all();
             }
         }
-        // Always mark `stop.done` on any exit path so `stop_reading` never hangs after the
-        // reader task has already finished.
-        let _stop_guard = StopGuard(stop.clone());
+        // Always mark `stop.done` and stop the writer task on any exit path so `stop_reading`
+        // never hangs and the dup'd master fd is released as soon as the session ends.
+        let _stop_guard = StopGuard {
+            stop: stop.clone(),
+            writer_stop,
+        };
         let mut children = child_signals();
+        let mut children_alive = true;
         // SAFETY: as above.
         let reader = match unsafe { AsyncFd::register_with_interest(read_file, Interest::READABLE) } {
             Ok(r) => r,
@@ -625,7 +663,7 @@ pub fn start(
         let mut buf = vec![0u8; READ_BUF];
         let deliver = |fed: Fed| {
             if !fed.reply.is_empty() {
-                let _ = tx.send(fed.reply.clone());
+                let _ = tx.try_send(fed.reply.clone());
             }
             on_event(SessionEvent::Output(fed));
         };
@@ -659,6 +697,9 @@ pub fn start(
             return;
         }
         loop {
+            if stop.requested.load(Ordering::Acquire) {
+                return;
+            }
             let deadline = feeder.lock().sync_deadline();
             let sync = async {
                 match deadline {
@@ -673,6 +714,7 @@ pub fn start(
                 }
             };
             tokio::select! {
+                biased;
                 // Whatever is read before it stops is in the terminal, which is drawn for the
                 // next run only once it has stopped.
                 _ = stop.asked.notified() => {
@@ -727,8 +769,9 @@ pub fn start(
                     fg_due = None;
                     check_fg(&mut fg_seen, &mut fg_checked);
                 }
-                changed = children.changed() => {
+                changed = children.changed(), if children_alive => {
                     if changed.is_err() {
+                        children_alive = false;
                         continue;
                     }
                     if pty.poll_exit().is_some() {
@@ -1027,6 +1070,22 @@ mod tests {
             "PTY throughput: {} MB in {secs:.2} s = {:.0} MB/s ({bytes_events} reads)",
             written / (1024 * 1024),
             written as f64 / (1024.0 * 1024.0) / secs
+        );
+    }
+
+    #[test]
+    fn adopt_rejects_invalid_pids() {
+        assert_eq!(
+            LocalPty::adopt(999_999, 0).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            LocalPty::adopt(999_999, u32::MAX).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            LocalPty::adopt(999_999, i32::MAX as u32 + 1).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
         );
     }
 }

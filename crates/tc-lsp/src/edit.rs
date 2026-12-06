@@ -115,6 +115,9 @@ pub fn apply(text: &str, edits: &[TextEdit], enc: Encoding) -> Result<String, St
             break;
         }
     }
+    for &w in next {
+        at.insert(w, text.len());
+    }
     let byte = |c: usize| at.get(&c).copied().unwrap_or_else(|| byte_of(text, c));
     let offsets: Vec<(usize, usize)> = spans.iter().map(|(a, b, _)| (byte(*a), byte(*b))).collect();
     for ((_, _, new), (ba, bb)) in spans.iter().zip(offsets) {

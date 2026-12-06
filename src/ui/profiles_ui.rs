@@ -1013,7 +1013,7 @@ impl App {
                 }
                 c.row(project, &note, |ui| {
                     if let Some(pr) = prof {
-                        let g = ui.painter().layout_no_wrap(pr.clone(), style::mono(style::DATA), p.accent_text);
+                        let g = ui.painter().layout_no_wrap(pr.to_uppercase(), style::mono(style::DATA), p.accent_text);
                         let (r, _) = ui.allocate_exact_size(vec2(g.size().x + 12.0, 18.0), Sense::hover());
                         paint_plan_badge(ui.painter(), r.left_center(), pr, 18.0, &p);
                     }

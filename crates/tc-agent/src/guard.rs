@@ -131,13 +131,28 @@ fn segments(command: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
-    for c in command.chars() {
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
         match quote {
+            Some('"') if c == '\\' => {
+                cur.push(c);
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
             Some(q) if c == q => {
                 quote = None;
                 cur.push(c);
             }
             Some(_) => cur.push(c),
+            None if c == '\\' => {
+                cur.push(c);
+                if let Some(&n) = chars.peek()
+                    && matches!(n, ' ' | '\t' | '"' | '\'' | '\\' | ';' | '|' | '&' | '(' | ')' | '`')
+                {
+                    cur.push(chars.next().unwrap_or(n));
+                }
+            }
             None if c == '"' || c == '\'' => {
                 quote = Some(c);
                 cur.push(c);
@@ -156,10 +171,27 @@ fn words(segment: &str) -> Vec<String> {
     let mut cur = String::new();
     let mut quote: Option<char> = None;
     let mut any = false;
-    for c in segment.chars() {
+    let mut chars = segment.chars().peekable();
+    while let Some(c) = chars.next() {
         match quote {
+            Some('"') if c == '\\' => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                    any = true;
+                }
+            }
             Some(q) if c == q => quote = None,
             Some(_) => cur.push(c),
+            None if c == '\\' => {
+                if let Some(&n) = chars.peek()
+                    && matches!(n, ' ' | '\t' | '"' | '\'' | '\\' | ';' | '|' | '&' | '(' | ')' | '`')
+                {
+                    cur.push(chars.next().unwrap_or(n));
+                    any = true;
+                } else {
+                    cur.push(c);
+                }
+            }
             None if c == '"' || c == '\'' => {
                 quote = Some(c);
                 any = true;
@@ -425,7 +457,12 @@ pub fn last_prompt(transcript: &Path) -> Option<String> {
     let mut buf = Vec::new();
     f.take(TAIL).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
-    text.lines().rev().find_map(|line| prompt_of(&serde_json::from_str(line).ok()?))
+    text.lines().rev().find_map(|line| {
+        if !line.contains("\"user\"") && !line.contains("\"user_message\"") {
+            return None;
+        }
+        prompt_of(&serde_json::from_str(line).ok()?)
+    })
 }
 
 /// A transcript line that is the user's own prompt: its text.

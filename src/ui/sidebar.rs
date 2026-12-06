@@ -1489,9 +1489,7 @@ pub fn attention_what(pane: &crate::pane::Pane) -> String {
 
 /// What a project's sidebar row shows.
 pub struct ProjectRow {
-    pub id: u64,
     pub name: String,
-    pub color: u8,
     /// What happens there (none when every shell idles).
     pub status: Option<Status>,
     /// Panes with something not seen yet.
@@ -1500,21 +1498,10 @@ pub struct ProjectRow {
     pub asks: usize,
     /// No shell started yet.
     pub asleep: bool,
-    /// A dot per pane (when there are several), in its status colour.
-    pub dots: Vec<egui::Color32>,
-    /// Under the name: the branch and how many files changed, else where it lives.
+    /// Branch and how many files changed.
     pub branch: Option<(String, usize)>,
-    pub place: String,
-    /// Under the name, at the right: what is at work or waits (its mark, text, colour).
-    pub chip: Option<(RowMark, String, egui::Color32)>,
-    /// How many worktrees are listed under it, and whether they are folded away.
+    /// How many worktrees are listed under it.
     pub worktrees: usize,
-    pub folded: bool,
-    /// A worktree: the commits its branch has that its base has not.
-    pub ahead: Option<usize>,
-    /// It has a browser with its page open: whether an agent uses it (a globe after the dots,
-    /// in the info colour then).
-    pub web: Option<bool>,
 }
 
 /// What leads a row's status: the status's glyph, the agent at work's logo, or an icon.
@@ -2083,6 +2070,7 @@ fn name_job(name: &str, marks: &[bool], font: egui::FontId, color: egui::Color32
 
 /// Where a project lives, short: its parent folder (`~/Developments`), or its last two names
 /// (`…/RUST/tools`).
+#[cfg(test)]
 fn folder_line(path: &std::path::Path) -> String {
     let parent = path.parent().unwrap_or(path);
     let short = crate::paths::contract_tilde(parent);
@@ -2096,84 +2084,34 @@ fn folder_line(path: &std::path::Path) -> String {
 
 impl App {
     pub fn project_row(&self, pr: &crate::project::Project, p: &style::Palette) -> ProjectRow {
+        let _ = p;
         let panes = pr.panes();
-        let waiting = panes
-            .iter()
-            .filter_map(|id| self.panes.get(id))
-            .filter(|pane| pane.tracker.wants_attention())
-            .count();
-        let asks = panes.iter().filter_map(|id| self.panes.get(id)).filter(|pane| pane.tracker.status == Status::NeedsInput).count();
-        let asleep = panes.iter().all(|id| self.panes.get(id).is_none_or(crate::pane::Pane::dormant));
-        let status = self.project_status(pr).map(|(s, _)| s);
-        let dots = if panes.len() > 1 {
-            panes.iter().take(4).filter_map(|id| self.panes.get(id)).map(|x| status::dot_color(x.tracker.status, p)).collect()
-        } else {
-            Vec::new()
-        };
-        // The status: what waits; else the agent or program at work (with its progress); else
-        // an agent that can be resumed.
-        let pane = self.project_pane(pr.id).and_then(|id| self.panes.get(&id));
-        let busy = pane.filter(|x| x.tracker.agent.is_some() || matches!(x.tracker.fg, tc_core::status::Foreground::Program { .. }));
-        let chip = match (pane, status) {
-            // Something waits (seen or not) or failed: the status says it.
-            (Some(x), Some(s)) if x.tracker.wants_attention() || matches!(x.tracker.status, Status::NeedsInput | Status::Failed(_)) => {
-                let s = if x.tracker.wants_attention() { s } else { x.tracker.status };
-                let text = match s {
-                    Status::Failed(_) => t("Failed").to_string(),
-                    Status::CommandDone => t("Finished").to_string(),
-                    _ => status::text(s),
-                };
-                Some((RowMark::Status(s), text, status::color(s, p)))
+        let mut waiting = 0usize;
+        let mut asks = 0usize;
+        let mut asleep = true;
+        for id in &panes {
+            if let Some(pane) = self.panes.get(id) {
+                if pane.tracker.wants_attention() {
+                    waiting += 1;
+                }
+                if pane.tracker.status == Status::NeedsInput {
+                    asks += 1;
+                }
+                if !pane.dormant() {
+                    asleep = false;
+                }
             }
-            _ => busy.map(|x| {
-                let s = x.tracker.status;
-                let c = match s {
-                    Status::Unknown | Status::Idle | Status::Ended => p.idle,
-                    _ => status::color(s, p),
-                };
-                let text = match x.progress {
-                    Some((_, Some(v))) => format!("{} · {v}%", x.label()),
-                    _ => x.label(),
-                };
-                let mark = match x.tracker.agent {
-                    Some(a) if super::agent_logo::has(a) => RowMark::Agent(a),
-                    Some(_) if s == Status::Unknown => RowMark::Status(Status::Unknown),
-                    _ if s == Status::Running => RowMark::Icon(icons::TERMINAL_WINDOW),
-                    _ => RowMark::Status(s),
-                };
-                (mark, text, c)
-            }),
-        };
-        let chip = chip.or_else(|| {
-            panes
-                .iter()
-                .filter_map(|id| self.panes.get(id))
-                .any(|x| x.resume.is_some())
-                .then(|| (RowMark::Icon(icons::CLOCK_COUNTER_CLOCKWISE), t("Can resume").to_string(), p.idle))
-        });
-        // A worktree: gone, merged (when nothing else is to say), commits ahead.
-        let chip = match (pr.is_worktree(), chip) {
-            (true, _) if pr.missing => Some((RowMark::Status(Status::Failed(1)), t("Folder not found").to_string(), p.err)),
-            (true, None) if pr.git.as_ref().is_some_and(|g| g.merged) => Some((RowMark::Status(Status::Done), t("Merged").to_string(), p.ok)),
-            (_, chip) => chip,
-        };
+        }
+        let status = self.project_status(pr).map(|(s, _)| s);
         let worktrees: Vec<&crate::project::Project> = self.projects.iter().filter(|x| x.parent == Some(pr.id)).collect();
         let mut row = ProjectRow {
-            id: pr.id,
             name: pr.name.clone(),
-            color: pr.color,
             status,
             waiting,
             asks,
             asleep,
-            dots,
             branch: pr.git.as_ref().map(|g| (g.branch.clone(), g.changed)),
-            place: if asleep { t("Not started").to_string() } else { folder_line(&pr.path) },
-            chip,
             worktrees: worktrees.len(),
-            folded: pr.folded,
-            ahead: pr.is_worktree().then(|| pr.git.as_ref().map_or(0, |g| g.ahead)),
-            web: self.browsers.values().filter(|b| b.project == pr.id && b.live()).map(|b| b.driven()).max(),
         };
         // When a project's worktrees are not currently expanded under it (folded or unselected Idle),
         // roll up their waiting count and most urgent status onto the parent project row.
@@ -2190,7 +2128,6 @@ impl App {
                 let rank = |s: Option<Status>| s.and_then(Status::priority).unwrap_or(u8::MAX);
                 if rank(kid.status) < rank(row.status) {
                     row.status = kid.status;
-                    row.chip = kid.chip.map(|(mark, text, c)| (mark, format!("{} · {text}", kid.name), c));
                 }
             }
         }

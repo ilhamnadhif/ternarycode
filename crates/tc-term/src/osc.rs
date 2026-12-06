@@ -299,18 +299,21 @@ fn parse(num: u32, text: &str) -> Option<OscSignal> {
             if payload.is_empty() {
                 return None;
             }
-            let is_body = meta.split(':').any(|kv| kv == "p=body");
-            Some(if is_body {
-                OscSignal::Notify {
+            let part = meta
+                .split(':')
+                .find_map(|kv| kv.strip_prefix("p="));
+            match part {
+                Some("body") => Some(OscSignal::Notify {
                     title: None,
                     body: payload.to_string(),
-                }
-            } else {
-                OscSignal::Notify {
+                }),
+                None | Some("title") => Some(OscSignal::Notify {
                     title: Some(payload.to_string()),
                     body: String::new(),
-                }
-            })
+                }),
+                // Non-display metadata parts (`p=?`, `p=close`, `p=alive`, `p=icon`, etc.).
+                Some(_) => None,
+            }
         }
         133 => {
             let mut parts = text.split(';');
@@ -522,6 +525,27 @@ mod tests {
             vec![OscSignal::Notify {
                 title: Some("Agén".into()),
                 body: "Selesai ✓".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn osc99_ignores_non_display_metadata_parts() {
+        assert!(scan_all(b"\x1b]99;p=?;query\x07").is_empty());
+        assert!(scan_all(b"\x1b]99;i=1:p=close;bye\x07").is_empty());
+        assert!(scan_all(b"\x1b]99;i=1:p=icon;data\x07").is_empty());
+        assert_eq!(
+            scan_all(b"\x1b]99;i=1:p=title;Build done\x07"),
+            vec![OscSignal::Notify {
+                title: Some("Build done".into()),
+                body: String::new(),
+            }]
+        );
+        assert_eq!(
+            scan_all(b"\x1b]99;i=1:p=body;0 errors\x07"),
+            vec![OscSignal::Notify {
+                title: None,
+                body: "0 errors".into(),
             }]
         );
     }

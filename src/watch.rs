@@ -47,13 +47,19 @@ impl Watchers {
         let (folders_tx, folders) = std::sync::mpsc::channel::<PathBuf>();
         #[cfg(target_os = "linux")]
         let new_folders = folders_tx.clone();
+        let canonical_root = crate::paths::canonical(&root);
         let r = root.clone();
+        let rc = canonical_root.clone();
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             let Ok(event) = res else { return };
             if matches!(event.kind, notify::EventKind::Access(_)) {
                 return;
             }
-            let paths: Vec<PathBuf> = event.paths.into_iter().filter(|p| !ignored(&r, p)).collect();
+            let paths: Vec<PathBuf> = event
+                .paths
+                .into_iter()
+                .filter(|p| !ignored(&r, p) && !ignored(&rc, p))
+                .collect();
             if paths.is_empty() {
                 return;
             }

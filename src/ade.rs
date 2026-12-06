@@ -216,7 +216,7 @@ impl App {
         if list.is_empty() {
             list = profiles::default_profiles();
         }
-        list.sort_by_key(|p| (p.fallback_order, p.id.clone()));
+        list.sort_by(|a, b| a.fallback_order.cmp(&b.fallback_order).then_with(|| a.id.cmp(&b.id)));
         list
     }
 
@@ -483,7 +483,9 @@ impl App {
                         pane.limit_wait_new_turn = true;
                     }
                 } else {
-                    wake_at(banner.reset_at.saturating_duration_since(now).min(Duration::from_secs(1)));
+                    // Visible banners schedule their own 1s countdown repaints in `focus.rs`;
+                    // here we only need to wake when the banner expires.
+                    wake_at(banner.reset_at.saturating_duration_since(now));
                 }
             }
         }
@@ -513,17 +515,19 @@ impl App {
                 }
                 continue;
             }
+            let prev_check = pane.last_limit_check;
             pane.last_limit_check = now;
+            let had_new_output = pane.last_output > prev_check || pane.output_seq != pane.last_limit_scan_seq;
             if need_agy_plan
                 && agy_plan.is_none()
                 && pane.tracker.agent == Some(AgentKind::Antigravity)
+                && had_new_output
             {
                 let wide_tail = pane.screen_tail(60);
                 agy_plan = profiles::detect_agy_plan(&wide_tail);
             }
-            let tail = pane.screen_tail(24);
-            if supports_prof {
-                let ignore_limit = if let Some(until) = pane.limit_ignore_until {
+            let ignore_limit = if supports_prof {
+                if let Some(until) = pane.limit_ignore_until {
                     if now < until {
                         wake_at(until.saturating_duration_since(now));
                         true
@@ -533,38 +537,47 @@ impl App {
                     }
                 } else {
                     false
-                };
-                if !ignore_limit && pane.output_seq != pane.last_limit_scan_seq {
-                    pane.last_limit_scan_seq = pane.output_seq;
-                    if pane.limit_wait_new_turn {
-                        // Resumed/replaying/dismissed session: absorb any historical rate-limit
-                        // text as baseline without firing a notice until a new turn runs.
-                        pane.snapshot_historical_limits_from(&tail);
-                    } else if let Some(hit) = profiles::detect_rate_limit(&tail) {
-                        let current_count = profiles::count_rate_limit_lines(&tail);
-                        let norm = crate::pane::normalize_limit_sig(&hit.reason);
-                        if !pane.is_limit_suppressed(&hit, current_count)
-                            && pane.last_limit_sig.as_deref() != Some(norm.as_str())
-                        {
-                            pane.last_limit_sig = Some(norm);
-                            detected.push((pane.id, hit));
-                        }
-                    } else {
-                        pane.last_limit_sig = None;
-                        // Only drop historical suppression once the old rate-limit text has
-                        // completely left the entire 24-line tail (never wipe it just because a
-                        // resize or spinner briefly pushed it past the bottom 10 lines).
-                        if pane.rate_limit.is_none()
-                            && profiles::collect_rate_limit_lines(&tail).is_empty()
-                        {
-                            pane.pre_turn_limit_count = 0;
-                            pane.dismissed_limit_sigs.clear();
-                            pane.dismissed_limit_patterns.clear();
-                        }
+                }
+            } else {
+                true
+            };
+            let need_limit = supports_prof && !ignore_limit && pane.output_seq != pane.last_limit_scan_seq;
+            let check_trust = (!pane.tracker.hooks_active || pane.tracker.agent == Some(AgentKind::Codex))
+                && (had_new_output || pane.last_trust_sig.is_some());
+            if !need_limit && !check_trust {
+                continue;
+            }
+            let tail = pane.screen_tail(24);
+            if need_limit {
+                pane.last_limit_scan_seq = pane.output_seq;
+                if pane.limit_wait_new_turn {
+                    // Resumed/replaying/dismissed session: absorb any historical rate-limit
+                    // text as baseline without firing a notice until a new turn runs.
+                    pane.snapshot_historical_limits_from(&tail);
+                } else if let Some(hit) = profiles::detect_rate_limit(&tail) {
+                    let current_count = profiles::count_rate_limit_lines(&tail);
+                    let norm = crate::pane::normalize_limit_sig(&hit.reason);
+                    if !pane.is_limit_suppressed(&hit, current_count)
+                        && pane.last_limit_sig.as_deref() != Some(norm.as_str())
+                    {
+                        pane.last_limit_sig = Some(norm);
+                        detected.push((pane.id, hit));
+                    }
+                } else {
+                    pane.last_limit_sig = None;
+                    // Only drop historical suppression once the old rate-limit text has
+                    // completely left the entire 24-line tail (never wipe it just because a
+                    // resize or spinner briefly pushed it past the bottom 10 lines).
+                    if pane.rate_limit.is_none()
+                        && profiles::collect_rate_limit_lines(&tail).is_empty()
+                    {
+                        pane.pre_turn_limit_count = 0;
+                        pane.dismissed_limit_sigs.clear();
+                        pane.dismissed_limit_patterns.clear();
                     }
                 }
             }
-            if !pane.tracker.hooks_active || pane.tracker.agent == Some(AgentKind::Codex) {
+            if check_trust {
                 let auto_trusting = self
                     .active_automation_runs
                     .values()
@@ -780,10 +793,11 @@ impl App {
         });
     }
 
-    /// Zero-allocation count of sessions (live agent panes + cached disk sessions) for a collapsed project row.
+    /// Count of sessions (live agent panes + cached disk sessions) for a collapsed project row.
     pub fn project_sessions_count(&self, proj: &crate::project::Project) -> usize {
+        let panes = proj.panes();
         let mut live_count = 0usize;
-        for pane_id in proj.panes() {
+        for &pane_id in &panes {
             if let Some(pane) = self.panes.get(&pane_id)
                 && pane.alive()
                 && pane.tracker.agent.is_some()
@@ -794,8 +808,8 @@ impl App {
         let disk_count = self.project_sessions.get(&proj.id).map_or(0, |disk| {
             disk.iter()
                 .filter(|item| {
-                    !proj.panes().into_iter().any(|pid| {
-                        self.panes.get(&pid).is_some_and(|p| {
+                    !panes.iter().any(|pid| {
+                        self.panes.get(pid).is_some_and(|p| {
                             p.alive()
                                 && p.tracker.agent == Some(item.agent)
                                 && p.agent_session.as_deref() == Some(item.id.as_str())
@@ -1718,7 +1732,6 @@ impl App {
                             resets_at_unix: now_unix.saturating_add(secs as i64),
                         }
                     });
-                let output = profiles::redact_secrets(&p.screen_tail(45), &secrets);
                 let pane_agent = p
                     .tracker
                     .agent
@@ -1727,8 +1740,10 @@ impl App {
                 let supports_profiles = pane_agent.is_some_and(profiles::supports_profile);
                 // The agents the phone wraps: what they ask and what they are doing.
                 let wrapped = pane_agent.filter(|a| matches!(a, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity));
-                let (prompt, activity) = if wrapped.is_some() || p.tracker.status == Status::NeedsInput {
+                let (output, prompt, activity) = if wrapped.is_some() || p.tracker.status == Status::NeedsInput {
                     let (screen, cols) = p.screen_and_cols();
+                    let tail_slice = tail_n_lines(&screen, 45);
+                    let output = profiles::redact_secrets(tail_slice, &secrets);
                     let prompt = crate::agent_prompt::parse(wrapped, &screen, cols).map(|mut q| {
                         q.title = profiles::redact_secrets(&q.title, &secrets);
                         q.detail = q.detail.map(|d| profiles::redact_secrets(&d, &secrets));
@@ -1736,9 +1751,9 @@ impl App {
                         q
                     });
                     let activity = wrapped.map(|a| crate::agent_prompt::activity(Some(a), &screen));
-                    (prompt, activity)
+                    (output, prompt, activity)
                 } else {
-                    (None, None)
+                    (profiles::redact_secrets(&p.screen_tail(45), &secrets), None, None)
                 };
                 // What the pane is called (as in the sidebar): the conversation's name, which
                 // does not follow each prompt.
@@ -1994,6 +2009,23 @@ impl App {
     pub fn is_dock_right(&self) -> bool {
         self.settings.drawer_dock == DrawerDock::Right
     }
+}
+
+/// Returns a zero-allocation slice covering at most the last `max` lines of `s`.
+fn tail_n_lines(s: &str, max: usize) -> &str {
+    if max == 0 || s.is_empty() {
+        return "";
+    }
+    let mut lines = 0usize;
+    for (idx, b) in s.bytes().enumerate().rev() {
+        if b == b'\n' {
+            lines += 1;
+            if lines == max {
+                return &s[idx + 1..];
+            }
+        }
+    }
+    s
 }
 
 fn status_slug(s: Status) -> &'static str {

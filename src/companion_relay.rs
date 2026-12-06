@@ -193,7 +193,7 @@ async fn run_single_session(state: &Arc<ServerState>, cfg: &RelayConfig) -> Resu
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(128);
 
     // Writer task serializes all outbound WebSocket frames cleanly.
-    let writer_handle = tokio::spawn(async move {
+    let mut writer_handle = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
             if tokio::time::timeout(Duration::from_secs(10), ws_write.send(msg))
                 .await
@@ -205,7 +205,41 @@ async fn run_single_session(state: &Arc<ServerState>, cfg: &RelayConfig) -> Resu
         let _ = ws_write.close().await;
     });
 
-    let mut subs: HashMap<String, RelaySub> = HashMap::new();
+    struct SubTracker {
+        subs: HashMap<String, RelaySub>,
+        sse_clients: Arc<ServerState>,
+    }
+    impl SubTracker {
+        fn insert(&mut self, cid: String, sub: RelaySub) -> bool {
+            let added = self.subs.insert(cid, sub).is_none();
+            if added {
+                self.sse_clients.sse_clients.fetch_add(1, Ordering::AcqRel);
+            }
+            added
+        }
+        fn remove(&mut self, cid: &str) -> bool {
+            let removed = self.subs.remove(cid).is_some();
+            if removed {
+                self.sse_clients.sse_clients.fetch_sub(1, Ordering::AcqRel);
+            }
+            removed
+        }
+    }
+    impl Drop for SubTracker {
+        fn drop(&mut self) {
+            if !self.subs.is_empty() {
+                self.sse_clients.sse_clients.fetch_sub(self.subs.len(), Ordering::AcqRel);
+                self.subs.clear();
+            }
+        }
+    }
+
+    const MAX_RELAY_SUBS: usize = 128;
+    let mut tracker = SubTracker {
+        subs: HashMap::new(),
+        sse_clients: state.clone(),
+    };
+    let req_sem = Arc::new(tokio::sync::Semaphore::new(64));
     let mut events_rx = state.events.subscribe();
     let mut sd_rx = state.shutdown.subscribe();
     let mut auth_rx = state.auth_ver.subscribe();
@@ -225,29 +259,31 @@ async fn run_single_session(state: &Arc<ServerState>, cfg: &RelayConfig) -> Resu
                     break Ok(());
                 }
             }
+            _ = &mut writer_handle => {
+                break Err("Relay writer stopped".into());
+            }
             _ = auth_rx.changed() => {
                 let mut revoked = Vec::new();
                 {
                     let auth = state.auth.read();
-                    for (cid, sub) in &subs {
+                    for (cid, sub) in &tracker.subs {
                         if !auth.devices.contains_key(&sub.token_hash) {
                             revoked.push(cid.clone());
                         }
                     }
                 }
                 for cid in revoked {
-                    if subs.remove(&cid).is_some() {
-                        state.sse_clients.fetch_sub(1, Ordering::AcqRel);
-                        send_json(&out_tx, &OutboundMsg::Unsub {
+                    if tracker.remove(&cid) {
+                        send_json_reliable(&out_tx, &OutboundMsg::Unsub {
                             cid,
                             code: 4401,
                             reason: "revoked".into(),
-                        });
+                        }).await;
                     }
                 }
             }
             evt = events_rx.recv() => {
-                if subs.is_empty() {
+                if tracker.subs.is_empty() {
                     continue;
                 }
                 let payload = match evt {
@@ -255,7 +291,7 @@ async fn run_single_session(state: &Arc<ServerState>, cfg: &RelayConfig) -> Resu
                     Err(broadcast::error::RecvError::Lagged(_)) => state.snapshot.read().clone(),
                     Err(_) => break Ok(()),
                 };
-                let cids: Vec<String> = subs.keys().cloned().collect();
+                let cids: Vec<String> = tracker.subs.keys().cloned().collect();
                 send_json(&out_tx, &OutboundMsg::Bcast { cids, d: payload });
             }
             _ = ping_tick.tick() => {
@@ -268,7 +304,7 @@ async fn run_single_session(state: &Arc<ServerState>, cfg: &RelayConfig) -> Resu
                 }
             }
             _ = sse_ka_tick.tick() => {
-                if subs.values().any(|s| s.sse) {
+                if tracker.subs.values().any(|s| s.sse) {
                     send_json(&out_tx, &OutboundMsg::Ka);
                 }
             }
@@ -285,9 +321,19 @@ async fn run_single_session(state: &Arc<ServerState>, cfg: &RelayConfig) -> Resu
                         };
                         match msg {
                             InboundMsg::Req { id, m, p, q, auth, ip, b } => {
+                                let Ok(permit) = req_sem.clone().try_acquire_owned() else {
+                                    send_json_reliable(&out_tx, &OutboundMsg::Res {
+                                        id,
+                                        s: 503,
+                                        ct: "application/json".into(),
+                                        b: r#"{"error":"too many concurrent requests"}"#.into(),
+                                    }).await;
+                                    continue;
+                                };
                                 let st = state.clone();
                                 let tx = out_tx.clone();
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     let auth_opt = if auth.trim().is_empty() { None } else { Some(auth.as_str()) };
                                     let resp = dispatch_http_request(
                                         &st,
@@ -298,42 +344,50 @@ async fn run_single_session(state: &Arc<ServerState>, cfg: &RelayConfig) -> Resu
                                         parse_client_ip(&ip),
                                         b.as_bytes(),
                                     ).await;
-                                    send_json(&tx, &OutboundMsg::Res {
+                                    send_json_reliable(&tx, &OutboundMsg::Res {
                                         id,
                                         s: resp.status,
                                         ct: resp.content_type.to_string(),
                                         b: resp.body,
-                                    });
+                                    }).await;
                                 });
                             }
                             InboundMsg::Sub { cid, token, ip, sse } => {
                                 let tok_hash = hash_token(&token);
                                 let dev_id = state.auth.read().devices.get(&tok_hash).cloned();
                                 let Some(dev_id) = dev_id else {
-                                    send_json(&out_tx, &OutboundMsg::Unsub {
+                                    send_json_reliable(&out_tx, &OutboundMsg::Unsub {
                                         cid,
                                         code: 4401,
                                         reason: "unauthorized".into(),
-                                    });
+                                    }).await;
                                     continue;
                                 };
-                                if subs.insert(cid.clone(), RelaySub { token_hash: tok_hash, sse }).is_none() {
-                                    state.sse_clients.fetch_add(1, Ordering::AcqRel);
+                                if !tracker.subs.contains_key(&cid) && tracker.subs.len() >= MAX_RELAY_SUBS {
+                                    send_json_reliable(&out_tx, &OutboundMsg::Unsub {
+                                        cid,
+                                        code: 4429,
+                                        reason: "too many subscribers".into(),
+                                    }).await;
+                                    continue;
                                 }
+                                tracker.insert(cid.clone(), RelaySub { token_hash: tok_hash, sse });
                                 state.touch_client();
                                 let _ = state.tx.send(AppMsg::Companion(CompanionCmd::DeviceSeen {
                                     id: dev_id,
                                     ip: if ip.trim().is_empty() { "relay".into() } else { ip },
                                     at: chrono::Utc::now().timestamp(),
                                 }));
-                                state.ensure_fresh_snapshot().await;
-                                let snap = state.snapshot.read().clone();
-                                send_json(&out_tx, &OutboundMsg::Evt { cid, d: snap });
+                                let st = state.clone();
+                                let tx = out_tx.clone();
+                                tokio::spawn(async move {
+                                    st.ensure_fresh_snapshot().await;
+                                    let snap = st.snapshot.read().clone();
+                                    send_json_reliable(&tx, &OutboundMsg::Evt { cid, d: snap }).await;
+                                });
                             }
                             InboundMsg::Unsub { cid } => {
-                                if subs.remove(&cid).is_some() {
-                                    state.sse_clients.fetch_sub(1, Ordering::AcqRel);
-                                }
+                                tracker.remove(&cid);
                             }
                         }
                     }
@@ -358,19 +412,23 @@ async fn run_single_session(state: &Arc<ServerState>, cfg: &RelayConfig) -> Resu
         }
     };
 
-    // Always release subscriber counts accurately when the relay socket drops.
-    if !subs.is_empty() {
-        state.sse_clients.fetch_sub(subs.len(), Ordering::AcqRel);
-        subs.clear();
-    }
+    drop(tracker);
     drop(out_tx);
-    let _ = writer_handle.await;
+    if !writer_handle.is_finished() {
+        let _ = writer_handle.await;
+    }
     session_result
 }
 
 fn send_json<T: Serialize>(tx: &mpsc::Sender<Message>, val: &T) {
     if let Ok(json) = serde_json::to_string(val) {
         let _ = tx.try_send(Message::Text(json.into()));
+    }
+}
+
+async fn send_json_reliable<T: Serialize>(tx: &mpsc::Sender<Message>, val: &T) {
+    if let Ok(json) = serde_json::to_string(val) {
+        let _ = tokio::time::timeout(Duration::from_secs(2), tx.send(Message::Text(json.into()))).await;
     }
 }
 
