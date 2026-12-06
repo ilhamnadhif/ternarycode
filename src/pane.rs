@@ -284,6 +284,9 @@ pub struct Pane {
     /// The agent's name for the conversation is read again then (it makes one a little after
     /// the first prompt).
     pub title_due: Option<Instant>,
+    /// True when the pane started via `-c` / `--continue` / `--resume latest` manually in a
+    /// terminal and still needs off-thread lookup of the workspace's latest conversation ID.
+    pub resolve_continue_session: bool,
     /// Local servers its program named, at most three, the ones that answer shown.
     pub servers: Vec<Server>,
     /// The next probe of `servers` is due.
@@ -416,6 +419,7 @@ impl Pane {
             session_title: None,
             first_task: None,
             title_due: None,
+            resolve_continue_session: false,
             servers: Vec::new(),
             servers_probe_at: None,
             last_agent: None,
@@ -548,6 +552,7 @@ impl Pane {
             self.active_profile = None;
             self.task = None;
             self.last_words = None;
+            self.resolve_continue_session = false;
             self.forget_conversation_name();
         }
         self.rate_limit = None;
@@ -1187,6 +1192,7 @@ impl Pane {
             );
         }
         let mut resume_argv = false;
+        let mut parsed_resume: Option<ResumeArgv> = None;
         let fg = if is_shell {
             self.fg_retries = 0;
             if pgid != pty_pid {
@@ -1201,8 +1207,11 @@ impl Pane {
                 Some(info) => {
                     self.fg_retries = 0;
                     let agent = recognize(&info.argv, info.exe.as_deref());
-                    if agent.is_some() && is_resume_argv(&info.argv) {
-                        resume_argv = true;
+                    if agent.is_some() {
+                        parsed_resume = resume_session_from_argv(&info.argv);
+                        if parsed_resume.is_some() || is_resume_argv(&info.argv) {
+                            resume_argv = true;
+                        }
                     }
                     Foreground::Program {
                         name: info.name(),
@@ -1238,6 +1247,21 @@ impl Pane {
                 if resume_argv {
                     self.mark_session_resuming();
                 }
+                match parsed_resume {
+                    Some(ResumeArgv::Session(id)) => {
+                        if self.agent_session.as_deref() != Some(id.as_str()) {
+                            self.forget_conversation_name();
+                            self.agent_session = Some(id);
+                        }
+                        self.resolve_continue_session = false;
+                        self.title_due = Some(now);
+                    }
+                    Some(ResumeArgv::Continue) if self.agent_session.is_none() => {
+                        self.resolve_continue_session = true;
+                        self.title_due = Some(now);
+                    }
+                    _ => {}
+                }
             }
         }
         if fg == Foreground::Shell {
@@ -1267,6 +1291,7 @@ impl Pane {
             self.dismissed_limit_patterns.clear();
             self.task = None;
             self.last_words = None;
+            self.resolve_continue_session = false;
             self.forget_conversation_name();
         }
         self.tracker.apply(Event::Foreground(fg), now)
@@ -1287,6 +1312,7 @@ impl Pane {
         self.resume = None;
         if msg.event == "SessionEnd" {
             self.agent_session = None;
+            self.resolve_continue_session = false;
             self.forget_conversation_name();
         } else if let Some(session) = &msg.session
             && self.agent_session.as_ref() != Some(session)
@@ -1296,7 +1322,10 @@ impl Pane {
                 self.forget_conversation_name();
             }
             self.agent_session = Some(session.clone());
+            self.resolve_continue_session = false;
             self.title_due = Some(now);
+        } else if msg.session.is_some() {
+            self.resolve_continue_session = false;
         }
         // A new task: the last words were about the one before.
         if let Some(prompt) = &msg.prompt {
@@ -1779,6 +1808,63 @@ fn shell_integrated(env: &HashMap<String, String>) -> bool {
         || env.contains_key(tc_agent::shell::ENV_PWSH)
 }
 
+/// What a manual agent CLI command line is resuming, if anything.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ResumeArgv {
+    /// Explicit conversation/session ID (e.g. `agy --conversation <id>`, `claude --resume <id>`).
+    Session(String),
+    /// Implicit most-recent conversation for the workspace (`-c`, `--continue`, `--resume latest`).
+    Continue,
+}
+
+/// Extracts an explicit session ID or `--continue` marker from an agent's process argv so manual
+/// terminal launches (`agy --conversation <id>`, `agy -c`, `claude --resume <id>`, `codex resume <id>`,
+/// `gemini --resume <id>`) sync immediately with TernaryCode's session state and tab titles.
+pub(crate) fn resume_session_from_argv(argv: &[String]) -> Option<ResumeArgv> {
+    let parse_val = |v: &str| -> Option<ResumeArgv> {
+        let v = v.trim();
+        if v.eq_ignore_ascii_case("latest") {
+            return Some(ResumeArgv::Continue);
+        }
+        // Skip Gemini's short numeric session indices (e.g. `--resume 1`) and flag tokens.
+        if !v.is_empty()
+            && !v.chars().all(|c| c.is_ascii_digit())
+            && tc_agent::sessions::valid_session_id(v)
+        {
+            return Some(ResumeArgv::Session(v.to_string()));
+        }
+        None
+    };
+    let mut saw_continue = false;
+    let args = argv.get(1..)?;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(val) = arg
+            .strip_prefix("--conversation=")
+            .or_else(|| arg.strip_prefix("--resume="))
+            .or_else(|| arg.strip_prefix("-r="))
+        {
+            if let Some(parsed) = parse_val(val) {
+                return Some(parsed);
+            }
+        } else if matches!(arg, "--conversation" | "--resume" | "-r" | "resume") {
+            if let Some(next) = args.get(i + 1)
+                && let Some(parsed) = parse_val(next)
+            {
+                return Some(parsed);
+            }
+            if arg == "resume" && args.get(i + 1).is_some_and(|a| a == "--last") {
+                saw_continue = true;
+            }
+        } else if matches!(arg, "--continue" | "-c") {
+            saw_continue = true;
+        }
+        i += 1;
+    }
+    saw_continue.then_some(ResumeArgv::Continue)
+}
+
 /// Returns `true` when an agent CLI invocation is resuming a previous conversation (e.g.
 /// `agy --conversation <id>`, `claude --resume <id>`, `claude -c`, `codex resume <id>`).
 pub(crate) fn is_resume_argv(argv: &[String]) -> bool {
@@ -1788,6 +1874,7 @@ pub(crate) fn is_resume_argv(argv: &[String]) -> bool {
             "--conversation" | "--resume" | "-r" | "--continue" | "-c" | "resume"
         ) || arg.starts_with("--conversation=")
             || arg.starts_with("--resume=")
+            || arg.starts_with("-r=")
     })
 }
 
@@ -1943,6 +2030,38 @@ mod place_tests {
         assert!(is_resume_argv(&["codex".into(), "resume".into(), "thr-1".into()]));
         assert!(!is_resume_argv(&["agy".into(), "-i".into(), "fix bug".into()]));
         assert!(!is_resume_argv(&["claude".into()]));
+
+        assert_eq!(
+            resume_session_from_argv(&["agy".into(), "--conversation".into(), "59ff578f-0480-458b-8a88-a6544967854a".into()]),
+            Some(ResumeArgv::Session("59ff578f-0480-458b-8a88-a6544967854a".into()))
+        );
+        assert_eq!(
+            resume_session_from_argv(&["agy".into(), "--conversation=abc-123".into()]),
+            Some(ResumeArgv::Session("abc-123".into()))
+        );
+        assert_eq!(
+            resume_session_from_argv(&["agy".into(), "-c".into()]),
+            Some(ResumeArgv::Continue)
+        );
+        assert_eq!(
+            resume_session_from_argv(&["claude".into(), "-r".into(), "sess-1".into()]),
+            Some(ResumeArgv::Session("sess-1".into()))
+        );
+        assert_eq!(
+            resume_session_from_argv(&["codex".into(), "resume".into(), "thr-1".into()]),
+            Some(ResumeArgv::Session("thr-1".into()))
+        );
+        assert_eq!(
+            resume_session_from_argv(&["codex".into(), "resume".into(), "--last".into()]),
+            Some(ResumeArgv::Continue)
+        );
+        assert_eq!(
+            resume_session_from_argv(&["gemini".into(), "--resume".into(), "latest".into()]),
+            Some(ResumeArgv::Continue)
+        );
+        // Gemini numeric index is not a session UUID.
+        assert_eq!(resume_session_from_argv(&["gemini".into(), "-r".into(), "2".into()]), None);
+        assert_eq!(resume_session_from_argv(&["agy".into()]), None);
     }
 
     fn test_pane(cols: usize, rows: usize) -> Pane {

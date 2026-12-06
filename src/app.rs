@@ -86,6 +86,8 @@ pub enum AppMsg {
     ProjectSessions(ProjectId, Vec<crate::profiles::ProjectSessionItem>),
     /// What the agent calls the conversation in a pane (that pane, the conversation's id).
     SessionTitle(PaneId, String, Option<String>),
+    /// Resolved conversation id and title for a manual `-c` / `--continue` launch in a pane.
+    ResolvedSession(PaneId, String, Option<String>),
     /// Remote command received from a paired smartphone via the Mobile Companion server.
     Companion(crate::companion::CompanionCmd),
     /// Files/folders copied from the OS clipboard (or dropped) into a folder of the file tree.
@@ -1739,14 +1741,24 @@ impl App {
             let agent = self.pane_agent(id);
             let Some(p) = self.panes.get_mut(&id) else { continue };
             p.title_due = None;
-            let (Some(agent), Some(session)) = (agent, p.agent_session.clone()) else { continue };
+            let Some(agent) = agent else { continue };
+            let session = p.agent_session.clone();
+            let resolve_continue = session.is_none() && p.resolve_continue_session;
+            if session.is_none() && !resolve_continue {
+                continue;
+            }
+            p.resolve_continue_session = false;
             let (cwd, profile) = (p.cwd.clone(), p.active_profile.clone());
             let profile = profile.and_then(|id| self.profile_by_id(&id));
             let roots = crate::profiles::session_roots(profile.as_ref(), &paths::home_dir(), paths::data_dir());
             let (tx, ctx) = (self.app_tx.clone(), ctx.clone());
             self.rt.spawn_blocking(move || {
-                let title = tc_agent::sessions::title(agent, &cwd, &roots, &session);
-                let _ = tx.send(AppMsg::SessionTitle(id, session, title));
+                if let Some(session) = session {
+                    let title = tc_agent::sessions::title(agent, &cwd, &roots, &session);
+                    let _ = tx.send(AppMsg::SessionTitle(id, session, title));
+                } else if let Some(found) = tc_agent::sessions::latest_for_workspace(agent, &cwd, &roots) {
+                    let _ = tx.send(AppMsg::ResolvedSession(id, found.id, Some(found.title)));
+                }
                 ctx.request_repaint();
             });
         }
@@ -2014,6 +2026,12 @@ impl App {
                     if session_start {
                         self.request_usage_refresh(now);
                     }
+                    if (session_start || turn_done || session_end)
+                        && let Some(proj) = self.panes.get(&msg.pane).map(|p| p.project)
+                    {
+                        self.invalidate_project_session_cache(proj);
+                        self.request_project_sessions_refresh(proj, Duration::from_secs(2));
+                    }
                     if turn_done || session_end {
                         self.on_live_automation_turn_done(msg.pane, msg.message.clone(), live_done_session);
                     }
@@ -2132,6 +2150,15 @@ impl App {
                         && p.session_title != title
                     {
                         p.session_title = title;
+                        companion_dirty = true;
+                    }
+                }
+                AppMsg::ResolvedSession(pane, session, title) => {
+                    if let Some(p) = self.panes.get_mut(&pane).filter(|p| p.alive() && p.agent_session.is_none()) {
+                        p.agent_session = Some(session);
+                        if p.session_title.is_none() && title.is_some() {
+                            p.session_title = title;
+                        }
                         companion_dirty = true;
                     }
                 }
@@ -2264,6 +2291,7 @@ impl App {
         }
         // Foreground checks that are due; wake up for the next one.
         let mut next_due: Option<Instant> = None;
+        let mut sessions_refresh: Vec<ProjectId> = Vec::new();
         for pane in self.panes.values_mut() {
             let was_program = !matches!(pane.tracker.fg, tc_core::status::Foreground::Shell);
             let agent = pane.last_agent;
@@ -2274,6 +2302,7 @@ impl App {
                 && matches!(pane.tracker.fg, tc_core::status::Foreground::Shell)
             {
                 git_refresh.push(pane.project);
+                sessions_refresh.push(pane.project);
                 self.save_due.get_or_insert(now + Duration::from_millis(800));
             }
             if let Some(d) = pane.fg_due {
@@ -2288,6 +2317,10 @@ impl App {
             if let Some(d) = pane.tracker.deadline() {
                 next_due = Some(next_due.map_or(d, |n| n.min(d)));
             }
+        }
+        for pid in sessions_refresh {
+            self.invalidate_project_session_cache(pid);
+            self.request_project_sessions_refresh(pid, Duration::from_secs(2));
         }
         if let Some(d) = next_due {
             ctx.request_repaint_after(d.saturating_duration_since(now));
@@ -3529,6 +3562,7 @@ impl App {
                     // A folder that could not be watched (not there at launch) is tried again.
                     self.watchers.watch(id, path, self.app_tx.clone(), ctx.clone());
                     self.active = Some(id);
+                    self.request_project_sessions_refresh(id, Duration::from_secs(10));
                     self.show_focus();
                     self.focus_request = self.current_pane();
                     self.mark_dirty();

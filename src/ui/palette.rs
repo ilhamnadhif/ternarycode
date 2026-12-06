@@ -573,12 +573,18 @@ impl App {
     /// Lists made fresh when the palette opens: every project's files (All's Files group) and its
     /// sessions on disk (both at most once a minute or so).
     fn palette_lists_fresh(&mut self, mode: PaletteMode) {
+        let active_id = self.active;
         let ids: Vec<(ProjectId, PathBuf)> = self.projects.iter().filter(|p| !p.is_worktree()).map(|p| (p.id, p.path.clone())).collect();
         for (id, path) in ids {
             if mode == PaletteMode::All {
                 self.want_project_files(id);
             }
-            let stale = self.sessions_scan_at.get(&id).is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(45));
+            let ttl = if Some(id) == active_id {
+                std::time::Duration::from_secs(5)
+            } else {
+                std::time::Duration::from_secs(20)
+            };
+            let stale = self.sessions_scan_at.get(&id).is_none_or(|t| t.elapsed() >= ttl);
             if stale && !self.sessions_running.contains(&id) {
                 self.refresh_project_sessions(id, path);
             }

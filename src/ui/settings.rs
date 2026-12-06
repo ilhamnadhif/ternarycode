@@ -1153,6 +1153,7 @@ impl App {
                 }
             });
             for ((store, name, color), note) in rows.iter().zip(&notes) {
+                #[cfg(debug_assertions)]
                 let key = store.as_deref().unwrap_or(tc_core::model::WEB_DEFAULT).to_string();
                 c.row_avatar(crate::web_profiles::color(*color, &pal, dark), name, note, |ui| {
                     let more = kit::icon_button_ex(ui, icons::DOTS_THREE, t("More"), false, 26.0);

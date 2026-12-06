@@ -506,51 +506,151 @@ fn antigravity_history(root: &Path) -> Option<PathBuf> {
     dot.is_file().then_some(dot)
 }
 
-fn antigravity(project: &Path, root: &Path, limit: usize) -> Vec<Session> {
-    let Some(hist) = antigravity_history(root) else {
-        return Vec::new();
-    };
+/// Resolves the Antigravity CLI workspace -> last conversation cache (`cache/last_conversations.json`).
+fn antigravity_last_conversations(root: &Path) -> Option<PathBuf> {
+    antigravity_dirs(root, "cache")
+        .into_iter()
+        .map(|d| d.join("last_conversations.json"))
+        .find(|p| p.is_file())
+}
+
+/// Returns `(updated, title)` for an Antigravity conversation from its `annotations/<id>.pbtxt` or
+/// `brain/<id>/.system_generated/logs/transcript.jsonl`, when a real title or typed user prompt
+/// exists on disk (filters out empty slash-command-only sessions like `/usage` or `/logout`).
+fn antigravity_brain_info(root: &Path, id: &str) -> Option<(SystemTime, String)> {
+    let ann_path = antigravity_dirs(root, "annotations")
+        .into_iter()
+        .map(|d| d.join(format!("{id}.pbtxt")))
+        .find(|p| p.is_file());
+    let log_path = antigravity_dirs(root, "brain")
+        .into_iter()
+        .map(|b| antigravity_log(&b.join(id)))
+        .find(|p| p.is_file());
+    let title = antigravity_title(root, id).or_else(|| {
+        log_path
+            .as_deref()
+            .and_then(antigravity_first_request)
+            .map(|(_, t)| t)
+            .filter(|t| typed_prompt(t))
+    })?;
+    let updated = [ann_path.as_deref(), log_path.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(modified)
+        .max()
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    Some((updated, one_line(&title)))
+}
+
+/// Fallback prompt title for an Antigravity conversation from `history.jsonl` before its
+/// annotation or transcript log has been flushed to disk.
+fn antigravity_history_prompt(root: &Path, id: &str) -> Option<String> {
+    let hist = antigravity_history(root)?;
     let (head, tail) = edges(&hist, 256 * 1024, 2 * 1024 * 1024);
-    let project_canon = fs::canonicalize(project).ok();
-    let mut ws_cache: HashMap<String, bool> = HashMap::new();
-    let mut by_id: HashMap<String, (SystemTime, String, bool)> = HashMap::new();
     for line in head.iter().chain(tail.iter()) {
-        if !line.contains("conversationId") {
+        if !line.contains(id) {
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-        let Some(ws_raw) = v["workspace"].as_str() else { continue };
-        let matched = *ws_cache.entry(ws_raw.to_string()).or_insert_with(|| {
-            let ws = decode_workspace_uri(ws_raw);
-            same_folder_canon(&ws, project, project_canon.as_deref())
-        });
-        if !matched {
+        if v["conversationId"].as_str() != Some(id) {
             continue;
         }
-        let Some(id) = text(&v["conversationId"]).filter(|s| valid_session_id(s)) else { continue };
-        let ts_ms = v["timestamp"].as_u64().unwrap_or(0);
-        let updated = if ts_ms > 10_000_000_000 {
-            SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(ts_ms)
-        } else if ts_ms > 0 {
-            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(ts_ms)
-        } else {
-            modified(&hist)
-        };
-        let display = v["display"].as_str().map(one_line).unwrap_or_default();
-        let good_title = typed_prompt(&display) && display.chars().count() >= 3;
-        let entry = by_id.entry(id).or_insert_with(|| (updated, String::new(), false));
-        if updated > entry.0 {
-            entry.0 = updated;
+        if v["type"].as_str() == Some("slash_command") {
+            continue;
         }
-        if (!entry.2 && good_title) || (entry.1.is_empty() && !display.is_empty()) {
-            entry.1 = display;
-            entry.2 = good_title;
+        if let Some(d) = v["display"].as_str().map(one_line).filter(|s| typed_prompt(s) && !s.is_empty()) {
+            return Some(d);
         }
     }
+    None
+}
+
+fn antigravity(project: &Path, root: &Path, limit: usize) -> Vec<Session> {
+    let project_canon = fs::canonicalize(project).ok();
+    let mut ws_cache: HashMap<String, bool> = HashMap::new();
+    let mut matches_project = |ws_raw: &str| -> bool {
+        *ws_cache.entry(ws_raw.to_string()).or_insert_with(|| {
+            let ws = decode_workspace_uri(ws_raw);
+            same_folder_canon(&ws, project, project_canon.as_deref())
+        })
+    };
+
+    // First pass over `history.jsonl` across ALL workspaces so each `conversationId` is bound to
+    // its origin workspace (the first non-slash workspace where it started). This keeps sessions
+    // strictly isolated per project path even if someone later uses `/resume` from another folder,
+    // and filters out empty slash-command-only entries (`/usage`, `/resume`, `/logout`).
+    let mut origin_ws: HashMap<String, String> = HashMap::new();
+    let mut by_id: HashMap<String, (SystemTime, String)> = HashMap::new();
+    if let Some(hist) = antigravity_history(root) {
+        let hist_mtime = modified(&hist);
+        let (head, tail) = edges(&hist, 256 * 1024, 2 * 1024 * 1024);
+        for line in head.iter().chain(tail.iter()) {
+            if !line.contains("conversationId") {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+            let Some(ws_raw) = v["workspace"].as_str() else { continue };
+            let Some(id) = text(&v["conversationId"]).filter(|s| valid_session_id(s)) else { continue };
+            let display = v["display"].as_str().map(one_line).unwrap_or_default();
+            let is_slash = v["type"].as_str() == Some("slash_command") || !typed_prompt(&display);
+            if is_slash {
+                continue;
+            }
+            let origin = origin_ws.entry(id.clone()).or_insert_with(|| ws_raw.to_string());
+            if !matches_project(origin) {
+                continue;
+            }
+            let ts_ms = v["timestamp"].as_u64().unwrap_or(0);
+            let updated = if ts_ms > 10_000_000_000 {
+                SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(ts_ms)
+            } else if ts_ms > 0 {
+                SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(ts_ms)
+            } else {
+                hist_mtime
+            };
+            let entry = by_id.entry(id).or_insert_with(|| (updated, String::new()));
+            if updated > entry.0 {
+                entry.0 = updated;
+            }
+            if entry.1.is_empty() && !display.is_empty() {
+                entry.1 = display;
+            }
+        }
+    }
+
+    // Also inspect `cache/last_conversations.json` so sessions launched externally or via `-i`/`-p`
+    // (which update the per-workspace cache + `brain/` without appending interactive `history.jsonl`
+    // lines) still sync immediately under their workspace—while never crossing origin workspaces.
+    if let Some(last_path) = antigravity_last_conversations(root)
+        && let Ok(raw) = fs::read_to_string(&last_path)
+        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw)
+    {
+        for (ws_raw, val) in map {
+            if !matches_project(&ws_raw) {
+                continue;
+            }
+            let Some(id) = text(&val).filter(|s| valid_session_id(s)) else { continue };
+            if let Some(origin) = origin_ws.get(&id)
+                && !matches_project(origin)
+            {
+                continue;
+            }
+            if let Some((updated, title)) = antigravity_brain_info(root, &id) {
+                let entry = by_id.entry(id).or_insert_with(|| (updated, title.clone()));
+                if updated > entry.0 {
+                    entry.0 = updated;
+                }
+                if entry.1.is_empty() {
+                    entry.1 = title;
+                }
+            }
+        }
+    }
+
     let mut out: Vec<Session> = by_id
         .into_iter()
-        .filter(|(_, (_, title, _))| !title.is_empty())
-        .map(|(id, (updated, title, _))| Session { id, title, updated, branch: None })
+        .filter(|(_, (_, title))| !title.is_empty())
+        .map(|(id, (updated, title))| Session { id, title, updated, branch: None })
         .collect();
     out.sort_by_key(|s| std::cmp::Reverse(s.updated));
     out.truncate(limit);
@@ -561,6 +661,31 @@ fn antigravity(project: &Path, root: &Path, limit: usize) -> Vec<Session> {
         }
     }
     out
+}
+
+/// Resolves the most recent conversation belonging strictly to `project` (used when syncing a
+/// manual `-c` / `--continue` launch in a terminal pane).
+pub fn latest_for_workspace(agent: AgentKind, project: &Path, roots: &Roots) -> Option<Session> {
+    if agent == AgentKind::Antigravity {
+        let mut sessions = antigravity(project, &roots.antigravity, 20);
+        if let Some(last_path) = antigravity_last_conversations(&roots.antigravity)
+            && let Ok(raw) = fs::read_to_string(&last_path)
+            && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw)
+        {
+            let project_canon = fs::canonicalize(project).ok();
+            for (ws_raw, val) in map {
+                let ws = decode_workspace_uri(&ws_raw);
+                if same_folder_canon(&ws, project, project_canon.as_deref())
+                    && let Some(id) = text(&val).filter(|s| valid_session_id(s))
+                    && let Some(pos) = sessions.iter().position(|s| s.id == id)
+                {
+                    return Some(sessions.swap_remove(pos));
+                }
+            }
+        }
+        return sessions.into_iter().next();
+    }
+    list(agent, project, roots, 1).into_iter().next()
 }
 
 // ----- A run's conversation, by its prompt -----------------------------------------------------
@@ -804,15 +929,37 @@ pub fn title(agent: AgentKind, cwd: &Path, roots: &Roots, id: &str) -> Option<St
                 })
             })
         }
-        AgentKind::Antigravity => antigravity_title(&roots.antigravity, id).or_else(|| {
-            antigravity_dirs(&roots.antigravity, "brain")
-                .iter()
-                .map(|b| antigravity_log(&b.join(id)))
-                .find(|l| l.is_file())
-                .and_then(|l| antigravity_first_request(&l))
-                .map(|(_, t)| t)
-                .filter(|t| typed_prompt(t))
-        }),
+        AgentKind::Gemini => {
+            let dir = gemini_dir(cwd, &roots.gemini)?;
+            names_desc(&dir.join("chats"))
+                .into_iter()
+                .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+                .find_map(|path| {
+                    let (head, _) = edges(&path, 256 * 1024, 0);
+                    let meta: Value = serde_json::from_str(head.first()?).ok()?;
+                    if text(&meta["sessionId"]).as_deref() != Some(id) {
+                        return None;
+                    }
+                    head.iter().skip(1).find_map(|l| {
+                        if !l.contains("\"type\":\"user\"") {
+                            return None;
+                        }
+                        let v: Value = serde_json::from_str(l).ok()?;
+                        content_text(&v["content"]).filter(|s| typed_prompt(s) && !s.trim_start().starts_with('?'))
+                    })
+                })
+        }
+        AgentKind::Antigravity => antigravity_title(&roots.antigravity, id)
+            .or_else(|| {
+                antigravity_dirs(&roots.antigravity, "brain")
+                    .iter()
+                    .map(|b| antigravity_log(&b.join(id)))
+                    .find(|l| l.is_file())
+                    .and_then(|l| antigravity_first_request(&l))
+                    .map(|(_, t)| t)
+                    .filter(|t| typed_prompt(t))
+            })
+            .or_else(|| antigravity_history_prompt(&roots.antigravity, id)),
         _ => None,
     }?;
     Some(one_line(&title)).filter(|t| !t.is_empty())
@@ -2815,6 +2962,96 @@ mod title_tests {
         fs::write(base.join("annotations").join(format!("{id}.pbtxt")), "title:\"Run \\\"Curl\\\" Check \\303\\251t\\xc3\\xa9\"\n").unwrap();
         assert_eq!(title(AgentKind::Antigravity, cwd, &roots, id).as_deref(), Some("Run \"Curl\" Check été"));
         assert_eq!(title(AgentKind::Antigravity, cwd, &roots, "0200291e-797f-4b1d-91f6-89b4d7cf9a46"), None);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn antigravity_isolates_by_origin_workspace_filters_slash_and_reads_last_cache() {
+        let home = tmp("agy-iso");
+        let roots = Roots::under(&home);
+        let base = home.join(".gemini/antigravity-cli");
+        let path_a = home.join("work/project-a");
+        let path_b = home.join("work/project-b");
+        fs::create_dir_all(&path_a).unwrap();
+        fs::create_dir_all(&path_b).unwrap();
+
+        let conv_a = "11111111-1111-4111-8111-111111111111";
+        let conv_b = "22222222-2222-4222-8222-222222222222";
+        let conv_slash = "33333333-3333-4333-8333-333333333333";
+        let conv_headless_a = "44444444-4444-4444-8444-444444444444";
+
+        // `conv_a` started in path_a, then later received a prompt from path_b (cross-workspace `/resume`).
+        // `conv_slash` only ran `/usage` and `/resume` and must never appear as a session.
+        write(
+            &base.join("history.jsonl"),
+            &[
+                json!({"display": "build auth api", "timestamp": 1_796_000_001_000u64, "workspace": path_a, "conversationId": conv_a}),
+                json!({"display": "/usage", "timestamp": 1_796_000_002_000u64, "workspace": path_a, "conversationId": conv_slash, "type": "slash_command"}),
+                json!({"display": "/resume", "timestamp": 1_796_000_003_000u64, "workspace": path_a, "conversationId": conv_slash}),
+                json!({"display": "fix css grid", "timestamp": 1_796_000_004_000u64, "workspace": path_b, "conversationId": conv_b}),
+                json!({"display": "continued from b", "timestamp": 1_796_000_005_000u64, "workspace": path_b, "conversationId": conv_a}),
+            ],
+        );
+
+        // `conv_headless_a` started via `agy -p` / external CLI (only in `last_conversations.json` + `brain/`).
+        fs::create_dir_all(base.join("cache")).unwrap();
+        let mut last = serde_json::Map::new();
+        last.insert(path_a.to_string_lossy().into_owned(), json!(conv_headless_a));
+        last.insert(path_b.to_string_lossy().into_owned(), json!(conv_a)); // cross-workspace cache must not leak conv_a into path_b
+        fs::write(base.join("cache/last_conversations.json"), serde_json::to_string(&last).unwrap()).unwrap();
+        write(
+            &antigravity_log(&base.join("brain").join(conv_headless_a)),
+            &[json!({"type":"USER_INPUT","created_at":"2026-12-06T08:00:00Z","content":"<USER_REQUEST>\nheadless audit task\n</USER_REQUEST>"})],
+        );
+        fs::create_dir_all(base.join("annotations")).unwrap();
+        fs::write(base.join("annotations").join(format!("{conv_headless_a}.pbtxt")), "title:\"Headless Audit Task\"\n").unwrap();
+
+        let list_a = list(AgentKind::Antigravity, &path_a, &roots, 10);
+        let ids_a: Vec<&str> = list_a.iter().map(|s| s.id.as_str()).collect();
+        assert!(ids_a.contains(&conv_a), "conv_a should belong to path_a: {ids_a:?}");
+        assert!(ids_a.contains(&conv_headless_a), "headless conv in last_conversations.json should sync to path_a: {ids_a:?}");
+        assert!(!ids_a.contains(&conv_b), "path_b session must not leak into path_a");
+        assert!(!ids_a.contains(&conv_slash), "slash-command-only session must be filtered out");
+        assert_eq!(
+            list_a.iter().find(|s| s.id == conv_headless_a).map(|s| s.title.as_str()),
+            Some("Headless Audit Task")
+        );
+
+        let list_b = list(AgentKind::Antigravity, &path_b, &roots, 10);
+        let ids_b: Vec<&str> = list_b.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids_b, vec![conv_b], "path_b must strictly isolate away conv_a from path_a");
+
+        // `latest_for_workspace` resolves `agy -c` strictly per workspace.
+        assert_eq!(
+            latest_for_workspace(AgentKind::Antigravity, &path_a, &roots).map(|s| s.id),
+            Some(conv_headless_a.to_string())
+        );
+        // `title` falls back to `history.jsonl` for a conversation without annotations/brain yet.
+        assert_eq!(title(AgentKind::Antigravity, &path_b, &roots, conv_b).as_deref(), Some("fix css grid"));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn gemini_title_resolves_from_project_chats() {
+        let home = tmp("gemini-title");
+        let roots = Roots::under(&home);
+        let project = home.join("proj");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(home.join(".gemini/tmp/proj/chats")).unwrap();
+        fs::write(
+            home.join(".gemini/projects.json"),
+            json!({"projects": { project.to_string_lossy().as_ref(): "proj" }}).to_string(),
+        )
+        .unwrap();
+        let sid = "gem-session-1234";
+        write(
+            &home.join(".gemini/tmp/proj/chats/session-1.jsonl"),
+            &[
+                json!({"sessionId": sid}),
+                json!({"type": "user", "content": "refactor router middleware"}),
+            ],
+        );
+        assert_eq!(title(AgentKind::Gemini, &project, &roots, sid).as_deref(), Some("refactor router middleware"));
         let _ = fs::remove_dir_all(&home);
     }
 }

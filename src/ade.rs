@@ -666,17 +666,36 @@ impl App {
             });
         }
 
-        // 4. Refresh project-nested agent session history for expanded projects (bounded to 3 in-flight, every 45 s).
-        if !self.settings.sidebar_hidden && !self.zen_mode && self.sessions_running.len() < 3 {
+        // 4. Refresh per-project agent session history off-thread so sessions created inside or
+        // outside TernaryCode (external terminals, `agy`, `claude`, `codex`, `gemini`) stay synced:
+        // active project every 15 s (immediate on first tick), expanded projects every 45 s.
+        if self.sessions_running.len() < 3 {
+            let active_id = self.active;
             let slots = 3usize.saturating_sub(self.sessions_running.len());
-            let to_scan: Vec<(ProjectId, std::path::PathBuf)> = self
-                .projects
-                .iter()
-                .filter(|p| !p.is_worktree() && p.sessions_expanded && !self.sessions_running.contains(&p.id))
-                .filter(|p| self.sessions_scan_at.get(&p.id).is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(45)))
-                .take(slots)
-                .map(|p| (p.id, p.path.clone()))
-                .collect();
+            let mut to_scan: Vec<(ProjectId, std::path::PathBuf)> = Vec::new();
+            if let Some(aid) = active_id
+                && !self.sessions_running.contains(&aid)
+                && self.sessions_scan_at.get(&aid).is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(15))
+                && let Some(p) = self.project(aid)
+            {
+                to_scan.push((aid, p.path.clone()));
+            }
+            if to_scan.len() < slots {
+                let remaining = slots - to_scan.len();
+                to_scan.extend(
+                    self.projects
+                        .iter()
+                        .filter(|p| {
+                            Some(p.id) != active_id
+                                && !p.is_worktree()
+                                && p.sessions_expanded
+                                && !self.sessions_running.contains(&p.id)
+                        })
+                        .filter(|p| self.sessions_scan_at.get(&p.id).is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(45)))
+                        .take(remaining)
+                        .map(|p| (p.id, p.path.clone())),
+                );
+            }
             for (pid, path) in to_scan {
                 self.refresh_project_sessions(pid, path);
             }
@@ -707,8 +726,32 @@ impl App {
         }
     }
 
+    /// Drops cached Run Agent session listings for `project_id`'s path so reopening Run Agent
+    /// immediately reflects newly created or renamed sessions.
+    pub fn invalidate_project_session_cache(&mut self, project_id: ProjectId) {
+        if let Some(path) = self.project(project_id).map(|p| p.path.clone()) {
+            self.session_lists.retain(|(_, p), _| p != &path);
+        }
+    }
+
+    /// Triggers an off-thread `refresh_project_sessions` for `project_id` if no scan is in flight
+    /// and the previous scan is older than `min_age`.
+    pub fn request_project_sessions_refresh(&mut self, project_id: ProjectId, min_age: Duration) {
+        if self.sessions_running.contains(&project_id) {
+            return;
+        }
+        let stale = self
+            .sessions_scan_at
+            .get(&project_id)
+            .is_none_or(|t| t.elapsed() >= min_age);
+        if stale && let Some(path) = self.project(project_id).map(|p| p.path.clone()) {
+            self.refresh_project_sessions(project_id, path);
+        }
+    }
+
     /// Scans historical sessions for `project` across both default roots and every configured
-    /// profile's isolated auth/config folder so the sidebar project tree shows all sessions.
+    /// profile's isolated auth/config folder so Command Palette, Companion, and project views
+    /// stay synced with disk sessions isolated per project path.
     pub fn refresh_project_sessions(&mut self, project_id: ProjectId, project_path: std::path::PathBuf) {
         if !self.sessions_running.insert(project_id) {
             return;
@@ -730,7 +773,7 @@ impl App {
                 Some(h) => tc_agent::sessions::Roots::under(Path::new(h)),
                 None => tc_agent::sessions::Roots::from_env(&home),
             };
-            for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Antigravity] {
+            for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Antigravity, AgentKind::Gemini] {
                 let default_prof = if profiles::supports_profile(agent) {
                     profiles
                         .iter()
@@ -825,6 +868,7 @@ impl App {
     pub fn merged_project_sessions(&self, project_id: ProjectId) -> Vec<ProjectSessionItem> {
         let mut out: Vec<ProjectSessionItem> = Vec::new();
         let mut live_ids: HashSet<(AgentKind, String)> = HashSet::new();
+        let profiles = self.effective_profiles();
         if let Some(proj) = self.project(project_id) {
             let branch = proj.git.as_ref().map(|g| g.branch.clone());
             for pane_id in proj.panes() {
@@ -845,7 +889,9 @@ impl App {
                     id: sid,
                     title,
                     agent,
-                    profile_id: profiles::supports_profile(agent).then(|| pane.active_profile.clone()).flatten(),
+                    profile_id: profiles::supports_profile(agent)
+                        .then(|| self.resolved_pane_profile_id(pane, agent, &profiles))
+                        .flatten(),
                     status: pane.tracker.status,
                     updated: SystemTime::now(),
                     branch: branch.clone(),

@@ -65,7 +65,11 @@ fn kern_argmax() -> usize {
 #[cfg(target_os = "macos")]
 pub fn info(pid: i32) -> Option<ProcInfo> {
     let argmax = kern_argmax();
-    let mut cap = 8192usize.min(argmax);
+    // On macOS XNU, `KERN_PROCARGS2` copies from the end of the process's arg/env block and
+    // returns `rc == 0` with `size == cap` and leading NUL padding (at `buf[4]`) instead of
+    // `ENOMEM` when the buffer is smaller than `argv + envp`. Retry with a larger buffer
+    // whenever the call filled `cap` or returned leading NULs where `exec_path` should begin.
+    let mut cap = 32_768usize.min(argmax);
     loop {
         let mut buf = vec![0u8; cap];
         let mut size = buf.len();
@@ -82,12 +86,17 @@ pub fn info(pid: i32) -> Option<ProcInfo> {
             )
         };
         if rc == 0 {
+            let truncated = (size >= cap || (size > 4 && buf[4] == 0)) && cap < argmax;
+            if truncated {
+                cap = cap.saturating_mul(4).min(argmax);
+                continue;
+            }
             buf.truncate(size);
             return parse_procargs2(pid, &buf);
         }
         let err = std::io::Error::last_os_error().raw_os_error();
-        if err == Some(libc::ENOMEM) && cap < argmax {
-            cap = (cap.saturating_mul(4)).min(argmax);
+        if matches!(err, Some(libc::ENOMEM) | Some(libc::EINVAL)) && cap < argmax {
+            cap = cap.saturating_mul(4).min(argmax);
             continue;
         }
         return None;
@@ -558,6 +567,30 @@ mod tests {
         assert_eq!(dir.canonicalize().unwrap(), PathBuf::from("/tmp").canonicalize().unwrap());
         assert_eq!(ppid(pid), Some(std::process::id() as i32));
         assert!(own_resident_bytes().unwrap() > 1024 * 1024);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn reads_a_live_process_with_large_environment() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("5")
+            .env("TC_LARGE_ENV_TEST", "X".repeat(48 * 1024))
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let p = loop {
+            let p = info(pid).expect("info");
+            if p.argv == ["/bin/sleep", "5"] || std::time::Instant::now() > deadline {
+                break p;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(p.argv, ["/bin/sleep", "5"]);
+        assert_eq!(p.name(), "sleep");
+        assert!(p.exe.as_deref().is_some_and(|e| e.ends_with("/sleep")));
         let _ = child.kill();
         let _ = child.wait();
     }
