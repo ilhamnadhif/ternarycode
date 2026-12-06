@@ -751,6 +751,8 @@ mod tests {
         run(git(root).args(["init", "-q"])).unwrap();
         run(git(root).args(["config", "user.email", "test@example.com"])).unwrap();
         run(git(root).args(["config", "user.name", "Test"])).unwrap();
+        run(git(root).args(["config", "core.autocrlf", "false"])).unwrap();
+        run(git(root).args(["config", "commit.gpgsign", "false"])).unwrap();
 
         fs::write(root.join(".gitignore"), ".env\nnode_modules/\n").unwrap();
         fs::write(root.join("a.txt"), "v1\n").unwrap();
