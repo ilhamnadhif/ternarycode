@@ -200,6 +200,48 @@ impl App {
                     }
                 });
             });
+        // Strict SHA-256 trust gate for `.ternarycode.toml` `[worktree].setup`: never auto-run until approved.
+        if let Some((cmd, hash)) = self.untrusted_repo_setup(root) {
+            let dark = ui.visuals().dark_mode;
+            let mut trust_now = false;
+            egui::Frame::new()
+                .fill(style::tint(p.warn, dark))
+                .stroke(Stroke::new(1.0, p.warn))
+                .corner_radius(CornerRadius::same(style::RADIUS))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width((width - 24.0).max(120.0));
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(icons::SHIELD_WARNING).font(style::icon_font(14.0)).color(p.warn));
+                            ui.label(RichText::new(t("Untrusted setup command in .ternarycode.toml")).font(style::medium(style::SMALL)).color(p.text));
+                        });
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(&cmd).font(style::mono(style::DATA)).color(p.text_muted));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let btn = kit::button_ex(ui, kit::Kind::Primary, Some(icons::SHIELD_CHECK), t("Trust & run setup"), true);
+                            #[cfg(debug_assertions)]
+                            crate::devtest::record("worktree-trust-setup", btn.rect);
+                            if btn.clicked() {
+                                trust_now = true;
+                            }
+                            ui.label(RichText::new(t("Skipped until you trust this command.")).size(style::SMALL).color(p.text_faint));
+                        });
+                    });
+                });
+            if trust_now {
+                self.trust_repo_worktree_setup(root, hash);
+            }
+        } else if facts.and_then(|f| f.repo_config.as_ref()).is_some()
+            && self.project(root).is_some_and(|proj| proj.worktree_setup.is_none())
+        {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new(icons::SHIELD_CHECK).font(style::icon_font(13.0)).color(p.ok));
+                ui.label(RichText::new(t("Configured from .ternarycode.toml")).size(style::SMALL).color(p.text_faint));
+            });
+        }
         // Changes not committed in the project stay there.
         if changed > 0 {
             let changes = crate::i18n::count(changed, t("1 uncommitted change"), t("{} uncommitted changes"));

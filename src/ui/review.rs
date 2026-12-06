@@ -13,7 +13,54 @@ use super::{icons, kit, style};
 use crate::actions::Action;
 use crate::app::{App, AppMsg};
 use crate::i18n::{t, tf};
-use tc_core::ProjectId;
+use tc_core::{PaneId, ProjectId};
+
+/// Which side of a diff an inline review comment is anchored to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DiffSide {
+    Old,
+    New,
+}
+
+/// One inline review comment attached to a specific file and line in Changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffComment {
+    pub id: u64,
+    pub path: String,
+    pub side: DiffSide,
+    pub line: u32,
+    pub snippet: String,
+    pub body: String,
+}
+
+/// Active inline comment composer state in Changes.
+#[derive(Clone, Debug)]
+pub struct DiffDraft {
+    pub editing: Option<u64>,
+    pub path: String,
+    pub side: DiffSide,
+    pub line: u32,
+    pub snippet: String,
+    pub text: String,
+    pub focus: bool,
+}
+
+/// Formats pending inline review comments into a structured prompt ready to send to an agent.
+pub fn format_diff_comments_prompt(comments: &[DiffComment]) -> String {
+    let mut out = String::from("Please address these code review comments:\n");
+    for (i, c) in comments.iter().enumerate() {
+        let side = if c.side == DiffSide::Old { " (removed line)" } else { "" };
+        out.push_str(&format!("\n{}. `{}:{}`{}\n", i + 1, c.path, c.line, side));
+        let snippet = c.snippet.trim();
+        if !snippet.is_empty() {
+            out.push_str(&format!("   > `{}`\n", snippet.replace('`', "'")));
+        }
+        for line in c.body.trim().lines() {
+            out.push_str(&format!("   {line}\n"));
+        }
+    }
+    out
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Base {
@@ -43,6 +90,10 @@ pub struct BranchView {
 pub struct Review {
     /// The project reviewed (Review follows the project in view).
     pub project: ProjectId,
+    /// The pane whose agent run and per-turn checkpoints are shown in `Base::Run`.
+    pub pane: Option<PaneId>,
+    /// Selected per-turn checkpoint id when viewing a single turn in `Base::Run` (`None` = whole run).
+    pub checkpoint: Option<u64>,
     pub root: PathBuf,
     pub base: Base,
     /// Agent label and when its run started (for `Base::Run`).
@@ -141,14 +192,35 @@ impl App {
     /// As [`App::open_review`]; `from_agent`: opened from an agent's finished run, whose changes
     /// are shown when it made some (else the changes since the last commit, with a note).
     pub fn open_review_with(&mut self, base: Option<Base>, from_agent: bool) {
+        self.open_review_inner(base, from_agent, None);
+    }
+
+    /// Opens `Base::Run` focused on a specific per-turn checkpoint (`None` = entire agent run).
+    pub fn open_review_checkpoint(&mut self, checkpoint: Option<u64>) {
+        self.open_review_inner(Some(Base::Run), false, checkpoint);
+    }
+
+    fn open_review_inner(&mut self, base: Option<Base>, from_agent: bool, checkpoint: Option<u64>) {
         let Some(project) = self.active_project() else { return };
         let (folder, name, project_id) = (project.path.clone(), project.name.clone(), project.id);
         let pane = self.current_pane();
-        let run = pane.and_then(|id| self.panes.get(&id)).and_then(|p| {
+        let pane_ref = pane.and_then(|id| self.panes.get(&id));
+        let run = pane_ref.and_then(|p| {
             p.run_snapshot
                 .as_ref()
                 .map(|(tree, at, agent)| (agent.label().to_string(), *at, tree.clone()))
+                .or_else(|| {
+                    p.checkpoints
+                        .first()
+                        .map(|c| (c.agent.label().to_string(), c.at, c.before_tree.clone()))
+                })
         });
+        let cp_trees = checkpoint.and_then(|cid| {
+            pane_ref
+                .and_then(|p| p.checkpoints.iter().find(|c| c.id == cid))
+                .map(|c| (c.before_tree.clone(), c.after_tree.clone()))
+        });
+        let effective_cp = cp_trees.as_ref().and(checkpoint);
         let worktree = project.worktree.as_ref().map(|w| (w.branch.clone(), w.base.clone()));
         self.exit_zen_mode();
         if self.view != tc_core::model::View::Focus {
@@ -166,6 +238,8 @@ impl App {
         self.review_close = false;
         self.review = Some(Review {
             project: project_id,
+            pane,
+            checkpoint: effective_cp,
             load,
             diff_load: 0,
             root: folder.clone(),
@@ -257,19 +331,26 @@ impl App {
                     }
                     None => Base::Head,
                 };
-                let (from, files) = match chosen {
-                    Base::Run => match (run_tree, run_files) {
-                        (Some(tree), Some(files)) => (tree, files),
-                        _ => return Err(crate::i18n::t("No snapshot of this run.").to_string()),
-                    },
+                let (from, to, files) = match chosen {
+                    Base::Run => {
+                        if let Some((cp_from, cp_to)) = cp_trees {
+                            let files = tc_git::changes(root, &cp_from, &cp_to)?;
+                            (cp_from, cp_to, files)
+                        } else {
+                            match (run_tree, run_files) {
+                                (Some(tree), Some(files)) => (tree, now.clone(), files),
+                                _ => return Err(crate::i18n::t("No snapshot of this run.").to_string()),
+                            }
+                        }
+                    }
                     Base::Branch => match fork {
-                        Some(f) => f,
-                        None => (head_tree.clone(), head_files),
+                        Some((tree, files)) => (tree, now.clone(), files),
+                        None => (head_tree.clone(), now.clone(), head_files),
                     },
-                    Base::Head => (head_tree.clone(), head_files),
+                    Base::Head => (head_tree.clone(), now.clone(), head_files),
                 };
                 let chosen = if chosen == Base::Branch && branch.is_none() { Base::Head } else { chosen };
-                Ok::<_, String>((from, now, files, branch, chosen, counts, fell_back, uncommitted))
+                Ok::<_, String>((from, to, files, branch, chosen, counts, fell_back, uncommitted))
             })();
             let root = root.unwrap_or(folder);
             let msg = match result {
@@ -408,17 +489,26 @@ impl App {
     /// what each is, a line under it, and how many files.
     fn review_since(&self) -> Vec<Since> {
         let Some(r) = self.review.as_ref() else { return Vec::new() };
+        let cp_count = r
+            .pane
+            .and_then(|id| self.panes.get(&id))
+            .map_or(0, |p| p.checkpoints.len());
         let bases = self.review_bases();
         [Base::Run, Base::Branch, Base::Head]
             .iter()
             .filter_map(|b| bases.iter().find(|x| x.0 == *b))
             .map(|(b, long, short, count)| {
                 let (title, sub, label) = match b {
-                    Base::Run => (
-                        tf("Since {} started", &[short]),
-                        r.run.as_ref().map(|(_, at, _)| tf("{} ago", &[&super::status::age(*at)])).unwrap_or_default(),
-                        t("This run").to_string(),
-                    ),
+                    Base::Run => {
+                        let age = r.run.as_ref().map(|(_, at, _)| tf("{} ago", &[&super::status::age(*at)])).unwrap_or_default();
+                        let sub = if cp_count > 0 {
+                            let turns = crate::i18n::count(cp_count, t("1 turn"), t("{} turns"));
+                            if age.is_empty() { turns } else { format!("{turns} · {age}") }
+                        } else {
+                            age
+                        };
+                        (tf("Since {} started", &[short]), sub, t("This run").to_string())
+                    }
                     Base::Branch => (
                         tf("Since branched from {}", &[short]),
                         r.branch.as_ref().map(|v| crate::i18n::count(v.commits.len(), t("1 commit"), t("{} commits"))).unwrap_or_default(),
@@ -461,7 +551,13 @@ impl App {
         let resp = ui.interact(body, keys_id, Sense::click());
         let filter_area = ui.data(|d| d.get_temp::<Rect>(egui::Id::new("review-filter-rect"))).unwrap_or(Rect::NOTHING);
         let ship_area = ui.data(|d| d.get_temp::<Rect>(egui::Id::new("ship-box-rect"))).unwrap_or(Rect::NOTHING);
-        let pressed_here = ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pos| body.contains(pos) && !filter_area.contains(pos) && !ship_area.contains(pos)));
+        let comment_area = ui.data(|d| d.get_temp::<Rect>(egui::Id::new("review-comment-rect"))).unwrap_or(Rect::NOTHING);
+        let pressed_here = ui.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer.interact_pos().is_some_and(|pos| {
+                    body.contains(pos) && !filter_area.contains(pos) && !ship_area.contains(pos) && !comment_area.contains(pos)
+                })
+        });
         if resp.clicked() || pressed_here {
             ui.memory_mut(|m| m.request_focus(keys_id));
         }
@@ -471,8 +567,9 @@ impl App {
         }
         let filter_id = egui::Id::new("review-filter");
         let filter_focused = ui.ctx().memory(|m| m.focused().is_some_and(|f| f == filter_id));
-        // Typing in the commit box: Review's keys leave it alone (Esc too).
+        // Typing in the commit box or an inline diff comment: Review's keys leave it alone (Esc too).
         let ship_typing = ui.ctx().memory(|m| m.focused().is_some_and(|f| f == App::ship_message_id(r.project) || f == egui::Id::new(("ship-branch", r.project))));
+        let comment_typing = ui.ctx().memory(|m| m.focused().is_some_and(|f| f == egui::Id::new("review-comment-edit")));
         let mut close = false;
         let mut to_terminal = false;
         let filter_q = self.review_filter.trim().to_lowercase();
@@ -486,7 +583,7 @@ impl App {
         if !visible.is_empty() && !visible.contains(&r.selected) {
             asks.select = Some(visible[0]);
         }
-        if !self.overlay_open() && !self.updater.dialog_open && has_keys && !ship_typing {
+        if !self.overlay_open() && !self.updater.dialog_open && has_keys && !ship_typing && !comment_typing {
             ui.input_mut(|i| {
                 if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
                     to_terminal = true;
@@ -600,6 +697,9 @@ impl App {
         {
             top = branch_summary(ui, col, top + 4.0, b, &p);
         }
+
+        // Per-turn checkpoints strip (when inspecting This run) + restore confirmation / undo banner.
+        top = self.review_checkpoint_strip(ui, col, top + 2.0, margin, &mut asks);
 
         // A filter over the files: always when expanded, else once there are many.
         let mut filter = self.review_filter.clone();
@@ -780,6 +880,9 @@ impl App {
         if let Some(b) = asks.switch {
             self.open_review(Some(b));
         }
+        if let Some(cp) = asks.checkpoint {
+            self.open_review_checkpoint(cp);
+        }
         if to_terminal {
             ui.memory_mut(|m| m.surrender_focus(keys_id));
             self.focus_request = self.current_pane();
@@ -870,6 +973,10 @@ impl App {
                         .filter(|k| super::agent_logo::has(*k));
                     // A worktree's file not committed yet: a dot after its name.
                     let loose = base == Base::Branch && r.branch.as_ref().is_some_and(|b| b.uncommitted.contains(&f.path));
+                    let file_comments = self
+                        .diff_comments
+                        .get(&r.project)
+                        .map_or(0, |list| list.iter().filter(|c| c.path == f.path).count());
                     paint_file_row(
                         ui.painter(),
                         row,
@@ -883,6 +990,7 @@ impl App {
                             check,
                             box_slot: cb_col,
                             agent,
+                            comments: file_comments,
                             selected: *i == r.selected,
                             hovered: resp.hovered(),
                             loose,
@@ -904,15 +1012,20 @@ impl App {
         let p = style::pal(ui);
         let Some(r) = self.review.as_ref() else { return };
         let Some(f) = r.files.get(r.selected) else { return };
+        let project = r.project;
+        let file_path = f.path.clone();
         let base = r.base;
         let deleted = f.kind == ChangeKind::Deleted;
         let hunks = r.diff.as_ref().map_or(0, |d| d.hunks.len());
         let cur_hunk = self.review_hunk.min(hunks.saturating_sub(1));
         let split = wide && self.review_split;
+        let comment_total = self.diff_comments.get(&project).map_or(0, Vec::len);
+        let comment_bar_h = if comment_total > 0 { 36.0 } else { 0.0 };
         let head = Rect::from_min_size(rect.min, vec2(rect.width(), if wide { 44.0 } else { 36.0 }));
+        let comment_bar = Rect::from_min_size(pos2(rect.left(), head.bottom()), vec2(rect.width(), comment_bar_h));
         let hints_h = if wide { HINTS_H } else { 0.0 };
         let foot = Rect::from_min_max(pos2(rect.left(), rect.bottom() - hints_h), rect.max);
-        let sides = Rect::from_min_size(pos2(rect.left(), head.bottom()), vec2(rect.width(), if split { SIDES_H } else { 0.0 }));
+        let sides = Rect::from_min_size(pos2(rect.left(), comment_bar.bottom()), vec2(rect.width(), if split { SIDES_H } else { 0.0 }));
         let lines_rect = Rect::from_min_max(pos2(rect.left(), sides.bottom()), pos2(rect.right(), foot.top()));
         ui.painter().hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1.0, p.border));
         let cy = head.center().y;
@@ -1001,39 +1114,110 @@ impl App {
             paint_bars(&head_clip, pos2(x, cy), a, d, &p);
         }
 
+        // Inline review comments action bar (Send all pending comments to agent / Insert / Clear).
+        let mut send_comments: Option<bool> = None;
+        let mut clear_comments = false;
+        if comment_total > 0 {
+            let dark = ui.visuals().dark_mode;
+            ui.painter().rect_filled(comment_bar, CornerRadius::ZERO, style::tint(p.accent, dark));
+            ui.painter().hline(comment_bar.x_range(), comment_bar.bottom() - 0.5, Stroke::new(1.0, p.border));
+            #[cfg(debug_assertions)]
+            crate::devtest::record("review-comments-bar", comment_bar);
+            let comment_files = self
+                .diff_comments
+                .get(&project)
+                .map_or(0, |v| v.iter().map(|c| c.path.as_str()).collect::<HashSet<_>>().len());
+            let inner = Rect::from_min_max(pos2(comment_bar.left() + 12.0, comment_bar.top()), pos2(comment_bar.right() - 10.0, comment_bar.bottom()));
+            let right_edge = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let send = kit::button_ex(ui, kit::Kind::Primary, Some(icons::PAPER_PLANE_TILT), t("Send to agent"), true);
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("review-comments-send", send.rect);
+                    if send.on_hover_text(t("Send all review comments to the active agent")).clicked() {
+                        send_comments = Some(true);
+                    }
+                    let insert = kit::button_ex(ui, kit::Kind::Secondary, None, t("Insert"), true);
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("review-comments-insert", insert.rect);
+                    if insert.on_hover_text(t("Insert review comments into terminal without pressing Enter")).clicked() {
+                        send_comments = Some(false);
+                    }
+                    let clear = kit::button_ex(ui, kit::Kind::Ghost, None, t("Clear"), true);
+                    if clear.clicked() {
+                        clear_comments = true;
+                    }
+                    ui.min_rect().left()
+                })
+                .inner;
+            let summary = if comment_files > 1 {
+                format!(
+                    "{} · {}",
+                    crate::i18n::count(comment_total, t("1 review comment"), t("{} review comments")),
+                    crate::i18n::count(comment_files, t("1 file"), t("{} files")),
+                )
+            } else {
+                crate::i18n::count(comment_total, t("1 review comment"), t("{} review comments"))
+            };
+            ui.painter().text(pos2(inner.left() + 7.0, comment_bar.center().y), Align2::CENTER_CENTER, icons::CHAT_CENTERED_TEXT, style::icon_font(14.0), p.accent_text);
+            let mut job = egui::text::LayoutJob::simple_singleline(summary, style::medium(style::SMALL), p.text);
+            job.wrap = egui::text::TextWrapping::truncate_at_width((right_edge - 8.0 - (inner.left() + 20.0)).max(30.0));
+            let g = ui.painter().layout_job(job);
+            ui.painter().galley(pos2(inner.left() + 20.0, comment_bar.center().y - g.size().y / 2.0), g, p.text);
+        }
+
         // Split: what each side is.
         if split {
             let half = (sides.width() / 2.0).floor();
             let (l, rt) = side_names(base, r.branch.as_ref(), r.run.as_ref().map(|(a, ..)| a.as_str()));
-            painter.hline(sides.x_range(), sides.bottom() - 0.5, Stroke::new(1.0, p.border));
+            ui.painter().hline(sides.x_range(), sides.bottom() - 0.5, Stroke::new(1.0, p.border));
             let font = style::medium(style::SMALL);
             for (text, x0, w) in [(l, sides.left(), half), (rt, sides.left() + half, sides.width() - half)] {
                 let mut job = egui::text::LayoutJob::simple_singleline(text, font.clone(), p.text_muted);
                 job.wrap = egui::text::TextWrapping::truncate_at_width((w - 24.0).max(10.0));
-                let g = painter.layout_job(job);
-                painter.galley(pos2(x0 + 12.0, sides.center().y - g.size().y / 2.0), g, p.text_muted);
+                let g = ui.painter().layout_job(job);
+                ui.painter().galley(pos2(x0 + 12.0, sides.center().y - g.size().y / 2.0), g, p.text_muted);
             }
         }
 
-        // The hunks.
-        match (&r.diff, &r.diff_error) {
+        // The hunks (with inline comment cards and click-to-comment composer).
+        let mut comment_actions: Vec<CommentAction> = Vec::new();
+        let mut draft_rect = Rect::NOTHING;
+        let diff_clone = r.diff.clone();
+        let diff_err = r.diff_error.clone();
+        let selected_idx = r.selected;
+        match (&diff_clone, &diff_err) {
             (_, Some(e)) => centered(ui, lines_rect, e, p.err),
             (None, None) => centered(ui, lines_rect, t("Loading the diff…"), p.text_muted),
             (Some(d), None) if d.binary => centered(ui, lines_rect, t("Binary file: no text diff."), p.text_muted),
             (Some(d), None) => {
                 let scroll_to = std::mem::take(&mut self.review_scroll).then_some(cur_hunk);
-                let step = diff_view(ui, lines_rect, ("review-diff", r.selected), d, &f.path, split, Some(cur_hunk), scroll_to);
+                let empty: [DiffComment; 0] = [];
+                let proj_comments = self.diff_comments.get(&project).map_or(&empty[..], Vec::as_slice);
+                let mut comments_ui = DiffCommentsUi {
+                    project,
+                    path: &file_path,
+                    comments: proj_comments,
+                    draft: &mut self.diff_draft,
+                    actions: Vec::new(),
+                    draft_rect: Rect::NOTHING,
+                };
+                let step = diff_view(ui, lines_rect, ("review-diff", selected_idx), d, &file_path, split, Some(cur_hunk), scroll_to, Some(&mut comments_ui));
+                comment_actions = comments_ui.actions;
+                draft_rect = comments_ui.draft_rect;
                 if step != 0 {
                     asks.hunk_step = step;
                 }
             }
         }
+        ui.data_mut(|d| d.insert_temp(egui::Id::new("review-comment-rect"), draft_rect));
 
         // Expanded: the keys at the foot.
         if wide {
+            let uncommitted_empty = self.review.as_ref().is_none_or(|r| r.uncommitted.is_empty());
             ui.painter().hline(foot.x_range(), foot.top() + 0.5, Stroke::new(1.0, p.border));
-            let mut hints: Vec<(&str, &str)> = vec![("j k", t("file")), ("n p", t("hunk"))];
-            if has_box && !r.uncommitted.is_empty() {
+            let mut hints: Vec<(&str, &str)> = vec![("j k", t("file")), ("n p", t("hunk")), ("click", t("comment"))];
+            if has_box && !uncommitted_empty {
                 hints.push(("space", t("in commit")));
             }
             if !deleted {
@@ -1045,6 +1229,297 @@ impl App {
             let clip = ui.painter().with_clip_rect(foot.intersect(ui.clip_rect()));
             paint_hints(&clip, pos2(foot.left() + 12.0, foot.center().y), &hints, &p);
         }
+
+        // Apply comment mutations and send actions after drawing.
+        for act in comment_actions {
+            match act {
+                CommentAction::Start { side, line, snippet } => {
+                    self.diff_draft = Some((
+                        project,
+                        DiffDraft {
+                            editing: None,
+                            path: file_path.clone(),
+                            side,
+                            line,
+                            snippet,
+                            text: String::new(),
+                            focus: true,
+                        },
+                    ));
+                }
+                CommentAction::Edit(cid) => {
+                    if let Some(c) = self.diff_comments.get(&project).and_then(|v| v.iter().find(|c| c.id == cid)).cloned() {
+                        self.diff_draft = Some((
+                            project,
+                            DiffDraft {
+                                editing: Some(cid),
+                                path: c.path,
+                                side: c.side,
+                                line: c.line,
+                                snippet: c.snippet,
+                                text: c.body,
+                                focus: true,
+                            },
+                        ));
+                    }
+                }
+                CommentAction::Delete(cid) => {
+                    if let Some(v) = self.diff_comments.get_mut(&project) {
+                        v.retain(|c| c.id != cid);
+                    }
+                    if self.diff_draft.as_ref().is_some_and(|(pid, d)| *pid == project && d.editing == Some(cid)) {
+                        self.diff_draft = None;
+                    }
+                }
+                CommentAction::Save { editing, side, line, snippet, body } => {
+                    let body = body.trim().to_string();
+                    if !body.is_empty() {
+                        let list = self.diff_comments.entry(project).or_default();
+                        if let Some(cid) = editing {
+                            if let Some(existing) = list.iter_mut().find(|c| c.id == cid) {
+                                existing.body = body;
+                            }
+                        } else {
+                            self.diff_comment_seq = self.diff_comment_seq.wrapping_add(1).max(1);
+                            list.push(DiffComment {
+                                id: self.diff_comment_seq,
+                                path: file_path.clone(),
+                                side,
+                                line,
+                                snippet,
+                                body,
+                            });
+                        }
+                    }
+                    self.diff_draft = None;
+                }
+                CommentAction::Cancel => {
+                    self.diff_draft = None;
+                }
+            }
+        }
+        if clear_comments {
+            self.diff_comments.remove(&project);
+            if self.diff_draft.as_ref().is_some_and(|(pid, _)| *pid == project) {
+                self.diff_draft = None;
+            }
+        }
+        if let Some(submit) = send_comments {
+            self.send_diff_comments(ui.ctx(), project, submit);
+        }
+    }
+
+    /// Formats all inline diff comments for `project` and sends (or inserts) them into the
+    /// project's active agent/terminal pane.
+    fn send_diff_comments(&mut self, ctx: &egui::Context, project: ProjectId, submit: bool) {
+        let Some(comments) = self.diff_comments.get(&project).filter(|v| !v.is_empty()).cloned() else {
+            return;
+        };
+        let target = self
+            .ship_agent_pane(project)
+            .map(|(id, _)| id)
+            .or_else(|| self.project(project).and_then(crate::project::Project::current_pane))
+            .or_else(|| self.current_pane());
+        let Some(target) = target else {
+            self.toast_err(t("No terminal pane available to receive review comments.").to_string());
+            return;
+        };
+        let prompt = format_diff_comments_prompt(&comments);
+        if self.send_prompt_to_pane(ctx, target, &prompt, submit) {
+            let count = comments.len();
+            self.diff_comments.remove(&project);
+            if self.diff_draft.as_ref().is_some_and(|(pid, _)| *pid == project) {
+                self.diff_draft = None;
+            }
+            let target_name = self.panes.get(&target).map(crate::pane::Pane::label).unwrap_or_else(|| t("terminal").to_string());
+            let what = crate::i18n::count(count, t("1 review comment"), t("{} review comments"));
+            self.toast_ok(if submit {
+                tf("Sent {} to {}", &[&what, &target_name])
+            } else {
+                tf("Inserted {} into {}", &[&what, &target_name])
+            });
+        } else {
+            self.toast_err(t("The target terminal is not running.").to_string());
+        }
+    }
+
+    /// Renders per-turn checkpoint pills (in `Base::Run`) plus restore confirmation and undo bars.
+    /// Returns the new `top` y-coordinate below everything drawn.
+    fn review_checkpoint_strip(&mut self, ui: &mut Ui, col: Rect, mut top: f32, margin: f32, asks: &mut Asks) -> f32 {
+        let p = style::pal(ui);
+        let dark = ui.visuals().dark_mode;
+        let Some(r) = self.review.as_ref() else { return top };
+        let project = r.project;
+        let root = r.root.clone();
+        let base = r.base;
+        let selected_cp = r.checkpoint;
+        let run_start_tree = r.run.as_ref().map(|(_, _, t)| t.clone());
+        let checkpoints: Vec<crate::pane::TurnCheckpoint> = r
+            .pane
+            .and_then(|id| self.panes.get(&id))
+            .map(|pane| pane.checkpoints.clone())
+            .unwrap_or_default();
+
+        if base == Base::Run && (!checkpoints.is_empty() || run_start_tree.is_some()) {
+            let inner = Rect::from_min_max(pos2(col.left() + margin, top), pos2(col.right() - margin, col.bottom()));
+            let mut restore_req: Option<(String, String)> = None;
+            let resp = ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    let all_on = selected_cp.is_none();
+                    let all_btn = kit::button_full(ui, kit::Kind::Secondary, None, t("All run"), true, all_on);
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("review-turn:all", all_btn.rect);
+                    if all_btn.clicked() && !all_on {
+                        asks.checkpoint = Some(None);
+                    }
+                    for cp in &checkpoints {
+                        let on = selected_cp == Some(cp.id);
+                        let chip_text = format!("T{} +{} −{}", cp.turn, cp.additions, cp.deletions);
+                        let tip = if cp.label.is_empty() {
+                            format!(
+                                "Turn {} · {} (+{} −{}) · {} ago",
+                                cp.turn,
+                                crate::i18n::count(cp.files, t("1 file"), t("{} files")),
+                                cp.additions,
+                                cp.deletions,
+                                super::status::age(cp.at),
+                            )
+                        } else {
+                            format!(
+                                "Turn {}: {}\n{} (+{} −{}) · {} ago",
+                                cp.turn,
+                                cp.label,
+                                crate::i18n::count(cp.files, t("1 file"), t("{} files")),
+                                cp.additions,
+                                cp.deletions,
+                                super::status::age(cp.at),
+                            )
+                        };
+                        let btn = kit::button_full(ui, kit::Kind::Secondary, None, &chip_text, true, on).on_hover_text(tip);
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record(format!("review-turn:{}", cp.turn), btn.rect);
+                        if btn.clicked() && !on {
+                            asks.checkpoint = Some(Some(cp.id));
+                        }
+                    }
+                    // Restore button: restores working tree to before the selected turn, or run start.
+                    let restore_target = if let Some(cid) = selected_cp {
+                        checkpoints
+                            .iter()
+                            .find(|c| c.id == cid)
+                            .map(|c| (c.before_tree.clone(), format!("before Turn {}", c.turn)))
+                    } else {
+                        run_start_tree.clone().map(|tree| (tree, t("run start").to_string()))
+                    };
+                    if let Some((target_tree, label)) = restore_target {
+                        let btn_text = if selected_cp.is_some() {
+                            tf("Restore {}", &[&label])
+                        } else {
+                            t("Restore run start").to_string()
+                        };
+                        let rbtn = kit::button_ex(ui, kit::Kind::Ghost, Some(icons::CLOCK_COUNTER_CLOCKWISE), &btn_text, true)
+                            .on_hover_text(t("Revert tracked & untracked files to this checkpoint (gitignored files stay untouched)"));
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record("review-restore-btn", rbtn.rect);
+                        if rbtn.clicked() {
+                            restore_req = Some((target_tree, label));
+                        }
+                    }
+                });
+            });
+            top = resp.response.rect.bottom() + 6.0;
+            if let Some((tree, label)) = restore_req {
+                self.pending_restore = Some((project, root.clone(), tree, label));
+            }
+        }
+
+        // Pending restore confirmation banner.
+        if let Some((pid, r_root, target_tree, label)) = self.pending_restore.clone()
+            && pid == project
+        {
+            let card = Rect::from_min_max(pos2(col.left() + margin, top), pos2(col.right() - margin, col.bottom()));
+            let mut confirm = false;
+            let mut cancel = false;
+            let resp = ui.scope_builder(egui::UiBuilder::new().max_rect(card), |ui| {
+                egui::Frame::new()
+                    .fill(style::tint(p.warn, dark))
+                    .stroke(Stroke::new(1.0, p.warn))
+                    .corner_radius(CornerRadius::same(style::RADIUS))
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(tf(
+                                "Restore working tree to {}? Gitignored files (.env, node_modules, target) stay untouched.",
+                                &[&label],
+                            ))
+                            .size(style::SMALL)
+                            .color(p.text),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let ok = kit::button_ex(ui, kit::Kind::DangerFilled, Some(icons::CLOCK_COUNTER_CLOCKWISE), t("Restore"), true);
+                            #[cfg(debug_assertions)]
+                            crate::devtest::record("review-restore-confirm", ok.rect);
+                            if ok.clicked() {
+                                confirm = true;
+                            }
+                            let no = kit::button_ex(ui, kit::Kind::Ghost, None, t("Cancel"), true);
+                            #[cfg(debug_assertions)]
+                            crate::devtest::record("review-restore-cancel", no.rect);
+                            if no.clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+            });
+            top = resp.response.rect.bottom() + 6.0;
+            if confirm {
+                self.pending_restore = None;
+                self.spawn_restore_checkpoint(project, r_root, target_tree, label);
+            } else if cancel {
+                self.pending_restore = None;
+            }
+        } else if let Some((pid, u_root, safety_tree, label)) = self.last_restore_undo.clone()
+            && pid == project
+        {
+            // Quiet 1-click Undo banner right after a restore.
+            let card = Rect::from_min_max(pos2(col.left() + margin, top), pos2(col.right() - margin, col.bottom()));
+            let mut do_undo = false;
+            let mut dismiss = false;
+            let resp = ui.scope_builder(egui::UiBuilder::new().max_rect(card), |ui| {
+                egui::Frame::new()
+                    .fill(style::tint(p.accent, dark))
+                    .stroke(Stroke::new(1.0, p.accent))
+                    .corner_radius(CornerRadius::same(style::RADIUS))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(tf("Restored to {}", &[&label])).size(style::SMALL).color(p.text));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if kit::icon_button_ex(ui, icons::X, t("Dismiss"), false, 20.0).clicked() {
+                                    dismiss = true;
+                                }
+                                let undo = kit::button_ex(ui, kit::Kind::Secondary, Some(icons::ARROW_COUNTER_CLOCKWISE), t("Undo restore"), true);
+                                #[cfg(debug_assertions)]
+                                crate::devtest::record("review-restore-undo", undo.rect);
+                                if undo.clicked() {
+                                    do_undo = true;
+                                }
+                            });
+                        });
+                    });
+            });
+            top = resp.response.rect.bottom() + 6.0;
+            if do_undo {
+                self.last_restore_undo = None;
+                self.spawn_restore_checkpoint(project, u_root, safety_tree, t("pre-restore state").to_string());
+            } else if dismiss {
+                self.last_restore_undo = None;
+            }
+        }
+
+        top
     }
 
     /// The foot of a worktree's file list: Merge into its base, Remove. Returns where it is (the
@@ -1108,6 +1583,7 @@ struct Asks {
     toggle_in: Option<usize>,
     fold: Option<usize>,
     switch: Option<Base>,
+    checkpoint: Option<Option<u64>>,
     hunk_step: i32,
     open: bool,
     split: Option<bool>,
@@ -1242,6 +1718,8 @@ pub(super) struct FileRow<'a> {
     pub box_slot: bool,
     /// The agent that changed it.
     pub agent: Option<tc_core::agent::AgentKind>,
+    /// Number of pending inline review comments on this file.
+    pub comments: usize,
     pub selected: bool,
     pub hovered: bool,
     /// A worktree's file not committed yet: a dot after its name.
@@ -1288,6 +1766,16 @@ pub(super) fn paint_file_row(painter: &egui::Painter, rect: Rect, row: &FileRow,
         right -= 16.0;
         kit::paint_agent_badge(painter, Rect::from_min_size(pos2(right, cy - 8.0), vec2(16.0, 16.0)), k, p);
         right -= 9.0;
+    }
+    if row.comments > 0 {
+        let label = format!("{} {}", icons::CHAT_CENTERED_TEXT, row.comments);
+        let g = painter.layout_no_wrap(label, style::mono(style::DATA), p.accent_text);
+        let bw = g.size().x + 8.0;
+        right -= bw;
+        let br = Rect::from_min_size(pos2(right, cy - 8.5), vec2(bw, 17.0));
+        painter.rect_filled(br, CornerRadius::same(4), p.accent_tint);
+        painter.galley(pos2(br.left() + 4.0, cy - g.size().y / 2.0), g, p.accent_text);
+        right -= 7.0;
     }
     let room = (right - x).max(10.0);
     let font = if row.selected { style::medium(style::BODY) } else { egui::FontId::proportional(style::BODY) };
@@ -1589,11 +2077,39 @@ pub(super) fn paint_hunk_header(ui: &Ui, r: Rect, header: &str, p: &style::Palet
     step
 }
 
+/// Interactive inline-comment state passed into [`diff_view`] by the Changes review panel.
+pub(super) struct DiffCommentsUi<'a> {
+    pub project: ProjectId,
+    pub path: &'a str,
+    pub comments: &'a [DiffComment],
+    pub draft: &'a mut Option<(ProjectId, DiffDraft)>,
+    pub actions: Vec<CommentAction>,
+    pub draft_rect: Rect,
+}
+
+pub(super) enum CommentAction {
+    Start { side: DiffSide, line: u32, snippet: String },
+    Edit(u64),
+    Delete(u64),
+    Save { editing: Option<u64>, side: DiffSide, line: u32, snippet: String, body: String },
+    Cancel,
+}
+
 /// A diff's hunks in `rect`, scrolling (both ways when unified): each hunk's header (↑ ↓ on
 /// hunk `nav` when there are several), then its lines, unified or side by side; `scroll_to`
 /// brings a hunk into view. Returns the hunk step asked for with ↑ ↓ (0 for none).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn diff_view(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug, d: &FileDiff, path: &str, split: bool, nav: Option<usize>, scroll_to: Option<usize>) -> i32 {
+pub(super) fn diff_view(
+    ui: &mut Ui,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    d: &FileDiff,
+    path: &str,
+    split: bool,
+    nav: Option<usize>,
+    scroll_to: Option<usize>,
+    mut comments: Option<&mut DiffCommentsUi<'_>>,
+) -> i32 {
     let p = style::pal(ui);
     let dark = ui.visuals().dark_mode;
     let syntax = crate::editor::syntax_for(std::path::Path::new(path));
@@ -1605,6 +2121,7 @@ pub(super) fn diff_view(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash + std:
         d.hunks.iter().flat_map(|h| h.lines.iter()).map(|l| l.text.chars().take(2_000).count()).max().unwrap_or(0)
     };
     let content_w = if split { rect.width() } else { rect.width().max(UNIFIED_CODE_X + max_cols as f32 * char_w + 16.0) };
+    let card_w = (rect.width() - 28.0).max(200.0);
     let hunks = d.hunks.len();
     let mut step = 0;
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
@@ -1623,14 +2140,40 @@ pub(super) fn diff_view(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash + std:
                     step = s;
                 }
                 if split {
-                    paint_split(ui, w, &h.lines, &syntax, dark, &p, &look);
+                    paint_split(ui, w, card_w, &h.lines, &syntax, dark, &p, &look, comments.as_deref_mut());
                 } else {
                     let pairs = word_pairs(&h.lines);
                     for (li, l) in h.lines.iter().enumerate() {
-                        let (lr, _) = ui.allocate_exact_size(vec2(w, look.h), Sense::hover());
+                        let sense = if comments.is_some() { Sense::click() } else { Sense::hover() };
+                        let (lr, resp) = ui.allocate_exact_size(vec2(w, look.h), sense);
+                        let (side, line_no) = if l.kind == LineKind::Removed {
+                            (DiffSide::Old, l.old_no.unwrap_or(1))
+                        } else {
+                            (DiffSide::New, l.new_no.or(l.old_no).unwrap_or(1))
+                        };
                         if ui.is_rect_visible(lr) {
                             let hl = pairs[li].and_then(|o| changed_part(&l.text, &h.lines[o].text));
                             paint_line(ui, lr, l.kind, l.old_no, l.new_no, &l.text, &syntax, dark, &p, true, hl, &look);
+                            if comments.is_some() {
+                                #[cfg(debug_assertions)]
+                                {
+                                    let sc = if side == DiffSide::Old { "old" } else { "new" };
+                                    crate::devtest::record(format!("diff-line:{sc}:{line_no}"), lr);
+                                }
+                                if resp.hovered() {
+                                    let plus = Rect::from_min_size(pos2(lr.left() + 2.0, lr.center().y - 7.5), vec2(15.0, 15.0));
+                                    ui.painter().rect_filled(plus, CornerRadius::same(4), p.accent);
+                                    ui.painter().text(plus.center(), Align2::CENTER_CENTER, icons::PLUS, style::icon_font(10.0), Color32::WHITE);
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                            }
+                        }
+                        if let Some(c) = comments.as_deref_mut() {
+                            if resp.clicked() {
+                                let snippet: String = l.text.trim().chars().take(160).collect();
+                                c.actions.push(CommentAction::Start { side, line: line_no, snippet });
+                            }
+                            paint_line_comments(ui, card_w, c, side, line_no, dark, &p);
                         }
                     }
                 }
@@ -1639,6 +2182,150 @@ pub(super) fn diff_view(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash + std:
         });
     });
     step
+}
+
+/// Renders saved review comments and any active inline composer anchored at `(path, side, line)`.
+fn paint_line_comments(
+    ui: &mut Ui,
+    card_w: f32,
+    c: &mut DiffCommentsUi<'_>,
+    side: DiffSide,
+    line: u32,
+    dark: bool,
+    p: &style::Palette,
+) {
+    let matching: Vec<&DiffComment> = c
+        .comments
+        .iter()
+        .filter(|item| item.path == c.path && item.side == side && item.line == line)
+        .collect();
+    let has_draft = c.draft.as_ref().is_some_and(|(pid, d)| {
+        *pid == c.project && d.path == c.path && d.side == side && d.line == line
+    });
+    if matching.is_empty() && !has_draft {
+        return;
+    }
+    ui.add_space(4.0);
+    for item in matching {
+        // Hide the read-only card while this comment is being edited inline right below.
+        if c.draft.as_ref().is_some_and(|(pid, d)| *pid == c.project && d.editing == Some(item.id)) {
+            continue;
+        }
+        egui::Frame::new()
+            .fill(style::tint(p.accent, dark))
+            .stroke(Stroke::new(1.0, p.accent))
+            .corner_radius(CornerRadius::same(style::RADIUS))
+            .outer_margin(egui::Margin { left: 12, right: 12, top: 3, bottom: 3 })
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width((card_w - 20.0).max(180.0));
+                    ui.horizontal(|ui| {
+                        let tag = if side == DiffSide::Old {
+                            format!("L{} (old)", item.line)
+                        } else {
+                            format!("L{}", item.line)
+                        };
+                        ui.label(RichText::new(icons::CHAT_CENTERED_TEXT).font(style::icon_font(12.0)).color(p.accent_text));
+                        ui.label(RichText::new(tag).font(style::mono(style::DATA)).color(p.accent_text));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if kit::icon_button_ex(ui, icons::TRASH, t("Delete comment"), false, 20.0).clicked() {
+                                c.actions.push(CommentAction::Delete(item.id));
+                            }
+                            if kit::icon_button_ex(ui, icons::PENCIL_SIMPLE, t("Edit comment"), false, 20.0).clicked() {
+                                c.actions.push(CommentAction::Edit(item.id));
+                            }
+                        });
+                    });
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(&item.body).size(style::SMALL).color(p.text));
+                });
+            });
+    }
+    if has_draft
+        && let Some((_, d)) = c.draft.as_mut()
+    {
+        let mut do_save = false;
+        let mut do_cancel = false;
+        let card_resp = egui::Frame::new()
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0, p.accent))
+            .corner_radius(CornerRadius::same(style::RADIUS))
+            .outer_margin(egui::Margin { left: 12, right: 12, top: 4, bottom: 6 })
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    let inner_w = (card_w - 20.0).max(180.0);
+                    ui.set_width(inner_w);
+                    let heading = if side == DiffSide::Old {
+                        tf("Comment on removed line {}", &[&line.to_string()])
+                    } else {
+                        tf("Comment on line {}", &[&line.to_string()])
+                    };
+                    ui.label(RichText::new(heading).font(style::medium(style::DATA)).color(p.accent_text));
+                    ui.add_space(4.0);
+                    let eid = egui::Id::new("review-comment-edit");
+                    if d.focus {
+                        d.focus = false;
+                        ui.memory_mut(|m| m.request_focus(eid));
+                    }
+                    let edit = ui.add(
+                        egui::TextEdit::multiline(&mut d.text)
+                            .id(eid)
+                            .desired_rows(2)
+                            .desired_width(inner_w)
+                            .hint_text(t("Write feedback for the agent… (⌘↵ save · Esc cancel)")),
+                    );
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("review-comment-input", edit.rect);
+                    let focused = edit.has_focus() || ui.memory(|m| m.has_focus(eid));
+                    if focused {
+                        let (cmd_enter, esc) = ui.input(|i| {
+                            (
+                                i.key_pressed(Key::Enter) && (i.modifiers.command || i.modifiers.ctrl),
+                                i.key_pressed(Key::Escape),
+                            )
+                        });
+                        if esc {
+                            do_cancel = true;
+                        } else if cmd_enter && !d.text.trim().is_empty() {
+                            do_save = true;
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let can_save = !d.text.trim().is_empty();
+                        ui.add_enabled_ui(can_save, |ui| {
+                            let label = if d.editing.is_some() { t("Update") } else { t("Add comment") };
+                            let save = kit::button_ex(ui, kit::Kind::Primary, None, label, true);
+                            #[cfg(debug_assertions)]
+                            crate::devtest::record("review-comment-save", save.rect);
+                            if save.clicked() {
+                                do_save = true;
+                            }
+                        });
+                        let cancel = kit::button_ex(ui, kit::Kind::Ghost, None, t("Cancel"), true);
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record("review-comment-cancel", cancel.rect);
+                        if cancel.clicked() {
+                            do_cancel = true;
+                        }
+                    });
+                });
+            });
+        c.draft_rect = card_resp.response.rect;
+        if do_save {
+            c.actions.push(CommentAction::Save {
+                editing: d.editing,
+                side: d.side,
+                line: d.line,
+                snippet: d.snippet.clone(),
+                body: d.text.clone(),
+            });
+        } else if do_cancel {
+            c.actions.push(CommentAction::Cancel);
+        }
+    }
 }
 
 /// Where a unified line's code starts: 4, the old and new numbers (30 each, 8 apart), the sign.
@@ -1725,7 +2412,17 @@ pub(super) fn paint_line(ui: &Ui, r: Rect, kind: LineKind, old: Option<u32>, new
 /// A hunk side by side: removed lines at the left beside what replaced them at the right (the
 /// words that changed marked), the side with no line on the hover fill.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn paint_split(ui: &mut Ui, w: f32, lines: &[tc_git::DiffLine], syntax: &str, dark: bool, p: &style::Palette, look: &LineLook) {
+pub(super) fn paint_split(
+    ui: &mut Ui,
+    w: f32,
+    card_w: f32,
+    lines: &[tc_git::DiffLine],
+    syntax: &str,
+    dark: bool,
+    p: &style::Palette,
+    look: &LineLook,
+    mut comments: Option<&mut DiffCommentsUi<'_>>,
+) {
     let mut rows: Vec<(Option<usize>, Option<usize>)> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -1746,35 +2443,109 @@ pub(super) fn paint_split(ui: &mut Ui, w: f32, lines: &[tc_git::DiffLine], synta
         }
     }
     let half = (w / 2.0).floor();
-    for (l, rgt) in rows {
+    for (ri, (l, rgt)) in rows.into_iter().enumerate() {
         let (row, _) = ui.allocate_exact_size(vec2(w, look.h), Sense::hover());
-        if !ui.is_rect_visible(row) {
-            continue;
-        }
         let left = Rect::from_min_size(row.min, vec2(half, row.height()));
         let right = Rect::from_min_max(pos2(row.left() + half, row.top()), row.max);
-        let changed = |a: usize, b: Option<usize>| match b {
-            Some(b) if lines[a].kind != LineKind::Context => changed_part(&lines[a].text, &lines[b].text),
-            _ => None,
-        };
-        match l {
-            Some(a) => {
-                let kind = if lines[a].kind == LineKind::Context { LineKind::Context } else { LineKind::Removed };
-                paint_line(ui, left, kind, lines[a].old_no, None, &lines[a].text, syntax, dark, p, false, changed(a, rgt), look);
+        if ui.is_rect_visible(row) {
+            let changed = |a: usize, b: Option<usize>| match b {
+                Some(b) if lines[a].kind != LineKind::Context => changed_part(&lines[a].text, &lines[b].text),
+                _ => None,
+            };
+            match l {
+                Some(a) => {
+                    let kind = if lines[a].kind == LineKind::Context { LineKind::Context } else { LineKind::Removed };
+                    paint_line(ui, left, kind, lines[a].old_no, None, &lines[a].text, syntax, dark, p, false, changed(a, rgt), look);
+                }
+                None => {
+                    ui.painter().rect_filled(left, CornerRadius::ZERO, p.hover);
+                }
             }
-            None => {
-                ui.painter().rect_filled(left, CornerRadius::ZERO, p.hover);
+            match rgt {
+                Some(b) => {
+                    let kind = if lines[b].kind == LineKind::Context { LineKind::Context } else { LineKind::Added };
+                    paint_line(ui, right, kind, None, lines[b].new_no, &lines[b].text, syntax, dark, p, false, changed(b, l), look);
+                }
+                None => {
+                    ui.painter().rect_filled(right, CornerRadius::ZERO, p.hover);
+                }
+            }
+            ui.painter().vline(right.left(), row.y_range(), Stroke::new(1.0, p.border));
+        }
+        if let Some(c) = comments.as_deref_mut() {
+            if let Some(a) = l
+                && lines[a].kind == LineKind::Removed
+                && let Some(old_no) = lines[a].old_no
+            {
+                let resp = ui.interact(left, egui::Id::new(("diff-split-l", ri, old_no)), Sense::click());
+                if ui.is_rect_visible(left) && resp.hovered() {
+                    let plus = Rect::from_min_size(pos2(left.left() + 2.0, left.center().y - 7.5), vec2(15.0, 15.0));
+                    ui.painter().rect_filled(plus, CornerRadius::same(4), p.accent);
+                    ui.painter().text(plus.center(), Align2::CENTER_CENTER, icons::PLUS, style::icon_font(10.0), Color32::WHITE);
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    c.actions.push(CommentAction::Start {
+                        side: DiffSide::Old,
+                        line: old_no,
+                        snippet: lines[a].text.trim().chars().take(160).collect(),
+                    });
+                }
+                paint_line_comments(ui, card_w, c, DiffSide::Old, old_no, dark, p);
+            }
+            if let Some(b) = rgt
+                && let Some(new_no) = lines[b].new_no
+            {
+                let resp = ui.interact(right, egui::Id::new(("diff-split-r", ri, new_no)), Sense::click());
+                if ui.is_rect_visible(right) && resp.hovered() {
+                    let plus = Rect::from_min_size(pos2(right.left() + 2.0, right.center().y - 7.5), vec2(15.0, 15.0));
+                    ui.painter().rect_filled(plus, CornerRadius::same(4), p.accent);
+                    ui.painter().text(plus.center(), Align2::CENTER_CENTER, icons::PLUS, style::icon_font(10.0), Color32::WHITE);
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    c.actions.push(CommentAction::Start {
+                        side: DiffSide::New,
+                        line: new_no,
+                        snippet: lines[b].text.trim().chars().take(160).collect(),
+                    });
+                }
+                paint_line_comments(ui, card_w, c, DiffSide::New, new_no, dark, p);
             }
         }
-        match rgt {
-            Some(b) => {
-                let kind = if lines[b].kind == LineKind::Context { LineKind::Context } else { LineKind::Added };
-                paint_line(ui, right, kind, None, lines[b].new_no, &lines[b].text, syntax, dark, p, false, changed(b, l), look);
-            }
-            None => {
-                ui.painter().rect_filled(right, CornerRadius::ZERO, p.hover);
-            }
-        }
-        ui.painter().vline(right.left(), row.y_range(), Stroke::new(1.0, p.border));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_inline_diff_comments_for_agent() {
+        let comments = vec![
+            DiffComment {
+                id: 1,
+                path: "src/auth.rs".into(),
+                side: DiffSide::New,
+                line: 42,
+                snippet: "let tok = header.unwrap();".into(),
+                body: "Avoid unwrap here.\nReturn Result instead.".into(),
+            },
+            DiffComment {
+                id: 2,
+                path: "src/session.rs".into(),
+                side: DiffSide::Old,
+                line: 18,
+                snippet: "cleanup(`tmp`);".into(),
+                body: "Make sure cleanup still runs on error.".into(),
+            },
+        ];
+        let prompt = format_diff_comments_prompt(&comments);
+        assert!(prompt.starts_with("Please address these code review comments:\n"));
+        assert!(prompt.contains("1. `src/auth.rs:42`\n"));
+        assert!(prompt.contains("   > `let tok = header.unwrap();`\n"));
+        assert!(prompt.contains("   Avoid unwrap here.\n   Return Result instead.\n"));
+        assert!(prompt.contains("2. `src/session.rs:18` (removed line)\n"));
+        assert!(prompt.contains("   > `cleanup('tmp');`\n"));
     }
 }

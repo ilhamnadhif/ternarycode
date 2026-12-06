@@ -497,6 +497,9 @@ impl App {
             add(icons::PLUS, t("New Tab"), Action::NewTab);
             add(icons::GLOBE, t("Browser"), Action::ShowBrowser);
             add(icons::GLOBE, t("New Browser Page"), Action::NewBrowserTab);
+            if self.active.and_then(|p| self.panel_page(p)).is_some() {
+                add(icons::SELECTION, t("Pick Browser Element for Agent"), Action::BrowserPickElement);
+            }
             add(icons::CLOCK_COUNTER_CLOCKWISE, t("Reopen Closed Page"), Action::ReopenClosedPage);
             // The browser profile of the project in view (a worktree: its project's).
             if crate::browser::profiles_supported()

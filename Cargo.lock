@@ -4990,6 +4990,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite",
+ "toml 1.2.1+spec-1.1.0",
  "webview2-com",
  "wgpu",
  "windows",

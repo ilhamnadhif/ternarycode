@@ -44,6 +44,31 @@ pub fn decode(bytes: &[u8], max_side: u32) -> Result<Rgba, String> {
     })
 }
 
+/// Crops a region `(x, y, w, h)` in image pixels from an encoded image and returns PNG bytes.
+/// Coordinates are clamped to the image bounds; returns an error if the image is invalid or empty.
+pub fn crop_png(bytes: &[u8], x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>, String> {
+    if let Some((iw, ih)) = dimensions(bytes)
+        && u64::from(iw).saturating_mul(u64::from(ih)) > MAX_PIXELS
+    {
+        return Err(format!("the image is too big to crop ({iw} × {ih} px)"));
+    }
+    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let (iw, ih) = (img.width(), img.height());
+    if iw == 0 || ih == 0 {
+        return Err("the image is empty".into());
+    }
+    let cx = x.min(iw.saturating_sub(1));
+    let cy = y.min(ih.saturating_sub(1));
+    let cw = w.max(1).min(iw - cx);
+    let ch = h.max(1).min(ih - cy);
+    let cropped = img.crop_imm(cx, cy, cw, ch);
+    let mut out = Vec::new();
+    cropped
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -66,5 +91,18 @@ pub(crate) mod tests {
         let small = decode(&tiny_png(), 1).unwrap();
         assert_eq!((small.width, small.height), (1, 1));
         assert!(decode(b"not an image", MAX_SIDE).is_err());
+    }
+
+    #[test]
+    fn crop_png_clamps_bounds_and_preserves_pixels() {
+        let png = tiny_png();
+        let right_px = crop_png(&png, 1, 0, 10, 10).unwrap();
+        assert_eq!(dimensions(&right_px), Some((1, 1)));
+        let rgba = decode(&right_px, MAX_SIDE).unwrap();
+        assert_eq!(&rgba.pixels[..4], &[0, 0, 0, 0]);
+        let left_px = crop_png(&png, 0, 0, 1, 1).unwrap();
+        let lrgba = decode(&left_px, MAX_SIDE).unwrap();
+        assert_eq!(&lrgba.pixels[..4], &[255, 0, 0, 255]);
+        assert!(crop_png(b"bad", 0, 0, 1, 1).is_err());
     }
 }

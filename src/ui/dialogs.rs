@@ -1452,9 +1452,15 @@ impl App {
                 }
             };
         }
+        let facts = root.as_ref().and_then(|r| self.worktree_facts(&r.2).cloned());
         let base = wt
             .base
             .clone()
+            .or_else(|| {
+                facts
+                    .as_ref()
+                    .and_then(|f| f.repo_config.as_ref()?.base.as_ref().filter(|b| f.branches.contains(*b)).cloned())
+            })
             .or_else(|| facts_key.as_ref().and_then(|(c, _, _)| c.clone()))
             .unwrap_or_default();
         let problem = root.as_ref().and_then(|r| {
@@ -1471,7 +1477,6 @@ impl App {
             ui.data_mut(|d| d.insert_temp(prob_id, (prob_key, res.clone())));
             res
         });
-        let facts = root.as_ref().and_then(|r| self.worktree_facts(&r.2).cloned());
         let wt_ready = facts_has && problem.is_none() && !base.is_empty();
         let mut edit_setup = false;
         // What will be typed, exactly, and where.
@@ -1608,7 +1613,13 @@ impl App {
                     if let Some(r) = &root {
                         option_row(ui, t("Work in"), &mut |ui: &mut Ui| {
                             let options = [kit::Seg::new(t("This folder"), "").icon(icons::FOLDER_SIMPLE), kit::Seg::new(t("New worktree"), "").icon(icons::GIT_FORK)];
-                            if let Some(i) = kit::segmented(ui, &options, wt.on as usize) {
+                            let sw = kit::segmented_width(ui, &options);
+                            let (sr, _) = ui.allocate_exact_size(vec2(sw, kit::SEGMENTED_H), Sense::hover());
+                            #[cfg(debug_assertions)]
+                            for (rect, name) in kit::segment_rects(sr, 2).into_iter().zip(["run-agent-this-folder", "run-agent-new-wt"]) {
+                                crate::devtest::record(name, rect);
+                            }
+                            if let Some(i) = kit::segmented_in(ui, sr, egui::Id::new("run-agent-work-in"), &options, wt.on as usize) {
                                 wt.on = i == 1;
                                 if let Some(project) = self.project_mut(r.0) {
                                     project.new_worktree = wt.on;

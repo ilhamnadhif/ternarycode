@@ -120,6 +120,10 @@ impl App {
         if let Some(f) = self.browsers.get(&id).and_then(|b| b.find.clone()) {
             top += self.page_find_bar(ui, id, at(top), width, &f) + EDGE;
         }
+        // Interactive Element Picker ("Pick & Send to Agent"): picking banner or post-pick composer.
+        if self.browsers.get(&id).is_some_and(|b| b.picker.is_some()) {
+            top += self.picker_bar(ui, id, at(top), width) + EDGE;
+        }
         // The console's drawer at the foot of the pane, a card under the page's.
         let mut bottom = rect.bottom() - EDGE;
         if self.browsers.get(&id).is_some_and(|b| b.console_open) {
@@ -184,6 +188,7 @@ impl App {
         let Some(b) = self.browsers.get(&id) else { return false };
         let url = b.url.clone();
         let loading = b.loading;
+        let picker_on = b.picker.is_some();
         let errors = b.console.iter().filter(|l| l.is_error()).count();
         let warnings = b.console.iter().filter(|l| l.is_warning()).count();
         let console_open = b.console_open;
@@ -198,6 +203,9 @@ impl App {
         let mut right = inner.right();
         let more_r = Rect::from_min_max(pos2(right - ICON_S, cy - ICON_S / 2.0), pos2(right, cy + ICON_S / 2.0));
         right = more_r.left() - BAR_GAP;
+        // Interactive Element Picker toggle button (always right beside ⋯).
+        let pick_r = Rect::from_min_max(pos2(right - ICON_S, cy - ICON_S / 2.0), pos2(right, cy + ICON_S / 2.0));
+        right = pick_r.left() - BAR_GAP;
         // The browser profile the page's project uses (once the user has more than Default):
         // its name, or only its mark where room is short.
         let profile_w = self.web_profiles_shown().then(|| (self.web_profile_chip_width(ui, id, true), self.web_profile_chip_width(ui, id, false)));
@@ -268,6 +276,22 @@ impl App {
             let seg = Rect::from_min_max(pos2(x0, field.bottom() - 3.0), pos2(x0 + w, field.bottom() - 1.0));
             ui.painter().with_clip_rect(field.shrink2(vec2(6.0, 0.0))).rect_filled(seg, CornerRadius::same(1), p.accent);
             ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
+        let pick_btn = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(pick_r), |ui| {
+                kit::icon_button_ex(
+                    ui,
+                    icons::SELECTION,
+                    if picker_on { t("Cancel element picker") } else { t("Pick element for agent") },
+                    picker_on,
+                    ICON_S,
+                )
+            })
+            .inner;
+        #[cfg(debug_assertions)]
+        crate::devtest::record(format!("browser-pick:{id}"), pick_btn.rect);
+        if pick_btn.clicked() {
+            self.toggle_element_picker(id);
         }
         let more = ui.scope_builder(egui::UiBuilder::new().max_rect(more_r), |ui| kit::icon_button_ex(ui, icons::DOTS_THREE, t("More"), false, ICON_S)).inner;
         #[cfg(debug_assertions)]
@@ -705,6 +729,366 @@ impl App {
         FIND_H
     }
 
+    /// Toggles the interactive element picker ("Pick & Send to Agent") on browser pane `id`.
+    pub fn toggle_element_picker(&mut self, id: PaneId) {
+        let active = self.browsers.get(&id).is_some_and(|b| b.picker.is_some());
+        if active {
+            self.stop_element_picker(id);
+        } else {
+            self.start_element_picker(id);
+        }
+    }
+
+    /// Activates the in-page hover/click element picker overlay on browser pane `id`.
+    pub fn start_element_picker(&mut self, id: PaneId) {
+        let Some(b) = self.browsers.get_mut(&id) else { return };
+        if !b.live() {
+            self.toast(t("Wait for the page to load before picking an element.").to_string());
+            return;
+        }
+        b.picker = Some(crate::browser::PickerState::Picking);
+        if let Some(v) = &b.view {
+            crate::browser::run_js(v, &crate::browser::pick_script(true), |_| {});
+        }
+    }
+
+    /// Tears down any in-page picker overlay and closes the picker banner/composer on pane `id`.
+    pub fn stop_element_picker(&mut self, id: PaneId) {
+        let Some(b) = self.browsers.get_mut(&id) else { return };
+        let was_picking = matches!(b.picker, Some(crate::browser::PickerState::Picking));
+        b.picker = None;
+        if was_picking && let Some(v) = &b.view {
+            crate::browser::run_js(v, &crate::browser::pick_script(false), |_| {});
+        }
+    }
+
+    /// Handles a captured DOM element: stores composer state, focuses its note field, and takes a
+    /// DPI-exact cropped screenshot off the UI thread.
+    fn on_element_picked(&mut self, ctx: &egui::Context, id: PaneId, el: Box<crate::browser::PickedElement>) {
+        let Some(b) = self.browsers.get_mut(&id) else { return };
+        let has_console_issues = b.console.iter().any(|l| l.is_error() || l.is_warning());
+        self.picker_seq = self.picker_seq.wrapping_add(1).max(1);
+        let seq = self.picker_seq;
+        let rect = el.rect;
+        let viewport = el.viewport;
+        let has_view = b.view.is_some();
+        b.picker = Some(crate::browser::PickerState::Picked {
+            seq,
+            element: el,
+            note: String::new(),
+            include_screenshot: has_view,
+            include_console: has_console_issues,
+            screenshot: None,
+            screenshot_pending: has_view,
+        });
+        self.picker_focus = Some(id);
+        if let Some(v) = b.view.as_ref() {
+            let tx = self.app_tx.clone();
+            let rt = self.rt.handle().clone();
+            let ctx_c = ctx.clone();
+            crate::browser::snapshot_at(v, None, move |png| {
+                let Some(png) = png else {
+                    let _ = tx.send(crate::app::AppMsg::PickerShot(id, seq, Err("screenshot unavailable".into())));
+                    ctx_c.request_repaint();
+                    return;
+                };
+                rt.spawn_blocking(move || {
+                    let res = save_cropped_picker_shot(&png, rect, viewport, seq);
+                    let _ = tx.send(crate::app::AppMsg::PickerShot(id, seq, res));
+                    ctx_c.request_repaint();
+                });
+            });
+        }
+    }
+
+    /// Resolves the best target terminal/agent pane for sending a picked browser element.
+    fn picker_target_pane(&self, id: PaneId) -> Option<PaneId> {
+        let b = self.browsers.get(&id)?;
+        if let Some(owner) = b.owner
+            && self.panes.get(&owner).is_some_and(crate::pane::Pane::alive)
+        {
+            return Some(owner);
+        }
+        if let Some(cur) = self.project(b.project).and_then(crate::project::Project::current_pane)
+            && self.panes.contains_key(&cur)
+        {
+            return Some(cur);
+        }
+        self.current_pane()
+    }
+
+    /// Formats the picked element context and sends (or inserts) it into the active agent/terminal pane.
+    fn send_picked_element(&mut self, ctx: &egui::Context, id: PaneId, submit: bool) {
+        let Some(target) = self.picker_target_pane(id) else {
+            self.toast_err(t("No terminal pane available to receive the element.").to_string());
+            return;
+        };
+        let Some(b) = self.browsers.get(&id) else { return };
+        let Some(crate::browser::PickerState::Picked {
+            element,
+            note,
+            include_screenshot,
+            include_console,
+            screenshot,
+            ..
+        }) = &b.picker
+        else {
+            return;
+        };
+        let console_lines: Vec<&crate::browser::ConsoleLine> = if *include_console {
+            b.console.iter().rev().filter(|l| l.is_error() || l.is_warning()).take(5).collect::<Vec<_>>().into_iter().rev().collect()
+        } else {
+            Vec::new()
+        };
+        let shot = if *include_screenshot { screenshot.as_deref() } else { None };
+        let prompt = crate::browser::format_picked_prompt(element, note, shot, &console_lines);
+        if self.send_prompt_to_pane(ctx, target, &prompt, submit) {
+            if let Some(b) = self.browsers.get_mut(&id) {
+                b.picker = None;
+            }
+            let target_name = self.panes.get(&target).map(crate::pane::Pane::label).unwrap_or_else(|| t("terminal").to_string());
+            self.toast_ok(if submit {
+                tf("Sent element context to {}", &[&target_name])
+            } else {
+                tf("Inserted element context into {}", &[&target_name])
+            });
+        } else {
+            self.toast_err(t("The target terminal is not running.").to_string());
+        }
+    }
+
+    /// Renders the inline Element Picker banner (while picking) or composer card (after picking)
+    /// above the native web view so nothing is occluded on macOS, Windows, or Linux.
+    fn picker_bar(&mut self, ui: &mut Ui, id: PaneId, at: egui::Pos2, width: f32) -> f32 {
+        let p = style::pal(ui);
+        let dark = ui.visuals().dark_mode;
+        let console_issues = self
+            .browsers
+            .get(&id)
+            .map_or(0, |b| b.console.iter().filter(|l| l.is_error() || l.is_warning()).count());
+        let is_picking = self
+            .browsers
+            .get(&id)
+            .is_some_and(|b| matches!(b.picker, Some(crate::browser::PickerState::Picking)));
+        if is_picking {
+            let h = 36.0;
+            let r = Rect::from_min_size(at, vec2(width, h));
+            let fill = style::tint(p.accent, dark);
+            ui.painter().rect(r, CornerRadius::same(style::RADIUS), fill, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+            #[cfg(debug_assertions)]
+            crate::devtest::record(format!("browser-picker-bar:{id}"), r);
+            ui.painter().text(pos2(r.left() + 12.0 + 7.0, r.center().y), Align2::CENTER_CENTER, icons::SELECTION, style::icon_font(15.0), p.accent_text);
+            let cancel_w = kit::button_width(ui, None, t("Cancel"), None, true);
+            let cancel_r = Rect::from_min_size(pos2(r.right() - 8.0 - cancel_w, r.center().y - kit::BUTTON_S / 2.0), vec2(cancel_w, kit::BUTTON_S));
+            let msg_x = r.left() + 34.0;
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                t("Click any element to capture for agent · Esc").to_string(),
+                egui::FontId::proportional(style::SMALL),
+                p.text,
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width((cancel_r.left() - 8.0 - msg_x).max(40.0));
+            let g = ui.painter().layout_job(job);
+            ui.painter().galley(pos2(msg_x, r.center().y - g.size().y / 2.0), g, p.text);
+            let cancel_btn = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(cancel_r), |ui| kit::button_ex(ui, kit::Kind::Ghost, None, t("Cancel"), true))
+                .inner;
+            #[cfg(debug_assertions)]
+            crate::devtest::record(format!("browser-pick-cancel:{id}"), cancel_btn.rect);
+            let esc = !self.overlay_open() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if cancel_btn.clicked() || esc {
+                self.stop_element_picker(id);
+            }
+            return h;
+        }
+
+        // Composer card after an element has been picked.
+        let Some(crate::browser::PickerState::Picked {
+            element,
+            mut note,
+            mut include_screenshot,
+            mut include_console,
+            screenshot,
+            screenshot_pending,
+            ..
+        }) = self.browsers.get(&id).and_then(|b| b.picker.clone())
+        else {
+            return 0.0;
+        };
+        let h = 76.0;
+        let r = Rect::from_min_size(at, vec2(width, h));
+        ui.painter().rect(r, CornerRadius::same(style::RADIUS), p.surface, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+        #[cfg(debug_assertions)]
+        crate::devtest::record(format!("browser-picker-bar:{id}"), r);
+
+        // Top row: picked element badge + screenshot/console toggles + re-pick + close.
+        let row1_y = r.top() + 18.0;
+        let mut rx = r.right() - 8.0;
+        let close_r = Rect::from_min_size(pos2(rx - ICON_S, row1_y - ICON_S / 2.0), vec2(ICON_S, ICON_S));
+        rx = close_r.left() - 4.0;
+        let repick_r = Rect::from_min_size(pos2(rx - ICON_S, row1_y - ICON_S / 2.0), vec2(ICON_S, ICON_S));
+        rx = repick_r.left() - 6.0;
+
+        let mut do_close = false;
+        let mut do_repick = false;
+        let mut do_send: Option<bool> = None;
+
+        let close_btn = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(close_r), |ui| kit::icon_button_ex(ui, icons::X, t("Close"), false, ICON_S))
+            .inner;
+        #[cfg(debug_assertions)]
+        crate::devtest::record(format!("browser-pick-cancel:{id}"), close_btn.rect);
+        if close_btn.clicked() {
+            do_close = true;
+        }
+        let repick_btn = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(repick_r), |ui| kit::icon_button_ex(ui, icons::SELECTION, t("Pick another element"), false, ICON_S))
+            .inner;
+        if repick_btn.clicked() {
+            do_repick = true;
+        }
+
+        // Console errors toggle chip (shown when the page has console errors/warnings).
+        if console_issues > 0 && rx - r.left() > 220.0 {
+            let label = tf("Console ({})", &[&console_issues.to_string()]);
+            let tw = ui.painter().layout_no_wrap(label.clone(), egui::FontId::proportional(style::DATA), p.text).size().x;
+            let cw = 7.0 + 12.0 + 4.0 + tw + 7.0;
+            let cr = Rect::from_min_size(pos2(rx - cw, row1_y - 11.0), vec2(cw, 22.0));
+            rx = cr.left() - 6.0;
+            let resp = ui
+                .interact(cr, egui::Id::new(("browser-pick-console", id)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(t("Include recent console errors in prompt"));
+            let bg = if include_console { style::tint(p.warn, dark) } else if resp.hovered() { p.hover } else { Color32::TRANSPARENT };
+            let bd = if include_console { p.warn } else { p.border };
+            let fg = if include_console { p.warn } else { p.text_muted };
+            ui.painter().rect(cr, CornerRadius::same(style::RADIUS), bg, Stroke::new(1.0, bd), egui::StrokeKind::Inside);
+            ui.painter().text(pos2(cr.left() + 13.0, cr.center().y), Align2::CENTER_CENTER, icons::WARNING, style::icon_font(12.0), fg);
+            ui.painter().text(pos2(cr.left() + 23.0, cr.center().y), Align2::LEFT_CENTER, label, egui::FontId::proportional(style::DATA), fg);
+            if resp.clicked() {
+                include_console = !include_console;
+            }
+        }
+
+        // Screenshot toggle chip.
+        if rx - r.left() > 160.0 {
+            let shot_label = if screenshot_pending {
+                t("Capturing…").to_string()
+            } else if screenshot.is_some() {
+                t("Screenshot").to_string()
+            } else {
+                t("No image").to_string()
+            };
+            let tw = ui.painter().layout_no_wrap(shot_label.clone(), egui::FontId::proportional(style::DATA), p.text).size().x;
+            let cw = 7.0 + 12.0 + 4.0 + tw + 7.0;
+            let cr = Rect::from_min_size(pos2(rx - cw, row1_y - 11.0), vec2(cw, 22.0));
+            rx = cr.left() - 6.0;
+            let enabled = screenshot.is_some() || screenshot_pending;
+            let on = include_screenshot && enabled;
+            let resp = ui
+                .interact(cr, egui::Id::new(("browser-pick-shot", id)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(t("Attach cropped element screenshot"));
+            let bg = if on { style::tint(p.accent, dark) } else if resp.hovered() { p.hover } else { Color32::TRANSPARENT };
+            let bd = if on { p.accent } else { p.border };
+            let fg = if on { p.accent_text } else { p.text_muted };
+            ui.painter().rect(cr, CornerRadius::same(style::RADIUS), bg, Stroke::new(1.0, bd), egui::StrokeKind::Inside);
+            ui.painter().text(pos2(cr.left() + 13.0, cr.center().y), Align2::CENTER_CENTER, icons::IMAGE, style::icon_font(12.0), fg);
+            ui.painter().text(pos2(cr.left() + 23.0, cr.center().y), Align2::LEFT_CENTER, shot_label, egui::FontId::proportional(style::DATA), fg);
+            if resp.clicked() && enabled {
+                include_screenshot = !include_screenshot;
+            }
+        }
+
+        // Left side of row 1: element selector pill + dimensions + hover details tooltip.
+        ui.painter().text(pos2(r.left() + 12.0 + 7.0, row1_y), Align2::CENTER_CENTER, icons::CODE, style::icon_font(14.0), p.accent_text);
+        let sx = r.left() + 30.0;
+        let size_s = format!("{}×{}", element.rect.width, element.rect.height);
+        let label_s = format!("{} · {}", element.short_label(), size_s);
+        let mut job = egui::text::LayoutJob::simple_singleline(label_s, style::mono(style::DATA), p.text);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((rx - sx).max(30.0));
+        let lg = ui.painter().layout_job(job);
+        let lr = Rect::from_min_size(pos2(sx, row1_y - lg.size().y / 2.0), lg.size());
+        ui.painter().galley(lr.min, lg, p.text);
+        let tip = if element.styles.is_empty() {
+            element.selector.clone()
+        } else {
+            format!("{}\n{}", element.selector, element.styles.join(" · "))
+        };
+        ui.interact(lr.expand(2.0), egui::Id::new(("browser-pick-tag", id)), Sense::hover()).on_hover_text(tip);
+
+        // Row 2: note text field + Insert + Send buttons.
+        let row2_y = r.bottom() - 21.0;
+        let send_w = kit::button_width(ui, Some(icons::PAPER_PLANE_TILT), t("Send"), None, true);
+        let insert_w = kit::button_width(ui, None, t("Insert"), None, true);
+        let send_r = Rect::from_min_size(pos2(r.right() - 8.0 - send_w, row2_y - kit::BUTTON_S / 2.0), vec2(send_w, kit::BUTTON_S));
+        let insert_r = Rect::from_min_size(pos2(send_r.left() - 6.0 - insert_w, row2_y - kit::BUTTON_S / 2.0), vec2(insert_w, kit::BUTTON_S));
+        let field_r = Rect::from_min_size(pos2(r.left() + 10.0, row2_y - kit::BUTTON_S / 2.0), vec2((insert_r.left() - 8.0 - (r.left() + 10.0)).max(60.0), kit::BUTTON_S));
+        let fid = egui::Id::new(("browser-pick-note", id));
+        if self.picker_focus == Some(id) {
+            self.picker_focus = None;
+            ui.memory_mut(|m| m.request_focus(fid));
+        }
+        let field_resp = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(field_r), |ui| {
+                kit::field(ui, fid, &mut note, None, t("Describe what to change (optional)…"), field_r.width(), true)
+            })
+            .inner;
+        #[cfg(debug_assertions)]
+        crate::devtest::record(format!("browser-pick-note:{id}"), field_r);
+        let has_field_focus = field_resp.has_focus() || ui.memory(|m| m.has_focus(fid));
+        if has_field_focus && !self.overlay_open() {
+            let (enter, shift, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift, i.key_pressed(egui::Key::Escape)));
+            if esc {
+                do_close = true;
+            } else if enter {
+                do_send = Some(!shift);
+            }
+        } else if !self.overlay_open() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            do_close = true;
+        }
+        let insert_btn = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(insert_r), |ui| kit::button_ex(ui, kit::Kind::Secondary, None, t("Insert"), true))
+            .inner
+            .on_hover_text(t("Insert into terminal without pressing Enter (Shift+Enter)"));
+        #[cfg(debug_assertions)]
+        crate::devtest::record(format!("browser-pick-insert:{id}"), insert_btn.rect);
+        if insert_btn.clicked() {
+            do_send = Some(false);
+        }
+        let send_btn = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(send_r), |ui| {
+                kit::button_ex(ui, kit::Kind::Primary, Some(icons::PAPER_PLANE_TILT), t("Send"), true)
+            })
+            .inner
+            .on_hover_text(t("Send element context to active agent (Enter)"));
+        #[cfg(debug_assertions)]
+        crate::devtest::record(format!("browser-pick-send:{id}"), send_btn.rect);
+        if send_btn.clicked() {
+            do_send = Some(true);
+        }
+
+        // Write updated edits back before executing actions.
+        if let Some(crate::browser::PickerState::Picked {
+            note: n,
+            include_screenshot: inc_s,
+            include_console: inc_c,
+            ..
+        }) = self.browsers.get_mut(&id).and_then(|b| b.picker.as_mut())
+        {
+            *n = note;
+            *inc_s = include_screenshot;
+            *inc_c = include_console;
+        }
+        if do_close {
+            self.stop_element_picker(id);
+        } else if do_repick {
+            self.start_element_picker(id);
+        } else if let Some(submit) = do_send {
+            self.send_picked_element(ui.ctx(), id, submit);
+        }
+        h
+    }
+
     /// A key of the app's pressed while a page had the keyboard (Windows, Linux, where the page's
     /// window gets the keys): a browser's Ctrl+F, Ctrl+L, Ctrl+R and zoom keys act on the page;
     /// Ctrl+Shift keys are the app's, as anywhere in it.
@@ -1051,6 +1435,10 @@ impl App {
             ui.data_mut(|d| d.insert_temp(egui::Id::new(("browser-downloads-list", id)).with("ask"), true));
             ui.close();
         }
+        if kit::menu_item(ui, Some(icons::SELECTION), t("Pick element for agent"), None, false).clicked() {
+            self.toggle_element_picker(id);
+            ui.close();
+        }
         if kit::menu_item(ui, Some(icons::CODE), t("Inspect element"), None, false).clicked() {
             if let Some(v) = self.browsers.get(&id).and_then(|b| b.view.as_ref()) {
                 v.open_devtools();
@@ -1307,6 +1695,7 @@ impl App {
         let mut began = Vec::new();
         let mut new_tabs = Vec::new();
         let mut dialogs = Vec::new();
+        let mut picked_events: Vec<(PaneId, Box<crate::browser::PickedElement>)> = Vec::new();
         let mut keys = Vec::new();
         for b in self.browsers.values_mut() {
             // The page answered a search of its find bar.
@@ -1339,6 +1728,14 @@ impl App {
                     Event::Dialog(d) => {
                         b.dialog = Some(d);
                         dialogs.push(b.id);
+                    }
+                    Event::ElementPicked(el) => {
+                        picked_events.push((b.id, el));
+                    }
+                    Event::PickCancelled => {
+                        if matches!(b.picker, Some(crate::browser::PickerState::Picking)) {
+                            b.picker = None;
+                        }
                     }
                     e @ (Event::DownloadStarted(..) | Event::DownloadDone(..)) => b.note_download(&e),
                     Event::Loading(true) if b.driven() => began.push((b.id, b.url.clone(), before.clone())),
@@ -1378,6 +1775,21 @@ impl App {
             if focused == Some(id) {
                 focused = None;
             }
+        }
+        // Element picker captured a DOM element: keep keyboard focus on the composer bar (never
+        // let the click steal focus to the web view) and capture a cropped DPI-exact screenshot
+        // off the UI thread.
+        for (id, el) in picked_events {
+            if let Some(v) = self.browsers.get(&id).and_then(|b| b.view.as_ref()) {
+                let _ = v.focus_parent();
+            }
+            if self.browser_focus == Some(id) {
+                self.browser_focus = None;
+            }
+            if focused == Some(id) {
+                focused = None;
+            }
+            self.on_element_picked(ctx, id, el);
         }
         // Dialogs of pages that went away are answered (WebKit wants each answered).
         // Include open pop-up web views so their pending uploads/dialogs are never swept, and
@@ -2141,6 +2553,52 @@ fn file_icon(name: &str, p: &style::Palette) -> (&'static str, Color32) {
         "txt" | "md" | "log" => (icons::FILE_TEXT, p.text_faint),
         _ => (icons::FILE, p.text_faint),
     }
+}
+
+/// Crops the captured page screenshot around the picked element (with 24 CSS px context padding)
+/// and writes it to a private file under `<data_dir>/picker-shots`, pruning old files past 30.
+fn save_cropped_picker_shot(
+    png: &[u8],
+    rect: crate::browser::CssRect,
+    viewport: crate::browser::CssSize,
+    seq: u64,
+) -> Result<std::path::PathBuf, String> {
+    let cropped = if let Some((iw, ih)) = tc_doc::img::dimensions(png)
+        && rect.width > 0
+        && rect.height > 0
+    {
+        let (x, y, w, h) = crate::browser::crop_rect_px(rect, viewport, iw, ih, 24);
+        tc_doc::img::crop_png(png, x, y, w, h).unwrap_or_else(|_| png.to_vec())
+    } else {
+        png.to_vec()
+    };
+    let dir = crate::paths::data_dir().join("picker-shots");
+    tc_core::persist::ensure_private_dir(&dir).map_err(|e| e.to_string())?;
+    // Prune oldest shots if the cache exceeds 30 files.
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "png"))
+            .map(|p| {
+                let mtime = std::fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                (mtime, p)
+            })
+            .collect();
+        if files.len() >= 30 {
+            files.sort_by_key(|(t, _)| *t);
+            let remove = files.len().saturating_sub(29);
+            for (_, old) in files.into_iter().take(remove) {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let path = dir.join(format!("pick-{ts}-{seq}.png"));
+    crate::paths::write_private(&path, &cropped).map_err(|e| e.to_string())?;
+    Ok(path)
 }
 
 #[cfg(test)]

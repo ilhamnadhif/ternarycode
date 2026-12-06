@@ -9,6 +9,7 @@ use tc_git::ship::{Checks, Forge, PrState};
 use super::{icons, kit, review, style};
 use crate::actions::Action;
 use crate::app::App;
+use crate::history::HistoryTab;
 use crate::i18n::{t, tf};
 
 /// A commit's row in the list.
@@ -36,6 +37,10 @@ struct Asks {
     load_more: bool,
     select_commit: Option<usize>,
     select_file: Option<usize>,
+    select_pr: Option<usize>,
+    select_issue: Option<usize>,
+    switch_tab: Option<HistoryTab>,
+    fix_in_worktree: Option<(String, Option<String>, String)>,
     toggle_prs: bool,
     split: Option<bool>,
     open_url: Option<String>,
@@ -69,24 +74,73 @@ impl App {
         let keys_id = egui::Id::new("history-keys");
         let filter_id = egui::Id::new(("history-filter", pid));
 
-        // ----- the forge, the filter --------------------------------------------------------
+        // ----- the forge, tabs (Commits | PRs | Issues), the filter -------------------------
         let pad = 12.0;
         let x0 = list_col.left() + pad;
         let w = list_col.width() - pad * 2.0;
         let card_bottom = self.history_forge_card(ui, pos2(x0, list_col.top() + pad), w, &mut asks);
-        let filter_rect = Rect::from_min_size(pos2(x0, card_bottom + 10.0), vec2(w, 28.0));
         let Some(h) = self.history.as_ref() else { return };
+        let tab = h.tab;
+        let prs_lbl = if h.open_prs.is_empty() {
+            t("PRs").to_string()
+        } else {
+            format!("{}  {}", t("PRs"), h.open_prs.len())
+        };
+        let issues_lbl = if h.open_issues.is_empty() {
+            t("Issues").to_string()
+        } else {
+            format!("{}  {}", t("Issues"), h.open_issues.len())
+        };
+        let tab_opts = [
+            kit::Seg::new(t("Commits"), t("Git commit history")).icon(icons::GIT_COMMIT),
+            kit::Seg::new(&prs_lbl, t("Open Pull Requests & review comments")).icon(icons::GIT_PULL_REQUEST),
+            kit::Seg::new(&issues_lbl, t("Open Issues · 1-click Fix in worktree")).icon(icons::BUG),
+        ];
+        let tab_on = match tab {
+            HistoryTab::Commits => 0,
+            HistoryTab::PullRequests => 1,
+            HistoryTab::Issues => 2,
+        };
+        let tab_rect = Rect::from_min_size(pos2(x0, card_bottom + 8.0), vec2(w, kit::SEGMENTED_H));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(tab_rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+            let sw = kit::segmented_width(ui, &tab_opts).min(tab_rect.width());
+            let (sr, _) = ui.allocate_exact_size(vec2(sw, kit::SEGMENTED_H), Sense::hover());
+            #[cfg(debug_assertions)]
+            for (r, name) in kit::segment_rects(sr, 3).into_iter().zip(["history-tab:commits", "history-tab:prs", "history-tab:issues"]) {
+                crate::devtest::record(name, r);
+            }
+            if let Some(i) = kit::segmented_in(ui, sr, egui::Id::new(("history-tabs", pid)), &tab_opts, tab_on) {
+                let next = match i {
+                    0 => HistoryTab::Commits,
+                    1 => HistoryTab::PullRequests,
+                    _ => HistoryTab::Issues,
+                };
+                if next != tab {
+                    asks.switch_tab = Some(next);
+                }
+            }
+        });
+        let filter_rect = Rect::from_min_size(pos2(x0, tab_rect.bottom() + 8.0), vec2(w, 28.0));
+        let filter_hint = match tab {
+            HistoryTab::Commits => t("Filter commits"),
+            HistoryTab::PullRequests => t("Filter pull requests"),
+            HistoryTab::Issues => t("Filter issues"),
+        };
         let mut q = h.query.clone();
-        let filter_resp = ui.scope_builder(egui::UiBuilder::new().max_rect(filter_rect), |ui| kit::filter_field(ui, filter_id, &mut q, Some(icons::MAGNIFYING_GLASS), t("Filter commits"), filter_rect.width())).inner;
+        let filter_resp = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(filter_rect), |ui| {
+                kit::filter_field(ui, filter_id, &mut q, Some(icons::MAGNIFYING_GLASS), filter_hint, filter_rect.width())
+            })
+            .inner;
         if q != h.query {
             let cleared = q.trim().is_empty() && !h.active_query.is_empty();
             asks.query = Some(q.clone());
-            if cleared {
+            if tab == HistoryTab::Commits && cleared {
                 asks.reload = true;
             }
         }
         // `TextEdit::singleline` consumes Enter and gives up the keyboard in the same frame.
-        if filter_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+        if tab == HistoryTab::Commits && filter_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             asks.reload = true;
         }
         if filter_resp.has_focus() {
@@ -97,7 +151,7 @@ impl App {
                 let cleared = !h.active_query.is_empty();
                 q.clear();
                 asks.query = Some(String::new());
-                if cleared {
+                if tab == HistoryTab::Commits && cleared {
                     asks.reload = true;
                 }
             } else {
@@ -105,10 +159,22 @@ impl App {
             }
         }
 
-        // ----- the commits ------------------------------------------------------------------
         let list_rect = Rect::from_min_max(pos2(list_col.left() + pad, filter_rect.bottom() + 10.0), pos2(list_col.right() - pad, list_col.bottom() - 4.0));
         let q_trim = q.trim().to_string();
         let q_low = q_trim.to_ascii_lowercase();
+
+        if tab == HistoryTab::PullRequests {
+            self.history_prs_tab(ui, list_rect, detail, &q_low, &mut asks);
+            self.apply_history_asks(asks);
+            return;
+        }
+        if tab == HistoryTab::Issues {
+            self.history_issues_tab(ui, list_rect, detail, &q_low, &mut asks);
+            self.apply_history_asks(asks);
+            return;
+        }
+
+        // ----- the commits ------------------------------------------------------------------
         let server_filtered = !h.active_query.is_empty() && q_trim == h.active_query;
         let visible: Vec<usize> = h
             .commits
@@ -582,6 +648,7 @@ impl App {
                                 check: None,
                                 box_slot: false,
                                 agent: None,
+                                comments: 0,
                                 selected: on,
                                 hovered: resp.hovered(),
                                 loose: false,
@@ -612,7 +679,7 @@ impl App {
                 (Some(d), None) if d.binary => centered(ui.painter(), diff_rect, t("Binary file: no text diff."), p.text_muted),
                 (Some(d), None) if d.hunks.is_empty() => centered(ui.painter(), diff_rect, t("No text changes in this file."), p.text_muted),
                 (Some(d), None) => {
-                    review::diff_view(ui, diff_rect, ("history-diff", pid, h.selected, h.selected_file), d, &f.path, split, None, None);
+                    review::diff_view(ui, diff_rect, ("history-diff", pid, h.selected, h.selected_file), d, &f.path, split, None, None, None);
                 }
             }
         }
@@ -668,9 +735,517 @@ impl App {
             self.ctx.copy_text(sha);
             self.toast(t("Copied.").to_string());
         }
+        if let Some(tab) = a.switch_tab {
+            let mut want_pr = None;
+            let mut want_issue = None;
+            let mut load_prs = false;
+            let mut load_issues = false;
+            if let Some(h) = self.history.as_mut() {
+                h.tab = tab;
+                match tab {
+                    HistoryTab::PullRequests => {
+                        if h.open_prs.is_empty() && !h.prs_loading {
+                            load_prs = true;
+                        } else if !h.open_prs.is_empty() && h.pr_detail.is_none() && !h.pr_detail_loading {
+                            want_pr = Some(h.selected_pr.min(h.open_prs.len() - 1));
+                        }
+                    }
+                    HistoryTab::Issues => {
+                        if h.open_issues.is_empty() && !h.issues_loading {
+                            load_issues = true;
+                        } else if !h.open_issues.is_empty() && h.issue_detail.is_none() && !h.issue_detail_loading {
+                            want_issue = Some(h.selected_issue.min(h.open_issues.len() - 1));
+                        }
+                    }
+                    HistoryTab::Commits => {}
+                }
+            }
+            if load_prs {
+                self.history_load_open_prs();
+            }
+            if load_issues {
+                self.history_load_open_issues();
+            }
+            if let Some(idx) = want_pr {
+                self.history_select_pr(idx);
+            }
+            if let Some(idx) = want_issue {
+                self.history_select_issue(idx);
+            }
+        }
+        if let Some(idx) = a.select_pr {
+            self.history_select_pr(idx);
+        }
+        if let Some(idx) = a.select_issue {
+            self.history_select_issue(idx);
+        }
+        if let Some((slug, base, prompt)) = a.fix_in_worktree
+            && let Some(pid) = self.history.as_ref().map(|h| h.project)
+        {
+            self.history_fix_in_worktree(pid, slug, base, prompt);
+        }
         if a.to_terminal {
             self.focus_request = self.current_pane();
         }
+    }
+
+    /// Renders the `PRs` tab list and selected PR detail (with inline review comments + 1-click
+    /// "Fix review comments in worktree").
+    fn history_prs_tab(&mut self, ui: &mut Ui, list_rect: Rect, detail: Rect, q_low: &str, asks: &mut Asks) {
+        let p = style::pal(ui);
+        let dark = ui.visuals().dark_mode;
+        let Some(h) = self.history.as_ref() else { return };
+        let pid = h.project;
+        let web = self.ship.get(&pid).and_then(|s| s.facts.as_ref()).and_then(|f| f.remote.as_ref()).and_then(|r| r.web.clone());
+        let has_cli = self.ship.get(&pid).is_some_and(|s| crate::ship::cli_for(web.as_ref(), &s.gh, &s.glab).is_some());
+
+        let visible: Vec<usize> = h
+            .open_prs
+            .iter()
+            .enumerate()
+            .filter(|(_, pr)| {
+                q_low.is_empty()
+                    || pr.title.to_ascii_lowercase().contains(q_low)
+                    || pr.branch.to_ascii_lowercase().contains(q_low)
+                    || pr.author.to_ascii_lowercase().contains(q_low)
+                    || pr.number.to_string().contains(q_low)
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
+            ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
+            if web.is_none() {
+                kit::empty_state_at(
+                    ui,
+                    list_rect,
+                    icons::GIT_PULL_REQUEST,
+                    t("No GitHub or GitLab remote"),
+                    t("Add a GitHub or GitLab origin to browse Pull Requests and review comments."),
+                    None,
+                );
+            } else if h.prs_signed_out {
+                let cli = web.as_ref().map_or("gh", |w| w.forge.cli_name());
+                if kit::empty_state_at(
+                    ui,
+                    list_rect,
+                    icons::KEY,
+                    &tf("Sign in to {} CLI", &[cli]),
+                    t("Authenticate once to inspect PR review comments and fix them in a worktree."),
+                    Some((Some(icons::KEY), &tf("Run {} auth login", &[cli]), None)),
+                )
+                .is_some_and(|r| r.clicked())
+                {
+                    asks.run_in_term = Some(format!("{cli} auth login"));
+                }
+            } else if !has_cli {
+                let cli = web.as_ref().map_or("gh", |w| w.forge.cli_name());
+                kit::empty_state_at(
+                    ui,
+                    list_rect,
+                    icons::GIT_PULL_REQUEST,
+                    &tf("Install {} CLI", &[cli]),
+                    t("TernaryCode uses your local gh / glab CLI to fetch PRs and review comments."),
+                    None,
+                );
+            } else if h.prs_loading && h.open_prs.is_empty() {
+                centered(ui.painter(), list_rect, t("Loading open pull requests…"), p.text_muted);
+            } else if visible.is_empty() {
+                kit::empty_state_at(ui, list_rect, icons::CHECK_CIRCLE, t("No open pull requests"), t("Open PRs on this repository appear here."), None);
+            } else {
+                egui::ScrollArea::vertical().id_salt(("history-prs-list", pid)).auto_shrink([false, false]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let prefix = web.as_ref().map_or("#", |w| w.forge.request_prefix());
+                    for &idx in &visible {
+                        let pr = &h.open_prs[idx];
+                        let selected = idx == h.selected_pr;
+                        let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record(format!("history-pr:{}", pr.number), row);
+                        if !ui.is_rect_visible(row) {
+                            continue;
+                        }
+                        if selected {
+                            ui.painter().rect_filled(row, CornerRadius::same(8), p.accent_tint);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(row, CornerRadius::same(8), p.hover);
+                        }
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let (icon, color, fill) = match pr.checks {
+                            Checks::Passed => (icons::CHECK_CIRCLE, p.ok, true),
+                            Checks::Failed => (icons::X_CIRCLE, p.err, true),
+                            Checks::Pending => (icons::CIRCLE_NOTCH, p.info, false),
+                            Checks::None => (icons::GIT_PULL_REQUEST, if pr.state == PrState::Draft { p.text_faint } else { p.accent_text }, false),
+                        };
+                        ui.painter().text(pos2(row.left() + 14.0, row.top() + 17.0), Align2::CENTER_CENTER, icon, if fill { style::icon_fill(13.0) } else { style::icon_font(13.0) }, color);
+                        let num_s = format!("{prefix}{}", pr.number);
+                        let ng = ui.painter().layout_no_wrap(num_s, style::mono(style::DATA), p.accent_text);
+                        let nw = ng.size().x;
+                        ui.painter().galley(pos2(row.left() + 28.0, row.top() + 17.0 - ng.size().y / 2.0), ng, p.accent_text);
+                        let tx = row.left() + 28.0 + nw + 6.0;
+                        let mut tj = egui::text::LayoutJob::simple_singleline(pr.title.clone(), style::medium(style::SMALL), p.text);
+                        tj.wrap = egui::text::TextWrapping::truncate_at_width((row.right() - 10.0 - tx).max(24.0));
+                        let tg = ui.painter().layout_job(tj);
+                        ui.painter().galley(pos2(tx, row.top() + 17.0 - tg.size().y / 2.0), tg, p.text);
+                        let meta = if pr.author.is_empty() {
+                            pr.branch.clone()
+                        } else {
+                            format!("{} · @{}", pr.branch, pr.author)
+                        };
+                        let mut mj = egui::text::LayoutJob::simple_singleline(meta, style::mono(style::DATA), p.text_faint);
+                        mj.wrap = egui::text::TextWrapping::truncate_at_width((row.right() - 10.0 - (row.left() + 28.0)).max(24.0));
+                        let mg = ui.painter().layout_job(mj);
+                        ui.painter().galley(pos2(row.left() + 28.0, row.bottom() - 15.0 - mg.size().y / 2.0), mg, p.text_faint);
+                        if resp.clicked() {
+                            asks.select_pr = Some(idx);
+                        }
+                    }
+                });
+            }
+        });
+
+        // Right detail pane for selected PR.
+        ui.scope_builder(egui::UiBuilder::new().max_rect(detail), |ui| {
+            ui.set_clip_rect(detail.intersect(ui.clip_rect()));
+            if h.pr_detail_loading {
+                centered(ui.painter(), detail, t("Loading pull request & review comments…"), p.text_muted);
+            } else if let Some(err) = &h.pr_detail_error {
+                centered(ui.painter(), detail, err, p.err);
+            } else if let Some(pr) = &h.pr_detail {
+                egui::ScrollArea::vertical().id_salt(("history-pr-detail", pid, pr.number)).auto_shrink([false, false]).show(ui, |ui| {
+                    egui::Frame::NONE.inner_margin(egui::Margin::same(16)).show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width((detail.width() - 32.0).max(160.0));
+                            ui.spacing_mut().item_spacing.y = 10.0;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(format!("#{}", pr.number)).font(style::mono_semibold(style::TITLE)).color(p.accent_text));
+                                ui.label(RichText::new(&pr.title).font(style::semibold(style::TITLE)).color(p.text));
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if !pr.branch.is_empty() {
+                                    ui.label(RichText::new(format!("{} → {}", pr.branch, pr.base)).font(style::mono(style::DATA)).color(p.text_muted));
+                                }
+                                if !pr.author.is_empty() {
+                                    ui.label(RichText::new(format!("@{}", pr.author)).size(style::SMALL).color(p.text_faint));
+                                }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let total_comments = pr.review_comments.len() + pr.comments.len();
+                                let cta = if total_comments > 0 {
+                                    t("Fix review comments in worktree")
+                                } else {
+                                    t("Work on PR in worktree")
+                                };
+                                let fix = kit::button_ex(ui, kit::Kind::Primary, Some(icons::GIT_FORK), cta, false);
+                                #[cfg(debug_assertions)]
+                                crate::devtest::record("history-pr-fix-wt", fix.rect);
+                                if fix.clicked() {
+                                    let slug = crate::history::slugify_worktree_topic("pr", pr.number, &pr.title);
+                                    let prompt = crate::history::format_pr_comments_worktree_prompt(pr);
+                                    let base = (!pr.branch.is_empty()).then(|| pr.branch.clone());
+                                    asks.fix_in_worktree = Some((slug, base, prompt));
+                                }
+                                if !pr.url.is_empty()
+                                    && kit::button_ex(ui, kit::Kind::Secondary, Some(icons::ARROW_SQUARE_OUT), t("Open"), false).clicked()
+                                {
+                                    asks.open_url = Some(pr.url.clone());
+                                }
+                            });
+
+                            if !pr.review_comments.is_empty() {
+                                ui.label(
+                                    RichText::new(tf("Inline review comments ({})", &[&pr.review_comments.len().to_string()]))
+                                        .font(style::semibold(style::BODY))
+                                        .color(p.text),
+                                );
+                                for c in &pr.review_comments {
+                                    egui::Frame::new()
+                                        .fill(style::tint(p.accent, dark))
+                                        .stroke(Stroke::new(1.0, p.border))
+                                        .corner_radius(CornerRadius::same(style::RADIUS))
+                                        .inner_margin(egui::Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.vertical(|ui| {
+                                                ui.set_width((detail.width() - 56.0).max(140.0));
+                                                let loc = match c.line {
+                                                    Some(n) => format!("{}:{n}", c.path),
+                                                    None => c.path.clone(),
+                                                };
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(RichText::new(loc).font(style::mono_semibold(style::DATA)).color(p.accent_text));
+                                                    if !c.author.is_empty() {
+                                                        ui.label(RichText::new(format!("@{}", c.author)).size(style::SMALL).color(p.text_faint));
+                                                    }
+                                                });
+                                                ui.add_space(4.0);
+                                                ui.add(egui::Label::new(RichText::new(clip_history_text(&c.body, 2_000).as_ref()).size(style::SMALL).color(p.text)).wrap());
+                                            });
+                                        });
+                                }
+                            }
+                            if !pr.comments.is_empty() {
+                                ui.label(
+                                    RichText::new(tf("Discussion ({})", &[&pr.comments.len().to_string()]))
+                                        .font(style::semibold(style::BODY))
+                                        .color(p.text),
+                                );
+                                for c in &pr.comments {
+                                    egui::Frame::new()
+                                        .fill(p.surface)
+                                        .stroke(Stroke::new(1.0, p.border))
+                                        .corner_radius(CornerRadius::same(style::RADIUS))
+                                        .inner_margin(egui::Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.vertical(|ui| {
+                                                ui.set_width((detail.width() - 56.0).max(140.0));
+                                                if !c.author.is_empty() {
+                                                    ui.label(RichText::new(format!("@{}", c.author)).font(style::medium(style::DATA)).color(p.text_muted));
+                                                    ui.add_space(2.0);
+                                                }
+                                                ui.add(egui::Label::new(RichText::new(clip_history_text(&c.body, 2_000).as_ref()).size(style::SMALL).color(p.text)).wrap());
+                                            });
+                                        });
+                                }
+                            }
+                            if !pr.body.trim().is_empty() {
+                                ui.label(RichText::new(t("Description")).font(style::semibold(style::BODY)).color(p.text));
+                                egui::Frame::new()
+                                    .fill(p.inset)
+                                    .corner_radius(CornerRadius::same(style::RADIUS))
+                                    .inner_margin(egui::Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.vertical(|ui| {
+                                            ui.set_width((detail.width() - 56.0).max(140.0));
+                                            ui.add(egui::Label::new(RichText::new(clip_history_text(pr.body.trim(), 6_000).as_ref()).size(style::SMALL).color(p.text_muted)).wrap());
+                                        });
+                                    });
+                            }
+                        });
+                    });
+                });
+            } else {
+                centered(ui.painter(), detail, t("Select a pull request to inspect review comments."), p.text_muted);
+            }
+        });
+    }
+
+    /// Renders the `Issues` tab list and selected Issue detail (with 1-click "Fix in worktree").
+    fn history_issues_tab(&mut self, ui: &mut Ui, list_rect: Rect, detail: Rect, q_low: &str, asks: &mut Asks) {
+        let p = style::pal(ui);
+        let dark = ui.visuals().dark_mode;
+        let Some(h) = self.history.as_ref() else { return };
+        let pid = h.project;
+        let web = self.ship.get(&pid).and_then(|s| s.facts.as_ref()).and_then(|f| f.remote.as_ref()).and_then(|r| r.web.clone());
+        let has_cli = self.ship.get(&pid).is_some_and(|s| crate::ship::cli_for(web.as_ref(), &s.gh, &s.glab).is_some());
+
+        let visible: Vec<usize> = h
+            .open_issues
+            .iter()
+            .enumerate()
+            .filter(|(_, iss)| {
+                q_low.is_empty()
+                    || iss.title.to_ascii_lowercase().contains(q_low)
+                    || iss.author.to_ascii_lowercase().contains(q_low)
+                    || iss.number.to_string().contains(q_low)
+                    || iss.labels.iter().any(|l| l.to_ascii_lowercase().contains(q_low))
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
+            ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
+            if web.is_none() {
+                kit::empty_state_at(
+                    ui,
+                    list_rect,
+                    icons::BUG,
+                    t("No GitHub or GitLab remote"),
+                    t("Add a GitHub or GitLab origin to browse Issues and launch Fix in worktree."),
+                    None,
+                );
+            } else if h.issues_signed_out {
+                let cli = web.as_ref().map_or("gh", |w| w.forge.cli_name());
+                if kit::empty_state_at(
+                    ui,
+                    list_rect,
+                    icons::KEY,
+                    &tf("Sign in to {} CLI", &[cli]),
+                    t("Authenticate once to load issues and fix them in an isolated worktree."),
+                    Some((Some(icons::KEY), &tf("Run {} auth login", &[cli]), None)),
+                )
+                .is_some_and(|r| r.clicked())
+                {
+                    asks.run_in_term = Some(format!("{cli} auth login"));
+                }
+            } else if !has_cli {
+                let cli = web.as_ref().map_or("gh", |w| w.forge.cli_name());
+                kit::empty_state_at(
+                    ui,
+                    list_rect,
+                    icons::BUG,
+                    &tf("Install {} CLI", &[cli]),
+                    t("TernaryCode uses your local gh / glab CLI to fetch repository issues."),
+                    None,
+                );
+            } else if h.issues_loading && h.open_issues.is_empty() {
+                centered(ui.painter(), list_rect, t("Loading open issues…"), p.text_muted);
+            } else if visible.is_empty() {
+                kit::empty_state_at(ui, list_rect, icons::CHECK_CIRCLE, t("No open issues"), t("Open issues on this repository appear here."), None);
+            } else {
+                egui::ScrollArea::vertical().id_salt(("history-issues-list", pid)).auto_shrink([false, false]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for &idx in &visible {
+                        let iss = &h.open_issues[idx];
+                        let selected = idx == h.selected_issue;
+                        let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record(format!("history-issue:{}", iss.number), row);
+                        if !ui.is_rect_visible(row) {
+                            continue;
+                        }
+                        if selected {
+                            ui.painter().rect_filled(row, CornerRadius::same(8), p.accent_tint);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(row, CornerRadius::same(8), p.hover);
+                        }
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        ui.painter().text(pos2(row.left() + 14.0, row.top() + 17.0), Align2::CENTER_CENTER, icons::BUG, style::icon_font(13.0), p.ok);
+                        let num_s = format!("#{}", iss.number);
+                        let ng = ui.painter().layout_no_wrap(num_s, style::mono(style::DATA), p.accent_text);
+                        let nw = ng.size().x;
+                        ui.painter().galley(pos2(row.left() + 28.0, row.top() + 17.0 - ng.size().y / 2.0), ng, p.accent_text);
+                        let tx = row.left() + 28.0 + nw + 6.0;
+                        let mut tj = egui::text::LayoutJob::simple_singleline(iss.title.clone(), style::medium(style::SMALL), p.text);
+                        tj.wrap = egui::text::TextWrapping::truncate_at_width((row.right() - 10.0 - tx).max(24.0));
+                        let tg = ui.painter().layout_job(tj);
+                        ui.painter().galley(pos2(tx, row.top() + 17.0 - tg.size().y / 2.0), tg, p.text);
+                        let mut sub = Vec::new();
+                        if !iss.labels.is_empty() {
+                            sub.push(iss.labels.iter().take(3).cloned().collect::<Vec<_>>().join(", "));
+                        }
+                        if !iss.author.is_empty() {
+                            sub.push(format!("@{}", iss.author));
+                        }
+                        let meta = sub.join(" · ");
+                        if !meta.is_empty() {
+                            let mut mj = egui::text::LayoutJob::simple_singleline(meta, style::mono(style::DATA), p.text_faint);
+                            mj.wrap = egui::text::TextWrapping::truncate_at_width((row.right() - 10.0 - (row.left() + 28.0)).max(24.0));
+                            let mg = ui.painter().layout_job(mj);
+                            ui.painter().galley(pos2(row.left() + 28.0, row.bottom() - 15.0 - mg.size().y / 2.0), mg, p.text_faint);
+                        }
+                        if resp.clicked() {
+                            asks.select_issue = Some(idx);
+                        }
+                    }
+                });
+            }
+        });
+
+        // Right detail pane for selected Issue.
+        ui.scope_builder(egui::UiBuilder::new().max_rect(detail), |ui| {
+            ui.set_clip_rect(detail.intersect(ui.clip_rect()));
+            if h.issue_detail_loading {
+                centered(ui.painter(), detail, t("Loading issue details…"), p.text_muted);
+            } else if let Some(err) = &h.issue_detail_error {
+                centered(ui.painter(), detail, err, p.err);
+            } else if let Some(iss) = &h.issue_detail {
+                egui::ScrollArea::vertical().id_salt(("history-issue-detail", pid, iss.number)).auto_shrink([false, false]).show(ui, |ui| {
+                    egui::Frame::NONE.inner_margin(egui::Margin::same(16)).show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width((detail.width() - 32.0).max(160.0));
+                            ui.spacing_mut().item_spacing.y = 10.0;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(format!("#{}", iss.number)).font(style::mono_semibold(style::TITLE)).color(p.ok));
+                                ui.label(RichText::new(&iss.title).font(style::semibold(style::TITLE)).color(p.text));
+                            });
+                            if !iss.labels.is_empty() || !iss.author.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    for lbl in &iss.labels {
+                                        egui::Frame::new()
+                                            .fill(style::tint(p.accent, dark))
+                                            .corner_radius(CornerRadius::same(4))
+                                            .inner_margin(egui::Margin::symmetric(6, 2))
+                                            .show(ui, |ui| {
+                                                ui.label(RichText::new(lbl).font(style::mono(style::DATA)).color(p.accent_text));
+                                            });
+                                    }
+                                    if !iss.author.is_empty() {
+                                        ui.label(RichText::new(format!("@{}", iss.author)).size(style::SMALL).color(p.text_faint));
+                                    }
+                                });
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let fix = kit::button_ex(ui, kit::Kind::Primary, Some(icons::GIT_FORK), t("Fix in worktree"), false);
+                                #[cfg(debug_assertions)]
+                                crate::devtest::record("history-issue-fix-wt", fix.rect);
+                                if fix.clicked() {
+                                    let slug = crate::history::slugify_worktree_topic("issue", iss.number, &iss.title);
+                                    let prompt = crate::history::format_issue_worktree_prompt(iss);
+                                    asks.fix_in_worktree = Some((slug, None, prompt));
+                                }
+                                if !iss.url.is_empty()
+                                    && kit::button_ex(ui, kit::Kind::Secondary, Some(icons::ARROW_SQUARE_OUT), t("Open"), false).clicked()
+                                {
+                                    asks.open_url = Some(iss.url.clone());
+                                }
+                            });
+
+                            ui.label(RichText::new(t("Description")).font(style::semibold(style::BODY)).color(p.text));
+                            egui::Frame::new()
+                                .fill(p.inset)
+                                .corner_radius(CornerRadius::same(style::RADIUS))
+                                .inner_margin(egui::Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_width((detail.width() - 56.0).max(140.0));
+                                        let body = if iss.body.trim().is_empty() {
+                                            t("No description provided.")
+                                        } else {
+                                            iss.body.trim()
+                                        };
+                                        ui.add(egui::Label::new(RichText::new(clip_history_text(body, 6_000).as_ref()).size(style::SMALL).color(p.text)).wrap());
+                                    });
+                                });
+
+                            if !iss.comments.is_empty() {
+                                ui.label(
+                                    RichText::new(tf("Comments ({})", &[&iss.comments.len().to_string()]))
+                                        .font(style::semibold(style::BODY))
+                                        .color(p.text),
+                                );
+                                for c in &iss.comments {
+                                    egui::Frame::new()
+                                        .fill(p.surface)
+                                        .stroke(Stroke::new(1.0, p.border))
+                                        .corner_radius(CornerRadius::same(style::RADIUS))
+                                        .inner_margin(egui::Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.vertical(|ui| {
+                                                ui.set_width((detail.width() - 56.0).max(140.0));
+                                                if !c.author.is_empty() {
+                                                    ui.label(RichText::new(format!("@{}", c.author)).font(style::medium(style::DATA)).color(p.text_muted));
+                                                    ui.add_space(2.0);
+                                                }
+                                                ui.add(egui::Label::new(RichText::new(clip_history_text(&c.body, 2_000).as_ref()).size(style::SMALL).color(p.text)).wrap());
+                                            });
+                                        });
+                                }
+                            }
+                        });
+                    });
+                });
+            } else {
+                centered(ui.painter(), detail, t("Select an issue to inspect or fix in a worktree."), p.text_muted);
+            }
+        });
     }
 }
 

@@ -33,6 +33,8 @@ pub struct Project {
     pub worktree: Option<WorktreeSave>,
     /// What a new worktree of this project gets.
     pub worktree_setup: Option<WorktreeSetup>,
+    /// SHA-256 hex digest of a `.ternarycode.toml` `[worktree].setup` command explicitly trusted by the user.
+    pub trusted_worktree_setup_hash: Option<String>,
     /// Its worktrees are folded away in the sidebar.
     pub folded: bool,
     /// Run Agent last chose a new worktree here.
@@ -410,6 +412,7 @@ impl Project {
             parent: saved.parent,
             worktree: saved.worktree.clone(),
             worktree_setup: saved.worktree_setup.clone(),
+            trusted_worktree_setup_hash: saved.trusted_worktree_setup_hash.clone(),
             folded: saved.folded,
             new_worktree: saved.new_worktree,
             sites: saved.browser_sites.clone(),
@@ -487,6 +490,7 @@ impl Project {
             parent: self.parent,
             worktree: self.worktree.clone(),
             worktree_setup: self.worktree_setup.clone(),
+            trusted_worktree_setup_hash: self.trusted_worktree_setup_hash.clone(),
             folded: self.folded,
             new_worktree: self.new_worktree,
             browser_sites: self.sites.clone(),

@@ -294,7 +294,7 @@ if (!window.__tc) window.__tc = (() => {
       if (node.nodeType === Node.TEXT_NODE) { addText(node.textContent, depth); return; }
       if (node.nodeType !== Node.ELEMENT_NODE) return;
       const el = node;
-      if (SKIP.has(el.tagName) || el.id === '__tc_ring' || el.id === '__tc_cursor' || !shown(el)) return;
+      if (SKIP.has(el.tagName) || el.id === '__tc_ring' || el.id === '__tc_cursor' || el.id === '__tc_pick_box' || el.id === '__tc_pick_tag' || !shown(el)) return;
       if (el.tagName === 'svg' || el.tagName === 'SVG') {
         const label = squash(el.getAttribute('aria-label') || (el.querySelector('title') || {}).textContent);
         if (label) { flush(); emit(depth, `img ${JSON.stringify(clip(label))}`); }
@@ -733,6 +733,223 @@ if (!window.__tc) window.__tc = (() => {
     return { ok: true };
   }
 
+  // --- Interactive element picker (user clicks an element -> send rich UI context to agent) ---
+  let picker = null;
+  const cssEsc = (s) => (window.CSS && typeof window.CSS.escape === 'function')
+    ? window.CSS.escape(s)
+    : String(s).replace(/([^a-zA-Z0-9_-])/g, '\\$1');
+  const uniqueSelector = (el) => {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return '';
+    if (el.id) {
+      const s = '#' + cssEsc(el.id);
+      try { if (document.querySelectorAll(s).length === 1) return s; } catch (e) {}
+    }
+    const tid = el.getAttribute && el.getAttribute('data-testid');
+    if (tid) {
+      const s = `[data-testid="${tid.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"]`;
+      try { if (document.querySelectorAll(s).length === 1) return s; } catch (e) {}
+    }
+    const parts = [];
+    let cur = el;
+    for (let depth = 0; cur && cur.nodeType === Node.ELEMENT_NODE && depth < 6; depth++) {
+      if (cur === document.body || cur === document.documentElement) {
+        parts.unshift(cur.tagName.toLowerCase());
+        break;
+      }
+      if (cur.id) {
+        const s = '#' + cssEsc(cur.id);
+        try {
+          if (document.querySelectorAll(s).length === 1) {
+            parts.unshift(s);
+            break;
+          }
+        } catch (e) {}
+      }
+      let seg = cur.tagName.toLowerCase();
+      const cls = [...(cur.classList || [])].filter((c) => c && c.length <= 40 && !/[:\[\]\/]/.test(c)).slice(0, 2);
+      if (cls.length) seg += '.' + cls.map(cssEsc).join('.');
+      if (cur.parentElement) {
+        const same = [...cur.parentElement.children].filter((c) => c.tagName === cur.tagName);
+        if (same.length > 1) seg += `:nth-of-type(${same.indexOf(cur) + 1})`;
+      }
+      parts.unshift(seg);
+      const joined = parts.join(' > ');
+      try { if (document.querySelectorAll(joined).length === 1) return joined; } catch (e) {}
+      cur = cur.parentElement;
+    }
+    return parts.join(' > ');
+  };
+  const componentHint = (el) => {
+    try {
+      const attr = el.getAttribute('data-component') || el.getAttribute('data-testid');
+      if (attr) return clip(attr, 80);
+      for (const k of Object.keys(el)) {
+        if (k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')) {
+          let f = el[k];
+          for (let i = 0; f && i < 12; i++, f = f.return) {
+            const t = f.type;
+            const n = t && (t.displayName || t.name);
+            if (typeof n === 'string' && n && /^[A-Z]/.test(n)) return clip(n, 80);
+          }
+          break;
+        }
+      }
+    } catch (e) {}
+    return '';
+  };
+  const compactHtml = (el) => {
+    const tag = el.tagName.toLowerCase();
+    const attrs = [];
+    for (const a of (el.attributes || [])) {
+      if (attrs.length >= 6) break;
+      if (a.name === 'style' && a.value.length > 80) continue;
+      attrs.push(`${a.name}="${clip(a.value, 80)}"`);
+    }
+    const open = attrs.length ? `<${tag} ${attrs.join(' ')}>` : `<${tag}>`;
+    const txt = clip(squash(el.innerText || el.textContent || ''), 160);
+    return clip(txt ? `${open}${txt}</${tag}>` : open, 450);
+  };
+  const pickStyles = (el) => {
+    const cs = getComputedStyle(el);
+    const out = [];
+    const add = (k, v, skip) => {
+      if (!v || skip.includes(v)) return;
+      out.push(`${k}: ${clip(v, 60)}`);
+    };
+    add('display', cs.display, []);
+    add('position', cs.position, ['static']);
+    add('font', `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily.split(',')[0].trim()}`, []);
+    add('color', cs.color, []);
+    add('background', cs.backgroundColor, ['rgba(0, 0, 0, 0)', 'transparent']);
+    add('padding', cs.padding, ['0px']);
+    add('margin', cs.margin, ['0px']);
+    add('border-radius', cs.borderRadius, ['0px']);
+    add('gap', cs.gap, ['normal', '0px']);
+    return out;
+  };
+  const pickStop = () => {
+    if (!picker) return { ok: true };
+    const p = picker;
+    picker = null;
+    document.removeEventListener('mousemove', p.onMove, true);
+    document.removeEventListener('pointerdown', p.onDown, true);
+    document.removeEventListener('click', p.onClick, true);
+    document.removeEventListener('keydown', p.onKey, true);
+    window.removeEventListener('scroll', p.onScroll, true);
+    window.removeEventListener('resize', p.onScroll, true);
+    try { document.documentElement.style.cursor = p.prevCursor; } catch (e) {}
+    p.box.remove();
+    p.tag.remove();
+    return { ok: true };
+  };
+  const pickStart = () => {
+    pickStop();
+    const root = document.body || document.documentElement;
+    if (!root) return { error: 'Page not ready.' };
+    const box = document.createElement('div');
+    box.id = '__tc_pick_box';
+    box.style.cssText = 'position:fixed;z-index:2147483646;pointer-events:none;border:2px solid #2563eb;background:rgba(37,99,235,0.12);border-radius:3px;box-sizing:border-box;display:none;';
+    const tag = document.createElement('div');
+    tag.id = '__tc_pick_tag';
+    tag.style.cssText = 'position:fixed;z-index:2147483647;pointer-events:none;background:#111827;color:#f8fafc;border:1px solid #2563eb;border-radius:4px;padding:2px 7px;font:600 11px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:nowrap;box-shadow:0 4px 12px rgba(0,0,0,0.35);display:none;';
+    root.appendChild(box);
+    root.appendChild(tag);
+    let current = null;
+    const prevCursor = document.documentElement.style.cursor || '';
+    document.documentElement.style.cursor = 'crosshair';
+    const paint = (el) => {
+      if (!el || el === box || el === tag || el === document.documentElement) {
+        box.style.display = 'none';
+        tag.style.display = 'none';
+        return;
+      }
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 && r.height <= 0) {
+        box.style.display = 'none';
+        tag.style.display = 'none';
+        return;
+      }
+      box.style.display = 'block';
+      box.style.left = `${r.left}px`;
+      box.style.top = `${r.top}px`;
+      box.style.width = `${r.width}px`;
+      box.style.height = `${r.height}px`;
+      let label = el.tagName.toLowerCase();
+      if (el.id) label += '#' + el.id;
+      const cls = [...(el.classList || [])].filter((c) => c && c.length <= 28).slice(0, 2);
+      if (cls.length) label += '.' + cls.join('.');
+      tag.textContent = `${clip(label, 48)} · ${Math.round(r.width)}×${Math.round(r.height)}`;
+      tag.style.display = 'block';
+      const th = 22;
+      const top = r.top >= th + 6 ? r.top - th - 4 : Math.min(window.innerHeight - th - 4, r.bottom + 4);
+      const left = Math.max(4, Math.min(window.innerWidth - 220, r.left));
+      tag.style.left = `${left}px`;
+      tag.style.top = `${Math.max(4, top)}px`;
+    };
+    const pickTarget = (x, y) => {
+      const el = document.elementFromPoint(x, y);
+      if (!el || el === box || el === tag) return null;
+      return el;
+    };
+    const onMove = (e) => {
+      current = pickTarget(e.clientX, e.clientY);
+      paint(current);
+    };
+    const onScroll = () => { if (current && current.isConnected) paint(current); };
+    const onDown = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+    };
+    const onClick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      const el = pickTarget(e.clientX, e.clientY) || current;
+      pickStop();
+      if (!el) {
+        if (window.ipc) window.ipc.postMessage('pick_cancel');
+        return;
+      }
+      const r = el.getBoundingClientRect();
+      const payload = {
+        tag: el.tagName.toLowerCase(),
+        id: el.id || '',
+        classes: [...(el.classList || [])].slice(0, 6),
+        selector: uniqueSelector(el),
+        role: roleOf(el) || '',
+        component: componentHint(el),
+        text: clip(squash(el.innerText || el.textContent || ''), 240),
+        html: compactHtml(el),
+        styles: pickStyles(el),
+        rect: { x: r.left, y: r.top, width: r.width, height: r.height },
+        viewport: { width: window.innerWidth || 1, height: window.innerHeight || 1 },
+        url: location.href,
+      };
+      // Wait two animation frames so the blue highlight box is flushed before screenshot capture.
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (window.ipc) window.ipc.postMessage('pick:' + JSON.stringify(payload));
+      }));
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        pickStop();
+        if (window.ipc) window.ipc.postMessage('pick_cancel');
+      }
+    };
+    picker = { box, tag, prevCursor, onMove, onScroll, onDown, onClick, onKey };
+    document.addEventListener('mousemove', onMove, true);
+    document.addEventListener('pointerdown', onDown, true);
+    document.addEventListener('click', onClick, true);
+    document.addEventListener('keydown', onKey, true);
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', onScroll, true);
+    return { ok: true };
+  };
+
   async function run(name, args) {
     try {
       switch (name) {
@@ -749,6 +966,8 @@ if (!window.__tc) window.__tc = (() => {
         case 'scroll': return await scroll(args);
         case 'console': return { text: log.length ? log.join('\n') : 'No console messages.' };
         case 'mute': return mute(args.on);
+        case 'pick_start': return pickStart();
+        case 'pick_stop': return pickStop();
         default: return { error: `Unknown action ${name}.` };
       }
     } catch (e) {

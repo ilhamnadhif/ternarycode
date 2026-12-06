@@ -812,6 +812,7 @@ impl App {
                     "show-browser" => Some(Action::ShowBrowser),
                     "browser-address" => Some(Action::BrowserAddress),
                     "browser-reload" => Some(Action::BrowserReload),
+                    "browser-pick" => Some(Action::BrowserPickElement),
                     "open-web" => Some(Action::OpenWeb(rest.trim().to_string())),
                     // Browser profiles, by name ("default": Default; "global": the Global
                     // choice), for the project in view.

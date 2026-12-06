@@ -301,6 +301,9 @@ pub struct ProjectSave {
     pub worktree: Option<WorktreeSave>,
     /// What a new worktree of this project gets (files git ignores, a command).
     pub worktree_setup: Option<WorktreeSetup>,
+    /// SHA-256 hex digest of a `.ternarycode.toml` `[worktree].setup` command explicitly trusted by the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_worktree_setup_hash: Option<String>,
     /// Its worktrees are folded away in the sidebar.
     pub folded: bool,
     /// Run Agent last chose to work in a new worktree here.

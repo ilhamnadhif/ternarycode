@@ -757,9 +757,12 @@ impl App {
                 if pending {
                     self.ship_checks_at.insert(project, Instant::now());
                 }
-                // Refresh open PRs/MRs in Commit History if it is open for this project.
+                // Refresh open PRs/MRs and Issues in Commit History if it is open for this project.
                 if self.history.as_ref().is_some_and(|h| h.project == project && !h.prs_loading) {
                     self.history_load_open_prs();
+                }
+                if self.history.as_ref().is_some_and(|h| h.project == project && !h.issues_loading) {
+                    self.history_load_open_issues();
                 }
             }
             ShipMsg::Step { project, run, index, state, detail, took } => {
@@ -833,6 +836,7 @@ impl App {
                 if self.history.as_ref().is_some_and(|h| h.project == project) {
                     self.history_reload(false);
                     self.history_load_open_prs();
+                    self.history_load_open_issues();
                 }
                 self.refresh_git(project);
                 // Told when not looking at it.

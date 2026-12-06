@@ -101,6 +101,31 @@ pub enum AppMsg {
     Automation(crate::automations::AutomationMsg),
     /// macOS admin-prompt CLI install finished on a background thread.
     CliInstalled(Result<PathBuf, String>),
+    /// Cropped element-picker screenshot finished saving off the UI thread.
+    PickerShot(PaneId, u64, Result<PathBuf, String>),
+    /// Delayed carriage return submitted after a bracketed paste to an agent TUI.
+    DelayedSubmit(PaneId),
+    /// Working-tree snapshot captured at the start of an agent turn.
+    TurnBefore(PaneId, Result<tc_git::Snapshot, String>),
+    /// Per-turn checkpoint recorded at the end of an agent turn.
+    TurnCheckpoint {
+        pane: PaneId,
+        agent: AgentKind,
+        label: String,
+        before_tree: String,
+        after_tree: String,
+        head: Option<String>,
+        files: usize,
+        additions: u32,
+        deletions: u32,
+    },
+    /// Working-tree checkpoint restore finished off the UI thread.
+    CheckpointRestored {
+        project: ProjectId,
+        root: PathBuf,
+        label: String,
+        result: Result<tc_git::Snapshot, String>,
+    },
 }
 
 /// Where files currently dragged over the window will land if dropped.
@@ -423,6 +448,10 @@ pub struct App {
     pub window_in_front: bool,
     /// A page's dialog just came up and should take the keyboard (its OK button or field).
     pub dialog_focus: Option<PaneId>,
+    /// A page's element picker composer just opened and should take the keyboard.
+    pub picker_focus: Option<PaneId>,
+    /// Monotonic counter correlating async cropped element-picker screenshots.
+    pub picker_seq: u64,
     /// A browser pane whose address field is to take the keyboard (a new, empty one).
     pub browser_edit: Option<PaneId>,
     /// Agents' browser tool calls being carried out (`browser_agent`).
@@ -518,6 +547,16 @@ pub struct App {
     pub review_scroll: bool,
     pub review_close: bool,
     pub review_switch: Option<crate::ui::review::Base>,
+    /// Inline review comments per project, sent to the active agent on demand.
+    pub diff_comments: HashMap<ProjectId, Vec<crate::ui::review::DiffComment>>,
+    /// Active inline comment composer draft `(project, draft)` in Changes.
+    pub diff_draft: Option<(ProjectId, crate::ui::review::DiffDraft)>,
+    pub diff_comment_seq: u64,
+    checkpoint_seq: u64,
+    /// Pending confirmation before restoring a checkpoint: `(project, root, target_tree, label)`.
+    pub pending_restore: Option<(ProjectId, PathBuf, String, String)>,
+    /// Safety snapshot from the last checkpoint restore for 1-click undo: `(project, root, safety_tree, label)`.
+    pub last_restore_undo: Option<(ProjectId, PathBuf, String, String)>,
     /// Where each pane was drawn last frame (for overlays).
     pub pane_rects: HashMap<PaneId, egui::Rect>,
     /// Where each terminal was drawn last frame, in the Focus view and in the Grid: files
@@ -838,6 +877,8 @@ impl App {
             last_panel_close_at: None,
             window_in_front: true,
             dialog_focus: None,
+            picker_focus: None,
+            picker_seq: 0,
             browser_edit: None,
             browser_jobs: Vec::new(),
             browser_done: Default::default(),
@@ -888,6 +929,12 @@ impl App {
             review_scroll: false,
             review_close: false,
             review_switch: None,
+            diff_comments: HashMap::new(),
+            diff_draft: None,
+            diff_comment_seq: 0,
+            checkpoint_seq: 0,
+            pending_restore: None,
+            last_restore_undo: None,
             pane_rects: HashMap::new(),
             term_rects: Vec::new(),
             files_rect: None,
@@ -1601,10 +1648,45 @@ impl App {
         }
         let focused = ctx.memory(|m| m.focused())?;
         let shown = self.active.and_then(|p| self.panel_page(p))?;
-        if focused == egui::Id::new(("browser-address", shown)) || focused == egui::Id::new(("browser-find", shown)) {
+        if focused == egui::Id::new(("browser-address", shown))
+            || focused == egui::Id::new(("browser-find", shown))
+            || focused == egui::Id::new(("browser-pick-note", shown))
+        {
             return Some(shown);
         }
         None
+    }
+
+    /// Safely pastes `text` into terminal `target` (waking it if dormant) using bracketed paste
+    /// encoding, focuses the terminal, and optionally submits with a delayed `\r` (220 ms) so
+    /// modern agent TUI paste-burst detectors submit instead of inserting a literal newline.
+    pub(crate) fn send_prompt_to_pane(&mut self, ctx: &egui::Context, target: PaneId, text: &str, submit: bool) -> bool {
+        if text.trim().is_empty() || !self.panes.contains_key(&target) {
+            return false;
+        }
+        self.wake(ctx, target);
+        let Some(p) = self.panes.get_mut(&target) else {
+            return false;
+        };
+        if !p.alive() {
+            return false;
+        }
+        let bytes = tc_term::widget::paste_bytes(&p.shared, text);
+        p.input(bytes);
+        if submit {
+            let tx = self.app_tx.clone();
+            let ctx_c = ctx.clone();
+            self.rt.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(220)).await;
+                let _ = tx.send(AppMsg::DelayedSubmit(target));
+                ctx_c.request_repaint();
+            });
+        }
+        self.release_page_keyboard();
+        self.show_focus();
+        self.ensure_terminals_visible();
+        self.focus_request = Some(target);
+        true
     }
 
     /// Closes file `index` in `project`'s Code Editor. When `refocus_editor` is true (keyboard
@@ -1952,19 +2034,33 @@ impl App {
                 UiMsg::Hook(msg) => {
                     let mut log_info: Option<(ProjectId, Option<String>, crate::profiles::LogLevel, String)> = None;
                     let mut clear_prof_for_pane: Option<PaneId> = None;
-                    let turn_done = matches!(msg.event.as_str(), "Stop" | "AfterAgent" | "session.idle")
+                    let hook_agent = AgentKind::from_slug(&msg.agent);
+                    let hook_signal = hook_agent
+                        .and_then(|a| tc_agent::protocol::classify(a, &msg.event, msg.kind.as_deref()));
+                    let turn_done = hook_signal == Some(tc_core::status::HookSignal::TurnDone)
+                        || matches!(msg.event.as_str(), "Stop" | "AfterAgent" | "session.idle")
                         || msg.kind.as_deref() == Some("agent-turn-complete");
+                    let turn_start = hook_signal == Some(tc_core::status::HookSignal::Working)
+                        && matches!(msg.event.as_str(), "PreInvocation" | "UserPromptSubmit" | "BeforeAgent");
                     let session_end = matches!(msg.event.as_str(), "SessionEnd" | "session.end");
                     let session_start = matches!(msg.event.as_str(), "SessionStart" | "start");
                     let tool_progress = matches!(msg.event.as_str(), "PreToolUse" | "PostToolUse" | "PostInvocation");
                     let stop_has_limit_err = turn_done
                         && msg.message.as_deref().and_then(crate::profiles::detect_rate_limit).is_some();
                     let mut live_done_session: Option<String> = None;
+                    let mut want_turn_before: Option<(PaneId, ProjectId)> = None;
+                    let mut want_turn_checkpoint: Option<(PaneId, ProjectId, AgentKind, String, Option<String>)> = None;
                     if let Some(pane) = self.panes.get_mut(&msg.pane) {
                         let agent = pane.last_agent;
                         pane.on_hook(&msg, now);
                         if turn_done || session_end {
                             live_done_session = pane.agent_session.clone();
+                        }
+                        if (turn_start || (hook_signal == Some(tc_core::status::HookSignal::Working) && pane.turn_before_tree.is_none()))
+                            && !pane.turn_before_pending
+                        {
+                            pane.turn_before_pending = true;
+                            want_turn_before = Some((msg.pane, pane.project));
                         }
                         // A live tool invocation or fresh session start proves the current account
                         // is not stuck on a stale cooldown (even if an older resumed transcript
@@ -1974,6 +2070,25 @@ impl App {
                         }
                         if turn_done {
                             git_refresh.push(pane.project);
+                            let cp_agent = hook_agent.or(pane.tracker.agent).or(pane.last_agent).unwrap_or(AgentKind::Custom);
+                            let cp_label: String = pane
+                                .task
+                                .as_deref()
+                                .or(msg.prompt.as_deref())
+                                .unwrap_or("")
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .chars()
+                                .take(60)
+                                .collect();
+                            let before = pane
+                                .turn_before_tree
+                                .clone()
+                                .or_else(|| pane.checkpoints.last().map(|c| c.after_tree.clone()))
+                                .or_else(|| pane.run_snapshot.as_ref().map(|(t, _, _)| t.clone()));
+                            want_turn_checkpoint = Some((msg.pane, pane.project, cp_agent, cp_label, before));
                             log_info = Some((
                                 pane.project,
                                 pane.active_profile.clone(),
@@ -1999,6 +2114,12 @@ impl App {
                             ));
                         }
                         resume_changed |= pane.last_agent != agent;
+                    }
+                    if let Some((pane_id, proj_id)) = want_turn_before {
+                        self.spawn_turn_before_snapshot(pane_id, proj_id);
+                    }
+                    if let Some((pane_id, proj_id, cp_agent, cp_label, before)) = want_turn_checkpoint {
+                        self.spawn_turn_checkpoint(pane_id, proj_id, cp_agent, cp_label, before);
                     }
                     // A completed turn or clean session start proves the active account has quota
                     // again (e.g. after switching Google/Claude/Codex accounts or model): auto-clear
@@ -2167,6 +2288,9 @@ impl App {
                     if let Some(p) = self.panes.get_mut(&pane) {
                         p.snapshot_pending = false;
                         if let Ok(s) = result {
+                            if p.turn_before_tree.is_none() {
+                                p.turn_before_tree = Some(s.tree.clone());
+                            }
                             p.run_snapshot = Some((s.tree, now, agent));
                         }
                     }
@@ -2271,6 +2395,92 @@ impl App {
                     self.cli_installing = false;
                     match res {
                         Ok(path) => self.toast_ok(crate::i18n::tf("Installed: {}", &[&path.display().to_string()])),
+                        Err(e) => self.toast_err(e),
+                    }
+                }
+                AppMsg::PickerShot(pane, seq, res) => {
+                    if let Some(crate::browser::PickerState::Picked {
+                        seq: cur_seq,
+                        screenshot,
+                        screenshot_pending,
+                        ..
+                    }) = self.browsers.get_mut(&pane).and_then(|b| b.picker.as_mut())
+                        && *cur_seq == seq
+                    {
+                        *screenshot_pending = false;
+                        if let Ok(path) = res {
+                            *screenshot = Some(path);
+                        }
+                    }
+                }
+                AppMsg::DelayedSubmit(pane) => {
+                    if let Some(p) = self.panes.get_mut(&pane).filter(|p| p.alive()) {
+                        p.input(b"\r".to_vec());
+                        p.entered(now);
+                    }
+                }
+                AppMsg::TurnBefore(pane, result) => {
+                    if let Some(p) = self.panes.get_mut(&pane) {
+                        p.turn_before_pending = false;
+                        if let Ok(s) = result {
+                            p.turn_before_tree = Some(s.tree);
+                        }
+                    }
+                }
+                AppMsg::TurnCheckpoint { pane, agent, label, before_tree, after_tree, head, files, additions, deletions } => {
+                    let mut refresh_review_proj: Option<ProjectId> = None;
+                    if let Some(p) = self.panes.get_mut(&pane) {
+                        p.turn_before_tree = Some(after_tree.clone());
+                        if p.run_snapshot.is_none() {
+                            p.run_snapshot = Some((before_tree.clone(), now, agent));
+                        }
+                        if before_tree != after_tree && files > 0 {
+                            self.checkpoint_seq = self.checkpoint_seq.wrapping_add(1).max(1);
+                            p.turn_seq = p.turn_seq.saturating_add(1);
+                            p.checkpoints.push(crate::pane::TurnCheckpoint {
+                                id: self.checkpoint_seq,
+                                turn: p.turn_seq,
+                                label,
+                                agent,
+                                before_tree,
+                                after_tree,
+                                head,
+                                at: now,
+                                files,
+                                additions,
+                                deletions,
+                            });
+                            if p.checkpoints.len() > crate::pane::MAX_TURN_CHECKPOINTS {
+                                let drop_n = p.checkpoints.len() - crate::pane::MAX_TURN_CHECKPOINTS;
+                                p.checkpoints.drain(0..drop_n);
+                            }
+                            if self.review.as_ref().is_some_and(|r| r.project == p.project && r.base == crate::ui::review::Base::Run && r.checkpoint.is_none()) {
+                                refresh_review_proj = Some(p.project);
+                            }
+                        }
+                    }
+                    if refresh_review_proj.is_some() && self.active == refresh_review_proj {
+                        self.open_review(Some(crate::ui::review::Base::Run));
+                    }
+                }
+                AppMsg::CheckpointRestored { project, root, label, result } => {
+                    match result {
+                        Ok(safety) => {
+                            self.last_restore_undo = Some((project, root, safety.tree, label.clone()));
+                            if let Some(ed) = self.editors.get_mut(&project) {
+                                for f in &mut ed.files {
+                                    if !f.dirty && f.path.exists() {
+                                        crate::editor::reload(f);
+                                    }
+                                }
+                            }
+                            git_refresh.push(project);
+                            if self.review.as_ref().is_some_and(|r| r.project == project) && self.active == Some(project) {
+                                let base = self.review.as_ref().map(|r| r.base);
+                                self.open_review(base);
+                            }
+                            self.toast_ok(tf("Restored working tree to {}", &[&label]));
+                        }
                         Err(e) => self.toast_err(e),
                     }
                 }
@@ -4510,6 +4720,13 @@ impl App {
             Action::ShowBrowser => self.show_browser(false),
             Action::BrowserAddress => self.show_browser(true),
             Action::BrowserReload => self.reload_browser(),
+            Action::BrowserPickElement => {
+                if let Some(id) = self.active.and_then(|p| self.panel_page(p)) {
+                    self.toggle_element_picker(id);
+                } else {
+                    self.toast(t("Open a page in the Browser panel first.").to_string());
+                }
+            }
             Action::OpenWeb(url) => {
                 // ⌥ held, or the setting off (or not a web page: mail): the default browser.
                 let web = ["http://", "https://", "file://"].iter().any(|s| url.to_ascii_lowercase().starts_with(s));
@@ -5304,6 +5521,98 @@ impl App {
                 ctx.request_repaint();
             });
         }
+    }
+
+    /// Captures a lightweight working-tree snapshot before an agent turn starts (off the UI thread).
+    fn spawn_turn_before_snapshot(&mut self, pane: PaneId, project: ProjectId) {
+        let Some(folder) = self.project(project).map(|p| p.path.clone()) else {
+            if let Some(p) = self.panes.get_mut(&pane) {
+                p.turn_before_pending = false;
+            }
+            return;
+        };
+        let tx = self.app_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let result = match tc_git::repo_root(&folder) {
+                Some(root) => tc_git::snapshot(&root),
+                None => Err("not a git repository".into()),
+            };
+            let _ = tx.send(AppMsg::TurnBefore(pane, result));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Records a per-turn checkpoint (tree before -> tree after + diff stats) off the UI thread.
+    fn spawn_turn_checkpoint(
+        &mut self,
+        pane: PaneId,
+        project: ProjectId,
+        agent: AgentKind,
+        label: String,
+        before_tree: Option<String>,
+    ) {
+        let Some(folder) = self.project(project).map(|p| p.path.clone()) else { return };
+        let tx = self.app_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let Some(root) = tc_git::repo_root(&folder) else { return };
+            let Ok(after) = tc_git::snapshot(&root) else { return };
+            let Some(before) = before_tree
+                .or_else(|| tc_git::head_tree(&root))
+                .or_else(|| tc_git::empty_tree(&root).ok())
+            else {
+                return;
+            };
+            let (files, additions, deletions) = if before == after.tree {
+                (0, 0, 0)
+            } else {
+                match tc_git::changes(&root, &before, &after.tree) {
+                    Ok(list) => {
+                        let a = list.iter().filter_map(|c| c.additions).sum();
+                        let d = list.iter().filter_map(|c| c.deletions).sum();
+                        (list.len(), a, d)
+                    }
+                    Err(_) => (0, 0, 0),
+                }
+            };
+            let _ = tx.send(AppMsg::TurnCheckpoint {
+                pane,
+                agent,
+                label,
+                before_tree: before,
+                after_tree: after.tree,
+                head: after.head,
+                files,
+                additions,
+                deletions,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Restores the working tree of `project` to `target_tree` off the UI thread, preserving
+    /// gitignored files and keeping `HEAD` / `.git/index` untouched.
+    pub(crate) fn spawn_restore_checkpoint(
+        &mut self,
+        project: ProjectId,
+        root: PathBuf,
+        target_tree: String,
+        label: String,
+    ) {
+        let tx = self.app_tx.clone();
+        let ctx = self.ctx.clone();
+        let root_c = root.clone();
+        self.rt.spawn_blocking(move || {
+            let result = tc_git::restore_tree(&root_c, &target_tree);
+            let _ = tx.send(AppMsg::CheckpointRestored {
+                project,
+                root: root_c,
+                label,
+                result,
+            });
+            ctx.request_repaint();
+        });
     }
 
     /// Keeps all panes' scrollback within the budget (NFR "Memori"): panes out of view lose

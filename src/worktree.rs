@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
+use sha2::{Digest, Sha256};
 use tc_core::ProjectId;
 use tc_core::model::{ProjectSave, WorktreePlace, WorktreeSave, WorktreeSetup};
 
@@ -16,6 +17,20 @@ use crate::actions::Action;
 use crate::app::{App, AppMsg, ToastKind};
 use crate::i18n::{t, tf};
 use crate::project::{GitInfo, Project, Tab};
+
+/// Declarative worktree settings parsed from `<repo>/.ternarycode.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepoWorktreeConfig {
+    /// Ignored relative paths to clone (via CoW when supported) into every new worktree.
+    pub copy: Vec<String>,
+    /// Optional setup command (`[worktree].setup` or `[worktree].run`). Never auto-executed until
+    /// `setup_sha256` matches the project's explicitly trusted hash.
+    pub setup: String,
+    /// Optional default base branch (`[worktree].base`).
+    pub base: Option<String>,
+    /// Lowercase hex SHA-256 digest of `setup.trim()` when non-empty.
+    pub setup_sha256: Option<String>,
+}
 
 /// What Run Agent needs to know about a repository before making a worktree of it.
 #[derive(Clone, Debug, Default)]
@@ -27,6 +42,8 @@ pub struct Facts {
     pub last: HashMap<String, (String, i64)>,
     /// What git ignores at the top of the repository (folders end in `/`).
     pub ignored: Vec<String>,
+    /// Optional declarative `.ternarycode.toml` worktree configuration found in the repository.
+    pub repo_config: Option<RepoWorktreeConfig>,
 }
 
 /// A worktree made off the UI thread, or why it was not.
@@ -37,6 +54,8 @@ pub struct Made {
     pub branch: String,
     pub base: String,
     pub preset: String,
+    /// Optional initial prompt to pass directly into the newly launched agent (e.g. GitHub Issue / PR review).
+    pub initial_prompt: Option<String>,
     /// The commit it started at and the files copied into it.
     pub result: Result<(String, Vec<String>), String>,
 }
@@ -71,7 +90,87 @@ pub fn branch_state(path: &Path, wt: &WorktreeSave, info: &mut GitInfo) {
     }
 }
 
-/// The repository's branches, its current one, their last commits and what it ignores.
+/// Parses `.ternarycode.toml` content into [`RepoWorktreeConfig`].
+pub fn parse_repo_config(src: &str) -> Option<RepoWorktreeConfig> {
+    #[derive(serde::Deserialize)]
+    struct RootToml {
+        worktree: Option<WorktreeToml>,
+    }
+    #[derive(serde::Deserialize)]
+    struct WorktreeToml {
+        #[serde(default)]
+        copy: Vec<String>,
+        #[serde(default)]
+        setup: Option<String>,
+        #[serde(default)]
+        run: Option<String>,
+        #[serde(default)]
+        base: Option<String>,
+    }
+    let parsed: RootToml = toml::from_str(src).ok()?;
+    let wt = parsed.worktree?;
+    let mut copy: Vec<String> = Vec::new();
+    for raw in wt.copy {
+        let rel = raw.trim().trim_end_matches('/').trim_end_matches('\\');
+        if rel.is_empty()
+            || Path::new(rel).is_absolute()
+            || rel.split(['/', '\\']).any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            continue;
+        }
+        let clean = rel.replace('\\', "/");
+        if !copy.contains(&clean) {
+            copy.push(clean);
+        }
+    }
+    let setup = wt
+        .setup
+        .or(wt.run)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let setup_sha256 = (!setup.is_empty()).then(|| sha256_hex(setup.as_bytes()));
+    let base = wt
+        .base
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty() && tc_git::worktree::valid_branch(b));
+    if copy.is_empty() && setup.is_empty() && base.is_none() {
+        return None;
+    }
+    Some(RepoWorktreeConfig { copy, setup, base, setup_sha256 })
+}
+
+/// Computes lowercase hex SHA-256 of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Reads `<repo>/.ternarycode.toml` (falling back to the enclosing git repo root), bounded to 64 KB.
+pub fn read_repo_config(repo: &Path) -> Option<RepoWorktreeConfig> {
+    const MAX_BYTES: u64 = 64 * 1024;
+    let direct = repo.join(".ternarycode.toml");
+    let candidate = if direct.is_file() {
+        direct
+    } else {
+        tc_git::repo_root(repo)?.join(".ternarycode.toml")
+    };
+    let meta = std::fs::metadata(&candidate).ok()?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(&candidate).ok()?;
+    parse_repo_config(&text)
+}
+
+/// The repository's branches, its current one, their last commits, what it ignores, and any
+/// declarative `.ternarycode.toml` worktree configuration.
 fn read_facts(root: &Path) -> Facts {
     let branches = tc_git::worktree::branches(root);
     let last = branches
@@ -79,11 +178,76 @@ fn read_facts(root: &Path) -> Facts {
         .take(60)
         .filter_map(|b| tc_git::worktree::commit_line(root, b).map(|c| (b.clone(), c)))
         .collect();
-    Facts { current: tc_git::worktree::current_branch(root), ignored: tc_git::worktree::ignored_top(root), branches, last }
+    let repo_config = read_repo_config(root);
+    Facts {
+        current: tc_git::worktree::current_branch(root),
+        ignored: tc_git::worktree::ignored_top(root),
+        branches,
+        last,
+        repo_config,
+    }
+}
+
+/// Clones a file or directory using copy-on-write when the OS and filesystem support it
+/// (`cp -c -R -P` APFS `clonefile` on macOS, `cp -a --reflink=auto` on Linux), falling back
+/// cleanly to recursive Rust copy on cross-volume or non-CoW filesystems and Windows.
+pub(crate) fn copy_path_cow(from: &Path, to: &Path) -> std::io::Result<()> {
+    let _meta = std::fs::symlink_metadata(from)?;
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !to.exists() && std::fs::symlink_metadata(to).is_err() {
+            let ok = std::process::Command::new("cp")
+                .args(["-c", "-R", "-P", "--"])
+                .arg(from)
+                .arg(to)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                return Ok(());
+            }
+            cleanup_partial_copy(to);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !to.exists() && std::fs::symlink_metadata(to).is_err() {
+            let ok = std::process::Command::new("cp")
+                .args(["-a", "--reflink=auto", "--"])
+                .arg(from)
+                .arg(to)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                return Ok(());
+            }
+            cleanup_partial_copy(to);
+        }
+    }
+    copy_path_recursive(from, to)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn cleanup_partial_copy(to: &Path) {
+    if let Ok(m) = std::fs::symlink_metadata(to) {
+        if m.file_type().is_dir() {
+            let _ = std::fs::remove_dir_all(to);
+        } else {
+            let _ = std::fs::remove_file(to);
+        }
+    }
 }
 
 /// Copies a file or a folder (and what is in it) to `to`, making the folders above it.
-fn copy_path(from: &Path, to: &Path) -> std::io::Result<()> {
+fn copy_path_recursive(from: &Path, to: &Path) -> std::io::Result<()> {
     let meta = std::fs::symlink_metadata(from)?;
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent)?;
@@ -92,7 +256,7 @@ fn copy_path(from: &Path, to: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(to)?;
         for entry in std::fs::read_dir(from)? {
             let entry = entry?;
-            copy_path(&entry.path(), &to.join(entry.file_name()))?;
+            copy_path_recursive(&entry.path(), &to.join(entry.file_name()))?;
         }
         Ok(())
     } else if meta.file_type().is_symlink() {
@@ -161,15 +325,46 @@ impl App {
         self.worktree_facts.get(root).and_then(Option::as_ref)
     }
 
-    /// What a new worktree of a project gets: as set for it, else the `.env` files git ignores
-    /// at its top (a project rarely runs without them).
+    /// What a new worktree of a project gets: user's explicit per-project setup first, else
+    /// `.ternarycode.toml` (with `setup` strictly gated on an explicit user SHA-256 trust match),
+    /// else the `.env` files git ignores at its top.
     pub fn worktree_setup_of(&self, root: ProjectId) -> WorktreeSetup {
         let Some(p) = self.project(root) else { return WorktreeSetup::default() };
         if let Some(s) = &p.worktree_setup {
             return s.clone();
         }
-        let ignored = self.worktree_facts.get(&p.path).and_then(Option::as_ref).map(|f| f.ignored.clone()).unwrap_or_default();
+        let facts = self.worktree_facts.get(&p.path).and_then(Option::as_ref);
+        let ignored = facts.map(|f| f.ignored.clone()).unwrap_or_default();
+        if let Some(cfg) = facts.and_then(|f| f.repo_config.as_ref()) {
+            let copy = if cfg.copy.is_empty() { default_setup(ignored).copy } else { cfg.copy.clone() };
+            let trusted = cfg.setup_sha256.is_some() && p.trusted_worktree_setup_hash == cfg.setup_sha256;
+            let run = if trusted { cfg.setup.clone() } else { String::new() };
+            return WorktreeSetup { copy, run };
+        }
         default_setup(ignored)
+    }
+
+    /// Returns `(setup_cmd, sha256)` when `<repo>/.ternarycode.toml` defines a `[worktree].setup`
+    /// command that the user has NOT yet trusted (and hasn't overridden via per-project setup).
+    pub fn untrusted_repo_setup(&self, root: ProjectId) -> Option<(String, String)> {
+        let p = self.project(root)?;
+        if p.worktree_setup.is_some() {
+            return None;
+        }
+        let cfg = self.worktree_facts.get(&p.path).and_then(Option::as_ref)?.repo_config.as_ref()?;
+        let hash = cfg.setup_sha256.as_ref()?;
+        if p.trusted_worktree_setup_hash.as_deref() == Some(hash.as_str()) {
+            return None;
+        }
+        Some((cfg.setup.clone(), hash.clone()))
+    }
+
+    /// Explicitly trusts the `.ternarycode.toml` setup command hash for project `root`.
+    pub fn trust_repo_worktree_setup(&mut self, root: ProjectId, hash: String) {
+        if let Some(p) = self.project_mut(root) {
+            p.trusted_worktree_setup_hash = Some(hash);
+            self.mark_dirty();
+        }
     }
 
     /// Where a new worktree called `name` of `root` goes.
@@ -216,9 +411,22 @@ impl App {
         (1..1000).map(|n| format!("{stem}-{n}")).find(|n| self.worktree_name_problem(root, n).is_none()).unwrap_or_else(|| format!("{stem}-1"))
     }
 
-    /// Makes the worktree off the UI thread (`git worktree add`, then the setup's files);
-    /// [`App::on_worktree_made`] lists it and starts the agent in it.
+    /// Makes the worktree off the UI thread (`git worktree add`, then CoW-cloning the setup's
+    /// ignored files); [`App::on_worktree_made`] lists it and starts the agent in it.
     pub fn create_worktree(&mut self, root: ProjectId, preset: String, name: String, base: String) {
+        self.create_worktree_with_prompt(root, preset, name, base, None);
+    }
+
+    /// Same as [`App::create_worktree`], optionally passing an initial prompt to the agent
+    /// (for 1-click "Fix in worktree" from GitHub Issues & PR review comments).
+    pub fn create_worktree_with_prompt(
+        &mut self,
+        root: ProjectId,
+        preset: String,
+        name: String,
+        base: String,
+        initial_prompt: Option<String>,
+    ) {
         let Some(p) = self.project(root) else { return };
         let name = name.trim().to_string();
         if let Some(problem) = self.worktree_name_problem(root, &name) {
@@ -237,26 +445,41 @@ impl App {
                 .and_then(|top| repo.strip_prefix(&top).ok().map(Path::to_path_buf))
                 .unwrap_or_default();
             let path = dir.join(&inside);
-            // Never set up: the defaults, from what git ignores there now.
-            let setup = saved.unwrap_or_else(|| default_setup(tc_git::worktree::ignored_top(&repo)));
+            // Resolve copy list: explicit per-project setup -> `.ternarycode.toml` -> `.env*` defaults.
+            let copy_list: Vec<String> = match saved {
+                Some(s) => s.copy,
+                None => match read_repo_config(&repo).filter(|c| !c.copy.is_empty()) {
+                    Some(cfg) => cfg.copy,
+                    None => default_setup(tc_git::worktree::ignored_top(&repo)).copy,
+                },
+            };
             let result = (|| {
                 if let Some(parent) = dir.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
                 let start = tc_git::worktree::add(&repo, &dir, &branch, &base)?;
                 let mut copied = Vec::new();
-                for item in &setup.copy {
+                for item in &copy_list {
                     let rel = item.trim().trim_end_matches('/');
                     if rel.is_empty() || Path::new(rel).is_absolute() || rel.split(['/', '\\']).any(|part| part == "..") {
                         continue;
                     }
-                    if copy_path(&repo.join(rel), &path.join(rel)).is_ok() {
+                    if copy_path_cow(&repo.join(rel), &path.join(rel)).is_ok() {
                         copied.push(rel.to_string());
                     }
                 }
                 Ok::<_, String>((start, copied))
             })();
-            let _ = tx.send(AppMsg::WorktreeMade(Box::new(Made { root, name, path, branch, base, preset, result })));
+            let _ = tx.send(AppMsg::WorktreeMade(Box::new(Made {
+                root,
+                name,
+                path,
+                branch,
+                base,
+                preset,
+                initial_prompt,
+                result,
+            })));
             ctx.request_repaint();
         });
     }
@@ -296,10 +519,30 @@ impl App {
         self.sort_projects();
         self.refresh_git(id);
         self.dispatch(ctx, Action::SelectProject(id));
-        // The setup's command, then the agent (only when the setup worked).
+        // The trusted setup command (if any), then the agent (optionally with an initial prompt).
         if let Some(preset) = self.presets().into_iter().find(|p| p.id == made.preset) {
             let profile = preset.agent.and_then(|a| self.preferred_profile_for(a, Some(id)));
-            let agent = self.launch_command_for_profile(&preset, &preset.command, profile.as_ref());
+            let base_cmd = match (&made.initial_prompt, preset.agent) {
+                (Some(prompt), Some(agent_kind)) if !prompt.trim().is_empty() => {
+                    let prompt_dir = crate::paths::data_dir().join("worktree-prompts");
+                    let _ = std::fs::create_dir_all(&prompt_dir);
+                    let prompt_file = prompt_dir.join(format!("wt-{id}.txt"));
+                    let powershell = cfg!(windows);
+                    let fish = crate::automations::is_fish_shell();
+                    crate::automations::write_prompt_files(&prompt_file, prompt, powershell);
+                    let expr = crate::automations::prompt_shell_expr(&prompt_file, powershell, fish);
+                    crate::automations::build_live_base_command(
+                        agent_kind,
+                        &preset.command,
+                        &expr,
+                        prompt,
+                        crate::automations::SessionArg::Fresh,
+                        self.skips_permissions(agent_kind),
+                    )
+                }
+                _ => preset.command.clone(),
+            };
+            let agent = self.launch_command_for_profile(&preset, &base_cmd, profile.as_ref());
             let run = setup.run.trim();
             let line = if run.is_empty() { agent } else { crate::ship::chain(&[run.to_string(), agent]) };
             if let Some(p) = self.panes.get_mut(&pane) {
@@ -480,7 +723,7 @@ fn humanize_worktree_name(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::humanize_worktree_name;
+    use super::*;
 
     #[test]
     fn humanizes_worktree_slugs_into_commit_subjects() {
@@ -488,5 +731,56 @@ mod tests {
         assert_eq!(humanize_worktree_name("fix_auth_flow"), "Fix auth flow");
         assert_eq!(humanize_worktree_name("feat"), "Feat");
         assert_eq!(humanize_worktree_name("---"), "Worktree changes");
+    }
+
+    #[test]
+    fn parses_ternarycode_toml_sanitizes_paths_and_hashes_setup() {
+        let cfg = parse_repo_config(
+            r#"
+[worktree]
+copy = [".env", "node_modules/", "../escape", "/etc/passwd", ".env", "apps/web/.env.local"]
+setup = "pnpm install --frozen-lockfile"
+base = "main"
+"#,
+        )
+        .expect("valid config");
+        assert_eq!(cfg.copy, vec![".env", "node_modules", "apps/web/.env.local"]);
+        assert_eq!(cfg.setup, "pnpm install --frozen-lockfile");
+        assert_eq!(cfg.base.as_deref(), Some("main"));
+        let hash = cfg.setup_sha256.expect("setup hash");
+        assert_eq!(hash.len(), 64);
+        assert_eq!(hash, sha256_hex(b"pnpm install --frozen-lockfile"));
+        // Changing even one character of setup invalidates the trust hash.
+        let cfg2 = parse_repo_config("[worktree]\nrun = \"pnpm install\"\n").unwrap();
+        assert_ne!(cfg2.setup_sha256.as_deref(), Some(hash.as_str()));
+        // Empty config returns None.
+        assert!(parse_repo_config("[worktree]\n").is_none());
+    }
+
+    #[test]
+    fn copy_path_cow_clones_files_nested_dirs_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!("tc-cow-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        std::fs::create_dir_all(src.join("nested/deep")).unwrap();
+        std::fs::write(src.join("nested/deep/data.txt"), "hello cow\n").unwrap();
+        std::fs::write(src.join("single.env"), "K=V\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("deep/data.txt", src.join("nested/link.txt")).unwrap();
+
+        copy_path_cow(&src.join("single.env"), &dst.join("single.env")).unwrap();
+        copy_path_cow(&src.join("nested"), &dst.join("nested")).unwrap();
+
+        assert_eq!(std::fs::read_to_string(dst.join("single.env")).unwrap(), "K=V\n");
+        assert_eq!(std::fs::read_to_string(dst.join("nested/deep/data.txt")).unwrap(), "hello cow\n");
+        #[cfg(unix)]
+        {
+            let link_meta = std::fs::symlink_metadata(dst.join("nested/link.txt")).unwrap();
+            assert!(link_meta.file_type().is_symlink(), "symlink must stay a symlink");
+            assert_eq!(std::fs::read_link(dst.join("nested/link.txt")).unwrap(), PathBuf::from("deep/data.txt"));
+        }
+        assert!(copy_path_cow(&src.join("missing"), &dst.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -38,6 +38,271 @@ pub enum Event {
     /// What the page does that sleeping would end, as its helper tells (each new page tells it
     /// once, then each change).
     State(PageState),
+    /// The user clicked an element while the interactive element picker was active.
+    ElementPicked(Box<PickedElement>),
+    /// The user cancelled the interactive element picker (e.g. Escape in the page).
+    PickCancelled,
+}
+
+/// Element bounding box in CSS pixels (`getBoundingClientRect`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CssRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Page viewport dimensions in CSS pixels (`window.innerWidth` × `window.innerHeight`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CssSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Rich UI context captured when the user clicks a DOM element in Element Picker mode.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PickedElement {
+    pub tag: String,
+    pub id: String,
+    pub classes: Vec<String>,
+    pub selector: String,
+    pub role: String,
+    pub component: String,
+    pub text: String,
+    pub html: String,
+    pub styles: Vec<String>,
+    pub rect: CssRect,
+    pub viewport: CssSize,
+    pub url: String,
+}
+
+impl PickedElement {
+    /// Short pill label shown in the picker composer header (`button#buy.cta · 142×40`).
+    pub fn short_label(&self) -> String {
+        let mut s = if self.tag.is_empty() { "element".to_string() } else { self.tag.clone() };
+        if !self.id.is_empty() {
+            s.push('#');
+            s.push_str(&self.id);
+        }
+        for c in self.classes.iter().take(2) {
+            if !c.is_empty() {
+                s.push('.');
+                s.push_str(c);
+            }
+        }
+        if !self.component.is_empty() && self.component != self.id {
+            s.push_str(" (");
+            s.push_str(&self.component);
+            s.push(')');
+        }
+        s
+    }
+}
+
+/// Interactive element picker state for a browser pane.
+#[derive(Debug, Clone)]
+pub enum PickerState {
+    /// Hover overlay is active in the page; waiting for the user to click an element.
+    Picking,
+    /// Element was captured; composer bar is open above the page ready to send to the agent.
+    Picked {
+        seq: u64,
+        element: Box<PickedElement>,
+        note: String,
+        include_screenshot: bool,
+        include_console: bool,
+        screenshot: Option<std::path::PathBuf>,
+        screenshot_pending: bool,
+    },
+}
+
+/// Parses and bounds-checks a `pick:` JSON payload posted by `browser_agent.js`.
+pub fn parse_picked_element(json: &str) -> Option<PickedElement> {
+    if json.len() > 64 * 1024 {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let clip = |s: &str, max: usize| -> String {
+        let s = s.trim();
+        match s.char_indices().nth(max) {
+            Some((cut, _)) => s[..cut].to_string(),
+            None => s.to_string(),
+        }
+    };
+    let str_f = |k: &str, max: usize| v[k].as_str().map(|s| clip(s, max)).unwrap_or_default();
+    let vec_f = |k: &str, max_items: usize, max_len: usize| -> Vec<String> {
+        v[k].as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .map(|s| clip(s, max_len))
+                    .filter(|s| !s.is_empty())
+                    .take(max_items)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let f_i32 = |o: &serde_json::Value, k: &str| o[k].as_f64().filter(|n| n.is_finite()).map_or(0, |n| n.round().clamp(-100_000.0, 100_000.0) as i32);
+    let f_u32 = |o: &serde_json::Value, k: &str| o[k].as_f64().filter(|n| n.is_finite()).map_or(0, |n| n.round().clamp(0.0, 100_000.0) as u32);
+    let tag = str_f("tag", 64);
+    let selector = str_f("selector", 512);
+    if tag.is_empty() && selector.is_empty() {
+        return None;
+    }
+    Some(PickedElement {
+        tag,
+        id: str_f("id", 128),
+        classes: vec_f("classes", 8, 64),
+        selector,
+        role: str_f("role", 64),
+        component: str_f("component", 128),
+        text: str_f("text", 400),
+        html: str_f("html", 600),
+        styles: vec_f("styles", 12, 128),
+        rect: CssRect {
+            x: f_i32(&v["rect"], "x"),
+            y: f_i32(&v["rect"], "y"),
+            width: f_u32(&v["rect"], "width"),
+            height: f_u32(&v["rect"], "height"),
+        },
+        viewport: CssSize {
+            width: f_u32(&v["viewport"], "width").max(1),
+            height: f_u32(&v["viewport"], "height").max(1),
+        },
+        url: str_f("url", 2_048),
+    })
+}
+
+/// Maps a CSS-pixel element rect + context padding onto captured screenshot image pixel bounds
+/// `(x, y, w, h)` cleanly across Retina/HiDPI scales and page zoom levels.
+pub fn crop_rect_px(rect: CssRect, viewport: CssSize, img_w: u32, img_h: u32, pad_css: u32) -> (u32, u32, u32, u32) {
+    if img_w == 0 || img_h == 0 {
+        return (0, 0, 1, 1);
+    }
+    let vw = f64::from(viewport.width.max(1));
+    let vh = f64::from(viewport.height.max(1));
+    let sx = f64::from(img_w) / vw;
+    let sy = f64::from(img_h) / vh;
+    let pad = f64::from(pad_css);
+    let x0 = ((f64::from(rect.x) - pad) * sx).floor().max(0.0);
+    let y0 = ((f64::from(rect.y) - pad) * sy).floor().max(0.0);
+    let x1 = ((f64::from(rect.x) + f64::from(rect.width.max(1)) + pad) * sx)
+        .ceil()
+        .min(f64::from(img_w));
+    let y1 = ((f64::from(rect.y) + f64::from(rect.height.max(1)) + pad) * sy)
+        .ceil()
+        .min(f64::from(img_h));
+    let cx = (x0 as u32).min(img_w.saturating_sub(1));
+    let cy = (y0 as u32).min(img_h.saturating_sub(1));
+    let cw = ((x1 - x0).max(1.0) as u32).min(img_w - cx).max(1);
+    let ch = ((y1 - y0).max(1.0) as u32).min(img_h - cy).max(1);
+    (cx, cy, cw, ch)
+}
+
+/// Formats a picked browser element + optional user note, cropped screenshot path, and recent
+/// console errors into a compact, high-signal prompt for coding agents.
+pub fn format_picked_prompt(
+    el: &PickedElement,
+    note: &str,
+    screenshot_path: Option<&std::path::Path>,
+    console_lines: &[&ConsoleLine],
+) -> String {
+    let mut out = String::new();
+    let note = note.trim();
+    if !note.is_empty() {
+        out.push_str(note);
+        out.push_str("\n\n");
+    }
+    out.push_str("[Browser Element]\n");
+    if !el.url.is_empty() {
+        out.push_str("URL: ");
+        out.push_str(&el.url);
+        out.push('\n');
+    }
+    if !el.selector.is_empty() {
+        out.push_str("Selector: `");
+        out.push_str(&el.selector);
+        out.push_str("`\n");
+    }
+    if !el.component.is_empty() {
+        out.push_str("Component: ");
+        out.push_str(&el.component);
+        out.push('\n');
+    }
+    if el.rect.width > 0 || el.rect.height > 0 {
+        out.push_str(&format!(
+            "Box: {}×{} px at ({}, {})\n",
+            el.rect.width, el.rect.height, el.rect.x, el.rect.y
+        ));
+    }
+    if !el.text.is_empty() {
+        out.push_str("Text: \"");
+        out.push_str(&el.text);
+        out.push_str("\"\n");
+    }
+    if !el.html.is_empty() {
+        out.push_str("HTML: `");
+        out.push_str(&el.html);
+        out.push_str("`\n");
+    }
+    if !el.styles.is_empty() {
+        out.push_str("Styles: ");
+        out.push_str(&el.styles.join("; "));
+        out.push('\n');
+    }
+    if !console_lines.is_empty() {
+        out.push_str("Recent console errors:\n");
+        for line in console_lines.iter().take(5) {
+            out.push_str("- [");
+            out.push_str(&line.level);
+            out.push_str("] ");
+            out.push_str(&line.text);
+            if !line.src.is_empty() {
+                out.push_str(" (");
+                out.push_str(&line.src);
+                out.push(')');
+            }
+            out.push('\n');
+        }
+    }
+    if let Some(path) = screenshot_path {
+        let escaped = crate::platform::dropped_path(&path.to_string_lossy());
+        out.push_str("Screenshot: ");
+        out.push_str(&escaped);
+        out.push('\n');
+    }
+    out.trim_end().to_string()
+}
+
+/// Shared `window.ipc.postMessage` parser used across macOS, Windows, and Linux web views.
+pub(crate) fn handle_common_ipc(sink: &Sink, body: &str) -> bool {
+    if let Some(json) = body.strip_prefix("console:") {
+        let lines: Vec<(String, String, String)> = serde_json::from_str(json).unwrap_or_default();
+        let lines: Vec<ConsoleLine> = lines
+            .into_iter()
+            .map(|(level, text, src)| ConsoleLine { level, text, src })
+            .collect();
+        if !lines.is_empty() {
+            sink.push(Event::Console(lines));
+        }
+        true
+    } else if let Some(state) = body.strip_prefix("state:").and_then(page_state) {
+        sink.push(Event::State(state));
+        true
+    } else if let Some(json) = body.strip_prefix("pick:") {
+        if let Some(el) = parse_picked_element(json) {
+            sink.push(Event::ElementPicked(Box::new(el)));
+        } else {
+            sink.push(Event::PickCancelled);
+        }
+        true
+    } else if body == "pick_cancel" {
+        sink.push(Event::PickCancelled);
+        true
+    } else {
+        false
+    }
 }
 
 /// What a page does that sleeping would end (`browser_agent.js` tells it): such a page stays
@@ -64,6 +329,12 @@ pub fn page_state(json: &str) -> Option<PageState> {
 /// The script that turns the tab's mute on or off in a page (its media, and media to come).
 pub fn mute_script(on: bool) -> String {
     format!("{AGENT_JS}\nreturn JSON.stringify(await window.__tc.run('mute', {{ on: {on} }}));")
+}
+
+/// The script that starts or stops the interactive DOM element picker overlay in the top frame.
+pub fn pick_script(start: bool) -> String {
+    let cmd = if start { "pick_start" } else { "pick_stop" };
+    format!("{AGENT_JS}\nreturn JSON.stringify(await window.__tc.run('{cmd}', {{}}));")
 }
 
 /// The page's web view (wry's, in a window of its own over the app's), and what the agents'
@@ -389,6 +660,8 @@ pub struct Browser {
     pub downloads_open: bool,
     /// The find bar (⌘F), when open.
     pub find: Option<PageFind>,
+    /// Interactive element picker state (`Pick & Send to Agent`).
+    pub picker: Option<PickerState>,
     /// What the page's last search found: (matches, found one), filled by the page's answer.
     pub(crate) find_result: Arc<Mutex<Option<(usize, bool)>>>,
     /// The zoom the user chose for the page (⌘= / ⌘−), on top of `zoom_want`.
@@ -468,6 +741,7 @@ impl Browser {
             downloads: Vec::new(),
             downloads_open: false,
             find: None,
+            picker: None,
             find_result: Arc::default(),
             user_zoom: 1.0,
             picture: Arc::default(),
@@ -598,10 +872,14 @@ impl Browser {
                 Event::Url(u) if !u.is_empty() && u != "about:blank" => {
                     self.url = cap_str(u, 8_192);
                 }
-                // A new page: its console starts empty (as a browser's does).
+                // A new page: its console starts empty (as a browser's does), and any active
+                // element-picking overlay is torn down by navigation.
                 Event::Loading(true) => {
                     self.loading = true;
                     self.console.clear();
+                    if matches!(self.picker, Some(PickerState::Picking)) {
+                        self.picker = None;
+                    }
                 }
                 Event::Console(lines) => {
                     for l in lines.iter().take(200) {
@@ -736,6 +1014,7 @@ impl Browser {
         self.zoom = 1.0;
         // Its dialog went with the page (answered Cancel, `browser_dialog::tidy`).
         self.dialog = None;
+        self.picker = None;
     }
 
     /// The page has a web view (it is not asleep).
@@ -988,14 +1267,8 @@ pub fn build_view(
             let body = req.body();
             if body == "focus" {
                 s4.push(Event::Focused);
-            } else if let Some(json) = body.strip_prefix("console:") {
-                let lines: Vec<(String, String, String)> = serde_json::from_str(json).unwrap_or_default();
-                let lines: Vec<ConsoleLine> = lines.into_iter().map(|(level, text, src)| ConsoleLine { level, text, src }).collect();
-                if !lines.is_empty() {
-                    s4.push(Event::Console(lines));
-                }
-            } else if let Some(state) = body.strip_prefix("state:").and_then(page_state) {
-                s4.push(Event::State(state));
+            } else {
+                let _ = handle_common_ipc(&s4, body);
             }
         })
         // Camera and microphone: WebKit asks the user, per site (never granted unasked).
@@ -1603,6 +1876,57 @@ mod tests {
         assert_eq!(page_state("{}"), Some(PageState::default()));
         assert!(page_state("not json").is_none());
         assert!(mute_script(true).ends_with("await window.__tc.run('mute', { on: true }));"));
+        assert!(pick_script(true).ends_with("await window.__tc.run('pick_start', {}));"));
+        assert!(pick_script(false).ends_with("await window.__tc.run('pick_stop', {}));"));
+    }
+
+    #[test]
+    fn picked_element_parses_crops_and_formats_prompt() {
+        let json = r##"{
+            "tag": "button",
+            "id": "buy",
+            "classes": ["cta", "primary"],
+            "selector": "#buy",
+            "role": "button",
+            "component": "CheckoutButton",
+            "text": "Buy now",
+            "html": "<button id=\"buy\" class=\"cta primary\">Buy now</button>",
+            "styles": ["display: flex", "color: rgb(255, 255, 255)", "padding: 8px 16px"],
+            "rect": {"x": 100.4, "y": 50.2, "width": 140.0, "height": 40.0},
+            "viewport": {"width": 1000, "height": 800},
+            "url": "http://localhost:5173/checkout"
+        }"##;
+        let el = parse_picked_element(json).expect("valid picked element");
+        assert_eq!(el.selector, "#buy");
+        assert_eq!(el.short_label(), "button#buy.cta.primary (CheckoutButton)");
+        assert_eq!(el.rect, CssRect { x: 100, y: 50, width: 140, height: 40 });
+        // Retina 2x screenshot (2000x1600) with 24 CSS px padding -> (76*2, 26*2, 188*2, 88*2).
+        assert_eq!(crop_rect_px(el.rect, el.viewport, 2000, 1600, 24), (152, 52, 376, 176));
+        // Edge-clamped crop near top-left never underflows.
+        assert_eq!(
+            crop_rect_px(CssRect { x: 2, y: 3, width: 50, height: 20 }, CssSize { width: 100, height: 100 }, 100, 100, 24),
+            (0, 0, 76, 47)
+        );
+        let err = ConsoleLine {
+            level: "error".into(),
+            text: "TypeError: Cannot read price".into(),
+            src: "Checkout.tsx:42".into(),
+        };
+        let prompt = format_picked_prompt(
+            &el,
+            "Make the padding wider and fix the click error",
+            Some(std::path::Path::new("/tmp/pick 1.png")),
+            &[&err],
+        );
+        assert!(prompt.starts_with("Make the padding wider and fix the click error\n\n[Browser Element]\n"));
+        assert!(prompt.contains("URL: http://localhost:5173/checkout"));
+        assert!(prompt.contains("Selector: `#buy`"));
+        assert!(prompt.contains("Component: CheckoutButton"));
+        assert!(prompt.contains("TypeError: Cannot read price (Checkout.tsx:42)"));
+        assert!(prompt.contains("Screenshot: "));
+        // Reject oversized or empty payloads safely.
+        assert!(parse_picked_element("{}").is_none());
+        assert!(parse_picked_element(&"x".repeat(70_000)).is_none());
     }
 
 }

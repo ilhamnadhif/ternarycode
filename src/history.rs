@@ -7,12 +7,21 @@ use std::time::{Duration, Instant};
 
 use tc_core::ProjectId;
 use tc_git::history::{CommitEntry, LogPage};
-use tc_git::ship::{GhError, PushError, RemotePr};
+use tc_git::ship::{GhError, IssueDetail, PrDetail, PushError, RemoteIssue, RemotePr};
 use tc_git::{FileChange, FileDiff};
 
 use crate::actions::Action;
 use crate::app::{App, AppMsg};
 use crate::i18n::{t, tf};
+
+/// Active tab inside the History panel (`Commits | PRs | Issues`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HistoryTab {
+    #[default]
+    Commits,
+    PullRequests,
+    Issues,
+}
 
 /// How many commits each page of `git log` loads.
 pub const PAGE_SIZE: usize = 50;
@@ -49,15 +58,30 @@ pub struct History {
     pub diff_error: Option<String>,
     pub split: bool,
     pub fetching: bool,
+    pub tab: HistoryTab,
     pub open_prs: Vec<RemotePr>,
     pub prs_loading: bool,
     pub prs_expanded: bool,
     pub prs_signed_out: bool,
+    pub selected_pr: usize,
+    pub pr_detail: Option<PrDetail>,
+    pub pr_detail_loading: bool,
+    pub pr_detail_error: Option<String>,
+    pub open_issues: Vec<RemoteIssue>,
+    pub issues_loading: bool,
+    pub issues_signed_out: bool,
+    pub selected_issue: usize,
+    pub issue_detail: Option<IssueDetail>,
+    pub issue_detail_loading: bool,
+    pub issue_detail_error: Option<String>,
     pub loaded_at: Option<Instant>,
     load: u64,
     files_load: u64,
     diff_load: u64,
     prs_load: u64,
+    pr_detail_load: u64,
+    issues_load: u64,
+    issue_detail_load: u64,
 }
 
 impl History {
@@ -84,15 +108,30 @@ impl History {
             diff_error: None,
             split,
             fetching: false,
+            tab: HistoryTab::Commits,
             open_prs: Vec::new(),
             prs_loading: false,
             prs_expanded: false,
             prs_signed_out: false,
+            selected_pr: 0,
+            pr_detail: None,
+            pr_detail_loading: false,
+            pr_detail_error: None,
+            open_issues: Vec::new(),
+            issues_loading: false,
+            issues_signed_out: false,
+            selected_issue: 0,
+            issue_detail: None,
+            issue_detail_loading: false,
+            issue_detail_error: None,
             loaded_at: None,
             load: 0,
             files_load: 0,
             diff_load: 0,
             prs_load: 0,
+            pr_detail_load: 0,
+            issues_load: 0,
+            issue_detail_load: 0,
         }
     }
 }
@@ -123,6 +162,18 @@ pub enum HistoryMsg {
         load: u64,
         result: Result<Vec<RemotePr>, GhError>,
     },
+    PrDetail {
+        load: u64,
+        result: Result<PrDetail, GhError>,
+    },
+    OpenIssues {
+        load: u64,
+        result: Result<Vec<RemoteIssue>, GhError>,
+    },
+    IssueDetail {
+        load: u64,
+        result: Result<IssueDetail, GhError>,
+    },
 }
 
 impl App {
@@ -148,6 +199,7 @@ impl App {
         }
         self.history_reload(false);
         self.history_load_open_prs();
+        self.history_load_open_issues();
     }
 
     /// Refreshes open Commit History when terminal git operations change the repository (throttled).
@@ -331,6 +383,135 @@ impl App {
         });
     }
 
+    /// Loads open Issues (GitHub via `gh` or GitLab via `glab`).
+    pub fn history_load_open_issues(&mut self) {
+        let Some(h) = self.history.as_mut() else { return };
+        let pid = h.project;
+        let Some(s) = self.ship.get(&pid) else { return };
+        let Some(web) = s.facts.as_ref().and_then(|f| f.remote.as_ref()).and_then(|r| r.web.clone()) else {
+            return;
+        };
+        let Some(cli) = crate::ship::cli_for(Some(&web), &s.gh, &s.glab).cloned() else {
+            return;
+        };
+        let root = s.root.clone().unwrap_or_else(|| h.root.clone());
+        let path = self.lsp.path_env.clone();
+        let load = next_work();
+        h.issues_load = load;
+        h.issues_loading = true;
+        let tx = self.app_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let path = path.or_else(|| Some(tc_lsp::servers::user_path()));
+            let result = tc_git::ship::list_issues(&cli, &root, &web, 25, path.as_deref());
+            let _ = tx.send(AppMsg::History(HistoryMsg::OpenIssues { load, result }));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Selects open PR `idx` and loads its description + inline review comments off-thread.
+    pub fn history_select_pr(&mut self, idx: usize) {
+        let Some((pid, number, root_fallback)) = self.history.as_ref().and_then(|h| Some((h.project, h.open_prs.get(idx)?.number, h.root.clone()))) else {
+            return;
+        };
+        let Some(s) = self.ship.get(&pid) else { return };
+        let Some(web) = s.facts.as_ref().and_then(|f| f.remote.as_ref()).and_then(|r| r.web.clone()) else {
+            return;
+        };
+        let Some(cli) = crate::ship::cli_for(Some(&web), &s.gh, &s.glab).cloned() else {
+            return;
+        };
+        let root = s.root.clone().unwrap_or(root_fallback);
+        let path = self.lsp.path_env.clone();
+        let load = next_work();
+        if let Some(h) = self.history.as_mut() {
+            h.selected_pr = idx;
+            h.pr_detail_load = load;
+            h.pr_detail = None;
+            h.pr_detail_loading = true;
+            h.pr_detail_error = None;
+        }
+        let tx = self.app_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let path = path.or_else(|| Some(tc_lsp::servers::user_path()));
+            let result = tc_git::ship::pr_detail(&cli, &root, &web, number, path.as_deref());
+            let _ = tx.send(AppMsg::History(HistoryMsg::PrDetail { load, result }));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Selects open Issue `idx` and loads its body + comments off-thread.
+    pub fn history_select_issue(&mut self, idx: usize) {
+        let Some((pid, number, root_fallback)) = self.history.as_ref().and_then(|h| Some((h.project, h.open_issues.get(idx)?.number, h.root.clone()))) else {
+            return;
+        };
+        let Some(s) = self.ship.get(&pid) else { return };
+        let Some(web) = s.facts.as_ref().and_then(|f| f.remote.as_ref()).and_then(|r| r.web.clone()) else {
+            return;
+        };
+        let Some(cli) = crate::ship::cli_for(Some(&web), &s.gh, &s.glab).cloned() else {
+            return;
+        };
+        let root = s.root.clone().unwrap_or(root_fallback);
+        let path = self.lsp.path_env.clone();
+        let load = next_work();
+        if let Some(h) = self.history.as_mut() {
+            h.selected_issue = idx;
+            h.issue_detail_load = load;
+            h.issue_detail = None;
+            h.issue_detail_loading = true;
+            h.issue_detail_error = None;
+        }
+        let tx = self.app_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let path = path.or_else(|| Some(tc_lsp::servers::user_path()));
+            let result = tc_git::ship::issue_detail(&cli, &root, &web, number, path.as_deref());
+            let _ = tx.send(AppMsg::History(HistoryMsg::IssueDetail { load, result }));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Launches a fresh git worktree + preferred AI agent pre-seeded with `prompt` (for 1-click
+    /// "Fix in worktree" on GitHub/GitLab Issues and PR review comments).
+    pub fn history_fix_in_worktree(&mut self, project: ProjectId, slug: String, preferred_base: Option<String>, prompt: String) {
+        let Some(root_id) = self.root_project(project).map(|p| p.id) else { return };
+        let Some(root_proj) = self.project(root_id) else { return };
+        let root_path = root_proj.path.clone();
+        let preset_id = root_proj
+            .preset
+            .clone()
+            .filter(|id| self.presets().iter().any(|p| p.id == *id))
+            .or_else(|| self.presets().into_iter().find(|p| p.agent.is_some()).map(|p| p.id))
+            .or_else(|| self.presets().into_iter().next().map(|p| p.id));
+        let Some(preset_id) = preset_id else {
+            self.toast_err(t("Configure an agent preset first.").to_string());
+            return;
+        };
+        // Pick a non-colliding worktree slug (`issue-42-fix-login`, `issue-42-fix-login-2`…).
+        let name = if self.worktree_name_problem(root_id, &slug).is_none() {
+            slug
+        } else {
+            (2..1000)
+                .map(|n| format!("{slug}-{n}"))
+                .find(|cand| self.worktree_name_problem(root_id, cand).is_none())
+                .unwrap_or_else(|| self.suggest_worktree_name(root_id, &slug))
+        };
+        let facts = self.worktree_facts.get(&root_path).and_then(Option::as_ref).cloned();
+        let base = preferred_base
+            .filter(|b| !b.is_empty() && facts.as_ref().is_none_or(|f| f.branches.contains(b)))
+            .or_else(|| {
+                facts
+                    .as_ref()
+                    .and_then(|f| f.repo_config.as_ref()?.base.as_ref().filter(|b| f.branches.contains(*b)).cloned())
+            })
+            .or_else(|| facts.as_ref().and_then(|f| f.current.clone()))
+            .or_else(|| self.project(root_id).and_then(|p| p.git.as_ref()).map(|g| g.branch.clone()).filter(|b| !b.is_empty()))
+            .unwrap_or_else(|| "HEAD".to_string());
+        self.create_worktree_with_prompt(root_id, preset_id, name, base, Some(prompt));
+    }
+
     /// Handles background messages from [`HistoryMsg`].
     pub fn on_history_msg(&mut self, msg: HistoryMsg) {
         match msg {
@@ -448,6 +629,7 @@ impl App {
                         if self.history.as_ref().is_some_and(|h| h.project == project) {
                             self.history_reload(false);
                             self.history_load_open_prs();
+                            self.history_load_open_issues();
                         }
                     }
                     Err(PushError::Credentials(_)) => {
@@ -464,25 +646,254 @@ impl App {
                 }
             }
             HistoryMsg::OpenPrs { load, result } => {
+                let mut auto_select_pr = false;
+                if let Some(h) = self.history.as_mut() {
+                    if h.prs_load != load {
+                        return;
+                    }
+                    h.prs_loading = false;
+                    match result {
+                        Ok(prs) => {
+                            h.open_prs = prs;
+                            h.prs_signed_out = false;
+                            if h.selected_pr >= h.open_prs.len() {
+                                h.selected_pr = 0;
+                            }
+                            if h.tab == HistoryTab::PullRequests && !h.open_prs.is_empty() && h.pr_detail.is_none() {
+                                auto_select_pr = true;
+                            }
+                        }
+                        Err(GhError::SignedOut(_)) => {
+                            h.open_prs.clear();
+                            h.prs_signed_out = true;
+                        }
+                        Err(GhError::Failed(_)) => {
+                            h.prs_signed_out = false;
+                        }
+                    }
+                }
+                if auto_select_pr
+                    && let Some(idx) = self.history.as_ref().map(|h| h.selected_pr)
+                {
+                    self.history_select_pr(idx);
+                }
+            }
+            HistoryMsg::PrDetail { load, result } => {
                 let Some(h) = self.history.as_mut() else { return };
-                if h.prs_load != load {
+                if h.pr_detail_load != load {
                     return;
                 }
-                h.prs_loading = false;
+                h.pr_detail_loading = false;
                 match result {
-                    Ok(prs) => {
-                        h.open_prs = prs;
-                        h.prs_signed_out = false;
+                    Ok(detail) => {
+                        h.pr_detail = Some(detail);
+                        h.pr_detail_error = None;
                     }
-                    Err(GhError::SignedOut(_)) => {
-                        h.open_prs.clear();
-                        h.prs_signed_out = true;
+                    Err(GhError::SignedOut(s) | GhError::Failed(s)) => {
+                        h.pr_detail = None;
+                        h.pr_detail_error = Some(crate::ship::last_lines(&s, 2));
                     }
-                    Err(GhError::Failed(_)) => {
-                        h.prs_signed_out = false;
+                }
+            }
+            HistoryMsg::OpenIssues { load, result } => {
+                let mut auto_select_issue = false;
+                if let Some(h) = self.history.as_mut() {
+                    if h.issues_load != load {
+                        return;
+                    }
+                    h.issues_loading = false;
+                    match result {
+                        Ok(issues) => {
+                            h.open_issues = issues;
+                            h.issues_signed_out = false;
+                            if h.selected_issue >= h.open_issues.len() {
+                                h.selected_issue = 0;
+                            }
+                            if h.tab == HistoryTab::Issues && !h.open_issues.is_empty() && h.issue_detail.is_none() {
+                                auto_select_issue = true;
+                            }
+                        }
+                        Err(GhError::SignedOut(_)) => {
+                            h.open_issues.clear();
+                            h.issues_signed_out = true;
+                        }
+                        Err(GhError::Failed(_)) => {
+                            h.issues_signed_out = false;
+                        }
+                    }
+                }
+                if auto_select_issue
+                    && let Some(idx) = self.history.as_ref().map(|h| h.selected_issue)
+                {
+                    self.history_select_issue(idx);
+                }
+            }
+            HistoryMsg::IssueDetail { load, result } => {
+                let Some(h) = self.history.as_mut() else { return };
+                if h.issue_detail_load != load {
+                    return;
+                }
+                h.issue_detail_loading = false;
+                match result {
+                    Ok(detail) => {
+                        h.issue_detail = Some(detail);
+                        h.issue_detail_error = None;
+                    }
+                    Err(GhError::SignedOut(s) | GhError::Failed(s)) => {
+                        h.issue_detail = None;
+                        h.issue_detail_error = Some(crate::ship::last_lines(&s, 2));
                     }
                 }
             }
         }
+    }
+}
+
+/// Builds a valid, compact worktree slug from an issue/PR prefix, number, and title
+/// (e.g. `issue-42-fix-login-crash`).
+pub fn slugify_worktree_topic(prefix: &str, number: u64, title: &str) -> String {
+    let mut slug = String::new();
+    let mut dash = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            dash = false;
+            if slug.len() >= 28 {
+                break;
+            }
+        } else if !slug.is_empty() && !dash {
+            slug.push('-');
+            dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        format!("{prefix}-{number}")
+    } else {
+        format!("{prefix}-{number}-{slug}")
+    }
+}
+
+/// Formats a GitHub/GitLab issue into a self-contained prompt for a new agent worktree.
+pub fn format_issue_worktree_prompt(issue: &IssueDetail) -> String {
+    let mut out = format!("Please investigate and fix issue #{}: {}\n", issue.number, issue.title);
+    if !issue.url.is_empty() {
+        out.push_str(&format!("URL: {}\n", issue.url));
+    }
+    if !issue.labels.is_empty() {
+        out.push_str(&format!("Labels: {}\n", issue.labels.join(", ")));
+    }
+    let body = issue.body.trim();
+    if !body.is_empty() {
+        out.push_str("\n## Description\n");
+        let clipped: String = body.chars().take(6_000).collect();
+        out.push_str(&clipped);
+        out.push('\n');
+    }
+    if !issue.comments.is_empty() {
+        out.push_str("\n## Comments\n");
+        for c in issue.comments.iter().take(12) {
+            let who = if c.author.is_empty() { "commenter" } else { c.author.as_str() };
+            let text: String = c.body.trim().chars().take(1_200).collect();
+            out.push_str(&format!("\n- @{who}:\n  {}\n", text.replace('\n', "\n  ")));
+        }
+    }
+    out.push_str("\nInspect the codebase, implement a clean fix with tests, and verify everything passes.\n");
+    out
+}
+
+/// Formats a Pull Request's review comments and discussion into an agent prompt for a new worktree.
+pub fn format_pr_comments_worktree_prompt(pr: &PrDetail) -> String {
+    let mut out = format!("Please address the review feedback on PR #{}: {}\n", pr.number, pr.title);
+    if !pr.url.is_empty() {
+        out.push_str(&format!("URL: {}\n", pr.url));
+    }
+    if !pr.branch.is_empty() {
+        out.push_str(&format!("Branch: {} -> {}\n", pr.branch, pr.base));
+    }
+    if !pr.review_comments.is_empty() {
+        out.push_str("\n## Inline Review Comments\n");
+        for (i, c) in pr.review_comments.iter().take(25).enumerate() {
+            let loc = match c.line {
+                Some(n) => format!("{}:{n}", c.path),
+                None => c.path.clone(),
+            };
+            let who = if c.author.is_empty() { "reviewer" } else { c.author.as_str() };
+            let text: String = c.body.trim().chars().take(1_200).collect();
+            out.push_str(&format!("\n{}. `{loc}` (@{who}):\n   {}\n", i + 1, text.replace('\n', "\n   ")));
+        }
+    }
+    if !pr.comments.is_empty() {
+        out.push_str("\n## PR Discussion Comments\n");
+        for c in pr.comments.iter().take(10) {
+            let who = if c.author.is_empty() { "reviewer" } else { c.author.as_str() };
+            let text: String = c.body.trim().chars().take(1_000).collect();
+            out.push_str(&format!("\n- @{who}:\n  {}\n", text.replace('\n', "\n  ")));
+        }
+    }
+    if pr.review_comments.is_empty() && pr.comments.is_empty() && !pr.body.trim().is_empty() {
+        out.push_str("\n## PR Description\n");
+        let clipped: String = pr.body.trim().chars().take(4_000).collect();
+        out.push_str(&clipped);
+        out.push('\n');
+    }
+    out.push_str("\nImplement the requested changes, run tests, and verify everything passes.\n");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tc_git::ship::{IssueComment, PrReviewComment};
+
+    #[test]
+    fn slugifies_issue_and_pr_worktree_names() {
+        assert_eq!(slugify_worktree_topic("issue", 42, "Fix: Login crash (OAuth)!"), "issue-42-fix-login-crash-oauth");
+        assert_eq!(slugify_worktree_topic("pr", 7, "   "), "pr-7");
+        let long = slugify_worktree_topic("issue", 100, "A very long issue title that exceeds twenty eight characters easily");
+        assert!(tc_git::worktree::valid_branch(&long), "{long}");
+    }
+
+    #[test]
+    fn formats_issue_and_pr_worktree_prompts() {
+        let issue = IssueDetail {
+            number: 42,
+            title: "Crash on empty token".into(),
+            url: "https://github.com/acme/app/issues/42".into(),
+            author: "ada".into(),
+            labels: vec!["bug".into()],
+            body: "Repro steps here.".into(),
+            comments: vec![IssueComment {
+                author: "bob".into(),
+                body: "Confirmed on macOS.".into(),
+                created_at: String::new(),
+            }],
+        };
+        let ip = format_issue_worktree_prompt(&issue);
+        assert!(ip.contains("issue #42: Crash on empty token"));
+        assert!(ip.contains("Labels: bug"));
+        assert!(ip.contains("@bob:\n  Confirmed on macOS."));
+
+        let pr = PrDetail {
+            number: 19,
+            title: "Refactor auth".into(),
+            url: "https://github.com/acme/app/pull/19".into(),
+            branch: "feat/auth".into(),
+            base: "main".into(),
+            author: "ada".into(),
+            body: String::new(),
+            comments: vec![],
+            review_comments: vec![PrReviewComment {
+                author: "lead".into(),
+                path: "src/auth.rs".into(),
+                line: Some(88),
+                body: "Use `?` instead of unwrap.".into(),
+                created_at: String::new(),
+            }],
+        };
+        let pp = format_pr_comments_worktree_prompt(&pr);
+        assert!(pp.contains("PR #19: Refactor auth"));
+        assert!(pp.contains("`src/auth.rs:88` (@lead)"));
+        assert!(pp.contains("Use `?` instead of unwrap."));
     }
 }

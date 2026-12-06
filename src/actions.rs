@@ -226,6 +226,8 @@ pub enum Action {
     BrowserAddress,
     /// ⌘R: the page in view loads again.
     BrowserReload,
+    /// Toggles the interactive browser element picker ("Pick & Send to Agent") on the page in view.
+    BrowserPickElement,
     /// Opens a web address: in the project's browser pane (made beside the terminal or in a
     /// tab when it has none), or with ⌥ held (or the setting off) in the default browser.
     OpenWeb(String),

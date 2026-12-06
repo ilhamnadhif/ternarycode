@@ -1533,7 +1533,7 @@ fn provision_worktree(
     for rel in &setup.copy {
         let from = repo.join(rel);
         if from.exists() {
-            let _ = copy_worktree_path(&from, &dir.join(rel));
+            let _ = crate::worktree::copy_path_cow(&from, &dir.join(rel));
         }
     }
     if !setup.run.trim().is_empty() && !cancel.load(Ordering::SeqCst) {
@@ -1555,32 +1555,6 @@ fn discard_fresh_worktree(repo: PathBuf, dir: PathBuf, branch: String) {
         let _ = tc_git::worktree::remove(&repo, &dir, true);
         let _ = tc_git::worktree::delete_branch(&repo, &branch, true);
     });
-}
-
-fn copy_worktree_path(from: &Path, to: &Path) -> std::io::Result<()> {
-    let meta = std::fs::symlink_metadata(from)?;
-    if let Some(parent) = to.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if meta.is_dir() {
-        std::fs::create_dir_all(to)?;
-        for entry in std::fs::read_dir(from)? {
-            let entry = entry?;
-            copy_worktree_path(&entry.path(), &to.join(entry.file_name()))?;
-        }
-        Ok(())
-    } else if meta.file_type().is_symlink() {
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(std::fs::read_link(from)?, to)
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::copy(from, to).map(|_| ())
-        }
-    } else {
-        std::fs::copy(from, to).map(|_| ())
-    }
 }
 
 /// The program to start for the agent CLI `name` and the prompt to give it (see [`prompt_arg`]).
@@ -1609,7 +1583,7 @@ fn agent_program(name: &str, prompt: &str, path_env: Option<&std::ffi::OsString>
 
 /// Which conversation a run's agent continues.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SessionArg<'a> {
+pub(crate) enum SessionArg<'a> {
     /// A new conversation.
     Fresh,
     /// The conversation with this id.
@@ -1814,7 +1788,7 @@ fn automation_path_env(lsp_path: Option<std::ffi::OsString>) -> Option<std::ffi:
     }
 }
 
-fn is_fish_shell() -> bool {
+pub(crate) fn is_fish_shell() -> bool {
     !cfg!(windows)
         && std::env::var_os("SHELL")
             .and_then(|s| s.into_string().ok())
@@ -1892,7 +1866,7 @@ fn powershell_legacy_arg(prompt: &str) -> String {
 }
 
 /// Writes a live run's prompt to `raw` (and, for PowerShell, its encoded twin beside it).
-fn write_prompt_files(raw: &Path, prompt: &str, powershell: bool) {
+pub(crate) fn write_prompt_files(raw: &Path, prompt: &str, powershell: bool) {
     let text = prompt_arg(prompt);
     let _ = paths::write_private(raw, text.as_bytes());
     if powershell {
@@ -1904,7 +1878,7 @@ fn write_prompt_files(raw: &Path, prompt: &str, powershell: bool) {
 /// arbitrary newlines, quotes, `$`, backticks, and Unicode across PowerShell, zsh/bash, and fish).
 /// PowerShell reads the encoded twin (`legacy_prompt_path`) unless it passes arguments to
 /// programs the standard way (pwsh 7.3+: `$PSNativeCommandArgumentPassing` Windows/Standard).
-fn prompt_shell_expr(path: &Path, powershell: bool, fish: bool) -> String {
+pub(crate) fn prompt_shell_expr(path: &Path, powershell: bool, fish: bool) -> String {
     let raw = path.to_string_lossy();
     if powershell {
         let ps = |s: &str| format!("'{}'", s.replace('\'', "''"));
@@ -1921,7 +1895,7 @@ fn prompt_shell_expr(path: &Path, powershell: bool, fish: bool) -> String {
 }
 
 /// Builds the interactive CLI command launched inside a live PTY terminal tab for `agent`.
-fn build_live_base_command(
+pub(crate) fn build_live_base_command(
     agent: AgentKind,
     preset_cmd: &str,
     prompt_expr: &str,

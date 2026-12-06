@@ -24,7 +24,7 @@ use windows::Win32::Foundation::HWND;
 use windows::core::{HSTRING, Interface, PWSTR};
 use wry::WebViewExtWindows;
 
-use crate::browser::{ConsoleLine, Dialog, DialogKind, Event, Sink};
+use crate::browser::{Dialog, DialogKind, Event, Sink};
 
 /// A page's web view: wry's, and WebView2's own objects for what wry does not do.
 pub struct View {
@@ -163,14 +163,8 @@ pub fn build_view(window: &impl raw_window_handle::HasWindowHandle, url: &str, b
                     returned(rest);
                 } else if body == "focus" {
                     s4.push(Event::Focused);
-                } else if let Some(json) = body.strip_prefix("console:") {
-                    let lines: Vec<(String, String, String)> = serde_json::from_str(json).unwrap_or_default();
-                    let lines: Vec<ConsoleLine> = lines.into_iter().map(|(level, text, src)| ConsoleLine { level, text, src }).collect();
-                    if !lines.is_empty() {
-                        s4.push(Event::Console(lines));
-                    }
-                } else if let Some(state) = body.strip_prefix("state:").and_then(crate::browser::page_state) {
-                    s4.push(Event::State(state));
+                } else {
+                    let _ = crate::browser::handle_common_ipc(&s4, body);
                 }
             })
             .with_permission_handler(|_| PermissionResponse::Default)

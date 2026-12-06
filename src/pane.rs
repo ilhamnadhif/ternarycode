@@ -129,6 +129,26 @@ impl Shown {
     }
 }
 
+/// Maximum number of per-turn git tree checkpoints retained per pane.
+pub const MAX_TURN_CHECKPOINTS: usize = 30;
+
+/// One lightweight per-turn working-tree checkpoint recorded via `tc_git::snapshot` without
+/// touching `HEAD`, branches, or the real `.git/index`.
+#[derive(Clone, Debug)]
+pub struct TurnCheckpoint {
+    pub id: u64,
+    pub turn: u32,
+    pub label: String,
+    pub agent: AgentKind,
+    pub before_tree: String,
+    pub after_tree: String,
+    pub head: Option<String>,
+    pub at: Instant,
+    pub files: usize,
+    pub additions: u32,
+    pub deletions: u32,
+}
+
 /// What a pane's signals said last, so a repeat (an unchanged progress, directory or server)
 /// does not ask for a frame of its own: it is drawn with the next output tick.
 #[derive(Default)]
@@ -329,6 +349,14 @@ pub struct Pane {
     /// A new agent run may start (no agent since the last snapshot).
     pub snapshot_armed: bool,
     pub snapshot_pending: bool,
+    /// Per-turn lightweight checkpoints recorded across agent turns in this pane.
+    pub checkpoints: Vec<TurnCheckpoint>,
+    /// Working-tree snapshot captured before the current agent turn started.
+    pub turn_before_tree: Option<String>,
+    /// True while a pre-turn snapshot task is in flight for this pane.
+    pub turn_before_pending: bool,
+    /// Monotonic per-pane turn counter for checkpoint numbering.
+    pub turn_seq: u32,
     /// A new size for the PTY, sent once the pane stops changing size (FR-T5).
     pub pending_resize: Option<(GridSize, u16, u16, Instant)>,
     /// Monotonic ns deadline right after `SIGWINCH` during which reader output repaints coalesce
@@ -440,6 +468,10 @@ impl Pane {
             done_stats: None,
             snapshot_armed: true,
             snapshot_pending: false,
+            checkpoints: Vec::new(),
+            turn_before_tree: None,
+            turn_before_pending: false,
+            turn_seq: 0,
             pending_resize: None,
             resize_hold_until_ns: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             pty_grid: None,

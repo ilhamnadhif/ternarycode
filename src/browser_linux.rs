@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tc_core::PaneId;
 
-use crate::browser::{ConsoleLine, Dialog, DialogKind, Event, Sink};
+use crate::browser::{Dialog, DialogKind, Event, Sink};
 
 /// Where a page is laid: pixels of the screen from the top left of the window's content (GTK's
 /// scale is a whole number; the window's, from the X server's DPI, need not be: the helper
@@ -518,17 +518,10 @@ fn ipc_return(body: &str) -> bool {
     true
 }
 
-/// A message the page posted (`window.ipc`): a script's answer, its console.
+/// A message the page posted (`window.ipc`): a script's answer, its console, element picker.
 fn ipc(sink: &Sink, body: &str) {
-    if ipc_return(body) {
-    } else if let Some(json) = body.strip_prefix("console:") {
-        let lines: Vec<(String, String, String)> = serde_json::from_str(json).unwrap_or_default();
-        let lines: Vec<ConsoleLine> = lines.into_iter().map(|(level, text, src)| ConsoleLine { level, text, src }).collect();
-        if !lines.is_empty() {
-            sink.push(Event::Console(lines));
-        }
-    } else if let Some(state) = body.strip_prefix("state:").and_then(crate::browser::page_state) {
-        sink.push(Event::State(state));
+    if !ipc_return(body) {
+        let _ = crate::browser::handle_common_ipc(sink, body);
     }
 }
 

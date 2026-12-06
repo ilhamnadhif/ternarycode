@@ -114,6 +114,14 @@ impl Web {
         }
     }
 
+    /// Web page listing Issues on GitHub or GitLab.
+    pub fn issues_url(&self) -> String {
+        match self.forge {
+            Forge::GitHub => format!("{}/issues", self.url()),
+            Forge::GitLab => format!("{}/-/issues", self.url()),
+        }
+    }
+
     /// Web page for GitHub Actions or GitLab CI/CD Pipelines.
     pub fn actions_url(&self) -> String {
         match self.forge {
@@ -496,6 +504,61 @@ pub struct RemotePr {
     pub checks: Checks,
 }
 
+/// An open issue listed from GitHub (`gh`) or GitLab (`glab`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteIssue {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub author: String,
+    pub labels: Vec<String>,
+    pub updated_at: String,
+}
+
+/// One discussion comment on an issue or pull/merge request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssueComment {
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+/// Full details of one issue (description + comments), for browsing and 1-click "Fix in worktree".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssueDetail {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub author: String,
+    pub labels: Vec<String>,
+    pub body: String,
+    pub comments: Vec<IssueComment>,
+}
+
+/// One inline code-review comment on a Pull Request (`path:line` + body).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrReviewComment {
+    pub author: String,
+    pub path: String,
+    pub line: Option<u32>,
+    pub body: String,
+    pub created_at: String,
+}
+
+/// Full details of one Pull Request / Merge Request (description, inline review comments, discussion).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrDetail {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub branch: String,
+    pub base: String,
+    pub author: String,
+    pub body: String,
+    pub comments: Vec<IssueComment>,
+    pub review_comments: Vec<PrReviewComment>,
+}
+
 /// The pull/merge request named by the last `…/pull/N` or `…/merge_requests/N` address in `text`.
 fn pr_from_url(text: &str, state: PrState) -> Option<Pr> {
     text.split_whitespace().rev().find_map(|raw| {
@@ -823,6 +886,365 @@ fn glab_obj_to_pr(obj: &JsonVal) -> Option<Pr> {
     Some(Pr { number, url, state, checks: classify_gitlab_pipeline(pipe) })
 }
 
+/// Lists open issues on GitHub (`gh issue list`) or GitLab (`glab issue list`).
+pub fn list_issues(
+    cli_bin: &Path,
+    root: &Path,
+    web: &Web,
+    limit: usize,
+    path: Option<&OsStr>,
+) -> Result<Vec<RemoteIssue>, GhError> {
+    let lim = limit.clamp(1, 30).to_string();
+    match web.forge {
+        Forge::GitHub => {
+            let mut cmd = gh(cli_bin, root, path);
+            cmd.args([
+                "issue",
+                "list",
+                "-R",
+                &web.gh_repo(),
+                "--state",
+                "open",
+                "--limit",
+                &lim,
+                "--json",
+                "number,title,url,author,labels,updatedAt",
+            ]);
+            match output_of(&mut cmd, None, Some(NETWORK_TIMEOUT)) {
+                Ok(out) => Ok(parse_gh_issues_json(&out)),
+                Err(out) => Err(gh_error(out)),
+            }
+        }
+        Forge::GitLab => {
+            let mut cmd = glab(cli_bin, root, web, path);
+            cmd.args(["issue", "list", "-R", &web.glab_repo(), "--per-page", &lim, "-F", "json"]);
+            match output_of(&mut cmd, None, Some(NETWORK_TIMEOUT)) {
+                Ok(out) => Ok(parse_glab_issues_json(&out)),
+                Err(out) => Err(glab_error(out)),
+            }
+        }
+    }
+}
+
+/// Fetches full details and comments for issue `number`.
+pub fn issue_detail(
+    cli_bin: &Path,
+    root: &Path,
+    web: &Web,
+    number: u64,
+    path: Option<&OsStr>,
+) -> Result<IssueDetail, GhError> {
+    let num = number.to_string();
+    match web.forge {
+        Forge::GitHub => {
+            let mut cmd = gh(cli_bin, root, path);
+            cmd.args([
+                "issue",
+                "view",
+                &num,
+                "-R",
+                &web.gh_repo(),
+                "--json",
+                "number,title,url,author,labels,body,comments",
+            ]);
+            match output_of(&mut cmd, None, Some(NETWORK_TIMEOUT)) {
+                Ok(out) => parse_gh_issue_detail_json(&out).ok_or_else(|| GhError::Failed("Could not parse issue details.".into())),
+                Err(out) => Err(gh_error(out)),
+            }
+        }
+        Forge::GitLab => {
+            let mut cmd = glab(cli_bin, root, web, path);
+            cmd.args(["issue", "view", &num, "-R", &web.glab_repo(), "-c", "-F", "json"]);
+            match output_of(&mut cmd, None, Some(NETWORK_TIMEOUT)) {
+                Ok(out) => parse_glab_issue_detail_json(&out).ok_or_else(|| GhError::Failed("Could not parse issue details.".into())),
+                Err(out) => Err(glab_error(out)),
+            }
+        }
+    }
+}
+
+/// Fetches full details, discussion comments, and inline review comments for PR/MR `number`.
+pub fn pr_detail(
+    cli_bin: &Path,
+    root: &Path,
+    web: &Web,
+    number: u64,
+    path: Option<&OsStr>,
+) -> Result<PrDetail, GhError> {
+    let num = number.to_string();
+    match web.forge {
+        Forge::GitHub => {
+            let mut cmd = gh(cli_bin, root, path);
+            cmd.args([
+                "pr",
+                "view",
+                &num,
+                "-R",
+                &web.gh_repo(),
+                "--json",
+                "number,title,url,headRefName,baseRefName,author,body,comments",
+            ]);
+            let pr_json = match output_of(&mut cmd, None, Some(NETWORK_TIMEOUT)) {
+                Ok(out) => out,
+                Err(out) => return Err(gh_error(out)),
+            };
+            // Fetch inline file/line review comments via REST API (best-effort so PR detail still works offline/restricted).
+            let inline_json = if is_safe_repo_slug(&web.repo) {
+                let mut api = gh(cli_bin, root, path);
+                if web.host != "github.com" {
+                    api.args(["api", "--hostname", &web.host]);
+                } else {
+                    api.arg("api");
+                }
+                api.arg(format!("repos/{}/pulls/{number}/comments?per_page=50", web.repo));
+                output_of(&mut api, None, Some(NETWORK_TIMEOUT)).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            parse_gh_pr_detail_json(&pr_json, &inline_json)
+                .ok_or_else(|| GhError::Failed("Could not parse pull request details.".into()))
+        }
+        Forge::GitLab => {
+            let mut cmd = glab(cli_bin, root, web, path);
+            cmd.args(["mr", "view", &num, "-R", &web.glab_repo(), "-c", "-F", "json"]);
+            match output_of(&mut cmd, None, Some(NETWORK_TIMEOUT)) {
+                Ok(out) => parse_glab_mr_detail_json(&out).ok_or_else(|| GhError::Failed("Could not parse merge request details.".into())),
+                Err(out) => Err(glab_error(out)),
+            }
+        }
+    }
+}
+
+fn is_safe_repo_slug(repo: &str) -> bool {
+    let parts: Vec<&str> = repo.split('/').collect();
+    parts.len() == 2
+        && parts.iter().all(|p| !p.is_empty() && *p != "." && *p != ".." && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+}
+
+/// Parses JSON array emitted by `gh issue list --json ...`.
+pub fn parse_gh_issues_json(json: &str) -> Vec<RemoteIssue> {
+    let Some(JsonVal::Arr(items)) = parse_json(json) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|obj| {
+            let number = obj.u64_field("number")?;
+            let title = obj.str_field("title").unwrap_or("").to_string();
+            let url = obj.str_field("url").unwrap_or("").to_string();
+            let author = obj
+                .field("author")
+                .and_then(|a| a.str_field("login").or_else(|| a.str_field("name")))
+                .unwrap_or("")
+                .to_string();
+            let labels = obj
+                .arr_field("labels")
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|l| l.str_field("name").or_else(|| l.as_str()).map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let updated_at = obj.str_field("updatedAt").unwrap_or("").to_string();
+            Some(RemoteIssue { number, title, url, author, labels, updated_at })
+        })
+        .collect()
+}
+
+/// Parses JSON array emitted by `glab issue list -F json`.
+pub fn parse_glab_issues_json(json: &str) -> Vec<RemoteIssue> {
+    let Some(JsonVal::Arr(items)) = parse_json(json) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|obj| {
+            let number = obj.u64_field("iid")?;
+            let title = obj.str_field("title").unwrap_or("").to_string();
+            let url = obj.str_field("web_url").unwrap_or("").to_string();
+            let author = obj
+                .field("author")
+                .and_then(|a| a.str_field("username").or_else(|| a.str_field("name")))
+                .unwrap_or("")
+                .to_string();
+            let labels = obj
+                .arr_field("labels")
+                .map(|arr| arr.iter().filter_map(|l| l.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let updated_at = obj.str_field("updated_at").unwrap_or("").to_string();
+            Some(RemoteIssue { number, title, url, author, labels, updated_at })
+        })
+        .collect()
+}
+
+/// Parses JSON object emitted by `gh issue view --json ...`.
+pub fn parse_gh_issue_detail_json(json: &str) -> Option<IssueDetail> {
+    let obj = parse_json(json)?;
+    let number = obj.u64_field("number")?;
+    let title = obj.str_field("title").unwrap_or("").to_string();
+    let url = obj.str_field("url").unwrap_or("").to_string();
+    let author = obj
+        .field("author")
+        .and_then(|a| a.str_field("login").or_else(|| a.str_field("name")))
+        .unwrap_or("")
+        .to_string();
+    let labels = obj
+        .arr_field("labels")
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|l| l.str_field("name").or_else(|| l.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let body = obj.str_field("body").unwrap_or("").to_string();
+    let comments = obj
+        .arr_field("comments")
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| {
+                    let body = c.str_field("body")?.trim().to_string();
+                    if body.is_empty() {
+                        return None;
+                    }
+                    let author = c
+                        .field("author")
+                        .and_then(|a| a.str_field("login").or_else(|| a.str_field("name")))
+                        .unwrap_or("")
+                        .to_string();
+                    let created_at = c.str_field("createdAt").unwrap_or("").to_string();
+                    Some(IssueComment { author, body, created_at })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(IssueDetail { number, title, url, author, labels, body, comments })
+}
+
+/// Parses JSON object emitted by `glab issue view -c -F json`.
+pub fn parse_glab_issue_detail_json(json: &str) -> Option<IssueDetail> {
+    let obj = parse_json(json)?;
+    let number = obj.u64_field("iid")?;
+    let title = obj.str_field("title").unwrap_or("").to_string();
+    let url = obj.str_field("web_url").unwrap_or("").to_string();
+    let author = obj
+        .field("author")
+        .and_then(|a| a.str_field("username").or_else(|| a.str_field("name")))
+        .unwrap_or("")
+        .to_string();
+    let labels = obj
+        .arr_field("labels")
+        .map(|arr| arr.iter().filter_map(|l| l.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let body = obj.str_field("description").unwrap_or("").to_string();
+    let comments = parse_glab_notes(&obj);
+    Some(IssueDetail { number, title, url, author, labels, body, comments })
+}
+
+/// Parses `gh pr view --json ...` plus optional `gh api repos/<o>/<r>/pulls/<n>/comments` JSON.
+pub fn parse_gh_pr_detail_json(pr_json: &str, inline_json: &str) -> Option<PrDetail> {
+    let obj = parse_json(pr_json)?;
+    let number = obj.u64_field("number")?;
+    let title = obj.str_field("title").unwrap_or("").to_string();
+    let url = obj.str_field("url").unwrap_or("").to_string();
+    let branch = obj.str_field("headRefName").unwrap_or("").to_string();
+    let base = obj.str_field("baseRefName").unwrap_or("").to_string();
+    let author = obj
+        .field("author")
+        .and_then(|a| a.str_field("login").or_else(|| a.str_field("name")))
+        .unwrap_or("")
+        .to_string();
+    let body = obj.str_field("body").unwrap_or("").to_string();
+    let comments = obj
+        .arr_field("comments")
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| {
+                    let body = c.str_field("body")?.trim().to_string();
+                    if body.is_empty() {
+                        return None;
+                    }
+                    let author = c
+                        .field("author")
+                        .and_then(|a| a.str_field("login").or_else(|| a.str_field("name")))
+                        .unwrap_or("")
+                        .to_string();
+                    let created_at = c.str_field("createdAt").unwrap_or("").to_string();
+                    Some(IssueComment { author, body, created_at })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let review_comments = match parse_json(inline_json) {
+        Some(JsonVal::Arr(arr)) => arr
+            .iter()
+            .filter_map(|c| {
+                let body = c.str_field("body")?.trim().to_string();
+                let path = c.str_field("path")?.to_string();
+                if body.is_empty() || path.is_empty() {
+                    return None;
+                }
+                let author = c
+                    .field("user")
+                    .and_then(|u| u.str_field("login"))
+                    .unwrap_or("")
+                    .to_string();
+                let line = c
+                    .u64_field("line")
+                    .or_else(|| c.u64_field("original_line"))
+                    .and_then(|n| u32::try_from(n).ok());
+                let created_at = c.str_field("created_at").unwrap_or("").to_string();
+                Some(PrReviewComment { author, path, line, body, created_at })
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    Some(PrDetail { number, title, url, branch, base, author, body, comments, review_comments })
+}
+
+/// Parses `glab mr view -c -F json`.
+pub fn parse_glab_mr_detail_json(json: &str) -> Option<PrDetail> {
+    let obj = parse_json(json)?;
+    let number = obj.u64_field("iid")?;
+    let title = obj.str_field("title").unwrap_or("").to_string();
+    let url = obj.str_field("web_url").unwrap_or("").to_string();
+    let branch = obj.str_field("source_branch").unwrap_or("").to_string();
+    let base = obj.str_field("target_branch").unwrap_or("").to_string();
+    let author = obj
+        .field("author")
+        .and_then(|a| a.str_field("username").or_else(|| a.str_field("name")))
+        .unwrap_or("")
+        .to_string();
+    let body = obj.str_field("description").unwrap_or("").to_string();
+    let comments = parse_glab_notes(&obj);
+    Some(PrDetail { number, title, url, branch, base, author, body, comments, review_comments: Vec::new() })
+}
+
+fn parse_glab_notes(obj: &JsonVal) -> Vec<IssueComment> {
+    obj.arr_field("Notes")
+        .or_else(|| obj.arr_field("notes"))
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|n| {
+                    if n.bool_field("system").unwrap_or(false) {
+                        return None;
+                    }
+                    let body = n.str_field("body")?.trim().to_string();
+                    if body.is_empty() {
+                        return None;
+                    }
+                    let author = n
+                        .field("author")
+                        .and_then(|a| a.str_field("username").or_else(|| a.str_field("name")))
+                        .unwrap_or("")
+                        .to_string();
+                    let created_at = n.str_field("created_at").unwrap_or("").to_string();
+                    Some(IssueComment { author, body, created_at })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 // ----- minimal dependency-free JSON reader (for `glab -F json`) ----------------------------
 
 #[derive(Debug)]
@@ -855,6 +1277,18 @@ impl JsonVal {
     fn u64_field(&self, key: &str) -> Option<u64> {
         match self.field(key)? {
             JsonVal::Num(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= (u64::MAX as f64) => Some(*n as u64),
+            _ => None,
+        }
+    }
+    fn arr_field(&self, key: &str) -> Option<&[JsonVal]> {
+        match self.field(key)? {
+            JsonVal::Arr(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonVal::Str(s) => Some(s.as_str()),
             _ => None,
         }
     }
@@ -1497,5 +1931,40 @@ mod tests {
     fn messages() {
         assert_eq!(split_message("Title\n\nBody one.\nBody two.\n"), ("Title".into(), "Body one.\nBody two.".into()));
         assert_eq!(split_message("  Only a title  "), ("Only a title".into(), String::new()));
+    }
+
+    #[test]
+    fn github_issues_and_pr_review_comments_parse_cleanly() {
+        let issues = parse_gh_issues_json(
+            r#"[{"number":42,"title":"Fix login crash","url":"https://github.com/acme/app/issues/42","author":{"login":"ada"},"labels":[{"name":"bug"},{"name":"p1"}],"updatedAt":"2026-12-01T10:00:00Z"}]"#,
+        );
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].number, 42);
+        assert_eq!(issues[0].author, "ada");
+        assert_eq!(issues[0].labels, vec!["bug", "p1"]);
+
+        let detail = parse_gh_issue_detail_json(
+            r#"{"number":42,"title":"Fix login crash","url":"https://github.com/acme/app/issues/42","author":{"login":"ada"},"labels":[{"name":"bug"}],"body":"Steps to reproduce","comments":[{"author":{"login":"bob"},"body":"Happens on empty token","createdAt":"2026-12-01T11:00:00Z"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(detail.body, "Steps to reproduce");
+        assert_eq!(detail.comments.len(), 1);
+        assert_eq!(detail.comments[0].author, "bob");
+
+        let pr_detail = parse_gh_pr_detail_json(
+            r#"{"number":19,"title":"Refactor auth","url":"https://github.com/acme/app/pull/19","headRefName":"feat/auth","baseRefName":"main","author":{"login":"ada"},"body":"Summary","comments":[{"author":{"login":"lead"},"body":"Please add tests","createdAt":"2026-12-02T09:00:00Z"}]}"#,
+            r#"[{"user":{"login":"reviewer"},"path":"src/auth.rs","line":88,"body":"Avoid unwrap() on missing header","created_at":"2026-12-02T09:05:00Z"}]"#,
+        )
+        .unwrap();
+        assert_eq!(pr_detail.number, 19);
+        assert_eq!(pr_detail.branch, "feat/auth");
+        assert_eq!(pr_detail.base, "main");
+        assert_eq!(pr_detail.comments.len(), 1);
+        assert_eq!(pr_detail.review_comments.len(), 1);
+        assert_eq!(pr_detail.review_comments[0].path, "src/auth.rs");
+        assert_eq!(pr_detail.review_comments[0].line, Some(88));
+        assert_eq!(pr_detail.review_comments[0].author, "reviewer");
+        assert!(is_safe_repo_slug("acme/app"));
+        assert!(!is_safe_repo_slug("../evil/app"));
     }
 }
