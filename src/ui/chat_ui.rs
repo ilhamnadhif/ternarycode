@@ -4455,7 +4455,10 @@ fn render_chat_items(
                 } else {
                     Stroke::new(1.0, p.border)
                 };
-                let show_retry = is_error && can_retry && i + 1 == items_len;
+                let show_retry = is_error
+                    && !chat.turn_state.is_busy()
+                    && (can_retry || chat.driver.is_none())
+                    && i + 1 == items_len;
                 let note_resp = egui::Frame::NONE
                     .fill(note_fill)
                     .corner_radius(CornerRadius::same(10))

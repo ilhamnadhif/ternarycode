@@ -196,11 +196,19 @@ pub fn user_path() -> OsString {
     }
     if let Some(home) = &home {
         for extra in [
+            home.join(".local/bin"),
+            home.join(".opencode/bin"),
+            home.join(".antigravity/bin"),
+            home.join(".claude/local/bin"),
             home.join(".cargo/bin"),
             home.join("go/bin"),
-            home.join(".local/bin"),
             home.join(".bun/bin"),
             home.join(".deno/bin"),
+            home.join(".volta/bin"),
+            home.join(".mise/shims"),
+            home.join(".local/share/mise/shims"),
+            home.join(".asdf/shims"),
+            home.join("bin"),
         ] {
             dirs.push(extra);
         }
@@ -209,7 +217,13 @@ pub fn user_path() -> OsString {
         // npm's global programs.
         dirs.extend(std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("npm")));
     } else {
-        for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/local/go/bin"] {
+        for extra in [
+            "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
+            "/usr/local/bin",
+            "/usr/local/sbin",
+            "/usr/local/go/bin",
+        ] {
             dirs.push(PathBuf::from(extra));
         }
         if let Some(home) = &home {

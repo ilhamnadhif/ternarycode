@@ -672,6 +672,7 @@ impl App {
                 .map(|(prog, _)| prog)
                 .unwrap_or_else(|| "agy".to_string());
             let base_env: Vec<(String, String)> = self.base_env.clone();
+            let lsp_path = self.lsp.path_env.clone();
             struct UsageScanTarget {
                 id: String,
                 agent: AgentKind,
@@ -707,12 +708,33 @@ impl App {
                 })
                 .collect();
             self.rt.spawn_blocking(move || {
+                // Ensure `agy usage --json` sees the user's login-shell PATH even when TernaryCode
+                // was launched from Finder/Dock before `lsp.path_env` settled.
+                let has_agy = scan_list.iter().any(|it| it.agent == AgentKind::Antigravity);
+                let agy_path: Option<String> = if has_agy {
+                    let caller = lsp_path
+                        .as_deref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .or_else(|| {
+                            Some(tc_lsp::servers::user_path().to_string_lossy().into_owned())
+                        });
+                    Some(tc_chat::merge_user_path(caller.as_deref()))
+                } else {
+                    None
+                };
                 // Deduplicate identical `(agent, canonical_root)` folders inside the background thread.
                 let mut cache: std::collections::HashMap<(AgentKind, std::path::PathBuf), tc_agent::sessions::ProfileUsageReport> =
                     std::collections::HashMap::new();
                 let mut results = Vec::with_capacity(scan_list.len());
                 for item in scan_list {
-                    let UsageScanTarget { id, agent, root, env: penv, unset: punset } = item;
+                    let UsageScanTarget { id, agent, root, mut env, unset: punset } = item;
+                    if agent == AgentKind::Antigravity
+                        && let Some(ref p) = agy_path
+                    {
+                        env.retain(|(k, _)| !k.eq_ignore_ascii_case("PATH"));
+                        env.push(("PATH".into(), p.clone()));
+                    }
+                    let penv = env;
                     let key = (agent, paths::canonical(&root));
                     let usage = cache
                         .entry(key)

@@ -1170,7 +1170,10 @@ pub fn test_profile_connection(
     let program = default_command(profile.agent);
     let found = match path_env {
         Some(p) => tc_lsp::servers::resolve(program, p).is_some(),
-        None => std::env::var_os("PATH").is_some_and(|p| tc_lsp::servers::resolve(program, &p).is_some()),
+        None => {
+            let full = tc_lsp::servers::user_path();
+            tc_lsp::servers::resolve(program, &full).is_some()
+        }
     };
     if !found {
         return Err(format!("CLI `{program}` not found on PATH"));

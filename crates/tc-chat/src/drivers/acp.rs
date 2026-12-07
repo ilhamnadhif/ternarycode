@@ -29,7 +29,7 @@ pub async fn run(
         args.insert(0, "acp".to_string());
     }
 
-    let mut proc = match NdjsonProcess::spawn(&cfg.program, &args, &cfg.cwd, &cfg.env, &cfg.unset_env)
+    let mut proc = match NdjsonProcess::spawn(&cfg.program, &args, &cfg.cwd, &cfg.env, &cfg.unset_env).await
     {
         Ok(p) => p,
         Err(err) => {

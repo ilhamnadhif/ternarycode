@@ -78,7 +78,7 @@ pub async fn run(
     }
     args.extend(cfg.extra_args.iter().cloned());
 
-    let mut proc = match NdjsonProcess::spawn(&cfg.program, &args, &cfg.cwd, &cfg.env, &cfg.unset_env)
+    let mut proc = match NdjsonProcess::spawn(&cfg.program, &args, &cfg.cwd, &cfg.env, &cfg.unset_env).await
     {
         Ok(p) => p,
         Err(err) => {

@@ -836,17 +836,41 @@ impl ChatSession {
                 self.scroll_to_bottom = true;
             }
             ChatEvent::Error(msg) => {
+                let duplicate_last = self.items.last().is_some_and(|it| {
+                    matches!(it, ChatItem::SystemNote { text, is_error: true, .. } if text.trim() == msg.trim())
+                });
                 self.last_error = Some(msg.clone());
-                self.push_system(msg, true);
+                if !duplicate_last {
+                    self.push_system(msg, true);
+                }
+                if self.turn_state == TurnState::Connecting {
+                    self.turn_state = TurnState::Idle;
+                }
+                self.scroll_to_bottom = true;
             }
             ChatEvent::Exited { code, stderr_tail } => {
                 self.driver = None;
                 self.driver_ready = false;
                 let was_busy = self.turn_state.is_busy() || self.turn_state == TurnState::Connecting;
                 self.turn_state = TurnState::Idle;
+                self.turn_started_at = None;
+                self.thinking_started_at = None;
+                self.tool_started_at.clear();
                 self.pending_approval = None;
                 self.pending_question = None;
                 self.interrupt_deadline = None;
+                self.handoff.clear();
+                let failed = code.is_some_and(|c| c != 0) || self.last_error.is_some();
+                for item in self.items.iter_mut().rev().take(12) {
+                    match item {
+                        ChatItem::Assistant { done, .. } => *done = true,
+                        ChatItem::Thinking { done, .. } => *done = true,
+                        ChatItem::ToolCall { status, .. } if *status == ToolStatus::Running => {
+                            *status = if failed { ToolStatus::Error } else { ToolStatus::Done };
+                        }
+                        _ => {}
+                    }
+                }
                 if was_busy && code.is_some_and(|c| c != 0) {
                     let detail = if stderr_tail.is_empty() {
                         format!("{} process exited (code {})", self.agent.label(), code.unwrap_or(-1))
@@ -940,6 +964,24 @@ impl App {
             .unwrap_or_else(|| (default_program(agent).to_string(), Vec::new()));
 
         let mut env: BTreeMap<String, String> = self.base_env.iter().cloned().collect();
+        if let Some(ref lsp_path) = self.lsp.path_env {
+            let lsp_str = lsp_path.to_string_lossy();
+            let merged = match env.get("PATH") {
+                Some(existing) if !existing.is_empty() => {
+                    let existing_dirs: Vec<PathBuf> = std::env::split_paths(existing).collect();
+                    let lsp_dirs: Vec<PathBuf> = std::env::split_paths(lsp_path).collect();
+                    // Keep app-bundle / custom non-system dirs, then login-shell PATH, then system dirs.
+                    let (custom, sys): (Vec<PathBuf>, Vec<PathBuf>) = existing_dirs
+                        .into_iter()
+                        .partition(|d| !matches!(d.to_str(), Some("/usr/bin" | "/bin" | "/usr/sbin" | "/sbin")));
+                    tc_lsp::servers::join_paths_once(&[custom, lsp_dirs, sys])
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| lsp_str.into_owned())
+                }
+                _ => lsp_str.into_owned(),
+            };
+            env.insert("PATH".into(), merged);
+        }
         if let Some(pr) = preset {
             for (k, v) in &pr.env {
                 env.insert(k.clone(), v.clone());
@@ -1584,6 +1626,7 @@ impl App {
         }
         chat.turn_state = TurnState::Running;
         chat.turn_started_at = Some(Instant::now());
+        chat.last_error = None;
         let cmd = ChatCommand::SendPrompt {
             text: wire_text,
             attachments,
@@ -1689,7 +1732,8 @@ impl App {
         chat.focus_composer = true;
     }
 
-    /// Re-sends the most recent user message (including its attachments) in this Chat pane.
+    /// Re-sends the most recent user message (including its attachments) in this Chat pane,
+    /// or reconnects the agent driver if a startup error occurred before any prompt was sent.
     pub(crate) fn chat_retry_last(&mut self, pane_id: PaneId) {
         let last_user = self.chats.get(&pane_id).and_then(|chat| {
             if chat.turn_state.is_busy() {
@@ -1701,6 +1745,20 @@ impl App {
             })
         });
         let Some((text, attachments)) = last_user else {
+            if let Some(chat) = self.chats.get_mut(&pane_id) {
+                if chat.turn_state.is_busy() {
+                    return;
+                }
+                chat.stop_driver();
+                chat.last_error = None;
+            }
+            if let Some(pane) = self.panes.get_mut(&pane_id)
+                && matches!(pane.tracker.status, Status::Failed(_) | Status::Running)
+            {
+                pane.tracker.status = Status::Idle;
+                pane.tracker.message = None;
+            }
+            self.ensure_chat_driver(pane_id);
             return;
         };
         if let Some(chat) = self.chats.get_mut(&pane_id) {
@@ -2301,12 +2359,24 @@ impl App {
                     .find(|pr| pr.agent == AgentKind::Antigravity && pr.enabled)
                     .map(|pr| pr.id.clone())
             });
-        let env: Vec<(String, String)> = cfg.env.into_iter().collect();
+        let mut env: Vec<(String, String)> = cfg.env.into_iter().collect();
         let unset = cfg.unset_env;
         let program = cfg.program;
+        let lsp_path = self.lsp.path_env.clone();
         let tx = self.app_tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn_blocking(move || {
+            let caller_path = lsp_path
+                .as_deref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| {
+                    env.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                        .map(|(_, v)| v.clone())
+                });
+            let merged_path = tc_chat::merge_user_path(caller_path.as_deref());
+            env.retain(|(k, _)| !k.eq_ignore_ascii_case("PATH"));
+            env.push(("PATH".into(), merged_path));
             let result = tc_agent::sessions::fetch_agy_usage_live(&program, &env, &unset);
             let _ = tx.send(AppMsg::Chat(ChatMsg::UsageLoaded {
                 pane: pane_id,
@@ -2773,6 +2843,10 @@ impl App {
                     return;
                 }
                 let is_turn_done = matches!(event, ChatEvent::TurnCompleted { .. });
+                let is_exited = matches!(event, ChatEvent::Exited { .. });
+                let is_error = matches!(event, ChatEvent::Error(_));
+                let is_ready = matches!(event, ChatEvent::Ready { .. });
+                let was_busy = chat.turn_state.is_busy() || chat.turn_state == TurnState::Connecting;
                 let turn_err = match &event {
                     ChatEvent::TurnCompleted { error, .. } => error.clone(),
                     _ => None,
@@ -2806,6 +2880,7 @@ impl App {
                     None
                 };
                 let new_turn_state = chat.turn_state;
+                let last_error_after = chat.last_error.clone();
                 let waiting_msg = approval_title.or_else(|| {
                     chat.pending_question
                         .as_ref()
@@ -2879,6 +2954,30 @@ impl App {
                                 want_turn_checkpoint = Some((pane, p.project, agent, cp_label, before));
                             }
                             p.tracker.message = turn_err;
+                        }
+                        TurnState::Idle if is_exited || (is_error && was_busy) => {
+                            if matches!(p.tracker.status, Status::Running | Status::NeedsInput)
+                                || last_error_after.is_some()
+                            {
+                                p.tracker.status = if last_error_after.is_some() {
+                                    Status::Failed(1)
+                                } else {
+                                    Status::Idle
+                                };
+                                p.tracker.since = Instant::now();
+                                p.tracker.unseen = last_error_after.is_some();
+                                p.tracker.message = last_error_after;
+                            }
+                        }
+                        TurnState::Idle if is_ready && matches!(p.tracker.status, Status::Failed(_) | Status::Running) => {
+                            p.tracker.status = Status::Idle;
+                            p.tracker.since = Instant::now();
+                            p.tracker.message = None;
+                        }
+                        TurnState::Idle if matches!(p.tracker.status, Status::Running | Status::NeedsInput) => {
+                            p.tracker.status = Status::Idle;
+                            p.tracker.since = Instant::now();
+                            p.tracker.message = None;
                         }
                         _ => {}
                     }
@@ -3284,5 +3383,49 @@ mod handoff_merge_tests {
         assert!(matches!(&merged[3], ChatItem::Assistant { text, metrics: None, .. } if text == "BETA"));
         // Never wipe existing items if hydration returns empty
         assert_eq!(merge_hydrated_items(&existing, Vec::new()).len(), 2);
+    }
+
+    #[test]
+    fn driver_error_and_exit_clears_running_state_and_deduplicates_banners() {
+        let mut chat = ChatSession::new(AgentKind::Antigravity, None, None);
+        chat.turn_state = TurnState::Running;
+        chat.turn_started_at = Some(Instant::now());
+        chat.items.push(ChatItem::ToolCall {
+            id: 1,
+            call_id: "c1".into(),
+            kind: tc_chat::ToolKind::Bash,
+            title: "Bash".into(),
+            target: "cargo test".into(),
+            input_preview: None,
+            output: String::new(),
+            diff: None,
+            status: ToolStatus::Running,
+            lines_added: 0,
+            lines_removed: 0,
+            duration_ms: None,
+        });
+
+        chat.apply_event(ChatEvent::Error("Could not start `agy acp`: No such file or directory".into()));
+        // Identical consecutive error is deduplicated
+        chat.apply_event(ChatEvent::Error("Could not start `agy acp`: No such file or directory".into()));
+        assert_eq!(
+            chat.items
+                .iter()
+                .filter(|it| matches!(it, ChatItem::SystemNote { is_error: true, .. }))
+                .count(),
+            1
+        );
+
+        chat.apply_event(ChatEvent::Exited {
+            code: None,
+            stderr_tail: "No such file or directory".into(),
+        });
+        assert_eq!(chat.turn_state, TurnState::Idle);
+        assert!(chat.turn_started_at.is_none());
+        assert!(chat.driver.is_none());
+        assert!(matches!(
+            &chat.items[0],
+            ChatItem::ToolCall { status: ToolStatus::Error, .. }
+        ));
     }
 }

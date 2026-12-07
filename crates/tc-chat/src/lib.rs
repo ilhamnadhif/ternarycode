@@ -30,7 +30,7 @@ pub use model::{
 pub use transcript::{
     extract_session_settings, hydrate_session, list_opencode_sessions, parse_tui_screen_settings,
 };
-pub use transport::split_command_line;
+pub use transport::{merge_user_path, seed_user_path, split_command_line};
 
 #[cfg(all(test, unix))]
 mod integration_tests {
@@ -373,6 +373,85 @@ for line in sys.stdin:
                 current_effort,
                 modes.len(),
                 current_mode,
+            );
+            assert!(!models.is_empty(), "{agent:?} returned empty models");
+        }
+    }
+
+    /// Real-CLI live handshake smoke test simulating a macOS Finder / Dock `.app` launch whose
+    /// `env["PATH"]` is strictly `/usr/bin:/bin:/usr/sbin:/sbin` (missing `~/.local/bin` and
+    /// `/opt/homebrew/bin`). Run via `cargo test -p tc-chat live_installed_clis_with_stripped_finder_path -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_installed_clis_with_stripped_finder_path_complete_handshake() {
+        let cwd = std::env::current_dir().unwrap();
+        for (agent, prog) in [
+            (AgentKind::Antigravity, "agy"),
+            (AgentKind::Claude, "claude"),
+            (AgentKind::Codex, "codex"),
+            (AgentKind::OpenCode, "opencode"),
+        ] {
+            let mut env = BTreeMap::new();
+            // Simulate macOS Finder / launchd minimal PATH!
+            env.insert("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into());
+            let events: Arc<Mutex<Vec<ChatEvent>>> = Arc::new(Mutex::new(Vec::new()));
+            let ev_c = Arc::clone(&events);
+            let handle = spawn_driver(
+                &tokio::runtime::Handle::current(),
+                ChatAgentConfig {
+                    agent,
+                    program: prog.into(),
+                    extra_args: vec![],
+                    cwd: cwd.clone(),
+                    env,
+                    unset_env: vec![],
+                    resume_session_id: None,
+                    model: None,
+                    effort: None,
+                    mode: None,
+                },
+                move |e| ev_c.lock().unwrap().push(e),
+            );
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            let ready = loop {
+                if let Some(ev) = events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|e| matches!(e, ChatEvent::Ready { .. }))
+                    .cloned()
+                {
+                    break Some(ev);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break None;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            handle.shutdown();
+            let Some(ChatEvent::Ready {
+                models,
+                current_model,
+                efforts,
+                modes,
+                capabilities,
+                ..
+            }) = ready
+            else {
+                panic!(
+                    "Stripped Finder PATH handshake failed for {:?} ({prog}); events: {:?}",
+                    agent,
+                    events.lock().unwrap()
+                );
+            };
+            eprintln!(
+                "[STRIPPED PATH OK] {:?} ({}) -> models={} cur_model={:?} efforts={} modes={}",
+                agent,
+                capabilities.protocol_label,
+                models.len(),
+                current_model,
+                efforts.len(),
+                modes.len(),
             );
             assert!(!models.is_empty(), "{agent:?} returned empty models");
         }

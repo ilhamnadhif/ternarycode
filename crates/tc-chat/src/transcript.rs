@@ -66,15 +66,13 @@ pub fn hydrate_session(
 
 /// Lists recent OpenCode sessions matching `cwd` (via `opencode session list --format json`).
 pub fn list_opencode_sessions(cwd: &Path, limit: usize) -> Vec<tc_agent::sessions::Session> {
-    let mut cmd = std::process::Command::new("opencode");
-    cmd.args(["session", "list", "--format", "json", "--max-count", "40"])
-        .stdin(std::process::Stdio::null())
+    let mut cmd = crate::transport::std_command(
+        "opencode",
+        &["session", "list", "--format", "json", "--max-count", "40"],
+        None,
+    );
+    cmd.stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
     let Ok(out) = cmd.output() else {
         return Vec::new();
     };
@@ -145,15 +143,9 @@ fn hydrate_opencode(session_id: &str) -> Vec<ChatItem> {
     if !tc_agent::sessions::valid_session_id(session_id) {
         return Vec::new();
     }
-    let mut cmd = std::process::Command::new("opencode");
-    cmd.args(["export", session_id])
-        .stdin(std::process::Stdio::null())
+    let mut cmd = crate::transport::std_command("opencode", &["export", session_id], None);
+    cmd.stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
     let Ok(out) = cmd.output() else {
         return Vec::new();
     };
@@ -1103,15 +1095,9 @@ pub fn extract_session_settings(
             }
         }
         AgentKind::OpenCode if tc_agent::sessions::valid_session_id(session_id) => {
-            let mut cmd = std::process::Command::new("opencode");
-            cmd.args(["export", session_id])
-                .stdin(std::process::Stdio::null())
+            let mut cmd = crate::transport::std_command("opencode", &["export", session_id], None);
+            cmd.stdin(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000);
-            }
             if let Ok(res) = cmd.output()
                 && res.status.success()
             {

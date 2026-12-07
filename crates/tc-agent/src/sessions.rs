@@ -2568,9 +2568,42 @@ pub fn fetch_agy_usage_live(
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    let mut cmd = Command::new(program);
-    cmd.args(["usage", "--json"])
-        .stdin(Stdio::null())
+    let caller_path = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.as_str());
+    let merged_path = agy_augmented_path(caller_path);
+    let resolved = resolve_agy_executable(program, &merged_path);
+
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let is_batch = resolved
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+        let mut c = if is_batch {
+            let mut batch = Command::new("cmd.exe");
+            batch.arg("/C").arg(&resolved).args(["usage", "--json"]);
+            batch
+        } else {
+            let mut direct = Command::new(&resolved);
+            direct.args(["usage", "--json"]);
+            direct
+        };
+        c.creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut direct = Command::new(&resolved);
+        direct.args(["usage", "--json"]);
+        direct
+    };
+
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for k in unset_env {
@@ -2579,11 +2612,8 @@ pub fn fetch_agy_usage_live(
     for (k, v) in env {
         cmd.env(k, v);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+    if !merged_path.is_empty() {
+        cmd.env("PATH", &merged_path);
     }
 
     let mut child = cmd
@@ -2641,6 +2671,99 @@ pub fn fetch_agy_usage_live(
         return Err(msg.trim().to_string());
     }
     Err("Antigravity CLI returned unexpected usage format".into())
+}
+
+fn agy_augmented_path(caller_path: Option<&str>) -> String {
+    use std::ffi::OsStr;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(raw) = caller_path {
+        dirs.extend(std::env::split_paths(OsStr::new(raw)));
+    }
+    if let Some(proc_path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&proc_path));
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from)
+        .filter(|h| !h.as_os_str().is_empty() && h.is_absolute());
+    if let Some(home) = &home {
+        for rel in [
+            ".local/bin",
+            ".antigravity/bin",
+            ".cargo/bin",
+            ".bun/bin",
+            ".npm-global/bin",
+            "bin",
+        ] {
+            dirs.push(home.join(rel));
+        }
+    }
+    if cfg!(windows) {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            dirs.push(PathBuf::from(appdata).join("npm"));
+        }
+    } else {
+        for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+            dirs.push(PathBuf::from(extra));
+        }
+    }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    dirs.retain(|d| {
+        if d.as_os_str().is_empty() {
+            return false;
+        }
+        let s = d.to_string_lossy();
+        let key = if cfg!(windows) {
+            s.trim_end_matches(['\\', '/']).to_ascii_lowercase()
+        } else {
+            s.trim_end_matches('/').to_string()
+        };
+        seen.insert(key)
+    });
+    std::env::join_paths(dirs)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| caller_path.unwrap_or_default().to_string())
+}
+
+fn resolve_agy_executable(program: &str, path_env: &str) -> PathBuf {
+    let p = Path::new(program);
+    if p.is_absolute() || program.contains('/') || program.contains('\\') {
+        return p.to_path_buf();
+    }
+    #[cfg(windows)]
+    let exts: Vec<String> = std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into())
+        .split(';')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    for dir in std::env::split_paths(std::ffi::OsStr::new(path_env)) {
+        #[cfg(windows)]
+        {
+            let direct = dir.join(program);
+            if direct.is_file() {
+                return direct;
+            }
+            for ext in &exts {
+                let candidate = dir.join(format!("{program}{ext}"));
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let candidate = dir.join(program);
+            if std::fs::metadata(&candidate)
+                .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+                .unwrap_or(false)
+            {
+                return candidate;
+            }
+        }
+    }
+    p.to_path_buf()
 }
 
 /// Aggregates real token usage reported in recent session files (last 24 hours) under `root` for
