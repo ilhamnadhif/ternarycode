@@ -32,7 +32,7 @@ pub use transcript::{
 };
 pub use transport::split_command_line;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod integration_tests {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
@@ -43,7 +43,6 @@ mod integration_tests {
 
     use super::*;
 
-    #[cfg(unix)]
     fn write_mock_script(dir: &std::path::Path, name: &str, body: &str) -> String {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
@@ -54,7 +53,6 @@ mod integration_tests {
         path.to_string_lossy().to_string()
     }
 
-    #[cfg(unix)]
     async fn wait_for<F: Fn(&[ChatEvent]) -> bool>(events: &Arc<Mutex<Vec<ChatEvent>>>, pred: F) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
@@ -70,7 +68,6 @@ mod integration_tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn claude_driver_streams_approvals_and_results() {
         let dir = tempfile::tempdir().unwrap();
@@ -147,7 +144,6 @@ for line in sys.stdin:
         handle.shutdown();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn codex_driver_lists_models_starts_thread_and_approves() {
         let dir = tempfile::tempdir().unwrap();
@@ -219,7 +215,6 @@ for line in sys.stdin:
         handle.shutdown();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn acp_driver_handles_agy_and_opencode_config_options_and_permissions() {
         let dir = tempfile::tempdir().unwrap();
@@ -302,7 +297,6 @@ for line in sys.stdin:
     /// Real-CLI live handshake smoke test (run manually via `cargo test -p tc-chat -- --ignored --nocapture`).
     /// Verifies `Ready` + live model/effort/mode discovery against actual installed `claude`, `codex`,
     /// `agy`, and `opencode` binaries without invoking any billable LLM prompt.
-    #[cfg(unix)]
     #[tokio::test]
     #[ignore]
     async fn live_installed_clis_complete_handshake_cleanly() {
