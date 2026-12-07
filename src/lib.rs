@@ -6,6 +6,7 @@ pub mod ade;
 pub mod agent_prompt;
 pub mod app;
 pub mod automations;
+pub mod backdrop;
 pub mod browser;
 pub mod browser_agent;
 #[cfg(target_os = "macos")]

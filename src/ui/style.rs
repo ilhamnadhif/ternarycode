@@ -4,13 +4,15 @@
 //! Every screen draws with these tokens: [`Palette`] for colors (light and dark), [`medium`],
 //! [`semibold`] and [`icon_font`] for type. The accent is the blue of the app icon.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Margin, Shadow, Stroke, Theme,
     ThemePreference, Ui, vec2,
 };
 
 use tc_term::fonts;
-use tc_core::model::ThemeMode;
+use tc_core::model::{AccentColor, BackdropMode, Settings, ThemeMode, UiTheme, parse_hex_rgb};
 
 /// Colors of one theme.
 ///
@@ -167,6 +169,11 @@ const DARK: Palette = Palette {
 };
 
 impl Palette {
+    /// Whether this palette is a dark theme (independent of translucent chrome alpha).
+    pub fn is_dark(&self) -> bool {
+        self.text.r() > 0x80
+    }
+
     /// Barely visible fill for hovered list rows.
     pub fn faint_row(&self) -> Color32 {
         self.hover
@@ -188,13 +195,481 @@ impl Palette {
     }
 }
 
+/// Active theme customization packed into a single lock-free `AtomicU64` so every `style::pal(ui)`
+/// call resolves the user's chosen UI theme, accent, and backdrop opacity in ~1 ns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemeConfig {
+    pub ui_theme: UiTheme,
+    pub accent: AccentColor,
+    pub custom_accent: Option<[u8; 3]>,
+    pub backdrop: BackdropMode,
+    /// Quantized `0..=255` representation of `backdrop_opacity` (`0.55..=0.98`).
+    pub opacity_u8: u8,
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self {
+            ui_theme: UiTheme::Default,
+            accent: AccentColor::Cobalt,
+            custom_accent: None,
+            backdrop: BackdropMode::Solid,
+            opacity_u8: 209, // ~0.82
+        }
+    }
+}
+
+impl ThemeConfig {
+    pub fn from_settings(s: &Settings) -> Self {
+        let opacity = if s.backdrop_opacity.is_finite() {
+            s.backdrop_opacity.clamp(0.55, 0.98)
+        } else {
+            0.82
+        };
+        Self {
+            ui_theme: s.ui_theme,
+            accent: s.accent,
+            custom_accent: s.custom_accent.as_deref().and_then(parse_hex_rgb),
+            backdrop: s.backdrop,
+            opacity_u8: (opacity * 255.0).round() as u8,
+        }
+    }
+
+    pub fn opacity(self) -> f32 {
+        (f32::from(self.opacity_u8) / 255.0).clamp(0.55, 0.98)
+    }
+
+    /// Alpha for the outer chrome (`sidebar`, `top_bar`, `status_bar`, `CentralPanel` base).
+    pub fn chrome_alpha(self) -> f32 {
+        if self.backdrop == BackdropMode::Solid {
+            1.0
+        } else {
+            (self.opacity() * 0.78).clamp(0.28, 0.92)
+        }
+    }
+
+    /// Alpha for sheets (`canvas` / terminal / editor) drawn over `chrome`, calibrated so the
+    /// combined alpha `sheet_a + chrome_a * (1 - sheet_a)` equals the user's target `opacity`.
+    pub fn sheet_alpha(self) -> f32 {
+        if self.backdrop == BackdropMode::Solid {
+            1.0
+        } else {
+            let eff = self.opacity();
+            let c = self.chrome_alpha();
+            ((eff - c) / (1.0 - c).max(0.05)).clamp(0.20, 0.96)
+        }
+    }
+
+    fn pack(self) -> u64 {
+        let t = match self.ui_theme {
+            UiTheme::Default => 0u64,
+            UiTheme::Obsidian => 1,
+            UiTheme::TokyoNight => 2,
+            UiTheme::Catppuccin => 3,
+            UiTheme::Nord => 4,
+            UiTheme::RosePine => 5,
+        };
+        let a = match self.accent {
+            AccentColor::Cobalt => 0u64,
+            AccentColor::Emerald => 1,
+            AccentColor::Violet => 2,
+            AccentColor::Amber => 3,
+            AccentColor::Rose => 4,
+            AccentColor::Graphite => 5,
+        };
+        let b = match self.backdrop {
+            BackdropMode::Solid => 0u64,
+            BackdropMode::Glass => 1,
+            BackdropMode::Image => 2,
+        };
+        let (has_c, rgb) = match self.custom_accent {
+            Some([r, g, b]) => (1u64, ((r as u64) << 16) | ((g as u64) << 8) | (b as u64)),
+            None => (0u64, 0u64),
+        };
+        t | (a << 4) | (b << 8) | ((self.opacity_u8 as u64) << 10) | (has_c << 18) | (rgb << 19)
+    }
+
+    fn unpack(v: u64) -> Self {
+        let ui_theme = match v & 0xf {
+            1 => UiTheme::Obsidian,
+            2 => UiTheme::TokyoNight,
+            3 => UiTheme::Catppuccin,
+            4 => UiTheme::Nord,
+            5 => UiTheme::RosePine,
+            _ => UiTheme::Default,
+        };
+        let accent = match (v >> 4) & 0xf {
+            1 => AccentColor::Emerald,
+            2 => AccentColor::Violet,
+            3 => AccentColor::Amber,
+            4 => AccentColor::Rose,
+            5 => AccentColor::Graphite,
+            _ => AccentColor::Cobalt,
+        };
+        let backdrop = match (v >> 8) & 0x3 {
+            1 => BackdropMode::Glass,
+            2 => BackdropMode::Image,
+            _ => BackdropMode::Solid,
+        };
+        let opacity_u8 = ((v >> 10) & 0xff) as u8;
+        let custom_accent = if ((v >> 18) & 1) != 0 {
+            let rgb = v >> 19;
+            Some([((rgb >> 16) & 0xff) as u8, ((rgb >> 8) & 0xff) as u8, (rgb & 0xff) as u8])
+        } else {
+            None
+        };
+        Self {
+            ui_theme,
+            accent,
+            custom_accent,
+            backdrop,
+            opacity_u8: if opacity_u8 == 0 { 209 } else { opacity_u8 },
+        }
+    }
+}
+
+static ACTIVE_THEME: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the active theme configuration.
+pub fn theme_config() -> ThemeConfig {
+    let raw = ACTIVE_THEME.load(Ordering::Relaxed);
+    if raw == 0 {
+        ThemeConfig::default()
+    } else {
+        ThemeConfig::unpack(raw)
+    }
+}
+
+/// Updates the active theme configuration (called on startup and whenever Appearance settings change).
+pub fn set_theme_config(cfg: ThemeConfig) {
+    ACTIVE_THEME.store(cfg.pack(), Ordering::Relaxed);
+}
+
+/// Applies all appearance settings (theme mode, UI preset, accent, backdrop opacity) to egui.
+pub fn sync_settings(ctx: &egui::Context, settings: &Settings) {
+    set_theme_config(ThemeConfig::from_settings(settings));
+    apply(ctx, settings.theme);
+}
+
+/// Whether the window surfaces are currently translucent (`Glass` or `Image` backdrop).
+pub fn is_translucent() -> bool {
+    theme_config().backdrop != BackdropMode::Solid
+}
+
+/// Effective sheet alpha for terminals/editors (`1.0` when Solid).
+pub fn sheet_alpha() -> f32 {
+    theme_config().sheet_alpha()
+}
+
+/// Returns `c` tinted with `alpha` (`0.0..=1.0`, premultiplied for egui).
+pub fn with_alpha(c: Color32, alpha: f32) -> Color32 {
+    let a = alpha.clamp(0.0, 1.0);
+    if a >= 0.999 {
+        return c;
+    }
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    rgba(r, g, b, (a * 255.0).round() as u8)
+}
+
+/// Builds the opaque base palette for a `(UiTheme, dark)` pair (without translucency).
+pub fn base_palette_for(ui_theme: UiTheme, dark: bool) -> Palette {
+    let mut p = if dark { DARK } else { LIGHT };
+    match (ui_theme, dark) {
+        (UiTheme::Default, _) => {}
+        (UiTheme::Obsidian, true) => {
+            p.chrome = Color32::from_rgb(0x07, 0x07, 0x09);
+            p.canvas = Color32::from_rgb(0x0e, 0x0e, 0x11);
+            p.surface = Color32::from_rgb(0x17, 0x17, 0x1b);
+            p.overlay = Color32::from_rgb(0x13, 0x13, 0x17);
+            p.menu = Color32::from_rgb(0x1c, 0x1c, 0x21);
+            p.inset = Color32::from_rgb(0x0a, 0x0a, 0x0d);
+            p.text = Color32::from_rgb(0xf2, 0xf2, 0xf5);
+        }
+        (UiTheme::Obsidian, false) => {
+            p.chrome = Color32::from_rgb(0xe2, 0xe4, 0xe8);
+            p.canvas = Color32::from_rgb(0xef, 0xf1, 0xf4);
+            p.surface = Color32::from_rgb(0xf8, 0xf9, 0xfb);
+            p.overlay = Color32::from_rgb(0xf5, 0xf6, 0xf9);
+            p.menu = Color32::from_rgb(0xf8, 0xf9, 0xfb);
+            p.inset = Color32::from_rgb(0xe6, 0xe8, 0xed);
+            p.text = Color32::from_rgb(0x18, 0x1a, 0x1f);
+        }
+        (UiTheme::TokyoNight, true) => {
+            p.chrome = Color32::from_rgb(0x13, 0x14, 0x1c);
+            p.canvas = Color32::from_rgb(0x1a, 0x1b, 0x26);
+            p.surface = Color32::from_rgb(0x24, 0x28, 0x3b);
+            p.overlay = Color32::from_rgb(0x1e, 0x20, 0x2f);
+            p.menu = Color32::from_rgb(0x26, 0x2a, 0x3f);
+            p.inset = Color32::from_rgb(0x15, 0x16, 0x20);
+            p.text = Color32::from_rgb(0xd5, 0xdc, 0xf8);
+            p.text_muted = Color32::from_rgb(0x9a, 0xa5, 0xce);
+            p.text_faint = Color32::from_rgb(0x6e, 0x76, 0x99);
+            p.text_ghost = Color32::from_rgb(0x4b, 0x52, 0x70);
+            p.folder = Color32::from_rgb(0x7c, 0x8a, 0xb8);
+        }
+        (UiTheme::TokyoNight, false) => {
+            p.chrome = Color32::from_rgb(0xd9, 0xdc, 0xe6);
+            p.canvas = Color32::from_rgb(0xe6, 0xe7, 0xed);
+            p.surface = Color32::from_rgb(0xf1, 0xf2, 0xf6);
+            p.overlay = Color32::from_rgb(0xee, 0xef, 0xf4);
+            p.menu = Color32::from_rgb(0xf4, 0xf5, 0xf8);
+            p.inset = Color32::from_rgb(0xdd, 0xdf, 0xe9);
+            p.text = Color32::from_rgb(0x22, 0x28, 0x42);
+            p.text_muted = Color32::from_rgb(0x4f, 0x56, 0x72);
+            p.text_faint = Color32::from_rgb(0x6e, 0x75, 0x8f);
+            p.folder = Color32::from_rgb(0x5a, 0x67, 0x8c);
+        }
+        (UiTheme::Catppuccin, true) => {
+            p.chrome = Color32::from_rgb(0x16, 0x16, 0x22);
+            p.canvas = Color32::from_rgb(0x1e, 0x1e, 0x2e);
+            p.surface = Color32::from_rgb(0x29, 0x2a, 0x3d);
+            p.overlay = Color32::from_rgb(0x23, 0x24, 0x36);
+            p.menu = Color32::from_rgb(0x2c, 0x2d, 0x42);
+            p.inset = Color32::from_rgb(0x18, 0x18, 0x25);
+            p.text = Color32::from_rgb(0xd8, 0xdf, 0xf8);
+            p.text_muted = Color32::from_rgb(0xa6, 0xad, 0xc8);
+            p.text_faint = Color32::from_rgb(0x78, 0x7f, 0x99);
+            p.text_ghost = Color32::from_rgb(0x52, 0x56, 0x6e);
+            p.folder = Color32::from_rgb(0x8d, 0x97, 0xb8);
+        }
+        (UiTheme::Catppuccin, false) => {
+            p.chrome = Color32::from_rgb(0xe1, 0xe4, 0xec);
+            p.canvas = Color32::from_rgb(0xef, 0xf1, 0xf5);
+            p.surface = Color32::from_rgb(0xf7, 0xf8, 0xfb);
+            p.overlay = Color32::from_rgb(0xf4, 0xf5, 0xf9);
+            p.menu = Color32::from_rgb(0xf8, 0xf9, 0xfc);
+            p.inset = Color32::from_rgb(0xe5, 0xe8, 0xf0);
+            p.text = Color32::from_rgb(0x2b, 0x2e, 0x45);
+            p.text_muted = Color32::from_rgb(0x57, 0x5b, 0x73);
+            p.text_faint = Color32::from_rgb(0x75, 0x79, 0x90);
+            p.folder = Color32::from_rgb(0x63, 0x6c, 0x87);
+        }
+        (UiTheme::Nord, true) => {
+            p.chrome = Color32::from_rgb(0x24, 0x29, 0x33);
+            p.canvas = Color32::from_rgb(0x2e, 0x34, 0x40);
+            p.surface = Color32::from_rgb(0x3b, 0x42, 0x52);
+            p.overlay = Color32::from_rgb(0x32, 0x39, 0x47);
+            p.menu = Color32::from_rgb(0x3d, 0x45, 0x56);
+            p.inset = Color32::from_rgb(0x27, 0x2d, 0x38);
+            p.text = Color32::from_rgb(0xec, 0xef, 0xf4);
+            p.text_muted = Color32::from_rgb(0xb8, 0xc2, 0xd4);
+            p.text_faint = Color32::from_rgb(0x88, 0x94, 0xa8);
+            p.text_ghost = Color32::from_rgb(0x60, 0x6b, 0x7e);
+            p.folder = Color32::from_rgb(0x8c, 0xa0, 0xba);
+        }
+        (UiTheme::Nord, false) => {
+            p.chrome = Color32::from_rgb(0xdd, 0xe2, 0xec);
+            p.canvas = Color32::from_rgb(0xec, 0xef, 0xf4);
+            p.surface = Color32::from_rgb(0xf6, 0xf8, 0xfb);
+            p.overlay = Color32::from_rgb(0xf2, 0xf4, 0xf8);
+            p.menu = Color32::from_rgb(0xf6, 0xf8, 0xfb);
+            p.inset = Color32::from_rgb(0xe2, 0xe7, 0xf0);
+            p.text = Color32::from_rgb(0x22, 0x27, 0x33);
+            p.text_muted = Color32::from_rgb(0x4c, 0x56, 0x6a);
+            p.text_faint = Color32::from_rgb(0x6d, 0x77, 0x8b);
+            p.folder = Color32::from_rgb(0x5b, 0x6e, 0x87);
+        }
+        (UiTheme::RosePine, true) => {
+            p.chrome = Color32::from_rgb(0x13, 0x11, 0x1c);
+            p.canvas = Color32::from_rgb(0x19, 0x17, 0x24);
+            p.surface = Color32::from_rgb(0x26, 0x23, 0x3a);
+            p.overlay = Color32::from_rgb(0x1f, 0x1d, 0x2e);
+            p.menu = Color32::from_rgb(0x29, 0x26, 0x3f);
+            p.inset = Color32::from_rgb(0x16, 0x14, 0x20);
+            p.text = Color32::from_rgb(0xe8, 0xe6, 0xf7);
+            p.text_muted = Color32::from_rgb(0xa8, 0xa3, 0xc2);
+            p.text_faint = Color32::from_rgb(0x7c, 0x77, 0x94);
+            p.text_ghost = Color32::from_rgb(0x56, 0x52, 0x6e);
+            p.folder = Color32::from_rgb(0x9a, 0x8f, 0xb0);
+        }
+        (UiTheme::RosePine, false) => {
+            p.chrome = Color32::from_rgb(0xeb, 0xe3, 0xda);
+            p.canvas = Color32::from_rgb(0xfa, 0xf4, 0xed);
+            p.surface = Color32::from_rgb(0xff, 0xfa, 0xf3);
+            p.overlay = Color32::from_rgb(0xfc, 0xf7, 0xf0);
+            p.menu = Color32::from_rgb(0xff, 0xfa, 0xf3);
+            p.inset = Color32::from_rgb(0xf0, 0xe9, 0xe0);
+            p.text = Color32::from_rgb(0x36, 0x32, 0x52);
+            p.text_muted = Color32::from_rgb(0x63, 0x5e, 0x7d);
+            p.text_faint = Color32::from_rgb(0x83, 0x7e, 0x99);
+            p.folder = Color32::from_rgb(0x7e, 0x72, 0x8f);
+        }
+    }
+    p
+}
+
+/// Swatch colour for an [`AccentColor`] preset.
+pub fn accent_swatch(accent: AccentColor, dark: bool) -> Color32 {
+    match (accent, dark) {
+        (AccentColor::Cobalt, true) => Color32::from_rgb(0x2e, 0x6b, 0xe6),
+        (AccentColor::Cobalt, false) => Color32::from_rgb(0x1d, 0x5c, 0xbd),
+        (AccentColor::Emerald, true) => Color32::from_rgb(0x1e, 0x8e, 0x62),
+        (AccentColor::Emerald, false) => Color32::from_rgb(0x15, 0x75, 0x4f),
+        (AccentColor::Violet, true) => Color32::from_rgb(0x74, 0x56, 0xe0),
+        (AccentColor::Violet, false) => Color32::from_rgb(0x60, 0x42, 0xc7),
+        (AccentColor::Amber, true) => Color32::from_rgb(0xc9, 0x7b, 0x18),
+        (AccentColor::Amber, false) => Color32::from_rgb(0xa8, 0x62, 0x0b),
+        (AccentColor::Rose, true) => Color32::from_rgb(0xcc, 0x49, 0x6b),
+        (AccentColor::Rose, false) => Color32::from_rgb(0xb5, 0x33, 0x56),
+        (AccentColor::Graphite, true) => Color32::from_rgb(0x5a, 0x5e, 0x6b),
+        (AccentColor::Graphite, false) => Color32::from_rgb(0x3e, 0x42, 0x4d),
+    }
+}
+
+fn shift_rgb(r: u8, g: u8, b: u8, delta: f32) -> Color32 {
+    let mix = |c: u8| {
+        if delta >= 0.0 {
+            (c as f32 + (255.0 - c as f32) * delta).round().clamp(0.0, 255.0) as u8
+        } else {
+            (c as f32 * (1.0 + delta)).round().clamp(0.0, 255.0) as u8
+        }
+    };
+    Color32::from_rgb(mix(r), mix(g), mix(b))
+}
+
+fn rel_luminance(c: Color32) -> f32 {
+    let lin = |ch: u8| {
+        let s = f32::from(ch) / 255.0;
+        if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+fn apply_accent(p: &mut Palette, dark: bool, accent: AccentColor, custom: Option<[u8; 3]>) {
+    if let Some([r, g, b]) = custom {
+        let base = Color32::from_rgb(r, g, b);
+        let lum = rel_luminance(base);
+        p.accent = base;
+        p.accent_hover = shift_rgb(r, g, b, if dark { 0.12 } else { -0.12 });
+        p.on_accent = if lum > 0.36 {
+            Color32::from_rgb(0x14, 0x15, 0x18)
+        } else {
+            Color32::WHITE
+        };
+        p.accent_tint = rgba(r, g, b, if dark { 42 } else { 30 });
+        p.accent_text = if dark {
+            if lum < 0.28 { shift_rgb(r, g, b, 0.42) } else { base }
+        } else if lum > 0.24 {
+            shift_rgb(r, g, b, -0.32)
+        } else {
+            base
+        };
+        p.ring = rgba(p.accent_text.r(), p.accent_text.g(), p.accent_text.b(), 115);
+        return;
+    }
+    let (acc, hover, txt) = match (accent, dark) {
+        (AccentColor::Cobalt, true) => (
+            Color32::from_rgb(0x2e, 0x6b, 0xe6),
+            Color32::from_rgb(0x3a, 0x78, 0xf0),
+            Color32::from_rgb(0x85, 0xaf, 0xff),
+        ),
+        (AccentColor::Cobalt, false) => (
+            Color32::from_rgb(0x1d, 0x5c, 0xbd),
+            Color32::from_rgb(0x18, 0x4f, 0xa6),
+            Color32::from_rgb(0x18, 0x4f, 0xa8),
+        ),
+        (AccentColor::Emerald, true) => (
+            Color32::from_rgb(0x1e, 0x8e, 0x62),
+            Color32::from_rgb(0x26, 0xa0, 0x70),
+            Color32::from_rgb(0x5c, 0xd6, 0xa3),
+        ),
+        (AccentColor::Emerald, false) => (
+            Color32::from_rgb(0x15, 0x75, 0x4f),
+            Color32::from_rgb(0x11, 0x63, 0x42),
+            Color32::from_rgb(0x10, 0x63, 0x42),
+        ),
+        (AccentColor::Violet, true) => (
+            Color32::from_rgb(0x74, 0x56, 0xe0),
+            Color32::from_rgb(0x83, 0x66, 0xeb),
+            Color32::from_rgb(0xb4, 0x9e, 0xff),
+        ),
+        (AccentColor::Violet, false) => (
+            Color32::from_rgb(0x60, 0x42, 0xc7),
+            Color32::from_rgb(0x51, 0x35, 0xb0),
+            Color32::from_rgb(0x50, 0x34, 0xb0),
+        ),
+        (AccentColor::Amber, true) => (
+            Color32::from_rgb(0xc9, 0x7b, 0x18),
+            Color32::from_rgb(0xda, 0x89, 0x22),
+            Color32::from_rgb(0xf2, 0xb3, 0x55),
+        ),
+        (AccentColor::Amber, false) => (
+            Color32::from_rgb(0xa8, 0x62, 0x0b),
+            Color32::from_rgb(0x91, 0x53, 0x06),
+            Color32::from_rgb(0x8c, 0x50, 0x06),
+        ),
+        (AccentColor::Rose, true) => (
+            Color32::from_rgb(0xcc, 0x49, 0x6b),
+            Color32::from_rgb(0xdb, 0x58, 0x7a),
+            Color32::from_rgb(0xf5, 0x8e, 0xa8),
+        ),
+        (AccentColor::Rose, false) => (
+            Color32::from_rgb(0xb5, 0x33, 0x56),
+            Color32::from_rgb(0x9e, 0x28, 0x48),
+            Color32::from_rgb(0x9c, 0x26, 0x46),
+        ),
+        (AccentColor::Graphite, true) => (
+            Color32::from_rgb(0x5a, 0x5e, 0x6b),
+            Color32::from_rgb(0x69, 0x6e, 0x7d),
+            Color32::from_rgb(0xc8, 0xcc, 0xd6),
+        ),
+        (AccentColor::Graphite, false) => (
+            Color32::from_rgb(0x3e, 0x42, 0x4d),
+            Color32::from_rgb(0x2f, 0x33, 0x3d),
+            Color32::from_rgb(0x2c, 0x30, 0x3a),
+        ),
+    };
+    p.accent = acc;
+    p.accent_hover = hover;
+    p.on_accent = if dark { Color32::WHITE } else { Color32::from_rgb(0xfa, 0xf9, 0xf5) };
+    p.accent_tint = rgba(acc.r(), acc.g(), acc.b(), if dark { 41 } else { 30 });
+    p.accent_text = txt;
+    p.ring = rgba(txt.r(), txt.g(), txt.b(), 115);
+}
+
+/// Opaque palette for `dark` with the active UI theme & accent (for solid surfaces, window backing,
+/// and contrast calculations).
+pub fn opaque_palette(dark: bool) -> Palette {
+    let cfg = theme_config();
+    preview_palette(cfg.ui_theme, cfg.accent, cfg.custom_accent, dark)
+}
+
+/// Opaque palette for any explicit `(ui_theme, accent, custom_accent, dark)` combination (used for
+/// live Settings swatch previews).
+pub fn preview_palette(ui_theme: UiTheme, accent: AccentColor, custom: Option<[u8; 3]>, dark: bool) -> Palette {
+    let mut p = base_palette_for(ui_theme, dark);
+    apply_accent(&mut p, dark, accent, custom);
+    p
+}
+
 /// Names in the file tree: a little softer than body text, so changed files stand out.
 pub fn tree_text(p: &Palette) -> Color32 {
     soft(p.text, 0.84)
 }
 
 pub fn palette(dark: bool) -> Palette {
-    if dark { DARK } else { LIGHT }
+    let cfg = theme_config();
+    let mut p = preview_palette(cfg.ui_theme, cfg.accent, cfg.custom_accent, dark);
+    if cfg.backdrop != BackdropMode::Solid {
+        let chrome_a = cfg.chrome_alpha();
+        let sheet_a = cfg.sheet_alpha();
+        let eff = cfg.opacity();
+        let surface_a = (eff + 0.08).clamp(0.64, 0.96);
+        let inset_a = (eff * 0.86).clamp(0.50, 0.94);
+        p.chrome = with_alpha(p.chrome, chrome_a);
+        p.canvas = with_alpha(p.canvas, sheet_a);
+        p.surface = with_alpha(p.surface, surface_a);
+        p.inset = with_alpha(p.inset, inset_a);
+        // Slightly crisper borders over glass/wallpaper so panes keep clear structure.
+        if dark {
+            p.border = white(28);
+            p.border_strong = white(48);
+        } else {
+            p.border = rgba(0x1f, 0x20, 0x24, 34);
+            p.border_strong = rgba(0x1f, 0x20, 0x24, 54);
+        }
+    }
+    p
 }
 
 /// The palette of the theme `ui` is drawn with.
@@ -450,7 +925,7 @@ mod tests {
 
     #[test]
     fn warm_paper_light_theme_avoids_pure_white_glare_and_matches_terminal() {
-        let light = palette(false);
+        let light = preview_palette(UiTheme::Default, AccentColor::Cobalt, None, false);
         assert_ne!(light.canvas, Color32::WHITE, "canvas must use soft warm paper, not glaring #FFFFFF");
         assert_ne!(light.surface, Color32::WHITE, "surface must use soft off-white, not glaring #FFFFFF");
         assert_ne!(light.chrome, Color32::WHITE);
@@ -466,5 +941,36 @@ mod tests {
         };
         let ratio = (lum(light.canvas) + 0.05) / (lum(light.text) + 0.05);
         assert!(ratio >= 10.0, "expected >= 10:1 contrast on warm paper light canvas, got {ratio:.2}");
+    }
+
+    #[test]
+    fn all_ui_theme_presets_keep_high_contrast_and_calibrated_glass_alpha() {
+        let lum = |c: Color32| {
+            let lin = |ch: u8| {
+                let s = ch as f64 / 255.0;
+                if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        };
+        for theme in UiTheme::ALL {
+            for dark in [true, false] {
+                let p = preview_palette(theme, AccentColor::Cobalt, None, dark);
+                assert_eq!(p.is_dark(), dark, "is_dark mismatch for {theme:?} dark={dark}");
+                let (hi, lo) = if dark { (lum(p.text), lum(p.canvas)) } else { (lum(p.canvas), lum(p.text)) };
+                let ratio = (hi + 0.05) / (lo + 0.05);
+                assert!(ratio >= 7.5, "contrast too low ({ratio:.2}) for {theme:?} dark={dark}");
+            }
+        }
+        // Check ThemeConfig pack/unpack roundtrip and effective combined sheet+chrome alpha.
+        let cfg = ThemeConfig {
+            ui_theme: UiTheme::TokyoNight,
+            accent: AccentColor::Rose,
+            custom_accent: Some([0x89, 0xb4, 0xfa]),
+            backdrop: BackdropMode::Glass,
+            opacity_u8: 191, // ~0.75
+        };
+        assert_eq!(ThemeConfig::unpack(cfg.pack()), cfg);
+        let eff = cfg.sheet_alpha() + cfg.chrome_alpha() * (1.0 - cfg.sheet_alpha());
+        assert!((eff - cfg.opacity()).abs() < 0.02, "expected combined alpha ~{}, got {eff}", cfg.opacity());
     }
 }

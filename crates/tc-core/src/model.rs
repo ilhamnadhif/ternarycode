@@ -249,6 +249,10 @@ pub struct Workspace {
     pub next_id: u64,
     /// The sidebar's groups folded away ("active", "idle").
     pub sidebar_folded: Vec<String>,
+    /// Whether the user explicitly reordered projects with Move Up/Down (otherwise projects stay
+    /// sorted alphabetically by name on load and whenever a project is added or renamed).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub custom_order: bool,
 }
 
 /// Which projects the Grid shows.
@@ -456,6 +460,143 @@ pub enum ThemeMode {
     Dark,
 }
 
+/// Curated UI surface palette preset (pairs cleanly with Dark or Light mode).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiTheme {
+    /// Default Slate (dark) / Warm Paper (light).
+    #[default]
+    Default,
+    /// Deeper true-black / OLED dark & crisp cool-stone light.
+    Obsidian,
+    /// Deep indigo night & misty daylight.
+    TokyoNight,
+    /// Warm pastel Mocha (dark) & Latte (light).
+    Catppuccin,
+    /// Arctic cool blue-slate & snow frost.
+    Nord,
+    /// Muted dusk rose-slate & warm dawn.
+    RosePine,
+}
+
+impl UiTheme {
+    pub const ALL: [UiTheme; 6] = [
+        UiTheme::Default,
+        UiTheme::Obsidian,
+        UiTheme::TokyoNight,
+        UiTheme::Catppuccin,
+        UiTheme::Nord,
+        UiTheme::RosePine,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UiTheme::Default => "Default",
+            UiTheme::Obsidian => "Obsidian",
+            UiTheme::TokyoNight => "Tokyo Night",
+            UiTheme::Catppuccin => "Catppuccin",
+            UiTheme::Nord => "Nord",
+            UiTheme::RosePine => "Rose Pine",
+        }
+    }
+
+    /// Matching built-in terminal colour scheme name for dark or light mode.
+    pub fn terminal_scheme(self, dark: bool) -> &'static str {
+        match (self, dark) {
+            (UiTheme::Default | UiTheme::Obsidian, true) => "TernaryCode Dark",
+            (UiTheme::Default | UiTheme::Obsidian, false) => "TernaryCode Light",
+            (UiTheme::TokyoNight, true) => "Tokyo Night",
+            (UiTheme::TokyoNight, false) => "Tokyo Night Light",
+            (UiTheme::Catppuccin, true) => "Catppuccin Mocha",
+            (UiTheme::Catppuccin, false) => "Catppuccin Latte",
+            (UiTheme::Nord, true) => "Nord",
+            (UiTheme::Nord, false) => "Nord Light",
+            (UiTheme::RosePine, true) => "Rose Pine",
+            (UiTheme::RosePine, false) => "Rose Pine Dawn",
+        }
+    }
+}
+
+/// Curated UI accent colour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentColor {
+    #[default]
+    Cobalt,
+    Emerald,
+    Violet,
+    Amber,
+    Rose,
+    Graphite,
+}
+
+impl AccentColor {
+    pub const ALL: [AccentColor; 6] = [
+        AccentColor::Cobalt,
+        AccentColor::Emerald,
+        AccentColor::Violet,
+        AccentColor::Amber,
+        AccentColor::Rose,
+        AccentColor::Graphite,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AccentColor::Cobalt => "Cobalt",
+            AccentColor::Emerald => "Emerald",
+            AccentColor::Violet => "Violet",
+            AccentColor::Amber => "Amber",
+            AccentColor::Rose => "Rose",
+            AccentColor::Graphite => "Graphite",
+        }
+    }
+}
+
+/// Window backdrop mode: opaque solid, native OS translucent glass, or custom wallpaper image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackdropMode {
+    #[default]
+    Solid,
+    /// Native OS window transparency + hardware blur (macOS Vibrancy, Windows 11 Acrylic/Mica, Linux compositor).
+    Glass,
+    /// User-chosen local image painted behind translucent surfaces (identical on every OS).
+    Image,
+}
+
+/// Native glass material / blur strength when `BackdropMode::Glass` is active.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlassStyle {
+    /// Soft frosted desktop blur (macOS UnderWindowBackground / Windows 11 Mica).
+    #[default]
+    Frosted,
+    /// Rich HUD / Acrylic translucent glass (macOS HUDWindow / Windows 11 Acrylic).
+    Acrylic,
+    /// Clean transparent tint without extra OS material frosting.
+    Clear,
+}
+
+/// Parses `#RRGGBB` or `RRGGBB` into `[r, g, b]`.
+pub fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
+    let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+fn default_backdrop_opacity() -> f32 {
+    0.82
+}
+
+fn default_backdrop_blur() -> f32 {
+    12.0
+}
+
 /// The revision of the UI defaults a settings file was written with (see [`Settings::migrate`]).
 pub const UI_REV: u32 = 4;
 
@@ -498,6 +639,30 @@ impl Default for Notifications {
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeMode,
+    /// Curated UI surface palette preset (Slate/Warm Paper, Obsidian, Tokyo Night, Catppuccin, Nord, Rose Pine).
+    #[serde(default)]
+    pub ui_theme: UiTheme,
+    /// Curated accent colour (ignored when `custom_accent` is a valid `#RRGGBB`).
+    #[serde(default)]
+    pub accent: AccentColor,
+    /// Optional custom accent hex override (`#RRGGBB`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_accent: Option<String>,
+    /// Window backdrop mode: Solid, native Glass vibrancy, or Custom Image wallpaper.
+    #[serde(default)]
+    pub backdrop: BackdropMode,
+    /// Native glass material style when `backdrop == BackdropMode::Glass`.
+    #[serde(default)]
+    pub glass_style: GlassStyle,
+    /// Surface opacity (`0.55..=0.98`) when `backdrop != BackdropMode::Solid`.
+    #[serde(default = "default_backdrop_opacity")]
+    pub backdrop_opacity: f32,
+    /// Pre-blur radius in pixels (`0.0..=36.0`) for `BackdropMode::Image`.
+    #[serde(default = "default_backdrop_blur")]
+    pub backdrop_blur: f32,
+    /// Local path to the custom wallpaper image when `backdrop == BackdropMode::Image`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backdrop_image: Option<String>,
     pub scheme_dark: String,
     pub scheme_light: String,
     pub font_name: String,
@@ -804,6 +969,14 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Dark,
+            ui_theme: UiTheme::Default,
+            accent: AccentColor::Cobalt,
+            custom_accent: None,
+            backdrop: BackdropMode::Solid,
+            glass_style: GlassStyle::Frosted,
+            backdrop_opacity: default_backdrop_opacity(),
+            backdrop_blur: default_backdrop_blur(),
+            backdrop_image: None,
             scheme_dark: String::new(),
             scheme_light: String::new(),
             font_name: String::new(),
@@ -877,6 +1050,18 @@ impl Settings {
         self.files_height = fix(self.files_height, 0.0, 4000.0, d.files_height);
         self.files_width = fix(self.files_width, 120.0, 680.0, d.files_width);
         self.drawer_size = fix(self.drawer_size, 0.18, 0.70, d.drawer_size);
+        self.backdrop_opacity = fix(self.backdrop_opacity, 0.55, 0.98, d.backdrop_opacity);
+        self.backdrop_blur = fix(self.backdrop_blur, 0.0, 36.0, d.backdrop_blur);
+        if let Some(hex) = &self.custom_accent {
+            if let Some([r, g, b]) = parse_hex_rgb(hex) {
+                self.custom_accent = Some(format!("#{r:02x}{g:02x}{b:02x}"));
+            } else {
+                self.custom_accent = None;
+            }
+        }
+        if self.backdrop_image.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            self.backdrop_image = None;
+        }
         self.scrollback = self.scrollback.clamp(100, 1_000_000);
         self.scrollback_budget_mb = self.scrollback_budget_mb.clamp(16, 16_384);
         self.long_command_secs = self.long_command_secs.clamp(1, 86_400);
@@ -1205,6 +1390,26 @@ mod tests {
         let mut fresh = Settings::default();
         assert_eq!(fresh.theme, ThemeMode::Dark);
         assert!(!fresh.migrate());
+    }
+
+    #[test]
+    fn appearance_settings_sanitize_bounds_and_custom_hex() {
+        let mut s = Settings {
+            backdrop_opacity: 0.1,
+            backdrop_blur: 999.0,
+            custom_accent: Some("  #A1B2C3 ".into()),
+            backdrop_image: Some("   ".into()),
+            ..Settings::default()
+        };
+        assert!(s.sanitize());
+        assert!((s.backdrop_opacity - 0.55).abs() < 1e-5);
+        assert!((s.backdrop_blur - 36.0).abs() < 1e-5);
+        assert_eq!(s.custom_accent.as_deref(), Some("#a1b2c3"));
+        assert!(s.backdrop_image.is_none());
+
+        s.custom_accent = Some("not-a-hex".into());
+        assert!(s.sanitize());
+        assert!(s.custom_accent.is_none());
     }
 
     #[test]

@@ -447,7 +447,8 @@ impl App {
         let style = self.term_style(ui);
         let scheme = style.scheme;
         self.cell = Some(style.cell);
-        let strip_bg = if on_terminal { scheme.background } else { p.canvas };
+        let term_bg = style::with_alpha(scheme.background, style::sheet_alpha());
+        let strip_bg = if on_terminal { term_bg } else { p.canvas };
         // The unified stage is one sheet: terminal tabs + open file/tool tabs at the top, content below.
         paint_sheet_fill(ui.painter(), stage, strip_bg, &p, SheetLook::Plain);
         #[cfg(debug_assertions)]
@@ -642,7 +643,7 @@ impl App {
             let split_x = (panes_area.left() + panes_area.width() * ratio).round();
             let term_area = Rect::from_min_max(panes_area.min, pos2(split_x - 0.5, panes_area.bottom()));
             let doc_area = Rect::from_min_max(pos2(split_x + 0.5, panes_area.top()), panes_area.max);
-            if scheme.background != p.canvas {
+            if !style::is_translucent() && scheme.background != p.canvas {
                 ui.painter().rect_filled(term_area, CornerRadius::ZERO, scheme.background);
             }
             self.render_terminal_panes(ui, pid, term_area, active_tab, true, browser_beside, &tab_rects, strip_shown);
@@ -1060,6 +1061,7 @@ impl App {
             option_as_meta: self.settings.option_as_meta,
             copy_on_select: self.settings.copy_on_select,
             cursor_blink: self.settings.cursor_blink,
+            bg_alpha: style::sheet_alpha(),
         };
         self.term_style_memo.set(Some((key, style)));
         style
@@ -2657,7 +2659,7 @@ pub fn paint_sheet(painter: &egui::Painter, rect: Rect, p: &style::Palette, look
 
 /// Paints a sheet with its own fill (a terminal's background).
 pub fn paint_sheet_fill(painter: &egui::Painter, rect: Rect, fill: egui::Color32, p: &style::Palette, look: SheetLook) {
-    let dark = p.chrome.r() < 0x80;
+    let dark = p.is_dark();
     let radius = CornerRadius::same(style::RADIUS_LG);
     if look == SheetLook::Waiting {
         let glow = egui::epaint::Shadow { offset: [0, 8], blur: 30, spread: 0, color: style::soft(p.warn, 0.10) };

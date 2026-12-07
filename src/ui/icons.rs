@@ -19,7 +19,7 @@ enum FileVisual {
 }
 
 fn is_dark(p: &Palette) -> bool {
-    p.chrome.r() < 0x80
+    p.is_dark()
 }
 
 /// Picks a calm, desaturated color tuned for Obsidian Dark vs Warm Paper Light backgrounds.

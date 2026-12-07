@@ -9,7 +9,7 @@ use std::sync::Arc;
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Galley, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use tc_agent::integrate::InstallRecord;
 use tc_core::agent::{AgentKind, Preset};
-use tc_core::model::{CursorShape, Integration, ThemeMode};
+use tc_core::model::{AccentColor, BackdropMode, CursorShape, GlassStyle, Integration, ThemeMode, UiTheme, parse_hex_rgb};
 use tc_core::status::Status;
 
 use super::{icons, kit, style};
@@ -74,7 +74,28 @@ const NAV: [Option<(SettingsPage, &str, &str)>; 13] = [
 fn page_rows(page: SettingsPage) -> &'static [&'static str] {
     match page {
         SettingsPage::General => &["Command line", "Data folder", "Worktrees", "Where new worktrees go", "Branch names start with", "When a branch is merged"],
-        SettingsPage::Appearance => &["Theme", "Terminal colours", "Dark theme", "Light theme", "Terminal text", "Font", "Size", "Cursor", "Blinking cursor", "Sidebar", "Text size", "Width"],
+        SettingsPage::Appearance => &[
+            "Theme",
+            "Surface palette",
+            "Accent colour",
+            "Window backdrop",
+            "Backdrop",
+            "Glass style",
+            "Surface opacity",
+            "Background image",
+            "Image blur",
+            "Terminal colours",
+            "Dark theme",
+            "Light theme",
+            "Terminal text",
+            "Font",
+            "Size",
+            "Cursor",
+            "Blinking cursor",
+            "Sidebar",
+            "Text size",
+            "Width",
+        ],
         SettingsPage::Terminal => {
             if cfg!(target_os = "macos") {
                 &["Scrollback per pane", "Scrollback memory for all panes", "Option key as Meta", "Copy on select", "Programs may copy to the clipboard", "Shell integration"]
@@ -650,8 +671,18 @@ impl App {
         if let Some(before) = before
             && self.settings != before
         {
-            if self.settings.theme != before.theme {
-                style::apply(ui.ctx(), self.settings.theme);
+            if self.settings.theme != before.theme
+                || self.settings.ui_theme != before.ui_theme
+                || self.settings.accent != before.accent
+                || self.settings.custom_accent != before.custom_accent
+                || self.settings.backdrop != before.backdrop
+                || self.settings.glass_style != before.glass_style
+                || (self.settings.backdrop_opacity - before.backdrop_opacity).abs() > 0.001
+                || (self.settings.backdrop_blur - before.backdrop_blur).abs() > 0.1
+                || self.settings.backdrop_image != before.backdrop_image
+            {
+                style::sync_settings(ui.ctx(), &self.settings);
+                self.sync_backdrop(ui.ctx());
             }
             if self.settings.font_name != before.font_name {
                 crate::app::apply_fonts(ui.ctx(), &self.settings);
@@ -778,13 +809,28 @@ impl App {
     // -----------------------------------------------------------------------------------------
 
     fn appearance_page(&mut self, ui: &mut Ui, search: &str) {
-        let labels = [(t("Theme"), "")];
+        let dark_now = ui.visuals().dark_mode;
+        let custom_rgb = self.settings.custom_accent.as_deref().and_then(parse_hex_rgb);
+
+        let labels = [
+            (t("Theme"), ""),
+            (t("Surface palette"), t("Colours for the sidebar, editor and panels.")),
+            (t("Accent colour"), t("Buttons, active indicators and selection highlights.")),
+        ];
         section(ui, search, Some(t("Theme")), None, &labels, |c| {
             c.block(&[(t("Theme"), "")], egui::Margin::same(16), |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 20.0;
                     for (mode, name) in [(ThemeMode::System, t("System")), (ThemeMode::Light, t("Light")), (ThemeMode::Dark, t("Dark"))] {
-                        let r = theme_card(ui, mode, name, self.settings.theme == mode);
+                        let r = theme_card(
+                            ui,
+                            mode,
+                            name,
+                            self.settings.theme == mode,
+                            self.settings.ui_theme,
+                            self.settings.accent,
+                            custom_rgb,
+                        );
                         #[cfg(debug_assertions)]
                         crate::devtest::record(format!("theme:{mode:?}"), r.rect);
                         if r.clicked() {
@@ -793,6 +839,209 @@ impl App {
                     }
                 });
             });
+
+            c.block(&[labels[1]], egui::Margin::same(16), |ui| {
+                let p = style::pal(ui);
+                let g = galley(ui, t("Surface palette"), FontId::proportional(style::BODY), p.text, None, 18.0);
+                let (lr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+                ui.painter().galley(lr.min, g, p.text);
+                ui.add_space(10.0);
+                let avail = ui.available_width();
+                let gap = 10.0;
+                let tile_w = if avail >= 520.0 {
+                    ((avail - gap * 5.0) / 6.0).floor().clamp(84.0, 108.0)
+                } else {
+                    94.0
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(gap, 12.0);
+                    for preset in UiTheme::ALL {
+                        let r = ui_theme_tile(
+                            ui,
+                            preset,
+                            tile_w,
+                            self.settings.ui_theme == preset,
+                            self.settings.accent,
+                            custom_rgb,
+                            dark_now,
+                        );
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record(format!("ui-theme:{preset:?}"), r.rect);
+                        if r.clicked() {
+                            self.settings.ui_theme = preset;
+                            self.settings.scheme_dark = preset.terminal_scheme(true).to_string();
+                            self.settings.scheme_light = preset.terminal_scheme(false).to_string();
+                        }
+                    }
+                });
+            });
+
+            c.row(labels[2].0, labels[2].1, |ui| {
+                let p = style::pal(ui);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for acc in AccentColor::ALL {
+                    let on = custom_rgb.is_none() && self.settings.accent == acc;
+                    let r = accent_dot(ui, style::accent_swatch(acc, dark_now), on, acc.label());
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record(format!("accent:{acc:?}"), r.rect);
+                    if r.clicked() {
+                        self.settings.accent = acc;
+                        self.settings.custom_accent = None;
+                        ui.data_mut(|d| d.remove::<String>(egui::Id::new("custom-accent-draft")));
+                    }
+                }
+                ui.add_space(4.0);
+                let draft_id = egui::Id::new("custom-accent-draft");
+                let mut draft = ui.data(|d| d.get_temp::<String>(draft_id)).unwrap_or_else(|| {
+                    self.settings.custom_accent.clone().unwrap_or_default()
+                });
+                let r = mono_field(ui, egui::Id::new("custom-accent-hex"), &mut draft, "#2e6be6", 78.0, false);
+                if r.changed() {
+                    let trimmed = draft.trim().to_string();
+                    if trimmed.is_empty() {
+                        self.settings.custom_accent = None;
+                    } else if let Some([rv, gv, bv]) = parse_hex_rgb(&trimmed) {
+                        self.settings.custom_accent = Some(format!("#{rv:02x}{gv:02x}{bv:02x}"));
+                    }
+                    ui.data_mut(|d| d.insert_temp(draft_id, draft.clone()));
+                }
+                if self.settings.custom_accent.is_some()
+                    && kit::icon_button_ex(ui, icons::X, t("Reset custom accent"), false, 22.0).clicked()
+                {
+                    self.settings.custom_accent = None;
+                    ui.data_mut(|d| d.remove::<String>(draft_id));
+                }
+                let _ = p;
+            });
+        });
+
+        let backdrop_note = match self.settings.backdrop {
+            BackdropMode::Solid => t("Opaque surfaces across the window (default)."),
+            BackdropMode::Glass => {
+                if cfg!(target_os = "macos") {
+                    t("Native macOS vibrancy blur behind translucent sidebar, terminal and editor.")
+                } else if cfg!(windows) {
+                    t("Windows 11 Mica / Acrylic glass behind translucent sidebar, terminal and editor.")
+                } else {
+                    t("Compositor window transparency behind translucent sidebar, terminal and editor.")
+                }
+            }
+            BackdropMode::Image => t("Custom wallpaper behind translucent sidebar, terminal and editor."),
+        };
+        let glass_note = if cfg!(target_os = "macos") {
+            t("Frosted uses macOS desktop blur; Acrylic uses deeper HUD glass; Clear uses pure tint.")
+        } else if cfg!(windows) {
+            t("Frosted uses Windows 11 Mica; Acrylic uses stronger glass blur; Clear uses pure tint.")
+        } else {
+            t("Uses your desktop compositor's blur or alpha transparency.")
+        };
+        let backdrop_labels = [
+            (t("Backdrop"), backdrop_note),
+            (t("Glass style"), glass_note),
+            (t("Background image"), t("PNG, JPEG or WebP, scaled to fill without stretching.")),
+            (t("Image blur"), t("Softens background details so code and terminal text stay crisp.")),
+            (t("Surface opacity"), t("Controls how strongly the background shows through panels.")),
+        ];
+        section(ui, search, Some(t("Window backdrop")), None, &backdrop_labels, |c| {
+            c.row(backdrop_labels[0].0, backdrop_labels[0].1, |ui| {
+                let options = [
+                    kit::Seg::new(t("Solid"), ""),
+                    kit::Seg::new(t("Glass"), ""),
+                    kit::Seg::new(t("Image"), ""),
+                ];
+                let on = match self.settings.backdrop {
+                    BackdropMode::Solid => 0,
+                    BackdropMode::Glass => 1,
+                    BackdropMode::Image => 2,
+                };
+                if let Some(i) = kit::segmented(ui, &options, on) {
+                    self.settings.backdrop = [BackdropMode::Solid, BackdropMode::Glass, BackdropMode::Image][i];
+                }
+            });
+
+            if self.settings.backdrop == BackdropMode::Glass {
+                c.row(backdrop_labels[1].0, backdrop_labels[1].1, |ui| {
+                    let options = [
+                        kit::Seg::new(t("Frosted"), ""),
+                        kit::Seg::new(t("Acrylic"), ""),
+                        kit::Seg::new(t("Clear"), ""),
+                    ];
+                    let on = match self.settings.glass_style {
+                        GlassStyle::Frosted => 0,
+                        GlassStyle::Acrylic => 1,
+                        GlassStyle::Clear => 2,
+                    };
+                    if let Some(i) = kit::segmented(ui, &options, on) {
+                        self.settings.glass_style = [GlassStyle::Frosted, GlassStyle::Acrylic, GlassStyle::Clear][i];
+                    }
+                });
+            }
+
+            if self.settings.backdrop == BackdropMode::Image {
+                c.row(backdrop_labels[2].0, backdrop_labels[2].1, |ui| {
+                    let p = style::pal(ui);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if let Some(err) = &self.backdrop.error {
+                        text(ui, err, FontId::proportional(style::SMALL), p.err, 16.0, false);
+                    } else if self.backdrop.loading {
+                        text(ui, t("Processing…"), FontId::proportional(style::SMALL), p.text_faint, 16.0, false);
+                    } else if let Some(path) = &self.settings.backdrop_image {
+                        let raw_name = std::path::Path::new(path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.clone());
+                        let fname = if raw_name.chars().count() > 22 {
+                            format!("{}…", raw_name.chars().take(21).collect::<String>())
+                        } else {
+                            raw_name
+                        };
+                        text(ui, &fname, style::mono(style::DATA), p.text_muted, 16.0, false);
+                    } else {
+                        text(ui, t("No image selected"), FontId::proportional(style::SMALL), p.text_faint, 16.0, false);
+                    }
+                    if kit::button_ex(ui, kit::Kind::Secondary, Some(icons::IMAGE), t("Choose…"), true).clicked()
+                        && let Some(picked) = rfd::FileDialog::new()
+                            .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                            .pick_file()
+                    {
+                        self.settings.backdrop_image = Some(picked.to_string_lossy().into_owned());
+                    }
+                    if self.settings.backdrop_image.is_some()
+                        && kit::icon_button_ex(ui, icons::X, t("Clear image"), false, 24.0).clicked()
+                    {
+                        self.settings.backdrop_image = None;
+                    }
+                });
+
+                c.row(backdrop_labels[3].0, backdrop_labels[3].1, |ui| {
+                    let p = style::pal(ui);
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let slider = egui::Slider::new(&mut self.settings.backdrop_blur, 0.0..=36.0)
+                        .step_by(1.0)
+                        .show_value(false);
+                    ui.add_sized(vec2(150.0, 20.0), slider);
+                    let lbl = format!("{} px", self.settings.backdrop_blur.round() as i32);
+                    text(ui, &lbl, style::mono(style::DATA), p.text_muted, 16.0, false);
+                });
+            }
+
+            if self.settings.backdrop != BackdropMode::Solid {
+                c.row(backdrop_labels[4].0, backdrop_labels[4].1, |ui| {
+                    let p = style::pal(ui);
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let slider = egui::Slider::new(&mut self.settings.backdrop_opacity, 0.55..=0.98)
+                        .step_by(0.01)
+                        .show_value(false);
+                    ui.add_sized(vec2(150.0, 20.0), slider);
+                    let pct = format!("{}%", (self.settings.backdrop_opacity * 100.0).round() as i32);
+                    text(ui, &pct, style::mono(style::DATA), p.text_muted, 16.0, false);
+                    if (self.settings.backdrop_opacity - 0.82).abs() > 0.005
+                        && kit::icon_button_ex(ui, icons::ARROWS_CLOCKWISE, t("Reset opacity to 82%"), false, 22.0).clicked()
+                    {
+                        self.settings.backdrop_opacity = 0.82;
+                    }
+                });
+            }
         });
 
         let labels = [(t("Dark theme"), ""), (t("Light theme"), "")];
@@ -2387,9 +2636,17 @@ fn size_text(size: f32) -> String {
     if size.fract() == 0.0 { format!("{size:.0}") } else { format!("{size:.1}") }
 }
 
-/// A theme's card: a miniature window (its sidebar, a sheet with a line of a terminal) in its
-/// colours, 152 × 74, then a radio and its name.
-fn theme_card(ui: &mut Ui, mode: ThemeMode, name: &str, on: bool) -> egui::Response {
+/// A theme's card: a miniature window (its sidebar, a sheet with a line of a terminal) in the
+/// active UI palette & accent colours, 152 × 74, then a radio and its name.
+fn theme_card(
+    ui: &mut Ui,
+    mode: ThemeMode,
+    name: &str,
+    on: bool,
+    ui_theme: UiTheme,
+    accent: AccentColor,
+    custom_accent: Option<[u8; 3]>,
+) -> egui::Response {
     let p = style::pal(ui);
     let (rect, resp) = ui.allocate_exact_size(vec2(152.0, 74.0 + 10.0 + 16.0), Sense::click());
     if resp.hovered() && !on {
@@ -2397,18 +2654,15 @@ fn theme_card(ui: &mut Ui, mode: ThemeMode, name: &str, on: bool) -> egui::Respo
     }
     let card = Rect::from_min_size(rect.min, vec2(152.0, 74.0));
     let painter = ui.painter();
-    // The design's miniature: the window, its sidebar, a sheet, two rows (one picked), a
-    // terminal line.
     let mini = |painter: &egui::Painter, origin: egui::Pos2, dark: bool, corners: CornerRadius| {
-        let hex = |c: u32| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
-        let (bg, sheet, side) = if dark { (0x09090B, 0x151518, 0x0F0F12) } else { (0xEDEDEF, 0xFFFFFF, 0xE4E4E7) };
+        let pal = style::preview_palette(ui_theme, accent, custom_accent, dark);
         let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(origin + vec2(x, y), vec2(w, h));
-        painter.rect_filled(at(0.0, 0.0, 152.0, 74.0), corners, hex(bg));
-        painter.rect_filled(at(0.0, 0.0, 44.0, 74.0), CornerRadius { nw: corners.nw, sw: corners.sw, ne: 0, se: 0 }, hex(side));
-        painter.rect_filled(at(50.0, 8.0, 98.0, 60.0), CornerRadius::same(5), hex(sheet));
-        painter.rect_filled(at(8.0, 14.0, 30.0, 6.0), CornerRadius::same(3), hex(0xF2B14B));
-        painter.rect_filled(at(8.0, 26.0, 26.0, 5.0), CornerRadius::same(2), hex(0x80808A));
-        painter.rect_filled(at(58.0, 18.0, 60.0, 4.0), CornerRadius::same(2), hex(if dark { 0x7FD1A0 } else { 0x1C7A4A }));
+        painter.rect_filled(at(0.0, 0.0, 152.0, 74.0), corners, pal.chrome);
+        painter.rect_filled(at(0.0, 0.0, 44.0, 74.0), CornerRadius { nw: corners.nw, sw: corners.sw, ne: 0, se: 0 }, pal.inset);
+        painter.rect_filled(at(50.0, 8.0, 98.0, 60.0), CornerRadius::same(5), pal.canvas);
+        painter.rect_filled(at(8.0, 14.0, 30.0, 6.0), CornerRadius::same(3), pal.accent);
+        painter.rect_filled(at(8.0, 26.0, 26.0, 5.0), CornerRadius::same(2), pal.text_faint);
+        painter.rect_filled(at(58.0, 18.0, 60.0, 4.0), CornerRadius::same(2), pal.ok);
     };
     match mode {
         ThemeMode::Dark | ThemeMode::Light => mini(painter, card.min, mode == ThemeMode::Dark, CornerRadius::same(8)),
@@ -2430,7 +2684,7 @@ fn theme_card(ui: &mut Ui, mode: ThemeMode, name: &str, on: bool) -> egui::Respo
     let rc = pos2(card.left() + 7.0, card.bottom() + 10.0 + 8.0);
     if on {
         painter.circle_filled(rc, 7.0, p.accent);
-        painter.circle_filled(rc, 3.0, Color32::WHITE);
+        painter.circle_filled(rc, 3.0, p.on_accent);
     } else {
         painter.circle_stroke(rc, 6.25, Stroke::new(1.5, p.border_heavy));
     }
@@ -2439,6 +2693,79 @@ fn theme_card(ui: &mut Ui, mode: ThemeMode, name: &str, on: bool) -> egui::Respo
     painter.galley(pos2(rc.x + 7.0 + 8.0, rc.y - g.size().y / 2.0), g, p.text);
     let os = if cfg!(target_os = "macos") { t("follows macOS") } else if cfg!(windows) { t("follows Windows") } else { t("follows the system") };
     if mode == ThemeMode::System { resp.on_hover_text(os) } else { resp }
+}
+
+/// Miniature swatch tile for one [`UiTheme`] surface preset.
+fn ui_theme_tile(
+    ui: &mut Ui,
+    preset: UiTheme,
+    width: f32,
+    on: bool,
+    accent: AccentColor,
+    custom_accent: Option<[u8; 3]>,
+    dark: bool,
+) -> egui::Response {
+    let p = style::pal(ui);
+    let pal = style::preview_palette(preset, accent, custom_accent, dark);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 52.0 + 6.0 + 16.0), Sense::click());
+    if resp.hovered() && !on {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let painter = ui.painter();
+    let top = Rect::from_min_size(rect.min, vec2(width, 52.0));
+    painter.rect_filled(top, CornerRadius::same(7), pal.chrome);
+    // Left mini sidebar + right mini editor sheet + accent highlight bar.
+    let side_w = (width * 0.27).round();
+    let side = Rect::from_min_size(top.min, vec2(side_w, 52.0));
+    painter.rect_filled(side, CornerRadius { nw: 7, sw: 7, ne: 0, se: 0 }, pal.inset);
+    painter.rect_filled(Rect::from_min_size(top.min + vec2(5.0, 10.0), vec2((side_w - 10.0).max(8.0), 4.0)), CornerRadius::same(2), pal.accent);
+    painter.rect_filled(Rect::from_min_size(top.min + vec2(5.0, 19.0), vec2((side_w - 12.0).max(6.0), 3.0)), CornerRadius::same(1), pal.text_faint);
+    painter.rect_filled(Rect::from_min_size(top.min + vec2(5.0, 26.0), vec2((side_w - 10.0).max(7.0), 3.0)), CornerRadius::same(1), pal.text_ghost);
+    let sheet_x = side_w + 4.0;
+    let sheet_w = (width - sheet_x - 5.0).max(24.0);
+    let sheet = Rect::from_min_size(top.min + vec2(sheet_x, 6.0), vec2(sheet_w, 40.0));
+    painter.rect(sheet, CornerRadius::same(4), pal.canvas, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+    painter.rect_filled(Rect::from_min_size(sheet.min + vec2(6.0, 8.0), vec2((sheet_w * 0.42).min(26.0), 3.5)), CornerRadius::same(1), pal.accent_text);
+    painter.rect_filled(Rect::from_min_size(sheet.min + vec2(6.0, 16.0), vec2((sheet_w - 14.0).max(12.0), 3.0)), CornerRadius::same(1), pal.text);
+    painter.rect_filled(Rect::from_min_size(sheet.min + vec2(6.0, 23.0), vec2((sheet_w * 0.56).max(10.0), 3.0)), CornerRadius::same(1), pal.text_muted);
+
+    let stroke = if on {
+        Stroke::new(2.0, p.accent)
+    } else if resp.hovered() {
+        Stroke::new(1.0, p.border_heavy)
+    } else {
+        Stroke::new(1.0, p.border_strong)
+    };
+    painter.rect_stroke(top, CornerRadius::same(7), stroke, StrokeKind::Inside);
+    let c = if on { p.text } else { p.text_muted };
+    let font = if on { style::medium(style::SMALL) } else { FontId::proportional(style::SMALL) };
+    let mut job = egui::text::LayoutJob::simple_singleline(preset.label().to_string(), font, c);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    let g = painter.layout_job(job);
+    painter.galley(pos2(top.left(), top.bottom() + 6.0), g, c);
+    resp
+}
+
+/// Circular accent colour swatch button.
+fn accent_dot(ui: &mut Ui, color: Color32, on: bool, name: &str) -> egui::Response {
+    let p = style::pal(ui);
+    let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+    if resp.hovered() && !on {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let painter = ui.painter();
+    let c = rect.center();
+    if on {
+        painter.circle_stroke(c, 10.5, Stroke::new(1.5, color));
+        painter.circle_filled(c, 7.5, color);
+        painter.circle_filled(c, 2.5, p.on_accent);
+    } else {
+        painter.circle_filled(c, 8.5, color);
+        if resp.hovered() {
+            painter.circle_stroke(c, 10.0, Stroke::new(1.0, p.border_heavy));
+        }
+    }
+    resp.on_hover_text(name)
 }
 
 /// A terminal scheme's tile: its background with a prompt and five of its colours, its name.

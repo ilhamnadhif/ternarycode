@@ -199,7 +199,12 @@ impl App {
     /// bars above the address bar.
     pub fn right_panel(&mut self, ui: &mut Ui, project: ProjectId, rect: Rect, tab: PanelTab) {
         let p = style::pal(ui);
-        super::focus::paint_sheet(ui.painter(), rect, &p, super::focus::SheetLook::Plain);
+        if tab == PanelTab::Browser {
+            let opaque = style::opaque_palette(ui.visuals().dark_mode);
+            super::focus::paint_sheet_fill(ui.painter(), rect, opaque.canvas, &p, super::focus::SheetLook::Plain);
+        } else {
+            super::focus::paint_sheet(ui.painter(), rect, &p, super::focus::SheetLook::Plain);
+        }
         #[cfg(debug_assertions)]
         crate::devtest::record("panel", rect);
         if tab == PanelTab::Browser {

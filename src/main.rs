@@ -103,6 +103,7 @@ fn native_options(saved: Option<[f32; 4]>, renderer: eframe::Renderer) -> eframe
         })
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([720.0, 440.0])
+        .with_transparent(true)
         .with_icon(window_icon());
     // macOS: the sidebar and header run under a transparent title bar (the window buttons sit
     // in the sidebar's top row; the header drags the window).

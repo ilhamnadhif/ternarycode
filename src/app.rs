@@ -121,6 +121,11 @@ pub enum AppMsg {
         additions: u32,
         deletions: u32,
     },
+    /// Decoded & pre-blurred custom wallpaper image ready for GPU texture upload.
+    BackdropLoaded {
+        key: crate::backdrop::BackdropKey,
+        result: Result<(Vec<u8>, [usize; 2]), String>,
+    },
     /// Working-tree checkpoint restore finished off the UI thread.
     CheckpointRestored {
         project: ProjectId,
@@ -353,6 +358,8 @@ pub struct App {
     pub(crate) per_launch: bool,
     pub settings: Settings,
     pub projects: Vec<Project>,
+    /// Whether the user explicitly reordered projects with Move Up/Down (cleared on add/rename).
+    custom_project_order: bool,
     pub active: Option<ProjectId>,
     pub panes: HashMap<PaneId, Pane>,
     next_id: u64,
@@ -539,6 +546,10 @@ pub struct App {
     option_as_alt: Option<bool>,
     /// The scheme whose colours the terminals answer OSC 4/10/11 queries with.
     term_scheme: &'static str,
+    /// Custom wallpaper texture state (`BackdropMode::Image`).
+    pub(crate) backdrop: crate::backdrop::BackdropState,
+    /// Last native window backdrop state pushed to the OS window (`mode`, `glass`, `dark`, `chrome_rgb`).
+    backdrop_window_key: Option<(tc_core::model::BackdropMode, tc_core::model::GlassStyle, bool, [u8; 3])>,
     /// The scrollback setting the panes were last given.
     scrollback_applied: usize,
     pub editors: HashMap<ProjectId, crate::editor::Editor>,
@@ -701,7 +712,7 @@ impl App {
         }
         tc_term::set_translator(crate::i18n::t);
         apply_fonts(ctx, &settings);
-        ui::style::apply(ctx, settings.theme);
+        ui::style::sync_settings(ctx, &settings);
         // egui's own Ctrl+= / Ctrl+- / Ctrl+0 would zoom the whole window on Windows and Linux,
         // where those keys belong to the terminal; text size has its own shortcuts.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -848,6 +859,7 @@ impl App {
             scrollback_applied: settings.scrollback,
             settings,
             projects: Vec::new(),
+            custom_project_order: false,
             active: None,
             panes: HashMap::new(),
             next_id: 1,
@@ -950,6 +962,8 @@ impl App {
             #[cfg(target_os = "macos")]
             option_as_alt: None,
             term_scheme: "",
+            backdrop: crate::backdrop::BackdropState::default(),
+            backdrop_window_key: None,
             editors: HashMap::new(),
             project_files: HashMap::new(),
             files_rev: 0,
@@ -1243,13 +1257,26 @@ impl App {
     /// Projects are listed by name (sidebar, Grid, ⌘1–⌘9): one order, the same every time,
     /// whatever was added or renamed last.
     /// Worktrees follow their project, by name.
+    /// Orders projects in the workspace: alphabetically by name unless the user explicitly
+    /// reordered them via Move Up/Down, always keeping each project's worktrees beneath it.
     pub fn sort_projects(&mut self) {
         let order = {
             let items: Vec<_> = self.projects.iter().map(|p| (p.id, p.parent, p.name.as_str(), p.path.as_path())).collect();
-            crate::project::list_order(&items)
+            if self.custom_project_order {
+                crate::project::list_order(&items)
+            } else {
+                crate::project::list_order_by_name(&items)
+            }
         };
         let mut old: Vec<Option<Project>> = std::mem::take(&mut self.projects).into_iter().map(Some).collect();
         self.projects = order.into_iter().filter_map(|i| old[i].take()).collect();
+    }
+
+    /// Sorts all root projects and worktrees alphabetically (natural case-insensitive order),
+    /// resetting any manual Move Up/Down override.
+    pub fn sort_projects_by_name(&mut self) {
+        self.custom_project_order = false;
+        self.sort_projects();
     }
 
     /// A project's place among the projects (worktrees aside), for ⌘1–⌘9: as the sidebar shows
@@ -1293,6 +1320,7 @@ impl App {
         let other = if up { at.checked_sub(1) } else { (at + 1 < group.len()).then_some(at + 1) };
         let Some(other) = other.map(|k| group[k]) else { return };
         let (Some(a), Some(b)) = (self.projects.iter().position(|x| x.id == id), self.projects.iter().position(|x| x.id == other)) else { return };
+        self.custom_project_order = true;
         self.projects.swap(a, b);
         self.sort_projects();
         if let (Some(sa), Some(sb)) = (self.sidebar_order.iter().position(|x| *x == id), self.sidebar_order.iter().position(|x| *x == other)) {
@@ -1441,7 +1469,8 @@ impl App {
             self.watch_later.push((project.id, project.path.clone()));
             self.projects.push(project);
         }
-        // In the saved order, each worktree after its project.
+        // Alphabetical by name unless the user explicitly reordered with Move Up/Down.
+        self.custom_project_order = ws.custom_order;
         self.sort_projects();
         self.active = ws
             .active
@@ -1499,6 +1528,7 @@ impl App {
                 v.sort();
                 v
             },
+            custom_order: self.custom_project_order,
         }
     }
 
@@ -2541,6 +2571,9 @@ impl App {
                         self.open_review(Some(crate::ui::review::Base::Run));
                     }
                 }
+                AppMsg::BackdropLoaded { key, result } => {
+                    self.backdrop.finish(ctx, key, result);
+                }
                 AppMsg::CheckpointRestored { project, root, label, result } => {
                     match result {
                         Ok(safety) => {
@@ -2972,7 +3005,7 @@ impl App {
             .watch(project.id, project.path.clone(), self.app_tx.clone(), ctx.clone());
         let project_path = project.path.clone();
         self.projects.push(project);
-        self.sort_projects();
+        self.sort_projects_by_name();
         self.ensure_editor_for_project(id, 0.0);
         self.refresh_git(id);
         self.refresh_project_sessions(id, project_path);
@@ -3930,7 +3963,7 @@ impl App {
                 {
                     p.name = name.trim().to_string();
                 }
-                self.sort_projects();
+                self.sort_projects_by_name();
                 self.mark_dirty();
             }
             Action::RenamePane(id, title) => {
@@ -5805,6 +5838,7 @@ impl App {
         }
         self.window_focused = window_looked_at(ctx);
         self.sync_term_palette(ctx);
+        self.sync_backdrop(ctx);
         self.handle_menu();
         self.handle_instance();
         self.handle_notification_clicks();
@@ -5855,12 +5889,52 @@ impl App {
         let scheme = self.scheme(dark);
         if self.term_scheme != scheme.name {
             self.term_scheme = scheme.name;
-            let bg = ui::style::palette(dark).chrome;
-            platform::set_window_background(bg.r(), bg.g(), bg.b());
             for p in self.panes.values() {
                 *p.shared.palette.lock() = scheme.into();
             }
         }
+    }
+
+    /// Synchronizes the native OS window backdrop (`Solid`, `Glass` vibrancy/acrylic, or `Image`)
+    /// and kicks off background wallpaper decode + blur whenever the image or blur radius changes.
+    pub(crate) fn sync_backdrop(&mut self, ctx: &egui::Context) {
+        let dark = ctx.global_style().visuals.dark_mode;
+        let chrome = ui::style::opaque_palette(dark).chrome;
+        let chrome_rgb = [chrome.r(), chrome.g(), chrome.b()];
+        let win_key = (self.settings.backdrop, self.settings.glass_style, dark, chrome_rgb);
+        if self.backdrop_window_key != Some(win_key)
+            && platform::set_window_backdrop(self.settings.backdrop, self.settings.glass_style, dark, chrome_rgb)
+        {
+            self.backdrop_window_key = Some(win_key);
+        }
+
+        if self.settings.backdrop != tc_core::model::BackdropMode::Image {
+            if self.backdrop.texture.is_some() || self.backdrop.requested.is_some() {
+                self.backdrop.clear();
+            }
+            return;
+        }
+        let Some(path_str) = self.settings.backdrop_image.clone().filter(|s| !s.trim().is_empty()) else {
+            if self.backdrop.texture.is_some() || self.backdrop.requested.is_some() {
+                self.backdrop.clear();
+            }
+            return;
+        };
+        let blur_px = self.settings.backdrop_blur.clamp(0.0, 36.0);
+        let key = (path_str.clone(), blur_px.round() as u32);
+        if self.backdrop.requested.as_ref() == Some(&key) {
+            return;
+        }
+        self.backdrop.requested = Some(key.clone());
+        self.backdrop.loading = true;
+        self.backdrop.error = None;
+        let tx = self.app_tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let result = crate::backdrop::decode_and_blur(std::path::Path::new(&path_str), blur_px);
+            let _ = tx.send(AppMsg::BackdropLoaded { key, result });
+            repaint.request_repaint();
+        });
     }
 
     /// When an agent appears in a pane, the working tree is recorded (off the UI thread, outside
@@ -6342,6 +6416,14 @@ pub fn apply_fonts(ctx: &egui::Context, settings: &Settings) {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        if self.settings.backdrop == tc_core::model::BackdropMode::Glass {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            ui::style::opaque_palette(visuals.dark_mode).chrome.to_normalized_gamma_f32()
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.frame_logic(ctx)));
         if result.is_err() {

@@ -43,6 +43,9 @@ pub struct TermStyle<'a> {
     pub option_as_meta: bool,
     pub copy_on_select: bool,
     pub cursor_blink: bool,
+    /// Surface opacity (`1.0` = solid). When `< 1.0`, the terminal skips painting a redundant
+    /// full-rect default background over its already-painted translucent sheet (zero double-blend).
+    pub bg_alpha: f32,
 }
 
 /// Per-pane widget state that survives between frames.
@@ -1883,7 +1886,7 @@ fn show_inner(
         if let Some(text) = pending_copy {
             ui.ctx().copy_text(text);
         }
-        ui.painter_at(rect).rect_filled(rect, CornerRadius::ZERO, default_bg);
+        paint_terminal_bg(&ui.painter_at(rect), rect, default_bg, scheme.background, style.bg_alpha);
         let painter = ui.painter_at(clip);
         let delta = origin - *old_origin;
         if delta == Vec2::ZERO {
@@ -2402,7 +2405,7 @@ fn show_inner(
         });
     }
 
-    ui.painter_at(rect).rect_filled(rect, CornerRadius::ZERO, default_bg);
+    paint_terminal_bg(&ui.painter_at(rect), rect, default_bg, scheme.background, style.bg_alpha);
     let painter = ui.painter_at(clip);
     if resize_paint == ResizePaint::DeferPending || (defer_resize && out.resized.is_some()) {
         view.frozen_frame = Some((shapes_origin, Arc::clone(&shapes_arc)));
@@ -2419,13 +2422,14 @@ fn show_inner(
         }
         painter.extend(shifted);
     }
+    let fade_bg = tint_bg(default_bg, style.bg_alpha);
     if crop.cut_above {
         let first = origin.y + cell.y;
-        fade(&ui.painter_at(rect), Rect::from_min_max(rect.min, pos2(rect.max.x, first)), default_bg, false);
+        fade(&ui.painter_at(rect), Rect::from_min_max(rect.min, pos2(rect.max.x, first)), fade_bg, false);
     }
     if fixed.is_some_and(|s| s.cols as f32 * cell.x > rect.width() - PAD - 1.0) {
         let edge = Rect::from_min_max(pos2(rect.max.x - 16.0, rect.min.y), rect.max);
-        fade(&ui.painter_at(rect), edge, default_bg, true);
+        fade(&ui.painter_at(rect), edge, fade_bg, true);
     }
 
     // IME pre-edit text and candidate window position.
@@ -2435,7 +2439,7 @@ fn show_inner(
             let font = FontId::new(style.font_size, family(false, false));
             let galley = painter.layout_no_wrap(view.preedit.clone(), font, scheme.foreground);
             let r = Rect::from_min_size(anchor.min, vec2(galley.size().x.max(cell.x), cell.y));
-            painter.rect_filled(r, CornerRadius::ZERO, default_bg);
+            painter.rect_filled(r, CornerRadius::ZERO, fade_bg);
             painter.galley(anchor.min, galley, scheme.foreground);
             painter.hline(
                 r.x_range(),
@@ -2567,6 +2571,28 @@ pub fn copy_selection(ctx: &egui::Context, shared: &TermShared) -> bool {
     }
 }
 
+/// Tints an opaque background colour with `alpha` (`0.0..=1.0`, premultiplied).
+fn tint_bg(c: Color32, alpha: f32) -> Color32 {
+    let a = alpha.clamp(0.0, 1.0);
+    if a >= 0.999 {
+        return c;
+    }
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    let au = (a * 255.0).round() as u8;
+    let m = |ch: u8| ((u16::from(ch) * u16::from(au) + 127) / 255) as u8;
+    Color32::from_rgba_premultiplied(m(r), m(g), m(b), au)
+}
+
+/// Paints the terminal pane's background rect. When `bg_alpha < 1.0` and the terminal hasn't
+/// overridden index 257 (OSC 11), the surrounding translucent sheet already supplies the exact
+/// background so we skip the redundant full-rect fill to avoid double-blending seams.
+fn paint_terminal_bg(painter: &egui::Painter, rect: Rect, default_bg: Color32, scheme_bg: Color32, bg_alpha: f32) {
+    if bg_alpha < 0.999 && default_bg == scheme_bg {
+        return;
+    }
+    painter.rect_filled(rect, CornerRadius::ZERO, tint_bg(default_bg, bg_alpha));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2692,6 +2718,7 @@ mod tests {
             option_as_meta: false,
             copy_on_select: false,
             cursor_blink: false,
+            bg_alpha: 1.0,
         };
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0));
         let mut view = TermView::new(pane_widget_id(1));
@@ -2732,6 +2759,7 @@ mod tests {
             option_as_meta: false,
             copy_on_select: false,
             cursor_blink: false,
+            bg_alpha: 1.0,
         };
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0));
         let mut view = TermView::new(pane_widget_id(1));
@@ -2773,6 +2801,7 @@ mod tests {
             option_as_meta: true,
             copy_on_select: false,
             cursor_blink: false,
+            bg_alpha: 1.0,
         };
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0));
         let mut view = TermView::new(pane_widget_id(1));
@@ -2904,6 +2933,7 @@ mod tests {
             option_as_meta: false,
             copy_on_select: false,
             cursor_blink: false,
+            bg_alpha: 1.0,
         };
 
         // Seed focus on another widget (e.g. Files tree): terminal must NOT steal focus on its own.
@@ -2966,6 +2996,7 @@ mod tests {
             option_as_meta: false,
             copy_on_select: false,
             cursor_blink: false,
+            bg_alpha: 1.0,
         };
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0));
         let mut view = TermView::new(pane_widget_id(77));

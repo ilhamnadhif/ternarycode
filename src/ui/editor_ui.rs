@@ -1033,6 +1033,7 @@ impl App {
                 .desired_width(f32::INFINITY)
                 .desired_rows(40)
                 .lock_focus(true)
+                .background_color(egui::Color32::TRANSPARENT)
                 // With a frame given, egui takes the margin from the frame.
                 .frame(egui::Frame::NONE.inner_margin(egui::Margin {
                     left: gutter.min(127.0) as i8,

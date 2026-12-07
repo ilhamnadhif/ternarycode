@@ -626,17 +626,30 @@ impl Project {
     }
 }
 
-/// The order of the project list (sidebar, Overview, ⌘1–⌘9): projects in the order they are in
-/// (the order the user chose: a new one comes last, Move Up/Down change it), each followed by
-/// its worktrees by name. Returns the projects' places in `items` in that order; a worktree
+/// The order of the project list when keeping an explicit manual order (after Move Up/Down):
+/// root projects stay in their current order, each followed by its worktrees by name. A worktree
 /// whose project is gone is listed as a project.
 pub fn list_order(items: &[(ProjectId, Option<ProjectId>, &str, &Path)]) -> Vec<usize> {
+    list_order_inner(items, false)
+}
+
+/// The default alphabetical order of the project list (sidebar, Overview, ⌘1–⌘9): root projects
+/// sorted naturally by name (case-insensitive, numbers by value), each followed by its worktrees
+/// by name.
+pub fn list_order_by_name(items: &[(ProjectId, Option<ProjectId>, &str, &Path)]) -> Vec<usize> {
+    list_order_inner(items, true)
+}
+
+fn list_order_inner(items: &[(ProjectId, Option<ProjectId>, &str, &Path)], sort_tops: bool) -> Vec<usize> {
     let known: HashSet<ProjectId> = items.iter().map(|x| x.0).collect();
     let by_name = |a: &usize, b: &usize| {
         let (x, y) = (&items[*a], &items[*b]);
         name_order(x.2, y.2).then_with(|| x.3.cmp(y.3))
     };
-    let tops: Vec<usize> = (0..items.len()).filter(|&i| items[i].1.is_none_or(|p| !known.contains(&p))).collect();
+    let mut tops: Vec<usize> = (0..items.len()).filter(|&i| items[i].1.is_none_or(|p| !known.contains(&p))).collect();
+    if sort_tops {
+        tops.sort_by(by_name);
+    }
     let mut out = Vec::with_capacity(items.len());
     for t in tops {
         out.push(t);
@@ -967,6 +980,24 @@ mod tests {
         ];
         let order: Vec<u64> = list_order(&items).into_iter().map(|i| items[i].0).collect();
         assert_eq!(order, [1, 4, 2, 3, 5, 6]);
+    }
+
+    #[test]
+    fn list_order_by_name_sorts_projects_and_worktrees_naturally() {
+        let p = Path::new("/x");
+        let items = [
+            (1, None, "zain-iq", p),
+            (2, Some(1), "zeta-branch", p),
+            (3, None, "ooredoo-dz-metaplay", p),
+            (4, None, "UTS-22-11-2026", p),
+            (5, Some(1), "alpha-branch", p),
+            (6, None, "etl-la", p),
+            (7, None, "umniah-jo-fun2learn", p),
+            (8, None, "vinaphone-vn-metaplay", p),
+        ];
+        let order: Vec<u64> = list_order_by_name(&items).into_iter().map(|i| items[i].0).collect();
+        // etl-la (6), ooredoo (3), umniah (7), UTS (4), vinaphone (8), zain-iq (1) -> [alpha (5), zeta (2)]
+        assert_eq!(order, [6, 3, 7, 4, 8, 1, 5, 2]);
     }
 
     #[test]

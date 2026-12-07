@@ -134,6 +134,7 @@ fn run_ex(
         option_as_meta: false,
         copy_on_select: false,
         cursor_blink: false,
+        bg_alpha: 1.0,
     };
 
     // Fill the screens first.

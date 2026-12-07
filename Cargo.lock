@@ -4965,6 +4965,7 @@ dependencies = [
  "eframe",
  "futures-util",
  "getrandom 0.4.3",
+ "image",
  "libc",
  "muda",
  "notify",

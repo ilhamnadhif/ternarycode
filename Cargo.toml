@@ -17,6 +17,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 dirs = "7.0.0"
 # Metal (wgpu) on macOS, OpenGL elsewhere, as in TernaryShell.
 eframe = { version = "0.36.2", default-features = false, features = ["accesskit", "default_fonts"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 libc = "0.2.190"
 notify = "8.2.2"
 parking_lot = "0.12.5"
@@ -68,7 +69,7 @@ winit = { version = "0.30", default-features = false, features = ["x11"] }
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.36.2", default-features = false, features = ["glow", "wgpu_no_default_features"] }
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 getrandom = "0.4.3"
 # The window (HWND) for its rounded corners and system menu (no system caption, src/platform.rs).
 raw-window-handle = "0.6.2"

@@ -34,6 +34,11 @@ pub fn title_drag_area(ui: &Ui, rect: egui::Rect, id: &str) {
 
 impl App {
     pub fn draw(&mut self, ui: &mut Ui) {
+        if self.settings.backdrop == tc_core::model::BackdropMode::Image
+            && let Some(tex) = &self.backdrop.texture
+        {
+            crate::backdrop::paint_cover(ui, tex, self.backdrop.size);
+        }
         let p = style::pal(ui);
         self.editor_seen = false;
         self.monitor_pill_rect = None;

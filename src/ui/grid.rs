@@ -501,7 +501,8 @@ impl App {
         let painter = ui.painter_at(rect.expand(8.0));
         let waiting_ring = attention && status_now == Some(Status::NeedsInput);
         let look = if hovered && !waiting_ring { super::focus::SheetLook::Focused } else { super::focus::SheetLook::Plain };
-        super::focus::paint_sheet_fill(&painter, rect, scheme.background, &p, look);
+        let tile_bg = style::with_alpha(scheme.background, style::sheet_alpha());
+        super::focus::paint_sheet_fill(&painter, rect, tile_bg, &p, look);
         if waiting_ring {
             painter.rect_stroke(rect, CornerRadius::same(style::RADIUS_LG), Stroke::new(1.5, p.warn), egui::StrokeKind::Inside);
         }
@@ -669,7 +670,7 @@ impl App {
         }
         // The strip of tabs, after the branch: the chips say what each tab holds.
         if with_strip {
-            self.tab_strip(ui, &left, project_id, &name, &strip, shown, held, x, cy, left_limit, scheme.background);
+            self.tab_strip(ui, &left, project_id, &name, &strip, shown, held, x, cy, left_limit, tile_bg);
         }
         // Progress a program reports, under the header.
         let mut body_top = header.bottom() - 6.0;
@@ -724,8 +725,9 @@ impl App {
             let how = crate::pane::Shown::of(ui, pane_id, &pane.view, crate::pane::Shown::Preview);
             self.shown_now.insert(pane_id, how);
             // Compact: the last lines at a readable size; a click opens the project.
-            let bg = scheme.background;
-            painter.rect_filled(body, CornerRadius::same(style::RADIUS_LG - 2), bg);
+            if !style::is_translucent() {
+                painter.rect_filled(body, CornerRadius::same(style::RADIUS_LG - 2), scheme.background);
+            }
             let lines = tc_term::core::tail_text(&pane.shared, ((body.height() - 12.0) / 14.0).max(1.0) as usize);
             let painter = ui.painter_at(body.shrink(6.0));
             for (i, line) in lines.iter().enumerate() {

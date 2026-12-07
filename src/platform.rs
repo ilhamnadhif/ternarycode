@@ -240,40 +240,204 @@ pub fn window_in_live_resize() -> bool {
     false
 }
 
-/// Paints the main `NSWindow`'s backing colour to match TernaryCode's chrome colour so live OS
-/// window resizing never flashes a contrasting white/black strip along newly exposed edges.
+/// Applies the native OS window backdrop (`Solid`, `Glass` vibrancy/acrylic/mica, or `Image`)
+/// without needing a restart. Child windows (such as macOS WKWebView hosts) are untouched.
+/// Returns `true` when at least one main window was updated (false if the window isn't ready yet).
 #[cfg(target_os = "macos")]
-pub fn set_window_background(r: u8, g: u8, b: u8) {
+pub fn set_window_backdrop(
+    mode: tc_core::model::BackdropMode,
+    glass: tc_core::model::GlassStyle,
+    dark: bool,
+    chrome_rgb: [u8; 3],
+) -> bool {
     use objc2::runtime::AnyObject;
     use objc2::{MainThreadMarker, msg_send};
     use objc2_app_kit::NSApplication;
-    let Some(mtm) = MainThreadMarker::new() else { return };
+    use objc2_foundation::NSString;
+    use tc_core::model::{BackdropMode, GlassStyle};
+
+    let Some(mtm) = MainThreadMarker::new() else { return false };
     let windows = NSApplication::sharedApplication(mtm).windows();
-    // SAFETY: `NSColor` factory and `-[NSWindow setBackgroundColor:]` called on the main thread;
-    // child windows (transparent WKWebView hosts) are skipped via `parentWindow().is_none()`.
+    let ident = NSString::from_str("tc-vibrancy");
+    let app_name = NSString::from_str(if dark {
+        "NSAppearanceNameDarkAqua"
+    } else {
+        "NSAppearanceNameAqua"
+    });
+    let [r, g, b] = chrome_rgb;
+    let mut updated = false;
+
+    // SAFETY: All AppKit calls execute on the main thread; child windows are skipped via
+    // `parentWindow == null`; `NSVisualEffectView` is placed strictly below `contentView` inside
+    // its superview (`NSThemeFrame`) so winit/wgpu Metal rendering stays on top and events remain intact.
     unsafe {
-        let color: *mut AnyObject = msg_send![
+        let appearance: *mut AnyObject = msg_send![objc2::class!(NSAppearance), appearanceNamed: &*app_name];
+        let clear_color: *mut AnyObject = msg_send![objc2::class!(NSColor), clearColor];
+        let solid_color: *mut AnyObject = msg_send![
             objc2::class!(NSColor),
             colorWithSRGBRed: f64::from(r) / 255.0,
             green: f64::from(g) / 255.0,
             blue: f64::from(b) / 255.0,
             alpha: 1.0f64
         ];
-        if color.is_null() {
-            return;
-        }
+
         for i in 0..windows.count() {
             let w = windows.objectAtIndex(i);
             let parent: *mut AnyObject = msg_send![&*w, parentWindow];
-            if parent.is_null() {
-                let _: () = msg_send![&*w, setBackgroundColor: color];
+            if !parent.is_null() {
+                continue;
+            }
+            updated = true;
+            if !appearance.is_null() {
+                let _: () = msg_send![&*w, setAppearance: appearance];
+            }
+            let content: *mut AnyObject = msg_send![&*w, contentView];
+            let superview: *mut AnyObject = if content.is_null() {
+                std::ptr::null_mut()
+            } else {
+                msg_send![content, superview]
+            };
+
+            // Locate existing vibrancy view (if previously attached to this window).
+            let mut existing_vev: *mut AnyObject = std::ptr::null_mut();
+            if !superview.is_null() {
+                let subviews: *mut AnyObject = msg_send![superview, subviews];
+                if !subviews.is_null() {
+                    let count: usize = msg_send![subviews, count];
+                    for s in 0..count {
+                        let sv: *mut AnyObject = msg_send![subviews, objectAtIndex: s];
+                        if sv.is_null() {
+                            continue;
+                        }
+                        let sv_id: *mut AnyObject = msg_send![sv, identifier];
+                        if !sv_id.is_null() {
+                            let eq: bool = msg_send![sv_id, isEqualToString: &*ident];
+                            if eq {
+                                existing_vev = sv;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let was_opaque: bool = msg_send![&*w, isOpaque];
+            if mode == BackdropMode::Glass {
+                let _: () = msg_send![&*w, setOpaque: false];
+                if !clear_color.is_null() {
+                    let _: () = msg_send![&*w, setBackgroundColor: clear_color];
+                }
+                if glass == GlassStyle::Clear {
+                    if !existing_vev.is_null() {
+                        let _: () = msg_send![existing_vev, setHidden: true];
+                    }
+                } else if !content.is_null() && !superview.is_null() {
+                    let vev = if !existing_vev.is_null() {
+                        existing_vev
+                    } else {
+                        let frame: objc2_foundation::NSRect = msg_send![content, frame];
+                        let alloc: *mut AnyObject = msg_send![objc2::class!(NSVisualEffectView), alloc];
+                        let view: *mut AnyObject = msg_send![alloc, initWithFrame: frame];
+                        if !view.is_null() {
+                            let _: () = msg_send![view, setIdentifier: &*ident];
+                            // NSViewWidthSizable (2) | NSViewHeightSizable (16)
+                            let _: () = msg_send![view, setAutoresizingMask: 18usize];
+                            // NSWindowBelow = -1
+                            let _: () = msg_send![superview, addSubview: view, positioned: -1isize, relativeTo: content];
+                            // Release our owning reference now that `superview` retains it.
+                            let _: () = msg_send![view, release];
+                        }
+                        view
+                    };
+                    if !vev.is_null() {
+                        let frame: objc2_foundation::NSRect = msg_send![content, frame];
+                        let _: () = msg_send![vev, setFrame: frame];
+                        // NSVisualEffectBlendingModeBehindWindow = 0
+                        let _: () = msg_send![vev, setBlendingMode: 0isize];
+                        // NSVisualEffectStateActive = 1 (stays frosted even when unfocused)
+                        let _: () = msg_send![vev, setState: 1isize];
+                        // UnderWindowBackground = 12 (Frosted), HUDWindow = 13 (Acrylic)
+                        let material: isize = match glass {
+                            GlassStyle::Frosted => 12,
+                            GlassStyle::Acrylic => 13,
+                            GlassStyle::Clear => 12,
+                        };
+                        let _: () = msg_send![vev, setMaterial: material];
+                        let _: () = msg_send![vev, setHidden: false];
+                    }
+                }
+                if was_opaque {
+                    let _: () = msg_send![&*w, invalidateShadow];
+                }
+            } else {
+                if !existing_vev.is_null() {
+                    let _: () = msg_send![existing_vev, setHidden: true];
+                }
+                let _: () = msg_send![&*w, setOpaque: true];
+                if !solid_color.is_null() {
+                    let _: () = msg_send![&*w, setBackgroundColor: solid_color];
+                }
+                if !was_opaque {
+                    let _: () = msg_send![&*w, invalidateShadow];
+                }
             }
         }
     }
+    updated
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn set_window_background(_r: u8, _g: u8, _b: u8) {}
+#[cfg(windows)]
+pub fn set_window_backdrop(
+    mode: tc_core::model::BackdropMode,
+    glass: tc_core::model::GlassStyle,
+    dark: bool,
+    _chrome_rgb: [u8; 3],
+) -> bool {
+    use tc_core::model::{BackdropMode, GlassStyle};
+    use windows_sys::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
+    use windows_sys::Win32::UI::Controls::MARGINS;
+
+    let hwnd = WINDOW.load(std::sync::atomic::Ordering::Relaxed);
+    if hwnd == 0 {
+        return false;
+    }
+    let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+    let dark_val: i32 = i32::from(dark);
+    // SAFETY: DWM attributes take plain 32-bit integers / MARGINS; unsupported attributes on older
+    // Windows 10 builds simply return an HRESULT error which is safely ignored.
+    unsafe {
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark_val).cast(), 4);
+        if mode == BackdropMode::Glass {
+            let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &raw const margins);
+            // DWMSBT_NONE=1, DWMSBT_MAINWINDOW=2 (Mica), DWMSBT_TRANSIENTWINDOW=3 (Acrylic)
+            let backdrop: i32 = match glass {
+                GlassStyle::Frosted => 2,
+                GlassStyle::Acrylic => 3,
+                GlassStyle::Clear => 1,
+            };
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, (&raw const backdrop).cast(), 4);
+        } else {
+            let disable: i32 = 1;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, (&raw const disable).cast(), 4);
+            let margins = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 0 };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &raw const margins);
+        }
+    }
+    true
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn set_window_backdrop(
+    _mode: tc_core::model::BackdropMode,
+    _glass: tc_core::model::GlassStyle,
+    _dark: bool,
+    _chrome_rgb: [u8; 3],
+) -> bool {
+    true
+}
 
 /// Windows: the app draws the title bar itself (mark, name, menus and the window buttons, above
 /// the sidebar and the top bar; `ui::caption`) and its resize edges: the system's caption is off
