@@ -60,21 +60,74 @@ pub struct Project {
     /// The browser profile its pages use (a `WebProfile` id, or `WEB_DEFAULT`); none: the
     /// Global one. A worktree's pages use its project's.
     pub web_profile: Option<String>,
+    /// What the Center Stage is currently displaying (Terminal tab or a Code/Diff/History/Logs tab).
+    pub stage_view: StageView,
+    /// Open non-file tool tabs shown in the unified Center Stage tab strip.
+    pub stage_tools: Vec<StageTool>,
+    /// When viewing a non-terminal tab in Center Stage, optionally show the active Terminal split beside it.
+    pub stage_split: bool,
+    /// Horizontal split ratio (left terminal fraction) when `stage_split` is active.
+    pub stage_split_ratio: f32,
 }
 
-/// A project's Browser panel: at the right of the terminals in Focus, like the Code drawer
-/// (one of the two shows). Each agent has a page of its own in it, and so does the user; the
-/// page in front follows the terminal the user picks.
+/// Which slim contextual navigator is open in the far-right panel (Browser uses `Panel::open`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RightRail {
+    Changes,
+    Files,
+    History,
+    Services,
+}
+
+/// What the unified Center Stage displays.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum StageView {
+    /// Active terminal tab (`Project::active_tab`).
+    #[default]
+    Terminal,
+    /// Open file in `App::editors[project]`.
+    File(PathBuf),
+    /// Full-width Changes diff viewer (`App::review`).
+    ChangesDiff,
+    /// Full-width History commit / PR / Issue detail (`App::history`).
+    HistoryDetail,
+    /// Full-width Dev Service live logs for a named service (`App::services[project]`).
+    ServiceLogs(String),
+}
+
+/// Non-file tool tabs pinned in the unified Center Stage tab strip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StageTool {
+    ChangesDiff,
+    HistoryDetail,
+    ServiceLogs(String),
+}
+
+impl StageTool {
+    pub fn view(&self) -> StageView {
+        match self {
+            StageTool::ChangesDiff => StageView::ChangesDiff,
+            StageTool::HistoryDetail => StageView::HistoryDetail,
+            StageTool::ServiceLogs(name) => StageView::ServiceLogs(name.clone()),
+        }
+    }
+}
+
+/// A project's right-panel state: wide Browser pages + slim contextual navigator (`rail`).
 #[derive(Clone, Debug, Default)]
 pub struct Panel {
     /// Its pages (browser ids), in the order of their tabs.
     pub pages: Vec<PaneId>,
     /// The page in front.
     pub front: Option<PaneId>,
-    /// Shown (in Focus, and in a tile big enough).
+    /// Browser panel shown (in Focus, and in a tile big enough).
     pub open: bool,
-    /// Share of the area beside the sidebar it takes (0: the default).
+    /// Active slim right navigator rail (takes precedence over Browser while set).
+    pub rail: Option<RightRail>,
+    /// Share of the area beside the sidebar the Browser takes (0: the default).
     pub width: f32,
+    /// Pixel width of the slim right navigator (`Files` / `Changes` / `History` / `Services`; 0: default).
+    pub rail_width: f32,
     /// It fills the area of the terminals for a while.
     pub max: bool,
     /// The user kept the terminals side by side, squeezed (no stacking for this project).
@@ -91,10 +144,16 @@ pub struct Panel {
     pub focus_width: f32,
 }
 
-/// The share of the area a panel takes by default, and its bounds.
+/// The share of the area the Browser panel takes by default, and its bounds.
 pub const PANEL_SHARE: f32 = 0.5;
-/// The least width a panel gets (a page narrower than this is a phone's).
+/// The least width a Browser panel gets (a page narrower than this is a phone's).
 pub const PANEL_MIN: f32 = 440.0;
+/// Default and bounds (px) for the slim right navigator rail (`Files` / `Changes` / `History` / `Services`).
+pub const PANEL_RAIL_W: f32 = 280.0;
+pub const PANEL_RAIL_MIN: f32 = 200.0;
+pub const PANEL_RAIL_MAX: f32 = 560.0;
+/// Default left-terminal ratio when Split-beside-Terminal is active in the Center Stage.
+pub const STAGE_SPLIT_DEFAULT: f32 = 0.46;
 
 /// Where Focus lays out a tab's panes and its project's panel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -150,9 +209,18 @@ pub fn place_panel(body: Rect, panel: &Panel, layout: &Layout, room: impl Fn(&[(
 }
 
 impl Panel {
-    /// The share of the area it takes.
+    /// The share of the area the Browser panel takes.
     pub fn share(&self) -> f32 {
         if self.width > 0.0 { self.width.clamp(0.15, 0.88) } else { PANEL_SHARE }
+    }
+
+    /// Pixel width of the slim right navigator rail (`Files` / `Changes` / `History` / `Services`).
+    pub fn rail_px(&self) -> f32 {
+        if self.rail_width > 0.0 {
+            self.rail_width.clamp(PANEL_RAIL_MIN, PANEL_RAIL_MAX)
+        } else {
+            PANEL_RAIL_W
+        }
     }
 
     /// Shown with a page in front.
@@ -427,12 +495,57 @@ impl Project {
             sessions_expanded: saved.sessions_expanded.unwrap_or(false),
             active_profile: saved.active_profile.clone(),
             web_profile: saved.web_profile.clone(),
+            stage_view: StageView::Terminal,
+            stage_tools: Vec::new(),
+            stage_split: false,
+            stage_split_ratio: STAGE_SPLIT_DEFAULT,
             panel: saved.browser_panel.as_ref().map_or_else(Panel::default, |b| Panel {
                 open: b.open,
                 width: b.width,
                 front: b.front,
                 ..Panel::default()
             }),
+        }
+    }
+
+    /// Activates an ephemeral tool preview tab (`Diff`, `History`, or `ServiceLogs`) in the Center
+    /// Stage, replacing any earlier tool preview tab so ephemeral tabs never pile up in the strip.
+    pub fn open_stage_tool(&mut self, tool: StageTool) {
+        self.stage_tools.clear();
+        self.stage_tools.push(tool.clone());
+        self.stage_view = tool.view();
+    }
+
+    /// Drops any ephemeral tool tab that is no longer the active Center Stage view.
+    pub fn prune_inactive_stage_tools(&mut self) {
+        self.stage_tools.retain(|t| t.view() == self.stage_view);
+    }
+
+    /// Closes all ephemeral tool tabs; if one was active, falls back to `StageView::Terminal`.
+    pub fn clear_stage_tools(&mut self) {
+        self.stage_tools.clear();
+        if matches!(
+            self.stage_view,
+            StageView::ChangesDiff | StageView::HistoryDetail | StageView::ServiceLogs(_)
+        ) {
+            self.stage_view = StageView::Terminal;
+        }
+    }
+
+    /// Removes `tool` from `stage_tools`; if it was active, falls back to another open tool or Terminal.
+    pub fn close_stage_tool(&mut self, tool: &StageTool) {
+        let was_active = self.stage_view == tool.view();
+        if let Some(pos) = self.stage_tools.iter().position(|t| t == tool) {
+            self.stage_tools.remove(pos);
+            if was_active {
+                self.stage_view = self
+                    .stage_tools
+                    .get(pos.min(self.stage_tools.len().saturating_sub(1)))
+                    .map(StageTool::view)
+                    .unwrap_or(StageView::Terminal);
+            }
+        } else if was_active {
+            self.stage_view = StageView::Terminal;
         }
     }
 
@@ -920,5 +1033,66 @@ mod tests {
         assert_eq!(moved.changed, 1);
         assert_eq!(moved.changes.get(&root.join("src/new_name.rs")), Some(&Change::Renamed));
         assert_eq!(moved.changes.len(), 1);
+    }
+
+    #[test]
+    fn rail_width_is_independent_from_browser_share() {
+        let mut p = Panel::default();
+        assert!((p.rail_px() - PANEL_RAIL_W).abs() < f32::EPSILON);
+        assert!((p.share() - PANEL_SHARE).abs() < f32::EPSILON);
+        p.rail_width = 120.0;
+        assert!((p.rail_px() - PANEL_RAIL_MIN).abs() < f32::EPSILON);
+        p.rail_width = 900.0;
+        assert!((p.rail_px() - PANEL_RAIL_MAX).abs() < f32::EPSILON);
+        p.width = 0.65;
+        p.rail_width = 290.0;
+        assert!((p.rail_px() - 290.0).abs() < f32::EPSILON);
+        assert!((p.share() - 0.65).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn unified_stage_tool_tabs_open_dedup_and_fallback_to_terminal() {
+        let save = ProjectSave {
+            id: 1,
+            name: "demo".into(),
+            path: PathBuf::from("/tmp/demo"),
+            color: 0,
+            preset: None,
+            tabs: Vec::new(),
+            active_tab: 0,
+            panes: Vec::new(),
+            editor_width: 0.0,
+            parent: None,
+            worktree: None,
+            worktree_setup: None,
+            trusted_worktree_setup_hash: None,
+            trusted_services_hash: None,
+            folded: false,
+            new_worktree: false,
+            browser_sites: Vec::new(),
+            ship: None,
+            sessions_expanded: None,
+            active_profile: None,
+            web_profile: None,
+            browser_panel: None,
+        };
+        let mut proj = Project::from_save(&save);
+        assert_eq!(proj.stage_view, StageView::Terminal);
+        proj.open_stage_tool(StageTool::ChangesDiff);
+        assert_eq!(proj.stage_tools.len(), 1);
+        assert_eq!(proj.stage_view, StageView::ChangesDiff);
+        // Switching to another ephemeral tool replaces the previous one so tabs never pile up.
+        proj.open_stage_tool(StageTool::ServiceLogs("web".into()));
+        assert_eq!(proj.stage_tools, vec![StageTool::ServiceLogs("web".into())]);
+        assert_eq!(proj.stage_view, StageView::ServiceLogs("web".into()));
+        // Switching back to Terminal prunes inactive ephemeral tool tabs automatically.
+        proj.stage_view = StageView::Terminal;
+        proj.prune_inactive_stage_tools();
+        assert!(proj.stage_tools.is_empty());
+        // Explicit close falls back to Terminal.
+        proj.open_stage_tool(StageTool::HistoryDetail);
+        proj.close_stage_tool(&StageTool::HistoryDetail);
+        assert!(proj.stage_tools.is_empty());
+        assert_eq!(proj.stage_view, StageView::Terminal);
     }
 }

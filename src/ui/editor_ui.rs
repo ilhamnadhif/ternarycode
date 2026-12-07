@@ -37,7 +37,7 @@ impl App {
             crate::devtest::record("files-column", col);
             ui.scope_builder(egui::UiBuilder::new().max_rect(col), |ui| {
                 ui.set_clip_rect(col);
-                self.files_column(ui, col);
+                self.files_column_ex(ui, col, true);
             });
             (Some(col), max_tree, Rect::from_min_max(pos2(col.right(), full.top()), full.max))
         } else {
@@ -92,14 +92,25 @@ impl App {
         }
     }
 
+    /// Renders the active open file directly inside the Center Stage (without a duplicate tab
+    /// strip, since open files already live in the unified Center Stage tab bar).
+    pub fn editor_stage_body(&mut self, ui: &mut Ui, project: ProjectId, root: PathBuf) {
+        let body = ui.max_rect();
+        self.editor_body_in(ui, project, &root, body);
+    }
+
     pub fn editor_panel(&mut self, ui: &mut Ui, project: ProjectId, root: PathBuf, files_toggle: bool) {
         let full = ui.max_rect();
         let tabs = Rect::from_min_size(full.min, vec2(full.width(), TAB_H));
         self.editor_tabs(ui, project, tabs, files_toggle);
         let body = Rect::from_min_max(pos2(full.left(), tabs.bottom()), full.max);
+        self.editor_body_in(ui, project, &root, body);
+    }
+
+    fn editor_body_in(&mut self, ui: &mut Ui, project: ProjectId, root: &Path, body: Rect) {
         let empty = self.editors.get(&project).is_none_or(|e| e.files.is_empty());
         if empty {
-            ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| self.editor_empty(ui, project, &root));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| self.editor_empty(ui, project, root));
             return;
         }
 
@@ -131,7 +142,7 @@ impl App {
         let ask_rect = Rect::from_min_size(pos2(body.left(), crumb.bottom()), vec2(body.width(), ask_h));
         let text_rect = Rect::from_min_max(pos2(body.left(), ask_rect.bottom()), pos2(body.right(), status.top()));
         self.want_line_marks(project);
-        self.editor_crumb(ui, project, &root, crumb);
+        self.editor_crumb(ui, project, root, crumb);
         if show_ask {
             self.editor_ask_strip(ui, ask_rect);
         }
@@ -171,11 +182,12 @@ impl App {
         let git = self.project(project).and_then(|x| x.git.clone());
         let Some(editor) = self.editors.get(&project) else { return };
         // Each file's git letter (M, A, D…) after its name.
-        let files: Vec<(String, bool, PathBuf, Option<crate::project::Change>)> =
-            editor.files.iter().map(|f| (f.name(), f.dirty(), f.path.clone(), git.as_ref().and_then(|g| g.changes.get(&f.path).copied()))).collect();
+        let files: Vec<(String, bool, bool, PathBuf, Option<crate::project::Change>)> =
+            editor.files.iter().map(|f| (f.name(), f.dirty(), f.preview, f.path.clone(), git.as_ref().and_then(|g| g.changes.get(&f.path).copied()))).collect();
         let active = editor.active;
         let strip = Rect::from_min_max(pos2(rect.left() + 8.0, rect.top()), pos2(rect.right() - 8.0, rect.bottom()));
         let mut select = None;
+        let mut pin_file = None;
         let mut close_file = None;
         let drag_id = egui::Id::new(("editor-tab-drag", project));
         let mut dragging: Option<usize> = ui.data(|d| d.get_temp(drag_id)).flatten();
@@ -193,14 +205,26 @@ impl App {
                 .show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
-                        for (i, (name, dirty, path, changed)) in files.iter().enumerate() {
+                        for (i, (name, dirty, preview, path, changed)) in files.iter().enumerate() {
                             let on = i == active;
                             // The one in front raised: its icon, name (Small Strong), letter, ×.
                             let font = if on { style::medium(style::SMALL) } else { egui::FontId::proportional(style::SMALL) };
-                            let galley = ui.painter().layout_no_wrap(name.clone(), font, egui::Color32::PLACEHOLDER);
+                            let mut job = egui::text::LayoutJob::default();
+                            job.append(
+                                name,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: font,
+                                    color: egui::Color32::PLACEHOLDER,
+                                    italics: *preview,
+                                    ..Default::default()
+                                },
+                            );
+                            let galley = ui.painter().layout_job(job);
+                            let italic_pad = if *preview { 2.0 } else { 0.0 };
                             let letter = changed.map(|c| ui.painter().layout_no_wrap(c.letter().to_string(), style::mono_semibold(style::DATA), super::explorer_ui::change_color(c, &p)));
                             let mark_w = letter.as_ref().map_or(0.0, |g| g.size().x + 6.0);
-                            let w = 9.0 + 13.0 + 6.0 + galley.size().x + mark_w + 6.0 + 12.0 + 9.0;
+                            let w = 9.0 + 13.0 + 6.0 + galley.size().x + italic_pad + mark_w + 6.0 + 12.0 + 9.0;
                             let (r, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click_and_drag());
                             tab_rects.push((i, r));
                             #[cfg(debug_assertions)]
@@ -229,10 +253,19 @@ impl App {
                             } else if tab_hot {
                                 painter.rect_filled(r, CornerRadius::same(style::RADIUS_ROW), p.hover);
                             }
-                            let (icon, _) = icons::file_icon(name, false, false, &p);
-                            painter.text(pos2(r.left() + 9.0 + 6.5, r.center().y), Align2::CENTER_CENTER, icon, style::icon_font(13.0), if on { p.text_muted } else { p.text_faint });
+                            icons::paint_entry_icon(
+                                painter,
+                                pos2(r.left() + 9.0 + 6.5, r.center().y),
+                                13.5,
+                                name,
+                                false,
+                                false,
+                                false,
+                                !on && !tab_hot,
+                                &p,
+                            );
                             let text_color = if on || tab_hot { p.text } else { p.text_muted };
-                            let gw = galley.size().x;
+                            let gw = galley.size().x + italic_pad;
                             painter.galley(pos2(r.left() + 9.0 + 13.0 + 6.0, r.center().y - galley.size().y / 2.0), galley, text_color);
                             if let Some(g) = letter {
                                 let c = changed.map(|c| super::explorer_ui::change_color(c, &p)).unwrap_or(p.text_faint);
@@ -250,10 +283,18 @@ impl App {
                             }
                             if close_resp.clicked() || resp.middle_clicked() {
                                 close_file = Some(i);
+                            } else if resp.double_clicked() {
+                                select = Some(i);
+                                pin_file = Some(i);
                             } else if resp.clicked() {
                                 select = Some(i);
                             }
-                            resp.on_hover_text(crate::paths::contract_tilde(path));
+                            let mut tip = crate::paths::contract_tilde(path);
+                            if *preview {
+                                tip.push('\n');
+                                tip.push_str(t("Preview — double-click or edit to keep open"));
+                            }
+                            resp.on_hover_text(tip);
                         }
                     });
                 });
@@ -315,6 +356,9 @@ impl App {
             && let Some(e) = self.editors.get_mut(&project)
         {
             e.active = i;
+        }
+        if let Some(i) = pin_file {
+            self.actions.push(Action::PinEditorFile(i));
         }
         if let Some(i) = close_file {
             self.actions.push(Action::CloseFile(i));
@@ -1009,6 +1053,7 @@ impl App {
             crate::devtest::record("editor-text", resp.rect.intersect(ui.clip_rect()));
             if resp.changed() && !read_only {
                 file.rev += 1;
+                file.preview = false;
                 file.lines = crate::editor::count_lines(&file.text);
                 if file.text.len() > crate::editor::MAX_HIGHLIGHT_LINE_LEN {
                     file.max_line_bytes = crate::editor::max_line_len(&file.text);

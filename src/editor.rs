@@ -96,6 +96,9 @@ pub struct OpenFile {
     /// the line numbers; and what they were worked out for (asked again when that changes).
     pub marks: Vec<tc_git::LineMark>,
     pub marks_key: Option<String>,
+    /// VS Code-style preview tab: single-clicking another file replaces this tab unless pinned
+    /// by double-clicking or editing the buffer.
+    pub preview: bool,
 }
 
 impl OpenFile {
@@ -105,6 +108,9 @@ impl OpenFile {
 
     pub fn refresh_dirty(&mut self) {
         self.dirty = self.text != self.saved;
+        if self.dirty {
+            self.preview = false;
+        }
     }
 
     pub fn name(&self) -> String {
@@ -277,6 +283,22 @@ impl Editor {
     pub fn file_mut(&mut self) -> Option<&mut OpenFile> {
         self.files.get_mut(self.active)
     }
+
+    /// Inserts a newly loaded file into the editor, replacing any existing clean preview tab when
+    /// `preview` is true (VS Code preview-tab behavior). Returns the active index.
+    pub fn insert_opened(&mut self, mut file: OpenFile, preview: bool) -> usize {
+        file.preview = preview;
+        if preview
+            && let Some(pi) = self.files.iter().position(|f| f.preview && !f.dirty())
+        {
+            self.files[pi] = file;
+            self.active = pi;
+            return pi;
+        }
+        self.files.push(file);
+        self.active = self.files.len() - 1;
+        self.active
+    }
 }
 
 pub enum OpenError {
@@ -369,6 +391,7 @@ pub fn load(path: &Path) -> Result<OpenFile, OpenError> {
         changed_by: None,
         marks: Vec::new(),
         marks_key: None,
+        preview: false,
     })
 }
 
@@ -417,6 +440,7 @@ impl OpenFile {
             changed_by: None,
             marks: Vec::new(),
             marks_key: None,
+            preview: false,
         }
     }
 }
@@ -740,7 +764,7 @@ fn ternary_theme(dark: bool) -> Theme {
     let (text, kw, func, ty, string, num, com, mac) = if dark {
         (0xdcdee4, 0xc49bff, 0x7aa7ff, 0xebc06a, 0x7fd19a, 0xf0894a, 0x72737c, 0x62ccd8)
     } else {
-        (0x1c1c20, 0x763fd0, 0x1f58c4, 0x9c5c00, 0x167942, 0xa84705, 0x80808a, 0x0d7588)
+        (0x1f2024, 0x6d3ac4, 0x1d58b8, 0x8c5105, 0x156f43, 0xa34506, 0x737580, 0x0d6d80)
     };
     let item = |scope: &str, color: u32, style: Option<FontStyle>| ThemeItem {
         scope: ScopeSelectors::from_str(scope).unwrap_or_default(),
@@ -1494,6 +1518,63 @@ mod incremental_highlight {
         let prompt = super::format_editor_selection_prompt("src/lib.rs", l0, l1, "rs", &code, "Check UTF-8 safety");
         assert!(prompt.starts_with("In `src/lib.rs` (L2-L3):\n```rs\n"));
         assert!(prompt.contains("Check UTF-8 safety"));
+    }
+
+    #[test]
+    fn preview_tab_replaces_clean_preview_until_pinned() {
+        use super::Editor;
+
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            let f = super::load(&p).ok().unwrap();
+            assert!(!f.preview);
+            (p, f)
+        };
+
+        let mut ed = Editor::default();
+        let (_pa, fa) = make("a.rs", "fn a() {}");
+        let (_pb, fb) = make("b.rs", "fn b() {}");
+        let (pc, fc) = make("c.rs", "fn c() {}");
+        let (pd, fd) = make("d.rs", "fn d() {}");
+        let (pe, fe) = make("e.rs", "fn e() {}");
+
+        // 1. Open pinned file A, then preview file B -> [A(pinned), B(preview)].
+        ed.insert_opened(fa, false);
+        ed.insert_opened(fb, true);
+        assert_eq!(ed.files.len(), 2);
+        assert!(!ed.files[0].preview);
+        assert!(ed.files[1].preview);
+        assert_eq!(ed.active, 1);
+
+        // 2. Single-clicking file C replaces clean preview tab B in-place -> [A(pinned), C(preview)].
+        ed.insert_opened(fc, true);
+        assert_eq!(ed.files.len(), 2);
+        assert_eq!(ed.files[1].path, pc);
+        assert!(ed.files[1].preview);
+        assert_eq!(ed.active, 1);
+
+        // 3. Editing C pins it automatically via refresh_dirty -> next preview D opens beside it.
+        ed.files[1].text.push_str("\n// edited");
+        ed.files[1].refresh_dirty();
+        assert!(ed.files[1].dirty());
+        assert!(!ed.files[1].preview);
+
+        ed.insert_opened(fd, true);
+        assert_eq!(ed.files.len(), 3);
+        assert_eq!(ed.files[1].path, pc);
+        assert_eq!(ed.files[2].path, pd);
+        assert!(ed.files[2].preview);
+        assert_eq!(ed.active, 2);
+
+        // 4. Pinning D keeps it open when previewing E -> [A, C, D(pinned), E(preview)].
+        ed.files[2].preview = false;
+        ed.insert_opened(fe, true);
+        assert_eq!(ed.files.len(), 4);
+        assert_eq!(ed.files[2].path, pd);
+        assert_eq!(ed.files[3].path, pe);
+        assert!(ed.files[3].preview);
     }
 }
 

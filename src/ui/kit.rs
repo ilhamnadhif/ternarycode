@@ -1379,7 +1379,7 @@ pub fn stepper(ui: &mut Ui, text: &str) -> i32 {
     let mut out = 0;
     if ui.is_rect_visible(rect) || resp.hovered() {
         let painter = ui.painter().clone();
-        let fill = if ui.visuals().dark_mode { p.inset } else { Color32::WHITE };
+        let fill = if ui.visuals().dark_mode { p.inset } else { p.surface };
         painter.rect(rect, CornerRadius::same(RADIUS), fill, Stroke::new(1.0, p.border_strong), StrokeKind::Inside);
         let minus = Rect::from_min_size(rect.min + vec2(1.0, 1.0), vec2(26.0, rect.height() - 2.0));
         let plus = Rect::from_min_size(egui::pos2(rect.right() - 27.0, rect.top() + 1.0), vec2(26.0, rect.height() - 2.0));

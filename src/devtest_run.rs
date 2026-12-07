@@ -549,7 +549,12 @@ impl App {
                     _ => self
                         .editors
                         .get(&id)
-                        .is_some_and(|e| e.visible && e.file().is_some_and(|f| f.path == path)),
+                        .is_some_and(|e| e.file().is_some_and(|f| f.path == path))
+                        && self.project(id).is_some_and(|p| {
+                            p.stage_view == crate::project::StageView::File(path.clone())
+                                || (self.panel_expanded(id)
+                                    && self.panel_tab(id) == Some(crate::ui::panel::PanelTab::Files))
+                        }),
                 };
                 Some(ok).filter(|ok| *ok)
             }

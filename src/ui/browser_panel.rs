@@ -45,13 +45,9 @@ impl App {
         self.project_mut(project).map(|p| &mut p.panel)
     }
 
-    /// The Code drawer shows for the project (the panel waits behind it).
+    /// A slim right navigator rail is showing for the project (the Browser panel waits behind it).
     pub fn drawer_shown(&self, project: ProjectId) -> bool {
-        self.zen_mode
-            || self.review.as_ref().is_some_and(|r| r.project == project && !r.expanded)
-            || self.history.as_ref().is_some_and(|h| h.project == project)
-            || self.services_view == Some(project)
-            || self.editors.get(&project).is_some_and(|e| e.visible)
+        self.zen_mode || self.panel_of(project).is_some_and(|p| p.rail.is_some())
     }
 
     /// The page the project's panel shows in Focus now: open, with a page in front, the Code
@@ -93,16 +89,14 @@ impl App {
         self.mark_dirty();
     }
 
-    /// The Code drawer of `project` closes (the panel takes its place).
+    /// Closes the slim right navigator rail of `project` (the Browser panel can take its place;
+    /// open Center Stage files, diffs, history details, and service logs stay intact).
     pub(crate) fn hide_drawer(&mut self, project: ProjectId) {
+        if let Some(panel) = self.panel_mut(project) {
+            panel.rail = None;
+        }
         if let Some(e) = self.editors.get_mut(&project) {
             e.visible = false;
-        }
-        if self.review.as_ref().is_some_and(|r| r.project == project && !r.expanded) {
-            self.review = None;
-        }
-        if self.history.as_ref().is_some_and(|h| h.project == project) {
-            self.history = None;
         }
         if self.services_view == Some(project) {
             self.services_view = None;
@@ -119,7 +113,9 @@ impl App {
             panel.open = false;
             panel.max = false;
         }
-        self.focus_request = self.current_pane();
+        if self.project(project).is_some_and(|p| p.stage_view == crate::project::StageView::Terminal || p.stage_split) {
+            self.focus_request = self.current_pane();
+        }
         self.mark_dirty();
     }
 

@@ -130,9 +130,15 @@ impl App {
     }
 
     /// Terminals take keys only while nothing floating over them does: a dialog, the palette,
-    /// the Review, the Inbox, a management view, Zen Mode, a browser page, a menu popup, or the attention list.
+    /// the Review, the Inbox, a management view, a full-width non-terminal Center Stage tab,
+    /// a browser page, a menu popup, or the attention list.
     pub fn terminals_take_keys(&self) -> bool {
-        self.dialog.is_none()
+        let stage_blocks_term = self.view == tc_core::model::View::Focus
+            && self.active.and_then(|id| self.project(id)).is_some_and(|p| {
+                p.stage_view != crate::project::StageView::Terminal && !p.stage_split
+            });
+        !stage_blocks_term
+            && self.dialog.is_none()
             && self.automation_draft.is_none()
             && self.palette.is_none()
             && !self.review_full()

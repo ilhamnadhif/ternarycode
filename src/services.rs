@@ -593,31 +593,54 @@ fn spawn_service_process(
 }
 
 impl App {
-    /// Opens the Services right panel for the active project and ensures `.ternarycode.toml` is loaded.
+    /// Opens the Services right navigator for the active project and ensures `.ternarycode.toml` is loaded.
     pub fn open_services(&mut self) {
         let Some(pid) = self.active else { return };
         self.exit_zen_mode();
-        self.review = None;
         self.review_close = false;
-        self.history = None;
-        if let Some(e) = self.editors.get_mut(&pid) {
-            e.visible = false;
-        }
         self.drawer_maximized = false;
         self.services_view = Some(pid);
+        if let Some(p) = self.project_mut(pid) {
+            p.panel.rail = Some(crate::project::RightRail::Services);
+            p.clear_stage_tools();
+        }
         self.show_focus();
         self.ensure_project_services(pid, false);
+        // Only focus a Service Logs tab automatically if a service is already running or has
+        // output; otherwise let the user inspect/trust/start a service from the right rail first.
+        let active_service = self.services.get(&pid).and_then(|ps| {
+            let pick = ps
+                .runtimes
+                .get(ps.selected)
+                .filter(|r| r.status == ServiceStatus::Running || !r.logs.is_empty())
+                .or_else(|| {
+                    ps.runtimes
+                        .iter()
+                        .find(|r| r.status == ServiceStatus::Running || !r.logs.is_empty())
+                });
+            pick.map(|r| r.spec.name.clone())
+        });
+        if let Some(name) = active_service
+            && let Some(p) = self.project_mut(pid)
+        {
+            p.open_stage_tool(crate::project::StageTool::ServiceLogs(name));
+        }
     }
 
-    /// Keeps the Services panel synced with whichever project is active in Focus view.
+    /// Keeps Dev Services synced with the active project whenever its right rail shows Services
+    /// or its Center Stage shows a Service logs tab.
     pub fn services_follow(&mut self) {
-        let Some(open_pid) = self.services_view else { return };
-        if Some(open_pid) == self.active {
+        let Some(pid) = self.active else {
+            self.services_view = None;
             return;
-        }
-        if let Some(next) = self.active {
-            self.services_view = Some(next);
-            self.ensure_project_services(next, false);
+        };
+        let wants = self.project(pid).is_some_and(|p| {
+            p.panel.rail == Some(crate::project::RightRail::Services)
+                || matches!(p.stage_view, crate::project::StageView::ServiceLogs(_))
+        });
+        if wants {
+            self.services_view = Some(pid);
+            self.ensure_project_services(pid, false);
         } else {
             self.services_view = None;
         }

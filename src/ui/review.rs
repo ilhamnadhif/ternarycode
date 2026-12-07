@@ -164,19 +164,46 @@ pub enum ReviewMsg {
 }
 
 impl App {
-    /// Review follows the project in view: another project chosen while it is open (the
-    /// sidebar, ⌘1–9, the palette, a jump to a pane) shows its own changes, as ⇧⌘R would there.
+    /// Keeps `self.review` synced with the active project: follows automatically when switching
+    /// projects while the Changes right rail is open, or reloads when returning to a project
+    /// whose right rail / Center Stage Diff tab wants Changes.
     pub fn review_follow(&mut self) {
-        let Some(r) = self.review.as_ref() else { return };
-        if Some(r.project) == self.active {
+        let Some(pid) = self.active else {
+            self.review = None;
+            return;
+        };
+        if self.review.as_ref().is_some_and(|r| r.project == pid) {
+            return;
+        }
+        let prev_rail_changes = self
+            .review
+            .as_ref()
+            .and_then(|r| self.project(r.project))
+            .is_some_and(|p| p.panel.rail == Some(crate::project::RightRail::Changes));
+        if prev_rail_changes {
+            self.review_filter.clear();
+            self.review_hunk = 0;
+            self.open_review(None);
+            return;
+        }
+        let wants = self.project(pid).is_some_and(|p| {
+            p.panel.rail == Some(crate::project::RightRail::Changes)
+                || p.stage_view == crate::project::StageView::ChangesDiff
+        });
+        if !wants {
+            self.review = None;
             return;
         }
         self.review_filter.clear();
         self.review_hunk = 0;
-        if self.active.is_some() {
-            self.open_review(None);
-        } else {
-            self.review = None;
+        let keep_rail = self.project(pid).and_then(|p| p.panel.rail);
+        let keep_stage = self.project(pid).map(|p| p.stage_view.clone());
+        self.open_review(None);
+        if let Some(p) = self.project_mut(pid) {
+            p.panel.rail = keep_rail;
+            if let Some(sv) = keep_stage {
+                p.stage_view = sv;
+            }
         }
     }
 
@@ -226,15 +253,16 @@ impl App {
         if self.view != tc_core::model::View::Focus {
             self.show_focus();
         }
-        // Always open docked inside the Code stage (`Files | Changes | History`).
+        // Dock Changes navigator in the slim right rail and show the full-width Diff tab in Center Stage.
         if self.review.as_ref().is_none_or(|r| r.project != project_id) {
             self.review_filter.clear();
             self.review_hunk = 0;
         }
-        self.history = None;
-        self.services_view = None;
         self.drawer_maximized = false;
-        self.editors.entry(project_id).or_insert_with(|| crate::editor::Editor { width: 0.54, ..Default::default() }).visible = true;
+        if let Some(p) = self.project_mut(project_id) {
+            p.panel.rail = Some(crate::project::RightRail::Changes);
+            p.open_stage_tool(crate::project::StageTool::ChangesDiff);
+        }
         let load = next_work();
         self.review_close = false;
         self.review = Some(Review {
@@ -532,6 +560,348 @@ impl App {
     /// is expanded ([`WIDE_W`] and wider) the files in a column at the left, the diff beside them.
     /// j / k change file, n / p hunk, ↵ opens it in the editor, space puts it in or out of the
     /// commit, ⇥ switches the base, Esc returns to the terminal.
+    /// Slim Changes navigator inside the far-right rail: base selector, conflict resolver banner,
+    /// changed file list (clicking any file opens/focuses the full-width Diff tab in Center Stage),
+    /// and the Commit / Ship composer at the bottom.
+    pub fn review_navigator(&mut self, ui: &mut Ui) {
+        let body = ui.max_rect();
+        let Some(r) = self.review.as_ref() else { return };
+        let pid = r.project;
+        let p = style::pal(ui);
+        let who = r.run.as_ref().map(|(agent, _, _)| agent.clone());
+        let base = r.base;
+        let branch = r.branch.clone();
+        let bases = self.review_bases();
+        let since = self.review_since();
+        let nfiles = r.files.len();
+        let has_box = r.error.is_none();
+        let fell_back = r.fell_back;
+        let loading = r.loading;
+        let error_msg = r.error.clone();
+        let (adds, dels): (u32, u32) = r.files.iter().fold((0, 0), |(a, d), f| (a + f.additions.unwrap_or(0), d + f.deletions.unwrap_or(0)));
+        let mut asks = Asks::default();
+
+        // Keyboard navigation once the Changes rail has been clicked.
+        let keys_id = egui::Id::new("review-keys");
+        let resp = ui.interact(body, keys_id, Sense::click());
+        let filter_area = ui.data(|d| d.get_temp::<Rect>(egui::Id::new("review-filter-rect"))).unwrap_or(Rect::NOTHING);
+        let ship_area = ui.data(|d| d.get_temp::<Rect>(egui::Id::new("ship-box-rect"))).unwrap_or(Rect::NOTHING);
+        let pressed_here = ui.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer.interact_pos().is_some_and(|pos| {
+                    body.contains(pos) && !filter_area.contains(pos) && !ship_area.contains(pos)
+                })
+        });
+        if resp.clicked() || pressed_here {
+            ui.memory_mut(|m| m.request_focus(keys_id));
+        }
+        let has_keys = ui.memory(|m| m.has_focus(keys_id));
+        if has_keys {
+            ui.memory_mut(|m| m.set_focus_lock_filter(keys_id, egui::EventFilter { escape: true, tab: true, ..Default::default() }));
+        }
+        let filter_id = egui::Id::new("review-filter");
+        let filter_focused = ui.ctx().memory(|m| m.focused().is_some_and(|f| f == filter_id));
+        let ship_typing = ui.ctx().memory(|m| m.focused().is_some_and(|f| f == App::ship_message_id(pid) || f == egui::Id::new(("ship-branch", pid))));
+        let mut to_terminal = false;
+        let filter_q = self.review_filter.trim().to_lowercase();
+        let visible: Vec<usize> = r
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| filter_q.is_empty() || f.path.to_lowercase().contains(&filter_q))
+            .map(|(i, _)| i)
+            .collect();
+        if !visible.is_empty() && !visible.contains(&r.selected) {
+            asks.select = Some(visible[0]);
+        }
+        if !self.overlay_open() && !self.updater.dialog_open && has_keys && !ship_typing {
+            ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
+                    to_terminal = true;
+                }
+                let sel = asks.select.unwrap_or(r.selected);
+                if i.consume_key(egui::Modifiers::NONE, Key::J)
+                    && let Some(&next) = visible.iter().find(|&&idx| idx > sel)
+                {
+                    asks.select = Some(next);
+                }
+                if i.consume_key(egui::Modifiers::NONE, Key::K)
+                    && let Some(&prev) = visible.iter().rev().find(|&&idx| idx < sel)
+                {
+                    asks.select = Some(prev);
+                }
+                if i.consume_key(egui::Modifiers::NONE, Key::N) {
+                    asks.hunk_step = 1;
+                }
+                if i.consume_key(egui::Modifiers::NONE, Key::P) {
+                    asks.hunk_step = -1;
+                }
+                if i.consume_key(egui::Modifiers::NONE, Key::Enter) {
+                    asks.open = true;
+                }
+                if i.consume_key(egui::Modifiers::NONE, Key::Space) && sel < nfiles {
+                    asks.toggle_in = Some(sel);
+                }
+                if i.consume_key(egui::Modifiers::NONE, Key::Tab) && bases.len() > 1 {
+                    let at = bases.iter().position(|(b, ..)| *b == base).unwrap_or(0);
+                    asks.switch = Some(bases[(at + 1) % bases.len()].0);
+                }
+            });
+        }
+        let close = std::mem::take(&mut self.review_close);
+        if let Some(b) = self.review_switch.take() {
+            asks.switch = Some(b);
+        }
+
+        let margin = 8.0;
+        let mut top = body.top() + 8.0;
+        if since.len() > 1 {
+            let (picked, bottom) = since_well(ui, pos2(body.left() + margin, top), (body.width() - margin * 2.0).max(80.0), &since, base, &p);
+            if picked.is_some() {
+                asks.switch = picked;
+            }
+            top = bottom + 8.0;
+        } else if let Some(only) = since.first() {
+            // Single base: compact 1-line summary header with +adds −dels to maximize file list room.
+            let row = Rect::from_min_size(pos2(body.left() + margin + 2.0, top), vec2((body.width() - (margin + 2.0) * 2.0).max(40.0), 22.0));
+            #[cfg(debug_assertions)]
+            crate::devtest::record(format!("review-base:{:?}", only.base), row);
+            let painter = ui.painter();
+            let cy = row.center().y;
+            let mut right = row.right();
+            if !loading && nfiles > 0 {
+                let mut job = egui::text::LayoutJob::default();
+                job.append(&format!("+{adds}"), 0.0, egui::TextFormat::simple(style::mono(style::DATA), p.ok));
+                job.append(&format!("−{dels}"), 5.0, egui::TextFormat::simple(style::mono(style::DATA), p.err));
+                let g = painter.layout_job(job);
+                right -= g.size().x;
+                painter.galley(pos2(right, cy - g.size().y / 2.0), g, p.text_faint);
+                right -= 8.0;
+            }
+            let mut tj = egui::text::LayoutJob::simple_singleline(only.title.clone(), style::medium(style::SMALL), p.text_muted);
+            tj.wrap = egui::text::TextWrapping::truncate_at_width((right - row.left()).max(20.0));
+            let tg = painter.layout_job(tj);
+            painter.galley(pos2(row.left(), cy - tg.size().y / 2.0), tg, p.text_muted);
+            top = row.bottom() + 6.0;
+        }
+
+        if base == Base::Branch
+            && let Some(b) = &branch
+        {
+            top = branch_summary(ui, body, top + 2.0, b, &p);
+        }
+        top = self.review_checkpoint_strip(ui, body, top + 2.0, margin, &mut asks);
+
+        // Prominent 1-click AI Merge Conflict Resolver banner whenever unresolved conflicts exist.
+        let (conflict_count, resolving_conflicts) = {
+            let ship_s = self.ship.get(&pid);
+            let cnt = ship_s.and_then(|s| s.facts.as_ref()).map_or(0, |f| f.conflicts.len());
+            let busy = ship_s.is_some_and(|s| s.resolving_conflicts);
+            (cnt, busy)
+        };
+        if conflict_count > 0 {
+            let dark = ui.visuals().dark_mode;
+            let banner_area = Rect::from_min_max(pos2(body.left() + margin, top + 2.0), pos2(body.right() - margin, body.bottom()));
+            let mut resolve_clicked = false;
+            let resp = ui.scope_builder(egui::UiBuilder::new().max_rect(banner_area), |ui| {
+                egui::Frame::new()
+                    .fill(style::tint(p.err, dark))
+                    .stroke(Stroke::new(1.0, p.err))
+                    .corner_radius(CornerRadius::same(style::RADIUS))
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width((banner_area.width() - 20.0).max(120.0));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                                kit::icon(ui, icons::WARNING, 14.0, p.err);
+                                ui.label(
+                                    RichText::new(tf(
+                                        "Merge conflicts in {}",
+                                        &[&crate::i18n::count(conflict_count, t("1 file"), t("{} files"))],
+                                    ))
+                                    .font(style::semibold(style::SMALL))
+                                    .color(p.text),
+                                );
+                                let lbl = if resolving_conflicts { t("Reading conflicts…") } else { t("Resolve with Agent") };
+                                let btn = kit::button_ex(ui, kit::Kind::Primary, Some(icons::WRENCH), lbl, true);
+                                #[cfg(debug_assertions)]
+                                crate::devtest::record("review-resolve-conflicts", btn.rect);
+                                if btn.clicked() && !resolving_conflicts {
+                                    resolve_clicked = true;
+                                }
+                            });
+                        });
+                    });
+            });
+            top = resp.response.rect.bottom() + 6.0;
+            if resolve_clicked {
+                self.ship_resolve_conflicts(pid);
+            }
+        }
+
+        // Filter changed files input.
+        let mut filter = self.review_filter.clone();
+        if nfiles > 0 || !filter.is_empty() || filter_focused {
+            let filter_rect = Rect::from_min_size(pos2(body.left() + margin, top), vec2((body.width() - margin * 2.0).max(40.0), 28.0));
+            let fresp = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(filter_rect), |ui| {
+                    kit::filter_field(ui, filter_id, &mut filter, Some(icons::FUNNEL), t("Filter changed files"), filter_rect.width())
+                })
+                .inner;
+            if fresp.has_focus() {
+                ui.memory_mut(|m| m.set_focus_lock_filter(filter_id, egui::EventFilter { escape: true, ..Default::default() }));
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+                    if !filter.is_empty() {
+                        filter.clear();
+                    } else {
+                        ui.memory_mut(|m| m.request_focus(keys_id));
+                    }
+                }
+            }
+            self.review_filter = filter.clone();
+            top = filter_rect.bottom() + 6.0;
+            ui.data_mut(|d| d.insert_temp(egui::Id::new("review-filter-rect"), filter_rect));
+        } else {
+            ui.data_mut(|d| d.insert_temp(egui::Id::new("review-filter-rect"), Rect::NOTHING));
+        }
+
+        // Bottom: worktree actions + Commit/Ship composer.
+        let mut foot_top = body.bottom();
+        if base == Base::Branch && branch.is_some() {
+            foot_top = self.review_branch_actions(ui, body, branch.as_ref()).top();
+        }
+        if has_box {
+            let limit = (top + 2.0 * (FILE_ROW_H + 1.0)).min(foot_top);
+            foot_top = self.ship_box(ui, Rect::from_min_max(pos2(body.left(), limit), pos2(body.right(), foot_top)));
+        }
+        if fell_back {
+            let text = tf("{} changed nothing since it started: these are the changes since the last commit.", &[who.as_deref().unwrap_or("")]);
+            let g = ui.painter().layout(text, egui::FontId::proportional(style::SMALL), p.text_faint, (body.width() - 24.0).max(60.0));
+            let note_top = foot_top - g.size().y - 16.0;
+            if note_top > top + 36.0 {
+                ui.painter().hline(body.x_range(), note_top + 0.5, Stroke::new(1.0, p.border));
+                ui.painter().galley(pos2(body.left() + 12.0, note_top + 8.0), g, p.text_faint);
+                foot_top = note_top;
+            }
+        }
+
+        let list = Rect::from_min_max(pos2(body.left() + margin, top), pos2(body.right() - margin, foot_top.max(top)));
+        if loading {
+            centered(ui, list, t("Looking at the working tree…"), p.text_muted);
+        } else if let Some(err) = error_msg {
+            centered(ui, list, &err, p.err);
+        } else if nfiles == 0 {
+            let msg = match base {
+                Base::Run => t("No files changed in this run yet"),
+                Base::Head => t("No changes since the last commit"),
+                Base::Branch => t("Nothing changed on this branch"),
+            };
+            centered(ui, list, msg, p.text_faint);
+        } else {
+            self.review_file_rows(ui, list, &filter, has_box, &mut asks);
+        }
+
+        let focus_diff = asks.select.is_some();
+        self.apply_review_asks(ui, keys_id, asks, to_terminal, close, false);
+        if focus_diff && let Some(proj) = self.project_mut(pid) {
+            proj.open_stage_tool(crate::project::StageTool::ChangesDiff);
+        }
+    }
+
+    /// Full-width Changes diff viewer rendered directly inside the unified Center Stage.
+    pub fn review_stage_diff(&mut self, ui: &mut Ui, pid: ProjectId) {
+        let body = ui.max_rect();
+        let p = style::pal(ui);
+        if self.review.as_ref().is_none_or(|r| r.project != pid) {
+            centered(ui, body, t("Looking at the working tree…"), p.text_muted);
+            return;
+        }
+        let Some(r) = self.review.as_ref() else { return };
+        let wide = body.width() >= 640.0;
+        let who = r.run.as_ref().map(|(agent, _, _)| agent.clone());
+        let run_age = r.run.as_ref().map(|(_, at, _)| super::status::age(*at));
+        let base = r.base;
+        let bases = self.review_bases();
+        let head_count = bases.iter().find(|(b, ..)| *b == Base::Head).and_then(|(.., n)| *n).unwrap_or(0);
+        let has_box = r.error.is_none();
+        let mut asks = Asks::default();
+
+        // Keyboard shortcuts when the Center Stage Diff tab is focused (n/p hunk, j/k file, Enter open).
+        let keys_id = egui::Id::new("review-stage-keys");
+        let comment_area = ui.data(|d| d.get_temp::<Rect>(egui::Id::new("review-comment-rect"))).unwrap_or(Rect::NOTHING);
+        let comment_typing = ui.ctx().memory(|m| m.focused().is_some_and(|f| f == egui::Id::new("review-comment-edit")));
+        let pressed_here = ui.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer.interact_pos().is_some_and(|pos| body.contains(pos) && !comment_area.contains(pos))
+        });
+        if pressed_here {
+            ui.memory_mut(|m| m.request_focus(keys_id));
+        }
+        let has_keys = ui.memory(|m| m.has_focus(keys_id));
+        if has_keys {
+            ui.memory_mut(|m| m.set_focus_lock_filter(keys_id, egui::EventFilter { escape: true, ..Default::default() }));
+        }
+        let nfiles = r.files.len();
+        let mut to_terminal = false;
+        if !self.overlay_open() && !self.updater.dialog_open && has_keys && !comment_typing {
+            ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
+                    to_terminal = true;
+                }
+                if i.consume_key(egui::Modifiers::NONE, Key::J) && r.selected + 1 < nfiles {
+                    asks.select = Some(r.selected + 1);
+                }
+                if i.consume_key(egui::Modifiers::NONE, Key::K) && r.selected > 0 {
+                    asks.select = Some(r.selected - 1);
+                }
+                if i.consume_key(egui::Modifiers::NONE, Key::N) {
+                    asks.hunk_step = 1;
+                }
+                if i.consume_key(egui::Modifiers::NONE, Key::P) {
+                    asks.hunk_step = -1;
+                }
+                if i.consume_key(egui::Modifiers::NONE, Key::Enter) {
+                    asks.open = true;
+                }
+            });
+        }
+
+        let mut show_head = false;
+        if r.loading {
+            centered(ui, body, t("Looking at the working tree…"), p.text_muted);
+        } else if let Some(e) = &r.error {
+            centered(ui, body, e, p.err);
+        } else if r.files.is_empty() {
+            match base {
+                Base::Run => {
+                    let title = tf("{} hasn’t changed any files yet", &[who.as_deref().unwrap_or("")]);
+                    let age = run_age.as_deref().unwrap_or("");
+                    let sub = if head_count > 0 {
+                        tf("It started {} ago; its work so far is in the terminal. {} changed since the last commit.", &[age, &crate::i18n::count(head_count, t("1 file"), t("{} files"))])
+                    } else {
+                        tf("It started {} ago; its work so far is in the terminal.", &[age])
+                    };
+                    let button = (head_count > 0).then(|| crate::i18n::count(head_count, t("Show the change"), t("Show the {} changes")));
+                    show_head = empty_state(ui, body, icons::SPARKLE, &title, &sub, button.as_deref());
+                }
+                Base::Head => {
+                    empty_state(ui, body, icons::CHECK_CIRCLE, t("No changes since the last commit"), t("What agents change shows up here."), None);
+                }
+                Base::Branch => {
+                    empty_state(ui, body, icons::GIT_BRANCH, t("Nothing changed on this branch"), t("Its commits and what is not committed yet show up here."), None);
+                }
+            }
+        } else if r.files.get(r.selected).is_some() {
+            self.review_diff(ui, body, wide, false, has_box, bases.len(), &mut asks);
+        }
+        if show_head {
+            asks.switch = Some(Base::Head);
+        }
+        self.apply_review_asks(ui, keys_id, asks, to_terminal, false, false);
+    }
+
+    /// Expanded two-column Changes view (used when `⇧⌘E` expands the right panel to full width).
     pub fn review_drawer(&mut self, ui: &mut Ui) {
         let body = ui.max_rect();
         let Some(r) = self.review.as_ref() else { return };
@@ -921,7 +1291,7 @@ impl App {
                 }
             }
         } else if r.files.get(r.selected).is_some() {
-            self.review_diff(ui, diff_rect, wide, has_box, bases.len(), &mut asks);
+            self.review_diff(ui, diff_rect, wide, true, has_box, bases.len(), &mut asks);
         }
         if show_head {
             asks.switch = Some(Base::Head);
@@ -943,6 +1313,18 @@ impl App {
             }
         }
 
+        self.apply_review_asks(ui, keys_id, asks, to_terminal, close, true);
+    }
+
+    fn apply_review_asks(
+        &mut self,
+        ui: &mut Ui,
+        keys_id: egui::Id,
+        asks: Asks,
+        to_terminal: bool,
+        close: bool,
+        close_review_on_open: bool,
+    ) {
         // ----- what was asked -----------------------------------------------------------------
         if asks.toggle_files {
             self.review_files_collapsed = !self.review_files_collapsed;
@@ -962,7 +1344,9 @@ impl App {
         {
             let line = r.diff.as_ref().and_then(|d| d.hunks.get(cur_hunk)).map(|h| h.new_start as usize);
             let path = r.root.join(&f.path);
-            self.review = None;
+            if close_review_on_open {
+                self.review = None;
+            }
             self.actions.push(Action::OpenFile(path, line));
             return;
         }
@@ -1001,9 +1385,18 @@ impl App {
         }
         if to_terminal {
             ui.memory_mut(|m| m.surrender_focus(keys_id));
+            if let Some(pid) = self.active
+                && let Some(p) = self.project_mut(pid)
+            {
+                p.stage_view = crate::project::StageView::Terminal;
+                p.prune_inactive_stage_tools();
+            }
             self.focus_request = self.current_pane();
         }
         if close {
+            if let Some(pid) = self.active {
+                self.close_panel(pid);
+            }
             self.review = None;
             self.focus_request = self.current_pane();
         }
@@ -1123,8 +1516,9 @@ impl App {
     }
 
     /// The selected file's diff in `rect`: its head (change, path, + −, the hunk shown, Open),
-    /// the names of Split's sides, the hunks; expanded, Unified | Split and the keys at the foot.
-    fn review_diff(&mut self, ui: &mut Ui, rect: Rect, wide: bool, has_box: bool, nbases: usize, asks: &mut Asks) {
+    /// the names of Split's sides, the hunks; expanded/wide, Unified | Split and the keys at the foot.
+    #[allow(clippy::too_many_arguments)]
+    fn review_diff(&mut self, ui: &mut Ui, rect: Rect, wide: bool, show_files_toggle: bool, has_box: bool, nbases: usize, asks: &mut Asks) {
         let p = style::pal(ui);
         let Some(r) = self.review.as_ref() else { return };
         let Some(f) = r.files.get(r.selected) else { return };
@@ -1192,9 +1586,9 @@ impl App {
             })
             .inner;
 
-        // Left: optional Hide/Show files toggle (wide), then the change, the path, + − and their share.
+        // Left: optional Hide/Show files toggle (expanded two-column only), then the change, path, + −.
         let mut x = head.left() + 12.0;
-        if wide {
+        if wide && show_files_toggle {
             let tb = Rect::from_center_size(pos2(x + 11.0, cy), vec2(22.0, 22.0));
             let tbtn = ui
                 .scope_builder(egui::UiBuilder::new().max_rect(tb), |ui| {

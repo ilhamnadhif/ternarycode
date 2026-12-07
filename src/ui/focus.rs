@@ -134,8 +134,9 @@ impl App {
         }
         let Some(pid) = self.active else { return };
         let compact = ui.available_width() < 760.0;
-        // The panel's four toggles, in an inset group (the open one tinted).
+        // The panel's five toggles, in an inset group (the open one tinted).
         let open = self.panel_tab(pid);
+        let changed = self.project(pid).and_then(|x| x.git.as_ref()).map_or(0, |g| g.changed);
         let agent_page = matches!(self.browser_button_state(), Some(super::browser_ui::WebButton::Agent(..)));
         let services_running = self.running_services_count(pid) > 0;
         let group = ui
@@ -160,7 +161,12 @@ impl App {
                         .inner;
                     #[cfg(debug_assertions)]
                     crate::devtest::record(format!("panel-toggle:{tab:?}"), resp.rect);
-                    if tab == super::panel::PanelTab::Browser && agent_page {
+                    if tab == super::panel::PanelTab::Changes && changed > 0 {
+                        let p = style::pal(ui);
+                        let c = pos2(r.right() - 6.0, r.top() + 6.0);
+                        ui.painter().circle_filled(c, 4.0, p.chrome);
+                        ui.painter().circle_filled(c, 2.5, p.accent);
+                    } else if tab == super::panel::PanelTab::Browser && agent_page {
                         // An agent is using a page: a dot on the globe.
                         let p = style::pal(ui);
                         let c = pos2(r.right() - 6.0, r.top() + 6.0);
@@ -394,37 +400,91 @@ impl App {
             return;
         };
 
+        // Reconcile Center Stage view with open files so closed files never leave a dangling tab.
+        let mut stage_view = self
+            .project(pid)
+            .map(|x| x.stage_view.clone())
+            .unwrap_or(crate::project::StageView::Terminal);
+        if let crate::project::StageView::File(ref path) = stage_view {
+            if let Some(e) = self.editors.get_mut(&pid)
+                && let Some(idx) = e.files.iter().position(|f| f.path == *path)
+            {
+                e.active = idx;
+            } else {
+                let fallback = self
+                    .editors
+                    .get(&pid)
+                    .and_then(|e| e.file())
+                    .map(|f| crate::project::StageView::File(f.path.clone()))
+                    .unwrap_or(crate::project::StageView::Terminal);
+                if let Some(proj) = self.project_mut(pid) {
+                    proj.stage_view = fallback.clone();
+                }
+                stage_view = fallback;
+            }
+        }
+        let stage_tools: Vec<crate::project::StageTool> = self
+            .project(pid)
+            .map(|x| x.stage_tools.clone())
+            .unwrap_or_default();
+        let stage_split = self.project(pid).is_some_and(|x| x.stage_split);
+        let stage_split_ratio = self
+            .project(pid)
+            .map_or(crate::project::STAGE_SPLIT_DEFAULT, |x| x.stage_split_ratio);
+        let editor_files: Vec<(usize, String, bool, bool, std::path::PathBuf, Option<crate::project::Change>)> = self
+            .editors
+            .get(&pid)
+            .map(|e| {
+                e.files
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| (i, f.name(), f.dirty(), f.preview, f.path.clone(), git.as_ref().and_then(|g| g.changes.get(&f.path).copied())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let on_terminal = stage_view == crate::project::StageView::Terminal;
+
         let style = self.term_style(ui);
         let scheme = style.scheme;
         self.cell = Some(style.cell);
-        // The stage is one sheet in the terminal's own colour: its tabs at the top, its panes
-        // below them, hairlines between them.
-        paint_sheet_fill(ui.painter(), stage, scheme.background, &p, SheetLook::Plain);
+        let strip_bg = if on_terminal { scheme.background } else { p.canvas };
+        // The unified stage is one sheet: terminal tabs + open file/tool tabs at the top, content below.
+        paint_sheet_fill(ui.painter(), stage, strip_bg, &p, SheetLook::Plain);
         #[cfg(debug_assertions)]
         crate::devtest::record("stage", stage);
         let strip_row = Rect::from_min_max(pos2(stage.left() + 6.0, stage.top()), pos2(stage.right() - 8.0, stage.top() + TAB_STRIP_H));
-        // When the active tab has a single terminal pane, fold its status, account chip and pane
-        // menu right into the 40 px tab strip so there is no duplicate header row below it.
-        let single_term_pane = self
-            .project(pid)
-            .and_then(|x| x.tab())
-            .and_then(|t| {
-                let ps = t.layout.panes();
-                (ps.len() == 1).then(|| ps[0])
-            })
-            .filter(|id| !self.browsers.contains_key(id));
-        let right_used = self.stage_strip_right(ui, strip_row, single_term_pane);
+        // When the active tab is a single terminal pane, fold its status, account chip and pane
+        // menu right into the 40 px tab strip; on non-terminal tabs show the Split-beside-Terminal toggle.
+        let single_term_pane = if on_terminal {
+            self.project(pid)
+                .and_then(|x| x.tab())
+                .and_then(|t| {
+                    let ps = t.layout.panes();
+                    (ps.len() == 1).then(|| ps[0])
+                })
+                .filter(|id| !self.browsers.contains_key(id))
+        } else {
+            None
+        };
+        let right_used = if on_terminal {
+            self.stage_strip_right(ui, strip_row, single_term_pane)
+        } else {
+            self.stage_strip_doc_right(ui, strip_row, stage_split)
+        };
         let tabs_row = Rect::from_min_max(strip_row.min, pos2((right_used - 8.0).max(strip_row.left()), strip_row.bottom()));
         let mut tab_rects: Vec<Rect> = Vec::with_capacity(tabs.len());
+        let mut last_tab_right: Option<f32> = None;
         // The part of the strip in view (tabs scrolled out of it are no place to drop on).
         let mut strip_shown: Option<Rect> = None;
+        let total_tabs = tabs.len() + editor_files.len() + stage_tools.len();
+        let active_key = (stage_view.clone(), active_tab, total_tabs);
         ui.scope_builder(egui::UiBuilder::new().max_rect(tabs_row).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
             ui.set_clip_rect(tabs_row.intersect(ui.clip_rect()));
-            let plus_w = 26.0 + 2.0;
+            let plus_w = 26.0 + 4.0;
             let strip = Rect::from_min_max(pos2(tabs_row.left(), tabs_row.center().y - 14.0), pos2((tabs_row.right() - plus_w).max(tabs_row.left()), tabs_row.center().y + 14.0));
             let seen_id = egui::Id::new(("tab-strip-active", pid));
-            let scroll_to_active = ui.data(|d| d.get_temp::<(usize, usize)>(seen_id)) != Some((active_tab, tabs.len()));
-            ui.data_mut(|d| d.insert_temp(seen_id, (active_tab, tabs.len())));
+            let scroll_to_active = ui.data(|d| d.get_temp::<(crate::project::StageView, usize, usize)>(seen_id)).as_ref() != Some(&active_key);
+            ui.data_mut(|d| d.insert_temp(seen_id, active_key));
             let strip_used = ui
                 .scope_builder(egui::UiBuilder::new().max_rect(strip).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
                     ui.style_mut().always_scroll_the_only_direction = true;
@@ -437,9 +497,10 @@ impl App {
                         .show(ui, |ui| {
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 2.0;
+                                // 1) Terminal tabs
                                 for (i, label, waiting, doing, focused, progress, web, agent) in &tabs {
                                     let dragging = self.tab_drag == Some(*i);
-                                    let on = *i == active_tab;
+                                    let on = on_terminal && *i == active_tab;
                                     let (r, close) = terminal_tab(ui, label, waiting.as_ref().map(|w| w.0), on, dragging, tabs.len() > 1, *progress, *web, *agent);
                                     if close {
                                         self.actions.push(Action::CloseTab(*i));
@@ -450,6 +511,7 @@ impl App {
                                     #[cfg(debug_assertions)]
                                     crate::devtest::record(format!("tab:{i}"), r.rect);
                                     tab_rects.push(r.rect);
+                                    last_tab_right = Some(r.rect.right());
                                     if r.hovered() || r.is_pointer_button_down_on() {
                                         self.tabs_hot = true;
                                     }
@@ -484,6 +546,64 @@ impl App {
                                         r.context_menu(|ui| self.pane_menu(ui, *focused));
                                     }
                                 }
+
+                                // Subtle divider between live terminal tabs and opened code/tool tabs.
+                                if !editor_files.is_empty() || !stage_tools.is_empty() {
+                                    let (sep_r, _) = ui.allocate_exact_size(vec2(9.0, 28.0), Sense::hover());
+                                    ui.painter().vline(
+                                        sep_r.center().x,
+                                        (sep_r.center().y - 7.0)..=(sep_r.center().y + 7.0),
+                                        Stroke::new(1.0, p.border_strong),
+                                    );
+                                    last_tab_right = Some(sep_r.right());
+                                }
+
+                                // 2) Open Code Editor file tabs
+                                for (idx, fname, dirty, preview, fpath, fchange) in &editor_files {
+                                    let on = matches!(&stage_view, crate::project::StageView::File(p) if p == fpath);
+                                    let (r, close) = stage_file_tab(ui, pid, *idx, fname, *dirty, *preview, *fchange, on);
+                                    #[cfg(debug_assertions)]
+                                    crate::devtest::record(format!("editor-tab:{idx}"), r.rect);
+                                    if on && scroll_to_active {
+                                        r.scroll_to_me(None);
+                                    }
+                                    last_tab_right = Some(r.rect.right());
+                                    if close || r.middle_clicked() {
+                                        self.actions.push(Action::CloseFile(*idx));
+                                    } else if r.double_clicked() {
+                                        self.actions.push(Action::SelectStageFile(fpath.clone()));
+                                        self.actions.push(Action::PinEditorFile(*idx));
+                                    } else if r.clicked() {
+                                        self.actions.push(Action::SelectStageFile(fpath.clone()));
+                                    }
+                                    let mut tip = crate::paths::contract_tilde(fpath);
+                                    if *preview {
+                                        tip.push('\n');
+                                        tip.push_str(t("Preview — double-click or edit to keep open"));
+                                    }
+                                    r.on_hover_text(tip);
+                                }
+
+                                // 3) Open Stage Tool tabs (Diff, History detail, Service logs)
+                                for (ti, tool) in stage_tools.iter().enumerate() {
+                                    let on = stage_view == tool.view();
+                                    let (icon, icon_col, label, tip, dev_id) = self.stage_tool_meta(pid, tool, &p);
+                                    let (r, close) = stage_tool_tab(ui, pid, ti, icon, icon_col, &label, on);
+                                    #[cfg(debug_assertions)]
+                                    crate::devtest::record(dev_id, r.rect);
+                                    #[cfg(not(debug_assertions))]
+                                    let _ = dev_id;
+                                    if on && scroll_to_active {
+                                        r.scroll_to_me(None);
+                                    }
+                                    last_tab_right = Some(r.rect.right());
+                                    if close || r.middle_clicked() {
+                                        self.actions.push(Action::CloseStageTool(tool.clone()));
+                                    } else if r.clicked() {
+                                        self.actions.push(Action::SelectStageTool(tool.clone()));
+                                    }
+                                    r.on_hover_text(tip);
+                                }
                             });
                         });
                     let shown = out.inner_rect;
@@ -491,13 +611,13 @@ impl App {
                     let offset = out.state.offset.x;
                     let fade_w = 24.0_f32.min(shown.width() / 2.0);
                     if offset > 0.5 {
-                        kit::fade(ui.painter(), Rect::from_min_max(shown.min, pos2(shown.left() + fade_w, shown.bottom())), scheme.background, false);
+                        kit::fade(ui.painter(), Rect::from_min_max(shown.min, pos2(shown.left() + fade_w, shown.bottom())), strip_bg, false);
                     }
                     if offset + shown.width() < out.content_size.x - 0.5 {
-                        kit::fade(ui.painter(), Rect::from_min_max(pos2(shown.right() - fade_w, shown.top()), shown.max), scheme.background, true);
+                        kit::fade(ui.painter(), Rect::from_min_max(pos2(shown.right() - fade_w, shown.top()), shown.max), strip_bg, true);
                     }
                     // Just after the last tab (the strip is only as wide as the tabs need).
-                    tab_rects.last().map_or(shown.left(), |r| r.right()).min(shown.right())
+                    last_tab_right.unwrap_or(shown.left()).min(shown.right())
                 })
                 .inner;
             let plus = Rect::from_center_size(pos2(strip_used + 4.0 + 13.0, tabs_row.center().y), vec2(26.0, 26.0));
@@ -512,7 +632,190 @@ impl App {
         ui.painter().hline((stage.left() + 1.0)..=(stage.right() - 1.0), line_y + 0.5, Stroke::new(1.0, p.border));
         let panes_area = Rect::from_min_max(pos2(stage.left() + 1.0, line_y + 1.0), pos2(stage.right() - 1.0, stage.bottom() - 1.0));
 
-        // ----- panes -------------------------------------------------------------------------
+        // ----- unified stage body: terminal panes, split terminal+doc, or full-width doc/tool -----
+        let has_panel = panel.is_some();
+        let browser_beside = panel.is_some_and(|(_, t)| t == super::panel::PanelTab::Browser);
+        if on_terminal {
+            self.render_terminal_panes(ui, pid, panes_area, active_tab, has_panel, browser_beside, &tab_rects, strip_shown);
+        } else if stage_split && panes_area.width() >= 540.0 {
+            let ratio = stage_split_ratio.clamp(0.22, 0.78);
+            let split_x = (panes_area.left() + panes_area.width() * ratio).round();
+            let term_area = Rect::from_min_max(panes_area.min, pos2(split_x - 0.5, panes_area.bottom()));
+            let doc_area = Rect::from_min_max(pos2(split_x + 0.5, panes_area.top()), panes_area.max);
+            if scheme.background != p.canvas {
+                ui.painter().rect_filled(term_area, CornerRadius::ZERO, scheme.background);
+            }
+            self.render_terminal_panes(ui, pid, term_area, active_tab, true, browser_beside, &tab_rects, strip_shown);
+            ui.painter().vline(split_x, panes_area.y_range(), Stroke::new(1.0, p.border));
+            self.render_stage_content(ui, pid, doc_area, &stage_view);
+            // Draggable vertical divider between Terminal (left) and active Document/Tool (right).
+            let grab = Rect::from_min_max(pos2(split_x - DIVIDER_GRAB, panes_area.top()), pos2(split_x + DIVIDER_GRAB, panes_area.bottom()));
+            let dr = ui.interact(grab, egui::Id::new(("stage-split-edge", pid)), Sense::click_and_drag());
+            #[cfg(debug_assertions)]
+            crate::devtest::record("stage-split-edge", grab);
+            if dr.hovered() || dr.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                ui.painter().rect_filled(
+                    Rect::from_center_size(pos2(split_x, panes_area.center().y), vec2(2.0, (panes_area.height() - 16.0).max(0.0))),
+                    CornerRadius::same(1),
+                    p.accent,
+                );
+            }
+            if dr.double_clicked()
+                && let Some(proj) = self.project_mut(pid)
+            {
+                proj.stage_split_ratio = crate::project::STAGE_SPLIT_DEFAULT;
+            } else if dr.dragged()
+                && let Some(pos) = dr.interact_pointer_pos()
+                && let Some(proj) = self.project_mut(pid)
+            {
+                proj.stage_split_ratio = ((pos.x - panes_area.left()) / panes_area.width().max(1.0)).clamp(0.22, 0.78);
+            }
+        } else {
+            self.last_body = Some(panes_area);
+            self.tab_drop(ui, &tab_rects, strip_shown, &[], active_tab);
+            self.render_stage_content(ui, pid, panes_area, &stage_view);
+        }
+    }
+
+    /// Renders a non-terminal Center Stage tab (Code Editor, Full-width Diff, History Detail, or Service Logs).
+    fn render_stage_content(&mut self, ui: &mut Ui, pid: tc_core::ProjectId, area: Rect, view: &crate::project::StageView) {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+            ui.set_clip_rect(area.intersect(ui.clip_rect()));
+            match view {
+                crate::project::StageView::Terminal => {}
+                crate::project::StageView::File(_) => {
+                    let root = self.project(pid).map(|x| x.path.clone()).unwrap_or_default();
+                    self.editor_stage_body(ui, pid, root);
+                }
+                crate::project::StageView::ChangesDiff => {
+                    self.review_stage_diff(ui, pid);
+                }
+                crate::project::StageView::HistoryDetail => {
+                    self.history_stage_detail(ui, pid);
+                }
+                crate::project::StageView::ServiceLogs(name) => {
+                    self.services_stage_logs(ui, pid, name);
+                }
+            }
+        });
+    }
+
+    /// Computes icon, icon tint, label, tooltip, and devtest id for a Center Stage tool tab.
+    fn stage_tool_meta(
+        &self,
+        pid: tc_core::ProjectId,
+        tool: &crate::project::StageTool,
+        p: &style::Palette,
+    ) -> (&'static str, egui::Color32, String, String, String) {
+        match tool {
+            crate::project::StageTool::ChangesDiff => {
+                let file = self
+                    .review
+                    .as_ref()
+                    .filter(|r| r.project == pid)
+                    .and_then(|r| r.files.get(r.selected))
+                    .map(|f| f.path.rsplit('/').next().unwrap_or(&f.path).to_string());
+                let label = match file {
+                    Some(name) => format!("{} · {name}", t("Diff")),
+                    None => t("Changes").to_string(),
+                };
+                let tip = self
+                    .review
+                    .as_ref()
+                    .filter(|r| r.project == pid)
+                    .and_then(|r| r.files.get(r.selected))
+                    .map(|f| f.path.clone())
+                    .unwrap_or_else(|| t("Changes diff").to_string());
+                (icons::GIT_DIFF, p.accent_text, label, tip, "stage-tab:changes".into())
+            }
+            crate::project::StageTool::HistoryDetail => {
+                let label = self
+                    .history
+                    .as_ref()
+                    .filter(|h| h.project == pid)
+                    .map(|h| match h.tab {
+                        crate::history::HistoryTab::Commits => h
+                            .commits
+                            .get(h.selected)
+                            .map(|c| format!("{} · {}", t("Commit"), c.short))
+                            .unwrap_or_else(|| t("History").to_string()),
+                        crate::history::HistoryTab::PullRequests => h
+                            .open_prs
+                            .get(h.selected_pr)
+                            .map(|pr| format!("PR #{}", pr.number))
+                            .unwrap_or_else(|| t("Pull Requests").to_string()),
+                        crate::history::HistoryTab::Issues => h
+                            .open_issues
+                            .get(h.selected_issue)
+                            .map(|iss| format!("Issue #{}", iss.number))
+                            .unwrap_or_else(|| t("Issues").to_string()),
+                    })
+                    .unwrap_or_else(|| t("History").to_string());
+                (
+                    icons::CLOCK_COUNTER_CLOCKWISE,
+                    p.text_muted,
+                    label.clone(),
+                    label,
+                    "stage-tab:history".into(),
+                )
+            }
+            crate::project::StageTool::ServiceLogs(name) => {
+                let status = self
+                    .services
+                    .get(&pid)
+                    .and_then(|ps| ps.runtimes.iter().find(|r| r.spec.name == *name))
+                    .map(|r| r.status);
+                let col = match status {
+                    Some(crate::services::ServiceStatus::Running) => p.ok,
+                    Some(crate::services::ServiceStatus::Failed(_)) => p.err,
+                    _ => p.text_muted,
+                };
+                let label = format!("{} · {name}", t("Logs"));
+                let tip = tf("Service logs: {}", &[name]);
+                (icons::LIGHTNING, col, label, tip, format!("stage-tab:service:{name}"))
+            }
+        }
+    }
+
+    /// Right-side control on the 40 px Center Stage tab strip when viewing a Code/Diff/History/Logs tab:
+    /// a 1-click toggle to show the active Terminal split beside it (or full width).
+    fn stage_strip_doc_right(&mut self, ui: &mut Ui, strip_row: Rect, split_on: bool) -> f32 {
+        let cy = strip_row.center().y;
+        let btn_r = Rect::from_center_size(pos2(strip_row.right() - 12.0, cy), vec2(24.0, 24.0));
+        let tip = if split_on {
+            t("Full width (hide split terminal)")
+        } else {
+            t("Split beside Terminal")
+        };
+        let resp = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(btn_r), |ui| {
+                kit::icon_button_ex(ui, icons::COLUMNS, tip, split_on, 24.0)
+            })
+            .inner;
+        #[cfg(debug_assertions)]
+        crate::devtest::record("stage-split-toggle", resp.rect);
+        if resp.clicked() {
+            self.actions.push(Action::ToggleStageSplit);
+        }
+        btn_r.left()
+    }
+
+    /// Renders the active terminal tab's split panes inside `panes_area`.
+    #[allow(clippy::too_many_arguments)]
+    fn render_terminal_panes(
+        &mut self,
+        ui: &mut Ui,
+        pid: tc_core::ProjectId,
+        panes_area: Rect,
+        active_tab: usize,
+        has_panel: bool,
+        browser_beside: bool,
+        tab_rects: &[Rect],
+        strip_shown: Option<Rect>,
+    ) {
+        let p = style::pal(ui);
+        let style = self.term_style(ui);
         let Some(tab) = self.project(pid).and_then(|p| p.tab()) else {
             return;
         };
@@ -528,7 +831,7 @@ impl App {
         let kept_side = self.panel_of(pid).is_some_and(|x| x.side_by_side);
         let too_narrow = zoomed_pane.is_none()
             && rects.len() > 1
-            && panel.is_some()
+            && has_panel
             && !kept_side
             && rects.iter().any(|(_, r)| widget::grid_for(term_rect(*r, false), cell).cols < super::browser_panel::MIN_COLS);
         if too_narrow {
@@ -536,7 +839,6 @@ impl App {
         }
         // Told once per run (a tile lays its panes the same way).
         let told = self.panel_of(pid).is_some_and(|x| x.told_stacked);
-        let browser_beside = panel.is_some_and(|(_, t)| t == super::panel::PanelTab::Browser);
         if let Some(x) = self.panel_mut(pid) {
             x.stacked = too_narrow && browser_beside;
             x.floating = false;
@@ -731,7 +1033,7 @@ impl App {
                 self.mark_dirty();
             }
         }
-        self.tab_drop(ui, &tab_rects, strip_shown, &pane_areas, active_tab);
+        self.tab_drop(ui, tab_rects, strip_shown, &pane_areas, active_tab);
         self.find_bar(ui);
     }
 
@@ -2185,6 +2487,139 @@ fn terminal_tab(
         }
         closed = c.on_hover_text(t("Close Tab")).clicked();
     }
+    (resp, closed)
+}
+
+/// An open Code Editor file tab inside the unified Center Stage tab strip.
+#[allow(clippy::too_many_arguments)]
+fn stage_file_tab(
+    ui: &mut Ui,
+    pid: tc_core::ProjectId,
+    index: usize,
+    name: &str,
+    dirty: bool,
+    preview: bool,
+    changed: Option<crate::project::Change>,
+    on: bool,
+) -> (egui::Response, bool) {
+    let p = style::pal(ui);
+    let dark = ui.visuals().dark_mode;
+    let font = style::medium(12.5);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        name,
+        0.0,
+        egui::TextFormat {
+            font_id: font,
+            color: egui::Color32::PLACEHOLDER,
+            italics: preview,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(150.0);
+    let galley = ui.painter().layout_job(job);
+    let italic_pad = if preview { 2.0 } else { 0.0 };
+    let letter = changed.map(|c| {
+        ui.painter().layout_no_wrap(
+            c.letter().to_string(),
+            style::mono_semibold(style::DATA),
+            super::explorer_ui::change_color(c, &p),
+        )
+    });
+    let mark_w = letter.as_ref().map_or(0.0, |g| g.size().x + 6.0);
+    let w = 10.0 + 13.0 + 6.0 + galley.size().x + italic_pad + mark_w + 5.0 + 14.0 + 5.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+    let close_rect = Rect::from_center_size(pos2((rect.right() - 5.0 - 7.0).round(), rect.center().y.round()), vec2(16.0, 16.0));
+    let close_resp = ui.interact(close_rect, egui::Id::new(("stage-file-close", pid, index)), Sense::click());
+    let close_hot = close_resp.hovered();
+    let tab_hot = resp.hovered() || close_hot;
+    if tab_hot {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let painter = ui.painter_at(rect.expand(1.0));
+    let radius = CornerRadius::same(8);
+    if on {
+        painter.rect(rect, radius, p.surface, Stroke::new(1.0, if dark { p.border } else { p.border_strong }), egui::StrokeKind::Inside);
+        kit::paint_highlight(&painter, rect, 8, &p);
+    } else if tab_hot {
+        painter.rect_filled(rect, radius, p.hover);
+    }
+    icons::paint_entry_icon(
+        &painter,
+        pos2(rect.left() + 10.0 + 6.5, rect.center().y),
+        13.5,
+        name,
+        false,
+        false,
+        false,
+        !on && !tab_hot,
+        &p,
+    );
+    let text_color = if on || tab_hot { p.text } else { p.text_faint };
+    let text_x = rect.left() + 10.0 + 13.0 + 6.0;
+    let gw = galley.size().x + italic_pad;
+    painter.galley(pos2(text_x, rect.center().y - galley.size().y / 2.0), galley, text_color);
+    if let Some(g) = letter {
+        let c = changed.map(|c| super::explorer_ui::change_color(c, &p)).unwrap_or(p.text_faint);
+        painter.galley(pos2(text_x + gw + 6.0, rect.center().y - g.size().y / 2.0), g, c);
+    }
+    if close_hot {
+        painter.rect_filled(close_rect, CornerRadius::same(4), p.subtle);
+    }
+    if dirty && !close_hot {
+        painter.circle_filled(close_rect.center(), 3.0, p.accent);
+    } else if on || tab_hot {
+        kit::paint_close_x(&painter, close_rect.center(), 3.25, if close_hot { p.text } else { p.text_faint });
+    }
+    let closed = close_resp.on_hover_text(t("Close File")).clicked();
+    (resp, closed)
+}
+
+/// An open non-file tool tab (Changes diff, History detail, or Service logs) inside the unified Center Stage tab strip.
+fn stage_tool_tab(
+    ui: &mut Ui,
+    pid: tc_core::ProjectId,
+    index: usize,
+    icon: &str,
+    icon_col: egui::Color32,
+    label: &str,
+    on: bool,
+) -> (egui::Response, bool) {
+    let p = style::pal(ui);
+    let dark = ui.visuals().dark_mode;
+    let font = style::medium(12.5);
+    let mut job = egui::text::LayoutJob::simple_singleline(label.to_string(), font, egui::Color32::PLACEHOLDER);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(150.0);
+    let galley = ui.painter().layout_job(job);
+    let w = 10.0 + 13.0 + 6.0 + galley.size().x + 5.0 + 14.0 + 5.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+    let close_rect = Rect::from_center_size(pos2((rect.right() - 5.0 - 7.0).round(), rect.center().y.round()), vec2(16.0, 16.0));
+    let close_resp = ui.interact(close_rect, egui::Id::new(("stage-tool-close", pid, index)), Sense::click());
+    let close_hot = close_resp.hovered();
+    let tab_hot = resp.hovered() || close_hot;
+    if tab_hot {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let painter = ui.painter_at(rect.expand(1.0));
+    let radius = CornerRadius::same(8);
+    if on {
+        painter.rect(rect, radius, p.surface, Stroke::new(1.0, if dark { p.border } else { p.border_strong }), egui::StrokeKind::Inside);
+        kit::paint_highlight(&painter, rect, 8, &p);
+    } else if tab_hot {
+        painter.rect_filled(rect, radius, p.hover);
+    }
+    let ic = if on { icon_col } else { style::soft(icon_col, 0.8) };
+    painter.text(pos2(rect.left() + 10.0 + 6.5, rect.center().y), Align2::CENTER_CENTER, icon, style::icon_font(13.0), ic);
+    let text_color = if on || tab_hot { p.text } else { p.text_faint };
+    let text_x = rect.left() + 10.0 + 13.0 + 6.0;
+    painter.galley(pos2(text_x, rect.center().y - galley.size().y / 2.0), galley, text_color);
+    if close_hot {
+        painter.rect_filled(close_rect, CornerRadius::same(4), p.subtle);
+    }
+    if on || tab_hot {
+        kit::paint_close_x(&painter, close_rect.center(), 3.25, if close_hot { p.text } else { p.text_faint });
+    }
+    let closed = close_resp.on_hover_text(t("Close Tab")).clicked();
     (resp, closed)
 }
 

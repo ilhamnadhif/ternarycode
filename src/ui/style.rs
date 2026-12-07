@@ -85,10 +85,6 @@ pub struct Palette {
 const fn white(a: u8) -> Color32 {
     Color32::from_rgba_premultiplied(a, a, a, a)
 }
-/// Black at `a`/255 opacity.
-const fn black(a: u8) -> Color32 {
-    Color32::from_rgba_premultiplied(0, 0, 0, a)
-}
 /// `rgb` at `a`/255 opacity.
 const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     const fn m(c: u8, a: u8) -> u8 {
@@ -97,41 +93,42 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     Color32::from_rgba_premultiplied(m(r, a), m(g, a), m(b, a), a)
 }
 
-// Unified Ternary v4 ("Obsidian" dark & "Paper" light): calibrated micro-zinc neutrals,
+// Unified Ternary v4 ("Obsidian" dark & "Warm Paper" light): calibrated micro-zinc dark
+// neutrals, eye-friendly warm stone/paper light surfaces (zero harsh #FFFFFF glare),
 // translucent hairlines, WCAG 2.0 AA verified text/status, and TernaryCode's Cobalt Blue accent.
 const LIGHT: Palette = Palette {
-    // The sheet is the "TernaryCode Light" terminal's background, so the terminal blends in.
-    canvas: Color32::from_rgb(0xff, 0xff, 0xff),
-    chrome: Color32::from_rgb(0xec, 0xec, 0xef),
-    surface: Color32::from_rgb(0xff, 0xff, 0xff),
-    overlay: Color32::from_rgb(0xff, 0xff, 0xff),
-    menu: Color32::from_rgb(0xff, 0xff, 0xff),
-    inset: Color32::from_rgb(0xe6, 0xe6, 0xeb),
-    hover: black(11),
-    subtle: black(20),
-    border: black(23),
-    border_strong: black(41),
-    border_heavy: black(61),
+    // Warm muted paper (#F3F2ED) matching "TernaryCode Light" terminal background so panes blend seamlessly.
+    canvas: Color32::from_rgb(0xf3, 0xf2, 0xed),
+    chrome: Color32::from_rgb(0xe5, 0xe4, 0xdf),
+    surface: Color32::from_rgb(0xfa, 0xf9, 0xf5),
+    overlay: Color32::from_rgb(0xf8, 0xf7, 0xf2),
+    menu: Color32::from_rgb(0xfa, 0xf9, 0xf5),
+    inset: Color32::from_rgb(0xe9, 0xe8, 0xe2),
+    hover: rgba(0x1f, 0x20, 0x24, 13),
+    subtle: rgba(0x1f, 0x20, 0x24, 22),
+    border: rgba(0x1f, 0x20, 0x24, 26),
+    border_strong: rgba(0x1f, 0x20, 0x24, 44),
+    border_heavy: rgba(0x1f, 0x20, 0x24, 64),
     highlight: white(0),
-    text: Color32::from_rgb(0x17, 0x17, 0x1a),
-    text_muted: Color32::from_rgb(0x55, 0x55, 0x5f),
-    text_faint: Color32::from_rgb(0x76, 0x76, 0x80),
-    text_ghost: Color32::from_rgb(0xab, 0xab, 0xb4),
-    accent: Color32::from_rgb(0x1f, 0x5f, 0xbf),
-    accent_hover: Color32::from_rgb(0x1a, 0x52, 0xa8),
-    on_accent: Color32::WHITE,
-    accent_soft: black(17),
-    accent_tint: rgba(0x1f, 0x5f, 0xbf, 26),
-    accent_text: Color32::from_rgb(0x1a, 0x56, 0xb3),
-    ring: rgba(0x1f, 0x5f, 0xbf, 115),
-    ok: Color32::from_rgb(0x11, 0x70, 0x40),
-    warn: Color32::from_rgb(0x8f, 0x53, 0x00),
-    err: Color32::from_rgb(0xbe, 0x27, 0x22),
-    info: Color32::from_rgb(0x1f, 0x5f, 0xbf),
-    rate_limited: Color32::from_rgb(0xa8, 0x47, 0x05),
-    cooldown: Color32::from_rgb(0x0d, 0x75, 0x88),
-    idle: Color32::from_rgb(0x76, 0x76, 0x80),
-    folder: Color32::from_rgb(0x66, 0x73, 0x8a),
+    text: Color32::from_rgb(0x1f, 0x20, 0x24),
+    text_muted: Color32::from_rgb(0x50, 0x52, 0x5c),
+    text_faint: Color32::from_rgb(0x71, 0x73, 0x7e),
+    text_ghost: Color32::from_rgb(0x9a, 0x9c, 0xa6),
+    accent: Color32::from_rgb(0x1d, 0x5c, 0xbd),
+    accent_hover: Color32::from_rgb(0x18, 0x4f, 0xa6),
+    on_accent: Color32::from_rgb(0xfa, 0xf9, 0xf5),
+    accent_soft: rgba(0x1f, 0x20, 0x24, 18),
+    accent_tint: rgba(0x1d, 0x5c, 0xbd, 30),
+    accent_text: Color32::from_rgb(0x18, 0x4f, 0xa8),
+    ring: rgba(0x1d, 0x5c, 0xbd, 115),
+    ok: Color32::from_rgb(0x15, 0x6f, 0x43),
+    warn: Color32::from_rgb(0x91, 0x53, 0x05),
+    err: Color32::from_rgb(0xb8, 0x29, 0x25),
+    info: Color32::from_rgb(0x1d, 0x5c, 0xbd),
+    rate_limited: Color32::from_rgb(0xa3, 0x45, 0x06),
+    cooldown: Color32::from_rgb(0x0d, 0x6d, 0x80),
+    idle: Color32::from_rgb(0x71, 0x73, 0x7e),
+    folder: Color32::from_rgb(0x60, 0x6c, 0x82),
 };
 
 const DARK: Palette = Palette {
@@ -445,4 +442,29 @@ pub fn text_width(ui: &Ui, text: &str) -> f32 {
         .layout_no_wrap(text.to_string(), font, Color32::WHITE)
         .size()
         .x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warm_paper_light_theme_avoids_pure_white_glare_and_matches_terminal() {
+        let light = palette(false);
+        assert_ne!(light.canvas, Color32::WHITE, "canvas must use soft warm paper, not glaring #FFFFFF");
+        assert_ne!(light.surface, Color32::WHITE, "surface must use soft off-white, not glaring #FFFFFF");
+        assert_ne!(light.chrome, Color32::WHITE);
+        let term = tc_term::scheme::find(tc_term::scheme::DEFAULT_LIGHT, false);
+        assert_eq!(light.canvas, term.background, "light canvas and default light terminal background must match");
+        // Verify primary charcoal ink has high contrast over warm paper canvas (>10:1).
+        let lum = |c: Color32| {
+            let lin = |ch: u8| {
+                let s = ch as f64 / 255.0;
+                if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        };
+        let ratio = (lum(light.canvas) + 0.05) / (lum(light.text) + 0.05);
+        assert!(ratio >= 10.0, "expected >= 10:1 contrast on warm paper light canvas, got {ratio:.2}");
+    }
 }

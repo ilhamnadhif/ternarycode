@@ -84,6 +84,14 @@ pub enum Action {
     MoveEditorTab { project: ProjectId, from: usize, to: usize },
     /// Reorders a Browser panel page tab from `from` to `to` within `project`.
     MoveBrowserTab { project: ProjectId, from: usize, to: usize },
+    /// Switches the Center Stage to an open file tab.
+    SelectStageFile(PathBuf),
+    /// Switches the Center Stage to an open tool tab (Diff, History detail, or Service logs).
+    SelectStageTool(crate::project::StageTool),
+    /// Closes a Center Stage tool tab (Diff, History detail, or Service logs).
+    CloseStageTool(crate::project::StageTool),
+    /// Toggles showing the active Terminal pane split beside the active Center Stage document/tool tab.
+    ToggleStageSplit,
     SplitRight,
     SplitDown,
     ClosePane,
@@ -175,6 +183,10 @@ pub enum Action {
     Uninstall(AgentKind),
     UninstallNow(AgentKind),
     OpenFile(PathBuf, Option<usize>),
+    /// Opens a file as a VS Code-style preview tab (replaced by the next single-click unless pinned).
+    OpenFilePreview(PathBuf),
+    /// Pins a preview file tab so subsequent single-clicks open beside it instead of replacing it.
+    PinEditorFile(usize),
     CloseFile(usize),
     /// Closes a project's file and drops its unsaved edits ("Don't Save").
     DiscardAndCloseFile(ProjectId, PathBuf),

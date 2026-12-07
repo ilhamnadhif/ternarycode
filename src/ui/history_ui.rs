@@ -18,8 +18,12 @@ const COMMIT_ROW_H: f32 = 56.0;
 const LIST_W: f32 = 380.0;
 /// Height of a minimized pane's restore bar.
 const COLLAPSED_BAR_H: f32 = 30.0;
-/// The narrowest commit side that offers Unified | Split.
-const SPLIT_MIN_W: f32 = 760.0;
+/// Default width of the left changed-files column inside Commit Detail.
+const COMMIT_FILES_W: f32 = 240.0;
+/// Minimum commit detail width to put the changed files in a left column beside the diff.
+const COMMIT_FILES_SIDE_MIN_W: f32 = 540.0;
+/// The narrowest diff area that offers Unified | Split.
+const SPLIT_MIN_W: f32 = 560.0;
 
 fn clip_history_text(s: &str, max_chars: usize) -> std::borrow::Cow<'_, str> {
     if s.len() <= max_chars {
@@ -57,13 +61,313 @@ struct Asks {
     toggle_files_collapsed: bool,
     set_list_width: Option<f32>,
     set_list_ratio: Option<f32>,
+    set_files_width: Option<f32>,
     set_files_ratio: Option<f32>,
 }
 
 impl App {
-    /// History in the code panel: the forge card, the filter and the commits; then the selected
-    /// commit (its message, files and diff), beside them once the panel is expanded
-    /// ([`review::WIDE_W`] and wider), under them otherwise.
+    /// Slim History navigator inside the far-right rail: forge header card, `Commits | PRs | Issues`
+    /// selector, filter field, and scrollable item list. Clicking any item opens/focuses its
+    /// full-width detail tab in the unified Center Stage.
+    pub fn history_navigator(&mut self, ui: &mut Ui) {
+        let body = ui.max_rect();
+        let p = style::pal(ui);
+        let dark = ui.visuals().dark_mode;
+        let Some(h) = self.history.as_ref() else { return };
+        let pid = h.project;
+        let tab = h.tab;
+        let mut asks = Asks::default();
+        let mut focus_detail = false;
+
+        let keys_id = egui::Id::new("history-keys");
+        let filter_id = egui::Id::new(("history-filter", pid));
+
+        let pad = 10.0;
+        let x0 = body.left() + pad;
+        let w = (body.width() - pad * 2.0).max(40.0);
+        let card_bottom = self.history_forge_card(ui, pos2(x0, body.top() + pad), w, &mut asks);
+        let Some(h) = self.history.as_ref() else { return };
+        let prs_lbl = if h.open_prs.is_empty() {
+            t("PRs").to_string()
+        } else {
+            format!("{} {}", t("PRs"), h.open_prs.len())
+        };
+        let issues_lbl = if h.open_issues.is_empty() {
+            t("Issues").to_string()
+        } else {
+            format!("{} {}", t("Issues"), h.open_issues.len())
+        };
+        let compact_tabs = w < 268.0;
+        let tab_opts = [
+            if compact_tabs {
+                kit::Seg::new(t("Commits"), t("Git commit history"))
+            } else {
+                kit::Seg::new(t("Commits"), t("Git commit history")).icon(icons::GIT_COMMIT)
+            },
+            if compact_tabs {
+                kit::Seg::new(&prs_lbl, t("Open Pull Requests & review comments"))
+            } else {
+                kit::Seg::new(&prs_lbl, t("Open Pull Requests & review comments")).icon(icons::GIT_PULL_REQUEST)
+            },
+            if compact_tabs {
+                kit::Seg::new(&issues_lbl, t("Open Issues · 1-click Fix in worktree"))
+            } else {
+                kit::Seg::new(&issues_lbl, t("Open Issues · 1-click Fix in worktree")).icon(icons::BUG)
+            },
+        ];
+        let tab_on = match tab {
+            HistoryTab::Commits => 0,
+            HistoryTab::PullRequests => 1,
+            HistoryTab::Issues => 2,
+        };
+        let tab_rect = Rect::from_min_size(pos2(x0, card_bottom + 8.0), vec2(w, kit::SEGMENTED_H));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(tab_rect), |ui| {
+            #[cfg(debug_assertions)]
+            for (r, name) in kit::segment_rects(tab_rect, 3).into_iter().zip(["history-tab:commits", "history-tab:prs", "history-tab:issues"]) {
+                crate::devtest::record(name, r);
+            }
+            if let Some(i) = kit::segmented_in(ui, tab_rect, egui::Id::new(("history-tabs", pid)), &tab_opts, tab_on) {
+                let next = match i {
+                    0 => HistoryTab::Commits,
+                    1 => HistoryTab::PullRequests,
+                    _ => HistoryTab::Issues,
+                };
+                if next != tab {
+                    asks.switch_tab = Some(next);
+                }
+                focus_detail = true;
+            }
+        });
+
+        let filter_rect = Rect::from_min_size(pos2(x0, tab_rect.bottom() + 8.0), vec2(w, 28.0));
+        let filter_hint = match tab {
+            HistoryTab::Commits => t("Filter commits"),
+            HistoryTab::PullRequests => t("Filter pull requests"),
+            HistoryTab::Issues => t("Filter issues"),
+        };
+        let mut q = h.query.clone();
+        let filter_resp = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(filter_rect), |ui| {
+                kit::filter_field(ui, filter_id, &mut q, Some(icons::MAGNIFYING_GLASS), filter_hint, filter_rect.width())
+            })
+            .inner;
+        if q != h.query {
+            let cleared = q.trim().is_empty() && !h.active_query.is_empty();
+            asks.query = Some(q.clone());
+            if tab == HistoryTab::Commits && cleared {
+                asks.reload = true;
+            }
+        }
+        if tab == HistoryTab::Commits && filter_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            asks.reload = true;
+        }
+        if filter_resp.has_focus() {
+            ui.memory_mut(|m| m.set_focus_lock_filter(filter_id, egui::EventFilter { escape: true, ..Default::default() }));
+        }
+        if filter_resp.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            if !q.is_empty() {
+                let cleared = !h.active_query.is_empty();
+                q.clear();
+                asks.query = Some(String::new());
+                if tab == HistoryTab::Commits && cleared {
+                    asks.reload = true;
+                }
+            } else {
+                ui.memory_mut(|m| m.request_focus(keys_id));
+            }
+        }
+        let list_rect = Rect::from_min_max(
+            pos2(x0, (filter_rect.bottom() + 8.0).min(body.bottom())),
+            pos2(body.right() - pad, (body.bottom() - 4.0).max(filter_rect.bottom() + 8.0)),
+        );
+
+        let Some(h) = self.history.as_ref() else { return };
+        let q_trim = q.trim().to_string();
+        let q_low = q_trim.to_ascii_lowercase();
+
+        if tab == HistoryTab::PullRequests {
+            self.history_prs_tab(ui, Some(list_rect), None, &q_low, &mut asks);
+            if asks.select_pr.is_some() {
+                focus_detail = true;
+            }
+        } else if tab == HistoryTab::Issues {
+            self.history_issues_tab(ui, Some(list_rect), None, &q_low, &mut asks);
+            if asks.select_issue.is_some() {
+                focus_detail = true;
+            }
+        } else {
+            let server_filtered = !h.active_query.is_empty() && q_trim == h.active_query;
+            let visible: Vec<usize> = h
+                .commits
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    q_low.is_empty()
+                        || server_filtered
+                        || c.subject.to_ascii_lowercase().contains(&q_low)
+                        || c.body.to_ascii_lowercase().contains(&q_low)
+                        || c.author.to_ascii_lowercase().contains(&q_low)
+                        || c.hash.to_ascii_lowercase().starts_with(&q_low)
+                        || c.refs.iter().any(|r| r.to_ascii_lowercase().contains(&q_low))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if !visible.is_empty() && !visible.contains(&h.selected) {
+                asks.select_commit = Some(visible[0]);
+            }
+            let click_in_body = ui.input(|i| i.pointer.primary_pressed() && i.pointer.interact_pos().is_some_and(|pt| body.contains(pt) && !filter_rect.contains(pt)));
+            if click_in_body && !self.overlay_open() {
+                ui.memory_mut(|m| m.request_focus(keys_id));
+            }
+            let mut scroll_selected = false;
+            if ui.memory(|m| m.has_focus(keys_id)) && !filter_resp.has_focus() && !self.overlay_open() {
+                ui.memory_mut(|m| {
+                    m.set_focus_lock_filter(keys_id, egui::EventFilter { escape: true, vertical_arrows: true, ..Default::default() });
+                });
+                let mut step = 0i32;
+                let mut esc = false;
+                ui.input_mut(|i| {
+                    if i.consume_key(egui::Modifiers::NONE, Key::J) || i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
+                        step += 1;
+                    }
+                    if i.consume_key(egui::Modifiers::NONE, Key::K) || i.consume_key(egui::Modifiers::NONE, Key::ArrowUp) {
+                        step -= 1;
+                    }
+                    if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
+                        esc = true;
+                    }
+                });
+                if esc {
+                    ui.memory_mut(|m| m.surrender_focus(keys_id));
+                    asks.to_terminal = true;
+                } else if step != 0 && !visible.is_empty() {
+                    let at = visible.iter().position(|&idx| idx == h.selected);
+                    let next = match at {
+                        Some(pos) => (pos as i32 + step).clamp(0, visible.len() as i32 - 1) as usize,
+                        None => 0,
+                    };
+                    if visible[next] != h.selected {
+                        asks.select_commit = Some(visible[next]);
+                        focus_detail = true;
+                        scroll_selected = true;
+                    }
+                }
+            }
+            ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
+                ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
+                if h.loading && h.commits.is_empty() {
+                    centered(ui.painter(), list_rect, t("Loading commit history…"), p.text_muted);
+                } else if let Some(err) = &h.error {
+                    centered(ui.painter(), list_rect, err, p.err);
+                } else if h.commits.is_empty() && h.active_query.is_empty() && q_trim.is_empty() {
+                    kit::empty_state_at(ui, list_rect, icons::GIT_COMMIT, t("No commits yet"), t("Make the first one from Changes."), None);
+                } else if visible.is_empty() {
+                    let msg = t("No matching commits.");
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(((list_rect.height() - 48.0) / 2.0).max(16.0));
+                        ui.label(RichText::new(msg).size(style::BODY).color(p.text_muted));
+                        if !q_trim.is_empty() && q_trim != h.active_query {
+                            ui.add_space(6.0);
+                            if kit::button_ex(ui, kit::Kind::Secondary, Some(icons::MAGNIFYING_GLASS), t("Search full history"), true).clicked() {
+                                asks.reload = true;
+                            }
+                        }
+                    });
+                } else {
+                    egui::ScrollArea::vertical().id_salt(("history-commits", pid)).auto_shrink([false, false]).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let count = visible.len();
+                        let sel = asks.select_commit.unwrap_or(h.selected);
+                        for (pos, &idx) in visible.iter().enumerate() {
+                            let c = &h.commits[idx];
+                            let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), COMMIT_ROW_H), Sense::click());
+                            if scroll_selected && idx == sel {
+                                ui.scroll_to_rect(row, Some(egui::Align::Center));
+                            }
+                            if !ui.is_rect_visible(row) {
+                                continue;
+                            }
+                            let selected = idx == sel;
+                            let last = pos + 1 == count && !h.has_more;
+                            paint_commit_row(ui.painter(), row, c, selected, resp.hovered(), pos == 0, last, &p, dark);
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                if !selected {
+                                    asks.select_commit = Some(idx);
+                                }
+                                focus_detail = true;
+                            }
+                        }
+                        ui.add_space(6.0);
+                        if !q_trim.is_empty() && q_trim != h.active_query {
+                            if kit::button_ex(ui, kit::Kind::Ghost, Some(icons::MAGNIFYING_GLASS), t("Search full history"), true).clicked() {
+                                asks.reload = true;
+                            }
+                        } else if h.has_more {
+                            if h.loading_more {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(8.0);
+                                    ui.label(RichText::new(t("Loading more commits…")).size(style::SMALL).color(p.text_faint));
+                                });
+                            } else if kit::button_ex(ui, kit::Kind::Ghost, Some(icons::CARET_DOWN), t("Load more commits"), true).clicked() {
+                                asks.load_more = true;
+                            }
+                        }
+                        ui.add_space(8.0);
+                    });
+                }
+            });
+        }
+
+        self.apply_history_asks(asks);
+        if focus_detail && let Some(proj) = self.project_mut(pid) {
+            proj.open_stage_tool(crate::project::StageTool::HistoryDetail);
+        }
+    }
+
+    /// Full-width History detail view rendered directly inside the unified Center Stage:
+    /// commit card + files + diff, PR review comments & Fix failing CI, or Issue + Fix in worktree.
+    pub fn history_stage_detail(&mut self, ui: &mut Ui, pid: tc_core::ProjectId) {
+        let body = ui.max_rect();
+        let p = style::pal(ui);
+        if self.history.as_ref().is_none_or(|h| h.project != pid) {
+            centered(ui.painter(), body, t("Loading commit history…"), p.text_muted);
+            return;
+        }
+        let Some(h) = self.history.as_ref() else { return };
+        let tab = h.tab;
+        let selected = h.selected;
+        let loading = h.loading;
+        let err = h.error.clone();
+        let has_commit = h.commits.get(selected).is_some();
+        let mut asks = Asks::default();
+
+        match tab {
+            HistoryTab::PullRequests => {
+                self.history_prs_tab(ui, None, Some(body), "", &mut asks);
+            }
+            HistoryTab::Issues => {
+                self.history_issues_tab(ui, None, Some(body), "", &mut asks);
+            }
+            HistoryTab::Commits => {
+                if has_commit {
+                    self.history_commit(ui, body, selected, body.width() >= 640.0, false, &mut asks);
+                } else if loading {
+                    centered(ui.painter(), body, t("Loading commit history…"), p.text_muted);
+                } else if let Some(err) = err {
+                    centered(ui.painter(), body, &err, p.err);
+                } else {
+                    kit::empty_state_at(ui, body, icons::GIT_COMMIT, t("Select a commit"), t("Choose a commit from the History panel on the right to inspect its files and diff."), None);
+                }
+            }
+        }
+        self.apply_history_asks(asks);
+    }
+
+    /// History in the expanded two-column panel (`⇧⌘E`): the forge card, filter and commits beside
+    /// the selected commit/PR/issue detail.
     pub fn history_drawer(&mut self, ui: &mut Ui) {
         let body = ui.max_rect();
         let p = style::pal(ui);
@@ -426,7 +730,7 @@ impl App {
                 let active = asks.select_commit.unwrap_or(h.selected);
                 let commit = if visible.is_empty() && !q_low.is_empty() { None } else { h.commits.get(active) };
                 match commit {
-                    Some(_) => self.history_commit(ui, detail, active, wide, &mut asks),
+                    Some(_) => self.history_commit(ui, detail, active, wide, true, &mut asks),
                     None => {
                         if !h.loading && h.error.is_none() {
                             let msg = if !q_low.is_empty() { t("No matching commits.") } else { t("Select a commit to inspect its changes.") };
@@ -528,20 +832,23 @@ impl App {
                 }
 
                 // Row 2: the forge's pull requests and pipelines; at the right the open ones (or
-                // how to see them).
+                // how to see them). Adapt labels compactly inside the slim right navigator rail.
                 let row2 = Rect::from_min_size(pos2(card.left() + 10.0, row1.bottom() + 8.0), vec2(card.width() - 20.0, 24.0));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(row2).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                child.set_clip_rect(row2.intersect(child.clip_rect()));
                 child.spacing_mut().item_spacing.x = 4.0;
+                let slim = width < 320.0;
                 let (prs_label, prs_tip) = if is_gitlab {
-                    (t("Merge requests"), t("Open Merge Requests on GitLab"))
+                    (if slim { t("MRs") } else { t("Merge requests") }, t("Open Merge Requests on GitLab"))
                 } else {
-                    (t("Pull requests"), t("Open Pull Requests on GitHub"))
+                    (if slim { t("PRs") } else { t("Pull requests") }, t("Open Pull Requests on GitHub"))
                 };
                 if kit::button_ex(&mut child, kit::Kind::Ghost, Some(icons::GIT_PULL_REQUEST), prs_label, true).on_hover_text(prs_tip).clicked() {
                     asks.open_url = Some(web.prs_url());
                 }
                 let ci_label = if is_gitlab { t("Pipelines") } else { t("Actions") };
-                if kit::button_ex(&mut child, kit::Kind::Ghost, Some(icons::LIGHTNING), ci_label, true).on_hover_text(tf("Open {} on {}", &[ci_label, web.forge.label()])).clicked() {
+                let ci_btn_label = if slim && is_gitlab { t("CI") } else { ci_label };
+                if kit::button_ex(&mut child, kit::Kind::Ghost, Some(icons::LIGHTNING), ci_btn_label, true).on_hover_text(tf("Open {} on {}", &[ci_label, web.forge.label()])).clicked() {
                     asks.open_url = Some(web.actions_url());
                 }
                 child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -626,7 +933,7 @@ impl App {
 
     /// The selected commit in `rect`: its card (subject, message, who and when, where it is),
     /// the files it changed and the selected file's diff.
-    fn history_commit(&mut self, ui: &mut Ui, rect: Rect, idx: usize, wide: bool, asks: &mut Asks) {
+    fn history_commit(&mut self, ui: &mut Ui, rect: Rect, idx: usize, wide: bool, drawer_controls: bool, asks: &mut Asks) {
         let p = style::pal(ui);
         let Some(h) = self.history.as_ref() else { return };
         let Some(commit) = h.commits.get(idx) else { return };
@@ -708,12 +1015,18 @@ impl App {
         let content = Rect::from_min_max(pos2(rect.left(), (card_bottom + 1.0).min(rect.bottom())), rect.max);
         let (adds, dels): (u32, u32) = h.files.iter().fold((0, 0), |(a, d), f| (a + f.additions.unwrap_or(0), d + f.deletions.unwrap_or(0)));
         let bar = Rect::from_min_size(content.min, vec2(content.width(), 40.0_f32.min(content.height())));
-        let split_ok = content.width() >= SPLIT_MIN_W;
+        let files_collapsed = h.files_collapsed;
+        let list_collapsed = h.list_collapsed;
+        let files_on_left = content.width() >= COMMIT_FILES_SIDE_MIN_W;
+        let files_lo = 160.0_f32.min(content.width() * 0.38);
+        let files_hi = (content.width() - 260.0).min(440.0).max(files_lo);
+        let mut files_w = h.files_width.clamp(files_lo, files_hi).round();
+        let show_left_col = files_on_left && !files_collapsed && !h.files.is_empty();
+        let diff_avail_w = if show_left_col { (content.width() - files_w - 1.0).max(0.0) } else { content.width() };
+        let split_ok = diff_avail_w >= SPLIT_MIN_W;
         let split = h.split && split_ok;
         let selected_f = h.files.get(h.selected_file);
         let inner = Rect::from_min_max(pos2(bar.left() + 12.0, bar.top()), pos2((bar.right() - 12.0).max(bar.left() + 12.0), bar.bottom()));
-        let files_collapsed = h.files_collapsed;
-        let list_collapsed = h.list_collapsed;
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
             egui::Sides::new().spacing(8.0).shrink_left().show(
@@ -724,11 +1037,18 @@ impl App {
                         ui.label(RichText::new(t("Loading changed files…")).size(style::SMALL).color(p.text_faint));
                     } else {
                         if !h.files.is_empty() {
+                            let toggle_icon = if files_on_left {
+                                icons::SIDEBAR_SIMPLE
+                            } else if files_collapsed {
+                                icons::CARET_RIGHT
+                            } else {
+                                icons::CARET_DOWN
+                            };
                             let chev = kit::icon_button_ex(
                                 ui,
-                                if files_collapsed { icons::CARET_RIGHT } else { icons::CARET_DOWN },
-                                if files_collapsed { t("Show changed files list") } else { t("Collapse changed files list") },
-                                false,
+                                toggle_icon,
+                                if files_collapsed { t("Show changed files list") } else { t("Hide changed files list") },
+                                files_on_left && !files_collapsed,
                                 20.0,
                             );
                             #[cfg(debug_assertions)]
@@ -745,25 +1065,27 @@ impl App {
                 },
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if !list_collapsed {
-                        let min_d = kit::icon_button_ex(ui, icons::CARET_DOWN, t("Minimize commit detail"), false, 22.0);
-                        #[cfg(debug_assertions)]
-                        crate::devtest::record("history-toggle-detail", min_d.rect);
-                        if min_d.clicked() {
-                            asks.toggle_detail_collapsed = true;
+                    if drawer_controls {
+                        if !list_collapsed {
+                            let min_d = kit::icon_button_ex(ui, icons::CARET_DOWN, t("Minimize commit detail"), false, 22.0);
+                            #[cfg(debug_assertions)]
+                            crate::devtest::record("history-toggle-detail", min_d.rect);
+                            if min_d.clicked() {
+                                asks.toggle_detail_collapsed = true;
+                            }
                         }
-                    }
-                    let max_d = kit::icon_button_ex(
-                        ui,
-                        if list_collapsed { icons::ARROWS_IN_SIMPLE } else { icons::ARROWS_OUT_SIMPLE },
-                        if list_collapsed { t("Restore commit list") } else { t("Maximize commit detail") },
-                        list_collapsed,
-                        22.0,
-                    );
-                    #[cfg(debug_assertions)]
-                    crate::devtest::record("history-max-detail", max_d.rect);
-                    if max_d.clicked() {
-                        asks.toggle_list_collapsed = true;
+                        let max_d = kit::icon_button_ex(
+                            ui,
+                            if list_collapsed { icons::ARROWS_IN_SIMPLE } else { icons::ARROWS_OUT_SIMPLE },
+                            if list_collapsed { t("Restore commit list") } else { t("Maximize commit detail") },
+                            list_collapsed,
+                            22.0,
+                        );
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record("history-max-detail", max_d.rect);
+                        if max_d.clicked() {
+                            asks.toggle_list_collapsed = true;
+                        }
                     }
                     if let Some(f) = selected_f
                         && f.kind != ChangeKind::Deleted
@@ -782,9 +1104,11 @@ impl App {
                 },
             );
         });
+        ui.painter().hline(content.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, p.border));
 
-        // The files (collapsible + vertically resizable against the diff).
-        let avail = (content.bottom() - bar.bottom()).max(0.0);
+        // The changed files list: left column beside the diff when wide enough, stacked above when narrow.
+        let lower = Rect::from_min_max(pos2(content.left(), bar.bottom()), content.max);
+        let avail = lower.height().max(0.0);
         let row_h = review::FILE_ROW_H + 1.0;
         let natural_h = if h.files.is_empty() || avail < 24.0 {
             0.0
@@ -793,17 +1117,35 @@ impl App {
         };
         let min_files_h = row_h.min(avail * 0.45);
         let max_files_h = (avail - 48.0).max(min_files_h);
-        let files_h = if files_collapsed || h.files.is_empty() || avail < 24.0 {
-            0.0
-        } else if h.files_ratio > 0.0 {
-            (avail * h.files_ratio).clamp(min_files_h, max_files_h)
+        let (files_rect, diff_rect, split_y_opt, split_x_opt) = if files_on_left {
+            if show_left_col {
+                let col = Rect::from_min_max(lower.min, pos2(lower.left() + files_w, lower.bottom()));
+                let inner_files = Rect::from_min_max(pos2(col.left() + 6.0, col.top() + 6.0), pos2((col.right() - 6.0).max(col.left() + 6.0), (col.bottom() - 6.0).max(col.top() + 6.0)));
+                let dr = Rect::from_min_max(pos2(col.right() + 1.0, lower.top()), lower.max);
+                ui.painter().vline(col.right() + 0.5, lower.y_range(), Stroke::new(1.0, p.border));
+                (Some(inner_files), dr, None, Some(col.right()))
+            } else {
+                (None, lower, None, None)
+            }
         } else {
-            natural_h
+            let files_h = if files_collapsed || h.files.is_empty() || avail < 24.0 {
+                0.0
+            } else if h.files_ratio > 0.0 {
+                (avail * h.files_ratio).clamp(min_files_h, max_files_h)
+            } else {
+                natural_h
+            };
+            if files_h > 0.0 {
+                let fr = Rect::from_min_size(pos2(lower.left() + 6.0, lower.top() + 4.0), vec2((lower.width() - 12.0).max(0.0), (files_h - 4.0).max(0.0)));
+                let sy = lower.top() + files_h + 3.0;
+                let dr = Rect::from_min_max(pos2(lower.left(), lower.top() + files_h + 6.0), lower.max);
+                (Some(fr), dr, Some(sy), None)
+            } else {
+                (None, lower, None, None)
+            }
         };
-        let files = Rect::from_min_size(pos2(content.left() + 6.0, bar.bottom()), vec2(content.width() - 12.0, files_h));
-        let split_y = files.bottom() + 3.0;
-        let diff_rect = Rect::from_min_max(pos2(content.left(), files.bottom() + if files_h > 0.0 { 6.0 } else { 0.0 }), content.max);
-        if files_h > 0.0 {
+
+        if let Some(files) = files_rect {
             ui.scope_builder(egui::UiBuilder::new().max_rect(files), |ui| {
                 ui.set_clip_rect(files.intersect(ui.clip_rect()));
                 egui::ScrollArea::vertical().id_salt(("history-commit-files", pid, h.selected)).auto_shrink([false, false]).show(ui, |ui| {
@@ -852,8 +1194,6 @@ impl App {
                     }
                 });
             });
-        } else if files_collapsed {
-            ui.painter().hline(content.x_range(), bar.bottom() + 0.5, Stroke::new(1.0, p.border));
         }
 
         // The diff.
@@ -894,18 +1234,38 @@ impl App {
                 }
             }
         }
-        if files_h > 0.0 && avail >= 56.0 {
+        if let Some(split_x) = split_x_opt {
+            #[cfg(debug_assertions)]
+            crate::devtest::record("history-files-vsplit", Rect::from_min_max(pos2(split_x - 4.0, lower.top()), pos2(split_x + 4.0, lower.bottom())));
+            let (changed, _) = kit::vsplit_px(
+                ui,
+                ("history-files-vsplit", pid),
+                split_x,
+                lower.y_range(),
+                lower.left(),
+                &mut files_w,
+                files_lo,
+                files_hi,
+                COMMIT_FILES_W,
+                false,
+            );
+            if changed {
+                asks.set_files_width = Some(files_w);
+            }
+        } else if let Some(split_y) = split_y_opt
+            && avail >= 56.0
+        {
             let def_r = (natural_h / avail.max(1.0)).clamp(0.10, 0.70);
             let mut cur_r = if saved_files_ratio > 0.0 { saved_files_ratio } else { def_r };
             #[cfg(debug_assertions)]
-            crate::devtest::record("history-files-hsplit", Rect::from_min_max(pos2(content.left(), split_y - 4.0), pos2(content.right(), split_y + 4.0)));
+            crate::devtest::record("history-files-hsplit", Rect::from_min_max(pos2(lower.left(), split_y - 4.0), pos2(lower.right(), split_y + 4.0)));
             let (changed, _) = kit::hsplit_ratio(
                 ui,
                 ("history-files-hsplit", pid),
-                content.x_range(),
+                lower.x_range(),
                 split_y,
-                bar.bottom(),
-                content.bottom(),
+                lower.top(),
+                lower.bottom(),
                 &mut cur_r,
                 0.08,
                 0.85,
@@ -957,7 +1317,6 @@ impl App {
         }
         if let Some(path) = a.open_file {
             if path.is_file() {
-                self.history = None;
                 self.actions.push(Action::OpenFile(path, None));
             } else {
                 self.toast(t("File no longer exists in the working tree.").to_string());
@@ -1022,6 +1381,12 @@ impl App {
             self.ship_fix_failing_ci(pid, Some(pr_branch), Some((pr_num, pr_title)));
         }
         if a.to_terminal {
+            if let Some(pid) = self.active
+                && let Some(p) = self.project_mut(pid)
+            {
+                p.stage_view = crate::project::StageView::Terminal;
+                p.prune_inactive_stage_tools();
+            }
             self.focus_request = self.current_pane();
         }
         if let Some(h) = self.history.as_mut() {
@@ -1045,6 +1410,9 @@ impl App {
             }
             if let Some(r) = a.set_list_ratio {
                 h.list_ratio = r;
+            }
+            if let Some(w) = a.set_files_width {
+                h.files_width = w;
             }
             if let Some(r) = a.set_files_ratio {
                 h.files_ratio = r;

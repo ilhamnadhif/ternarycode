@@ -26,6 +26,7 @@ const PAD_X: f32 = 8.0;
 /// What a click in the tree asks for (applied after drawing).
 enum Click {
     Toggle(PathBuf),
+    OpenPreview(PathBuf),
     Open(PathBuf),
     ToggleSelect(PathBuf),
     RangeSelect(PathBuf),
@@ -52,10 +53,15 @@ thread_local! {
 }
 
 impl App {
-    /// The Files column of the code panel: a filter, the tree (or the files that match the
-    /// filter), and at the foot how many files changed (and how many an agent changed) with the
-    /// buttons that make files and folders.
+    /// The Files column in the slim far-right panel (full width, clean edge).
     pub fn files_column(&mut self, ui: &mut Ui, area: Rect) {
+        self.files_column_ex(ui, area, false);
+    }
+
+    /// The Files column: a filter, the tree (or the files that match the filter), and at the foot
+    /// how many files changed (and how many an agent changed) with New File / New Folder buttons.
+    /// `embedded`: true when shown inside expanded 2-column `code_drawer` (paints right divider + hide button).
+    pub fn files_column_ex(&mut self, ui: &mut Ui, area: Rect, embedded: bool) {
         let p = style::pal(ui);
         let Some(pid) = self.active else { return };
         self.files_rect = Some(area);
@@ -66,7 +72,9 @@ impl App {
             files_tree_focus_id(pid),
             Sense::focusable_noninteractive(),
         );
-        ui.painter().vline(area.right() - 0.5, area.y_range(), egui::Stroke::new(1.0, p.border));
+        if embedded {
+            ui.painter().vline(area.right() - 0.5, area.y_range(), egui::Stroke::new(1.0, p.border));
+        }
         let root = self.project(pid).map(|x| x.path.clone()).unwrap_or_default();
         let git = self.project(pid).and_then(|pr| pr.git.clone());
         let changed = git.as_ref().map_or(0, |g| g.changes.len());
@@ -166,21 +174,25 @@ impl App {
         let foot = Rect::from_min_max(pos2(area.left(), foot.top() - 8.0), area.max);
 
         let body = Rect::from_min_max(pos2(area.left(), head.bottom()), pos2(area.right(), foot.top()));
-        // The filter + Hide Files toggle at the right.
+        // The filter (plus Hide Files toggle when embedded beside the editor in expanded mode).
         let frow = Rect::from_min_size(body.min, vec2(body.width(), 28.0 + 8.0));
-        let hide_r = Rect::from_center_size(pos2(frow.right() - PAD_X - 11.0, frow.top() + 14.0), vec2(22.0, 22.0));
-        let field_w = (hide_r.left() - 4.0 - (frow.left() + PAD_X)).max(40.0);
-        let field = Rect::from_min_size(pos2(frow.left() + PAD_X, frow.top()), vec2(field_w, 28.0));
-        let hide_btn = ui
-            .scope_builder(egui::UiBuilder::new().max_rect(hide_r), |ui| {
-                kit::icon_button_ex(ui, icons::SIDEBAR_SIMPLE, t("Hide Files"), false, 22.0)
-            })
-            .inner;
-        #[cfg(debug_assertions)]
-        crate::devtest::record("hide-files", hide_btn.rect);
-        if hide_btn.clicked() {
-            self.actions.push(Action::ToggleFiles);
-        }
+        let field = if embedded {
+            let hide_r = Rect::from_center_size(pos2(frow.right() - PAD_X - 11.0, frow.top() + 14.0), vec2(22.0, 22.0));
+            let field_w = (hide_r.left() - 4.0 - (frow.left() + PAD_X)).max(40.0);
+            let hide_btn = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(hide_r), |ui| {
+                    kit::icon_button_ex(ui, icons::SIDEBAR_SIMPLE, t("Hide Files"), false, 22.0)
+                })
+                .inner;
+            #[cfg(debug_assertions)]
+            crate::devtest::record("hide-files", hide_btn.rect);
+            if hide_btn.clicked() {
+                self.actions.push(Action::ToggleFiles);
+            }
+            Rect::from_min_size(pos2(frow.left() + PAD_X, frow.top()), vec2(field_w, 28.0))
+        } else {
+            Rect::from_min_size(pos2(frow.left() + PAD_X, frow.top()), vec2((frow.width() - PAD_X * 2.0).max(40.0), 28.0))
+        };
         let mut filter = self.explorers.get(&pid).map(|e| e.filter.clone()).unwrap_or_default();
         let fid = egui::Id::new(("files-filter", pid));
         let fr = ui
@@ -281,8 +293,7 @@ impl App {
                         ui.painter().rect_filled(rect, CornerRadius::same(style::RADIUS), p.hover);
                     }
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    let (icon, _) = icons::file_icon(&name, false, false, &p);
-                    ui.painter().text(pos2(rect.left() + 8.0 + 7.0, rect.center().y), Align2::CENTER_CENTER, icon, style::icon_font(14.0), p.text_faint);
+                    icons::paint_entry_icon(ui.painter(), pos2(rect.left() + 8.0 + 7.0, rect.center().y), 14.0, &name, false, false, false, false, &p);
                     // The list's paths are the project's (`project_files`): relative to its folder.
                     let folder = path.parent().map(|d| d.strip_prefix(root).unwrap_or(d).to_string_lossy().into_owned()).unwrap_or_default();
                     let mut job = egui::text::LayoutJob::default();
@@ -293,14 +304,17 @@ impl App {
                     job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 36.0).max(10.0));
                     let g = ui.painter().layout_job(job);
                     ui.painter().galley(pos2(rect.left() + 8.0 + 14.0 + 6.0, rect.center().y - g.size().y / 2.0), g, p.text);
-                    if resp.clicked() {
+                    if resp.double_clicked() && !mods.shift && !mods.command {
+                        filtered_interacted = true;
+                        click = Some(Click::Open(abs.clone()));
+                    } else if resp.clicked() {
                         filtered_interacted = true;
                         if mods.shift {
                             click = Some(Click::RangeSelect(abs.clone()));
                         } else if mods.command {
                             click = Some(Click::ToggleSelect(abs.clone()));
                         } else {
-                            click = Some(Click::Open(abs.clone()));
+                            click = Some(Click::OpenPreview(abs.clone()));
                         }
                     }
                     if resp.secondary_clicked() {
@@ -323,6 +337,12 @@ impl App {
             ui.memory_mut(|m| m.request_focus(files_tree_focus_id(pid)));
         }
         match click {
+            Some(Click::OpenPreview(path)) => {
+                if let Some(ex) = self.explorer_mut(pid) {
+                    ex.select_only(path.clone());
+                }
+                self.actions.push(Action::OpenFilePreview(path));
+            }
             Some(Click::Open(path)) => {
                 if let Some(ex) = self.explorer_mut(pid) {
                     ex.select_only(path.clone());
@@ -352,18 +372,31 @@ impl App {
     fn tree_rows(&mut self, ui: &mut Ui, pid: tc_core::ProjectId, root: &Path, tree: Rect, git: Option<std::sync::Arc<crate::project::GitInfo>>) {
         let p = style::pal(ui);
         let root = root.to_path_buf();
-        let editing = self
-            .editors
-            .get(&pid)
-            .filter(|e| e.visible)
-            .and_then(|e| e.file())
-            .map(|f| f.path.clone());
+        let editing = match self.project(pid).map(|x| &x.stage_view) {
+            Some(crate::project::StageView::File(path)) => Some(path.clone()),
+            _ if self.panel_expanded(pid) => self.editors.get(&pid).and_then(|e| e.file()).map(|f| f.path.clone()),
+            _ => None,
+        };
         let Some(explorer) = self.explorer_mut(pid) else { return };
         let count = explorer.rows().len();
         let multi_set = explorer.selected_many.clone();
         let multi_active = multi_set.len() > 1;
         let multi_ordered = if multi_active { explorer.selected_paths_in_order() } else { Vec::new() };
         let selected = editing.or_else(|| explorer.selected.clone());
+        // Active folder whose direct/nested children highlight their vertical indent guide.
+        let active_guide: Option<(PathBuf, usize)> = selected.as_ref().and_then(|sel| {
+            let is_open_dir = explorer.rows().iter().any(|r| {
+                matches!(r, Row::Item { entry, open: true, .. } if entry.is_dir && entry.path == *sel)
+            });
+            let dir = if is_open_dir {
+                sel.clone()
+            } else {
+                sel.parent()?.to_path_buf()
+            };
+            let rel = dir.strip_prefix(&root).ok()?;
+            let depth = rel.components().count().checked_sub(1)?;
+            Some((dir, depth))
+        });
         // A name field that just opened is scrolled into view.
         let opening = explorer.edit.as_ref().filter(|e| e.focus).map(|e| e.kind.clone());
         let scroll_to = opening.and_then(|kind| {
@@ -419,8 +452,20 @@ impl App {
                         let (slot, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_PITCH), Sense::click_and_drag());
                         let rect = Rect::from_min_size(slot.min, vec2(slot.width(), ROW_H));
                         let painter = ui.painter_at(slot);
+                        let paint_guides = |painter: &egui::Painter, depth: usize, active_lvl: Option<usize>| {
+                            for lvl in 0..depth {
+                                let gx = (rect.left() + 8.0 + lvl as f32 * INDENT + 5.0).round() + 0.5;
+                                let col = if active_lvl == Some(lvl) {
+                                    p.border_heavy
+                                } else {
+                                    p.border
+                                };
+                                painter.vline(gx, slot.top()..=slot.bottom(), egui::Stroke::new(1.0, col));
+                            }
+                        };
                         match row {
                             Row::More { depth, count } => {
+                                paint_guides(&painter, depth, None);
                                 painter.text(
                                     pos2(rect.left() + 8.0 + depth as f32 * INDENT + 16.0, rect.center().y),
                                     Align2::LEFT_CENTER,
@@ -430,6 +475,7 @@ impl App {
                                 );
                             }
                             Row::New { depth, folder } => {
+                                paint_guides(&painter, depth, None);
                                 let x = rect.left() + 8.0 + depth as f32 * INDENT;
                                 let icon = if folder { icons::FOLDER_SIMPLE } else { icons::FILE };
                                 painter.text(pos2(x + 7.0, rect.center().y), Align2::CENTER_CENTER, icon, style::icon_font(14.0), p.folder);
@@ -473,6 +519,10 @@ impl App {
                                 } else if resp.hovered() {
                                     painter.rect_filled(rect, CornerRadius::same(style::RADIUS), p.hover);
                                 }
+                                let active_lvl = active_guide.as_ref().and_then(|(dir, lvl)| {
+                                    (entry.path != *dir && entry.path.starts_with(dir)).then_some(*lvl)
+                                });
+                                paint_guides(&painter, depth, active_lvl);
                                 // Click-and-drag blocking across rows: starting a drag on a row
                                 // records its anchor; sweeping over other rows selects the range.
                                 if !renaming && resp.drag_started() {
@@ -504,22 +554,20 @@ impl App {
                                     );
                                     x += 10.0 + 6.0;
                                 }
-                                let (icon, mut icon_color) = if entry.is_dir {
-                                    (if open { icons::FOLDER_OPEN } else { icons::FOLDER_SIMPLE }, p.folder)
-                                } else {
-                                    (icons::file_icon(&entry.name, false, entry.is_link, &p).0, if is_sel { p.text_muted } else { p.text_faint })
-                                };
                                 let mut name_color = if is_sel { p.text } else { p.text_muted };
                                 if entry.dimmed {
                                     name_color = p.text_faint;
-                                    icon_color = style::soft(icon_color, 0.55);
                                 }
-                                painter.text(
+                                icons::paint_entry_icon(
+                                    &painter,
                                     pos2(x + 7.0, rect.center().y),
-                                    Align2::CENTER_CENTER,
-                                    icon,
-                                    style::icon_font(14.0),
-                                    icon_color,
+                                    14.0,
+                                    &entry.name,
+                                    entry.is_dir,
+                                    open,
+                                    entry.is_link,
+                                    entry.dimmed,
+                                    &p,
                                 );
                                 x += 14.0 + 6.0;
                                 if renaming {
@@ -559,7 +607,10 @@ impl App {
                                     painter.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, name_color);
                                 }
 
-                                if resp.clicked() {
+                                if resp.double_clicked() && !entry.is_dir && !mods.shift && !mods.command {
+                                    tree_interacted = true;
+                                    click = Some(Click::Open(entry.path.clone()));
+                                } else if resp.clicked() {
                                     tree_interacted = true;
                                     if mods.shift {
                                         click = Some(Click::RangeSelect(entry.path.clone()));
@@ -569,7 +620,7 @@ impl App {
                                         click = Some(if entry.is_dir {
                                             Click::Toggle(entry.path.clone())
                                         } else {
-                                            Click::Open(entry.path.clone())
+                                            Click::OpenPreview(entry.path.clone())
                                         });
                                     }
                                 }
@@ -686,6 +737,12 @@ impl App {
                     ex.select_only(dir);
                 }
             }
+            Some(Click::OpenPreview(path)) => {
+                if let Some(ex) = self.explorer_mut(pid) {
+                    ex.select_only(path.clone());
+                }
+                self.actions.push(Action::OpenFilePreview(path));
+            }
             Some(Click::Open(path)) => {
                 if let Some(ex) = self.explorer_mut(pid) {
                     ex.select_only(path.clone());
@@ -747,7 +804,7 @@ impl App {
         let dark = ui.visuals().dark_mode;
         let left = rect.left();
         let box_rect = Rect::from_min_max(pos2(left, rect.top() + 1.0), pos2(rect.right().max(left + 20.0), rect.bottom() - 1.0));
-        let fill = if dark { p.inset } else { egui::Color32::WHITE };
+        let fill = if dark { p.inset } else { p.surface };
         ui.painter().rect_stroke(
             box_rect.expand(1.5),
             CornerRadius::same(6),

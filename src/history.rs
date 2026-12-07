@@ -78,6 +78,8 @@ pub struct History {
     /// Resizable & collapsible History sub-pane layout state.
     pub list_width: f32,
     pub list_ratio: f32,
+    /// Pixel width of the left changed-files column inside Commit Detail when wide enough.
+    pub files_width: f32,
     /// `0.0` = auto-fit natural height up to 30% of available height; `> 0.0` = user-dragged ratio.
     pub files_ratio: f32,
     pub list_collapsed: bool,
@@ -135,6 +137,7 @@ impl History {
             loaded_at: None,
             list_width: 380.0,
             list_ratio: 0.42,
+            files_width: 240.0,
             files_ratio: 0.0,
             list_collapsed: false,
             detail_collapsed: false,
@@ -195,15 +198,12 @@ impl App {
     pub fn open_history(&mut self) {
         let Some(pid) = self.active else { return };
         let Some(folder) = self.project(pid).map(|p| p.path.clone()) else { return };
-        // Close any active Review (inline or full-screen) and Zen Mode so History is always visible.
         self.exit_zen_mode();
-        self.review = None;
         self.review_close = false;
-        self.services_view = None;
         self.drawer_maximized = false;
-        self.ensure_editor_for_project(pid, 0.0);
-        if let Some(e) = self.editors.get_mut(&pid) {
-            e.visible = true;
+        if let Some(p) = self.project_mut(pid) {
+            p.panel.rail = Some(crate::project::RightRail::History);
+            p.open_stage_tool(crate::project::StageTool::HistoryDetail);
         }
         self.show_focus();
         self.ship_want_facts(pid);
@@ -230,17 +230,40 @@ impl App {
         }
     }
 
-    /// Keeps Commit History synced with whichever project is active in Focus view.
+    /// Keeps Commit History synced with the active project: follows automatically when switching
+    /// projects while the History right rail is open, or reloads when returning to a project
+    /// whose right rail / Center Stage History tab wants History.
     pub fn history_follow(&mut self) {
-        let Some(h) = self.history.as_ref() else { return };
-        if Some(h.project) == self.active {
+        let Some(pid) = self.active else {
+            self.history = None;
+            return;
+        };
+        if self.history.as_ref().is_some_and(|h| h.project == pid) {
             return;
         }
-        if self.active.is_some() {
+        let prev_rail_history = self
+            .history
+            .as_ref()
+            .and_then(|h| self.project(h.project))
+            .is_some_and(|p| p.panel.rail == Some(crate::project::RightRail::History));
+        if prev_rail_history {
             self.open_history();
-        } else {
-            self.history = None;
+            return;
         }
+        let wants = self.project(pid).is_some_and(|p| {
+            p.panel.rail == Some(crate::project::RightRail::History)
+                || p.stage_view == crate::project::StageView::HistoryDetail
+        });
+        if !wants {
+            self.history = None;
+            return;
+        }
+        let Some(folder) = self.project(pid).map(|p| p.path.clone()) else { return };
+        self.ship_want_facts(pid);
+        self.history = Some(History::new(pid, folder, self.review_split));
+        self.history_reload(false);
+        self.history_load_open_prs();
+        self.history_load_open_issues();
     }
 
     /// Loads (or appends the next page of) git commits off the UI thread.

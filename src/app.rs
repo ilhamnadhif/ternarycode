@@ -1685,7 +1685,13 @@ impl App {
 
     /// The editor's text has the keyboard.
     fn editor_has_keyboard(&self, ctx: &egui::Context) -> bool {
-        let Some(path) = self.active.and_then(|id| self.editors.get(&id)).filter(|e| e.visible).and_then(|e| e.file()).map(|f| f.path.clone()) else {
+        let Some(pid) = self.active else { return false };
+        let on_file = self.project(pid).is_some_and(|p| matches!(p.stage_view, crate::project::StageView::File(_)))
+            || (self.panel_expanded(pid) && self.panel_tab(pid) == Some(ui::panel::PanelTab::Files));
+        if !on_file {
+            return false;
+        }
+        let Some(path) = self.editors.get(&pid).and_then(|e| e.file()).map(|f| f.path.clone()) else {
             return false;
         };
         ctx.memory(|m| m.focused()) == Some(egui::Id::new(("editor-text", path)))
@@ -1742,21 +1748,34 @@ impl App {
 
     /// Closes file `index` in `project`'s Code Editor. When `refocus_editor` is true (keyboard
     /// close), hands keyboard focus to the surviving active file so repeated `⌘W` keeps closing
-    /// editor tabs; when the last file closes, returns focus to the terminal with a brief guard.
+    /// editor tabs; when the last file closes, returns Center Stage to Terminal with a brief guard.
     fn close_editor_file(&mut self, ctx: &egui::Context, project: ProjectId, index: usize, refocus_editor: bool) {
-        let next = {
+        let (closed_path, next) = {
             let Some(e) = self.editors.get_mut(&project) else { return };
             if index >= e.files.len() {
                 return;
             }
+            let closed_path = e.files[index].path.clone();
             e.close(index);
-            if e.visible {
-                e.file().map(|f| (f.path.clone(), f.doc.is_some()))
-            } else {
-                None
-            }
+            let next = e.file().map(|f| (f.path.clone(), f.doc.is_some()));
+            (closed_path, next)
         };
+        let mut returned_to_terminal = false;
+        if let Some(p) = self.project_mut(project)
+            && p.stage_view == crate::project::StageView::File(closed_path)
+        {
+            if let Some((ref next_path, _)) = next {
+                p.stage_view = crate::project::StageView::File(next_path.clone());
+            } else {
+                p.stage_view = crate::project::StageView::Terminal;
+                returned_to_terminal = true;
+            }
+        }
         if !refocus_editor {
+            if returned_to_terminal {
+                self.editor_keyboard = false;
+                self.focus_request = self.current_pane();
+            }
             return;
         }
         if let Some((path, is_doc)) = next {
@@ -1789,9 +1808,13 @@ impl App {
     pub fn ensure_terminals_visible(&mut self) {
         self.exit_zen_mode();
         if let Some(pid) = self.active
-            && let Some(panel) = self.panel_mut(pid)
+            && let Some(p) = self.project_mut(pid)
         {
-            panel.max = false;
+            p.panel.max = false;
+            if !p.stage_split {
+                p.stage_view = crate::project::StageView::Terminal;
+                p.prune_inactive_stage_tools();
+            }
         }
         self.settings.drawer_open = true;
         self.drawer_tab = tc_core::model::DrawerTab::Terminals;
@@ -1807,6 +1830,9 @@ impl App {
             View::Focus => {
                 let pid = self.active?;
                 if !self.zen_mode && self.panel_expanded(pid) {
+                    return None;
+                }
+                if self.project(pid).is_some_and(|p| p.stage_view != crate::project::StageView::Terminal && !p.stage_split) {
                     return None;
                 }
                 self.current_pane()
@@ -2704,10 +2730,11 @@ impl App {
     fn release_editor_memory(&mut self, ctx: &egui::Context) {
         const AFTER: Duration = Duration::from_secs(60);
         let shown = self.view == View::Focus
-            && self
-                .active
-                .and_then(|id| self.editors.get(&id))
-                .is_some_and(|e| e.visible && !e.files.is_empty());
+            && self.active.is_some_and(|id| {
+                self.editors.get(&id).is_some_and(|e| !e.files.is_empty())
+                    && (self.project(id).is_some_and(|p| matches!(p.stage_view, crate::project::StageView::File(_)))
+                        || (self.panel_expanded(id) && self.panel_tab(id) == Some(ui::panel::PanelTab::Files)))
+            });
         if shown {
             self.editor_seen_at = Instant::now();
             self.editor_released = false;
@@ -2757,6 +2784,10 @@ impl App {
     }
 
     fn open_file(&mut self, path: PathBuf, line: Option<usize>) {
+        self.open_file_inner(path, line, false);
+    }
+
+    fn open_file_inner(&mut self, path: PathBuf, line: Option<usize>, preview: bool) {
         // The open project when the file is in it (a project inside another one included).
         let Some(project) = self
             .active
@@ -2767,11 +2798,13 @@ impl App {
             return;
         };
         self.active = Some(project);
-        // The editor is in the Focus view's Files panel (clearing Changes/History/Zen so it shows).
+        // Open the file as a tab in the unified Center Stage without disturbing the active right panel.
         self.exit_zen_mode();
-        self.review = None;
-        self.history = None;
         self.drawer_maximized = false;
+        if let Some(panel) = self.panel_mut(project) {
+            panel.max = false;
+        }
+        self.release_page_keyboard();
         self.show_focus();
         self.ensure_editor_for_project(project, 0.0);
         if let Some(explorer) = self.explorer_mut(project) {
@@ -2780,41 +2813,48 @@ impl App {
         let existing = self
             .editor_mut()
             .and_then(|e| e.files.iter().position(|f| f.path == path));
+        let mut opened = false;
         match existing {
             Some(i) => {
                 if let Some(e) = self.editor_mut() {
                     e.active = i;
-                    e.visible = true;
-                    e.files[i].goto_line = line;
+                    if !preview {
+                        e.files[i].preview = false;
+                    }
+                    if line.is_some() {
+                        e.files[i].goto_line = line;
+                    }
+                    opened = true;
                 }
             }
             None if tc_doc::Kind::of(&path).is_some() => {
                 let f = crate::editor::OpenFile::document(path.clone(), &self.ctx);
                 if let Some(e) = self.editor_mut() {
-                    e.files.push(f);
-                    e.active = e.files.len() - 1;
-                    e.visible = true;
+                    e.insert_opened(f, preview);
+                    opened = true;
                 }
             }
             None => match crate::editor::load(&path) {
                 Ok(mut f) => {
                     f.goto_line = line;
                     if let Some(e) = self.editor_mut() {
-                        e.files.push(f);
-                        e.active = e.files.len() - 1;
-                        e.visible = true;
+                        e.insert_opened(f, preview);
+                        opened = true;
                     }
                 }
                 Err(crate::editor::OpenError::Binary) => {
                     let f = crate::editor::OpenFile::unsupported_binary(path.clone(), &self.ctx);
                     if let Some(e) = self.editor_mut() {
-                        e.files.push(f);
-                        e.active = e.files.len() - 1;
-                        e.visible = true;
+                        e.insert_opened(f, preview);
+                        opened = true;
                     }
                 }
                 Err(crate::editor::OpenError::Io(e)) => self.toast(e),
             },
+        }
+        if opened && let Some(p) = self.project_mut(project) {
+            p.stage_view = crate::project::StageView::File(path);
+            p.prune_inactive_stage_tools();
         }
     }
 
@@ -3605,14 +3645,19 @@ impl App {
         out
     }
 
-    /// The editor shows a document and no terminal has the keyboard (⌘F then searches it).
+    /// The Center Stage shows a document and no terminal has the keyboard (⌘F then searches it).
     fn doc_has_keyboard(&self, ctx: &egui::Context) -> bool {
         let Some(pid) = self.active else { return false };
-        if self.zen_mode || self.panel_tab(pid) != Some(crate::ui::panel::PanelTab::Files) {
+        if self.zen_mode {
+            return false;
+        }
+        let on_file = self.project(pid).is_some_and(|p| matches!(p.stage_view, crate::project::StageView::File(_)))
+            || (self.panel_expanded(pid) && self.panel_tab(pid) == Some(ui::panel::PanelTab::Files));
+        if !on_file {
             return false;
         }
         let Some(e) = self.editors.get(&pid) else { return false };
-        if !e.visible || e.file().and_then(|f| f.doc.as_ref()).is_none() {
+        if e.file().and_then(|f| f.doc.as_ref()).is_none() {
             return false;
         }
         !self.terminal_focused(ctx)
@@ -3932,6 +3977,10 @@ impl App {
                 }
             }
             Action::NewTab => {
+                if let Some(p) = self.active.and_then(|id| self.project_mut(id)) {
+                    p.stage_view = crate::project::StageView::Terminal;
+                    p.prune_inactive_stage_tools();
+                }
                 self.ensure_terminals_visible();
                 self.new_tab(ctx);
             }
@@ -3940,6 +3989,8 @@ impl App {
                     && i < p.tabs.len()
                 {
                     p.active_tab = i;
+                    p.stage_view = crate::project::StageView::Terminal;
+                    p.prune_inactive_stage_tools();
                     self.ensure_terminals_visible();
                     self.focus_request = self.current_pane();
                     self.mark_dirty();
@@ -3955,6 +4006,8 @@ impl App {
                     } else {
                         (p.active_tab + n - 1) % n
                     };
+                    p.stage_view = crate::project::StageView::Terminal;
+                    p.prune_inactive_stage_tools();
                     self.ensure_terminals_visible();
                     self.focus_request = self.current_pane();
                     self.mark_dirty();
@@ -4125,27 +4178,72 @@ impl App {
                     }
                 }
             }
+            Action::SelectStageFile(path) => {
+                if let Some(pid) = self.active {
+                    self.release_page_keyboard();
+                    if let Some(e) = self.editors.get_mut(&pid)
+                        && let Some(idx) = e.files.iter().position(|f| f.path == path)
+                    {
+                        e.active = idx;
+                        if let Some(p) = self.project_mut(pid) {
+                            p.stage_view = crate::project::StageView::File(path);
+                            p.prune_inactive_stage_tools();
+                        }
+                    }
+                }
+            }
+            Action::SelectStageTool(tool) => {
+                if let Some(pid) = self.active {
+                    self.release_page_keyboard();
+                    if let crate::project::StageTool::ServiceLogs(ref name) = tool {
+                        self.ensure_project_services(pid, false);
+                        if let Some(ps) = self.services.get_mut(&pid)
+                            && let Some(idx) = ps.runtimes.iter().position(|r| r.spec.name == *name)
+                        {
+                            ps.selected = idx;
+                        }
+                    }
+                    if let Some(p) = self.project_mut(pid) {
+                        p.open_stage_tool(tool);
+                    }
+                }
+            }
+            Action::CloseStageTool(tool) => {
+                if let Some(pid) = self.active
+                    && let Some(p) = self.project_mut(pid)
+                {
+                    p.close_stage_tool(&tool);
+                    let to_term = p.stage_view == crate::project::StageView::Terminal;
+                    if to_term {
+                        self.focus_request = self.current_pane();
+                    }
+                }
+            }
+            Action::ToggleStageSplit => {
+                if let Some(p) = self.active.and_then(|id| self.project_mut(id)) {
+                    p.stage_split = !p.stage_split;
+                }
+            }
             Action::SplitRight => {
+                if let Some(p) = self.active.and_then(|id| self.project_mut(id)) {
+                    p.stage_view = crate::project::StageView::Terminal;
+                    p.prune_inactive_stage_tools();
+                }
                 self.ensure_terminals_visible();
                 self.split(ctx, SplitDir::Horizontal);
             }
             Action::SplitDown => {
+                if let Some(p) = self.active.and_then(|id| self.project_mut(id)) {
+                    p.stage_view = crate::project::StageView::Terminal;
+                    p.prune_inactive_stage_tools();
+                }
                 self.ensure_terminals_visible();
                 self.split(ctx, SplitDir::Vertical);
             }
             Action::ClosePane => {
-                // ⌘W closes what has the keyboard: the file or document in the editor, else the
-                // browser page (including its address/find bar), else the terminal pane typed into
+                // ⌘W closes what has the keyboard: the browser page, else the active non-terminal
+                // Center Stage tab (file/diff/history/logs), else the terminal pane typed into
                 // (in the Grid, the tile), asking first when a program runs there.
-                if (self.editor_keyboard || self.editor_has_keyboard(ctx))
-                    && self.view == View::Focus
-                    && !self.overlay_open()
-                    && let Some(i) = self.editor_mut().filter(|e| e.visible && !e.files.is_empty()).map(|e| e.active)
-                {
-                    self.dispatch(ctx, Action::CloseFile(i));
-                    return;
-                }
-                // A page with the keyboard (web view, address bar, or find bar): that page.
                 if !self.overlay_open()
                     && let Some(id) = self.browser_focused_page(ctx)
                 {
@@ -4157,11 +4255,56 @@ impl App {
                     self.close_page_from_keyboard(id);
                     return;
                 }
+                if self.view == View::Focus && !self.overlay_open() {
+                    let term_focused = self.terminal_focused(ctx);
+                    let stage_state = self
+                        .active
+                        .and_then(|id| self.project(id))
+                        .map(|p| (p.stage_view.clone(), p.stage_split));
+                    if let Some((stage_view, split)) = stage_state
+                        && (!split || !term_focused)
+                    {
+                        match stage_view {
+                            crate::project::StageView::File(path) => {
+                                if let Some(i) = self
+                                    .active
+                                    .and_then(|id| self.editors.get(&id))
+                                    .and_then(|e| e.files.iter().position(|f| f.path == path))
+                                {
+                                    self.dispatch(ctx, Action::CloseFile(i));
+                                    return;
+                                }
+                            }
+                            crate::project::StageView::ChangesDiff => {
+                                self.dispatch(ctx, Action::CloseStageTool(crate::project::StageTool::ChangesDiff));
+                                self.last_panel_close_at = Some(Instant::now());
+                                return;
+                            }
+                            crate::project::StageView::HistoryDetail => {
+                                self.dispatch(ctx, Action::CloseStageTool(crate::project::StageTool::HistoryDetail));
+                                self.last_panel_close_at = Some(Instant::now());
+                                return;
+                            }
+                            crate::project::StageView::ServiceLogs(name) => {
+                                self.dispatch(ctx, Action::CloseStageTool(crate::project::StageTool::ServiceLogs(name)));
+                                self.last_panel_close_at = Some(Instant::now());
+                                return;
+                            }
+                            crate::project::StageView::Terminal => {}
+                        }
+                    }
+                    if (self.editor_keyboard || self.editor_has_keyboard(ctx))
+                        && let Some(i) = self.editor_mut().filter(|e| !e.files.is_empty()).map(|e| e.active)
+                    {
+                        self.dispatch(ctx, Action::CloseFile(i));
+                        return;
+                    }
+                }
                 if self.terminals_take_keys()
                     && let Some(id) = self.target_pane()
                 {
-                    // Brief safety cooldown right after closing the last Browser tab or Editor
-                    // file so an extra reflex ⌘W tap never kills a running Agent/terminal pane.
+                    // Brief safety cooldown right after closing the last Browser tab or Stage
+                    // file/tool tab so an extra reflex ⌘W tap never kills a running Agent/terminal pane.
                     if self.last_panel_close_at.is_some_and(|t| t.elapsed() < Duration::from_millis(450)) {
                         return;
                     }
@@ -4503,8 +4646,19 @@ impl App {
                 self.settings_changed();
             }
             Action::OpenFile(path, line) => {
-                self.open_file(path.clone(), line);
+                self.open_file_inner(path.clone(), line, false);
                 self.lsp_file_opened(ctx, &path);
+            }
+            Action::OpenFilePreview(path) => {
+                self.open_file_inner(path.clone(), None, true);
+                self.lsp_file_opened(ctx, &path);
+            }
+            Action::PinEditorFile(i) => {
+                if let Some(e) = self.editor_mut()
+                    && let Some(f) = e.files.get_mut(i)
+                {
+                    f.preview = false;
+                }
             }
             Action::GotoLocation(path, line, col) => {
                 self.goto_location(path.clone(), line, col);
@@ -4559,6 +4713,9 @@ impl App {
                 if self.editor_mut().and_then(|e| e.file_mut()).is_some_and(|f| f.doc.is_some()) {
                     return;
                 }
+                if let Some(f) = self.editor_mut().and_then(|e| e.file_mut()) {
+                    f.preview = false;
+                }
                 let force = action == Action::ForceSave;
                 // Formatted first (the answer saves) when asked for and a server can.
                 if !force && self.settings.lsp && self.settings.format_on_save && self.format_then_save() {
@@ -4587,27 +4744,10 @@ impl App {
                 self.switch_panel(crate::ui::panel::PanelTab::Files, true);
             }
             Action::ToggleFiles => {
-                // The Files tree column inside the Files panel: opens Files when closed, else
-                // shows or hides the tree (widening the panel first if it's too narrow to show it).
+                // Toggles the far-right Files tree navigator panel.
                 self.exit_zen_mode();
-                let Some(pid) = self.active else { return };
-                let files_open = self.panel_tab(pid) == Some(crate::ui::panel::PanelTab::Files);
-                let full_rect = self.last_full_body.unwrap_or(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0)));
-                let panel_w = self.panel_split(pid, full_rect).1.map_or(full_rect.width(), |(r, _)| (r.width() - 2.0).max(0.0));
-                if !files_open {
-                    self.switch_panel(crate::ui::panel::PanelTab::Files, false);
-                    self.settings.files_hidden = false;
-                } else if self.settings.files_hidden {
-                    self.settings.files_hidden = false;
-                } else if panel_w < crate::ui::editor_ui::FILES_MIN_DRAWER {
-                    if let Some(panel) = self.panel_mut(pid) {
-                        panel.width = ((crate::ui::editor_ui::FILES_MIN_DRAWER + 40.0) / full_rect.width().max(1.0)).clamp(0.25, 0.75);
-                    }
-                } else {
-                    self.settings.files_hidden = true;
-                }
+                self.switch_panel(crate::ui::panel::PanelTab::Files, true);
                 self.show_focus();
-                self.settings_changed();
             }
             Action::InsertPath(path) => {
                 if let Some(id) = self.current_pane() {
@@ -4670,6 +4810,14 @@ impl App {
                             f.highlight = Default::default();
                             moved.push(f.path.clone());
                         }
+                    }
+                }
+                for p in &mut self.projects {
+                    if let crate::project::StageView::File(ref cur) = p.stage_view
+                        && let Ok(rest) = cur.strip_prefix(&old)
+                    {
+                        let next = if rest.as_os_str().is_empty() { new.clone() } else { new.join(rest) };
+                        p.stage_view = crate::project::StageView::File(next);
                     }
                 }
                 // The language server closes the old name (the next sync) and opens the new.
@@ -4787,7 +4935,15 @@ impl App {
                     v.open_find();
                 }
             }
-            Action::Find if self.editor_keyboard && self.view == View::Focus => {
+            Action::Find
+                if self.view == View::Focus
+                    && !self.terminal_focused(ctx)
+                    && (self.editor_keyboard
+                        || self
+                            .active
+                            .and_then(|id| self.project(id))
+                            .is_some_and(|p| matches!(p.stage_view, crate::project::StageView::File(_)))) =>
+            {
                 if let Some(e) = self.active.and_then(|id| self.editors.get_mut(&id)) {
                     e.find.get_or_insert_with(Default::default).focus = true;
                 }
@@ -4811,16 +4967,20 @@ impl App {
                 }
             }
             Action::FindAll => self.open_palette(PaletteMode::Search),
-            // Toggle Changes in the docked Code drawer (no duplicate full-screen overlay).
+            // Toggle Changes slim navigator in the right panel (and Diff tab in Center Stage).
             Action::Review => {
-                if self.view == View::Focus && self.review.as_ref().is_some_and(|r| Some(r.project) == self.active && !r.expanded) {
+                if self.view == View::Focus
+                    && self.active.is_some_and(|id| self.panel_tab(id) == Some(crate::ui::panel::PanelTab::Changes))
+                {
                     self.switch_panel(crate::ui::panel::PanelTab::Changes, true);
                 } else {
                     self.open_review(None);
                 }
             }
             Action::History => {
-                if self.view == View::Focus && self.history.as_ref().is_some_and(|h| Some(h.project) == self.active) {
+                if self.view == View::Focus
+                    && self.active.is_some_and(|id| self.panel_tab(id) == Some(crate::ui::panel::PanelTab::History))
+                {
                     self.switch_panel(crate::ui::panel::PanelTab::History, true);
                 } else {
                     self.open_history();

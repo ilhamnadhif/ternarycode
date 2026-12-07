@@ -292,8 +292,8 @@ impl App {
                 let pr = self.project(id)?;
                 let full = pr.path.join(f);
                 let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let (icon, _) = icons::file_icon(&name, false, false, p);
-                let mut it = Item::new(Lead::Icon(icon, None), name, Action::OpenFile(full.clone(), None));
+                let (icon, color) = icons::file_icon(&name, false, false, p);
+                let mut it = Item::new(Lead::Icon(icon, Some(color)), name, Action::OpenFile(full.clone(), None));
                 let dir = f.parent().map(|d| d.to_string_lossy().replace('\\', "/")).unwrap_or_default();
                 it.detail = if dir.is_empty() { pr.name.clone() } else { format!("{}/{dir}", pr.name) };
                 it.mono_detail = true;
@@ -368,8 +368,8 @@ impl App {
                     for f in &pal.files {
                         let full: PathBuf = root.join(f);
                         let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        let (icon, _) = icons::file_icon(&name, false, false, &p);
-                        let mut it = Item::new(Lead::Icon(icon, None), name, Action::OpenFile(full.clone(), None));
+                        let (icon, color) = icons::file_icon(&name, false, false, &p);
+                        let mut it = Item::new(Lead::Icon(icon, Some(color)), name, Action::OpenFile(full.clone(), None));
                         it.detail = f.parent().map(|d| d.display().to_string()).unwrap_or_default();
                         it.mono_detail = true;
                         if let Some(id) = project.map(|x| x.id) {
