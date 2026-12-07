@@ -496,16 +496,12 @@ impl App {
         let attention = pane_status.as_ref().is_some_and(|x| x.1);
         let status_now = pane_status.as_ref().map(|x| x.0);
 
-        // The card: a sheet in the terminal's own background, header included; ringed in amber
-        // (1.5) while an agent in it waits for the user.
+        // The card: a calm sheet in the terminal's own background, header included (status
+        // notifications live in Inbox rather than ringing the card border).
         let painter = ui.painter_at(rect.expand(8.0));
-        let waiting_ring = attention && status_now == Some(Status::NeedsInput);
-        let look = if hovered && !waiting_ring { super::focus::SheetLook::Focused } else { super::focus::SheetLook::Plain };
+        let look = if hovered { super::focus::SheetLook::Focused } else { super::focus::SheetLook::Plain };
         let tile_bg = style::with_alpha(scheme.background, style::sheet_alpha());
         super::focus::paint_sheet_fill(&painter, rect, tile_bg, &p, look);
-        if waiting_ring {
-            painter.rect_stroke(rect, CornerRadius::same(style::RADIUS_LG), Stroke::new(1.5, p.warn), egui::StrokeKind::Inside);
-        }
         let painter = ui.painter_at(rect.expand(2.0));
         let header = Rect::from_min_size(rect.min, vec2(rect.width(), TILE_HEADER));
         // The tile typed into: an accent ring over the edges, drawn last.
@@ -722,21 +718,28 @@ impl App {
                 }
             }
             let Some(pane) = self.panes.get(&pane_id) else { return };
+            let is_chat = pane.mode == tc_core::model::PaneMode::Chat;
             let how = crate::pane::Shown::of(ui, pane_id, &pane.view, crate::pane::Shown::Preview);
             self.shown_now.insert(pane_id, how);
             // Compact: the last lines at a readable size; a click opens the project.
             if !style::is_translucent() {
-                painter.rect_filled(body, CornerRadius::same(style::RADIUS_LG - 2), scheme.background);
+                painter.rect_filled(body, CornerRadius::same(style::RADIUS_LG - 2), if is_chat { p.inset } else { scheme.background });
             }
-            let lines = tc_term::core::tail_text(&pane.shared, ((body.height() - 12.0) / 14.0).max(1.0) as usize);
+            let max_lines = ((body.height() - 12.0) / 14.0).max(1.0) as usize;
+            let lines = if is_chat {
+                self.chat_preview_lines(pane_id, max_lines)
+            } else {
+                tc_term::core::tail_text(&pane.shared, max_lines)
+            };
             let painter = ui.painter_at(body.shrink(6.0));
+            let fg = if is_chat { p.text_muted } else { scheme.foreground };
             for (i, line) in lines.iter().enumerate() {
                 painter.text(
                     body.left_top() + vec2(8.0, 6.0 + i as f32 * 14.0),
                     Align2::LEFT_TOP,
                     line,
                     egui::FontId::monospace(10.5),
-                    scheme.foreground,
+                    fg,
                 );
             }
             let r = ui.interact(body, egui::Id::new(("tile-compact", project_id)), Sense::click());
@@ -959,6 +962,40 @@ impl App {
         // cut to the Grid's scrolling), else its picture, else what page it holds.
         if self.browsers.contains_key(&pane_id) {
             self.tile_browser(ui, pane_id, rect, 1.0);
+            return;
+        }
+        if self.pane_mode(pane_id) == tc_core::model::PaneMode::Chat {
+            let p = style::pal(ui);
+            let painter = ui.painter_at(rect);
+            if !style::is_translucent() {
+                painter.rect_filled(rect, CornerRadius::ZERO, p.inset);
+            }
+            let max_lines = ((rect.height() - 18.0) / 16.0).floor().max(1.0) as usize;
+            let lines = self.chat_preview_lines(pane_id, max_lines);
+            let inner = rect.shrink2(vec2(10.0, 8.0));
+            let tp = ui.painter_at(inner.intersect(ui.clip_rect()));
+            for (i, line) in lines.iter().enumerate() {
+                let col = if line.starts_with("› ") {
+                    p.text
+                } else if line.starts_with("? ") || line.starts_with("! ") {
+                    p.warn
+                } else if line.starts_with('[') || line.starts_with("… ") {
+                    p.text_faint
+                } else {
+                    p.text_muted
+                };
+                let mut job = egui::text::LayoutJob::simple_singleline(line.clone(), style::mono(11.0), col);
+                job.wrap = egui::text::TextWrapping::truncate_at_width(inner.width().max(24.0));
+                let g = tp.layout_job(job);
+                tp.galley(pos2(inner.left(), inner.top() + i as f32 * 16.0), g, col);
+            }
+            let r = ui.interact(rect, egui::Id::new(("grid-chat-tile", pane_id)), Sense::click());
+            if r.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if r.clicked() {
+                self.actions.push(Action::FocusPane(pane_id));
+            }
             return;
         }
         if self.panes.get(&pane_id).is_some_and(|x| x.dormant()) {

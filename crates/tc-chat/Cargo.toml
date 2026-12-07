@@ -1,0 +1,17 @@
+[package]
+name = "tc-chat"
+version = "0.1.0"
+edition = "2024"
+description = "Structured native chat drivers for TernaryCode agents (Claude stream-json, Codex app-server, ACP for Antigravity/OpenCode/Gemini/Custom) and Chat <-> Terminal handoff guard"
+license = "MIT"
+publish = false
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+tc-agent = { path = "../tc-agent" }
+tc-core = { path = "../tc-core" }
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "process"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

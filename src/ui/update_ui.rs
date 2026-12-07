@@ -769,7 +769,7 @@ impl crate::app::App {
             let mut running: Vec<String> = self
                 .panes
                 .values()
-                .filter(|x| x.tracker.agent.is_some() && x.alive())
+                .filter(|x| x.tracker.agent.is_some() && x.is_live())
                 .map(|x| self.project_label(x.project))
                 .collect();
             let running_count = running.len();
@@ -883,26 +883,23 @@ fn inline(ui: &egui::Ui, text: &str) -> egui::text::LayoutJob {
     let body = egui::FontId::proportional(style::SMALL);
     let strong = style::medium(style::SMALL);
     let mono = style::mono(style::DATA);
-    // [text](url) → text
+    // [text](url) → text (anchor on `](` so preceding `[idx]` tokens never corrupt links)
     let mut plain = String::new();
     let mut rest = text;
-    while let Some(open) = rest.find('[') {
-        let after = &rest[open + 1..];
-        match after.find("](").and_then(|close| {
-            after[close + 2..]
-                .find(')')
-                .map(|end| (close, close + 2 + end))
-        }) {
-            Some((close, end)) => {
+    while let Some(cb) = rest.find("](") {
+        if let Some(open) = rest[..cb].rfind('[') {
+            let label = &rest[open + 1..cb];
+            if !label.contains(']')
+                && let Some(end_rel) = rest[cb + 2..].find(')')
+            {
                 plain.push_str(&rest[..open]);
-                plain.push_str(&after[..close]);
-                rest = &after[end + 1..];
-            }
-            None => {
-                plain.push_str(&rest[..=open]);
-                rest = after;
+                plain.push_str(label);
+                rest = &rest[cb + 2 + end_rel + 1..];
+                continue;
             }
         }
+        plain.push_str(&rest[..cb + 2]);
+        rest = &rest[cb + 2..];
     }
     plain.push_str(rest);
     let (mut bold, mut code) = (false, false);
@@ -982,6 +979,7 @@ fn release_notes(ui: &mut egui::Ui, notes: &str, max_height: f32) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::ScrollArea::vertical()
+                .id_salt("update-release-notes")
                 .max_height(max_height)
                 .min_scrolled_height(max_height.min(140.0))
                 .auto_shrink([false, true])

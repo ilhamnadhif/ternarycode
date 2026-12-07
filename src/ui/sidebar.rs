@@ -379,12 +379,20 @@ impl App {
                 pane.active_profile.clone()
             }
         });
+        let now = std::time::Instant::now();
+        let now_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         let mut best: Option<(&tc_core::model::AgentProfile, &crate::profiles::ProfileRuntime, Option<f32>, bool, f32)> = None;
         for pr in profiles.iter().filter(|pr| pr.enabled) {
             let Some(rt) = self.profiles_rt.get(&pr.id) else { continue };
+            if rt.auth_status(pr) == crate::profiles::AuthStatus::NotSignedIn {
+                continue;
+            }
             let p5 = rt.quota_5h_used_pct(pr);
             let pw = rt.quota_weekly_used_pct(pr);
-            let pct = p5.or(pw);
+            let pct = match (p5, pw) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
             let has_tokens = rt.usage.window_5h.tokens.total() > 0
                 || rt.usage.window_weekly.tokens.total() > 0
                 || rt.usage.window_5h.turns > 0
@@ -392,10 +400,11 @@ impl App {
             if pct.is_none() && !has_tokens {
                 continue;
             }
+            let eff = rt.effective_state(now);
             let running = matches!(
-                rt.state,
+                eff,
                 crate::profiles::ProfileState::Running | crate::profiles::ProfileState::RateLimited
-            );
+            ) || rt.is_quota_exhausted(pr, now_unix);
             let score = p5.unwrap_or(0.0).max(pw.unwrap_or(0.0));
             if pick_id.as_deref() == Some(pr.id.as_str()) {
                 best = Some((pr, rt, pct, running, score));
@@ -412,10 +421,14 @@ impl App {
             }
         }
         let (pr, rt, pct, _, _) = best?;
-        let now = std::time::Instant::now();
-        let now_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        let short = rt.quota_5h_used_pct(pr).is_some()
-            || (pct.is_none() && (rt.usage.window_5h.tokens.total() > 0 || rt.usage.window_5h.turns > 0));
+        let p5 = rt.quota_5h_used_pct(pr);
+        let pw = rt.quota_weekly_used_pct(pr);
+        let short = match (p5, pw) {
+            (Some(a), Some(b)) => a >= b,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => rt.usage.window_5h.tokens.total() > 0 || rt.usage.window_5h.turns > 0,
+        };
         let (window, reset, tok, turns) = if short {
             (
                 rt.window_5h_label(),
@@ -445,7 +458,8 @@ impl App {
             metric,
             window,
             reset: reset.map(|s| tf("resets {}", &[&crate::profiles::format_countdown(s)])),
-            limited: matches!(rt.state, crate::profiles::ProfileState::RateLimited | crate::profiles::ProfileState::Cooldown),
+            limited: matches!(rt.effective_state(now), crate::profiles::ProfileState::RateLimited | crate::profiles::ProfileState::Cooldown)
+                || rt.is_quota_exhausted(pr, now_unix),
         })
     }
 
@@ -481,17 +495,39 @@ impl App {
             let fill_c = if m.limited || pct >= 90.0 { p.rate_limited } else { p.accent };
             let fw = (track.width() * (pct / 100.0).clamp(0.0, 1.0)).max(if pct > 0.0 { 4.0 } else { 0.0 });
             painter.rect_filled(Rect::from_min_size(track.min, vec2(fw, 4.0)), CornerRadius::same(2), fill_c);
-            painter.text(pos2(inner.left(), row3), Align2::LEFT_CENTER, tf("{} window", &[&m.window]), egui::FontId::proportional(sc.label), p.text_faint);
+            let mut right_w = 0.0;
             if let Some(reset) = &m.reset {
-                painter.text(pos2(inner.right(), row3), Align2::RIGHT_CENTER, reset, egui::FontId::proportional(sc.label), p.text_faint);
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(30));
+                let rg = painter.layout_no_wrap(reset.clone(), egui::FontId::proportional(sc.label), p.text_faint);
+                right_w = rg.size().x + 6.0;
+                painter.galley(pos2(inner.right() - rg.size().x, row3 - rg.size().y / 2.0), rg, p.text_faint);
             }
+            let left_room = (inner.width() - right_w).max(20.0);
+            let mut lj = egui::text::LayoutJob::simple_singleline(
+                tf("{} window", &[&m.window]),
+                egui::FontId::proportional(sc.label),
+                p.text_faint,
+            );
+            lj.wrap = egui::text::TextWrapping::truncate_at_width(left_room);
+            let lg = painter.layout_job(lj);
+            painter.galley(pos2(inner.left(), row3 - lg.size().y / 2.0), lg, p.text_faint);
         } else {
             // Provider does not expose server quota % (e.g. Antigravity CLI): draw a clean divider
             // instead of a misleading empty 0% progress bar.
             painter.hline(inner.left()..=inner.right(), track_y, Stroke::new(1.0, p.border));
-            painter.text(pos2(inner.left(), row3), Align2::LEFT_CENTER, tf("{} local", &[&m.window]), egui::FontId::proportional(sc.label), p.text_faint);
             let right = m.reset.as_deref().unwrap_or_else(|| t("Local only"));
-            painter.text(pos2(inner.right(), row3), Align2::RIGHT_CENTER, right, egui::FontId::proportional(sc.label), p.text_faint);
+            let rg = painter.layout_no_wrap(right.to_string(), egui::FontId::proportional(sc.label), p.text_faint);
+            let right_w = rg.size().x + 6.0;
+            painter.galley(pos2(inner.right() - rg.size().x, row3 - rg.size().y / 2.0), rg, p.text_faint);
+            let left_room = (inner.width() - right_w).max(20.0);
+            let mut lj = egui::text::LayoutJob::simple_singleline(
+                tf("{} local", &[&m.window]),
+                egui::FontId::proportional(sc.label),
+                p.text_faint,
+            );
+            lj.wrap = egui::text::TextWrapping::truncate_at_width(left_room);
+            let lg = painter.layout_job(lj);
+            painter.galley(pos2(inner.left(), row3 - lg.size().y / 2.0), lg, p.text_faint);
         }
         if r.on_hover_text(t("Accounts & usage")).clicked() {
             self.monitor_popover = !self.monitor_popover;
@@ -1620,17 +1656,21 @@ fn nav_item(ui: &mut Ui, rect: Rect, icon: &str, label: &str, count: Option<usiz
     let ink = if on || r.hovered() { p.text } else { p.text_muted };
     let cy = rect.center().y;
     painter.text(pos2(rect.left() + 8.0 + sc.icon / 2.0, cy), Align2::CENTER_CENTER, icon, style::icon_font(sc.icon), ink);
-    let font = if on { style::medium(sc.body) } else { egui::FontId::proportional(sc.body) };
-    painter.text(pos2(rect.left() + 8.0 + sc.icon + 10.0, cy), Align2::LEFT_CENTER, label, font, ink);
     let mut right = rect.right() - 8.0;
     if let Some(n) = count {
-        right -= count_pill(painter, pos2(right, cy), n, p, ui.visuals().dark_mode);
+        right -= count_pill(painter, pos2(right, cy), n, p, ui.visuals().dark_mode) + 6.0;
+    } else if let Some(k) = keys {
+        let kg = painter.layout_no_wrap(k.to_string(), style::mono(sc.data), p.text_faint);
+        let kw = kg.size().x;
+        painter.galley(pos2(right - kw, cy - kg.size().y / 2.0), kg, p.text_faint);
+        right -= kw + 6.0;
     }
-    if let Some(k) = keys
-        && count.is_none()
-    {
-        painter.text(pos2(right, cy), Align2::RIGHT_CENTER, k, style::mono(sc.data), p.text_faint);
-    }
+    let lx = rect.left() + 8.0 + sc.icon + 10.0;
+    let font = if on { style::medium(sc.body) } else { egui::FontId::proportional(sc.body) };
+    let mut lj = egui::text::LayoutJob::simple_singleline(label.to_string(), font, ink);
+    lj.wrap = egui::text::TextWrapping::truncate_at_width((right - lx).max(20.0));
+    let lg = painter.layout_job(lj);
+    painter.galley(pos2(lx, cy - lg.size().y / 2.0), lg, ink);
     r
 }
 
@@ -1647,6 +1687,9 @@ fn count_pill(painter: &egui::Painter, right_center: egui::Pos2, n: usize, p: &s
 /// A button of the rail (36 × 32): raised when on, the hover fill under the pointer.
 fn rail_button(ui: &mut Ui, rect: Rect, icon: &str, tip: &str, on: bool, filled: bool, p: &style::Palette) -> egui::Response {
     let r = ui.interact(rect, egui::Id::new(("rail", icon)), Sense::click()).on_hover_text(tip);
+    if r.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let painter = ui.painter();
     if on {
         raised(painter, rect, style::RADIUS_ROW, p);

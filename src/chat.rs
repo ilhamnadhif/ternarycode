@@ -1,0 +1,3288 @@
+//! Hybrid Agent Chat runtime bridge: connects `tc-chat` structured drivers (`claude stream-json`,
+//! `codex app-server`, and ACP for `agy`, `opencode`, `gemini`, `custom`) to `App` panes,
+//! profiles, Turn Checkpoints, Inbox attention, and the `Chat <-> Terminal` handoff guard.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use serde_json::Value;
+use tc_chat::{
+    ApprovalDecision, ChatAgentConfig, ChatAttachment, ChatCommand, ChatEvent, ChatItem,
+    ContextUsage, DriverHandle, HandoffGuard, ModeOption, ModelOption, PendingApproval,
+    PendingQuestion, PlanStep, PlanStepStatus, ProviderCapabilities, QuestionSubmitMode,
+    SessionSettings, SlashCommand, ToolStatus, TurnMetrics, TurnState, default_program,
+    diff_line_counts, fallback_models, fallback_modes, parse_markdown_questions, resolve_effort,
+    resolve_mode_id, resolve_model_id, spawn_driver, split_command_line,
+    terminal_handoff_command_with_config,
+};
+use tc_core::PaneId;
+use tc_core::agent::AgentKind;
+use tc_core::model::{ChatPaneSave, PaneMode};
+use tc_core::status::Status;
+
+use crate::app::{App, AppMsg};
+use crate::i18n::t;
+
+/// Which floating popover is currently open in a Chat pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChatPopover {
+    #[default]
+    None,
+    Attach,
+    AgentModel,
+    Effort,
+    Mode,
+    Sessions,
+}
+
+/// A prompt queued by the user while the agent is still busy; auto-dispatches on turn completion.
+#[derive(Clone, Debug)]
+pub struct QueuedPrompt {
+    pub text: String,
+    pub attachments: Vec<ChatAttachment>,
+}
+
+/// Messages sent from `tc-chat` background driver tasks back into `App::process_messages`.
+#[derive(Debug)]
+pub enum ChatMsg {
+    Event {
+        pane: PaneId,
+        generation: u64,
+        event: ChatEvent,
+    },
+    Hydrated {
+        pane: PaneId,
+        session_id: String,
+        items: Vec<ChatItem>,
+    },
+    UsageLoaded {
+        pane: PaneId,
+        item_id: u64,
+        profile_id: Option<String>,
+        result: Result<tc_agent::sessions::AgyQuotaSnapshot, String>,
+    },
+    PickedAttachments {
+        pane: PaneId,
+        paths: Vec<PathBuf>,
+    },
+    SessionsLoaded {
+        pane: PaneId,
+        sessions: Vec<tc_agent::sessions::Session>,
+    },
+    /// Emitted once a `Terminal -> Chat` handoff settles (old TUI exited & flushed, missing
+    /// session ID resolved if needed, and latest transcript + settings hydrated from TUI/disk).
+    HandoffReady {
+        pane: PaneId,
+        agent: AgentKind,
+        handoff_seq: u64,
+        session_id: Option<String>,
+        items: Vec<ChatItem>,
+        settings: SessionSettings,
+        force_replace: bool,
+    },
+}
+
+/// In-progress multi-question selection state while the user steps through a Question Card.
+#[derive(Clone, Debug, Default)]
+pub struct QuestionDraft {
+    pub active_step: usize,
+    /// Selected option labels keyed by question index (`0..questions.len()`).
+    pub selections: BTreeMap<usize, Vec<String>>,
+}
+
+/// Per-pane live Chat session state (only allocated when a pane uses Chat mode).
+pub struct ChatSession {
+    pub agent: AgentKind,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: Option<String>,
+    pub session_id: Option<String>,
+    pub models: Vec<ModelOption>,
+    pub efforts: Vec<String>,
+    pub modes: Vec<ModeOption>,
+    /// Live slash commands & skills advertised by this agent's native SDK/protocol.
+    pub commands: Vec<SlashCommand>,
+    /// Live execution plan / todo checklist emitted by ACP `plan`, Codex `turn/plan/updated`,
+    /// Claude `TodoWrite`, or Antigravity `update_steps`.
+    pub plan: Vec<PlanStep>,
+    pub plan_explanation: Option<String>,
+    pub plan_collapsed: bool,
+    /// Prompts queued while a turn is running (sent automatically when turn completes cleanly).
+    pub queued_prompts: VecDeque<QueuedPrompt>,
+    /// Recent past sessions for this `(agent, cwd)` loaded for the in-Chat Session Switcher.
+    pub recent_sessions: Vec<tc_agent::sessions::Session>,
+    pub sessions_loading: bool,
+    pub session_anchor_rect: Option<egui::Rect>,
+    pub capabilities: ProviderCapabilities,
+    pub turn_state: TurnState,
+    pub turn_started_at: Option<Instant>,
+    pub thinking_started_at: Option<Instant>,
+    pub tool_started_at: HashMap<String, Instant>,
+    pub last_turn_ms: Option<u64>,
+    pub context_usage: ContextUsage,
+    pub sdk_reports_session_totals: bool,
+    pub copied_item: Option<(u64, Instant)>,
+    pub copied_code_key: Option<(u64, Instant)>,
+    pub items: Vec<ChatItem>,
+    pub next_item_id: u64,
+    pub pending_approval: Option<PendingApproval>,
+    pub pending_question: Option<PendingQuestion>,
+    pub question_draft: QuestionDraft,
+    pub handoff: HandoffGuard,
+    pub interrupt_deadline: Option<Instant>,
+    pub composer_text: String,
+    pub attachments: Vec<ChatAttachment>,
+    pub prompt_history: Vec<String>,
+    pub history_cursor: Option<usize>,
+    pub history_draft: String,
+    pub ac_selected: usize,
+    pub ac_dismissed_token: Option<String>,
+    pub scrolled_up: bool,
+    pub model_filter: String,
+    pub active_popover: ChatPopover,
+    pub expanded_activities: HashSet<u64>,
+    pub expanded_tools: HashSet<String>,
+    pub scroll_to_bottom: bool,
+    pub last_error: Option<String>,
+    pub driver_gen: u64,
+    pub driver: Option<DriverHandle>,
+    pub driver_ready: bool,
+    /// True once at least one user prompt or hydrated turn exists in this session (prevents
+    /// passing an unpersisted empty Claude init UUID to `--resume` when switching back early).
+    pub has_turns: bool,
+    /// True if this Chat session was handed off from a live Terminal agent.
+    pub from_terminal_agent: bool,
+    /// True briefly during `Terminal -> Chat` handoff while waiting for the exiting TUI to flush
+    /// its final turn and hydrating fresh history before starting the structured driver.
+    pub handoff_syncing: bool,
+    /// True whenever the next disk hydration or ACP `session/load` replay should merge into
+    /// (and update) `items` instead of skipping because older Chat items are already present.
+    pub needs_rehydrate: bool,
+    /// Monotonic counter invalidating stale in-flight handoffs on rapid mode toggles.
+    pub handoff_seq: u64,
+    /// One-shot flag to focus the composer `TextEdit` on next frame (e.g. after switching to Chat).
+    pub focus_composer: bool,
+    /// One-shot flag to place the composer caret at the end of `composer_text` after programmatic edits.
+    pub cursor_to_end: bool,
+    /// Inline in-Chat search bar (`⌘F`) state.
+    pub search_open: bool,
+    pub search_focus: bool,
+    pub search_query: String,
+    pub search_cursor: usize,
+    pub search_scroll_item: Option<u64>,
+}
+
+impl ChatSession {
+    pub fn new(agent: AgentKind, saved: Option<&ChatPaneSave>, session_id: Option<String>) -> Self {
+        let models = fallback_models(agent);
+        let modes = fallback_modes(agent);
+        let capabilities = ProviderCapabilities::default_for(agent);
+        // Leave unset unless restored from a saved workspace so synced TUI settings or each
+        // agent's own real defaults are never overwritten by hardcoded placeholders.
+        let model = saved.and_then(|s| s.model.clone());
+        let efforts = models
+            .iter()
+            .find(|m| Some(m.id.as_str()) == model.as_deref())
+            .or_else(|| models.first())
+            .map(|m| m.efforts.clone())
+            .unwrap_or_default();
+        let effort = saved.and_then(|s| s.effort.clone());
+        let mode = saved.and_then(|s| s.mode.clone());
+        let sid = session_id.or_else(|| saved.and_then(|s| s.session_id.clone()));
+        Self {
+            agent,
+            model,
+            effort,
+            mode,
+            session_id: sid,
+            models,
+            efforts,
+            modes,
+            commands: Vec::new(),
+            plan: Vec::new(),
+            plan_explanation: None,
+            plan_collapsed: false,
+            queued_prompts: VecDeque::new(),
+            recent_sessions: Vec::new(),
+            sessions_loading: false,
+            session_anchor_rect: None,
+            capabilities,
+            turn_state: TurnState::Idle,
+            turn_started_at: None,
+            thinking_started_at: None,
+            tool_started_at: HashMap::new(),
+            last_turn_ms: None,
+            context_usage: ContextUsage::default(),
+            sdk_reports_session_totals: false,
+            copied_item: None,
+            copied_code_key: None,
+            items: Vec::new(),
+            next_item_id: 1,
+            pending_approval: None,
+            pending_question: None,
+            question_draft: QuestionDraft::default(),
+            handoff: HandoffGuard::default(),
+            interrupt_deadline: None,
+            composer_text: String::new(),
+            attachments: Vec::new(),
+            prompt_history: Vec::new(),
+            history_cursor: None,
+            history_draft: String::new(),
+            ac_selected: 0,
+            ac_dismissed_token: None,
+            scrolled_up: false,
+            model_filter: String::new(),
+            active_popover: ChatPopover::None,
+            expanded_activities: HashSet::new(),
+            expanded_tools: HashSet::new(),
+            scroll_to_bottom: false,
+            last_error: None,
+            driver_gen: 0,
+            driver: None,
+            driver_ready: false,
+            has_turns: false,
+            from_terminal_agent: false,
+            handoff_syncing: false,
+            needs_rehydrate: false,
+            handoff_seq: 0,
+            focus_composer: true,
+            cursor_to_end: false,
+            search_open: false,
+            search_focus: false,
+            search_query: String::new(),
+            search_cursor: 0,
+            search_scroll_item: None,
+        }
+    }
+
+    /// Returns item IDs matching `self.search_query` (case-insensitive substring across messages & tools).
+    pub fn search_match_ids(&self) -> Vec<u64> {
+        let q = self.search_query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        self.items
+            .iter()
+            .filter_map(|it| match it {
+                ChatItem::User { id, text, .. }
+                | ChatItem::Assistant { id, text, .. }
+                | ChatItem::Thinking { id, text, .. }
+                | ChatItem::SystemNote { id, text, .. } => {
+                    text.to_ascii_lowercase().contains(&q).then_some(*id)
+                }
+                ChatItem::ToolCall { id, title, target, output, .. } => {
+                    (title.to_ascii_lowercase().contains(&q)
+                        || target.to_ascii_lowercase().contains(&q)
+                        || output.to_ascii_lowercase().contains(&q))
+                        .then_some(*id)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn to_save(&self) -> ChatPaneSave {
+        ChatPaneSave {
+            agent: Some(self.agent),
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            mode: self.mode.clone(),
+            session_id: self.session_id.clone(),
+        }
+    }
+
+    pub fn alloc_id(&mut self) -> u64 {
+        let id = self.next_item_id;
+        self.next_item_id += 1;
+        id
+    }
+
+    pub fn stop_driver(&mut self) {
+        self.driver_gen = self.driver_gen.wrapping_add(1);
+        if let Some(d) = self.driver.take() {
+            d.shutdown();
+        }
+        self.driver_ready = false;
+    }
+
+    /// Applies `(model, effort, mode)` captured from a live Terminal TUI or on-disk session
+    /// metadata, preserving raw labels when the driver hasn't reported live `models` yet so the
+    /// driver resolves them accurately on `Ready`.
+    pub fn apply_synced_settings(&mut self, settings: &SessionSettings) {
+        if let Some(m) = settings.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.model = resolve_model_id(&self.models, m).or_else(|| Some(m.to_string()));
+        }
+        if let Some(e) = settings.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.effort =
+                resolve_effort(&self.efforts, e).or_else(|| Some(e.to_ascii_lowercase()));
+        }
+        if let Some(md) = settings.mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.mode = resolve_mode_id(&self.modes, md).or_else(|| Some(md.to_string()));
+        }
+    }
+
+    pub fn current_model_label(&self) -> String {
+        if let Some(id) = self.model.as_deref()
+            && let Some(opt) = self.models.iter().find(|m| m.id == id)
+        {
+            return opt.label.clone();
+        }
+        self.model
+            .clone()
+            .unwrap_or_else(|| self.agent.label().to_string())
+    }
+
+    pub fn current_mode_label(&self) -> String {
+        if let Some(id) = self.mode.as_deref()
+            && let Some(opt) = self.modes.iter().find(|m| m.id == id)
+        {
+            return opt.label.clone();
+        }
+        self.mode
+            .clone()
+            .or_else(|| self.modes.first().map(|m| m.label.clone()))
+            .unwrap_or_else(|| "Default".into())
+    }
+
+    pub fn push_user(&mut self, text: String) {
+        self.push_user_with_attachments(text, Vec::new());
+    }
+
+    pub fn push_user_with_attachments(&mut self, text: String, attachments: Vec<ChatAttachment>) {
+        self.has_turns = true;
+        let id = self.alloc_id();
+        self.items.push(ChatItem::User { id, text, attachments });
+        self.scroll_to_bottom = true;
+    }
+
+    pub fn push_trace(&mut self, ok: bool, label: String, detail: String) {
+        let id = self.alloc_id();
+        self.items.push(ChatItem::ResolvedTrace { id, ok, label, detail });
+        self.scroll_to_bottom = true;
+    }
+
+    pub fn push_system(&mut self, text: String, is_error: bool) {
+        let id = self.alloc_id();
+        self.items.push(ChatItem::SystemNote { id, text, is_error });
+        self.scroll_to_bottom = true;
+    }
+
+    pub fn apply_event(&mut self, event: ChatEvent) {
+        match event {
+            ChatEvent::Ready {
+                session_id,
+                models,
+                current_model,
+                efforts,
+                current_effort,
+                modes,
+                current_mode,
+                capabilities,
+            } => {
+                self.driver_ready = true;
+                self.last_error = None;
+                if let Some(sid) = session_id {
+                    self.session_id = Some(sid);
+                }
+                if !models.is_empty() {
+                    self.models = models;
+                }
+                if let Some(m) = current_model {
+                    self.model = Some(m);
+                }
+                if !efforts.is_empty() {
+                    self.efforts = efforts;
+                } else if let Some(m_id) = self.model.as_deref()
+                    && let Some(found) = self.models.iter().find(|m| m.id == m_id)
+                {
+                    self.efforts = found.efforts.clone();
+                }
+                if let Some(e) = current_effort {
+                    self.effort = Some(e);
+                } else if !self.efforts.is_empty()
+                    && self
+                        .effort
+                        .as_deref()
+                        .is_none_or(|cur| !self.efforts.iter().any(|e| e.eq_ignore_ascii_case(cur)))
+                {
+                    self.effort = self
+                        .efforts
+                        .iter()
+                        .find(|e| e.eq_ignore_ascii_case("high"))
+                        .cloned()
+                        .or_else(|| self.efforts.first().cloned());
+                }
+                if !modes.is_empty() {
+                    self.modes = modes;
+                }
+                if let Some(md) = current_mode {
+                    self.mode = Some(md);
+                }
+                self.capabilities = capabilities;
+                if self.turn_state == TurnState::Connecting {
+                    self.turn_state = TurnState::Idle;
+                }
+            }
+            ChatEvent::SessionId(sid) => {
+                self.session_id = Some(sid);
+            }
+            ChatEvent::Title(_) => {}
+            ChatEvent::CommandsUpdated(cmds) => {
+                self.commands = cmds;
+            }
+            ChatEvent::PlanUpdated { explanation, steps } => {
+                let has_active = steps.iter().any(|s| s.status == PlanStepStatus::InProgress);
+                self.plan = steps;
+                self.plan_explanation = explanation;
+                if has_active {
+                    self.plan_collapsed = false;
+                }
+            }
+            ChatEvent::Compacted { summary } => {
+                let detail = summary.unwrap_or_else(|| "Conversation context summarized".into());
+                self.push_trace(true, "Compacted context".into(), detail);
+            }
+            ChatEvent::HistoryReplayed(items) => {
+                if (self.items.is_empty() || self.needs_rehydrate) && !items.is_empty() {
+                    let merged = merge_hydrated_items(&self.items, items);
+                    let max_id = merged.len() as u64 + 1;
+                    self.items = merged;
+                    self.has_turns = true;
+                    self.needs_rehydrate = false;
+                    self.next_item_id = self.next_item_id.max(max_id);
+                    self.scroll_to_bottom = true;
+                }
+            }
+            ChatEvent::ConfigUpdated {
+                models,
+                current_model,
+                efforts,
+                current_effort,
+                modes,
+                current_mode,
+            } => {
+                if let Some(ms) = models {
+                    self.models = ms;
+                }
+                if let Some(m) = current_model {
+                    self.model = Some(m);
+                }
+                if let Some(ef) = efforts {
+                    self.capabilities.supports_effort = !ef.is_empty();
+                    self.efforts = ef;
+                }
+                if let Some(e) = current_effort {
+                    self.effort = Some(e);
+                }
+                if let Some(mds) = modes {
+                    self.modes = mds;
+                }
+                if let Some(md) = current_mode {
+                    self.mode = Some(md);
+                }
+            }
+            ChatEvent::TurnStarted { .. } => {
+                self.turn_state = TurnState::Running;
+                if self.turn_started_at.is_none() {
+                    self.turn_started_at = Some(Instant::now());
+                }
+                self.thinking_started_at = None;
+                self.tool_started_at.clear();
+                self.last_error = None;
+                self.scroll_to_bottom = true;
+            }
+            ChatEvent::ThinkingDelta(delta) => {
+                if let Some(ChatItem::Thinking { text, done: false, .. }) = self.items.last_mut() {
+                    text.push_str(&delta);
+                } else {
+                    let id = self.alloc_id();
+                    self.thinking_started_at = Some(Instant::now());
+                    self.items.push(ChatItem::Thinking {
+                        id,
+                        text: delta,
+                        done: false,
+                        duration_ms: None,
+                    });
+                }
+                self.scroll_to_bottom = true;
+            }
+            ChatEvent::TextDelta(delta) => {
+                // Close any still-streaming thinking block cleanly with its exact duration.
+                if let Some(ChatItem::Thinking { done, duration_ms, .. }) = self.items.last_mut()
+                    && !*done
+                {
+                    *done = true;
+                    *duration_ms = self
+                        .thinking_started_at
+                        .take()
+                        .or(self.turn_started_at)
+                        .map(|t| t.elapsed().as_millis() as u64);
+                }
+                if let Some(ChatItem::Assistant { text, done: false, .. }) = self.items.last_mut() {
+                    text.push_str(&delta);
+                } else {
+                    let id = self.alloc_id();
+                    self.items.push(ChatItem::Assistant {
+                        id,
+                        text: delta,
+                        done: false,
+                        metrics: None,
+                    });
+                }
+                self.scroll_to_bottom = true;
+            }
+            ChatEvent::ToolStarted {
+                call_id,
+                kind,
+                title,
+                target,
+                input_preview,
+                diff,
+            } => {
+                if let Some(ChatItem::Thinking { done, duration_ms, .. }) = self.items.last_mut()
+                    && !*done
+                {
+                    *done = true;
+                    *duration_ms = self
+                        .thinking_started_at
+                        .take()
+                        .or(self.turn_started_at)
+                        .map(|t| t.elapsed().as_millis() as u64);
+                }
+                if let Some(ChatItem::ToolCall {
+                    target: t,
+                    input_preview: ip,
+                    diff: d,
+                    lines_added,
+                    lines_removed,
+                    ..
+                }) = self
+                    .items
+                    .iter_mut()
+                    .rev()
+                    .find(|it| matches!(it, ChatItem::ToolCall { call_id: c, .. } if *c == call_id))
+                {
+                    if !target.is_empty() {
+                        *t = target;
+                    }
+                    if input_preview.is_some() {
+                        *ip = input_preview;
+                    }
+                    if let Some(df) = diff {
+                        let (a, r) = diff_line_counts(&df);
+                        *lines_added = a;
+                        *lines_removed = r;
+                        *d = Some(df);
+                    }
+                } else {
+                    let (lines_added, lines_removed) =
+                        diff.as_deref().map(diff_line_counts).unwrap_or((0, 0));
+                    self.tool_started_at
+                        .entry(call_id.clone())
+                        .or_insert_with(Instant::now);
+                    let id = self.alloc_id();
+                    self.items.push(ChatItem::ToolCall {
+                        id,
+                        call_id,
+                        kind,
+                        title,
+                        target,
+                        input_preview,
+                        output: String::new(),
+                        diff,
+                        status: ToolStatus::Running,
+                        lines_added,
+                        lines_removed,
+                        duration_ms: None,
+                    });
+                }
+                self.scroll_to_bottom = true;
+            }
+            ChatEvent::ToolOutputDelta { call_id, delta } => {
+                if let Some(ChatItem::ToolCall { output, .. }) = self
+                    .items
+                    .iter_mut()
+                    .rev()
+                    .find(|it| matches!(it, ChatItem::ToolCall { call_id: c, .. } if *c == call_id))
+                {
+                    // Cap stored tool output per item at 32 KB so huge builds never bloat RAM.
+                    if output.len() < 32 * 1024 {
+                        output.push_str(&delta);
+                    }
+                }
+            }
+            ChatEvent::ToolCompleted {
+                call_id,
+                output,
+                diff,
+                status,
+            } => {
+                let elapsed = self
+                    .tool_started_at
+                    .remove(&call_id)
+                    .map(|t| t.elapsed().as_millis() as u64);
+                if let Some(ChatItem::ToolCall {
+                    output: out,
+                    diff: d,
+                    status: st,
+                    lines_added,
+                    lines_removed,
+                    duration_ms,
+                    ..
+                }) = self
+                    .items
+                    .iter_mut()
+                    .rev()
+                    .find(|it| matches!(it, ChatItem::ToolCall { call_id: c, .. } if *c == call_id))
+                {
+                    if let Some(o) = output {
+                        *out = if o.len() > 32 * 1024 {
+                            let mut cut = 32 * 1024;
+                            while cut > 0 && !o.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            format!("{}\n… (output truncated)", &o[..cut])
+                        } else {
+                            o
+                        };
+                    }
+                    if let Some(df) = diff {
+                        let (a, r) = diff_line_counts(&df);
+                        *lines_added = a;
+                        *lines_removed = r;
+                        *d = Some(df);
+                    }
+                    *st = status;
+                    if duration_ms.is_none() {
+                        *duration_ms = elapsed;
+                    }
+                }
+            }
+            ChatEvent::ApprovalRequested(req) => {
+                self.pending_approval = Some(req);
+                self.turn_state = TurnState::WaitingApproval;
+                self.scroll_to_bottom = true;
+            }
+            ChatEvent::QuestionRequested(q) => {
+                self.pending_question = Some(q);
+                self.question_draft = QuestionDraft::default();
+                self.turn_state = TurnState::WaitingQuestion;
+                self.scroll_to_bottom = true;
+            }
+            ChatEvent::UsageUpdated(u) => {
+                if u.used_tokens > 0 {
+                    self.context_usage.used_tokens = u.used_tokens;
+                }
+                if u.window_tokens > 0 {
+                    self.context_usage.window_tokens = u.window_tokens;
+                }
+                if u.session_total_tokens > 0 {
+                    self.sdk_reports_session_totals = true;
+                    self.context_usage.session_total_tokens = u.session_total_tokens;
+                }
+                if u.session_input_tokens > 0 {
+                    self.context_usage.session_input_tokens = u.session_input_tokens;
+                }
+                if u.session_output_tokens > 0 {
+                    self.context_usage.session_output_tokens = u.session_output_tokens;
+                }
+                if u.session_cached_tokens > 0 {
+                    self.context_usage.session_cached_tokens = u.session_cached_tokens;
+                }
+                if u.session_cost_usd.is_some() {
+                    self.context_usage.session_cost_usd = u.session_cost_usd;
+                }
+            }
+            ChatEvent::TurnCompleted { error, usage } => {
+                let think_elapsed = self
+                    .thinking_started_at
+                    .take()
+                    .map(|t| t.elapsed().as_millis() as u64);
+                for item in self.items.iter_mut().rev().take(8) {
+                    match item {
+                        ChatItem::Assistant { done, .. } => *done = true,
+                        ChatItem::Thinking { done, duration_ms, .. } => {
+                            if !*done && duration_ms.is_none() {
+                                *duration_ms = think_elapsed;
+                            }
+                            *done = true;
+                        }
+                        ChatItem::ToolCall { call_id, status, duration_ms, .. }
+                            if *status == ToolStatus::Running =>
+                        {
+                            *status = ToolStatus::Done;
+                            if duration_ms.is_none() {
+                                *duration_ms = self
+                                    .tool_started_at
+                                    .remove(call_id)
+                                    .map(|t| t.elapsed().as_millis() as u64);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.tool_started_at.clear();
+
+                let wall_ms = self.turn_started_at.take().map(|t| t.elapsed().as_millis() as u64);
+                let mut turn_metrics: TurnMetrics = usage.unwrap_or_default();
+                if turn_metrics.duration_ms.is_none() {
+                    turn_metrics.duration_ms = wall_ms;
+                }
+                self.last_turn_ms = turn_metrics.duration_ms;
+                turn_metrics.model_label = Some(self.current_model_label());
+                if self.capabilities.supports_effort && !self.efforts.is_empty() {
+                    turn_metrics.effort = self.effort.clone();
+                }
+
+                // Accumulate session totals for SDKs whose `usage_update` only reports context fill
+                // (e.g. ACP `agy`/`opencode`, Claude `stream-json`). Codex pushes cumulative totals directly.
+                if !self.sdk_reports_session_totals && turn_metrics.has_tokens() {
+                    self.context_usage.session_total_tokens = self
+                        .context_usage
+                        .session_total_tokens
+                        .saturating_add(turn_metrics.total_tokens);
+                    self.context_usage.session_input_tokens = self
+                        .context_usage
+                        .session_input_tokens
+                        .saturating_add(turn_metrics.input_tokens);
+                    self.context_usage.session_output_tokens = self
+                        .context_usage
+                        .session_output_tokens
+                        .saturating_add(turn_metrics.output_tokens);
+                    self.context_usage.session_cached_tokens = self
+                        .context_usage
+                        .session_cached_tokens
+                        .saturating_add(turn_metrics.cached_tokens);
+                    if self.context_usage.used_tokens == 0 {
+                        self.context_usage.used_tokens = turn_metrics.total_tokens;
+                    }
+                }
+                if let Some(c) = turn_metrics.cost_usd
+                    && self.context_usage.session_cost_usd.is_none()
+                {
+                    self.context_usage.session_cost_usd = Some(c);
+                }
+
+                self.pending_approval = None;
+                self.interrupt_deadline = None;
+
+                // Preserve or extract interactive reply-style questions (e.g. `agy acp` `ask_question`
+                // tool calls or structured `[1] (Recommended)` choice blocks emitted as Markdown).
+                let mut waiting_reply_question = false;
+                if error.is_none() {
+                    let already_reply_q = self
+                        .pending_question
+                        .as_ref()
+                        .is_some_and(|q| q.submit_mode == QuestionSubmitMode::ReplyMessage);
+                    let parsed_md = self.items.last().and_then(|it| match it {
+                        ChatItem::Assistant { text, .. } => parse_markdown_questions(text),
+                        _ => None,
+                    });
+                    if let Some((preamble, md_questions)) = parsed_md {
+                        // Strip the raw `[1] (Recommended)` bullet wall from the feed since the
+                        // sculpted interactive Question Card renders those choices cleanly.
+                        if preamble.is_empty() {
+                            self.items.pop();
+                        } else if let Some(ChatItem::Assistant { text, .. }) = self.items.last_mut() {
+                            *text = preamble;
+                        }
+                        if !already_reply_q {
+                            let req_id = format!("md_q_{}", self.alloc_id());
+                            self.pending_question = Some(PendingQuestion {
+                                request_id: req_id,
+                                submit_mode: QuestionSubmitMode::ReplyMessage,
+                                questions: md_questions,
+                            });
+                            self.question_draft = QuestionDraft::default();
+                        }
+                        waiting_reply_question = true;
+                    } else if already_reply_q {
+                        waiting_reply_question = true;
+                    }
+                }
+
+                if error.is_none()
+                    && let Some(ChatItem::Assistant { metrics, .. }) = self
+                        .items
+                        .iter_mut()
+                        .rev()
+                        .take_while(|it| !matches!(it, ChatItem::User { .. }))
+                        .find(|it| matches!(it, ChatItem::Assistant { .. }))
+                {
+                    *metrics = Some(turn_metrics);
+                }
+
+                if waiting_reply_question {
+                    self.turn_state = TurnState::WaitingQuestion;
+                } else {
+                    self.turn_state = TurnState::Idle;
+                    self.pending_question = None;
+                    self.question_draft = QuestionDraft::default();
+                }
+
+                if let Some(err) = error {
+                    // Avoid showing the exact same error text twice when a CLI (like Claude Code)
+                    // emits the error string in both an assistant text block and `result.is_error`.
+                    if self.items.last().is_some_and(|it| {
+                        matches!(it, ChatItem::Assistant { text, .. } if text.trim() == err.trim())
+                    }) {
+                        self.items.pop();
+                    }
+                    self.last_error = Some(err.clone());
+                    self.push_system(err, true);
+                }
+                self.scroll_to_bottom = true;
+            }
+            ChatEvent::Error(msg) => {
+                self.last_error = Some(msg.clone());
+                self.push_system(msg, true);
+            }
+            ChatEvent::Exited { code, stderr_tail } => {
+                self.driver = None;
+                self.driver_ready = false;
+                let was_busy = self.turn_state.is_busy() || self.turn_state == TurnState::Connecting;
+                self.turn_state = TurnState::Idle;
+                self.pending_approval = None;
+                self.pending_question = None;
+                self.interrupt_deadline = None;
+                if was_busy && code.is_some_and(|c| c != 0) {
+                    let detail = if stderr_tail.is_empty() {
+                        format!("{} process exited (code {})", self.agent.label(), code.unwrap_or(-1))
+                    } else {
+                        let tail_line = stderr_tail.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(&stderr_tail);
+                        format!("{} exited: {}", self.agent.label(), tail_line)
+                    };
+                    self.last_error = Some(detail.clone());
+                    self.push_system(detail, true);
+                }
+            }
+        }
+    }
+}
+
+impl App {
+    /// Returns the pane's current view mode (`Terminal` or `Chat`).
+    pub(crate) fn pane_mode(&self, pane_id: PaneId) -> PaneMode {
+        self.panes.get(&pane_id).map_or(PaneMode::Terminal, |p| p.mode)
+    }
+
+    /// True while any pane has an open Mid-Turn Switch Confirmation modal.
+    pub(crate) fn chat_switch_modal_pane(&self) -> Option<PaneId> {
+        self.chats
+            .iter()
+            .find_map(|(&id, c)| c.handoff.confirm_target.is_some().then_some(id))
+            .or(self.term_switch_confirm.map(|(id, _)| id))
+    }
+
+    /// Resolves which agent a pane represents (live Terminal agent ALWAYS wins over stale Chat state).
+    pub(crate) fn resolve_pane_agent(&self, pane_id: PaneId) -> AgentKind {
+        if let Some(p) = self.panes.get(&pane_id)
+            && p.mode == PaneMode::Terminal
+            && let Some(live) = p.tracker.agent
+        {
+            return live;
+        }
+        if let Some(c) = self.chats.get(&pane_id) {
+            return c.agent;
+        }
+        if let Some(p) = self.panes.get(&pane_id) {
+            if let Some(a) = p.tracker.agent.or(p.last_agent) {
+                return a;
+            }
+            if let Some(pid) = p.preset.as_deref()
+                && let Some(pr) = self.settings.presets().into_iter().find(|x| x.id == pid)
+                && let Some(a) = pr.agent
+            {
+                return a;
+            }
+            if let Some(proj) = self.project(p.project)
+                && let Some(pid) = proj.preset.as_deref()
+                && let Some(pr) = self.settings.presets().into_iter().find(|x| x.id == pid)
+                && let Some(a) = pr.agent
+            {
+                return a;
+            }
+        }
+        self.settings
+            .presets()
+            .into_iter()
+            .find_map(|p| p.agent)
+            .unwrap_or(AgentKind::Claude)
+    }
+
+    /// Builds a [`ChatAgentConfig`] using the exact preset + multi-account profile env rules
+    /// used by Terminal launches (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `AGY_DATA_DIR`, etc.).
+    fn build_chat_config(
+        &self,
+        pane_id: PaneId,
+        agent: AgentKind,
+        model: Option<String>,
+        effort: Option<String>,
+        mode: Option<String>,
+        resume_session_id: Option<String>,
+    ) -> ChatAgentConfig {
+        let pane = self.panes.get(&pane_id);
+        let cwd = pane
+            .map(|p| p.cwd.clone())
+            .or_else(|| self.active.and_then(|pid| self.project(pid)).map(|p| p.path.clone()))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+
+        let presets = self.settings.presets();
+        let preset = pane
+            .and_then(|p| p.preset.as_deref())
+            .and_then(|id| presets.iter().find(|pr| pr.id == id && pr.agent == Some(agent)))
+            .or_else(|| presets.iter().find(|pr| pr.agent == Some(agent)));
+
+        let (program, extra_args) = preset
+            .and_then(|pr| split_command_line(&pr.command))
+            .unwrap_or_else(|| (default_program(agent).to_string(), Vec::new()));
+
+        let mut env: BTreeMap<String, String> = self.base_env.iter().cloned().collect();
+        if let Some(pr) = preset {
+            for (k, v) in &pr.env {
+                env.insert(k.clone(), v.clone());
+            }
+        }
+        let mut unset_env: Vec<String> = Vec::new();
+        let profiles = self.effective_profiles();
+        let profile = pane
+            .and_then(|p| self.resolved_pane_profile_id(p, agent, &profiles))
+            .and_then(|pid| profiles.into_iter().find(|pr| pr.id == pid))
+            .or_else(|| {
+                let proj_id = pane.map(|p| p.project).or(self.active);
+                self.preferred_profile_for(agent, proj_id)
+            });
+
+        if let Some(prof) = profile {
+            let home = dirs::home_dir().unwrap_or_default();
+            let data = crate::paths::data_dir();
+            let penv = crate::profiles::profile_env(&prof, &home, data);
+            let punset = crate::profiles::profile_unset_env(&prof);
+            for k in punset {
+                if !penv.contains_key(k) {
+                    env.remove(k);
+                    unset_env.push(k.to_string());
+                }
+            }
+            for (k, v) in penv {
+                env.insert(k, v);
+            }
+        }
+
+        ChatAgentConfig {
+            agent,
+            program,
+            extra_args,
+            cwd,
+            env,
+            unset_env,
+            resume_session_id,
+            model,
+            effort,
+            mode,
+        }
+    }
+
+    /// Spawns (or respawns) the live structured driver for a Chat pane.
+    pub(crate) fn ensure_chat_driver(&mut self, pane_id: PaneId) {
+        if self.chats.get(&pane_id).is_some_and(|c| c.driver.is_some()) {
+            return;
+        }
+        // For fresh Antigravity Chat panes with no synced/saved settings yet, honor `agy`'s own
+        // local `settings.json` default (e.g. `Gemini 4 Hydrogen (Low)`) so UI matches TUI out of the box.
+        if let Some((sid, needs_agy_defaults)) = self.chats.get(&pane_id).map(|c| {
+            (
+                c.session_id.clone(),
+                c.agent == AgentKind::Antigravity && c.model.is_none() && c.effort.is_none(),
+            )
+        }) && needs_agy_defaults
+        {
+            let (cwd, profile_id) = self
+                .panes
+                .get(&pane_id)
+                .map(|p| (p.cwd.clone(), p.active_profile.clone()))
+                .unwrap_or_else(|| (std::env::current_dir().unwrap_or_default(), None));
+            let roots = self.roots_for_profile(profile_id.as_deref());
+            let defaults = tc_chat::extract_session_settings(
+                AgentKind::Antigravity,
+                &roots,
+                &cwd,
+                sid.as_deref().unwrap_or(""),
+            );
+            if !defaults.is_empty()
+                && let Some(chat) = self.chats.get_mut(&pane_id)
+            {
+                chat.apply_synced_settings(&defaults);
+            }
+        }
+        let Some((agent, model, effort, mode, sid)) = self.chats.get(&pane_id).map(|c| {
+            (
+                c.agent,
+                c.model.clone(),
+                c.effort.clone(),
+                c.mode.clone(),
+                c.session_id.clone(),
+            )
+        }) else {
+            return;
+        };
+        let cfg = self.build_chat_config(pane_id, agent, model, effort, mode, sid);
+        let Some(chat) = self.chats.get_mut(&pane_id) else {
+            return;
+        };
+        chat.driver_gen = chat.driver_gen.wrapping_add(1);
+        let generation = chat.driver_gen;
+        chat.turn_state = TurnState::Connecting;
+        chat.driver_ready = false;
+
+        let tx = self.app_tx.clone();
+        let ctx = self.ctx.clone();
+        let handle = spawn_driver(self.rt.handle(), cfg, move |event| {
+            let _ = tx.send(AppMsg::Chat(ChatMsg::Event {
+                pane: pane_id,
+                generation,
+                event,
+            }));
+            ctx.request_repaint();
+        });
+        chat.driver = Some(handle);
+    }
+
+    /// User confirmed "Wait and switch when done" in the Mid-Turn Switch Modal.
+    pub(crate) fn confirm_wait_and_switch(&mut self, pane_id: PaneId) {
+        if let Some(chat) = self.chats.get_mut(&pane_id)
+            && let Some(target) = chat.handoff.confirm_wait()
+        {
+            let lbl = if target == PaneMode::Terminal { "Terminal" } else { "Chat" };
+            self.toast(format!("Will switch to {lbl} once this turn finishes"));
+            return;
+        }
+        if self.term_switch_confirm.is_some_and(|(id, _)| id == pane_id) {
+            self.term_switch_confirm = None;
+            self.term_switch_queued.insert(pane_id);
+            self.toast(t("Will switch to Chat once this turn finishes").to_string());
+        }
+    }
+
+    /// User confirmed "Interrupt and switch now" in the Mid-Turn Switch Modal.
+    pub(crate) fn confirm_interrupt_and_switch(&mut self, ctx: &egui::Context, pane_id: PaneId) {
+        if let Some(chat) = self.chats.get_mut(&pane_id)
+            && let Some(target) = chat.handoff.confirm_interrupt()
+        {
+            if let Some(driver) = &chat.driver {
+                driver.send(ChatCommand::Interrupt);
+            }
+            chat.interrupt_deadline = Some(Instant::now() + Duration::from_millis(1400));
+            if !chat.turn_state.is_busy() {
+                chat.handoff.clear();
+                if target == PaneMode::Terminal {
+                    self.execute_handoff_to_terminal(ctx, pane_id);
+                }
+            }
+            return;
+        }
+        if self.term_switch_confirm.is_some_and(|(id, _)| id == pane_id) {
+            self.term_switch_confirm = None;
+            self.term_switch_queued.remove(&pane_id);
+            if let Some(pane) = self.panes.get_mut(&pane_id) {
+                // Send clean Ctrl+C before handing off to Chat.
+                pane.input(vec![0x03]);
+            }
+            self.execute_handoff_to_chat(ctx, pane_id, true);
+        }
+    }
+
+    /// User cancelled a queued post-turn switch.
+    pub(crate) fn cancel_pending_switch(&mut self, pane_id: PaneId) {
+        if let Some(chat) = self.chats.get_mut(&pane_id) {
+            chat.handoff.cancel_pending();
+            chat.interrupt_deadline = None;
+        }
+        self.term_switch_queued.remove(&pane_id);
+        self.toast(t("Cancelled queued switch").to_string());
+    }
+
+    /// Dismisses any open Mid-Turn Switch Confirmation Modal.
+    pub(crate) fn close_switch_modal(&mut self) {
+        for chat in self.chats.values_mut() {
+            chat.handoff.dismiss_confirm();
+        }
+        self.term_switch_confirm = None;
+    }
+
+    /// Executes `Terminal -> Chat` handoff on the same pane & session ID.
+    pub(crate) fn execute_handoff_to_chat(&mut self, _ctx: &egui::Context, pane_id: PaneId, interrupted: bool) {
+        let agent = self.resolve_pane_agent(pane_id);
+        let (project_id, cwd, session_id, profile_id, had_live_agent, started_at, tui_settings) = {
+            let Some(pane) = self.panes.get_mut(&pane_id) else {
+                return;
+            };
+            // Cancel any pending terminal command so rapid toggles never launch an orphaned TUI!
+            pane.clear_pending_command();
+            let had_live = pane.tracker.agent.is_some() && pane.alive();
+            // Snapshot live TUI screen BEFORE sending Ctrl+C / dropping the PTY / clearing the grid
+            // so exact model, effort, and mode chosen in Terminal carry straight into Chat UI.
+            let tui_settings = if had_live {
+                let screen = read_pane_screen(&pane.shared);
+                tc_chat::parse_tui_screen_settings(agent, &screen)
+            } else {
+                SessionSettings::default()
+            };
+            let sid = pane.agent_session.clone();
+            let prof = pane.active_profile.clone();
+            let started = pane.agent_started_at;
+            pane.mode = PaneMode::Chat;
+            pane.last_agent = Some(agent);
+            pane.resume = None;
+            // Release interactive CLI in PTY cleanly if it was running so disk/SQLite writes flush cleanly.
+            if had_live {
+                if !interrupted {
+                    pane.input(vec![0x03]);
+                }
+                pane.drop_shell_for_respawn();
+                pane.clear_screen();
+            }
+            (pane.project, pane.cwd.clone(), sid, prof, had_live, started, tui_settings)
+        };
+        if let Some(proj) = self.project_mut(project_id) {
+            proj.last_pane_mode = Some(PaneMode::Chat);
+        }
+        self.term_switch_queued.remove(&pane_id);
+
+        // If a stale ChatSession exists for a DIFFERENT agent than the live terminal agent, replace it!
+        if self.chats.get(&pane_id).is_some_and(|c| c.agent != agent)
+            && let Some(mut old) = self.chats.remove(&pane_id)
+        {
+            old.stop_driver();
+        }
+
+        let (handoff_seq, existing_sid, should_hydrate_idle) = {
+            let chat = self
+                .chats
+                .entry(pane_id)
+                .or_insert_with(|| {
+                    ChatSession::new(
+                        agent,
+                        None,
+                        (!had_live_agent).then(|| session_id.clone()).flatten(),
+                    )
+                });
+            chat.handoff.clear();
+            chat.interrupt_deadline = None;
+            chat.from_terminal_agent |= had_live_agent;
+            chat.focus_composer = true;
+            chat.handoff_seq = chat.handoff_seq.wrapping_add(1);
+            // Apply live TUI settings immediately so Chat pills reflect the exact TUI state on frame 1.
+            if !tui_settings.is_empty() {
+                chat.apply_synced_settings(&tui_settings);
+            }
+            // If Terminal switched to a brand-new conversation ID, clear old conversation items.
+            if let Some(ref sid) = session_id {
+                if chat.session_id.as_deref().is_some_and(|cur| cur != sid.as_str()) {
+                    chat.items.clear();
+                    chat.plan.clear();
+                    chat.context_usage = ContextUsage::default();
+                }
+                if !had_live_agent {
+                    chat.session_id = Some(sid.clone());
+                    chat.has_turns = true;
+                }
+            }
+            if interrupted {
+                chat.push_system("Interrupted terminal turn and resumed in Chat".into(), false);
+            }
+            chat.needs_rehydrate = had_live_agent || chat.items.is_empty();
+            chat.handoff_syncing = had_live_agent;
+            (
+                chat.handoff_seq,
+                chat.session_id.clone(),
+                !had_live_agent && chat.items.is_empty() && chat.session_id.is_some(),
+            )
+        };
+
+        if had_live_agent {
+            // Wait briefly off the UI thread so the exiting TUI flushes its final JSONL/SQLite
+            // writes, resolve missing session IDs automatically if hooks didn't report one,
+            // hydrate the full latest transcript + persisted session settings, and start the driver.
+            let roots = self.roots_for_profile(profile_id.as_deref());
+            let tx = self.app_tx.clone();
+            let ctx = self.ctx.clone();
+            let known_sid = session_id.or(existing_sid);
+            let min_updated = started_at
+                .and_then(|st| {
+                    let elapsed = st.elapsed() + Duration::from_secs(15);
+                    std::time::SystemTime::now().checked_sub(elapsed)
+                })
+                .or_else(|| std::time::SystemTime::now().checked_sub(Duration::from_secs(180)));
+            self.rt.spawn_blocking(move || {
+                std::thread::sleep(Duration::from_millis(240));
+                let mut resolved_sid = known_sid.or_else(|| {
+                    let list = if agent == AgentKind::OpenCode {
+                        tc_chat::list_opencode_sessions(&cwd, 1)
+                    } else {
+                        tc_agent::sessions::list(agent, &cwd, &roots, 1)
+                    };
+                    list.into_iter()
+                        .next()
+                        .filter(|s| min_updated.is_none_or(|t| s.updated >= t))
+                        .map(|s| s.id)
+                });
+                // Claude Code's `SessionStart` hook emits a UUID before the first message is ever
+                // persisted to disk; passing an unpersisted UUID to `claude --resume` fails with
+                // `No conversation found`. Drop it so Chat starts cleanly with synced settings.
+                if agent == AgentKind::Claude
+                    && let Some(ref sid) = resolved_sid
+                    && tc_agent::transcript::find(AgentKind::Claude, &roots, &cwd, sid).is_none()
+                {
+                    resolved_sid = None;
+                }
+                let items = resolved_sid
+                    .as_deref()
+                    .map(|sid| tc_chat::hydrate_session(agent, &roots, &cwd, sid))
+                    .unwrap_or_default();
+                let disk_settings = tc_chat::extract_session_settings(
+                    agent,
+                    &roots,
+                    &cwd,
+                    resolved_sid.as_deref().unwrap_or(""),
+                );
+                let settings = tui_settings.merged_with(disk_settings);
+                let _ = tx.send(AppMsg::Chat(ChatMsg::HandoffReady {
+                    pane: pane_id,
+                    agent,
+                    handoff_seq,
+                    session_id: resolved_sid,
+                    items,
+                    settings,
+                    force_replace: true,
+                }));
+                ctx.request_repaint();
+            });
+        } else {
+            if should_hydrate_idle && let Some(sid) = existing_sid {
+                let roots = self.roots_for_profile(profile_id.as_deref());
+                let tx = self.app_tx.clone();
+                let ctx = self.ctx.clone();
+                self.rt.spawn_blocking(move || {
+                    let items = tc_chat::hydrate_session(agent, &roots, &cwd, &sid);
+                    let _ = tx.send(AppMsg::Chat(ChatMsg::Hydrated {
+                        pane: pane_id,
+                        session_id: sid,
+                        items,
+                    }));
+                    ctx.request_repaint();
+                });
+            }
+            self.ensure_chat_driver(pane_id);
+        }
+
+        self.mark_dirty();
+        if had_live_agent {
+            self.toast(format!("Resumed {} in Chat", agent.label()));
+        }
+    }
+
+    /// Executes `Chat -> Terminal` handoff on the same pane & session ID, preserving model/effort/mode
+    /// and launching into a spotless cleared terminal with zero stale shell clutter.
+    pub(crate) fn execute_handoff_to_terminal(&mut self, ctx: &egui::Context, pane_id: PaneId) {
+        let (agent, session_id, model, effort, mode, should_launch, had_driver) =
+            match self.chats.get_mut(&pane_id) {
+                Some(chat) => {
+                    let had_drv = chat.driver.is_some();
+                    chat.stop_driver();
+                    chat.handoff.clear();
+                    chat.interrupt_deadline = None;
+                    chat.handoff_syncing = false;
+                    chat.handoff_seq = chat.handoff_seq.wrapping_add(1);
+                    chat.turn_state = TurnState::Idle;
+                    chat.pending_approval = None;
+                    chat.pending_question = None;
+                    let had_activity = chat.has_turns || !chat.items.is_empty();
+                    let launch = had_activity || chat.from_terminal_agent;
+                    let sid = had_activity.then(|| chat.session_id.clone()).flatten();
+                    (
+                        chat.agent,
+                        sid,
+                        chat.model.clone(),
+                        chat.effort.clone(),
+                        chat.mode.clone(),
+                        launch,
+                        had_drv,
+                    )
+                }
+                None => (self.resolve_pane_agent(pane_id), None, None, None, None, false, false),
+            };
+
+        let Some((project_id, profile_id, preset_id, alive)) = self.panes.get_mut(&pane_id).map(|p| {
+            p.mode = PaneMode::Terminal;
+            p.last_agent = Some(agent);
+            if should_launch {
+                if let Some(sid) = session_id.clone() {
+                    p.agent_session = Some(sid);
+                }
+                // Always hand off into a pristine shell + cleared screen so partial prompt text,
+                // dead TUI frames, or old scrollback never collide with the resumed agent.
+                if p.alive() || p.exit.is_some() {
+                    p.drop_shell_for_respawn();
+                }
+                p.clear_screen();
+            } else {
+                p.tracker.agent = None;
+                p.agent_session = None;
+                if p.exit.is_some() {
+                    p.drop_shell_for_respawn();
+                    p.clear_screen();
+                }
+            }
+            (p.project, p.active_profile.clone(), p.preset.clone(), p.alive())
+        }) else {
+            return;
+        };
+
+        if let Some(proj) = self.project_mut(project_id) {
+            proj.last_pane_mode = Some(PaneMode::Terminal);
+        }
+
+        // Start a fresh PTY shell whenever no live shell is running (dormant, released, or exited).
+        if !alive {
+            self.restart_shell(ctx, pane_id);
+        }
+
+        if should_launch {
+            // Never pass an unpersisted Claude session UUID to `claude --resume` (fails with
+            // `No conversation found` and drops back to shell).
+            let resume_sid = match (agent, session_id.as_deref()) {
+                (AgentKind::Claude, Some(sid)) => {
+                    let roots = self.roots_for_profile(profile_id.as_deref());
+                    let cwd = self
+                        .panes
+                        .get(&pane_id)
+                        .map(|p| p.cwd.clone())
+                        .unwrap_or_default();
+                    if tc_agent::transcript::find(AgentKind::Claude, &roots, &cwd, sid).is_some() {
+                        Some(sid.to_string())
+                    } else {
+                        if let Some(p) = self.panes.get_mut(&pane_id) {
+                            p.agent_session = None;
+                        }
+                        None
+                    }
+                }
+                _ => session_id.clone(),
+            };
+            // Build the exact resume command preserving model/effort/mode + profile env & hooks.
+            let presets = self.settings.presets();
+            let preset = preset_id
+                .as_deref()
+                .and_then(|id| presets.iter().find(|pr| pr.id == id && pr.agent == Some(agent)))
+                .or_else(|| presets.iter().find(|pr| pr.agent == Some(agent)));
+            let base_cmd = preset.map(|p| p.command.as_str());
+            let raw_cmd = terminal_handoff_command_with_config(
+                agent,
+                base_cmd,
+                resume_sid.as_deref(),
+                model.as_deref(),
+                effort.as_deref(),
+                mode.as_deref(),
+            );
+
+            let profiles = self.effective_profiles();
+            let prof = profile_id
+                .as_deref()
+                .and_then(|id| profiles.iter().find(|p| p.id == id))
+                .cloned()
+                .or_else(|| self.preferred_profile_for(agent, Some(project_id)));
+
+            // Respect explicit non-auto modes chosen in Chat UI (e.g. `plan`, `default`,
+            // `accept-edits`, `on-request`, `build`) instead of letting global `skip_permissions`
+            // silently inject `--mode auto` / `--yolo` over them during Terminal handoff.
+            let explicit_non_auto_mode = mode.as_deref().is_some_and(|m| {
+                !matches!(
+                    m,
+                    "" | "auto" | "never" | "yolo" | "bypassPermissions" | "dontAsk"
+                )
+            });
+            let launch_cmd = if let Some(pr) = preset {
+                self.launch_command_for_profile_ex(pr, &raw_cmd, prof.as_ref(), !explicit_non_auto_mode)
+            } else {
+                raw_cmd.clone()
+            };
+
+            // Clear the prompt + env wrapper immediately before the TUI paints (especially clean
+            // for inline TUIs like Antigravity that draw directly below the shell prompt).
+            #[cfg(windows)]
+            let clean_cmd = format!("cls; {launch_cmd}");
+            #[cfg(not(windows))]
+            let clean_cmd = format!(" clear && {launch_cmd}");
+
+            if let Some(pane) = self.panes.get_mut(&pane_id) {
+                let settle = if had_driver {
+                    Duration::from_millis(160)
+                } else {
+                    Duration::ZERO
+                };
+                pane.type_command_after(clean_cmd, settle);
+            }
+        }
+        self.focus_request = Some(pane_id);
+        self.mark_dirty();
+        let msg = if let Some(sid) = session_id.as_deref() {
+            format!("Resumed {} in Terminal", sid.chars().take(12).collect::<String>())
+        } else if should_launch {
+            format!("Opened {} in Terminal", agent.label())
+        } else {
+            "Switched to Terminal".to_string()
+        };
+        self.toast(msg);
+    }
+
+    /// Sends a user prompt into a Chat pane (spawning its driver on demand if needed).
+    pub(crate) fn chat_send_prompt(&mut self, pane_id: PaneId, text: String) {
+        let trimmed = text.trim();
+        let has_attachments = self
+            .chats
+            .get(&pane_id)
+            .is_some_and(|c| !c.attachments.is_empty());
+        if trimmed.is_empty() && !has_attachments {
+            return;
+        }
+        let text = trimmed.to_string();
+        if !self.chats.contains_key(&pane_id) {
+            let agent = self.resolve_pane_agent(pane_id);
+            let sid = self.panes.get(&pane_id).and_then(|p| p.agent_session.clone());
+            self.chats.insert(pane_id, ChatSession::new(agent, None, sid));
+        }
+
+        // Record non-empty prompt history for Up/Down recall.
+        if !text.is_empty()
+            && let Some(chat) = self.chats.get_mut(&pane_id)
+        {
+            if chat.prompt_history.last().map(String::as_str) != Some(text.as_str()) {
+                chat.prompt_history.push(text.clone());
+                if chat.prompt_history.len() > 80 {
+                    chat.prompt_history.remove(0);
+                }
+            }
+            chat.history_cursor = None;
+            chat.history_draft.clear();
+            chat.ac_dismissed_token = None;
+        }
+
+        // Intercept TernaryCode built-in slash commands natively (zero wasted LLM tokens!).
+        if !has_attachments {
+            match text.to_ascii_lowercase().as_str() {
+                "/plan" => {
+                    self.chat_toggle_plan_mode(pane_id);
+                    return;
+                }
+                "/usage" | "/quota" => {
+                    self.chat_run_usage_command(pane_id, text);
+                    return;
+                }
+                "/status" => {
+                    self.chat_run_status_command(pane_id, text);
+                    return;
+                }
+                "/copy" => {
+                    self.chat_copy_last_response(pane_id);
+                    return;
+                }
+                "/export" => {
+                    self.chat_export_markdown(pane_id);
+                    return;
+                }
+                "/undo" | "/rewind" => {
+                    self.chat_undo_last_checkpoint(pane_id);
+                    return;
+                }
+                "/review" => {
+                    if self.chats.get(&pane_id).is_some_and(|c| c.turn_state.is_busy()) {
+                        self.toast(t("Wait for the current turn before running /review").into());
+                        return;
+                    }
+                    if let Some(chat) = self.chats.get_mut(&pane_id) {
+                        chat.composer_text.clear();
+                    }
+                    let prompt = "Please review the current uncommitted git diff in this workspace (`git status` and `git diff`). Identify real bugs, edge cases, regressions, or missing tests with exact file paths and line numbers, and suggest concise fixes.".to_string();
+                    self.send_chat_turn_now(pane_id, "/review".to_string(), prompt);
+                    return;
+                }
+                "/clear" | "/new" => {
+                    if self.chats.get(&pane_id).is_some_and(|c| c.turn_state.is_busy()) {
+                        self.toast(t("Stop or wait for the current turn before starting a new session").into());
+                        return;
+                    }
+                    self.chat_new_session(pane_id);
+                    return;
+                }
+                "/compact" => {
+                    if self.chats.get(&pane_id).is_some_and(|c| c.turn_state.is_busy()) {
+                        self.toast(t("Wait for the current turn before running /compact").into());
+                        return;
+                    }
+                    self.chat_compact(pane_id);
+                    return;
+                }
+                "/model" => {
+                    if let Some(chat) = self.chats.get_mut(&pane_id) {
+                        chat.composer_text.clear();
+                        chat.model_filter.clear();
+                        chat.active_popover = ChatPopover::AgentModel;
+                    }
+                    return;
+                }
+                "/effort" => {
+                    if let Some(chat) = self.chats.get_mut(&pane_id) {
+                        chat.composer_text.clear();
+                        if chat.capabilities.supports_effort && !chat.efforts.is_empty() {
+                            chat.active_popover = ChatPopover::Effort;
+                        } else {
+                            chat.push_system("Reasoning effort is not supported by the active model.".into(), false);
+                        }
+                    }
+                    return;
+                }
+                "/mode" => {
+                    if let Some(chat) = self.chats.get_mut(&pane_id) {
+                        chat.composer_text.clear();
+                        if chat.capabilities.supports_modes && !chat.modes.is_empty() {
+                            chat.active_popover = ChatPopover::Mode;
+                        } else {
+                            chat.push_system("Execution modes are not supported by this agent.".into(), false);
+                        }
+                    }
+                    return;
+                }
+                "/help" => {
+                    self.chat_run_help_command(pane_id, text);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        self.send_chat_turn_now(pane_id, text.clone(), text);
+    }
+
+    fn send_chat_turn_now(&mut self, pane_id: PaneId, display_text: String, wire_text: String) {
+        self.ensure_chat_driver(pane_id);
+        let Some(chat) = self.chats.get_mut(&pane_id) else {
+            return;
+        };
+        let attachments = std::mem::take(&mut chat.attachments);
+        chat.push_user_with_attachments(display_text.clone(), attachments.clone());
+        chat.composer_text.clear();
+        if chat
+            .pending_question
+            .as_ref()
+            .is_some_and(|q| q.submit_mode == QuestionSubmitMode::ReplyMessage)
+        {
+            chat.pending_question = None;
+            chat.question_draft = QuestionDraft::default();
+        }
+        chat.turn_state = TurnState::Running;
+        chat.turn_started_at = Some(Instant::now());
+        let cmd = ChatCommand::SendPrompt {
+            text: wire_text,
+            attachments,
+            model: chat.model.clone(),
+            effort: chat.effort.clone(),
+            mode: chat.mode.clone(),
+        };
+        if let Some(driver) = &chat.driver {
+            driver.send(cmd);
+        }
+        let agent = chat.agent;
+        let mut want_turn_before = None;
+        if let Some(pane) = self.panes.get_mut(&pane_id) {
+            pane.tracker.agent = Some(agent);
+            pane.tracker.status = Status::Running;
+            pane.tracker.since = Instant::now();
+            pane.tracker.unseen = false;
+            pane.last_agent = Some(agent);
+            pane.task = display_text.lines().next().map(|l| l.chars().take(120).collect());
+            if pane.first_task.is_none() {
+                pane.first_task = pane.task.clone();
+            }
+            if pane.run_snapshot.is_none() {
+                pane.snapshot_armed = true;
+            }
+            if !pane.turn_before_pending {
+                pane.turn_before_pending = true;
+                want_turn_before = Some(pane.project);
+            }
+        }
+        if let Some(proj_id) = want_turn_before {
+            self.spawn_turn_before_snapshot(pane_id, proj_id);
+        }
+    }
+
+    /// Starts a clean fresh conversation in this Chat pane (`/clear` or `/new`).
+    pub(crate) fn chat_new_session(&mut self, pane_id: PaneId) {
+        let Some(chat) = self.chats.get_mut(&pane_id) else {
+            return;
+        };
+        chat.stop_driver();
+        chat.session_id = None;
+        chat.items.clear();
+        chat.attachments.clear();
+        chat.composer_text.clear();
+        chat.pending_approval = None;
+        chat.pending_question = None;
+        chat.question_draft = QuestionDraft::default();
+        chat.context_usage = ContextUsage::default();
+        chat.sdk_reports_session_totals = false;
+        chat.expanded_activities.clear();
+        chat.expanded_tools.clear();
+        chat.plan.clear();
+        chat.plan_explanation = None;
+        chat.plan_collapsed = false;
+        chat.queued_prompts.clear();
+        chat.last_error = None;
+        chat.has_turns = false;
+        chat.turn_state = TurnState::Idle;
+        chat.turn_started_at = None;
+        chat.thinking_started_at = None;
+        chat.tool_started_at.clear();
+        chat.active_popover = ChatPopover::None;
+        chat.focus_composer = true;
+        if let Some(p) = self.panes.get_mut(&pane_id) {
+            p.agent_session = None;
+            p.session_title = None;
+            p.task = None;
+            p.first_task = None;
+            p.checkpoints.clear();
+            p.turn_seq = 0;
+            p.turn_before_tree = None;
+            p.turn_before_pending = false;
+            p.run_snapshot = None;
+            p.tracker.status = Status::Idle;
+            p.tracker.message = None;
+        }
+        self.ensure_chat_driver(pane_id);
+        self.toast(t("Started a fresh conversation").to_string());
+    }
+
+    /// Queues a prompt while the active turn is still running so it auto-sends once idle.
+    pub(crate) fn chat_queue_prompt(&mut self, pane_id: PaneId, text: String) {
+        let trimmed = text.trim().to_string();
+        let Some(chat) = self.chats.get_mut(&pane_id) else {
+            return;
+        };
+        let attachments = std::mem::take(&mut chat.attachments);
+        if trimmed.is_empty() && attachments.is_empty() {
+            return;
+        }
+        if !trimmed.is_empty() && chat.prompt_history.last().map(String::as_str) != Some(trimmed.as_str()) {
+            chat.prompt_history.push(trimmed.clone());
+            if chat.prompt_history.len() > 80 {
+                chat.prompt_history.remove(0);
+            }
+        }
+        chat.queued_prompts.push_back(QueuedPrompt { text: trimmed, attachments });
+        chat.composer_text.clear();
+        chat.history_cursor = None;
+        chat.history_draft.clear();
+        chat.ac_dismissed_token = None;
+        chat.focus_composer = true;
+    }
+
+    /// Re-sends the most recent user message (including its attachments) in this Chat pane.
+    pub(crate) fn chat_retry_last(&mut self, pane_id: PaneId) {
+        let last_user = self.chats.get(&pane_id).and_then(|chat| {
+            if chat.turn_state.is_busy() {
+                return None;
+            }
+            chat.items.iter().rev().find_map(|it| match it {
+                ChatItem::User { text, attachments, .. } => Some((text.clone(), attachments.clone())),
+                _ => None,
+            })
+        });
+        let Some((text, attachments)) = last_user else {
+            return;
+        };
+        if let Some(chat) = self.chats.get_mut(&pane_id) {
+            chat.attachments = attachments;
+        }
+        self.chat_send_prompt(pane_id, text);
+    }
+
+    /// Toggles the in-Chat Session Switcher popover and asynchronously loads recent sessions
+    /// for the pane's active agent and working directory.
+    pub(crate) fn chat_open_sessions(&mut self, pane_id: PaneId) {
+        let opening = {
+            let Some(chat) = self.chats.get_mut(&pane_id) else {
+                return;
+            };
+            if chat.active_popover == ChatPopover::Sessions {
+                chat.active_popover = ChatPopover::None;
+                false
+            } else {
+                chat.active_popover = ChatPopover::Sessions;
+                chat.sessions_loading = true;
+                true
+            }
+        };
+        if !opening {
+            return;
+        }
+        let Some(agent) = self.chats.get(&pane_id).map(|c| c.agent) else {
+            return;
+        };
+        let (cwd, profile_id) = self
+            .panes
+            .get(&pane_id)
+            .map(|p| (p.cwd.clone(), p.active_profile.clone()))
+            .unwrap_or_else(|| (std::env::current_dir().unwrap_or_default(), None));
+        let roots = self.roots_for_profile(profile_id.as_deref());
+        let tx = self.app_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let sessions = if agent == AgentKind::OpenCode {
+                tc_chat::list_opencode_sessions(&cwd, 20)
+            } else {
+                tc_agent::sessions::list(agent, &cwd, &roots, 20)
+            };
+            let _ = tx.send(AppMsg::Chat(ChatMsg::SessionsLoaded {
+                pane: pane_id,
+                sessions,
+            }));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Switches a Chat pane in-place to an existing past session ID, hydrating its history
+    /// and resuming its structured driver seamlessly.
+    pub(crate) fn chat_switch_session(&mut self, pane_id: PaneId, session_id: String) {
+        let already = self
+            .chats
+            .get(&pane_id)
+            .is_some_and(|c| c.session_id.as_deref() == Some(session_id.as_str()));
+        if already {
+            if let Some(chat) = self.chats.get_mut(&pane_id) {
+                chat.active_popover = ChatPopover::None;
+            }
+            return;
+        }
+        let Some(agent) = self.chats.get_mut(&pane_id).map(|chat| {
+            chat.stop_driver();
+            chat.session_id = Some(session_id.clone());
+            chat.items.clear();
+            chat.attachments.clear();
+            chat.plan.clear();
+            chat.plan_explanation = None;
+            chat.plan_collapsed = false;
+            chat.queued_prompts.clear();
+            chat.pending_approval = None;
+            chat.pending_question = None;
+            chat.question_draft = QuestionDraft::default();
+            chat.context_usage = ContextUsage::default();
+            chat.sdk_reports_session_totals = false;
+            chat.expanded_activities.clear();
+            chat.expanded_tools.clear();
+            chat.last_error = None;
+            chat.has_turns = true;
+            chat.turn_state = TurnState::Idle;
+            chat.turn_started_at = None;
+            chat.thinking_started_at = None;
+            chat.tool_started_at.clear();
+            chat.active_popover = ChatPopover::None;
+            chat.focus_composer = true;
+            chat.agent
+        }) else {
+            return;
+        };
+
+        let (cwd, profile_id) = if let Some(p) = self.panes.get_mut(&pane_id) {
+            p.agent_session = Some(session_id.clone());
+            p.session_title = self
+                .chats
+                .get(&pane_id)
+                .and_then(|c| c.recent_sessions.iter().find(|s| s.id == session_id))
+                .map(|s| s.title.clone());
+            p.task = None;
+            p.first_task = None;
+            p.checkpoints.clear();
+            p.turn_seq = 0;
+            p.turn_before_tree = None;
+            p.turn_before_pending = false;
+            p.run_snapshot = None;
+            p.tracker.status = Status::Idle;
+            p.tracker.message = None;
+            (p.cwd.clone(), p.active_profile.clone())
+        } else {
+            (std::env::current_dir().unwrap_or_default(), None)
+        };
+
+        let roots = self.roots_for_profile(profile_id.as_deref());
+        let sid_clone = session_id.clone();
+        let tx = self.app_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let items = tc_chat::hydrate_session(agent, &roots, &cwd, &sid_clone);
+            let _ = tx.send(AppMsg::Chat(ChatMsg::Hydrated {
+                pane: pane_id,
+                session_id: sid_clone,
+                items,
+            }));
+            ctx.request_repaint();
+        });
+
+        self.ensure_chat_driver(pane_id);
+        self.mark_dirty();
+        self.toast(format!("Resumed session {}", session_id.chars().take(12).collect::<String>()));
+    }
+
+    /// Triggers native conversation compaction (`/compact`).
+    pub(crate) fn chat_compact(&mut self, pane_id: PaneId) {
+        self.ensure_chat_driver(pane_id);
+        let Some(chat) = self.chats.get_mut(&pane_id) else {
+            return;
+        };
+        chat.composer_text.clear();
+        if !chat.has_turns && chat.session_id.is_none() {
+            chat.push_system("Nothing to compact yet — send a message first.".into(), false);
+            return;
+        }
+        chat.push_user("/compact".into());
+        let mut started_turn = false;
+        if let Some(driver) = &chat.driver {
+            if chat.agent == AgentKind::Codex {
+                driver.send(ChatCommand::Compact);
+                chat.push_system("Requested context compaction from Codex.".into(), false);
+            } else {
+                chat.turn_state = TurnState::Running;
+                chat.turn_started_at = Some(Instant::now());
+                driver.send(ChatCommand::Compact);
+                started_turn = true;
+            }
+        }
+        if started_turn && let Some(pane) = self.panes.get_mut(&pane_id) {
+            pane.tracker.status = Status::Running;
+            pane.tracker.since = Instant::now();
+            pane.tracker.message = None;
+        }
+    }
+
+    /// Toggles read-only Plan mode on/off across all 4 agents (`/plan`).
+    pub(crate) fn chat_toggle_plan_mode(&mut self, pane_id: PaneId) {
+        let next_mode = self.chats.get_mut(&pane_id).and_then(|chat| {
+            chat.composer_text.clear();
+            let plan_id = chat
+                .modes
+                .iter()
+                .find(|m| m.id.eq_ignore_ascii_case("plan"))
+                .map(|m| m.id.clone());
+            let Some(plan_id) = plan_id else {
+                chat.push_system("Plan mode is not supported by this agent.".into(), false);
+                return None;
+            };
+            let in_plan = chat.mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("plan"));
+            if in_plan {
+                let fallback = chat
+                    .modes
+                    .iter()
+                    .find(|m| !m.id.eq_ignore_ascii_case("plan"))
+                    .map(|m| m.id.clone())
+                    .unwrap_or_else(|| "default".into());
+                Some(fallback)
+            } else {
+                Some(plan_id)
+            }
+        });
+        if let Some(mode) = next_mode {
+            let entering_plan = mode.eq_ignore_ascii_case("plan");
+            self.chat_select_mode(pane_id, mode);
+            let lbl = if entering_plan {
+                "Plan mode enabled"
+            } else {
+                "Plan mode disabled"
+            };
+            self.toast(lbl.to_string());
+        }
+    }
+
+    /// Displays an inline Session Status card (`/status`) with live diagnostics.
+    pub(crate) fn chat_run_status_command(&mut self, pane_id: PaneId, cmd_text: String) {
+        let profiles = self.effective_profiles();
+        let (cwd, prof_id, checkpoints_n) = self
+            .panes
+            .get(&pane_id)
+            .map(|p| {
+                let ag = self
+                    .chats
+                    .get(&pane_id)
+                    .map(|c| c.agent)
+                    .or(p.tracker.agent)
+                    .or(p.last_agent);
+                let resolved_prof = ag.and_then(|a| self.resolved_pane_profile_id(p, a, &profiles));
+                (p.cwd.display().to_string(), resolved_prof, p.checkpoints.len())
+            })
+            .unwrap_or_default();
+        let Some(chat) = self.chats.get_mut(&pane_id) else {
+            return;
+        };
+        chat.push_user(cmd_text);
+        chat.composer_text.clear();
+        let model_lbl = chat.current_model_label();
+        let effort_lbl = chat
+            .effort
+            .as_deref()
+            .filter(|_| chat.capabilities.supports_effort && !chat.efforts.is_empty())
+            .unwrap_or("—");
+        let mode_lbl = chat.current_mode_label();
+        let sid_lbl = chat.session_id.as_deref().unwrap_or("(new session)");
+        let ctx_line = if chat.context_usage.has_data() {
+            let pct = if chat.context_usage.window_tokens > 0 {
+                let v = (chat.context_usage.used_tokens as f64
+                    / chat.context_usage.window_tokens as f64)
+                    * 100.0;
+                format!(" ({v:.1}%)")
+            } else {
+                String::new()
+            };
+            let cost = chat
+                .context_usage
+                .session_cost_usd
+                .map(|c| format!(" · {}", tc_chat::format_cost_usd(c)))
+                .unwrap_or_default();
+            format!(
+                "{} / {}{pct} · session {} tok{cost}",
+                tc_chat::format_tokens(chat.context_usage.used_tokens),
+                tc_chat::format_tokens(chat.context_usage.window_tokens),
+                tc_chat::format_tokens(chat.context_usage.session_total_tokens)
+            )
+        } else {
+            "No token telemetry yet".to_string()
+        };
+        let rows = [
+            "| Field | Value |".to_string(),
+            "|---|---|".to_string(),
+            format!("| **Agent** | {} (`{}`) |", chat.agent.label(), chat.capabilities.protocol_label),
+            format!("| **Account** | `{}` |", prof_id.as_deref().unwrap_or("default")),
+            format!("| **Model** | {model_lbl} |"),
+            format!("| **Effort** | {effort_lbl} |"),
+            format!("| **Mode** | {mode_lbl} |"),
+            format!("| **Session ID** | `{sid_lbl}` |"),
+            format!("| **Context** | {ctx_line} |"),
+            format!("| **Live Skills** | {} commands & skills |", chat.commands.len()),
+            format!("| **Checkpoints** | {checkpoints_n} turn checkpoints |"),
+            format!("| **Workspace** | `{cwd}` |"),
+        ];
+        let id = chat.alloc_id();
+        chat.items.push(ChatItem::Assistant {
+            id,
+            text: format!("### Session Status\n{}", rows.join("\n")),
+            done: true,
+            metrics: None,
+        });
+        chat.scroll_to_bottom = true;
+    }
+
+    /// Copies the latest assistant response directly to the OS clipboard (`/copy`).
+    pub(crate) fn chat_copy_last_response(&mut self, pane_id: PaneId) {
+        let last = self.chats.get_mut(&pane_id).and_then(|chat| {
+            chat.composer_text.clear();
+            chat.items.iter().rev().find_map(|it| match it {
+                ChatItem::Assistant { text, .. } if !text.trim().is_empty() => Some(text.clone()),
+                _ => None,
+            })
+        });
+        if let Some(txt) = last {
+            self.ctx.copy_text(txt);
+            self.toast_ok(t("Copied latest response").to_string());
+        } else {
+            self.toast(t("No assistant response to copy yet").to_string());
+        }
+    }
+
+    /// Exports the full Chat conversation to a Markdown file via native OS save dialog (`/export`).
+    pub(crate) fn chat_export_markdown(&mut self, pane_id: PaneId) {
+        let Some(chat) = self.chats.get_mut(&pane_id) else {
+            return;
+        };
+        chat.composer_text.clear();
+        if chat.items.is_empty() {
+            self.toast(t("Conversation is empty").to_string());
+            return;
+        }
+        let mut md = format!(
+            "# {} Conversation\n\n- **Model**: {}\n- **Mode**: {}\n",
+            chat.agent.label(),
+            chat.current_model_label(),
+            chat.current_mode_label()
+        );
+        if let Some(sid) = chat.session_id.as_deref() {
+            md.push_str(&format!("- **Session**: `{sid}`\n"));
+        }
+        md.push_str("\n---\n\n");
+        for item in &chat.items {
+            match item {
+                ChatItem::User { text, .. } => {
+                    md.push_str(&format!("## User\n\n{text}\n\n"));
+                }
+                ChatItem::Assistant { text, .. } => {
+                    md.push_str(&format!("## {}\n\n{text}\n\n", chat.agent.label()));
+                }
+                ChatItem::ToolCall { title, target, output, .. } => {
+                    md.push_str(&format!("> **Tool**: `{title}` — `{target}`\n"));
+                    if !output.trim().is_empty() {
+                        let snippet: String = output.chars().take(600).collect();
+                        md.push_str(&format!("\n```\n{snippet}\n```\n\n"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let start_dir = self.panes.get(&pane_id).map(|p| p.cwd.clone());
+        let file_name = format!(
+            "{}-chat.md",
+            chat.agent.slug()
+        );
+        self.rt.spawn_blocking(move || {
+            let mut dlg = rfd::FileDialog::new()
+                .set_title("Export conversation as Markdown")
+                .set_file_name(&file_name);
+            if let Some(dir) = start_dir {
+                dlg = dlg.set_directory(dir);
+            }
+            if let Some(path) = dlg.save_file() {
+                let _ = std::fs::write(path, md);
+            }
+        });
+        self.toast(t("Choose destination to save Markdown export…").to_string());
+    }
+
+    /// Opens TernaryCode's Turn Checkpoint restore confirmation for the most recent turn (`/undo`).
+    pub(crate) fn chat_undo_last_checkpoint(&mut self, pane_id: PaneId) {
+        if let Some(chat) = self.chats.get_mut(&pane_id) {
+            chat.composer_text.clear();
+        }
+        let cp_info = self.panes.get(&pane_id).and_then(|p| {
+            let cp = p.checkpoints.last()?;
+            let root = self.project(p.project).map(|pr| pr.path.clone())?;
+            Some((p.project, root, cp.before_tree.clone(), format!("before Turn {}", cp.turn)))
+        });
+        if let Some((proj_id, root, before_tree, label)) = cp_info {
+            self.pending_restore = Some((proj_id, root, before_tree, label));
+            self.open_review(None);
+            self.toast(t("Opened Turn Checkpoint restore in Review").to_string());
+        } else if let Some(chat) = self.chats.get_mut(&pane_id) {
+            chat.push_system("No Turn Checkpoint recorded yet in this session (checkpoints are captured automatically on each completed turn in a git workspace).".into(), false);
+        }
+    }
+
+    /// Renders a local `/help` overview card listing shortcuts, built-in commands, and live SDK skills.
+    pub(crate) fn chat_run_help_command(&mut self, pane_id: PaneId, cmd_text: String) {
+        let Some(chat) = self.chats.get_mut(&pane_id) else {
+            return;
+        };
+        chat.push_user(cmd_text);
+        chat.composer_text.clear();
+        let mut lines = vec![
+            format!("### {} Chat Shortcuts & Commands", chat.agent.label()),
+            "- **`@file`** — Fuzzy-mention any workspace file or folder".into(),
+            "- **`/command`** — Run built-in commands or live agent skills".into(),
+            "- **`Shift+Tab`** — Cycle execution mode (including **Plan mode** on all 4 agents)".into(),
+            "- **`Esc`** — Stop an active turn · **`⌘F`** — Search messages in this chat".into(),
+            "- **`⌘V` / Drag & Drop** — Attach screenshots, images, or workspace files".into(),
+            "- **`↑` / `↓`** — Recall previous prompts · **`Shift+Enter`** — New line".into(),
+            "".into(),
+            "### Built-in Commands".into(),
+            "- `/plan` — Toggle read-only **Plan mode** on/off instantly".into(),
+            "- `/usage` — Live account quota & session context usage".into(),
+            "- `/status` — Active agent, account, model, effort, mode, tokens & checkpoints".into(),
+            "- `/review` — Review uncommitted workspace git changes".into(),
+            "- `/undo` — Revert workspace files via Turn Checkpoints".into(),
+            "- `/compact` — Summarize & compact conversation context".into(),
+            "- `/copy` · `/export` — Copy last reply or export conversation as Markdown".into(),
+            "- `/clear` or `/new` — Start a fresh conversation".into(),
+            "- `/model` · `/effort` · `/mode` — Open quick composer pickers".into(),
+        ];
+        if !chat.commands.is_empty() {
+            lines.push("".into());
+            lines.push(format!(
+                "### {} Live Commands & Skills ({})",
+                chat.agent.label(),
+                chat.commands.len()
+            ));
+            for c in chat.commands.iter().take(16) {
+                let desc = c.description.lines().next().unwrap_or("").trim();
+                let short = if desc.chars().count() > 86 {
+                    let s: String = desc.chars().take(85).collect();
+                    format!("{s}…")
+                } else {
+                    desc.to_string()
+                };
+                if short.is_empty() {
+                    lines.push(format!("- `{}{}`", c.trigger_prefix, c.name));
+                } else {
+                    lines.push(format!("- `{}{}` — {short}", c.trigger_prefix, c.name));
+                }
+            }
+            if chat.commands.len() > 16 {
+                lines.push(format!(
+                    "- …and **{}** more (type `/` to search all)",
+                    chat.commands.len() - 16
+                ));
+            }
+        }
+        let id = chat.alloc_id();
+        chat.items.push(ChatItem::Assistant {
+            id,
+            text: lines.join("\n"),
+            done: true,
+            metrics: None,
+        });
+        chat.scroll_to_bottom = true;
+    }
+
+    /// Opens native OS file picker (non-blocking) to attach images or files to the composer.
+    pub(crate) fn chat_pick_attachments(&mut self, pane_id: PaneId) {
+        let start_dir = self
+            .panes
+            .get(&pane_id)
+            .map(|p| p.cwd.clone())
+            .or_else(|| self.active.and_then(|pid| self.project(pid)).map(|p| p.path.clone()));
+        let tx = self.app_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let mut dlg = rfd::FileDialog::new().set_title("Attach images or files");
+            if let Some(dir) = start_dir {
+                dlg = dlg.set_directory(dir);
+            }
+            if let Some(paths) = dlg.pick_files()
+                && !paths.is_empty()
+            {
+                let _ = tx.send(AppMsg::Chat(ChatMsg::PickedAttachments { pane: pane_id, paths }));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Attaches dropped/picked/pasted file paths: images become attachment chips, workspace files
+    /// insert clean `@relative/path` mentions, and external non-image files become file chips.
+    pub(crate) fn chat_attach_paths(&mut self, pane_id: PaneId, paths: Vec<PathBuf>) {
+        let cwd = self.panes.get(&pane_id).map(|p| p.cwd.clone());
+        let Some(chat) = self.chats.get_mut(&pane_id) else {
+            return;
+        };
+        for path in paths {
+            let att = ChatAttachment::from_path(path.clone());
+            if att.is_image {
+                if !chat.attachments.iter().any(|a| a.path == att.path) {
+                    chat.attachments.push(att);
+                }
+            } else if let Some(ref root) = cwd
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                let rel_s = rel.to_string_lossy().replace('\\', "/");
+                if !chat.composer_text.is_empty() && !chat.composer_text.ends_with(char::is_whitespace) {
+                    chat.composer_text.push(' ');
+                }
+                chat.composer_text.push('@');
+                chat.composer_text.push_str(&rel_s);
+                chat.composer_text.push(' ');
+            } else if !chat.attachments.iter().any(|a| a.path == att.path) {
+                chat.attachments.push(att);
+            }
+        }
+        chat.focus_composer = true;
+        chat.cursor_to_end = true;
+    }
+
+    /// Pastes a screenshot/image or copied files from the OS clipboard into the Chat composer.
+    /// Returns `true` if a clipboard image or file was attached.
+    pub(crate) fn chat_paste_clipboard(&mut self, pane_id: PaneId) -> bool {
+        let files = crate::platform::clipboard_files();
+        if !files.is_empty() {
+            self.chat_attach_paths(pane_id, files);
+            return true;
+        }
+        if let Some(png) = crate::platform::clipboard_image_png() {
+            let dir = crate::paths::data_dir().join("chat-attachments");
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis());
+                let path = dir.join(format!("clipboard-{ts}.png"));
+                if std::fs::write(&path, &png).is_ok() {
+                    if let Some(chat) = self.chats.get_mut(&pane_id) {
+                        chat.attachments.push(ChatAttachment {
+                            path,
+                            display_name: "pasted-image.png".into(),
+                            mime_type: "image/png".into(),
+                            is_image: true,
+                        });
+                        chat.focus_composer = true;
+                    }
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Executes `/usage` natively inside Chat mode (`agy usage --json` for Antigravity,
+    /// or real account quota telemetry + live session SDK usage for other agents).
+    pub(crate) fn chat_run_usage_command(&mut self, pane_id: PaneId, cmd_text: String) {
+        let Some((agent, item_id, sess_usage)) = self.chats.get_mut(&pane_id).map(|chat| {
+            chat.push_user(cmd_text);
+            chat.composer_text.clear();
+            let id = chat.alloc_id();
+            let su = chat.context_usage.has_data().then(|| chat.context_usage.clone());
+            let subtitle = match chat.agent {
+                AgentKind::Antigravity => "agy usage".to_string(),
+                _ => format!("{} quota", chat.agent.label()),
+            };
+            chat.items.push(ChatItem::UsageCard {
+                id,
+                agent: chat.agent,
+                title: "Account Quota Usage".to_string(),
+                subtitle,
+                loading: chat.agent == AgentKind::Antigravity,
+                error: None,
+                description: None,
+                groups: Vec::new(),
+                session_usage: su.clone(),
+            });
+            chat.scroll_to_bottom = true;
+            (chat.agent, id, su)
+        }) else {
+            return;
+        };
+
+        if agent == AgentKind::Antigravity {
+            self.spawn_agy_usage_fetch(pane_id, item_id);
+        } else {
+            self.populate_non_agy_usage_card(pane_id, item_id, agent, sess_usage);
+            self.request_usage_refresh(Instant::now());
+        }
+    }
+
+    /// Re-fetches live quota in-place for an existing `ChatItem::UsageCard`.
+    pub(crate) fn chat_refresh_usage_card(&mut self, pane_id: PaneId, item_id: u64) {
+        let Some((agent, sess_usage)) = self.chats.get_mut(&pane_id).map(|chat| {
+            let su = chat.context_usage.has_data().then(|| chat.context_usage.clone());
+            if let Some(ChatItem::UsageCard { loading, error, session_usage, .. }) = chat
+                .items
+                .iter_mut()
+                .find(|it| matches!(it, ChatItem::UsageCard { id, .. } if *id == item_id))
+            {
+                *loading = chat.agent == AgentKind::Antigravity;
+                *error = None;
+                *session_usage = su.clone();
+            }
+            (chat.agent, su)
+        }) else {
+            return;
+        };
+        if agent == AgentKind::Antigravity {
+            crate::ade::invalidate_agy_quota_cache();
+            self.spawn_agy_usage_fetch(pane_id, item_id);
+        } else {
+            self.populate_non_agy_usage_card(pane_id, item_id, agent, sess_usage);
+            self.request_usage_refresh(Instant::now());
+        }
+    }
+
+    fn spawn_agy_usage_fetch(&mut self, pane_id: PaneId, item_id: u64) {
+        let cfg = self.build_chat_config(pane_id, AgentKind::Antigravity, None, None, None, None);
+        let profiles = self.effective_profiles();
+        let profile_id = self
+            .panes
+            .get(&pane_id)
+            .and_then(|p| self.resolved_pane_profile_id(p, AgentKind::Antigravity, &profiles))
+            .or_else(|| {
+                profiles
+                    .iter()
+                    .find(|pr| pr.agent == AgentKind::Antigravity && pr.enabled)
+                    .map(|pr| pr.id.clone())
+            });
+        let env: Vec<(String, String)> = cfg.env.into_iter().collect();
+        let unset = cfg.unset_env;
+        let program = cfg.program;
+        let tx = self.app_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let result = tc_agent::sessions::fetch_agy_usage_live(&program, &env, &unset);
+            let _ = tx.send(AppMsg::Chat(ChatMsg::UsageLoaded {
+                pane: pane_id,
+                item_id,
+                profile_id,
+                result,
+            }));
+            ctx.request_repaint();
+        });
+    }
+
+    fn populate_non_agy_usage_card(
+        &mut self,
+        pane_id: PaneId,
+        item_id: u64,
+        agent: AgentKind,
+        sess_usage: Option<ContextUsage>,
+    ) {
+        let profiles = self.effective_profiles();
+        let prof = self
+            .panes
+            .get(&pane_id)
+            .and_then(|p| self.resolved_pane_profile_id(p, agent, &profiles))
+            .and_then(|pid| profiles.iter().find(|pr| pr.id == pid))
+            .or_else(|| profiles.iter().find(|pr| pr.agent == agent && pr.enabled));
+
+        let mut groups = Vec::new();
+        let mut subtitle = format!("{} quota", agent.label());
+        if let Some(pr) = prof
+            && let Some(rt) = self.profiles_rt.get(&pr.id)
+        {
+            subtitle = format!("{} · {}", agent.label(), pr.id);
+            let mut buckets = Vec::new();
+            if let Some(p5) = rt.quota_5h_used_pct(pr) {
+                buckets.push(tc_agent::sessions::QuotaBucket {
+                    id: "5h".into(),
+                    name: format!("{} Limit Remaining", rt.window_5h_label()),
+                    description: None,
+                    window: "5h".into(),
+                    remaining_fraction: (1.0 - p5 / 100.0).clamp(0.0, 1.0),
+                    resets_at_unix: rt.usage.window_5h.resets_at_unix,
+                });
+            }
+            if let Some(pw) = rt.quota_weekly_used_pct(pr) {
+                buckets.push(tc_agent::sessions::QuotaBucket {
+                    id: "weekly".into(),
+                    name: format!("{} Limit Remaining", rt.window_weekly_label()),
+                    description: None,
+                    window: "weekly".into(),
+                    remaining_fraction: (1.0 - pw / 100.0).clamp(0.0, 1.0),
+                    resets_at_unix: rt.usage.window_weekly.resets_at_unix,
+                });
+            }
+            if !buckets.is_empty() {
+                let g_desc = rt.effective_plan().map(|pl| format!("Plan: {pl}"));
+                groups.push(tc_agent::sessions::QuotaGroup {
+                    name: format!("{} Account", agent.label()),
+                    description: g_desc,
+                    buckets,
+                });
+            }
+        }
+
+        if let Some(chat) = self.chats.get_mut(&pane_id)
+            && let Some(ChatItem::UsageCard {
+                subtitle: sub,
+                loading,
+                error,
+                groups: gs,
+                session_usage,
+                ..
+            }) = chat
+                .items
+                .iter_mut()
+                .find(|it| matches!(it, ChatItem::UsageCard { id, .. } if *id == item_id))
+        {
+            *sub = subtitle;
+            *loading = false;
+            *session_usage = sess_usage;
+            if groups.is_empty() && session_usage.is_none() {
+                *error = Some(format!("No account quota reported yet for {}.", agent.label()));
+            } else {
+                *error = None;
+                *gs = groups;
+            }
+        }
+    }
+
+    /// Refreshes any open non-Antigravity `/usage` cards in Pure Chat feeds after a background
+    /// `ProfileUsages` scan completes.
+    pub(crate) fn refresh_non_agy_usage_cards(&mut self) {
+        let targets: Vec<(PaneId, u64, AgentKind, Option<ContextUsage>)> = self
+            .chats
+            .iter()
+            .flat_map(|(&pane_id, chat)| {
+                let sess = (chat.context_usage.used_tokens > 0
+                    || chat.context_usage.session_total_tokens > 0
+                    || chat.context_usage.session_cost_usd.is_some())
+                .then(|| chat.context_usage.clone());
+                chat.items.iter().filter_map(move |it| match it {
+                    ChatItem::UsageCard { id, agent, .. } if *agent != AgentKind::Antigravity => {
+                        Some((pane_id, *id, *agent, sess.clone()))
+                    }
+                    _ => None,
+                })
+            })
+            .collect();
+        for (pane_id, item_id, agent, sess) in targets {
+            self.populate_non_agy_usage_card(pane_id, item_id, agent, sess);
+        }
+    }
+
+    pub(crate) fn chat_steer(&mut self, pane_id: PaneId, text: String) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(chat) = self.chats.get_mut(&pane_id) {
+            chat.push_user(trimmed.to_string());
+            chat.composer_text.clear();
+            if let Some(driver) = &chat.driver {
+                driver.send(ChatCommand::Steer {
+                    text: trimmed.to_string(),
+                });
+            }
+        }
+    }
+
+    pub(crate) fn chat_stop(&mut self, pane_id: PaneId) {
+        if let Some(chat) = self.chats.get_mut(&pane_id)
+            && let Some(driver) = &chat.driver
+        {
+            driver.send(ChatCommand::Interrupt);
+            self.toast(t("Stopping active turn…").to_string());
+        }
+    }
+
+    pub(crate) fn chat_select_model(&mut self, pane_id: PaneId, model: String) {
+        if let Some(chat) = self.chats.get_mut(&pane_id) {
+            chat.model = Some(model.clone());
+            if let Some(opt) = chat.models.iter().find(|m| m.id == model) {
+                chat.efforts = opt.efforts.clone();
+                chat.capabilities.supports_effort = !opt.efforts.is_empty();
+                if opt.efforts.is_empty() {
+                    chat.effort = None;
+                } else if chat
+                    .effort
+                    .as_deref()
+                    .is_none_or(|e| !chat.efforts.iter().any(|x| x.eq_ignore_ascii_case(e)))
+                {
+                    chat.effort = chat
+                        .efforts
+                        .iter()
+                        .find(|e| e.eq_ignore_ascii_case("high"))
+                        .cloned()
+                        .or_else(|| chat.efforts.first().cloned());
+                }
+            }
+            if let Some(driver) = &chat.driver {
+                driver.send(ChatCommand::SetModel(model));
+            }
+            chat.active_popover = ChatPopover::None;
+        }
+        self.mark_dirty();
+    }
+
+    pub(crate) fn chat_select_effort(&mut self, pane_id: PaneId, effort: String) {
+        if let Some(chat) = self.chats.get_mut(&pane_id) {
+            chat.effort = Some(effort.clone());
+            if let Some(driver) = &chat.driver {
+                driver.send(ChatCommand::SetEffort(effort));
+            }
+            chat.active_popover = ChatPopover::None;
+        }
+        self.mark_dirty();
+    }
+
+    pub(crate) fn chat_select_mode(&mut self, pane_id: PaneId, mode: String) {
+        if let Some(chat) = self.chats.get_mut(&pane_id) {
+            chat.mode = Some(mode.clone());
+            if let Some(driver) = &chat.driver {
+                driver.send(ChatCommand::SetMode(mode));
+            }
+            chat.active_popover = ChatPopover::None;
+        }
+        self.mark_dirty();
+    }
+
+    pub(crate) fn chat_resolve_approval(
+        &mut self,
+        pane_id: PaneId,
+        request_id: String,
+        decision: ApprovalDecision,
+        option_id: Option<String>,
+    ) {
+        let Some(chat) = self.chats.get_mut(&pane_id) else {
+            return;
+        };
+        let Some(pending) = chat.pending_approval.take() else {
+            return;
+        };
+        let raw_input: Value = pending.raw_input;
+        let detail = pending.detail;
+        let label = match decision {
+            ApprovalDecision::AllowOnce => "Allowed",
+            ApprovalDecision::AllowSession => "Allowed for session",
+            ApprovalDecision::Deny => "Denied",
+        };
+        chat.push_trace(decision != ApprovalDecision::Deny, label.to_string(), detail);
+        chat.turn_state = TurnState::Running;
+        if let Some(driver) = &chat.driver {
+            driver.send(ChatCommand::RespondApproval {
+                request_id,
+                decision,
+                option_id,
+                raw_input,
+            });
+        }
+        if let Some(pane) = self.panes.get_mut(&pane_id) {
+            pane.tracker.status = Status::Running;
+            pane.tracker.message = None;
+        }
+    }
+
+    pub(crate) fn chat_resolve_question(
+        &mut self,
+        pane_id: PaneId,
+        request_id: String,
+        answers: BTreeMap<String, Vec<String>>,
+    ) {
+        let Some(pending) = self
+            .chats
+            .get_mut(&pane_id)
+            .and_then(|c| {
+                c.question_draft = QuestionDraft::default();
+                c.pending_question.take()
+            })
+        else {
+            return;
+        };
+
+        match pending.submit_mode {
+            QuestionSubmitMode::Rpc => {
+                let summary: String = pending
+                    .questions
+                    .iter()
+                    .filter_map(|q| answers.get(&q.id).filter(|v| !v.is_empty()).map(|v| v.join(", ")))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let prompt = pending.first_prompt().to_string();
+                if let Some(chat) = self.chats.get_mut(&pane_id) {
+                    chat.push_trace(
+                        true,
+                        if summary.is_empty() { "Answered".into() } else { format!("Answered: {summary}") },
+                        prompt,
+                    );
+                    chat.turn_state = TurnState::Running;
+                    if let Some(driver) = &chat.driver {
+                        driver.send(ChatCommand::RespondQuestion { request_id, answers });
+                    }
+                }
+                if let Some(pane) = self.panes.get_mut(&pane_id) {
+                    pane.tracker.status = Status::Running;
+                    pane.tracker.message = None;
+                }
+            }
+            QuestionSubmitMode::ReplyMessage => {
+                let formatted = if pending.questions.len() == 1 {
+                    let q = &pending.questions[0];
+                    answers
+                        .get(&q.id)
+                        .map(|v| v.join(", "))
+                        .unwrap_or_default()
+                } else {
+                    pending
+                        .questions
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(ix, q)| {
+                            let vals = answers.get(&q.id).filter(|v| !v.is_empty())?;
+                            Some(format!("{}. {} — {}", ix + 1, q.prompt, vals.join(", ")))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                if !formatted.trim().is_empty() {
+                    self.chat_send_prompt(pane_id, formatted);
+                } else if let Some(chat) = self.chats.get_mut(&pane_id) {
+                    chat.turn_state = TurnState::Idle;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn chat_dismiss_question(&mut self, pane_id: PaneId) {
+        if let Some(chat) = self.chats.get_mut(&pane_id) {
+            chat.pending_question = None;
+            chat.question_draft = QuestionDraft::default();
+            if chat.turn_state == TurnState::WaitingQuestion {
+                chat.turn_state = TurnState::Idle;
+            }
+        }
+        if let Some(pane) = self.panes.get_mut(&pane_id)
+            && pane.tracker.status == Status::NeedsInput
+        {
+            pane.tracker.status = Status::Idle;
+            pane.tracker.message = None;
+        }
+    }
+
+    /// Handles incoming async `ChatMsg` events during `App::process_messages`.
+    pub(crate) fn handle_chat_msg(&mut self, ctx: &egui::Context, msg: ChatMsg) {
+        match msg {
+            ChatMsg::Hydrated {
+                pane,
+                session_id,
+                items,
+            } => {
+                if let Some(chat) = self.chats.get_mut(&pane)
+                    && chat.session_id.as_deref() == Some(session_id.as_str())
+                    && (chat.items.is_empty() || chat.needs_rehydrate)
+                    && !items.is_empty()
+                {
+                    let merged = merge_hydrated_items(&chat.items, items);
+                    let max_id = merged.len() as u64 + 1;
+                    chat.items = merged;
+                    chat.has_turns = true;
+                    chat.needs_rehydrate = false;
+                    chat.next_item_id = chat.next_item_id.max(max_id);
+                    chat.scroll_to_bottom = true;
+                }
+            }
+            ChatMsg::HandoffReady {
+                pane,
+                agent,
+                handoff_seq,
+                session_id,
+                items,
+                settings,
+                force_replace,
+            } => {
+                if self.pane_mode(pane) != PaneMode::Chat {
+                    return;
+                }
+                let proceed = {
+                    let Some(chat) = self.chats.get_mut(&pane) else {
+                        return;
+                    };
+                    if chat.handoff_seq != handoff_seq || chat.agent != agent {
+                        return;
+                    }
+                    chat.handoff_syncing = false;
+                    if !settings.is_empty() {
+                        chat.apply_synced_settings(&settings);
+                    }
+                    if let Some(ref sid) = session_id {
+                        chat.session_id = Some(sid.clone());
+                        chat.has_turns = true;
+                    } else if agent == AgentKind::Claude {
+                        chat.session_id = None;
+                        chat.has_turns = false;
+                    }
+                    if !items.is_empty()
+                        && (force_replace || chat.items.is_empty() || chat.needs_rehydrate)
+                    {
+                        let merged = merge_hydrated_items(&chat.items, items);
+                        let max_id = merged.len() as u64 + 1;
+                        chat.items = merged;
+                        chat.has_turns = true;
+                        chat.needs_rehydrate = false;
+                        chat.next_item_id = chat.next_item_id.max(max_id);
+                        chat.scroll_to_bottom = true;
+                    }
+                    true
+                };
+                if proceed {
+                    let first_prompt = self.chats.get(&pane).and_then(|c| {
+                        c.items.iter().find_map(|it| match it {
+                            ChatItem::User { text, .. } => {
+                                text.lines().next().map(|l| l.chars().take(120).collect::<String>())
+                            }
+                            _ => None,
+                        })
+                    });
+                    if let Some(p) = self.panes.get_mut(&pane) {
+                        if let Some(sid) = session_id {
+                            p.agent_session = Some(sid);
+                        } else if agent == AgentKind::Claude {
+                            p.agent_session = None;
+                        }
+                        if p.session_title.is_none() && p.first_task.is_none() {
+                            p.first_task = first_prompt;
+                        }
+                    }
+                    self.ensure_chat_driver(pane);
+                }
+            }
+            ChatMsg::PickedAttachments { pane, paths } => {
+                self.chat_attach_paths(pane, paths);
+            }
+            ChatMsg::SessionsLoaded { pane, sessions } => {
+                if let Some(chat) = self.chats.get_mut(&pane) {
+                    chat.recent_sessions = sessions;
+                    chat.sessions_loading = false;
+                }
+            }
+            ChatMsg::UsageLoaded {
+                pane,
+                item_id,
+                profile_id,
+                result,
+            } => {
+                match result {
+                    Ok(snap) => {
+                        crate::ade::update_agy_quota_cache(snap.clone());
+                        if let Some(pid) = profile_id {
+                            let rt = self.profiles_rt.entry(pid).or_default();
+                            tc_agent::sessions::apply_agy_quota(&mut rt.usage, &snap);
+                            rt.usage_updated = Some(Instant::now());
+                        }
+                        if let Some(chat) = self.chats.get_mut(&pane) {
+                            let su = chat.context_usage.has_data().then(|| chat.context_usage.clone());
+                            if let Some(ChatItem::UsageCard {
+                                loading,
+                                error,
+                                description,
+                                groups,
+                                session_usage,
+                                ..
+                            }) = chat
+                                .items
+                                .iter_mut()
+                                .find(|it| matches!(it, ChatItem::UsageCard { id, .. } if *id == item_id))
+                            {
+                                *loading = false;
+                                *error = None;
+                                *description = snap.description;
+                                *groups = snap.groups;
+                                *session_usage = su;
+                            }
+                            chat.scroll_to_bottom = true;
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(chat) = self.chats.get_mut(&pane) {
+                            if let Some(ChatItem::UsageCard { loading, error, .. }) = chat
+                                .items
+                                .iter_mut()
+                                .find(|it| matches!(it, ChatItem::UsageCard { id, .. } if *id == item_id))
+                            {
+                                *loading = false;
+                                *error = Some(err);
+                            }
+                            chat.scroll_to_bottom = true;
+                        }
+                    }
+                }
+            }
+            ChatMsg::Event { pane, generation, event } => {
+                let Some(chat) = self.chats.get_mut(&pane) else {
+                    return;
+                };
+                if chat.driver_gen != generation {
+                    return;
+                }
+                let is_turn_done = matches!(event, ChatEvent::TurnCompleted { .. });
+                let turn_err = match &event {
+                    ChatEvent::TurnCompleted { error, .. } => error.clone(),
+                    _ => None,
+                };
+                let rate_limit_candidate = match &event {
+                    ChatEvent::TurnCompleted { error: Some(e), .. } => Some(e.clone()),
+                    ChatEvent::Error(e) => Some(e.clone()),
+                    _ => None,
+                };
+                let approval_title = match &event {
+                    ChatEvent::ApprovalRequested(a) => Some(format!("{}: {}", a.title, a.detail)),
+                    ChatEvent::QuestionRequested(q) => Some(q.first_prompt().to_string()),
+                    _ => None,
+                };
+                let new_title = match &event {
+                    ChatEvent::Title(t) => Some(t.clone()),
+                    _ => None,
+                };
+                let new_sid = match &event {
+                    ChatEvent::SessionId(s) => Some(s.clone()),
+                    ChatEvent::Ready { session_id, .. } => session_id.clone(),
+                    _ => None,
+                };
+                let agent = chat.agent;
+
+                chat.apply_event(event);
+
+                let post_switch = if is_turn_done {
+                    chat.handoff.on_turn_finished()
+                } else {
+                    None
+                };
+                let new_turn_state = chat.turn_state;
+                let waiting_msg = approval_title.or_else(|| {
+                    chat.pending_question
+                        .as_ref()
+                        .map(|q| q.first_prompt().to_string())
+                });
+
+                let last_assistant_line = is_turn_done
+                    .then(|| {
+                        chat.items.iter().rev().find_map(|it| match it {
+                            ChatItem::Assistant { text, .. } if !text.trim().is_empty() => text
+                                .lines()
+                                .find(|l| !l.trim().is_empty())
+                                .map(|l| l.trim().chars().take(160).collect::<String>()),
+                            _ => None,
+                        })
+                    })
+                    .flatten();
+
+                let mut want_turn_checkpoint = None;
+                if let Some(p) = self.panes.get_mut(&pane) {
+                    p.tracker.agent = Some(agent);
+                    p.last_agent = Some(agent);
+                    if let Some(sid) = new_sid {
+                        p.agent_session = Some(sid);
+                    }
+                    if let Some(title) = new_title {
+                        p.session_title = Some(title);
+                    }
+                    match new_turn_state {
+                        TurnState::Running => {
+                            if p.tracker.status != Status::Running {
+                                p.tracker.status = Status::Running;
+                                p.tracker.since = Instant::now();
+                            }
+                            p.tracker.message = None;
+                        }
+                        TurnState::WaitingApproval | TurnState::WaitingQuestion => {
+                            p.tracker.status = Status::NeedsInput;
+                            p.tracker.since = Instant::now();
+                            p.tracker.unseen = true;
+                            p.tracker.message = waiting_msg;
+                        }
+                        TurnState::Idle if is_turn_done => {
+                            p.tracker.status = if turn_err.is_some() {
+                                Status::Failed(1)
+                            } else {
+                                Status::Done
+                            };
+                            p.tracker.since = Instant::now();
+                            p.tracker.unseen = true;
+                            if let Some(lw) = last_assistant_line {
+                                p.last_words = Some(lw);
+                            }
+                            if turn_err.is_none() {
+                                let cp_label: String = p
+                                    .task
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .lines()
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim()
+                                    .chars()
+                                    .take(60)
+                                    .collect();
+                                let before = p
+                                    .turn_before_tree
+                                    .take()
+                                    .or_else(|| p.checkpoints.last().map(|c| c.after_tree.clone()))
+                                    .or_else(|| p.run_snapshot.as_ref().map(|(t, _, _)| t.clone()));
+                                want_turn_checkpoint = Some((pane, p.project, agent, cp_label, before));
+                            }
+                            p.tracker.message = turn_err;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some((pid, proj_id, cp_agent, cp_label, before)) = want_turn_checkpoint {
+                    self.spawn_turn_checkpoint(pid, proj_id, cp_agent, cp_label, before);
+                }
+                if let Some(err_text) = rate_limit_candidate
+                    && let Some(hit) = crate::profiles::detect_rate_limit(&err_text)
+                {
+                    self.handle_rate_limit(ctx, pane, hit);
+                }
+
+                if let Some(target) = post_switch
+                    && target == PaneMode::Terminal
+                {
+                    self.execute_handoff_to_terminal(ctx, pane);
+                } else if is_turn_done
+                    && new_turn_state == TurnState::Idle
+                    && self
+                        .chats
+                        .get(&pane)
+                        .is_some_and(|c| c.last_error.is_none() && !c.queued_prompts.is_empty())
+                {
+                    let next = self
+                        .chats
+                        .get_mut(&pane)
+                        .and_then(|c| c.queued_prompts.pop_front());
+                    if let Some(qp) = next {
+                        if let Some(c) = self.chats.get_mut(&pane) {
+                            c.attachments = qp.attachments;
+                        }
+                        self.chat_send_prompt(pane, qp.text);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Periodic tick called from `frame_logic`: fires interrupt deadlines and queued Terminal -> Chat switches.
+    pub(crate) fn chat_tick(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        // 1. Check interrupt-and-switch safety deadlines for Chat -> Terminal.
+        let timed_out: Vec<PaneId> = self
+            .chats
+            .iter()
+            .filter_map(|(&id, c)| {
+                c.interrupt_deadline
+                    .is_some_and(|dl| now >= dl && c.handoff.interrupting_to == Some(PaneMode::Terminal))
+                    .then_some(id)
+            })
+            .collect();
+        for id in timed_out {
+            self.execute_handoff_to_terminal(ctx, id);
+        }
+
+        // 2. Check queued Terminal -> Chat switches once the terminal agent becomes idle/done.
+        let ready_for_chat: Vec<PaneId> = self
+            .term_switch_queued
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.panes.get(id).is_some_and(|p| {
+                    p.tracker.agent.is_none()
+                        || !matches!(p.tracker.status, Status::Running | Status::NeedsInput)
+                })
+            })
+            .collect();
+        for id in ready_for_chat {
+            self.term_switch_queued.remove(&id);
+            self.execute_handoff_to_chat(ctx, id, false);
+        }
+    }
+
+    /// Stops all live structured chat driver subprocesses cleanly (called in `end_programs`).
+    pub(crate) fn stop_all_chats(&mut self) {
+        for chat in self.chats.values_mut() {
+            chat.stop_driver();
+        }
+    }
+
+    /// Compact plain-text transcript tail for Grid tiles, Inbox detail, Command Palette mini-sheet,
+    /// and Mobile Companion streaming when a pane runs in Pure Chat mode.
+    pub(crate) fn chat_preview_lines(&self, pane_id: PaneId, max_lines: usize) -> Vec<String> {
+        let Some(chat) = self.chats.get(&pane_id) else {
+            return Vec::new();
+        };
+        let mut lines: Vec<String> = Vec::new();
+        for item in &chat.items {
+            match item {
+                ChatItem::User { text, .. } => {
+                    for (ix, ln) in text.lines().enumerate() {
+                        let t = ln.trim();
+                        if !t.is_empty() {
+                            lines.push(if ix == 0 { format!("› {t}") } else { format!("  {t}") });
+                        }
+                    }
+                }
+                ChatItem::Assistant { text, .. } => {
+                    for ln in text.lines() {
+                        let t = ln.trim_end();
+                        if !t.is_empty() {
+                            lines.push(t.to_string());
+                        }
+                    }
+                }
+                ChatItem::ToolCall { title, target, status, .. } => {
+                    let sym = match status {
+                        tc_chat::ToolStatus::Running => "…",
+                        tc_chat::ToolStatus::Done => "✓",
+                        tc_chat::ToolStatus::Error => "✗",
+                    };
+                    let desc = if target.trim().is_empty() || target.trim() == title.trim() {
+                        title.trim().to_string()
+                    } else {
+                        format!("{} {}", title.trim(), target.trim())
+                    };
+                    lines.push(format!("[{sym} {desc}]"));
+                }
+                ChatItem::SystemNote { text, is_error, .. } => {
+                    let prefix = if *is_error { "! " } else { "· " };
+                    if let Some(first) = text.lines().next() {
+                        lines.push(format!("{prefix}{}", first.trim()));
+                    }
+                }
+                ChatItem::Thinking { .. } | ChatItem::ResolvedTrace { .. } | ChatItem::UsageCard { .. } => {}
+            }
+        }
+        if let Some(app) = &chat.pending_approval {
+            lines.push(format!("? Approve: {}", app.title));
+            if !app.detail.trim().is_empty() {
+                lines.push(format!("  {}", app.detail.lines().next().unwrap_or("").trim()));
+            }
+        } else if let Some(q) = &chat.pending_question {
+            let step = chat.question_draft.active_step.min(q.questions.len().saturating_sub(1));
+            if let Some(first) = q.questions.get(step).or_else(|| q.questions.first()) {
+                lines.push(format!("? {}", first.prompt));
+            }
+        } else if chat.turn_state == TurnState::Running {
+            lines.push("… Working".to_string());
+        } else if lines.is_empty() {
+            lines.push(format!("{} · Ready", chat.agent.label()));
+        }
+        if lines.len() > max_lines {
+            lines.drain(..lines.len() - max_lines);
+        }
+        lines
+    }
+
+    /// Maps a Pure Chat pane's live pending approval/question & turn state into Companion's
+    /// structured `AgentPrompt` + `AgentActivity` so mobile clients see & answer Chat prompts.
+    pub(crate) fn chat_companion_prompt_and_activity(
+        &self,
+        pane_id: PaneId,
+        secrets: &[String],
+    ) -> (Option<crate::agent_prompt::AgentPrompt>, Option<crate::agent_prompt::AgentActivity>) {
+        use crate::agent_prompt::{AgentActivity, AgentPrompt, DetailKind, OptionRole, PromptKind, PromptOption};
+        let Some(chat) = self.chats.get(&pane_id) else {
+            return (None, None);
+        };
+        let prompt = if let Some(app) = &chat.pending_approval {
+            let mut options = vec![PromptOption {
+                index: 0,
+                label: "Allow once".into(),
+                description: None,
+                role: OptionRole::Allow,
+                key: Some("y".into()),
+                checked: None,
+            }];
+            let has_session = app.options.iter().any(|o| o.decision == ApprovalDecision::AllowSession);
+            if has_session {
+                options.push(PromptOption {
+                    index: options.len(),
+                    label: "Always allow".into(),
+                    description: None,
+                    role: OptionRole::AllowAlways,
+                    key: Some("a".into()),
+                    checked: None,
+                });
+            }
+            options.push(PromptOption {
+                index: options.len(),
+                label: "Deny".into(),
+                description: None,
+                role: OptionRole::Deny,
+                key: Some("n".into()),
+                checked: None,
+            });
+            Some(AgentPrompt {
+                id: format!("chat-app-{}", app.request_id),
+                form_id: format!("chat-app-{}", app.request_id),
+                kind: PromptKind::Permission,
+                agent: Some(chat.agent.slug().into()),
+                title: crate::profiles::redact_secrets(&app.title, secrets),
+                question: Some("Approve this action?".into()),
+                notes: Vec::new(),
+                detail: (!app.detail.trim().is_empty())
+                    .then(|| crate::profiles::redact_secrets(&app.detail, secrets)),
+                detail_kind: Some(DetailKind::Command),
+                step: None,
+                multi: false,
+                options,
+                selected: 0,
+                input: None,
+                can_cancel: true,
+                hint: None,
+            })
+        } else if let Some(q) = &chat.pending_question {
+            let step = chat.question_draft.active_step.min(q.questions.len().saturating_sub(1));
+            q.questions.get(step).or_else(|| q.questions.first()).map(|qi| {
+                let options = qi
+                    .options
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, opt)| PromptOption {
+                        index: ix,
+                        label: crate::profiles::redact_secrets(&opt.label, secrets),
+                        description: opt
+                            .description
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| crate::profiles::redact_secrets(s, secrets)),
+                        role: OptionRole::Neutral,
+                        key: None,
+                        checked: qi.multi_select.then(|| {
+                            chat.question_draft
+                                .selections
+                                .get(&step)
+                                .is_some_and(|s| s.iter().any(|sel| sel == &opt.label))
+                        }),
+                    })
+                    .collect();
+                AgentPrompt {
+                    id: format!("chat-q-{}-{}", q.request_id, step),
+                    form_id: format!("chat-q-{}", q.request_id),
+                    kind: PromptKind::Question,
+                    agent: Some(chat.agent.slug().into()),
+                    title: crate::profiles::redact_secrets(qi.header.as_deref().unwrap_or("Question"), secrets),
+                    question: Some(crate::profiles::redact_secrets(&qi.prompt, secrets)),
+                    notes: Vec::new(),
+                    detail: None,
+                    detail_kind: None,
+                    step: None,
+                    multi: qi.multi_select,
+                    options,
+                    selected: 0,
+                    input: None,
+                    can_cancel: true,
+                    hint: None,
+                }
+            })
+        } else {
+            None
+        };
+        let activity = Some(AgentActivity {
+            working: chat.turn_state == TurnState::Running,
+            label: match chat.turn_state {
+                TurnState::Connecting => Some("Connecting…".into()),
+                TurnState::Running => Some("Working…".into()),
+                TurnState::WaitingApproval => Some("Waiting for approval".into()),
+                TurnState::WaitingQuestion => Some("Waiting for answer".into()),
+                TurnState::Idle => None,
+            },
+            detail: None,
+            mode: chat.mode.clone(),
+            model: Some(chat.current_model_label()),
+        });
+        (prompt, activity)
+    }
+
+    fn roots_for_profile(&self, profile_id: Option<&str>) -> tc_agent::sessions::Roots {
+        let home = dirs::home_dir().unwrap_or_default();
+        let data = crate::paths::data_dir();
+        let profiles = self.effective_profiles();
+        let prof = profile_id.and_then(|id| profiles.iter().find(|p| p.id == id));
+        crate::profiles::session_roots(prof, &home, data)
+    }
+}
+
+/// True for local-only built-in slash commands that do not start a new agent turn and can
+/// safely run immediately even while a turn is active (instead of being steered or queued).
+pub(crate) fn is_local_chat_command(text: &str) -> bool {
+    let cmd = text
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        cmd.as_str(),
+        "/usage"
+            | "/plan"
+            | "/status"
+            | "/copy"
+            | "/export"
+            | "/undo"
+            | "/rewind"
+            | "/model"
+            | "/effort"
+            | "/mode"
+            | "/help"
+    )
+}
+
+/// Snapshots the currently visible terminal viewport text (available in both debug and release
+/// builds) so `Terminal -> Chat` handoff can read live TUI footer settings (`model`/`effort`/`mode`).
+fn read_pane_screen(shared: &tc_term::core::TermShared) -> String {
+    use tc_term::alacritty_terminal::grid::Dimensions;
+    use tc_term::alacritty_terminal::index::{Column, Line};
+    let term = shared.term.lock();
+    (0..term.screen_lines() as i32)
+        .map(|l| {
+            let row = &term.grid()[Line(l)];
+            (0..term.columns())
+                .map(|c| row[Column(c)].c)
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Merges freshly hydrated transcript items into existing Chat items without losing rich
+/// live `TurnMetrics` (duration, tokens, cost) recorded earlier in Chat mode while surfacing
+/// every new turn completed in Terminal mode.
+pub(crate) fn merge_hydrated_items(existing: &[ChatItem], mut hydrated: Vec<ChatItem>) -> Vec<ChatItem> {
+    if hydrated.is_empty() {
+        return existing.to_vec();
+    }
+    if !existing.is_empty() {
+        let old_assistant_metrics: Vec<(&str, &TurnMetrics)> = existing
+            .iter()
+            .filter_map(|it| match it {
+                ChatItem::Assistant { text, metrics: Some(m), .. } => Some((text.trim(), m)),
+                _ => None,
+            })
+            .collect();
+        let mut cursor = 0usize;
+        for item in &mut hydrated {
+            if let ChatItem::Assistant { text, metrics, .. } = item
+                && metrics.as_ref().is_none_or(|m| m.duration_ms.is_none())
+            {
+                let t = text.trim();
+                if let Some(pos) = old_assistant_metrics[cursor..]
+                    .iter()
+                    .position(|(old_t, _)| *old_t == t || (!t.is_empty() && old_t.starts_with(t)))
+                {
+                    *metrics = Some(old_assistant_metrics[cursor + pos].1.clone());
+                    cursor += pos + 1;
+                }
+            }
+        }
+    }
+    for (ix, item) in hydrated.iter_mut().enumerate() {
+        let nid = ix as u64 + 1;
+        match item {
+            ChatItem::User { id, .. }
+            | ChatItem::Thinking { id, .. }
+            | ChatItem::ToolCall { id, .. }
+            | ChatItem::Assistant { id, .. }
+            | ChatItem::ResolvedTrace { id, .. }
+            | ChatItem::UsageCard { id, .. }
+            | ChatItem::SystemNote { id, .. } => *id = nid,
+        }
+    }
+    hydrated
+}
+
+#[cfg(test)]
+mod handoff_merge_tests {
+    use super::*;
+
+    #[test]
+    fn preserves_existing_turn_metrics_when_merging_new_terminal_turns() {
+        let existing = vec![
+            ChatItem::User { id: 1, text: "Reply ALPHA".into(), attachments: Vec::new() },
+            ChatItem::Assistant {
+                id: 2,
+                text: "ALPHA".into(),
+                done: true,
+                metrics: Some(TurnMetrics {
+                    duration_ms: Some(5100),
+                    total_tokens: 10_200,
+                    ..Default::default()
+                }),
+            },
+        ];
+        let hydrated = vec![
+            ChatItem::User { id: 10, text: "Reply ALPHA".into(), attachments: Vec::new() },
+            ChatItem::Assistant { id: 11, text: "ALPHA".into(), done: true, metrics: None },
+            ChatItem::User { id: 12, text: "Reply BETA".into(), attachments: Vec::new() },
+            ChatItem::Assistant { id: 13, text: "BETA".into(), done: true, metrics: None },
+        ];
+        let merged = merge_hydrated_items(&existing, hydrated);
+        assert_eq!(merged.len(), 4);
+        assert!(matches!(
+            &merged[1],
+            ChatItem::Assistant { text, metrics: Some(m), .. }
+                if text == "ALPHA" && m.duration_ms == Some(5100) && m.total_tokens == 10_200
+        ));
+        assert!(matches!(&merged[2], ChatItem::User { text, .. } if text == "Reply BETA"));
+        assert!(matches!(&merged[3], ChatItem::Assistant { text, metrics: None, .. } if text == "BETA"));
+        // Never wipe existing items if hydration returns empty
+        assert_eq!(merge_hydrated_items(&existing, Vec::new()).len(), 2);
+    }
+}

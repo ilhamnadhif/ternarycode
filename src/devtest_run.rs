@@ -223,6 +223,36 @@ impl App {
             "wait-queue" => {
                 Some(self.attention_queue().len().to_string() == arg.trim()).filter(|ok| *ok)
             }
+            "wait-chat-ready" => {
+                let ok = self
+                    .current_pane()
+                    .and_then(|id| self.chats.get(&id))
+                    .is_some_and(|c| {
+                        c.driver_ready
+                            && (c.session_id.is_some()
+                                || matches!(c.agent, AgentKind::Codex | AgentKind::Claude))
+                    });
+                Some(ok).filter(|ok| *ok)
+            }
+            "wait-chat-state" => {
+                let cur = self.current_pane().and_then(|id| self.chats.get(&id)).map(|c| match c.turn_state {
+                    tc_chat::TurnState::Connecting => "connecting",
+                    tc_chat::TurnState::Idle => "idle",
+                    tc_chat::TurnState::Running => "running",
+                    tc_chat::TurnState::WaitingApproval => "approval",
+                    tc_chat::TurnState::WaitingQuestion => "question",
+                });
+                let ok = cur.is_some_and(|s| arg.trim().split('|').any(|w| w == s));
+                Some(ok).filter(|ok| *ok)
+            }
+            "wait-chat-modal" => Some(self.chat_switch_modal_pane().is_some()).filter(|ok| *ok),
+            "wait-pane-mode" => {
+                let cur = self.current_pane().map(|id| match self.pane_mode(id) {
+                    tc_core::model::PaneMode::Chat => "chat",
+                    tc_core::model::PaneMode::Terminal => "terminal",
+                });
+                Some(cur == Some(arg.trim())).filter(|ok| *ok)
+            }
             // `wait-automation <name>|<status>`: wait until automation <name> has latest run in <status>
             // (`running`, `needs-review`, `clean`, `failed`, `stopped`).
             "wait-automation" => {
@@ -943,7 +973,8 @@ impl App {
             "wait-screen" | "wait-status" | "wait-agent" | "wait-queue" | "wait-automation" | "wait-run-tab-shell" | "wait-session-title" | "wait-automation-run" | "wait-file" | "wait-automation-live-pane" | "wait-relay" | "wait-editor" | "wait-conflict" | "wait-browser"
             | "wait-review" | "wait-snapshot" | "wait-tree" | "wait-git" | "wait-open" | "wait-tabs" | "wait-pages" | "wait-page" | "wait-page-count" | "wait-panel" | "wait-popups" | "wait-popup" | "wait-popup-title" | "wait-dialog" | "wait-download" | "wait-page-find" | "wait-inspector" | "wait-find" | "wait-caret"
             | "wait-active" | "wait-diag" | "wait-completion" | "wait-hover" | "wait-signature" | "wait-rename" | "wait-locations"
-            | "wait-lsp" | "wait-doc" | "wait-toast" | "wait-shown" | "wait-hidden" | "wait-project" | "wait-page-focus" | "wait-web" | "wait-store" | "wait-doomed" => {
+            | "wait-lsp" | "wait-doc" | "wait-toast" | "wait-shown" | "wait-hidden" | "wait-project" | "wait-page-focus" | "wait-web" | "wait-store" | "wait-doomed"
+            | "wait-chat-ready" | "wait-chat-state" | "wait-chat-modal" | "wait-pane-mode" => {
                 WAIT.with(|w| {
                     *w.borrow_mut() = Some(Wait {
                         step: step.clone(),
@@ -1745,6 +1776,403 @@ impl App {
                 eprintln!("DEVTEST EXPLORER-READS {arg}: {reads}");
             }
             "log" => eprintln!("DEVTEST LOG: {arg}"),
+            // `chat-demo SCENE`: seeds deterministic Chat UI states for visual + interactive QA.
+            "chat-demo" => {
+                let scene = arg.trim();
+                if let Some(pane_id) = self.current_pane() {
+                    match scene {
+                        "conversation" => {
+                            if let Some(p) = self.panes.get_mut(&pane_id) {
+                                p.mode = tc_core::model::PaneMode::Chat;
+                                p.last_agent = Some(AgentKind::Antigravity);
+                                p.tracker.agent = Some(AgentKind::Antigravity);
+                                p.agent_session = Some("4cf85e71-e0b8-42c1".into());
+                            }
+                            let mut chat = crate::chat::ChatSession::new(
+                                AgentKind::Antigravity,
+                                None,
+                                Some("4cf85e71-e0b8-42c1".into()),
+                            );
+                            chat.driver_ready = true;
+                            chat.last_error = Some("demo".into()); // prevent live CLI spawn during offline UI test
+                            chat.models = vec![
+                                tc_chat::ModelOption { id: "gemini-3-pro".into(), label: "Gemini 3 Pro".into(), tag: Some("Recommended".into()), efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()] },
+                                tc_chat::ModelOption { id: "claude-sonnet-4-6".into(), label: "Claude Sonnet 4.6".into(), tag: Some("Fast".into()), efforts: vec!["low".into(), "medium".into(), "high".into()] },
+                                tc_chat::ModelOption { id: "claude-opus-4-6".into(), label: "Claude Opus 4.6".into(), tag: Some("Deep".into()), efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()] },
+                                tc_chat::ModelOption { id: "gpt-oss-120b".into(), label: "GPT-OSS 120B".into(), tag: None, efforts: vec!["low".into(), "medium".into(), "high".into()] },
+                            ];
+                            chat.model = Some("gemini-3-pro".into());
+                            chat.efforts = vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()];
+                            chat.effort = Some("high".into());
+                            chat.push_user("halo".into());
+                            let id_a1 = chat.alloc_id();
+                            chat.items.push(tc_chat::ChatItem::Assistant {
+                                id: id_a1,
+                                text: "Halo! Ada yang bisa saya bantu hari ini?".into(),
+                                done: true,
+                                metrics: Some(tc_chat::TurnMetrics {
+                                    duration_ms: Some(1240),
+                                    total_tokens: 4120,
+                                    input_tokens: 3980,
+                                    output_tokens: 140,
+                                    cached_tokens: 2100,
+                                    thought_tokens: 0,
+                                    cost_usd: None,
+                                    model_label: Some("Gemini 3 Pro".into()),
+                                    effort: Some("high".into()),
+                                }),
+                            });
+                            chat.push_user("saya ingin membuat kalkulator di html dengan tampilan minimalis".into());
+                            let id_th = chat.alloc_id();
+                            chat.items.push(tc_chat::ChatItem::Thinking {
+                                id: id_th,
+                                text: "Merancang struktur HTML semantik, grid tombol responsif, dan evaluator ekspresi aman tanpa eval().".into(),
+                                duration_ms: Some(1400),
+                                done: true,
+                            });
+                            let id_tc = chat.alloc_id();
+                            chat.items.push(tc_chat::ChatItem::ToolCall {
+                                id: id_tc,
+                                call_id: "call_demo_1".into(),
+                                kind: tc_chat::ToolKind::Edit,
+                                title: "Edit".into(),
+                                target: "calculator.html".into(),
+                                input_preview: None,
+                                output: String::new(),
+                                diff: Some("@@ -1,4 +1,8 @@\n-<div class=\"calc\"></div>\n+<main class=\"calc\">\n+  <output id=\"display\">0</output>\n+  <section class=\"keys\" aria-label=\"Keypad\"></section>\n+</main>".into()),
+                                status: tc_chat::ToolStatus::Done,
+                                lines_added: 4,
+                                lines_removed: 1,
+                                duration_ms: Some(420),
+                            });
+                            chat.expanded_activities.insert(id_th);
+                            chat.expanded_tools.insert("call_demo_1".into());
+                            let id_a2 = chat.alloc_id();
+                            chat.items.push(tc_chat::ChatItem::Assistant {
+                                id: id_a2,
+                                text: "## Kalkulator Minimalis\n\nSaya sudah menyiapkan kerangka **calculator.html** dengan fitur:\n- Grid 4 kolom responsif dengan `tabular-nums`.\n- Dukungan keyboard penuh (`0-9`, `+ - * /`, `Enter`, `Esc`).\n\n```html\n<main class=\"calc\">\n  <output id=\"display\">0</output>\n</main>\n```".into(),
+                                done: true,
+                                metrics: Some(tc_chat::TurnMetrics {
+                                    duration_ms: Some(3860),
+                                    total_tokens: 18420,
+                                    input_tokens: 17100,
+                                    output_tokens: 980,
+                                    cached_tokens: 9400,
+                                    thought_tokens: 340,
+                                    cost_usd: Some(0.014),
+                                    model_label: Some("Gemini 3 Pro".into()),
+                                    effort: Some("high".into()),
+                                }),
+                            });
+                            chat.context_usage = tc_chat::ContextUsage {
+                                used_tokens: 18420,
+                                window_tokens: 258400,
+                                session_total_tokens: 22540,
+                                session_input_tokens: 21080,
+                                session_output_tokens: 1120,
+                                session_cached_tokens: 11500,
+                                session_cost_usd: Some(0.018),
+                            };
+                            chat.push_system(
+                                "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h9m7s.".into(),
+                                true,
+                            );
+                            chat.scroll_to_bottom = false;
+                            chat.focus_composer = true;
+                            self.chats.insert(pane_id, chat);
+                            ctx.request_repaint();
+                        }
+                        "approval" => {
+                            if let Some(p) = self.panes.get_mut(&pane_id) {
+                                p.tracker.status = Status::NeedsInput;
+                            }
+                            if let Some(chat) = self.chats.get_mut(&pane_id) {
+                                chat.pending_question = None;
+                                chat.turn_state = tc_chat::TurnState::WaitingApproval;
+                                chat.pending_approval = Some(tc_chat::PendingApproval {
+                                    request_id: "req_demo_1".into(),
+                                    title: "ls -la".into(),
+                                    detail: "ls -la".into(),
+                                    cwd: Some("~/Developments/RUST/ternarycode".into()),
+                                    raw_input: serde_json::Value::Null,
+                                    options: vec![
+                                        tc_chat::ApprovalOption { id: "allow".into(), label: "Allow".into(), decision: tc_chat::ApprovalDecision::AllowOnce },
+                                        tc_chat::ApprovalOption { id: "session".into(), label: "Always in session".into(), decision: tc_chat::ApprovalDecision::AllowSession },
+                                        tc_chat::ApprovalOption { id: "deny".into(), label: "Deny".into(), decision: tc_chat::ApprovalDecision::Deny },
+                                    ],
+                                });
+                            }
+                            ctx.request_repaint();
+                        }
+                        "question" => {
+                            if let Some(chat) = self.chats.get_mut(&pane_id) {
+                                chat.pending_approval = None;
+                                // Feed the EXACT real `agy acp` 3-question Markdown output through
+                                // `apply_event(TextDelta)` + `apply_event(TurnCompleted)` to prove
+                                // real end-to-end extraction + raw bullet stripping!
+                                let raw_agy_md = "\
+Jenis kalkulator apa yang ingin Anda buat?
+- [1] (Recommended) CLI (Command Line Interface / interaktif REPL)
+- [2] TUI (Terminal UI dengan tombol/layout)
+- [3] GUI (Desktop app)
+- [4] Web app (HTML/JS atau Rust WASM)
+Di mana kalkulator ini sebaiknya ditempatkan?
+- [1] (Recommended) Crate/proyek terpisah atau sub-binary baru di workspace ini
+- [2] Diintegrasikan sebagai fitur/modul di dalam ternarycode
+Fitur apa saja yang ingin disertakan?
+- [1] Operasi dasar (+, -, *, /, %)
+- [2] Parser ekspresi matematika lengkap (misal: \"2 + 3 * (4 - 1)\")
+- [3] Fungsi ilmiah (sin, cos, sqrt, pangkat, log)
+- [4] Riwayat perhitungan (history) & variabel";
+                                chat.apply_event(tc_chat::ChatEvent::TextDelta(raw_agy_md.into()));
+                                chat.apply_event(tc_chat::ChatEvent::TurnCompleted { error: None, usage: None });
+                            }
+                            ctx.request_repaint();
+                        }
+                        "switch-modal" => {
+                            if let Some(chat) = self.chats.get_mut(&pane_id) {
+                                chat.pending_approval = None;
+                                chat.pending_question = None;
+                                chat.turn_state = tc_chat::TurnState::Running;
+                                chat.handoff.confirm_target = Some(tc_core::model::PaneMode::Terminal);
+                            }
+                            ctx.request_repaint();
+                        }
+                        "plan-and-queue" => {
+                            if let Some(chat) = self.chats.get_mut(&pane_id) {
+                                chat.pending_approval = None;
+                                chat.pending_question = None;
+                                chat.turn_state = tc_chat::TurnState::Running;
+                                chat.apply_event(tc_chat::ChatEvent::PlanUpdated {
+                                    explanation: Some("Implementing Hybrid Chat upgrades".into()),
+                                    steps: vec![
+                                        tc_chat::PlanStep { label: "Wire live SDK skills across all 4 agents".into(), status: tc_chat::PlanStepStatus::Completed },
+                                        tc_chat::PlanStep { label: "Add live Plan checklist & prompt queueing".into(), status: tc_chat::PlanStepStatus::InProgress },
+                                        tc_chat::PlanStep { label: "Run full 4-agent E2E verification".into(), status: tc_chat::PlanStepStatus::Pending },
+                                    ],
+                                });
+                                chat.queued_prompts.push_back(crate::chat::QueuedPrompt {
+                                    text: "Please also verify dark & light theme spacing".into(),
+                                    attachments: Vec::new(),
+                                });
+                            }
+                            ctx.request_repaint();
+                        }
+                        "clear-overlays" => {
+                            if let Some(chat) = self.chats.get_mut(&pane_id) {
+                                chat.pending_approval = None;
+                                chat.pending_question = None;
+                                chat.handoff.clear();
+                                chat.active_popover = crate::chat::ChatPopover::None;
+                                chat.turn_state = tc_chat::TurnState::Idle;
+                            }
+                            ctx.request_repaint();
+                        }
+                        "theme-light" => {
+                            self.settings.theme = tc_core::model::ThemeMode::Light;
+                            self.settings.backdrop = tc_core::model::BackdropMode::Solid;
+                            crate::ui::style::sync_settings(ctx, &self.settings);
+                            ctx.request_repaint();
+                        }
+                        "theme-dark" => {
+                            self.settings.theme = tc_core::model::ThemeMode::Dark;
+                            self.settings.backdrop = tc_core::model::BackdropMode::Solid;
+                            crate::ui::style::sync_settings(ctx, &self.settings);
+                            ctx.request_repaint();
+                        }
+                        _ => self.devtest.check(false, &format!("unknown chat-demo scene {scene}")),
+                    }
+                }
+            }
+            "expect-chat-aligned" => {
+                let feed = devtest::rect_of("chat-feed-col");
+                let dock = devtest::rect_of("chat-dock");
+                let b0 = devtest::rect_of("chat-user-bubble-0");
+                let ok_align = matches!((feed, dock), (Some(f), Some(d)) if (f.left() - d.left()).abs() < 2.0 && (f.right() - d.right()).abs() < 2.0 && d.height() >= 98.0);
+                let ok_bubble = matches!((feed, b0), (Some(f), Some(b)) if b.width() < 110.0 && (b.right() - f.right()).abs() < 2.5);
+                eprintln!("DEVTEST LOG: feed={feed:?} dock={dock:?} bubble0={b0:?}");
+                self.devtest.check(ok_align, "expect-chat-aligned: feed matches dock & dock spacious");
+                self.devtest.check(ok_bubble, "expect-chat-aligned: short user bubble snug & right-aligned");
+            }
+            "expect-approval-unclipped" => {
+                let card = devtest::rect_of("chat-action-card");
+                let allow = devtest::rect_of("chat-btn-allow");
+                let deny = devtest::rect_of("chat-btn-deny");
+                let ok = matches!((card, allow, deny), (Some(c), Some(a), Some(d))
+                    if a.bottom() <= c.bottom() - 12.0 && d.bottom() <= c.bottom() - 12.0 && a.height() >= 30.0);
+                eprintln!("DEVTEST LOG: card={card:?} allow={allow:?} deny={deny:?}");
+                self.devtest.check(ok, "expect-approval-unclipped: Allow/Deny fully inside card with symmetrical bottom padding");
+            }
+            "expect-chat-composer" => {
+                let want = devtest::unescape(arg.trim());
+                let got = self.current_pane().and_then(|id| self.chats.get(&id)).map(|c| c.composer_text.clone()).unwrap_or_default();
+                self.devtest.check(got.trim() == want.trim(), &format!("expect-chat-composer got={got:?} want={want:?}"));
+            }
+            "expect-chat-commands-min" => {
+                let min_n: usize = arg.trim().parse().unwrap_or(1);
+                let got = self.current_pane().and_then(|id| self.chats.get(&id)).map_or(0, |c| c.commands.len());
+                self.devtest.check(got >= min_n, &format!("expect-chat-commands-min got={got} min={min_n}"));
+            }
+            "expect-chat-attachments" => {
+                let want: usize = arg.trim().parse().unwrap_or(1);
+                let got = self.current_pane().and_then(|id| self.chats.get(&id)).map_or(0, |c| c.attachments.len());
+                self.devtest.check(got == want, &format!("expect-chat-attachments got={got} want={want}"));
+            }
+            "expect-chat-queued" => {
+                let want: usize = arg.trim().parse().unwrap_or(1);
+                let got = self.current_pane().and_then(|id| self.chats.get(&id)).map_or(0, |c| c.queued_prompts.len());
+                self.devtest.check(got == want, &format!("expect-chat-queued got={got} want={want}"));
+            }
+            "expect-chat-contains" => {
+                let needle = devtest::unescape(arg.trim());
+                let found = self.current_pane().and_then(|id| self.chats.get(&id)).is_some_and(|c| {
+                    c.items.iter().any(|it| match it {
+                        tc_chat::ChatItem::User { text, .. }
+                        | tc_chat::ChatItem::Assistant { text, .. }
+                        | tc_chat::ChatItem::SystemNote { text, .. } => text.contains(&needle),
+                        _ => false,
+                    })
+                });
+                self.devtest.check(found, &format!("expect-chat-contains needle={needle:?}"));
+            }
+            "expect-chat-settings" => {
+                let got = self.current_pane().and_then(|id| self.chats.get(&id)).map(|c| {
+                    (
+                        c.model.clone().unwrap_or_default(),
+                        c.effort.clone().unwrap_or_default(),
+                        c.mode.clone().unwrap_or_default(),
+                    )
+                });
+                let mut ok = got.is_some();
+                if let Some((ref gm, ref ge, ref gmd)) = got {
+                    for pair in arg.split_whitespace() {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            let matched = match k {
+                                "model" => gm.eq_ignore_ascii_case(v),
+                                "effort" => ge.eq_ignore_ascii_case(v),
+                                "mode" => gmd.eq_ignore_ascii_case(v),
+                                _ => true,
+                            };
+                            if !matched {
+                                ok = false;
+                            }
+                        }
+                    }
+                }
+                self.devtest.check(
+                    ok,
+                    &format!("expect-chat-settings want={arg:?} got={got:?}"),
+                );
+            }
+            // Live real-CLI chat orchestration helpers
+            "chat-launch" => {
+                let agent = match arg.trim() {
+                    "claude" => AgentKind::Claude,
+                    "codex" => AgentKind::Codex,
+                    "opencode" => AgentKind::OpenCode,
+                    "gemini" => AgentKind::Gemini,
+                    _ => AgentKind::Antigravity,
+                };
+                if let Some(pane_id) = self.current_pane() {
+                    if let Some(p) = self.panes.get_mut(&pane_id) {
+                        p.last_agent = Some(agent);
+                        p.agent_session = None;
+                        p.session_title = None;
+                        p.mode = tc_core::model::PaneMode::Chat;
+                        let proj = p.project;
+                        if let Some(pr) = self.project_mut(proj) {
+                            pr.last_pane_mode = Some(tc_core::model::PaneMode::Chat);
+                        }
+                    }
+                    self.chats.insert(pane_id, crate::chat::ChatSession::new(agent, None, None));
+                    self.ensure_chat_driver(pane_id);
+                    ctx.request_repaint();
+                }
+            }
+            "chat-set-model" => {
+                if let Some(pane_id) = self.current_pane() {
+                    self.actions.push(Action::ChatSelectModel { pane: pane_id, model: arg.trim().to_string() });
+                }
+            }
+            "chat-set-effort" => {
+                if let Some(pane_id) = self.current_pane() {
+                    self.actions.push(Action::ChatSelectEffort { pane: pane_id, effort: arg.trim().to_string() });
+                }
+            }
+            "chat-set-mode" => {
+                if let Some(pane_id) = self.current_pane() {
+                    self.actions.push(Action::ChatSelectMode { pane: pane_id, mode: arg.trim().to_string() });
+                }
+            }
+            "chat-send" => {
+                if let Some(pane_id) = self.current_pane() {
+                    self.actions.push(Action::ChatSend { pane: pane_id, text: devtest::unescape(arg.trim()) });
+                }
+            }
+            "chat-wait-and-switch" => {
+                if let Some(pane_id) = self.current_pane() {
+                    self.actions.push(Action::ConfirmWaitAndSwitch(pane_id));
+                }
+            }
+            "chat-interrupt-and-switch" => {
+                if let Some(pane_id) = self.current_pane() {
+                    self.actions.push(Action::ConfirmInterruptAndSwitch(pane_id));
+                }
+            }
+            "dump-chat" => {
+                if let Some(pane_id) = self.current_pane()
+                    && let Some(c) = self.chats.get(&pane_id)
+                {
+                    let pane_title = self.panes.get(&pane_id).and_then(|p| p.session_title.clone());
+                    let last_metrics = c.items.iter().rev().find_map(|it| match it {
+                        tc_chat::ChatItem::Assistant { metrics: Some(m), .. } => Some(m),
+                        _ => None,
+                    });
+                    eprintln!(
+                        "DEVTEST CHAT-DUMP: agent={:?} ready={} sid={:?} title={:?} model={:?} ({} models) effort={:?} mode={:?} state={:?} items={} ctx={}/{} sess_tok={} last_metrics={:?} approval={} question={} err={:?}",
+                        c.agent,
+                        c.driver_ready,
+                        c.session_id,
+                        pane_title,
+                        c.model,
+                        c.models.len(),
+                        c.effort,
+                        c.mode,
+                        c.turn_state,
+                        c.items.len(),
+                        c.context_usage.used_tokens,
+                        c.context_usage.window_tokens,
+                        c.context_usage.session_total_tokens,
+                        last_metrics,
+                        c.pending_approval.as_ref().map(|a| format!("{}:{}", a.title, a.detail)).unwrap_or_default(),
+                        c.pending_question.as_ref().map(|q| format!("{} qs ({:?})", q.questions.len(), q.submit_mode)).unwrap_or_default(),
+                        c.last_error,
+                    );
+                }
+            }
+            "expect-live-usage" => {
+                let ok = self.current_pane().and_then(|id| self.chats.get(&id)).is_some_and(|c| {
+                    let has_ctx = c.context_usage.used_tokens > 0 && c.context_usage.window_tokens > 0;
+                    let has_metrics = c.items.iter().any(|it| {
+                        matches!(it, tc_chat::ChatItem::Assistant { metrics: Some(m), .. }
+                            if m.duration_ms.is_some() && m.total_tokens > 0)
+                    });
+                    has_ctx && has_metrics && devtest::rect_of("chat-context-ring").is_some() && devtest::rect_of("chat-turn-footer").is_some()
+                });
+                self.devtest.check(ok, "expect-live-usage: live SDK context ring + turn duration + token metrics rendered");
+            }
+            "expect-usage-card" => {
+                let ok = self.current_pane().and_then(|id| self.chats.get(&id)).is_some_and(|c| {
+                    c.items.iter().any(|it| {
+                        matches!(it, tc_chat::ChatItem::UsageCard { loading: false, error: None, groups, .. } if !groups.is_empty())
+                    })
+                }) && devtest::rect_of("chat-usage-card").is_some();
+                let agy_sidebar_ok = self.profiles_rt.values().any(|rt| {
+                    !rt.usage.quota_groups.is_empty() && rt.usage.window_5h.used_percent.is_some()
+                });
+                self.devtest.check(ok, "expect-usage-card: native /usage card loaded real quota groups");
+                self.devtest.check(agy_sidebar_ok, "expect-usage-card: sidebar/profile runtime synced real agy server quota");
+            }
             // `restart-in-place`: restarts as this same build the way an update does (the
             // programs in the panes keep running); the steps after it run in the new run.
             #[cfg(unix)]

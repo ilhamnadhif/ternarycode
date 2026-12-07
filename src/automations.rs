@@ -2870,14 +2870,14 @@ impl App {
                 auto_failover = true;
                 let mut healthy: Vec<AgentProfile> = all_profiles
                     .iter()
-                    .filter(|p| p.enabled && p.agent == auto.agent && self.profiles_rt.get(&p.id).is_none_or(|rt| rt.is_healthy(now_inst)))
+                    .filter(|p| p.enabled && p.agent == auto.agent && self.profiles_rt.get(&p.id).is_none_or(|rt| rt.is_ready(p, now_inst)))
                     .cloned()
                     .collect();
                 healthy.sort_by_key(|p| p.fallback_order);
                 let mut cross: Vec<AgentProfile> = if self.settings.failover.cross_provider {
                     all_profiles
                         .iter()
-                        .filter(|p| p.enabled && p.agent != auto.agent && self.profiles_rt.get(&p.id).is_none_or(|rt| rt.is_healthy(now_inst)))
+                        .filter(|p| p.enabled && p.agent != auto.agent && self.profiles_rt.get(&p.id).is_none_or(|rt| rt.is_ready(p, now_inst)))
                         .cloned()
                         .collect()
                 } else {
@@ -3969,6 +3969,8 @@ impl App {
                 let rt = self.profiles_rt.entry(limited_profile.clone()).or_default();
                 rt.state = profiles::ProfileState::RateLimited;
                 rt.reset_at = Some(now + cooldown);
+                rt.rate_limited_at_unix = Some(profiles::now_unix_secs());
+                rt.reset_reason = Some("Usage limit hit during automation".into());
                 if let Some(a) = self.automations.iter_mut().find(|x| x.id == auto_id)
                     && let Some(r) = a.runs.iter_mut().find(|r| r.id == run_id)
                 {

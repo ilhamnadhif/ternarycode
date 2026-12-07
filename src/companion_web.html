@@ -513,6 +513,7 @@ const STATUS_MAP = {
 const ACCOUNT_MAP = {
   idle: ["done", "Ready"],
   running: ["running", "In use"],
+  not_signed_in: ["needs_input", "Not signed in"],
   rate_limited: ["rate_limited", "Limited"],
   cooldown: ["cooldown", "Cooldown"],
   error: ["failed", "Error"],
@@ -1076,8 +1077,9 @@ function currentPane() {
   return panes.find((p) => p.id === selectedPaneId) || panes[0] || null;
 }
 function healthyProfilesFor(pane) {
+  const cross = !state || state.cross_provider !== false;
   return ((state && state.profiles) || [])
-    .filter((p) => p.enabled && p.signed_in !== false && p.state !== "rate_limited" && p.state !== "cooldown" && p.state !== "error" && p.id !== pane.profile)
+    .filter((p) => p.enabled && p.signed_in !== false && p.state !== "rate_limited" && p.state !== "cooldown" && p.state !== "error" && p.id !== pane.profile && (cross || !pane.provider || p.provider === pane.provider))
     .sort((a, b) => ((pane.provider && a.provider === pane.provider) ? 0 : 1) - ((pane.provider && b.provider === pane.provider) ? 0 : 1));
 }
 function projectTargetForPane(pane) {
@@ -1630,12 +1632,14 @@ function renderAccountsScreen() {
   const panes = (state && state.panes) || [];
   const profiles = (state && state.profiles) || [];
   const runningCount = panes.filter((p) => p.status === "running").length;
-  const healthyCount = profiles.filter((p) => p.enabled && p.state !== "rate_limited" && p.state !== "cooldown" && p.state !== "error").length;
+  const enabledCount = profiles.filter((p) => p.enabled).length;
+  const healthyCount = profiles.filter((p) => p.enabled && p.signed_in !== false && p.state !== "rate_limited" && p.state !== "cooldown" && p.state !== "error").length;
   const tok5h = profiles.reduce((s, p) => s + ((p.window_5h && p.window_5h.tokens) || 0), 0);
   const isAuto = (state && state.failover_mode) === "auto";
 
   const cards = profiles.length ? profiles.map((p, idx) => {
-    const acc = ACCOUNT_MAP[p.enabled ? p.state : "disabled"] || ["idle", String(p.state || "").replace("_", " ")];
+    const effState = !p.enabled ? "disabled" : (p.state === "idle" && p.signed_in === false ? "not_signed_in" : p.state);
+    const acc = ACCOUNT_MAP[effState] || ["idle", String(p.state || "").replace("_", " ")];
     const hint = p.account_hint ? `${p.provider} · ${p.account_hint}` : p.provider;
     return `<div class="card acct-card" style="margin-bottom:10px${p.enabled ? "" : ";opacity:.55"}">
       <div class="acct-top">
@@ -1646,7 +1650,7 @@ function renderAccountsScreen() {
             <span class="acct-id">${esc(p.id)}</span>
             ${p.plan_type ? `<span class="tag">${esc(p.plan_type.toUpperCase())}</span>` : ""}
           </div>
-          <div class="acct-hint">${esc(hint)}${p.signed_in === false ? ` · <span class="c-input">Not signed in</span>` : ""}</div>
+          <div class="acct-hint">${esc(hint)}${p.signed_in === false && effState !== "not_signed_in" ? ` · <span class="c-input">Not signed in</span>` : ""}</div>
         </div>
         ${statusPill(acc[0], acc[1])}
       </div>
@@ -1662,7 +1666,7 @@ function renderAccountsScreen() {
     <div class="scroll-body">
       <div class="card stats-strip" style="margin-bottom:12px">
         <div class="stat-cell"><div class="stat-lbl">Running</div><div class="stat-val">${runningCount}</div></div>
-        <div class="stat-cell"><div class="stat-lbl">Healthy</div><div class="stat-val" style="color:var(--done)">${healthyCount}/${profiles.length}</div></div>
+        <div class="stat-cell"><div class="stat-lbl">Healthy</div><div class="stat-val" style="color:var(--done)">${healthyCount}/${enabledCount}</div></div>
         <div class="stat-cell"><div class="stat-lbl">5h tokens</div><div class="stat-val">${fmtTokens(tok5h)}</div></div>
       </div>
       <div class="card" style="margin-bottom:14px">

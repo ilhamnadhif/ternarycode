@@ -2601,8 +2601,13 @@ pub(super) fn paint_hunk_header(ui: &Ui, r: Rect, header: &str, p: &style::Palet
     let g = painter.layout_no_wrap(ranges.to_string(), style::mono(style::DATA), p.text_faint);
     let gw = g.size().x;
     painter.galley(pos2(r.left() + 12.0, r.center().y - g.size().y / 2.0), g, p.text_faint);
-    if !context.is_empty() {
-        painter.text(pos2(r.left() + 12.0 + gw + 10.0, r.center().y), Align2::LEFT_CENTER, context, style::mono(style::DATA), p.text_muted);
+    let ctx_right = nav.map_or(r.right() - 8.0, |(right, _)| right - 42.0);
+    let ctx_x = r.left() + 12.0 + gw + 10.0;
+    if !context.is_empty() && ctx_right > ctx_x + 20.0 {
+        let mut cj = egui::text::LayoutJob::simple_singleline(context.to_string(), style::mono(style::DATA), p.text_muted);
+        cj.wrap = egui::text::TextWrapping::truncate_at_width(ctx_right - ctx_x);
+        let cg = painter.layout_job(cj);
+        painter.galley(pos2(ctx_x, r.center().y - cg.size().y / 2.0), cg, p.text_muted);
     }
     let (right, hi) = nav?;
     let mut step = None;
@@ -2610,6 +2615,7 @@ pub(super) fn paint_hunk_header(ui: &Ui, r: Rect, header: &str, p: &style::Palet
         let b = Rect::from_center_size(pos2(right - 8.0 - k as f32 * 18.0, r.center().y), vec2(16.0, 18.0));
         let resp = ui.interact(b, egui::Id::new(("review-hunk-nav", hi, k)), Sense::click());
         if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             ui.painter().rect_filled(b, CornerRadius::same(4), p.hover);
         }
         ui.painter().text(b.center(), Align2::CENTER_CENTER, icon, style::icon_font(12.0), if resp.hovered() { p.text } else { p.text_faint });

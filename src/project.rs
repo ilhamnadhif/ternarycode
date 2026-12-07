@@ -68,6 +68,8 @@ pub struct Project {
     pub stage_split: bool,
     /// Horizontal split ratio (left terminal fraction) when `stage_split` is active.
     pub stage_split_ratio: f32,
+    /// Last view mode (`Terminal` vs `Chat`) chosen for agent tabs in this project.
+    pub last_pane_mode: Option<tc_core::model::PaneMode>,
 }
 
 /// Which slim contextual navigator is open in the far-right panel (Browser uses `Panel::open`).
@@ -499,6 +501,7 @@ impl Project {
             stage_tools: Vec::new(),
             stage_split: false,
             stage_split_ratio: STAGE_SPLIT_DEFAULT,
+            last_pane_mode: saved.last_pane_mode,
             panel: saved.browser_panel.as_ref().map_or_else(Panel::default, |b| Panel {
                 open: b.open,
                 width: b.width,
@@ -617,6 +620,7 @@ impl Project {
             sessions_expanded: Some(self.sessions_expanded),
             active_profile: self.active_profile.clone(),
             web_profile: self.web_profile.clone(),
+            last_pane_mode: self.last_pane_mode,
             browser_panel: (!self.panel.pages.is_empty() || self.panel.width > 0.0).then_some(tc_core::model::PanelSave {
                 open: self.panel.open && !self.panel.pages.is_empty(),
                 width: self.panel.width,
@@ -1105,6 +1109,7 @@ mod tests {
             sessions_expanded: None,
             active_profile: None,
             web_profile: None,
+            last_pane_mode: None,
             browser_panel: None,
         };
         let mut proj = Project::from_save(&save);

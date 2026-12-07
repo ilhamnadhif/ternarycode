@@ -323,7 +323,7 @@ fn busy_list(ui: &mut Ui, items: &[Busy]) {
         .inner_margin(Margin::same(4))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::ScrollArea::vertical().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("dlg-busy-list").max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for b in items {
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
@@ -367,7 +367,7 @@ fn project_list(ui: &mut Ui, rows: &[(String, String)]) {
     let p = style::pal(ui);
     egui::Frame::NONE.fill(p.inset).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(4)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        egui::ScrollArea::vertical().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("dlg-project-list").max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for (name, note) in rows {
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
@@ -1081,8 +1081,16 @@ impl App {
                 self.actions.push(Action::Integrations);
             }
             match &dialog {
-                Dialog::MergeWorktree { id, .. } => ctx.data_mut(|d| d.remove::<(usize, u32, u32)>(egui::Id::new(("merge-stat", *id)))),
-                Dialog::RemoveWorktree(id, _) => ctx.data_mut(|d| d.remove::<Vec<(String, String)>>(egui::Id::new(("remove-commits", *id)))),
+                Dialog::MergeWorktree { id, .. } => ctx.data_mut(|d| {
+                    d.remove::<(String, std::sync::Arc<parking_lot::Mutex<Option<(usize, u32, u32)>>>)>(
+                        egui::Id::new(("merge-stat", *id)),
+                    )
+                }),
+                Dialog::RemoveWorktree(id, _) => ctx.data_mut(|d| {
+                    d.remove::<(String, std::sync::Arc<parking_lot::Mutex<Option<Vec<(String, String)>>>>)>(
+                        egui::Id::new(("remove-commits", *id)),
+                    )
+                }),
                 _ => {}
             }
         }
@@ -1249,7 +1257,7 @@ fn install_preview(ui: &mut Ui, path: &std::path::Path, before: Option<&str>, di
         .corner_radius(CornerRadius::same(8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("dlg-hooks-diff").max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let font = style::mono(style::MONO);
                 let rw = ui.available_width();
@@ -1550,7 +1558,7 @@ impl App {
                                 kit::paint_kbd_text(painter, pos2(right - kw, cy), &key, &p);
                                 right -= kw + 12.0;
                             }
-                            if no_hooks.get(i).copied().unwrap_or(false) {
+                            if preset.agent == Some(AgentKind::Custom) && no_hooks.get(i).copied().unwrap_or(false) {
                                 let g = painter.layout_no_wrap(t("no hooks").to_string(), FontId::proportional(style::SMALL), p.warn);
                                 right -= g.size().x;
                                 painter.galley(pos2(right, cy - g.size().y / 2.0), g, p.warn);
@@ -1766,13 +1774,17 @@ impl App {
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             let name = chosen.as_ref().map(|x| x.name.clone()).unwrap_or_default();
-                            let (status, text, note_text) = if hooked {
+                            let (status, text, note_text) = if kind != AgentKind::Custom {
+                                (
+                                    Some(tc_core::status::Status::Done),
+                                    t("Chat UI · Native").to_string(),
+                                    tf("Status, approvals, and usage come directly from {}.", &[&name]),
+                                )
+                            } else if hooked {
                                 let label = tf("Hooks · {}", &[hooks.trim_start_matches("hooks · ")]);
                                 (Some(tc_core::status::Status::Done), label, tf("Needs input, Done and Failed come from {} itself.", &[&name]))
-                            } else if kind == AgentKind::Custom {
-                                (None, t("Custom").to_string(), t("The status comes from the terminal.").to_string())
                             } else {
-                                (Some(tc_core::status::Status::Unknown), t("No hooks · shows “Active”").to_string(), t("Settings → Agents connects it.").to_string())
+                                (None, t("Custom").to_string(), t("The status comes from the terminal.").to_string())
                             };
                             match status {
                                 Some(s) => {

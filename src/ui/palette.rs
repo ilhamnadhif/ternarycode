@@ -442,7 +442,10 @@ impl App {
                 let mut it = Item::new(Lead::Agent(preset.agent), preset.name.clone(), Action::RunPreset(preset.id.clone()));
                 it.detail = preset.command.clone();
                 it.mono_detail = true;
-                it.right = Right::Word(self.hooks_note(preset.agent.unwrap_or(AgentKind::Custom)));
+                it.right = Right::Word(match preset.agent {
+                    Some(a) if a != AgentKind::Custom => t("Chat UI").to_string(),
+                    other => self.hooks_note(other.unwrap_or(AgentKind::Custom)),
+                });
                 it.group = tf("Run agent in {}", &[&project]);
                 items.push(it);
             }
@@ -532,9 +535,7 @@ impl App {
             add(icons::MAGNIFYING_GLASS, t("Find in All Panes…"), Action::FindAll);
             add(icons::FILE, t("Open File…"), Action::QuickOpen);
             add(icons::CODE, t("Show/Hide Code"), Action::ToggleEditor);
-            add(icons::ROWS, t("Show/Hide Terminal Panel"), Action::ToggleDrawer);
-            add(icons::ROWS, t("Dock Panel Bottom"), Action::SetDrawerDock(tc_core::model::DrawerDock::Bottom));
-            add(icons::COLUMNS, t("Dock Panel Right"), Action::SetDrawerDock(tc_core::model::DrawerDock::Right));
+            add(icons::ROWS, t("Show/Hide Panel"), Action::ToggleDrawer);
             add(icons::USER, t("Accounts & Usage…"), Action::OpenProfiles);
             add(icons::DEVICE_MOBILE, t("Phone…"), Action::OpenPhonePairing);
             add(icons::SIDEBAR_SIMPLE, t("Show/Hide Files"), Action::ToggleFiles);
@@ -685,6 +686,7 @@ impl App {
         // The lines: Mono Small, 14 apart, under the header.
         let lines: Vec<String> = match (file, pane) {
             (Some(f), _) => file_head(f).as_ref().clone(),
+            (None, Some(x)) if x.mode == tc_core::model::PaneMode::Chat => self.chat_preview_lines(x.id, 12),
             (None, Some(x)) => tc_term::core::tail_text(&x.shared, 12),
             _ => Vec::new(),
         };
@@ -1176,6 +1178,9 @@ impl App {
                             ui.add_space(ROW_GAP);
                             let rect = Rect::from_min_size(pos2(full.left() + LIST_PAD, full.top()), vec2(row_w, ROW_H));
                             let resp = ui.interact(rect, egui::Id::new(("pal-row", i)), Sense::click());
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
                             if ui.is_rect_visible(rect) && resp.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
                                 pal.selected = i;
                             }

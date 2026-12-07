@@ -246,6 +246,8 @@ pub type DiffStat = (usize, u32, u32);
 pub struct Pane {
     pub id: PaneId,
     pub project: ProjectId,
+    /// Whether this pane displays its native PTY terminal or the structured hybrid Chat UI.
+    pub mode: tc_core::model::PaneMode,
     pub shared: SharedTerm,
     pub feeder: Arc<Mutex<Feeder>>,
     pub session: Option<Session>,
@@ -266,6 +268,8 @@ pub struct Pane {
     pub preset: Option<String>,
     /// Typed into the shell once it waits at its prompt (`type_pending`).
     pending_command: Option<String>,
+    /// Earliest instant `pending_command` may be typed (e.g. waiting for a headless Chat driver to exit).
+    pending_command_at: Option<Instant>,
     /// Monotonic counter incremented on every shell `CommandFinished` mark (OSC 133;D).
     pub cmd_done_seq: u64,
     /// Snapshot of `cmd_done_seq` at the instant `type_pending` wrote the command to the PTY.
@@ -418,6 +422,7 @@ impl Pane {
         let mut pane = Self {
             id,
             project,
+            mode: tc_core::model::PaneMode::Terminal,
             shared,
             feeder,
             session: None,
@@ -430,6 +435,7 @@ impl Pane {
             cwd,
             preset: None,
             pending_command: None,
+            pending_command_at: None,
             cmd_done_seq: 0,
             typed_cmd_seq: 0,
             last_cmd_exit: None,
@@ -513,8 +519,9 @@ impl Pane {
     }
 
     /// No shell has been started in this pane yet (restored, not shown since).
+    /// Pure Chat panes drive a structured agent session directly and are never dormant shells.
     pub fn dormant(&self) -> bool {
-        self.session.is_none() && self.exit.is_none()
+        self.mode != tc_core::model::PaneMode::Chat && self.session.is_none() && self.exit.is_none()
     }
 
     /// Starts (or restarts) the shell in this pane's terminal. Nothing while one runs: a second
@@ -897,12 +904,22 @@ impl Pane {
     /// environment variables in the exact same tab.
     pub fn drop_shell_for_respawn(&mut self) {
         self.closing = true;
+        // Advance generation BEFORE hanging up so late `Exited(SIGHUP)` / trailing output events
+        // from the torn-down PTY are discarded and can never poison `self.exit` or `dormant()`.
+        self.generation += 1;
         if let Some(old) = self.session.take() {
             old.pty.hang_up(Duration::from_millis(1500));
         }
         self.exit = None;
         self.adopted = false;
         self.resume = None;
+        self.pending_command = None;
+        self.pending_command_at = None;
+    }
+
+    /// Resets the terminal screen & scrollback cleanly so stale TUI frames never flash on handoff.
+    pub fn clear_screen(&mut self) {
+        tc_term::core::reset_screen(&self.shared);
     }
 
     /// Keys typed or text pasted by the user.
@@ -915,6 +932,11 @@ impl Pane {
 
     pub fn alive(&self) -> bool {
         self.session.is_some() && self.exit.is_none()
+    }
+
+    /// True if this pane has a live runtime: either an active PTY shell or a Pure Chat session.
+    pub fn is_live(&self) -> bool {
+        self.alive() || self.mode == tc_core::model::PaneMode::Chat
     }
 
     /// A local server named in the output: listed (once per port) and probed at once.
@@ -970,10 +992,18 @@ impl Pane {
     /// Types `command` and Enter into the shell, as the user would, once it waits at its prompt
     /// (`type_pending`).
     pub fn type_command(&mut self, command: String) {
+        self.type_command_after(command, Duration::ZERO);
+    }
+
+    /// Like [`Self::type_command`], waiting at least `delay` before typing so a previous headless
+    /// driver sharing the same session files/DB can finish flushing and releasing locks.
+    pub fn type_command_after(&mut self, command: String, delay: Duration) {
         // A command typed in for the user (an agent, a resume, a merge) is the pane in use.
         self.typed = true;
+        let now = Instant::now();
         self.pending_command = Some(command);
-        self.type_pending(Instant::now());
+        self.pending_command_at = (!delay.is_zero()).then(|| now + delay);
+        self.type_pending(now);
     }
 
     pub fn has_pending_command(&self) -> bool {
@@ -982,6 +1012,7 @@ impl Pane {
 
     pub fn clear_pending_command(&mut self) {
         self.pending_command = None;
+        self.pending_command_at = None;
     }
 
     /// Types the command waiting to be typed once the shell is ready for it, and says when to
@@ -993,6 +1024,11 @@ impl Pane {
     /// its prompt (its startup files undo it) gets it after a long quiet.
     pub fn type_pending(&mut self, now: Instant) -> Option<Instant> {
         self.pending_command.as_ref()?;
+        if let Some(earliest) = self.pending_command_at
+            && now < earliest
+        {
+            return Some(earliest);
+        }
         if !self.got_output || self.session.is_none() {
             return None;
         }
@@ -1004,6 +1040,7 @@ impl Pane {
             return Some(if in_program { now + Duration::from_millis(200) } else { due });
         }
         let command = self.pending_command.take()?;
+        self.pending_command_at = None;
         self.typed_cmd_seq = self.cmd_done_seq;
         self.write(format!("{command}\r").into_bytes());
         self.schedule_fg_check(now + Duration::from_millis(500));
@@ -2239,5 +2276,18 @@ mod place_tests {
         assert_eq!(pane.shared.term.lock().columns(), 75);
         assert_eq!(pane.shared.term.lock().screen_lines(), 28);
         assert_eq!(pane.pty_grid, Some(GridSize { cols: 75, rows: 28 }));
+    }
+
+    #[test]
+    fn drop_shell_for_respawn_advances_generation_so_late_sighup_cannot_poison_pane() {
+        let mut pane = test_pane(80, 24);
+        let gen_before = pane.generation;
+        pane.exit = Some(ExitInfo::Signal(1));
+        pane.pending_command = Some("agy --conversation abc".into());
+        pane.drop_shell_for_respawn();
+        assert_eq!(pane.generation, gen_before + 1);
+        assert!(pane.dormant());
+        assert!(pane.exit.is_none());
+        assert!(!pane.has_pending_command());
     }
 }

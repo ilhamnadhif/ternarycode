@@ -118,7 +118,13 @@ fn meter_hover_tip(
         if let Some(ts) = fetched_at_unix {
             let age = now_unix.saturating_sub(ts).max(0) as u64;
             let age_label = if age < 60 { format!("{age}s") } else { short_countdown(age) };
-            parts.push(tf("Server quota synced {} ago · run /usage in Claude to refresh", &[&age_label]));
+            parts.push(tf("Server quota synced {} ago · click Refresh to update", &[&age_label]));
+        }
+    } else if agent == AgentKind::Antigravity && m.pct.is_some() {
+        if let Some(ts) = fetched_at_unix {
+            let age = now_unix.saturating_sub(ts).max(0) as u64;
+            let age_label = if age < 60 { format!("{age}s") } else { short_countdown(age) };
+            parts.push(tf("Synced {} ago via agy usage", &[&age_label]));
         }
     } else if m.pct.is_none() {
         parts.push(t("Live local usage from logs (server quota % not exposed by CLI)").to_string());
@@ -159,7 +165,8 @@ impl App {
         let now = Instant::now();
         let now_unix = profiles::now_unix_secs();
         let profiles = self.effective_profiles();
-        let cur_agent_pane = self.current_pane().filter(|pid| self.panes.get(pid).is_some_and(|x| x.alive() && x.tracker.agent.is_some_and(profiles::supports_profile)));
+        let cur_agent_pane = self.current_pane().filter(|pid| self.panes.get(pid).is_some_and(|x| x.is_live() && x.tracker.agent.is_some_and(profiles::supports_profile)));
+        let cur_pane_agent = cur_agent_pane.and_then(|pid| self.panes.get(&pid)?.tracker.agent);
         let cur_pane_profile = cur_agent_pane.and_then(|pid| {
             let pane = self.panes.get(&pid)?;
             let agent = pane.tracker.agent?;
@@ -197,6 +204,7 @@ impl App {
                                 }
                                 let rf = kit::icon_button_ex(ui, icons::ARROWS_CLOCKWISE, t("Refresh usage"), false, 24.0);
                                 if rf.clicked() {
+                                    crate::ade::invalidate_agy_quota_cache();
                                     self.usage_scan_at = None;
                                 }
                             });
@@ -223,17 +231,33 @@ impl App {
                                             ui.set_width(ui.available_width());
                                             ui.spacing_mut().item_spacing.y = 7.0;
 
-                                            // Row 1: Agent logo, account id, plan pill … Switch + consistent state pill.
+                                            // Row 1: Agent logo, account id, plan pill … Switch/Sign in + consistent state pill.
                                             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
                                             let cy = r.center().y;
-                                            let pw = profile_pill_width(ui.painter(), rt.state, prof.enabled, &p);
-                                            let pill = paint_profile_pill(ui.painter(), pos2(r.right() - pw, cy), rt.state, prof.enabled, &p, dark);
+                                            let eff_state = rt.effective_state(now);
+                                            let exhausted = rt.is_quota_exhausted(prof, now_unix);
+                                            let pw = profile_pill_width(ui.painter(), eff_state, prof.enabled, auth, exhausted, &p);
+                                            let pill = paint_profile_pill(ui.painter(), pos2(r.right() - pw, cy), eff_state, prof.enabled, auth, exhausted, &p, dark);
                                             let mut right_limit = pill.left() - 6.0;
-                                            if let Some(pane_id) = cur_agent_pane
+                                            if auth == AuthStatus::NotSignedIn {
+                                                let bw = kit::button_width(ui, None, t("Sign in"), None, true);
+                                                let br = Rect::from_min_size(pos2(pill.left() - 6.0 - bw, cy - 11.0), vec2(bw, 22.0));
+                                                right_limit = br.left() - 6.0;
+                                                let b = ui
+                                                    .scope_builder(egui::UiBuilder::new().max_rect(br), |ui| {
+                                                        kit::button_ex(ui, kit::Kind::Ghost, None, t("Sign in"), true)
+                                                    })
+                                                    .inner;
+                                                if b.on_hover_text(tf("Sign in to {}", &[&prof.id])).clicked() {
+                                                    self.actions.push(Action::LoginProfile(prof.id.clone()));
+                                                    self.monitor_popover = false;
+                                                }
+                                            } else if let Some(pane_id) = cur_agent_pane
                                                 && prof.enabled
                                                 && cur_pane_profile.as_deref() != Some(prof.id.as_str())
-                                                && auth != AuthStatus::NotSignedIn
-                                                && rt.is_healthy(now)
+                                                && (self.settings.failover.cross_provider
+                                                    || cur_pane_agent.is_none_or(|a| prof.agent == a))
+                                                && rt.is_ready(prof, now)
                                             {
                                                 let bw = kit::button_width(ui, Some(icons::ARROWS_CLOCKWISE), t("Switch"), None, true);
                                                 let br = Rect::from_min_size(pos2(pill.left() - 6.0 - bw, cy - 11.0), vec2(bw, 22.0));
@@ -257,16 +281,70 @@ impl App {
                                             lp.galley(pos2(lx, cy - 7.0), ig, idc);
                                             lx += iw + 7.0;
                                             if let Some(plan) = rt.effective_plan() {
-                                                lx = paint_plan_badge(&lp, pos2(lx, cy), plan, 16.0, &p).right() + 7.0;
-                                            }
-                                            if auth == AuthStatus::NotSignedIn {
-                                                let g = galley(ui, t("Not signed in"), FontId::proportional(style::SMALL), p.warn, None, 16.0);
-                                                lp.galley(pos2(lx, cy - 8.0), g, p.warn);
+                                                let _ = paint_plan_badge(&lp, pos2(lx, cy), plan, 16.0, &p);
                                             }
 
-                                            // Row 2..N: Aligned usage windows with rich real-time tooltips on hover.
-                                            if meters.is_empty() {
-                                                let g = galley(ui, t("No usage reported yet"), style::mono(style::DATA), p.text_ghost, None, 14.0);
+                                            // Row 2..N: Native per-model quota groups (Antigravity `agy usage`) OR standard aligned meters.
+                                            if !rt.usage.quota_groups.is_empty() {
+                                                for (g_ix, grp) in rt.usage.quota_groups.iter().enumerate() {
+                                                    if g_ix > 0 {
+                                                        ui.add_space(2.0);
+                                                    }
+                                                    let gl = galley(ui, &grp.name, style::medium(style::LABEL), p.text_muted, None, 14.0);
+                                                    let (gr, gresp) = ui.allocate_exact_size(vec2(ui.available_width(), 14.0), Sense::hover());
+                                                    ui.painter().galley(gr.min, gl, p.text_muted);
+                                                    if let Some(desc) = &grp.description {
+                                                        gresp.on_hover_text(desc);
+                                                    }
+                                                    for b in &grp.buckets {
+                                                        let expired = b.resets_at_unix.is_some_and(|ts| ts <= now_unix);
+                                                        let used_pct = if expired {
+                                                            0.0
+                                                        } else {
+                                                            ((1.0 - b.remaining_fraction) * 100.0).clamp(0.0, 100.0)
+                                                        };
+                                                        let rem_pct = if expired {
+                                                            100
+                                                        } else {
+                                                            (b.remaining_fraction * 100.0).round() as u32
+                                                        };
+                                                        let lbl = match b.window.as_str() {
+                                                            "5h" => "5h".to_string(),
+                                                            "weekly" => "Wk".to_string(),
+                                                            other => other.to_string(),
+                                                        };
+                                                        let reset = (!expired)
+                                                            .then_some(b.resets_at_unix)
+                                                            .flatten()
+                                                            .and_then(|ts| {
+                                                                let rem = ts.saturating_sub(now_unix);
+                                                                (rem > 0).then(|| short_countdown(rem as u64))
+                                                            });
+                                                        let bm = Meter {
+                                                            label: lbl,
+                                                            pct: Some(used_pct),
+                                                            tokens: None,
+                                                            turns: 0,
+                                                            reset,
+                                                        };
+                                                        let (mr, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 15.0), Sense::hover());
+                                                        let painter = ui.painter().with_clip_rect(mr.expand(2.0).intersect(ui.clip_rect()));
+                                                        paint_popover_meter(&painter, mr, &bm, &p);
+                                                        let mut tip = format!("{}: {} · {rem_pct}% remaining", grp.name, b.name);
+                                                        if let Some(bd) = &b.description {
+                                                            tip.push('\n');
+                                                            tip.push_str(bd);
+                                                        }
+                                                        resp.on_hover_text(tip);
+                                                    }
+                                                }
+                                            } else if meters.is_empty() {
+                                                let msg = if auth == AuthStatus::NotSignedIn {
+                                                    t("Sign in to use this account")
+                                                } else {
+                                                    t("No usage reported yet")
+                                                };
+                                                let g = galley(ui, msg, style::mono(style::DATA), p.text_ghost, None, 14.0);
                                                 let (mr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 14.0), Sense::hover());
                                                 ui.painter().galley(pos2(mr.left(), mr.top()), g, p.text_ghost);
                                             } else {

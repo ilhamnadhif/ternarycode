@@ -129,6 +129,7 @@ impl App {
         self.monitor_popover_ui(&ctx);
         self.palette_ui(&ctx);
         self.dialogs(&ctx);
+        self.chat_switch_modal_ui(&ctx);
         self.automation_editor_modal(&ctx);
         self.updates(&ctx);
         self.toast_ui(&ctx);
@@ -142,7 +143,12 @@ impl App {
             && self.active.and_then(|id| self.project(id)).is_some_and(|p| {
                 p.stage_view != crate::project::StageView::Terminal && !p.stage_split
             });
+        let focused_chat = self
+            .current_pane()
+            .is_some_and(|id| self.pane_mode(id) == tc_core::model::PaneMode::Chat);
         !stage_blocks_term
+            && !focused_chat
+            && self.chat_switch_modal_pane().is_none()
             && self.dialog.is_none()
             && self.automation_draft.is_none()
             && self.palette.is_none()

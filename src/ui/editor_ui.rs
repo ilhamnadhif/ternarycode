@@ -901,8 +901,10 @@ impl App {
                 let (head, _) = ui.allocate_exact_size(vec2(area.width(), 24.0), Sense::hover());
                 ui.painter().hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1.0, p.border));
                 ui.painter().vline(head.left() + half, head.y_range(), Stroke::new(1.0, p.border));
-                ui.painter().text(pos2(head.left() + 10.0, head.center().y), Align2::LEFT_CENTER, disk_label, egui::FontId::proportional(style::SMALL), p.text_faint);
-                ui.painter().text(pos2(head.left() + half + 10.0, head.center().y), Align2::LEFT_CENTER, t("Yours — not saved"), egui::FontId::proportional(style::SMALL), p.text_faint);
+                let left_clip = Rect::from_min_max(head.min, pos2(head.left() + half - 4.0, head.bottom())).intersect(ui.clip_rect());
+                let right_clip = Rect::from_min_max(pos2(head.left() + half + 4.0, head.top()), head.max).intersect(ui.clip_rect());
+                ui.painter().with_clip_rect(left_clip).text(pos2(head.left() + 10.0, head.center().y), Align2::LEFT_CENTER, disk_label, egui::FontId::proportional(style::SMALL), p.text_faint);
+                ui.painter().with_clip_rect(right_clip).text(pos2(head.left() + half + 10.0, head.center().y), Align2::LEFT_CENTER, t("Yours — not saved"), egui::FontId::proportional(style::SMALL), p.text_faint);
                 for (left, right) in &rows {
                     let (row, _) = ui.allocate_exact_size(vec2(area.width(), 19.0), Sense::hover());
                     if !ui.is_rect_visible(row) {

@@ -73,14 +73,60 @@ pub struct ProfileRuntime {
 }
 
 impl ProfileRuntime {
+    /// Effective runtime state at `now`: automatically treats an expired `RateLimited` or
+    /// `Cooldown` (`reset_at <= now`) as `Idle` so badges, counts, and meters never lag behind
+    /// `is_healthy(now)`.
+    pub fn effective_state(&self, now: Instant) -> ProfileState {
+        match self.state {
+            ProfileState::RateLimited | ProfileState::Cooldown
+                if self.reset_at.is_some_and(|t| now >= t) =>
+            {
+                ProfileState::Idle
+            }
+            other => other,
+        }
+    }
+
+    /// True if server-reported quota for this profile is currently 100% depleted (and its reset
+    /// timestamp has not already passed). For multi-group providers (e.g. Antigravity), only
+    /// reports exhausted when every model group is depleted.
+    pub fn is_quota_exhausted(&self, _prof: &AgentProfile, now_unix: i64) -> bool {
+        if !self.usage.quota_groups.is_empty() {
+            let mut any_group = false;
+            for grp in &self.usage.quota_groups {
+                if grp.buckets.is_empty() {
+                    continue;
+                }
+                any_group = true;
+                let group_depleted = grp.buckets.iter().any(|b| {
+                    let expired = b.resets_at_unix.is_some_and(|ts| ts <= now_unix);
+                    !expired && b.remaining_fraction <= 0.001
+                });
+                if !group_depleted {
+                    return false;
+                }
+            }
+            return any_group;
+        }
+        let w5_expired = self.usage.window_5h.resets_at_unix.is_some_and(|ts| ts <= now_unix);
+        if !w5_expired && self.usage.window_5h.used_percent.is_some_and(|u| u >= 99.5) {
+            return true;
+        }
+        let wk_expired = self.usage.window_weekly.resets_at_unix.is_some_and(|ts| ts <= now_unix);
+        !wk_expired && self.usage.window_weekly.used_percent.is_some_and(|u| u >= 99.5)
+    }
+
     /// Percentage of the 5-hour rolling window already USED (`0.0..=100.0`).
     /// Prefers server-reported quota (e.g. Codex `rate_limits.primary`), else computes from
     /// `limit_5h_tokens` (or legacy `daily_token_budget`).
     pub fn quota_5h_used_pct(&self, prof: &AgentProfile) -> Option<f32> {
-        if self.state == ProfileState::RateLimited {
+        if self.effective_state(Instant::now()) == ProfileState::RateLimited {
             return Some(100.0);
         }
         if let Some(used) = self.usage.window_5h.used_percent {
+            if self.usage.window_5h.resets_at_unix.is_some_and(|ts| ts <= now_unix_secs()) {
+                return Some(0.0);
+            }
             return Some(used.clamp(0.0, 100.0));
         }
         let budget = prof.limit_5h_tokens.or(prof.daily_token_budget).filter(|&b| b > 0)?;
@@ -93,6 +139,9 @@ impl ProfileRuntime {
     /// `limit_weekly_tokens`.
     pub fn quota_weekly_used_pct(&self, prof: &AgentProfile) -> Option<f32> {
         if let Some(used) = self.usage.window_weekly.used_percent {
+            if self.usage.window_weekly.resets_at_unix.is_some_and(|ts| ts <= now_unix_secs()) {
+                return Some(0.0);
+            }
             return Some(used.clamp(0.0, 100.0));
         }
         let budget = prof.limit_weekly_tokens.filter(|&b| b > 0)?;
@@ -176,10 +225,14 @@ impl ProfileRuntime {
 
     /// Remaining quota percentage if a budget or server quota is known (or `Some(0.0)` while rate-limited).
     pub fn quota_remaining_pct(&self, prof: &AgentProfile) -> Option<f32> {
-        if self.state == ProfileState::RateLimited {
+        if self.effective_state(Instant::now()) == ProfileState::RateLimited {
             return Some(0.0);
         }
-        if let Some(used) = self.quota_5h_used_pct(prof).or_else(|| self.quota_weekly_used_pct(prof)) {
+        let used = match (self.quota_5h_used_pct(prof), self.quota_weekly_used_pct(prof)) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(used) = used {
             return Some((100.0 - used).clamp(0.0, 100.0));
         }
         let budget = prof.daily_token_budget.filter(|&b| b > 0)?;
@@ -196,13 +249,18 @@ impl ProfileRuntime {
     }
 
     pub fn is_healthy(&self, now: Instant) -> bool {
-        match self.state {
-            ProfileState::RateLimited | ProfileState::Cooldown => {
-                self.reset_at.is_some_and(|t| now >= t)
-            }
-            ProfileState::Error => false,
+        match self.effective_state(now) {
+            ProfileState::RateLimited | ProfileState::Cooldown | ProfileState::Error => false,
             ProfileState::Idle | ProfileState::Running => true,
         }
+    }
+
+    /// Whether this profile is healthy, signed in (not [`AuthStatus::NotSignedIn`]), and has
+    /// remaining server quota (not 100% exhausted).
+    pub fn is_ready(&self, prof: &AgentProfile, now: Instant) -> bool {
+        self.is_healthy(now)
+            && self.auth_status(prof) != AuthStatus::NotSignedIn
+            && !self.is_quota_exhausted(prof, now_unix_secs())
     }
 }
 
@@ -1014,7 +1072,7 @@ pub fn pick_failover_profile<'a>(
     let mut ordered: Vec<&AgentProfile> = profiles
         .iter()
         .filter(|p| p.enabled && p.id != current_id)
-        .filter(|p| runtime.get(&p.id).is_none_or(|rt| rt.is_healthy(now)))
+        .filter(|p| runtime.get(&p.id).is_none_or(|rt| rt.is_ready(p, now)))
         .collect();
     ordered.sort_by_key(|p| (p.fallback_order, p.id.as_str()));
     // Same provider first.
@@ -1124,7 +1182,7 @@ pub fn test_profile_connection(
     } else if tc_agent::sessions::is_signed_in(profile.agent, &dir).is_none() && has_files {
         Ok(format!("`{program}` ready · system keyring configured"))
     } else {
-        Ok(format!("`{program}` found · sign in via Auth Login"))
+        Err(format!("`{program}` found, but this account is not signed in — click Sign in"))
     }
 }
 
@@ -1289,5 +1347,89 @@ Enter to confirm · Esc to cancel";
         // Cross-provider disabled: returns None.
         let strict = FailoverSettings { cross_provider: false, ..Default::default() };
         assert!(pick_failover_profile(&profiles, &rt, "claude1", AgentKind::Claude, &strict, now).is_none());
+    }
+
+    #[test]
+    fn failover_and_readiness_skip_not_signed_in_profiles() {
+        let now = Instant::now();
+        let claude2 = AgentProfile {
+            id: "claude2".into(),
+            agent: AgentKind::Claude,
+            fallback_order: 2,
+            enabled: true,
+            ..Default::default()
+        };
+        let mut claude2_rt = ProfileRuntime::default();
+        claude2_rt.usage.signed_in = Some(false);
+        assert_eq!(claude2_rt.auth_status(&claude2), AuthStatus::NotSignedIn);
+        assert!(claude2_rt.is_healthy(now));
+        assert!(!claude2_rt.is_ready(&claude2, now));
+
+        // API-key profiles are ready even if no OAuth file exists.
+        let mut with_key = claude2.clone();
+        with_key.api_key = Some("sk-ant-test".into());
+        assert!(claude2_rt.is_ready(&with_key, now));
+
+        let profiles = vec![
+            AgentProfile { id: "claude1".into(), agent: AgentKind::Claude, fallback_order: 1, enabled: true, ..Default::default() },
+            claude2,
+            AgentProfile { id: "chatgpt1".into(), agent: AgentKind::Codex, fallback_order: 3, enabled: true, ..Default::default() },
+        ];
+        let mut rt = std::collections::HashMap::new();
+        rt.insert(
+            "claude1".into(),
+            ProfileRuntime {
+                state: ProfileState::RateLimited,
+                reset_at: Some(now + Duration::from_secs(600)),
+                ..Default::default()
+            },
+        );
+        rt.insert("claude2".into(), claude2_rt);
+
+        // Same-provider failover must NOT pick unsigned-in claude2.
+        let strict = FailoverSettings { cross_provider: false, ..Default::default() };
+        assert!(pick_failover_profile(&profiles, &rt, "claude1", AgentKind::Claude, &strict, now).is_none());
+
+        // Cross-provider failover skips unsigned-in claude2 and picks ready chatgpt1.
+        let cross = FailoverSettings { cross_provider: true, ..Default::default() };
+        let pick = pick_failover_profile(&profiles, &rt, "claude1", AgentKind::Claude, &cross, now).unwrap();
+        assert_eq!(pick.id, "chatgpt1");
+    }
+
+    #[test]
+    fn quota_exhaustion_and_expired_cooldown_behavior() {
+        let now = Instant::now();
+        let future = now_unix_secs() + 3600;
+        let past = now_unix_secs() - 60;
+        let prof = AgentProfile {
+            id: "chatgpt1".into(),
+            agent: AgentKind::Codex,
+            enabled: true,
+            ..Default::default()
+        };
+
+        // 100% weekly quota with 10% 5h quota -> exhausted & 0% remaining.
+        let mut rt = ProfileRuntime::default();
+        rt.usage.window_5h.used_percent = Some(10.0);
+        rt.usage.window_5h.resets_at_unix = Some(future);
+        rt.usage.window_weekly.used_percent = Some(100.0);
+        rt.usage.window_weekly.resets_at_unix = Some(future);
+        assert!(rt.is_quota_exhausted(&prof, now_unix_secs()));
+        assert!(!rt.is_ready(&prof, now));
+        assert_eq!(rt.quota_remaining_pct(&prof), Some(0.0));
+
+        // Once the weekly reset timestamp passes, it is no longer exhausted.
+        rt.usage.window_weekly.resets_at_unix = Some(past);
+        assert!(!rt.is_quota_exhausted(&prof, now_unix_secs()));
+        assert!(rt.is_ready(&prof, now));
+
+        // Expired RateLimited cooldown immediately resolves to Idle.
+        let expired = ProfileRuntime {
+            state: ProfileState::RateLimited,
+            reset_at: Some(now - Duration::from_secs(1)),
+            ..Default::default()
+        };
+        assert_eq!(expired.effective_state(now), ProfileState::Idle);
+        assert!(expired.is_ready(&prof, now));
     }
 }

@@ -933,7 +933,7 @@ fn tree_menu(ui: &mut Ui, entry: &Entry, root: &Path, out: &mut Vec<Action>) {
         item_keys(ui, Some(icons::PLUS), t("New File…"), None, Action::NewFileIn(dir.clone()), false);
         item_keys(ui, Some(icons::FOLDER_PLUS), t("New Folder…"), None, Action::NewFolderIn(dir.clone()), false);
     }
-    item_keys(ui, Some(icons::TERMINAL), t("Insert Path in Terminal"), None, Action::InsertPath(entry.path.clone()), false);
+    item_keys(ui, Some(icons::TERMINAL), t("Insert Path in Active Pane"), None, Action::InsertPath(entry.path.clone()), false);
     kit::menu_sep(ui);
     item_keys(ui, Some(icons::COPY), t("Copy"), kit::keys(&Action::Copy), Action::CopyFiles(vec![entry.path.clone()]), false);
     let has_clip_files = crate::platform::has_clipboard_files_cached();
@@ -973,7 +973,7 @@ fn multi_tree_menu(ui: &mut Ui, paths: &[PathBuf], root: &Path, out: &mut Vec<Ac
             ui.close();
         }
     }
-    let insert_label = tf("Insert {} Paths in Terminal", &[&n.to_string()]);
+    let insert_label = tf("Insert {} Paths in Active Pane", &[&n.to_string()]);
     if kit::menu_item(ui, Some(icons::TERMINAL), &insert_label, None, false).clicked() {
         for p in paths {
             out.push(Action::InsertPath(p.clone()));

@@ -335,6 +335,9 @@ pub struct ProjectSave {
     /// Global one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_profile: Option<String>,
+    /// Last view mode chosen for agent tabs in this project (`terminal` or `chat`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pane_mode: Option<PaneMode>,
 }
 
 /// What a project's commit button does (its ▾ menu), and whether its pull requests start as
@@ -449,6 +452,42 @@ pub struct PaneSave {
     /// Active multi-account profile id bound to this pane (e.g. `claude1`, `chatgpt2`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// Presentation mode for an agent pane (`terminal` PTY vs structured `chat` UI).
+    #[serde(default, skip_serializing_if = "PaneMode::is_terminal")]
+    pub mode: PaneMode,
+    /// Lightweight metadata for a hybrid Chat pane (transcript lives in CLI session files on disk).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<ChatPaneSave>,
+}
+
+/// Whether an agent pane currently presents its native PTY terminal or structured Chat UI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneMode {
+    #[default]
+    Terminal,
+    Chat,
+}
+
+impl PaneMode {
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, PaneMode::Terminal)
+    }
+}
+
+/// Minimal persisted state for a hybrid Chat pane so workspace saves stay tiny and fast.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatPaneSave {
+    pub agent: Option<AgentKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

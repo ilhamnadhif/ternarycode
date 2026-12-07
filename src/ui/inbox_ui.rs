@@ -446,20 +446,29 @@ impl App {
                                 .inner_margin(egui::Margin::symmetric(12, 8));
                             let rr = row_frame.show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    kit::dot(ui, col, 3.5);
-                                    ui.label(RichText::new(&alert.name).font(style::semibold(style::BODY)).color(p.text));
-                                    ui.label(RichText::new(&alert.project).font(style::mono(style::DATA)).color(p.text_faint));
-                                    if alert.files_changed > 0 {
-                                        let diff = format!("{}f +{} -{}", alert.files_changed, alert.additions, alert.deletions);
-                                        let pw = kit::pill_width(ui.painter(), None, &diff);
-                                        let (pr, _) = ui.allocate_exact_size(vec2(pw, 18.0), Sense::hover());
-                                        kit::paint_pill(ui.painter(), pr.left_center(), None, &diff, p.ok, style::tint(p.ok, dark));
-                                    }
-                                    ui.label(RichText::new(&alert.summary).font(egui::FontId::proportional(style::SMALL)).color(p.text_muted));
-
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                egui::Sides::new().shrink_left().show(
+                                    ui,
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        kit::dot(ui, col, 3.5);
+                                        ui.label(RichText::new(&alert.name).font(style::semibold(style::BODY)).color(p.text));
+                                        ui.label(RichText::new(&alert.project).font(style::mono(style::DATA)).color(p.text_faint));
+                                        if alert.files_changed > 0 {
+                                            let diff = format!("{}f +{} -{}", alert.files_changed, alert.additions, alert.deletions);
+                                            let pw = kit::pill_width(ui.painter(), None, &diff);
+                                            let (pr, _) = ui.allocate_exact_size(vec2(pw, 18.0), Sense::hover());
+                                            kit::paint_pill(ui.painter(), pr.left_center(), None, &diff, p.ok, style::tint(p.ok, dark));
+                                        }
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&alert.summary)
+                                                    .font(egui::FontId::proportional(style::SMALL))
+                                                    .color(p.text_muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                    |ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         let seen_b = kit::button_ex(ui, kit::Kind::Ghost, Some(icons::CHECK), t("Mark seen"), true);
                                         #[cfg(debug_assertions)]
@@ -481,8 +490,8 @@ impl App {
                                         if open_b.clicked() {
                                             open_auto = Some((alert.auto_id.clone(), alert.run_id.clone()));
                                         }
-                                    });
-                                });
+                                    },
+                                );
                             });
                             #[cfg(debug_assertions)]
                             crate::devtest::record(format!("inbox-auto-row:{ix}"), rr.response.rect);
@@ -624,7 +633,8 @@ impl App {
         let agent = pane.tracker.agent.or(pane.last_agent);
         let who = agent.map_or_else(|| pane.label(), |a| a.label().to_string());
         let task = pane.task.clone().or(tab_title).unwrap_or_else(|| pane.label());
-        let alive = pane.alive();
+        let alive = pane.is_live();
+        let is_chat = pane.mode == tc_core::model::PaneMode::Chat;
         let says = says(pane, item, &who, stats, &task);
 
         let inner = Rect::from_min_max(area.min + vec2(24.0, 20.0), area.max - vec2(24.0, 20.0));
@@ -728,7 +738,11 @@ impl App {
                     button(ui, kit::Kind::Secondary, None, t("Reject"), "esc", Do::Reject, "inbox-reject");
                     button(ui, kit::Kind::Ghost, Some(icons::ARROW_SQUARE_OUT), t("Open pane"), "O", Do::Open, "inbox-open");
                 } else {
-                    let label = if item.kind == InboxKind::Ask { t("Answer in terminal") } else { t("Open pane") };
+                    let label = if item.kind == InboxKind::Ask {
+                        if is_chat { t("Answer in chat") } else { t("Answer in terminal") }
+                    } else {
+                        t("Open pane")
+                    };
                     button(ui, kit::Kind::Primary, Some(icons::ARROW_SQUARE_OUT), label, "↵", Do::Open, "inbox-open");
                     if item.kind == InboxKind::Done {
                         button(ui, kit::Kind::Secondary, Some(icons::GIT_DIFF), t("Review"), "R", Do::Review, &format!("att-review:{}", item.pane));
@@ -771,7 +785,26 @@ impl App {
         // On the inset sheet's colour, not the terminal's own background.
         let scheme = tc_term::scheme::Scheme { background: p.inset, ..base.scheme.clone() };
         let term_style = widget::TermStyle { font_size: size, cell: widget::cell_size(ui.ctx(), size), scheme: &scheme, ..base };
-        if let Some(pane) = self.panes.get_mut(&item.pane) {
+        if is_chat {
+            let rect = tail.shrink2(vec2(10.0, 8.0));
+            let max_lines = (rect.height() / 16.0).floor().max(1.0) as usize;
+            let lines = self.chat_preview_lines(item.pane, max_lines);
+            let tp = ui.painter_at(rect.intersect(ui.clip_rect()));
+            for (i, line) in lines.iter().enumerate() {
+                let col = if line.starts_with("› ") {
+                    p.text
+                } else if line.starts_with("? ") || line.starts_with("! ") {
+                    p.warn
+                } else {
+                    p.text_muted
+                };
+                let mut job = egui::text::LayoutJob::simple_singleline(line.clone(), style::mono(style::DATA), col);
+                job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width().max(40.0));
+                let g = tp.layout_job(job);
+                tp.galley(pos2(rect.left(), rect.top() + i as f32 * 16.0), g, col);
+            }
+            self.shown_now.insert(item.pane, crate::pane::Shown::Preview);
+        } else if let Some(pane) = self.panes.get_mut(&item.pane) {
             let rect = tail.shrink2(vec2(4.0, 1.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                 ui.set_clip_rect(rect.intersect(ui.clip_rect()));
@@ -830,13 +863,41 @@ impl App {
         match what {
             // As the pane's own notice does: Enter, or Esc, in its terminal.
             Do::Approve => {
-                if let Some(pane) = self.panes.get_mut(&item.pane) {
+                if self.pane_mode(item.pane) == tc_core::model::PaneMode::Chat {
+                    if let Some(app) = self.chats.get(&item.pane).and_then(|c| c.pending_approval.clone()) {
+                        let opt_id = app
+                            .options
+                            .iter()
+                            .find(|o| o.decision == tc_chat::ApprovalDecision::AllowOnce)
+                            .map(|o| o.id.clone());
+                        self.actions.push(Action::ChatResolveApproval {
+                            pane: item.pane,
+                            request_id: app.request_id,
+                            decision: tc_chat::ApprovalDecision::AllowOnce,
+                            option_id: opt_id,
+                        });
+                    }
+                } else if let Some(pane) = self.panes.get_mut(&item.pane) {
                     pane.entered(Instant::now());
                     pane.input(b"\r".to_vec());
                 }
             }
             Do::Reject => {
-                if let Some(pane) = self.panes.get_mut(&item.pane) {
+                if self.pane_mode(item.pane) == tc_core::model::PaneMode::Chat {
+                    if let Some(app) = self.chats.get(&item.pane).and_then(|c| c.pending_approval.clone()) {
+                        let opt_id = app
+                            .options
+                            .iter()
+                            .find(|o| o.decision == tc_chat::ApprovalDecision::Deny)
+                            .map(|o| o.id.clone());
+                        self.actions.push(Action::ChatResolveApproval {
+                            pane: item.pane,
+                            request_id: app.request_id,
+                            decision: tc_chat::ApprovalDecision::Deny,
+                            option_id: opt_id,
+                        });
+                    }
+                } else if let Some(pane) = self.panes.get_mut(&item.pane) {
                     pane.input(vec![0x1b]);
                 }
                 self.actions.push(Action::MarkSeen(item.pane));

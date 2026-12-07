@@ -1315,9 +1315,12 @@ fn draw_runs_tab(
                             };
                             let rg = rp.layout_no_wrap(right_txt, style::mono(11.0), p.text_faint);
                             let r_left = rr.right() - 10.0 - rg.size().x;
-                            rp.galley(pos2(r_left, rr.center().y - rg.size().y / 2.0), rg, p.text_faint);
-
-                            let sum_room = (r_left - 10.0 - x).max(20.0);
+                            let sum_room = if r_left > x + 28.0 {
+                                rp.galley(pos2(r_left, rr.center().y - rg.size().y / 2.0), rg, p.text_faint);
+                                (r_left - 10.0 - x).max(20.0)
+                            } else {
+                                (rr.right() - 10.0 - x).max(20.0)
+                            };
                             let mut sj = egui::text::LayoutJob::simple_singleline(
                                 run.summary_title.clone(),
                                 FontId::proportional(style::SMALL),
@@ -2423,7 +2426,9 @@ impl App {
         crate::devtest::record("auto-modal", modal_rect);
         let _ = modal_rect;
 
-        if modal.should_close() || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+        if modal.should_close()
+            || (!egui::Popup::is_any_open(ctx) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)))
+        {
             cancel = true;
         }
 
@@ -2508,14 +2513,11 @@ fn paint_metrics_strip(ui: &mut Ui, width: f32, cells: &[(&str, &str, &str); 4],
         if i > 0 {
             painter.vline(cell.left(), rect.y_range().shrink(10.0), Stroke::new(1.0, p.border));
         }
-        let max_w = (cell.width() - 24.0).max(40.0);
-        painter.text(
-            pos2(cell.left() + 14.0, cell.top() + 12.0),
-            Align2::LEFT_TOP,
-            *label,
-            style::semibold(10.0),
-            p.text_faint,
-        );
+        let max_w = (cell.width() - 24.0).max(24.0);
+        let mut lj = egui::text::LayoutJob::simple_singleline((*label).to_string(), style::semibold(10.0), p.text_faint);
+        lj.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
+        let lg = painter.layout_job(lj);
+        painter.galley(pos2(cell.left() + 14.0, cell.top() + 12.0), lg, p.text_faint);
         let mut vj = egui::text::LayoutJob::simple_singleline((*val).to_string(), style::semibold(style::HEADING), p.text);
         vj.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
         let vg = painter.layout_job(vj);

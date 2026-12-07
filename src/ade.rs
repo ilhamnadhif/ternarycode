@@ -7,7 +7,27 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
+
+static AGY_QUOTA_CACHE: OnceLock<Mutex<Option<(Instant, tc_agent::sessions::AgyQuotaSnapshot)>>> =
+    OnceLock::new();
+
+/// Stores a fresh `agy usage --json` snapshot so background scans immediately reuse it.
+pub(crate) fn update_agy_quota_cache(snap: tc_agent::sessions::AgyQuotaSnapshot) {
+    let lock = AGY_QUOTA_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        *g = Some((Instant::now(), snap));
+    }
+}
+
+/// Clears the `agy usage` TTL cache so the next scan fetches live quota immediately.
+pub(crate) fn invalidate_agy_quota_cache() {
+    let lock = AGY_QUOTA_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        *g = None;
+    }
+}
 
 use eframe::egui;
 use tc_agent::integrate;
@@ -278,12 +298,12 @@ impl App {
         if let Some(pid) = project
             && let Some(pref) = self.project(pid).and_then(|p| p.active_profile.as_deref())
             && let Some(prof) = all.iter().find(|p| p.id == pref && p.agent == agent && p.enabled)
-            && self.profiles_rt.get(&prof.id).is_none_or(|rt| rt.is_healthy(now))
+            && self.profiles_rt.get(&prof.id).is_none_or(|rt| rt.is_ready(prof, now))
         {
             return Some(prof.clone());
         }
         all.iter()
-            .find(|p| p.agent == agent && p.enabled && self.profiles_rt.get(&p.id).is_none_or(|rt| rt.is_healthy(now)))
+            .find(|p| p.agent == agent && p.enabled && self.profiles_rt.get(&p.id).is_none_or(|rt| rt.is_ready(p, now)))
             .or_else(|| all.iter().find(|p| p.agent == agent && p.enabled))
             .cloned()
     }
@@ -411,7 +431,7 @@ impl App {
         // 1. Recompute active panes per profile & expire finished rate-limit cooldowns across ALL entries.
         let mut active_by_profile: BTreeMap<String, Vec<(PaneId, ProjectId, Status)>> = BTreeMap::new();
         for pane in self.panes.values() {
-            if !pane.alive() {
+            if !pane.is_live() {
                 continue;
             }
             let Some(agent) = pane.tracker.agent.filter(|a| profiles::supports_profile(*a)) else {
@@ -619,7 +639,7 @@ impl App {
         // relaxing to 60s while completely idle (plus instant event-driven refresh on turn finish
         // and popover open, backed by per-file mtime caching for sub-millisecond incremental scans).
         let any_agent_busy = self.panes.values().any(|p| {
-            p.alive()
+            p.is_live()
                 && p.tracker.agent.is_some()
                 && matches!(p.tracker.status, Status::Running | Status::NeedsInput)
         });
@@ -644,20 +664,83 @@ impl App {
             let data = paths::data_dir().to_path_buf();
             let tx = self.app_tx.clone();
             let ctx = ctx.clone();
-            let scan_list: Vec<(String, AgentKind, std::path::PathBuf)> = profiles
+            let presets = self.settings.presets();
+            let agy_program = presets
                 .iter()
-                .map(|p| (p.id.clone(), p.agent, profiles::resolved_config_dir(p, &home, &data)))
+                .find(|pr| pr.agent == Some(AgentKind::Antigravity))
+                .and_then(|pr| tc_chat::split_command_line(&pr.command))
+                .map(|(prog, _)| prog)
+                .unwrap_or_else(|| "agy".to_string());
+            let base_env: Vec<(String, String)> = self.base_env.clone();
+            struct UsageScanTarget {
+                id: String,
+                agent: AgentKind,
+                root: std::path::PathBuf,
+                env: Vec<(String, String)>,
+                unset: Vec<String>,
+            }
+            let scan_list: Vec<UsageScanTarget> = profiles
+                .iter()
+                .map(|p| {
+                    let mut penv = base_env.clone();
+                    let mut punset: Vec<String> = Vec::new();
+                    if p.agent == AgentKind::Antigravity {
+                        let extra = profiles::profile_env(p, &home, &data);
+                        for k in profiles::profile_unset_env(p) {
+                            if !extra.contains_key(k) {
+                                penv.retain(|(ek, _)| ek != k);
+                                punset.push(k.to_string());
+                            }
+                        }
+                        for (k, v) in extra {
+                            penv.retain(|(ek, _)| ek != &k);
+                            penv.push((k, v));
+                        }
+                    }
+                    UsageScanTarget {
+                        id: p.id.clone(),
+                        agent: p.agent,
+                        root: profiles::resolved_config_dir(p, &home, &data),
+                        env: penv,
+                        unset: punset,
+                    }
+                })
                 .collect();
             self.rt.spawn_blocking(move || {
                 // Deduplicate identical `(agent, canonical_root)` folders inside the background thread.
                 let mut cache: std::collections::HashMap<(AgentKind, std::path::PathBuf), tc_agent::sessions::ProfileUsageReport> =
                     std::collections::HashMap::new();
                 let mut results = Vec::with_capacity(scan_list.len());
-                for (id, agent, root) in scan_list {
+                for item in scan_list {
+                    let UsageScanTarget { id, agent, root, env: penv, unset: punset } = item;
                     let key = (agent, paths::canonical(&root));
                     let usage = cache
                         .entry(key)
-                        .or_insert_with(|| tc_agent::sessions::profile_usage(agent, &root))
+                        .or_insert_with(|| {
+                            let mut rep = tc_agent::sessions::profile_usage(agent, &root);
+                            if agent == AgentKind::Antigravity && rep.signed_in != Some(false) {
+                                let lock = AGY_QUOTA_CACHE.get_or_init(|| Mutex::new(None));
+                                let cached = lock.lock().ok().and_then(|g| g.clone());
+                                let fresh_snap = match cached {
+                                    Some((at, snap)) if at.elapsed() < Duration::from_secs(45) => Some(snap),
+                                    prev => match tc_agent::sessions::fetch_agy_usage_live(&agy_program, &penv, &punset) {
+                                        Ok(snap) => {
+                                            if let Ok(mut g) = lock.lock() {
+                                                *g = Some((Instant::now(), snap.clone()));
+                                            }
+                                            Some(snap)
+                                        }
+                                        Err(_) => prev
+                                            .filter(|(at, _)| at.elapsed() < Duration::from_secs(600))
+                                            .map(|(_, s)| s),
+                                    },
+                                };
+                                if let Some(snap) = fresh_snap {
+                                    tc_agent::sessions::apply_agy_quota(&mut rep, &snap);
+                                }
+                            }
+                            rep
+                        })
                         .clone();
                     results.push((id, usage));
                 }
@@ -842,7 +925,7 @@ impl App {
         let mut live_count = 0usize;
         for &pane_id in &panes {
             if let Some(pane) = self.panes.get(&pane_id)
-                && pane.alive()
+                && pane.is_live()
                 && pane.tracker.agent.is_some()
             {
                 live_count += 1;
@@ -853,7 +936,7 @@ impl App {
                 .filter(|item| {
                     !panes.iter().any(|pid| {
                         self.panes.get(pid).is_some_and(|p| {
-                            p.alive()
+                            p.is_live()
                                 && p.tracker.agent == Some(item.agent)
                                 && p.agent_session.as_deref() == Some(item.id.as_str())
                         })
@@ -873,7 +956,7 @@ impl App {
             let branch = proj.git.as_ref().map(|g| g.branch.clone());
             for pane_id in proj.panes() {
                 let Some(pane) = self.panes.get(&pane_id) else { continue };
-                if !pane.alive() {
+                if !pane.is_live() {
                     continue;
                 }
                 let Some(agent) = pane.tracker.agent else { continue };
@@ -1034,19 +1117,31 @@ impl App {
             self.toast_err(tf("Profile {} not found or disabled.", &[target_profile_id]));
             return;
         };
-        self.wake(ctx, pane_id);
+        let is_chat = self.pane_mode(pane_id) == tc_core::model::PaneMode::Chat;
+        if !is_chat {
+            self.wake(ctx, pane_id);
+        }
         let profiles = self.effective_profiles();
-        let Some((project_id, project_path, from_profile_id, from_agent, session_id, task, tail, running)) =
+        let Some((project_id, pane_cwd, from_profile_id, from_agent, session_id, task, tail, running)) =
             self.panes.get(&pane_id).map(|p| {
-                let path = self.project(p.project).map(|pr| pr.path.clone()).unwrap_or_else(|| p.cwd.clone());
+                let cwd = if !p.cwd.as_os_str().is_empty() {
+                    p.cwd.clone()
+                } else {
+                    self.project(p.project).map(|pr| pr.path.clone()).unwrap_or_default()
+                };
                 let from_agent = p.tracker.agent.or(p.last_agent).unwrap_or(target.agent);
                 let from_id = self
                     .resolved_pane_profile_id(p, from_agent, &profiles)
                     .unwrap_or_else(|| from_agent.slug().to_string());
-                let sid = p.agent_session.clone().or_else(|| p.rate_limit.as_ref().and_then(|b| b.session_id.clone()));
+                let sid = self
+                    .chats
+                    .get(&pane_id)
+                    .and_then(|c| c.session_id.clone())
+                    .or_else(|| p.agent_session.clone())
+                    .or_else(|| p.rate_limit.as_ref().and_then(|b| b.session_id.clone()));
                 (
                     p.project,
-                    path,
+                    cwd,
                     from_id,
                     from_agent,
                     sid,
@@ -1084,7 +1179,7 @@ impl App {
                 });
             copied_session = tc_agent::sessions::copy_session_between_roots(
                 target.agent,
-                &project_path,
+                &pane_cwd,
                 &from_root,
                 &to_root,
                 sid,
@@ -1092,6 +1187,80 @@ impl App {
         }
 
         let preset = self.preset_for_agent(target.agent);
+
+        // Pure Chat UI panes switch accounts in-place by stopping the current structured driver,
+        // migrating the session file across isolated roots when same-provider, and reconnecting.
+        if is_chat {
+            let same_agent = from_agent == target.agent;
+            let keep_sid = same_agent && copied_session;
+            let now = Instant::now();
+            if let Some(pane) = self.panes.get_mut(&pane_id) {
+                pane.active_profile = Some(target.id.clone());
+                pane.preset = Some(preset.id.clone());
+                pane.last_agent = Some(target.agent);
+                pane.tracker.agent = Some(target.agent);
+                if auto {
+                    if let Some(banner) = &mut pane.rate_limit {
+                        banner.auto_switched_to = Some(target.id.clone());
+                    }
+                } else {
+                    pane.rate_limit = None;
+                }
+                pane.rate_limit_dismissed = false;
+                pane.limit_ignore_until = Some(now + Duration::from_secs(6));
+                if !keep_sid {
+                    pane.agent_session = None;
+                }
+            }
+            if let Some(proj) = self.project_mut(project_id) {
+                proj.active_profile = Some(target.id.clone());
+            }
+            if same_agent {
+                if let Some(chat) = self.chats.get_mut(&pane_id) {
+                    chat.stop_driver();
+                    if !keep_sid {
+                        chat.session_id = None;
+                    }
+                    chat.last_error = None;
+                    chat.push_system(
+                        if keep_sid {
+                            format!("Switched account to {} (session preserved)", target.id)
+                        } else {
+                            format!("Switched account to {}", target.id)
+                        },
+                        false,
+                    );
+                }
+            } else {
+                if let Some(old) = self.chats.get_mut(&pane_id) {
+                    old.stop_driver();
+                }
+                let mut fresh = crate::chat::ChatSession::new(target.agent, None, None);
+                fresh.push_system(
+                    format!("Switched to {} ({})", target.agent.label(), target.id),
+                    false,
+                );
+                self.chats.insert(pane_id, fresh);
+            }
+            self.ensure_chat_driver(pane_id);
+            let msg = if auto {
+                format!("Auto-switched to {}", target.id)
+            } else {
+                format!("Switched account to {}", target.id)
+            };
+            self.push_agent_log(
+                LogLevel::Failover,
+                Some(project_id),
+                Some(pane_id),
+                Some(target.id.clone()),
+                msg.clone(),
+            );
+            self.toast_ok(msg);
+            self.mark_dirty();
+            self.push_companion_now();
+            return;
+        }
+
         let native_resume = session_id
             .as_deref()
             .filter(|_| from_agent == target.agent && copied_session)
@@ -1199,7 +1368,7 @@ impl App {
         if let Some(live) = self
             .panes
             .values()
-            .find(|p| p.alive() && p.project == project && p.tracker.agent == Some(agent) && p.agent_session.as_deref() == Some(session_id.as_str()))
+            .find(|p| p.is_live() && p.project == project && p.tracker.agent == Some(agent) && p.agent_session.as_deref() == Some(session_id.as_str()))
             .map(|p| p.id)
         {
             self.ensure_terminals_visible();
@@ -1301,12 +1470,12 @@ impl App {
             .or_else(|| {
                 proj_pref.as_deref().and_then(|id| {
                     all.iter().find(|p| {
-                        p.id == id && p.enabled && self.profiles_rt.get(&p.id).is_none_or(|rt| rt.is_healthy(now))
+                        p.id == id && p.enabled && self.profiles_rt.get(&p.id).is_none_or(|rt| rt.is_ready(p, now))
                     })
                 })
             })
             .or_else(|| {
-                all.iter().find(|p| p.enabled && self.profiles_rt.get(&p.id).is_none_or(|rt| rt.is_healthy(now)))
+                all.iter().find(|p| p.enabled && self.profiles_rt.get(&p.id).is_none_or(|rt| rt.is_ready(p, now)))
             })
             .or_else(|| all.iter().find(|p| p.enabled))
             .cloned();
@@ -1323,6 +1492,8 @@ impl App {
             self.toast(t("Add a project first.").into());
             return;
         }
+        self.dialog = None;
+        self.monitor_popover = false;
         let env = profiles::profile_env(&profile, &paths::home_dir(), paths::data_dir());
         let mut unset = profiles::profile_unset_env(&profile);
         unset.retain(|k| !env.contains_key(*k));
@@ -1542,6 +1713,18 @@ impl App {
     pub fn handle_companion_cmd(&mut self, ctx: &egui::Context, cmd: CompanionCmd) {
         match cmd {
             CompanionCmd::SendInput { pane, text, enter } => {
+                if self.pane_mode(pane) == tc_core::model::PaneMode::Chat {
+                    if let Some(p) = self.panes.get_mut(&pane) {
+                        p.remote_opened = true;
+                    }
+                    let clean = text.replace("\r\n", "\n");
+                    let clean = if enter { clean.trim_end_matches(['\r', '\n']) } else { clean.as_str() };
+                    if !clean.is_empty() {
+                        self.send_prompt_to_pane(ctx, pane, clean, enter);
+                    }
+                    self.push_companion_now();
+                    return;
+                }
                 self.wake(ctx, pane);
                 if let Some(p) = self.panes.get_mut(&pane) {
                     p.remote_opened = true;
@@ -1585,6 +1768,41 @@ impl App {
                     self.dismiss_pane_rate_limit(pane, Instant::now());
                     return;
                 }
+                if self.pane_mode(pane) == tc_core::model::PaneMode::Chat {
+                    match kind {
+                        QuickRemoteAction::Approve => {
+                            if let Some(app) = self.chats.get(&pane).and_then(|c| c.pending_approval.clone()) {
+                                let opt_id = app
+                                    .options
+                                    .iter()
+                                    .find(|o| o.decision == tc_chat::ApprovalDecision::AllowOnce)
+                                    .map(|o| o.id.clone());
+                                self.chat_resolve_approval(pane, app.request_id, tc_chat::ApprovalDecision::AllowOnce, opt_id);
+                            }
+                        }
+                        QuickRemoteAction::Reject => {
+                            if let Some(app) = self.chats.get(&pane).and_then(|c| c.pending_approval.clone()) {
+                                let opt_id = app
+                                    .options
+                                    .iter()
+                                    .find(|o| o.decision == tc_chat::ApprovalDecision::Deny)
+                                    .map(|o| o.id.clone());
+                                self.chat_resolve_approval(pane, app.request_id, tc_chat::ApprovalDecision::Deny, opt_id);
+                            } else if let Some(c) = self.chats.get_mut(&pane)
+                                && c.pending_question.is_some()
+                            {
+                                c.pending_question = None;
+                                c.turn_state = tc_chat::TurnState::Idle;
+                            }
+                        }
+                        QuickRemoteAction::Interrupt => {
+                            self.chat_stop(pane);
+                        }
+                        QuickRemoteAction::DismissLimit => unreachable!(),
+                    }
+                    self.push_companion_now();
+                    return;
+                }
                 // Approve and Reject on a question the screen shows pick its Yes or No line:
                 // Enter takes whichever line the cursor is on (Claude Code's trust question
                 // starts on "No, exit").
@@ -1622,6 +1840,51 @@ impl App {
                 self.push_companion_now();
             }
             CompanionCmd::Answer { pane, prompt_id, form_id, option, text, checked, cancel } => {
+                if self.pane_mode(pane) == tc_core::model::PaneMode::Chat {
+                    if let Some(app) = self.chats.get(&pane).and_then(|c| c.pending_approval.clone()) {
+                        let has_session = app.options.iter().any(|o| o.decision == tc_chat::ApprovalDecision::AllowSession);
+                        let decision = if cancel {
+                            tc_chat::ApprovalDecision::Deny
+                        } else if option == Some(0) {
+                            tc_chat::ApprovalDecision::AllowOnce
+                        } else if option == Some(1) && has_session {
+                            tc_chat::ApprovalDecision::AllowSession
+                        } else {
+                            tc_chat::ApprovalDecision::Deny
+                        };
+                        let opt_id = app.options.iter().find(|o| o.decision == decision).map(|o| o.id.clone());
+                        self.chat_resolve_approval(pane, app.request_id, decision, opt_id);
+                    } else if self.chats.get(&pane).is_some_and(|c| c.pending_question.is_some()) {
+                        if cancel {
+                            if let Some(c) = self.chats.get_mut(&pane) {
+                                c.pending_question = None;
+                                c.turn_state = tc_chat::TurnState::Idle;
+                            }
+                        } else {
+                            let answer_text = text.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or_else(|| {
+                                let c = self.chats.get(&pane)?;
+                                let q = c.pending_question.as_ref()?;
+                                let step = c.question_draft.active_step.min(q.questions.len().saturating_sub(1));
+                                let qi = q.questions.get(step).or_else(|| q.questions.first())?;
+                                if let Some(ch) = checked.as_ref().filter(|v| !v.is_empty()) {
+                                    let labels: Vec<&str> = ch.iter().filter_map(|&ix| qi.options.get(ix).map(|o| o.label.as_str())).collect();
+                                    (!labels.is_empty()).then(|| labels.join(", "))
+                                } else {
+                                    option.and_then(|ix| qi.options.get(ix).map(|o| o.label.clone()))
+                                }
+                            });
+                            if let Some(ans) = answer_text {
+                                if let Some(c) = self.chats.get_mut(&pane) {
+                                    c.pending_question = None;
+                                    c.turn_state = tc_chat::TurnState::Idle;
+                                }
+                                self.chat_send_prompt(pane, ans);
+                            }
+                        }
+                    }
+                    self.push_companion_now();
+                    return;
+                }
                 if let Err(e) = self.start_answer(ctx, pane, Some((&prompt_id, form_id.as_deref())), option, text.as_deref(), checked.as_deref(), cancel) {
                     self.push_agent_log(LogLevel::Warn, None, Some(pane), None, format!("Phone answer not sent: {e}"));
                 }
@@ -1786,7 +2049,12 @@ impl App {
                 let supports_profiles = pane_agent.is_some_and(profiles::supports_profile);
                 // The agents the phone wraps: what they ask and what they are doing.
                 let wrapped = pane_agent.filter(|a| matches!(a, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity));
-                let (output, prompt, activity) = if wrapped.is_some() || p.tracker.status == Status::NeedsInput {
+                let (output, prompt, activity) = if p.mode == tc_core::model::PaneMode::Chat {
+                    let tail = self.chat_preview_lines(p.id, 45).join("\n");
+                    let output = profiles::redact_secrets(&tail, &secrets);
+                    let (prompt, activity) = self.chat_companion_prompt_and_activity(p.id, &secrets);
+                    (output, prompt, activity)
+                } else if wrapped.is_some() || p.tracker.status == Status::NeedsInput {
                     let (screen, cols) = p.screen_and_cols();
                     let tail_slice = tail_n_lines(&screen, 45);
                     let output = profiles::redact_secrets(tail_slice, &secrets);
@@ -1896,14 +2164,22 @@ impl App {
                     tokens: rt.usage.window_weekly.tokens.total(),
                     resets_at_unix: reset_unix_wk,
                 });
+                let eff_state = match rt.effective_state(now) {
+                    ProfileState::Idle if rt.is_quota_exhausted(prof, now_unix) => ProfileState::RateLimited,
+                    other => other,
+                };
                 CompanionProfile {
                     id: prof.id.clone(),
                     name: prof.name.clone(),
                     provider: prof.agent.label().into(),
                     account_hint: prof.account_hint.clone().or_else(|| rt.usage.account_email.clone()),
                     plan_type: rt.effective_plan().map(str::to_string),
-                    signed_in: if prof.api_key.is_some() { Some(true) } else { rt.usage.signed_in },
-                    state: rt.state.slug().into(),
+                    signed_in: if prof.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
+                        Some(true)
+                    } else {
+                        rt.usage.signed_in
+                    },
+                    state: eff_state.slug().into(),
                     enabled: prof.enabled,
                     tokens_in: rt.tokens_in,
                     tokens_out: rt.tokens_out,
@@ -1945,6 +2221,7 @@ impl App {
                 FailoverMode::Auto => "auto".into(),
                 FailoverMode::Manual => "manual".into(),
             },
+            cross_provider: self.settings.failover.cross_provider,
             projects,
             panes,
             profiles,
@@ -2010,19 +2287,22 @@ impl App {
             .iter()
             .filter(|p| p.enabled && p.id != active_id)
             .filter(|p| self.settings.failover.cross_provider || p.agent == agent)
-            .filter(|p| self.profiles_rt.get(&p.id).is_none_or(|rt| rt.is_healthy(now)))
+            .filter(|p| self.profiles_rt.get(&p.id).is_none_or(|rt| rt.is_ready(p, now)))
             .collect();
         candidates.sort_by_key(|p| {
             let rt = self.profiles_rt.get(&p.id);
-            let not_signed_in = rt.is_some_and(|r| r.auth_status(p) == profiles::AuthStatus::NotSignedIn);
-            let used_5h = rt.and_then(|r| r.quota_5h_used_pct(p)).unwrap_or(0.0).round() as u32;
-            (p.agent != agent, not_signed_in, used_5h >= 95, p.fallback_order, p.id.as_str())
+            let used_5h = rt.and_then(|r| r.quota_5h_used_pct(p)).unwrap_or(0.0);
+            let used_wk = rt.and_then(|r| r.quota_weekly_used_pct(p)).unwrap_or(0.0);
+            let peak = used_5h.max(used_wk).round() as u32;
+            (p.agent != agent, peak >= 95, p.fallback_order, p.id.as_str())
         });
         candidates.into_iter().next().cloned()
     }
 
     /// Convenience summary metrics for the top-bar Usage & Status telemetry pill.
     pub fn telemetry_summary(&self) -> (usize, usize, usize, u64) {
+        let now = Instant::now();
+        let now_unix = profiles::now_unix_secs();
         let profiles = self.effective_profiles();
         let mut running = 0usize;
         let mut limited = 0usize;
@@ -2032,10 +2312,11 @@ impl App {
                 continue;
             }
             if let Some(rt) = self.profiles_rt.get(&p.id) {
-                match rt.state {
+                match rt.effective_state(now) {
                     ProfileState::Running => running += 1,
                     ProfileState::RateLimited | ProfileState::Cooldown => limited += 1,
                     ProfileState::Error => errors += 1,
+                    ProfileState::Idle if rt.is_quota_exhausted(p, now_unix) => limited += 1,
                     ProfileState::Idle => {}
                 }
             }
@@ -2044,7 +2325,7 @@ impl App {
         let active_panes = self
             .panes
             .values()
-            .filter(|p| p.alive() && matches!(p.tracker.status, Status::Running | Status::NeedsInput) && p.tracker.agent.is_some())
+            .filter(|p| p.is_live() && matches!(p.tracker.status, Status::Running | Status::NeedsInput) && p.tracker.agent.is_some())
             .count();
         let (win_5h, _) = self.deduped_window_totals();
         let (tin, tout) = self.deduped_token_totals();

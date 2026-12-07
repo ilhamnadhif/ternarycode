@@ -1165,7 +1165,16 @@ impl App {
         if let Some(found) = current.as_ref().and_then(with_agent) {
             return Some(found);
         }
-        let mut panes: Vec<(&PaneId, &crate::pane::Pane)> = self.panes.iter().filter(|(_, p)| p.project == project && (p.task.is_some() || p.last_words.is_some())).collect();
+        let mut panes: Vec<(&PaneId, &crate::pane::Pane)> = self
+            .panes
+            .iter()
+            .filter(|(_, p)| {
+                p.project == project
+                    && (p.mode == tc_core::model::PaneMode::Chat
+                        || p.task.is_some()
+                        || p.last_words.is_some())
+            })
+            .collect();
         panes.sort_by_key(|(_, p)| std::cmp::Reverse(p.tracker.since));
         panes.first().and_then(|(id, _)| with_agent(id))
     }
@@ -1192,6 +1201,17 @@ impl App {
         let Some((pane, agent)) = self.ship_agent_pane(project) else { return };
         // The agent's prompt is in English whatever the app's language: so is the request.
         let text = format!("The commit was stopped by git:\n\n{output}\n\nPlease fix this so the commit can go through.");
+        if self.pane_mode(pane) == tc_core::model::PaneMode::Chat {
+            let busy = self.chats.get(&pane).is_some_and(|c| c.turn_state.is_busy());
+            if busy {
+                self.chat_queue_prompt(pane, text);
+            } else {
+                self.chat_send_prompt(pane, text);
+            }
+            self.actions.push(Action::FocusPane(pane));
+            self.toast(tf("Sent to {}.", &[agent.label()]));
+            return;
+        }
         if let Some(p) = self.panes.get_mut(&pane)
             && p.alive()
         {

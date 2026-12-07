@@ -97,6 +97,7 @@ pub fn resume_command(agent: AgentKind, command: &str, id: &str) -> Option<Strin
         AgentKind::Claude | AgentKind::Gemini => Some(format!("{command} --resume {id}")),
         AgentKind::Codex => Some(format!("{command} resume {id}")),
         AgentKind::Antigravity => Some(format!("{command} --conversation {id}")),
+        AgentKind::OpenCode => Some(format!("{command} --session {id}")),
         _ => None,
     }
 }
@@ -1005,10 +1006,42 @@ pub struct WindowQuota {
     pub turns: u32,
 }
 
+/// One quota window bucket reported natively by `agy usage --json` (e.g. `gemini-5h`, `gemini-weekly`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QuotaBucket {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    /// `"5h"`, `"weekly"`, or provider-defined window slug.
+    pub window: String,
+    /// Remaining quota fraction (`0.0..=1.0`, e.g. `0.72` = 72% remaining).
+    pub remaining_fraction: f32,
+    /// Unix epoch seconds when this bucket refreshes (`None` when untouched / epoch `1970-01-01`).
+    pub resets_at_unix: Option<i64>,
+}
+
+/// One model-family quota group reported natively by `agy usage --json` (e.g. `Gemini Models`,
+/// `Claude and GPT models`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QuotaGroup {
+    pub name: String,
+    pub description: Option<String>,
+    pub buckets: Vec<QuotaBucket>,
+}
+
+/// Complete live server-quota snapshot returned by `agy usage --json`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgyQuotaSnapshot {
+    pub description: Option<String>,
+    pub groups: Vec<QuotaGroup>,
+    pub fetched_at_unix: i64,
+}
+
 /// Multi-window usage, provider rate-limit telemetry, and local auth status for one account profile.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProfileUsageReport {
-    /// 5-hour rolling window (e.g. ChatGPT Plus / Codex primary window, Claude 5h rolling window).
+    /// 5-hour rolling window (e.g. ChatGPT Plus / Codex primary window, Claude 5h rolling window,
+    /// Antigravity `agy usage` 5h bucket).
     pub window_5h: WindowQuota,
     /// Weekly (7-day) rolling window (or 30-day window on plans that report a monthly window).
     pub window_weekly: WindowQuota,
@@ -1022,8 +1055,10 @@ pub struct ProfileUsageReport {
     /// Whether local auth credentials exist in this profile's config folder (`None` if indeterminate).
     pub signed_in: Option<bool>,
     /// Unix epoch seconds when a cached server-side quota snapshot (e.g. Claude
-    /// `cachedUsageUtilization.fetchedAtMs`) was last fetched from the provider.
+    /// `cachedUsageUtilization.fetchedAtMs` or `agy usage --json`) was last fetched from the provider.
     pub quota_fetched_at_unix: Option<i64>,
+    /// Per-model-family quota groups when exposed natively by the provider CLI (`agy usage --json`).
+    pub quota_groups: Vec<QuotaGroup>,
 }
 
 /// Bounded in-memory per-file cache for parsed JSONL usage logs, keyed by path and validated by
@@ -2361,6 +2396,253 @@ pub fn profile_usage(agent: AgentKind, root: &Path) -> ProfileUsageReport {
     report
 }
 
+/// Parses the official JSON payload emitted by `agy usage --json`.
+pub fn parse_agy_usage_json(raw: &str, now_unix: i64) -> Option<AgyQuotaSnapshot> {
+    let trimmed = raw.trim();
+    let json_slice = trimmed
+        .find('{')
+        .map(|i| &trimmed[i..])
+        .unwrap_or(trimmed);
+    let v: Value = serde_json::from_str(json_slice).ok()?;
+    let data = v
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .or_else(|| v.get("data"))
+        .unwrap_or(&v);
+    let groups_arr = data.get("groups").and_then(Value::as_array)?;
+    let description = data
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut groups = Vec::with_capacity(groups_arr.len());
+    for g in groups_arr {
+        let Some(name) = g.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let g_desc = g
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut buckets = Vec::new();
+        if let Some(arr) = g.get("buckets").and_then(Value::as_array) {
+            for b in arr {
+                let b_id = b.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                let b_name = b
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&b_id)
+                    .trim()
+                    .to_string();
+                let b_desc = b
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let window = b
+                    .get("window")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let Some(rem) = b.get("remaining_fraction").and_then(Value::as_f64) else {
+                    continue;
+                };
+                // `agy` returns `1970-01-01T00:00:00Z` (Unix 0) for untouched 100% buckets; filter out!
+                let resets_at_unix = b
+                    .get("reset_time")
+                    .and_then(Value::as_str)
+                    .and_then(parse_iso_unix)
+                    .filter(|&ts| ts > 86_400);
+                buckets.push(QuotaBucket {
+                    id: b_id,
+                    name: b_name,
+                    description: b_desc,
+                    window,
+                    remaining_fraction: (rem as f32).clamp(0.0, 1.0),
+                    resets_at_unix,
+                });
+            }
+        }
+        // Keep 5-hour window first, then weekly, for clean scannable reading order.
+        buckets.sort_by_key(|b| match b.window.as_str() {
+            "5h" => 0u8,
+            "weekly" => 1u8,
+            _ => 2u8,
+        });
+        if !buckets.is_empty() {
+            groups.push(QuotaGroup {
+                name: name.to_string(),
+                description: g_desc,
+                buckets,
+            });
+        }
+    }
+
+    (!groups.is_empty()).then_some(AgyQuotaSnapshot {
+        description,
+        groups,
+        fetched_at_unix: now_unix,
+    })
+}
+
+/// Merges a live [`AgyQuotaSnapshot`] from `agy usage --json` into a [`ProfileUsageReport`] so
+/// the Sidebar meter, Accounts & Usage popover, and failover engine all reflect real Google server
+/// quota percentages and exact reset timestamps.
+pub fn apply_agy_quota(report: &mut ProfileUsageReport, snap: &AgyQuotaSnapshot) {
+    let ref_now = snap.fetched_at_unix;
+    let mut groups = snap.groups.clone();
+    for g in &mut groups {
+        for b in &mut g.buckets {
+            if b.resets_at_unix.is_some_and(|ts| ts <= ref_now) {
+                b.remaining_fraction = 1.0;
+                b.resets_at_unix = None;
+            }
+        }
+    }
+    report.quota_groups = groups;
+    report.quota_fetched_at_unix = Some(snap.fetched_at_unix);
+
+    // Pick the most-consumed (lowest remaining) active bucket for each window across model groups.
+    let mut best_5h: Option<(f32, Option<i64>)> = None;
+    let mut best_wk: Option<(f32, Option<i64>)> = None;
+    for g in &report.quota_groups {
+        for b in &g.buckets {
+            let used_pct = ((1.0 - b.remaining_fraction) * 100.0).clamp(0.0, 100.0);
+            match b.window.as_str() {
+                "5h" => {
+                    let take = match best_5h {
+                        None => true,
+                        Some((cur_u, cur_r)) => {
+                            used_pct > cur_u || (used_pct == cur_u && cur_r.is_none() && b.resets_at_unix.is_some())
+                        }
+                    };
+                    if take {
+                        best_5h = Some((used_pct, b.resets_at_unix));
+                    }
+                }
+                "weekly" => {
+                    let take = match best_wk {
+                        None => true,
+                        Some((cur_u, cur_r)) => {
+                            used_pct > cur_u || (used_pct == cur_u && cur_r.is_none() && b.resets_at_unix.is_some())
+                        }
+                    };
+                    if take {
+                        best_wk = Some((used_pct, b.resets_at_unix));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some((used, reset)) = best_5h {
+        report.window_5h.used_percent = Some(used);
+        report.window_5h.window_minutes = Some(300);
+        if reset.is_some() {
+            report.window_5h.resets_at_unix = reset;
+        }
+    }
+    if let Some((used, reset)) = best_wk {
+        report.window_weekly.used_percent = Some(used);
+        report.window_weekly.window_minutes = Some(10_080);
+        if reset.is_some() {
+            report.window_weekly.resets_at_unix = reset;
+        }
+    }
+}
+
+/// Executes `agy usage --json` natively with a strict timeout and parses Google's live quota response.
+pub fn fetch_agy_usage_live(
+    program: &str,
+    env: &[(String, String)],
+    unset_env: &[String],
+) -> Result<AgyQuotaSnapshot, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut cmd = Command::new(program);
+    cmd.args(["usage", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for k in unset_env {
+        cmd.env_remove(k);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not run `{program} usage --json`: {e}"))?;
+
+    // Drain stdout & stderr on tiny reader threads so pipe buffers never deadlock.
+    let stdout_h = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = s.read_to_string(&mut buf);
+            buf
+        })
+    });
+    let stderr_h = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = s.read_to_string(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("Timed out fetching Antigravity quota (`agy usage --json`)".into());
+                }
+                std::thread::sleep(Duration::from_millis(35));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("Failed waiting for `{program} usage`: {e}"));
+            }
+        }
+    };
+
+    let stdout = stdout_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = stderr_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    let now_unix = unix_secs(SystemTime::now());
+    if let Some(snap) = parse_agy_usage_json(&stdout, now_unix) {
+        return Ok(snap);
+    }
+    if !status.success() {
+        let msg = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .or_else(|| stdout.lines().rev().find(|l| !l.trim().is_empty()))
+            .unwrap_or("agy usage returned an error");
+        return Err(msg.trim().to_string());
+    }
+    Err("Antigravity CLI returned unexpected usage format".into())
+}
+
 /// Aggregates real token usage reported in recent session files (last 24 hours) under `root` for
 /// `agent`.
 pub fn recent_usage(agent: AgentKind, root: &Path) -> TokenUsage {
@@ -2388,7 +2670,8 @@ mod tests {
         assert_eq!(resume_command(AgentKind::Claude, "claude --model opus ", id).unwrap(), format!("claude --model opus --resume {id}"));
         assert_eq!(resume_command(AgentKind::Codex, "codex", "01a1"), Some("codex resume 01a1".into()));
         assert_eq!(resume_command(AgentKind::Gemini, "gemini", "f23b"), Some("gemini --resume f23b".into()));
-        assert_eq!(resume_command(AgentKind::OpenCode, "opencode", "x"), None);
+        assert_eq!(resume_command(AgentKind::OpenCode, "opencode", "ses_x"), Some("opencode --session ses_x".into()));
+        assert_eq!(resume_command(AgentKind::Custom, "custom-agent", "x"), None);
         assert_eq!(resume_command(AgentKind::Claude, "claude", "x; rm -rf ~"), None);
     }
 
@@ -2736,6 +3019,30 @@ mod tests {
         );
         let agy_rep_switched = profile_usage(AgentKind::Antigravity, &agy_root);
         assert_eq!(agy_rep_switched.account_email.as_deref(), Some("fresh@example.com"));
+    }
+
+    #[test]
+    fn parses_real_agy_usage_json_and_applies_to_profile_report() {
+        let sample = r#"{"conversation_id":"","status":"SUCCESS","command":{"name":"usage","data":{"description":"Within each group, models share a weekly limit and a 5-hour limit.","groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon, Gemini 4 Carbon","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"Refreshes in 5 days.","window":"weekly","remaining_fraction":0.722965,"reset_time":"2026-12-13T01:33:20Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","description":"Refreshes in 3 hours.","window":"5h","remaining_fraction":0.978806,"reset_time":"2026-12-07T18:31:03Z"}]},{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5, Claude Sonnet 5.5","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}"#;
+        let snap = parse_agy_usage_json(sample, 1_796_655_000).expect("must parse agy usage json");
+        assert_eq!(snap.groups.len(), 2);
+        assert_eq!(snap.groups[0].name, "Gemini Models");
+        // 5h is sorted before weekly
+        assert_eq!(snap.groups[0].buckets[0].window, "5h");
+        assert_eq!(snap.groups[0].buckets[1].window, "weekly");
+        assert!(snap.groups[0].buckets[0].resets_at_unix.is_some());
+        // Epoch 1970-01-01 reset_time is ignored cleanly
+        assert_eq!(snap.groups[1].buckets[0].resets_at_unix, None);
+
+        let mut report = ProfileUsageReport::default();
+        apply_agy_quota(&mut report, &snap);
+        assert_eq!(report.quota_groups.len(), 2);
+        let u5 = report.window_5h.used_percent.expect("5h used %");
+        let uw = report.window_weekly.used_percent.expect("weekly used %");
+        assert!((u5 - 2.12).abs() < 0.1, "got {u5}");
+        assert!((uw - 27.70).abs() < 0.1, "got {uw}");
+        assert!(report.window_5h.resets_at_unix.is_some());
+        assert!(report.window_weekly.resets_at_unix.is_some());
     }
 
     #[test]

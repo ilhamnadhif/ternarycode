@@ -167,10 +167,16 @@ pub(super) fn group_head(ui: &mut Ui, title: &str, note: Option<&str>) {
     let p = style::pal(ui);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
     let g = galley(ui, title, style::medium(style::SMALL), p.text_muted, None, 16.0);
+    let title_w = g.size().x;
     ui.painter().galley(r.left_top(), g, p.text_muted);
     if let Some(n) = note {
-        let g = galley(ui, n, FontId::proportional(style::SMALL), p.text_faint, None, 16.0);
-        ui.painter().galley(pos2(r.right() - g.size().x, r.top()), g, p.text_faint);
+        let note_room = r.width() - title_w - 12.0;
+        if note_room > 40.0 {
+            let mut nj = egui::text::LayoutJob::simple_singleline(n.to_string(), FontId::proportional(style::SMALL), p.text_faint);
+            nj.wrap = egui::text::TextWrapping::truncate_at_width(note_room);
+            let ng = ui.painter().layout_job(nj);
+            ui.painter().galley(pos2(r.right() - ng.size().x, r.top()), ng, p.text_faint);
+        }
     }
     ui.add_space(8.0);
 }
@@ -737,7 +743,13 @@ impl App {
                     #[cfg(target_os = "macos")]
                     {
                         let label = if self.cli_installing { t("Installing…") } else { t("Install ternarycode Command…") };
-                        if kit::button_ex(ui, kit::Kind::Secondary, None, label, !self.cli_installing).clicked() {
+                        let clicked = ui
+                            .add_enabled_ui(!self.cli_installing, |ui| {
+                                kit::button_ex(ui, kit::Kind::Secondary, None, label, true)
+                            })
+                            .inner
+                            .clicked();
+                        if clicked {
                             self.cli_installing = true;
                             let tx = self.app_tx.clone();
                             let ctx = ui.ctx().clone();
@@ -1665,27 +1677,27 @@ impl App {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             let tw = (inner_w * 0.65).max(120.0);
                             let cw = (inner_w - tw - 8.0).max(80.0);
-                            let te = ui.add(
+                            let _te = ui.add(
                                 egui::TextEdit::singleline(&mut title)
                                     .desired_width(tw)
                                     .hint_text(t("Prompt title (e.g. Security audit)")),
                             );
                             #[cfg(debug_assertions)]
-                            crate::devtest::record("settings-prompt-title", te.rect);
+                            crate::devtest::record("settings-prompt-title", _te.rect);
                             ui.add(
                                 egui::TextEdit::singleline(&mut category)
                                     .desired_width(cw)
                                     .hint_text(t("Category")),
                             );
                         });
-                        let be = ui.add(
+                        let _be = ui.add(
                             egui::TextEdit::multiline(&mut body)
                                 .desired_rows(4)
                                 .desired_width(inner_w)
                                 .hint_text(t("Write the reusable instructions to send to your agent…")),
                         );
                         #[cfg(debug_assertions)]
-                        crate::devtest::record("settings-prompt-body", be.rect);
+                        crate::devtest::record("settings-prompt-body", _be.rect);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let can_save = !title.trim().is_empty() && !body.trim().is_empty();

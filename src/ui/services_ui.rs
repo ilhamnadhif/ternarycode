@@ -869,7 +869,9 @@ impl App {
                                 };
                                 ui.painter().circle_filled(pos2(row.left() + 14.0, row.top() + 20.0), 4.0, dot_col);
                                 let mut tx = row.left() + 26.0;
-                                let ng = ui.painter().layout_no_wrap(name.clone(), style::semibold(style::BODY), p.text);
+                                let mut nj = egui::text::LayoutJob::simple_singleline(name.clone(), style::semibold(style::BODY), p.text);
+                                nj.wrap = egui::text::TextWrapping::truncate_at_width((rx - tx - 8.0).max(24.0));
+                                let ng = ui.painter().layout_job(nj);
                                 let nw = ng.size().x;
                                 ui.painter().galley(pos2(tx, row.top() + 20.0 - ng.size().y / 2.0), ng, p.text);
                                 tx += nw + 8.0;

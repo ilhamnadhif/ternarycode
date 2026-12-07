@@ -338,4 +338,55 @@ pub enum Action {
     RegeneratePairingToken,
     /// Immediately revokes a paired phone/device token.
     RevokeDevice(String),
+    /// User chose "Wait and switch when done" in the Mid-Turn Switch Confirmation Sheet.
+    ConfirmWaitAndSwitch(PaneId),
+    /// User chose "Interrupt and switch now" in the Mid-Turn Switch Confirmation Sheet.
+    ConfirmInterruptAndSwitch(PaneId),
+    /// Cancels a queued post-turn `Chat <-> Terminal` switch.
+    CancelPendingSwitch(PaneId),
+    /// Dismisses the Mid-Turn Switch Confirmation Sheet ("Keep running").
+    CloseSwitchModal,
+    /// Submits a user prompt in a hybrid Chat pane.
+    ChatSend { pane: PaneId, text: String },
+    /// Sends a live steering message to a running Codex turn (`turn/steer`).
+    ChatSteer { pane: PaneId, text: String },
+    /// Stops/interrupts the active turn in a hybrid Chat pane.
+    ChatStop(PaneId),
+    /// Selects a model inside a hybrid Chat pane.
+    ChatSelectModel { pane: PaneId, model: String },
+    /// Selects a reasoning effort level inside a hybrid Chat pane.
+    ChatSelectEffort { pane: PaneId, effort: String },
+    /// Selects an execution/permission mode inside a hybrid Chat pane.
+    ChatSelectMode { pane: PaneId, mode: String },
+    /// Answers a docked permission approval request in a hybrid Chat pane.
+    ChatResolveApproval {
+        pane: PaneId,
+        request_id: String,
+        decision: tc_chat::ApprovalDecision,
+        option_id: Option<String>,
+    },
+    /// Answers one or more structured questions in a hybrid Chat pane.
+    ChatResolveQuestion {
+        pane: PaneId,
+        request_id: String,
+        answers: std::collections::BTreeMap<String, Vec<String>>,
+    },
+    /// Dismisses a reply-style Question Card so the user can type a custom reply freely.
+    ChatDismissQuestion(PaneId),
+    ChatRefreshUsage {
+        pane: PaneId,
+        item_id: u64,
+    },
+    ChatPickAttachment(PaneId),
+    ChatNewSession(PaneId),
+    ChatCompact(PaneId),
+    ChatPasteClipboard(PaneId),
+    /// Queues a prompt to send automatically once the currently running turn completes.
+    ChatQueuePrompt { pane: PaneId, text: String },
+    /// Retries / regenerates the last user prompt in a Chat pane.
+    ChatRetry(PaneId),
+    /// Opens (or toggles) the in-Chat Session Switcher popover and refreshes recent sessions.
+    ChatOpenSessions(PaneId),
+    /// Switches a Chat pane in-place to a past session ID and hydrates its transcript.
+    ChatSwitchSession { pane: PaneId, session_id: String },
 }

@@ -1,0 +1,1025 @@
+//! Codex native JSON-RPC 2.0 driver (`codex app-server`).
+//! Verified against `codex-cli 0.172.0` (`codex app-server generate-json-schema`).
+
+use std::collections::HashMap;
+
+use serde_json::{Value, json};
+use tc_core::agent::AgentKind;
+use tokio::sync::mpsc;
+
+use crate::model::{
+    ApprovalDecision, ApprovalOption, ChatAgentConfig, ChatAttachment, ChatCommand, ChatEvent,
+    ContextUsage, ModelOption, PendingApproval, PendingQuestion, ProviderCapabilities,
+    SlashCommand, ToolKind, ToolStatus, TurnMetrics, fallback_models, fallback_modes,
+    parse_plan_steps_json, resolve_effort, resolve_mode_id, resolve_model_id,
+};
+use crate::transport::NdjsonProcess;
+
+struct PendingPrompt {
+    text: String,
+    attachments: Vec<ChatAttachment>,
+    model: Option<String>,
+    effort: Option<String>,
+    mode: Option<String>,
+}
+
+pub async fn run(
+    mut cfg: ChatAgentConfig,
+    mut cmd_rx: mpsc::UnboundedReceiver<ChatCommand>,
+    emit: impl Fn(ChatEvent) + Send + Sync + 'static,
+) {
+    let mut args = vec!["app-server".to_string()];
+    args.extend(cfg.extra_args.iter().cloned());
+
+    let mut proc = match NdjsonProcess::spawn(&cfg.program, &args, &cfg.cwd, &cfg.env, &cfg.unset_env)
+    {
+        Ok(p) => p,
+        Err(err) => {
+            emit(ChatEvent::Error(format!(
+                "Could not start `{} app-server`: {err}",
+                cfg.program
+            )));
+            emit(ChatEvent::Exited {
+                code: None,
+                stderr_tail: err.to_string(),
+            });
+            return;
+        }
+    };
+
+    let mut rpc_seq = 1i64;
+    let mut next_id = || {
+        let id = rpc_seq;
+        rpc_seq += 1;
+        id
+    };
+
+    let init_id = next_id();
+    let _ = proc.send_json(&json!({
+        "jsonrpc": "2.0",
+        "id": init_id,
+        "method": "initialize",
+        "params": {
+            "clientInfo": {
+                "name": "ternarycode",
+                "version": "0.3.46"
+            },
+            "capabilities": {
+                "experimentalApi": true
+            }
+        }
+    }));
+
+    let mut model_list_id: Option<i64> = None;
+    let mut skills_list_id: Option<i64> = None;
+    let mut thread_start_id: Option<i64> = None;
+    let mut thread_resume_id: Option<i64> = None;
+
+    let mut thread_id: Option<String> = cfg.resume_session_id.clone();
+    let mut thread_attached = false;
+    let mut current_turn_id: Option<String> = None;
+    let mut current_model: Option<String> = cfg.model.clone();
+    let mut current_effort: Option<String> = cfg.effort.clone();
+    let mut current_mode: Option<String> = cfg.mode.clone();
+    let mut known_models: Vec<ModelOption> = fallback_models(AgentKind::Codex);
+    let mut pending_prompt: Option<PendingPrompt> = None;
+    let mut streamed_item_text = false;
+    let mut last_turn_usage: Option<TurnMetrics> = None;
+    let mut pending_server_reqs: HashMap<String, Value> = HashMap::new();
+
+    let cwd_str = cfg.cwd.to_string_lossy().to_string();
+
+    loop {
+        tokio::select! {
+            maybe_line = proc.stdout_rx.recv() => {
+                let Some(line) = maybe_line else {
+                    break;
+                };
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+
+                let has_method = v.get("method").and_then(Value::as_str).is_some();
+                let has_id = v.get("id").is_some();
+
+                // 1. Server -> Client Request (has BOTH id and method)
+                if has_method && has_id {
+                    let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                    let rpc_id = v.get("id").cloned().unwrap_or(Value::Null);
+                    let req_key = rpc_id.to_string();
+                    let params = v.get("params").unwrap_or(&Value::Null);
+                    match method {
+                        "item/commandExecution/requestApproval" | "execCommandApproval" => {
+                            let command = params
+                                .get("command")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Run shell command")
+                                .to_string();
+                            let cwd = params.get("cwd").and_then(Value::as_str).map(str::to_string);
+                            pending_server_reqs.insert(req_key.clone(), rpc_id);
+                            emit(ChatEvent::ApprovalRequested(PendingApproval {
+                                request_id: req_key,
+                                title: "Run shell command".into(),
+                                detail: command,
+                                cwd,
+                                options: codex_approval_options(),
+                                raw_input: params.clone(),
+                            }));
+                        }
+                        "item/fileChange/requestApproval" | "applyPatchApproval" => {
+                            let detail = params
+                                .get("reason")
+                                .or_else(|| params.get("grantRoot"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("Apply file edits in workspace")
+                                .to_string();
+                            pending_server_reqs.insert(req_key.clone(), rpc_id);
+                            emit(ChatEvent::ApprovalRequested(PendingApproval {
+                                request_id: req_key,
+                                title: "Approve file changes".into(),
+                                detail,
+                                cwd: Some(cwd_str.clone()),
+                                options: codex_approval_options(),
+                                raw_input: params.clone(),
+                            }));
+                        }
+                        "item/tool/requestUserInput" => {
+                            if let Some(q) = parse_codex_user_input(&req_key, params) {
+                                pending_server_reqs.insert(req_key, rpc_id);
+                                emit(ChatEvent::QuestionRequested(q));
+                            } else {
+                                let _ = proc.send_json(&json!({ "id": rpc_id, "result": { "answers": {} } }));
+                            }
+                        }
+                        _ => {
+                            // Unhandled server request: fail politely so server never hangs.
+                            let _ = proc.send_json(&json!({
+                                "id": rpc_id,
+                                "error": { "code": -32601, "message": format!("Unsupported request: {method}") }
+                            }));
+                        }
+                    }
+                    continue;
+                }
+
+                // 2. Response to one of our Client Requests (has id, no method)
+                if has_id && !has_method {
+                    let id_num = v.get("id").and_then(Value::as_i64);
+                    if let Some(err) = v.get("error") {
+                        let msg = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Codex app-server error")
+                            .to_string();
+                        if id_num == thread_resume_id {
+                            // If resuming an expired/missing thread failed, fall back to a clean new thread on demand.
+                            thread_resume_id = None;
+                            thread_id = None;
+                            thread_attached = false;
+                        } else if id_num == skills_list_id {
+                            skills_list_id = None;
+                        } else {
+                            emit(ChatEvent::Error(msg.clone()));
+                            if pending_prompt.take().is_some() {
+                                emit(ChatEvent::TurnCompleted { error: Some(msg), usage: None });
+                            }
+                        }
+                        continue;
+                    }
+                    let result = v.get("result").unwrap_or(&Value::Null);
+                    if id_num == Some(init_id) {
+                        let _ = proc.send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "initialized",
+                            "params": {}
+                        }));
+                        let mid = next_id();
+                        model_list_id = Some(mid);
+                        let _ = proc.send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": mid,
+                            "method": "model/list",
+                            "params": {}
+                        }));
+                        let skid = next_id();
+                        skills_list_id = Some(skid);
+                        let _ = proc.send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": skid,
+                            "method": "skills/list",
+                            "params": { "cwds": [cwd_str] }
+                        }));
+                        if let Some(tid) = thread_id.clone() {
+                            let rid = next_id();
+                            thread_resume_id = Some(rid);
+                            let mut params = json!({
+                                "threadId": tid,
+                                "cwd": cwd_str,
+                            });
+                            if let Some(ap) = current_mode
+                                .as_deref()
+                                .and_then(|m| resolve_mode_id(&fallback_modes(AgentKind::Codex), m))
+                                .filter(|m| matches!(m.as_str(), "on-request" | "untrusted" | "never"))
+                            {
+                                params["approvalPolicy"] = json!(ap);
+                            }
+                            let _ = proc.send_json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": rid,
+                                "method": "thread/resume",
+                                "params": params
+                            }));
+                        }
+                    } else if id_num == model_list_id {
+                        model_list_id = None;
+                        let parsed = parse_codex_models(result);
+                        known_models = parsed.models;
+                        current_model = cfg
+                            .model
+                            .as_deref()
+                            .and_then(|w| resolve_model_id(&known_models, w))
+                            .or(parsed.default_model)
+                            .or_else(|| known_models.first().map(|m| m.id.clone()));
+                        let efforts = known_models
+                            .iter()
+                            .find(|m| Some(m.id.as_str()) == current_model.as_deref())
+                            .or_else(|| known_models.first())
+                            .map(|m| m.efforts.clone())
+                            .unwrap_or_default();
+                        current_effort = cfg
+                            .effort
+                            .as_deref()
+                            .and_then(|w| resolve_effort(&efforts, w))
+                            .or_else(|| {
+                                current_model
+                                    .as_deref()
+                                    .and_then(|id| parsed.default_efforts.get(id).cloned())
+                                    .and_then(|def| resolve_effort(&efforts, &def))
+                            })
+                            .or_else(|| {
+                                efforts
+                                    .iter()
+                                    .find(|e| e.eq_ignore_ascii_case("high"))
+                                    .cloned()
+                                    .or_else(|| efforts.first().cloned())
+                            });
+                        let modes = fallback_modes(AgentKind::Codex);
+                        current_mode = cfg
+                            .mode
+                            .as_deref()
+                            .and_then(|w| resolve_mode_id(&modes, w))
+                            .or_else(|| Some("on-request".into()));
+                        let mut caps = ProviderCapabilities::default_for(AgentKind::Codex);
+                        caps.supports_effort = !efforts.is_empty();
+                        emit(ChatEvent::Ready {
+                            session_id: thread_id.clone(),
+                            models: known_models.clone(),
+                            current_model: current_model.clone(),
+                            efforts,
+                            current_effort: current_effort.clone(),
+                            modes,
+                            current_mode: current_mode.clone(),
+                            capabilities: caps,
+                        });
+                    } else if id_num == skills_list_id {
+                        skills_list_id = None;
+                        let skills = parse_codex_skills(result);
+                        if !skills.is_empty() {
+                            emit(ChatEvent::CommandsUpdated(skills));
+                        }
+                    } else if id_num == thread_resume_id {
+                        thread_resume_id = None;
+                        thread_attached = true;
+                        if let Some(tid) = result.get("thread").and_then(|t| t.get("id")).and_then(Value::as_str) {
+                            thread_id = Some(tid.to_string());
+                            emit(ChatEvent::SessionId(tid.to_string()));
+                        }
+                        if let Some(pp) = pending_prompt.take()
+                            && let Some(tid) = thread_id.as_deref()
+                        {
+                            send_turn_start(&proc, next_id(), tid, &pp, &cwd_str);
+                        }
+                    } else if id_num == thread_start_id {
+                        thread_start_id = None;
+                        if let Some(tid) = result.get("thread").and_then(|t| t.get("id")).and_then(Value::as_str) {
+                            thread_id = Some(tid.to_string());
+                            thread_attached = true;
+                            emit(ChatEvent::SessionId(tid.to_string()));
+                            if let Some(pp) = pending_prompt.take() {
+                                send_turn_start(&proc, next_id(), tid, &pp, &cwd_str);
+                            }
+                        } else if pending_prompt.take().is_some() {
+                            emit(ChatEvent::TurnCompleted {
+                                error: Some("Codex did not return a thread ID".into()),
+                                usage: None,
+                            });
+                        }
+                    }
+                    continue;
+                }
+
+                // 3. Server Notification (has method, no id)
+                if has_method {
+                    let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                    let params = v.get("params").unwrap_or(&Value::Null);
+                    match method {
+                        "thread/settings/updated" => {
+                            if let Some(cm) = params
+                                .get("threadSettings")
+                                .and_then(|s| s.get("collaborationMode"))
+                                .and_then(|c| c.get("mode"))
+                                .and_then(Value::as_str)
+                            {
+                                if cm == "plan" && current_mode.as_deref() != Some("plan") {
+                                    current_mode = Some("plan".into());
+                                    cfg.mode = current_mode.clone();
+                                    emit(ChatEvent::ConfigUpdated {
+                                        models: None,
+                                        current_model: None,
+                                        efforts: None,
+                                        current_effort: None,
+                                        modes: None,
+                                        current_mode: Some("plan".into()),
+                                    });
+                                } else if cm != "plan" && current_mode.as_deref() == Some("plan") {
+                                    current_mode = Some("on-request".into());
+                                    cfg.mode = current_mode.clone();
+                                    emit(ChatEvent::ConfigUpdated {
+                                        models: None,
+                                        current_model: None,
+                                        efforts: None,
+                                        current_effort: None,
+                                        modes: None,
+                                        current_mode: current_mode.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        "turn/started" => {
+                            streamed_item_text = false;
+                            last_turn_usage = None;
+                            let tid = params
+                                .get("turn")
+                                .and_then(|t| t.get("id"))
+                                .or_else(|| params.get("turnId"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            current_turn_id = tid.clone();
+                            emit(ChatEvent::TurnStarted { turn_id: tid });
+                        }
+                        "thread/tokenUsage/updated" => {
+                            if let Some(tu) = params.get("tokenUsage") {
+                                let last = tu.get("last");
+                                let total = tu.get("total");
+                                let window = tu
+                                    .get("modelContextWindow")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                let last_in = last.and_then(|x| x.get("inputTokens")).and_then(Value::as_u64).unwrap_or(0);
+                                let last_out = last.and_then(|x| x.get("outputTokens")).and_then(Value::as_u64).unwrap_or(0);
+                                let last_cached = last.and_then(|x| x.get("cachedInputTokens")).and_then(Value::as_u64).unwrap_or(0);
+                                let last_reason = last.and_then(|x| x.get("reasoningOutputTokens")).and_then(Value::as_u64).unwrap_or(0);
+                                let last_tot = last
+                                    .and_then(|x| x.get("totalTokens"))
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or_else(|| last_in.saturating_add(last_out));
+
+                                let sess_in = total.and_then(|x| x.get("inputTokens")).and_then(Value::as_u64).unwrap_or(last_in);
+                                let sess_out = total.and_then(|x| x.get("outputTokens")).and_then(Value::as_u64).unwrap_or(last_out);
+                                let sess_cached = total.and_then(|x| x.get("cachedInputTokens")).and_then(Value::as_u64).unwrap_or(last_cached);
+                                let sess_tot = total
+                                    .and_then(|x| x.get("totalTokens"))
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(last_tot);
+
+                                if last_tot > 0 || last_in > 0 || last_out > 0 {
+                                    last_turn_usage = Some(TurnMetrics {
+                                        duration_ms: None,
+                                        total_tokens: last_tot,
+                                        input_tokens: last_in,
+                                        output_tokens: last_out,
+                                        cached_tokens: last_cached,
+                                        thought_tokens: last_reason,
+                                        cost_usd: None,
+                                        model_label: None,
+                                        effort: None,
+                                    });
+                                }
+                                emit(ChatEvent::UsageUpdated(ContextUsage {
+                                    used_tokens: last_tot,
+                                    window_tokens: window,
+                                    session_total_tokens: sess_tot,
+                                    session_input_tokens: sess_in,
+                                    session_output_tokens: sess_out,
+                                    session_cached_tokens: sess_cached,
+                                    session_cost_usd: None,
+                                }));
+                            }
+                        }
+                        "item/agentMessage/delta" | "item/plan/delta" => {
+                            if let Some(delta) = params.get("delta").and_then(Value::as_str)
+                                && !delta.is_empty()
+                            {
+                                streamed_item_text = true;
+                                emit(ChatEvent::TextDelta(delta.to_string()));
+                            }
+                        }
+                        "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
+                            if let Some(delta) = params.get("delta").and_then(Value::as_str)
+                                && !delta.is_empty()
+                            {
+                                emit(ChatEvent::ThinkingDelta(delta.to_string()));
+                            }
+                        }
+                        "item/started" => {
+                            if let Some(item) = params.get("item") {
+                                handle_codex_item_started(item, &emit);
+                            }
+                        }
+                        "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
+                            let call_id = params.get("itemId").and_then(Value::as_str).unwrap_or("").to_string();
+                            let delta = params.get("delta").and_then(Value::as_str).unwrap_or("");
+                            if !call_id.is_empty() && !delta.is_empty() {
+                                emit(ChatEvent::ToolOutputDelta {
+                                    call_id,
+                                    delta: delta.to_string(),
+                                });
+                            }
+                        }
+                        "item/completed" => {
+                            if let Some(item) = params.get("item") {
+                                handle_codex_item_completed(item, streamed_item_text, &emit);
+                            }
+                        }
+                        "turn/plan/updated" => {
+                            let explanation = params
+                                .get("explanation")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            let steps = params
+                                .get("plan")
+                                .map(parse_plan_steps_json)
+                                .unwrap_or_default();
+                            emit(ChatEvent::PlanUpdated { explanation, steps });
+                        }
+                        "thread/compacted" => {
+                            emit(ChatEvent::Compacted { summary: None });
+                        }
+                        "turn/completed" => {
+                            current_turn_id = None;
+                            streamed_item_text = false;
+                            let turn = params.get("turn");
+                            let status = turn.and_then(|t| t.get("status")).and_then(Value::as_str).unwrap_or("");
+                            let err = if status == "failed" {
+                                turn.and_then(|t| t.get("error"))
+                                    .and_then(|e| e.get("message").or(Some(e)))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                                    .or_else(|| Some("Codex turn failed".into()))
+                            } else {
+                                None
+                            };
+                            let dur_ms = turn.and_then(|t| t.get("durationMs")).and_then(Value::as_u64);
+                            let usage = match (last_turn_usage.take(), dur_ms) {
+                                (Some(mut m), d) => {
+                                    m.duration_ms = d;
+                                    Some(m)
+                                }
+                                (None, Some(d)) => Some(TurnMetrics {
+                                    duration_ms: Some(d),
+                                    ..Default::default()
+                                }),
+                                (None, None) => None,
+                            };
+                            emit(ChatEvent::TurnCompleted { error: err, usage });
+                        }
+                        "error" => {
+                            if let Some(msg) = params.get("message").and_then(Value::as_str) {
+                                emit(ChatEvent::Error(msg.to_string()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            maybe_cmd = cmd_rx.recv() => {
+                let Some(cmd) = maybe_cmd else {
+                    break;
+                };
+                match cmd {
+                    ChatCommand::SendPrompt { text, attachments, model, effort, mode } => {
+                        if let Some(m) = model.clone() { current_model = Some(m.clone()); cfg.model = Some(m); }
+                        if let Some(e) = effort.clone() { current_effort = Some(e.clone()); cfg.effort = Some(e); }
+                        if let Some(md) = mode.clone() { current_mode = Some(md.clone()); cfg.mode = Some(md); }
+                        let effective_model = current_model
+                            .clone()
+                            .filter(|s| !s.is_empty() && s != "default")
+                            .or_else(|| known_models.first().map(|m| m.id.clone()));
+                        let pp = PendingPrompt {
+                            text,
+                            attachments,
+                            model: effective_model,
+                            effort: current_effort.clone(),
+                            mode: current_mode.clone(),
+                        };
+                        streamed_item_text = false;
+                        if let Some(tid) = thread_id.clone()
+                            && thread_attached
+                        {
+                            send_turn_start(&proc, next_id(), &tid, &pp, &cwd_str);
+                        } else if thread_resume_id.is_some() || thread_start_id.is_some() {
+                            pending_prompt = Some(pp);
+                        } else {
+                            let sid = next_id();
+                            thread_start_id = Some(sid);
+                            let mut params = json!({ "cwd": cwd_str });
+                            if let Some(m) = pp.model.as_deref().filter(|s| !s.is_empty() && *s != "default") {
+                                params["model"] = json!(m);
+                            }
+                            if let Some(ap) = pp
+                                .mode
+                                .as_deref()
+                                .filter(|m| matches!(*m, "on-request" | "untrusted" | "never"))
+                            {
+                                params["approvalPolicy"] = json!(ap);
+                            }
+                            pending_prompt = Some(pp);
+                            let _ = proc.send_json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": sid,
+                                "method": "thread/start",
+                                "params": params
+                            }));
+                        }
+                    }
+                    ChatCommand::Steer { text } => {
+                        if let (Some(tid), Some(turn_id)) = (thread_id.as_deref(), current_turn_id.as_deref()) {
+                            let _ = proc.send_json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": next_id(),
+                                "method": "turn/steer",
+                                "params": {
+                                    "threadId": tid,
+                                    "expectedTurnId": turn_id,
+                                    "input": [{ "type": "text", "text": text }]
+                                }
+                            }));
+                        }
+                    }
+                    ChatCommand::Compact => {
+                        if let Some(tid) = thread_id.as_deref() {
+                            let _ = proc.send_json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": next_id(),
+                                "method": "thread/compact/start",
+                                "params": { "threadId": tid }
+                            }));
+                        } else {
+                            emit(ChatEvent::Error("No active conversation to compact yet.".into()));
+                        }
+                    }
+                    ChatCommand::Interrupt => {
+                        if let (Some(tid), Some(turn_id)) = (thread_id.as_deref(), current_turn_id.as_deref()) {
+                            let _ = proc.send_json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": next_id(),
+                                "method": "turn/interrupt",
+                                "params": {
+                                    "threadId": tid,
+                                    "turnId": turn_id
+                                }
+                            }));
+                        }
+                    }
+                    ChatCommand::RespondApproval { request_id, decision, .. } => {
+                        if let Some(rpc_id) = pending_server_reqs.remove(&request_id) {
+                            let dec = match decision {
+                                ApprovalDecision::AllowOnce => "accept",
+                                ApprovalDecision::AllowSession => "acceptForSession",
+                                ApprovalDecision::Deny => "decline",
+                            };
+                            let _ = proc.send_json(&json!({
+                                "id": rpc_id,
+                                "result": { "decision": dec }
+                            }));
+                        }
+                    }
+                    ChatCommand::RespondQuestion { request_id, answers } => {
+                        if let Some(rpc_id) = pending_server_reqs.remove(&request_id) {
+                            let mut map = serde_json::Map::new();
+                            for (qid, vals) in answers {
+                                map.insert(qid, json!({ "answers": vals }));
+                            }
+                            let _ = proc.send_json(&json!({
+                                "id": rpc_id,
+                                "result": {
+                                    "answers": Value::Object(map)
+                                }
+                            }));
+                        }
+                    }
+                    ChatCommand::SetModel(m) => {
+                        current_model = Some(m.clone());
+                        cfg.model = Some(m.clone());
+                        let efforts = known_models
+                            .iter()
+                            .find(|x| x.id == m)
+                            .map(|x| x.efforts.clone());
+                        emit(ChatEvent::ConfigUpdated {
+                            models: None,
+                            current_model: Some(m),
+                            efforts,
+                            current_effort: None,
+                            modes: None,
+                            current_mode: None,
+                        });
+                    }
+                    ChatCommand::SetEffort(e) => {
+                        cfg.effort = Some(e.clone());
+                        current_effort = Some(e);
+                    }
+                    ChatCommand::SetMode(m) => {
+                        cfg.mode = Some(m.clone());
+                        current_mode = Some(m);
+                    }
+                    ChatCommand::Shutdown => {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let stderr_tail = proc.stderr_snapshot();
+    let _ = proc.child.start_kill();
+    let code = proc.child.wait().await.ok().and_then(|s| s.code());
+    emit(ChatEvent::Exited { code, stderr_tail });
+}
+
+fn send_turn_start(
+    proc: &NdjsonProcess,
+    id: i64,
+    thread_id: &str,
+    pp: &PendingPrompt,
+    cwd: &str,
+) {
+    let mut input_items = Vec::new();
+    let mut extra_files = Vec::new();
+    for att in &pp.attachments {
+        if att.is_image {
+            input_items.push(json!({
+                "type": "localImage",
+                "path": att.path.to_string_lossy()
+            }));
+        } else {
+            extra_files.push(att.path.display().to_string());
+        }
+    }
+    let final_text = if extra_files.is_empty() {
+        pp.text.clone()
+    } else if pp.text.trim().is_empty() {
+        extra_files.iter().map(|p| format!("@{p}")).collect::<Vec<_>>().join(" ")
+    } else {
+        format!(
+            "{}\n\nAttached files:\n{}",
+            pp.text,
+            extra_files.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n")
+        )
+    };
+    input_items.push(json!({ "type": "text", "text": final_text }));
+
+    let mut params = json!({
+        "threadId": thread_id,
+        "cwd": cwd,
+        "input": input_items
+    });
+    let clean_model = pp
+        .model
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "default");
+    let clean_effort = pp.effort.as_deref().filter(|s| !s.is_empty());
+    let is_plan = pp.mode.as_deref() == Some("plan");
+    if let Some(m) = clean_model {
+        params["model"] = json!(m);
+        // Set `collaborationMode` explicitly for both `"plan"` and `"default"` so entering AND
+        // exiting Codex Plan mode takes effect immediately on the active thread.
+        params["collaborationMode"] = json!({
+            "mode": if is_plan { "plan" } else { "default" },
+            "settings": {
+                "model": m,
+                "reasoning_effort": clean_effort,
+                "developer_instructions": Value::Null
+            }
+        });
+    } else if is_plan {
+        // Even if `model/list` has not resolved yet, still enforce Plan mode explicitly.
+        params["collaborationMode"] = json!({
+            "mode": "plan",
+            "settings": {
+                "reasoning_effort": clean_effort,
+                "developer_instructions": Value::Null
+            }
+        });
+    }
+    if let Some(e) = clean_effort {
+        params["effort"] = json!(e);
+    }
+    if !is_plan
+        && let Some(ap) = pp
+            .mode
+            .as_deref()
+            .filter(|s| matches!(*s, "on-request" | "untrusted" | "never"))
+    {
+        params["approvalPolicy"] = json!(ap);
+    }
+    let _ = proc.send_json(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "turn/start",
+        "params": params
+    }));
+}
+
+fn codex_approval_options() -> Vec<ApprovalOption> {
+    vec![
+        ApprovalOption {
+            id: "accept".into(),
+            label: "Allow".into(),
+            decision: ApprovalDecision::AllowOnce,
+        },
+        ApprovalOption {
+            id: "acceptForSession".into(),
+            label: "Always in session".into(),
+            decision: ApprovalDecision::AllowSession,
+        },
+        ApprovalOption {
+            id: "decline".into(),
+            label: "Deny".into(),
+            decision: ApprovalDecision::Deny,
+        },
+    ]
+}
+
+struct ParsedCodexModels {
+    models: Vec<ModelOption>,
+    default_model: Option<String>,
+    default_efforts: HashMap<String, String>,
+}
+
+fn parse_codex_models(result: &Value) -> ParsedCodexModels {
+    let Some(arr) = result.get("data").and_then(Value::as_array) else {
+        return ParsedCodexModels {
+            models: fallback_models(AgentKind::Codex),
+            default_model: None,
+            default_efforts: HashMap::new(),
+        };
+    };
+    let mut out = Vec::new();
+    let mut default_model = None;
+    let mut default_efforts = HashMap::new();
+    for m in arr {
+        if m.get("hidden").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(id) = m
+            .get("id")
+            .or_else(|| m.get("model"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        if m.get("isDefault").and_then(Value::as_bool) == Some(true) && default_model.is_none() {
+            default_model = Some(id.to_string());
+        }
+        if let Some(def_eff) = m.get("defaultReasoningEffort").and_then(Value::as_str)
+            && !def_eff.is_empty()
+        {
+            default_efforts.insert(id.to_string(), def_eff.to_string());
+        }
+        let label = m
+            .get("displayName")
+            .and_then(Value::as_str)
+            .unwrap_or(id)
+            .to_string();
+        let efforts = m
+            .get("supportedReasoningEfforts")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|e| e.get("reasoningEffort").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(ModelOption {
+            id: id.to_string(),
+            label,
+            tag: None,
+            efforts,
+        });
+    }
+    ParsedCodexModels {
+        models: if out.is_empty() {
+            fallback_models(AgentKind::Codex)
+        } else {
+            out
+        },
+        default_model,
+        default_efforts,
+    }
+}
+
+fn parse_codex_user_input(req_key: &str, params: &Value) -> Option<PendingQuestion> {
+    crate::model::parse_questions_json(
+        req_key,
+        crate::model::QuestionSubmitMode::Rpc,
+        params.get("questions")?,
+    )
+}
+
+fn handle_codex_item_started(item: &Value, emit: &impl Fn(ChatEvent)) {
+    let id = item.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
+    match itype {
+        "commandExecution" => {
+            let cmd = item.get("command").and_then(Value::as_str).unwrap_or("shell").to_string();
+            emit(ChatEvent::ToolStarted {
+                call_id: id,
+                kind: ToolKind::Bash,
+                title: "Ran".into(),
+                target: cmd,
+                input_preview: None,
+                diff: None,
+            });
+        }
+        "fileChange" => {
+            let (target, diff) = extract_codex_file_changes(item);
+            emit(ChatEvent::ToolStarted {
+                call_id: id,
+                kind: ToolKind::Edit,
+                title: "Edited".into(),
+                target,
+                input_preview: None,
+                diff,
+            });
+        }
+        "mcpToolCall" | "dynamicToolCall" => {
+            let tool = item.get("tool").and_then(Value::as_str).unwrap_or("Tool").to_string();
+            emit(ChatEvent::ToolStarted {
+                call_id: id,
+                kind: ToolKind::Mcp,
+                title: tool.clone(),
+                target: tool,
+                input_preview: item.get("arguments").and_then(|a| serde_json::to_string_pretty(a).ok()),
+                diff: None,
+            });
+        }
+        "webSearch" => {
+            let q = item.get("query").and_then(Value::as_str).unwrap_or("web").to_string();
+            emit(ChatEvent::ToolStarted {
+                call_id: id,
+                kind: ToolKind::Web,
+                title: "Searched".into(),
+                target: q,
+                input_preview: None,
+                diff: None,
+            });
+        }
+        _ => {}
+    }
+}
+
+fn handle_codex_item_completed(item: &Value, streamed_text: bool, emit: &impl Fn(ChatEvent)) {
+    let id = item.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
+    match itype {
+        "agentMessage" if !streamed_text => {
+            if let Some(text) = item.get("text").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                emit(ChatEvent::TextDelta(text.to_string()));
+            }
+        }
+        "commandExecution" => {
+            let exit = item.get("exitCode").and_then(Value::as_i64);
+            let output = item.get("aggregatedOutput").and_then(Value::as_str).map(str::to_string);
+            let status = if exit.is_some_and(|c| c != 0)
+                || item.get("status").and_then(Value::as_str) == Some("failed")
+            {
+                ToolStatus::Error
+            } else {
+                ToolStatus::Done
+            };
+            emit(ChatEvent::ToolCompleted {
+                call_id: id,
+                output,
+                diff: None,
+                status,
+            });
+        }
+        "fileChange" => {
+            let (_, diff) = extract_codex_file_changes(item);
+            let status = if item.get("status").and_then(Value::as_str) == Some("failed") {
+                ToolStatus::Error
+            } else {
+                ToolStatus::Done
+            };
+            emit(ChatEvent::ToolCompleted {
+                call_id: id,
+                output: None,
+                diff,
+                status,
+            });
+        }
+        "contextCompaction" => {
+            let summary = item
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            emit(ChatEvent::Compacted { summary });
+        }
+        "mcpToolCall" | "dynamicToolCall" | "webSearch" => {
+            let failed = item.get("error").is_some_and(|e| !e.is_null())
+                || item.get("status").and_then(Value::as_str) == Some("failed");
+            let output = item
+                .get("result")
+                .or_else(|| item.get("error"))
+                .and_then(|v| v.as_str().map(str::to_string).or_else(|| serde_json::to_string_pretty(v).ok()));
+            emit(ChatEvent::ToolCompleted {
+                call_id: id,
+                output,
+                diff: None,
+                status: if failed { ToolStatus::Error } else { ToolStatus::Done },
+            });
+        }
+        _ => {}
+    }
+}
+
+fn extract_codex_file_changes(item: &Value) -> (String, Option<String>) {
+    let Some(changes) = item.get("changes").and_then(Value::as_array) else {
+        return ("workspace files".into(), None);
+    };
+    let mut paths = Vec::new();
+    let mut diffs = Vec::new();
+    for ch in changes {
+        if let Some(p) = ch.get("path").and_then(Value::as_str) {
+            paths.push(p.to_string());
+        }
+        if let Some(d) = ch.get("diff").and_then(Value::as_str) {
+            diffs.push(d.to_string());
+        }
+    }
+    let target = match paths.len() {
+        0 => "workspace files".into(),
+        1 => paths[0].clone(),
+        n => format!("{} (+{} more)", paths[0], n - 1),
+    };
+    let diff = (!diffs.is_empty()).then(|| diffs.join("\n"));
+    (target, diff)
+}
+
+fn parse_codex_skills(result: &Value) -> Vec<SlashCommand> {
+    let Some(data) = result.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for entry in data {
+        let Some(skills) = entry.get("skills").and_then(Value::as_array) else {
+            continue;
+        };
+        for s in skills {
+            if s.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            let Some(name) = s.get("name").and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty()) else {
+                continue;
+            };
+            if !seen.insert(name.to_string()) {
+                continue;
+            }
+            let desc = s
+                .get("interface")
+                .and_then(|i| i.get("shortDescription"))
+                .and_then(Value::as_str)
+                .filter(|x| !x.trim().is_empty())
+                .or_else(|| s.get("description").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            out.push(SlashCommand {
+                name: name.to_string(),
+                description: desc,
+                argument_hint: None,
+                is_skill: true,
+                trigger_prefix: '$',
+            });
+        }
+    }
+    out
+}

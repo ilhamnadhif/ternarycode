@@ -355,12 +355,13 @@ impl App {
             keep = false;
         }
         // What the merge brings: commits, files, lines (loaded asynchronously on dialog open).
-        let stat_id = egui::Id::new(("merge-stat", id, &wt.base));
-        let stat_slot = match ui.data(|d| d.get_temp::<std::sync::Arc<parking_lot::Mutex<Option<(usize, u32, u32)>>>>(stat_id)) {
-            Some(slot) => slot,
+        type MergeStatSlot = (String, std::sync::Arc<parking_lot::Mutex<Option<(usize, u32, u32)>>>);
+        let stat_id = egui::Id::new(("merge-stat", id));
+        let stat_slot = match ui.data(|d| d.get_temp::<MergeStatSlot>(stat_id)).filter(|(b, _)| b == &wt.base) {
+            Some((_, slot)) => slot,
             None => {
                 let slot = std::sync::Arc::new(parking_lot::Mutex::new(None));
-                ui.data_mut(|d| d.insert_temp(stat_id, slot.clone()));
+                ui.data_mut(|d| d.insert_temp(stat_id, (wt.base.clone(), slot.clone())));
                 let slot_bg = slot.clone();
                 let path = path.clone();
                 let base = wt.base.clone();
@@ -569,13 +570,13 @@ impl App {
             },
         );
         if review {
-            ui.data_mut(|d| d.remove::<(usize, u32, u32)>(stat_id));
+            ui.data_mut(|d| d.remove::<MergeStatSlot>(stat_id));
             self.actions.push(Action::SelectProject(id));
             self.actions.push(Action::Review);
             return false;
         }
         if already_merged && (ok || enter) {
-            ui.data_mut(|d| d.remove::<(usize, u32, u32)>(stat_id));
+            ui.data_mut(|d| d.remove::<MergeStatSlot>(stat_id));
             self.actions.push(Action::RemoveWorktree(id));
             return false;
         }
@@ -585,13 +586,13 @@ impl App {
                 *error = None;
                 self.actions.push(Action::CommitAndMergeWorktree(id, message.trim().to_string()));
             } else {
-                ui.data_mut(|d| d.remove::<(usize, u32, u32)>(stat_id));
+                ui.data_mut(|d| d.remove::<MergeStatSlot>(stat_id));
                 self.actions.push(Action::MergeWorktreeNow(id));
                 keep = false;
             }
         }
         if !keep {
-            ui.data_mut(|d| d.remove::<(usize, u32, u32)>(stat_id));
+            ui.data_mut(|d| d.remove::<MergeStatSlot>(stat_id));
         }
         keep
     }
@@ -647,12 +648,13 @@ impl App {
                 keep = false;
             }
             // Its commits not merged (loaded asynchronously when the dialog opens).
-            let commits_id = egui::Id::new(("remove-commits", id, &wt.base));
-            let commits_slot = match ui.data(|d| d.get_temp::<std::sync::Arc<parking_lot::Mutex<Option<Vec<(String, String)>>>>>(commits_id)) {
-                Some(slot) => slot,
+            type RemoveCommitsSlot = (String, std::sync::Arc<parking_lot::Mutex<Option<Vec<(String, String)>>>>);
+            let commits_id = egui::Id::new(("remove-commits", id));
+            let commits_slot = match ui.data(|d| d.get_temp::<RemoveCommitsSlot>(commits_id)).filter(|(b, _)| b == &wt.base) {
+                Some((_, slot)) => slot,
                 None => {
                     let slot = std::sync::Arc::new(parking_lot::Mutex::new(None));
-                    ui.data_mut(|d| d.insert_temp(commits_id, slot.clone()));
+                    ui.data_mut(|d| d.insert_temp(commits_id, (wt.base.clone(), slot.clone())));
                     let slot_bg = slot.clone();
                     let w_path_bg = w_path.clone();
                     let base_bg = wt.base.clone();
@@ -749,7 +751,7 @@ impl App {
                 },
             );
             if !keep || remove || review {
-                ui.data_mut(|d| d.remove::<Vec<(String, String)>>(commits_id));
+                ui.data_mut(|d| d.remove::<RemoveCommitsSlot>(commits_id));
             }
         }
         if choice != branch.unwrap_or(!unmerged) {

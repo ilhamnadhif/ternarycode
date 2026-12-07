@@ -1052,6 +1052,221 @@ fn os_copy_files_to_clipboard(paths: &[std::path::PathBuf]) -> bool {
     try_write("xclip", &["-selection", "clipboard", "-i", "-t", "text/uri-list"])
 }
 
+/// Reads a copied image (PNG or TIFF converted to PNG) from the OS clipboard if present.
+#[cfg(target_os = "macos")]
+pub fn clipboard_image_png() -> Option<Vec<u8>> {
+    use objc2_app_kit::{
+        NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardTypePNG,
+        NSPasteboardTypeTIFF,
+    };
+    use objc2_foundation::NSDictionary;
+
+    let pb = NSPasteboard::generalPasteboard();
+    // SAFETY: NSPasteboardTypePNG / NSPasteboardTypeTIFF are static AppKit extern constants.
+    if let Some(data) = pb.dataForType(unsafe { NSPasteboardTypePNG }) {
+        let bytes = data.to_vec();
+        if !bytes.is_empty() {
+            return Some(bytes);
+        }
+    }
+    if let Some(tiff) = pb.dataForType(unsafe { NSPasteboardTypeTIFF })
+        && let Some(rep) = NSBitmapImageRep::imageRepWithData(&tiff)
+    {
+        let props = NSDictionary::new();
+        // SAFETY: passing an empty NSDictionary is documented by AppKit for PNG encoding.
+        if let Some(png) = unsafe {
+            rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props)
+        } {
+            let bytes = png.to_vec();
+            if !bytes.is_empty() {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+pub fn clipboard_image_png() -> Option<Vec<u8>> {
+    use std::ffi::c_void;
+
+    const CF_DIB: u32 = 8;
+    const CF_DIBV5: u32 = 17;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+        fn RegisterClipboardFormatW(lpsz_format: *const u16) -> u32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalLock(hmem: *mut c_void) -> *const u8;
+        fn GlobalUnlock(hmem: *mut c_void) -> i32;
+        fn GlobalSize(hmem: *mut c_void) -> usize;
+    }
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            // SAFETY: Constructed only after a successful `OpenClipboard`.
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+
+    // Helper copying a clipboard global memory handle into an owned `Vec<u8>`.
+    let read_format = |fmt: u32| -> Option<Vec<u8>> {
+        if fmt == 0 {
+            return None;
+        }
+        // SAFETY: Called only while the clipboard is open; handle is locked, copied, and unlocked.
+        unsafe {
+            let h = GetClipboardData(fmt);
+            if h.is_null() {
+                return None;
+            }
+            let size = GlobalSize(h);
+            if size == 0 || size > 64 * 1024 * 1024 {
+                return None;
+            }
+            let ptr = GlobalLock(h);
+            if ptr.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
+            GlobalUnlock(h);
+            Some(bytes)
+        }
+    };
+
+    // SAFETY: OpenClipboard is paired with RAII `ClipboardGuard` on success.
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let _guard = ClipboardGuard;
+        let png_name: [u16; 4] = [b'P' as u16, b'N' as u16, b'G' as u16, 0];
+        let cf_png = RegisterClipboardFormatW(png_name.as_ptr());
+        if let Some(png) = read_format(cf_png)
+            && png.starts_with(b"\x89PNG\r\n\x1a\n")
+        {
+            return Some(png);
+        }
+        if let Some(dib) = read_format(CF_DIBV5).or_else(|| read_format(CF_DIB)) {
+            return dib_to_png(&dib);
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn clipboard_image_png() -> Option<Vec<u8>> {
+    let try_png = |program: &str, args: &[&str]| -> Option<Vec<u8>> {
+        let out = command(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if out.status.success() && out.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
+            Some(out.stdout)
+        } else {
+            None
+        }
+    };
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && let Some(png) = try_png("wl-paste", &["--no-newline", "--type", "image/png"])
+    {
+        return Some(png);
+    }
+    try_png("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"])
+}
+
+/// Converts a Windows `CF_DIB` / `CF_DIBV5` bitmap buffer (24-bit or 32-bit uncompressed RGB/BGRA)
+/// into PNG bytes. Compiled on all platforms so unit tests verify the decoder cross-platform.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
+    use image::ImageEncoder as _;
+
+    if dib.len() < 40 {
+        return None;
+    }
+    let u32_le = |off: usize| -> u32 {
+        u32::from_le_bytes([dib[off], dib[off + 1], dib[off + 2], dib[off + 3]])
+    };
+    let i32_le = |off: usize| -> i32 {
+        i32::from_le_bytes([dib[off], dib[off + 1], dib[off + 2], dib[off + 3]])
+    };
+    let u16_le = |off: usize| -> u16 { u16::from_le_bytes([dib[off], dib[off + 1]]) };
+
+    let header_size = u32_le(0) as usize;
+    let width = i32_le(4);
+    let height_raw = i32_le(8);
+    let bpp = u16_le(14);
+    let compression = u32_le(16);
+    let clr_used = u32_le(32) as usize;
+
+    if header_size < 40 || width <= 0 || height_raw == 0 {
+        return None;
+    }
+    let w = width as usize;
+    let h = height_raw.unsigned_abs() as usize;
+    if w > 16_384 || h > 16_384 || !matches!(bpp, 24 | 32) || !matches!(compression, 0 | 3) {
+        return None;
+    }
+    let bottom_up = height_raw > 0;
+    let mask_bytes = if header_size == 40 && compression == 3 { 12 } else { 0 };
+    let data_offset = header_size.checked_add(mask_bytes)?.checked_add(clr_used.checked_mul(4)?)?;
+    let stride = if bpp == 24 { (w * 3 + 3) & !3 } else { w * 4 };
+    let needed = data_offset.checked_add(stride.checked_mul(h)?)?;
+    if dib.len() < needed {
+        return None;
+    }
+
+    let pixels = &dib[data_offset..needed];
+    let mut rgba = vec![0u8; w.checked_mul(h)?.checked_mul(4)?];
+    let mut any_nonzero_alpha = false;
+    for y in 0..h {
+        let src_y = if bottom_up { h - 1 - y } else { y };
+        let src_row = &pixels[src_y * stride..(src_y + 1) * stride];
+        let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
+        if bpp == 24 {
+            for x in 0..w {
+                dst_row[x * 4] = src_row[x * 3 + 2];
+                dst_row[x * 4 + 1] = src_row[x * 3 + 1];
+                dst_row[x * 4 + 2] = src_row[x * 3];
+                dst_row[x * 4 + 3] = 255;
+            }
+            any_nonzero_alpha = true;
+        } else {
+            for x in 0..w {
+                let a = src_row[x * 4 + 3];
+                if a != 0 {
+                    any_nonzero_alpha = true;
+                }
+                dst_row[x * 4] = src_row[x * 4 + 2];
+                dst_row[x * 4 + 1] = src_row[x * 4 + 1];
+                dst_row[x * 4 + 2] = src_row[x * 4];
+                dst_row[x * 4 + 3] = a;
+            }
+        }
+    }
+    // Windows GDI BitBlt screenshots frequently leave the 4th byte as 0 for opaque 32-bit DIBs.
+    if !any_nonzero_alpha {
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+    }
+
+    let mut out = Vec::new();
+    let enc = image::codecs::png::PngEncoder::new(&mut out);
+    enc.write_image(&rgba, w as u32, h as u32, image::ExtendedColorType::Rgba8).ok()?;
+    Some(out)
+}
+
 /// `path` quoted for PowerShell (the shell on Windows) when it needs it: single quotes, with
 /// `'` doubled inside.
 #[cfg(windows)]
@@ -1171,6 +1386,25 @@ mod tests {
                 std::path::PathBuf::from("/tmp/café.txt"),
             ]
         );
+    }
+
+    #[test]
+    fn converts_windows_dib_24bit_and_32bit_gdi_to_valid_png() {
+        // 2x1 bottom-up 32-bit GDI DIB with zero alpha (opaque red + blue pixels)
+        let mut dib = vec![0u8; 40 + 8];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes()); // biSize
+        dib[4..8].copy_from_slice(&2i32.to_le_bytes());  // biWidth
+        dib[8..12].copy_from_slice(&1i32.to_le_bytes()); // biHeight
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes()); // biBitCount
+        // Pixel 0 (BGRA): red = (0, 0, 255, 0), Pixel 1: blue = (255, 0, 0, 0)
+        dib[40..48].copy_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
+        let png = dib_to_png(&dib).expect("should encode PNG");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 1));
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [0, 0, 255, 255]);
     }
 }
 

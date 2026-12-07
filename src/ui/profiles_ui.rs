@@ -56,37 +56,40 @@ pub(super) fn paint_agent_tile(painter: &egui::Painter, rect: Rect, agent: Optio
     }
 }
 
-/// An account's state as a pill: In use (running), Ready, Limited, Cooling down, Error, or Off
-/// when it is left out of the failover order.
+/// An account's state as a pill: In use (running), Ready, Not signed in, Limited, Cooling down,
+/// Error, or Off when it is left out of the failover order.
 enum Pill {
     State(Status, &'static str),
     Icon(&'static str, &'static str, Color32),
 }
 
-fn profile_pill(state: ProfileState, enabled: bool, p: &style::Palette) -> Pill {
+fn profile_pill(state: ProfileState, enabled: bool, auth: AuthStatus, exhausted: bool, p: &style::Palette) -> Pill {
     if !enabled {
         return Pill::State(Status::Idle, t("Off"));
     }
     match state {
         ProfileState::Running => Pill::State(Status::Running, t("In use")),
-        ProfileState::Idle => Pill::State(Status::Done, t("Ready")),
         ProfileState::RateLimited => Pill::Icon(icons::HOURGLASS_MEDIUM, t("Limited"), p.rate_limited),
         ProfileState::Cooldown => Pill::Icon(icons::HOURGLASS_MEDIUM, t("Cooling down"), p.cooldown),
         ProfileState::Error => Pill::State(Status::Failed(1), t("Error")),
+        ProfileState::Idle if auth == AuthStatus::NotSignedIn => Pill::Icon(icons::KEY, t("Not signed in"), p.warn),
+        ProfileState::Idle if exhausted => Pill::Icon(icons::HOURGLASS_MEDIUM, t("Limited"), p.rate_limited),
+        ProfileState::Idle => Pill::State(Status::Done, t("Ready")),
     }
 }
 
 /// How wide [`paint_profile_pill`] draws.
-pub(super) fn profile_pill_width(painter: &egui::Painter, state: ProfileState, enabled: bool, p: &style::Palette) -> f32 {
-    match profile_pill(state, enabled, p) {
+pub(super) fn profile_pill_width(painter: &egui::Painter, state: ProfileState, enabled: bool, auth: AuthStatus, exhausted: bool, p: &style::Palette) -> f32 {
+    match profile_pill(state, enabled, auth, exhausted, p) {
         Pill::State(s, text) => kit::state_pill_width(painter, s, text),
         Pill::Icon(i, text, _) => kit::pill_width(painter, Some(i), text),
     }
 }
 
 /// Paints an account's state pill with its left edge at `left_center`.
-pub(super) fn paint_profile_pill(painter: &egui::Painter, left_center: egui::Pos2, state: ProfileState, enabled: bool, p: &style::Palette, dark: bool) -> Rect {
-    match profile_pill(state, enabled, p) {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_profile_pill(painter: &egui::Painter, left_center: egui::Pos2, state: ProfileState, enabled: bool, auth: AuthStatus, exhausted: bool, p: &style::Palette, dark: bool) -> Rect {
+    match profile_pill(state, enabled, auth, exhausted, p) {
         Pill::State(s, text) => kit::paint_state_pill(painter, left_center, s, text, p, dark),
         Pill::Icon(i, text, c) => kit::paint_pill(painter, left_center, Some(i), text, c, style::tint(c, dark)),
     }
@@ -335,7 +338,7 @@ impl App {
         let (running, limited, _errors, _) = self.telemetry_summary();
         let (total_5h, total_weekly) = self.deduped_window_totals();
         let enabled = profiles.iter().filter(|pr| pr.enabled).count();
-        let healthy = profiles.iter().filter(|pr| pr.enabled && self.profiles_rt.get(&pr.id).is_none_or(|r| r.is_healthy(now))).count();
+        let healthy = profiles.iter().filter(|pr| pr.enabled && self.profiles_rt.get(&pr.id).is_none_or(|r| r.is_ready(pr, now))).count();
         let cells = [
             (t("Agents running"), running.to_string(), p.text),
             (t("Healthy accounts"), format!("{healthy} / {enabled}"), if healthy > 0 { p.ok } else { p.text }),
@@ -490,26 +493,43 @@ impl App {
                     }
                     swr.on_hover_text(t("In the failover order"));
                     right = sw.left() - 10.0;
-                    let (auth_text, auth_c) = match auth {
-                        AuthStatus::SignedIn => (t("Signed in"), p.ok),
-                        AuthStatus::ApiKey => (t("API key"), p.text_muted),
-                        AuthStatus::NotSignedIn => (t("Not signed in"), p.warn),
-                        AuthStatus::Unknown => ("", p.text_faint),
-                    };
-                    if !auth_text.is_empty() {
-                        let g = galley(ui, auth_text, FontId::proportional(style::SMALL), auth_c, None, 16.0);
-                        right -= g.size().x;
-                        ui.painter().galley(pos2(right, cy - 8.0), g, auth_c);
-                        right -= 10.0;
+                    if auth == AuthStatus::NotSignedIn {
+                        let bw = kit::button_width(ui, Some(icons::KEY), t("Sign in"), None, true);
+                        let br = Rect::from_min_size(pos2(right - bw, cy - 11.0), vec2(bw, 22.0));
+                        let b = ui
+                            .scope_builder(egui::UiBuilder::new().max_rect(br), |ui| {
+                                kit::button_ex(ui, kit::Kind::Ghost, Some(icons::KEY), t("Sign in"), true)
+                            })
+                            .inner;
+                        if b.on_hover_text(tf("Sign in to {}", &[&prof.id])).clicked() {
+                            row_action = Some((prof.id.clone(), RowAction::SignIn));
+                        }
+                        right = br.left() - 10.0;
+                    } else {
+                        let (auth_text, auth_c) = match auth {
+                            AuthStatus::SignedIn => (t("Signed in"), p.ok),
+                            AuthStatus::ApiKey => (t("API key"), p.text_muted),
+                            AuthStatus::NotSignedIn | AuthStatus::Unknown => ("", p.text_faint),
+                        };
+                        if !auth_text.is_empty() {
+                            let g = galley(ui, auth_text, FontId::proportional(style::SMALL), auth_c, None, 16.0);
+                            right -= g.size().x;
+                            ui.painter().galley(pos2(right, cy - 8.0), g, auth_c);
+                            right -= 10.0;
+                        }
                     }
+                    let eff_state = rt.effective_state(now);
+                    let exhausted = rt.is_quota_exhausted(prof, now_unix);
                     let mut x = avatar.right() + 10.0;
+                    let left_clip = Rect::from_min_max(pos2(x, r1.top()), pos2(right.max(x), r1.bottom())).intersect(ui.clip_rect());
+                    let lp = ui.painter().with_clip_rect(left_clip);
                     let id_c = if prof.enabled { p.text } else { p.text_faint };
                     let idg = galley(ui, &prof.id, style::mono_semibold(style::DATA), id_c, None, 14.0);
                     let id_rect = Rect::from_min_size(pos2(x, cy - 7.0), idg.size());
-                    ui.painter().galley(id_rect.min, idg, id_c);
-                    ui.interact(id_rect, egui::Id::new(("profile-id", &prof.id)), Sense::hover()).on_hover_text(tf("Sign-in folder: {}", &[&dir]));
+                    lp.galley(id_rect.min, idg, id_c);
+                    ui.interact(id_rect.intersect(left_clip), egui::Id::new(("profile-id", &prof.id)), Sense::hover()).on_hover_text(tf("Sign-in folder: {}", &[&dir]));
                     x = id_rect.right() + 10.0;
-                    let pill_w = profile_pill_width(ui.painter(), rt.state, prof.enabled, &p);
+                    let pill_w = profile_pill_width(ui.painter(), eff_state, prof.enabled, auth, exhausted, &p);
                     let plan = rt.effective_plan().map(str::to_string);
                     let plan_w = plan.as_ref().map_or(0.0, |s| ui.painter().layout_no_wrap(s.to_uppercase(), style::mono(style::DATA), p.accent_text).size().x + 12.0 + 10.0);
                     let hint = prof
@@ -523,17 +543,17 @@ impl App {
                         job.wrap = egui::text::TextWrapping::truncate_at_width(hint_room);
                         let g = ui.painter().layout_job(job);
                         let gw = g.size().x;
-                        ui.painter().galley(pos2(x, cy - g.size().y / 2.0), g, p.text_faint);
+                        lp.galley(pos2(x, cy - g.size().y / 2.0), g, p.text_faint);
                         x += gw + 10.0;
                     }
                     if let Some(plan) = &plan
-                        && x + plan_w + pill_w <= right + 10.0
+                        && x + plan_w + pill_w <= right
                     {
-                        let b = paint_plan_badge(ui.painter(), pos2(x, cy), plan, 18.0, &p);
+                        let b = paint_plan_badge(&lp, pos2(x, cy), plan, 18.0, &p);
                         x = b.right() + 10.0;
                     }
-                    if x + pill_w <= right + 10.0 {
-                        paint_profile_pill(ui.painter(), pos2(x, cy), rt.state, prof.enabled, &p, dark);
+                    if x + pill_w <= right {
+                        paint_profile_pill(&lp, pos2(x, cy), eff_state, prof.enabled, auth, exhausted, &p, dark);
                     }
                     // The ⋯ menu.
                     egui::Popup::menu(&more_resp).align(egui::RectAlign::BOTTOM_END).width(220.0).show(|ui| {
@@ -563,12 +583,61 @@ impl App {
                         }
                     });
 
-                    // Row 2: the usage windows, under the avatar.
+                    // Row 2: the usage windows (including native multi-group quotas), under the avatar.
                     let indent = 56.0;
                     let room = w - indent;
-                    if meters.is_empty() {
+                    if !rt.usage.quota_groups.is_empty() {
+                        for grp in &rt.usage.quota_groups {
+                            let group_meters: Vec<Meter> = grp
+                                .buckets
+                                .iter()
+                                .map(|b| {
+                                    let expired = b.resets_at_unix.is_some_and(|ts| ts <= now_unix);
+                                    let used_pct = if expired {
+                                        0.0
+                                    } else {
+                                        ((1.0 - b.remaining_fraction) * 100.0).clamp(0.0, 100.0)
+                                    };
+                                    let lbl = match b.window.as_str() {
+                                        "5h" => "5h".to_string(),
+                                        "weekly" => "Wk".to_string(),
+                                        other => other.to_string(),
+                                    };
+                                    let reset = (!expired)
+                                        .then_some(b.resets_at_unix)
+                                        .flatten()
+                                        .and_then(|ts| {
+                                            let rem = ts.saturating_sub(now_unix);
+                                            (rem > 0).then(|| short_countdown(rem as u64))
+                                        });
+                                    Meter { label: lbl, pct: Some(used_pct), tokens: None, turns: 0, reset }
+                                })
+                                .collect();
+                            if group_meters.is_empty() {
+                                continue;
+                            }
+                            let (gr, _) = ui.allocate_exact_size(vec2(w, 14.0), Sense::hover());
+                            let gg = galley(ui, &grp.name, style::medium(style::LABEL), p.text_muted, None, 14.0);
+                            ui.painter().galley(pos2(gr.left() + indent, gr.top()), gg, p.text_muted);
+                            let (r2, _) = ui.allocate_exact_size(vec2(w, 14.0), Sense::hover());
+                            let rest: f32 = group_meters.iter().map(|m| meter_rest(ui.painter(), m, 36.0)).sum::<f32>()
+                                + 24.0 * (group_meters.len() - 1) as f32;
+                            let bars = group_meters.len().max(1);
+                            let bar_w = ((room - rest) / bars as f32).clamp(40.0, 120.0);
+                            let mut x = r2.left() + indent;
+                            let painter = ui.painter().with_clip_rect(r2.intersect(ui.clip_rect()));
+                            for m in &group_meters {
+                                x += paint_meter(&painter, pos2(x, r2.center().y), m, bar_w, 5.0, 36.0, true, &p) + 24.0;
+                            }
+                        }
+                    } else if meters.is_empty() {
                         let (r2, _) = ui.allocate_exact_size(vec2(w, 14.0), Sense::hover());
-                        let g = galley(ui, t("No usage reported yet"), style::mono(style::DATA), p.text_ghost, None, 14.0);
+                        let msg = if auth == AuthStatus::NotSignedIn {
+                            t("Sign in to use this account")
+                        } else {
+                            t("No usage reported yet")
+                        };
+                        let g = galley(ui, msg, style::mono(style::DATA), p.text_ghost, None, 14.0);
                         ui.painter().galley(pos2(r2.left() + indent, r2.top()), g, p.text_ghost);
                     } else {
                         let (r2, _) = ui.allocate_exact_size(vec2(w, 14.0), Sense::hover());
@@ -989,7 +1058,7 @@ impl App {
         let mut sessions: Vec<_> = self
             .panes
             .values()
-            .filter(|x| x.alive() && (x.tracker.agent.is_some() || x.active_profile.is_some()))
+            .filter(|x| x.is_live() && (x.tracker.agent.is_some() || x.active_profile.is_some()))
             .map(|x| {
                 let task = x.task.clone().or_else(|| x.tracker.message.clone());
                 (x.id, self.project_label(x.project), x.label(), x.active_profile.clone(), x.tracker.status, status::age(x.tracker.since), task)
@@ -1028,6 +1097,7 @@ impl App {
             }
         });
         if let Some(pane) = focus {
+            self.dialog = None;
             self.actions.push(Action::FocusPane(pane));
         }
 
@@ -1102,9 +1172,10 @@ impl App {
                 return None;
             }
             let id = self.resolved_pane_profile_id(pane, agent, &profiles);
-            let live = pane.alive()
+            let live = pane.is_live()
                 && pane.tracker.agent.is_some()
-                && !matches!(pane.tracker.fg, tc_core::status::Foreground::Shell | tc_core::status::Foreground::Gone);
+                && (pane.mode == tc_core::model::PaneMode::Chat
+                    || !matches!(pane.tracker.fg, tc_core::status::Foreground::Shell | tc_core::status::Foreground::Gone));
             Some((id, Some(agent), live))
         }) else {
             return;
@@ -1113,18 +1184,23 @@ impl App {
         let rt = active_id.as_deref().and_then(|id| self.profiles_rt.get(id));
         let prof_cfg = active_id.as_deref().and_then(|id| profiles.iter().find(|x| x.id == id));
         let dot = if let Some((r, c)) = rt.zip(prof_cfg) {
-            if r.state == ProfileState::RateLimited {
+            let eff = r.effective_state(now);
+            if eff == ProfileState::RateLimited || r.is_quota_exhausted(c, now_unix) {
                 p.rate_limited
+            } else if r.auth_status(c) == AuthStatus::NotSignedIn {
+                p.warn
             } else if let Some(used) = r.quota_5h_used_pct(c) {
-                if used >= 90.0 { p.rate_limited } else if used >= 70.0 { p.warn } else { profile_state_color(r.state, &p) }
+                if used >= 90.0 { p.rate_limited } else if used >= 70.0 { p.warn } else { profile_state_color(eff, &p) }
             } else {
-                profile_state_color(r.state, &p)
+                profile_state_color(eff, &p)
             }
         } else {
             p.idle
         };
         let detail = rt.zip(prof_cfg).and_then(|(r, c)| {
-            if let Some(secs) = r.reset_remaining_secs(now) {
+            if r.auth_status(c) == AuthStatus::NotSignedIn {
+                Some(format!("· {}", t("Not signed in")))
+            } else if let Some(secs) = r.reset_remaining_secs(now) {
                 Some(profiles::format_countdown(secs))
             } else if let Some(used) = r.quota_5h_used_pct(c) {
                 Some(format!("· {used:.0}%"))
@@ -1258,7 +1334,7 @@ impl App {
                 pr.enabled
                     && pr.id != banner.from_profile
                     && (cross || pr.agent == banner.agent)
-                    && self.profiles_rt.get(&pr.id).is_none_or(|rt| rt.is_healthy(now))
+                    && self.profiles_rt.get(&pr.id).is_none_or(|rt| rt.is_ready(pr, now))
             })
             .collect();
         candidates.sort_by_key(|pr| (pr.agent != banner.agent, pr.fallback_order, pr.id.as_str()));

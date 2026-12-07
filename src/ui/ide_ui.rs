@@ -529,11 +529,14 @@ impl App {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         ui.vertical(|ui| {
                         ui.set_width(if side { 240.0 } else { 380.0 });
-                        egui::ScrollArea::vertical().max_height(230.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("ide-completion-list").max_height(230.0).show(ui, |ui| {
                             for (row, &i) in pop.shown.iter().enumerate().take(100) {
                                 let it = &pop.items[i];
                                 let selected = row == pop.selected;
                                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
                                 if selected {
                                     ui.painter().rect_filled(rect, CornerRadius::same(4), p.accent_soft);
                                     if sel_changed {
@@ -544,16 +547,20 @@ impl App {
                                 }
                                 let (badge, color) = kind_badge(it.kind, &p);
                                 ui.painter().text(pos2(rect.left() + 12.0, rect.center().y), Align2::CENTER_CENTER, badge, egui::FontId::monospace(10.0), color);
-                                let mut job = egui::text::LayoutJob::simple_singleline(it.label.clone(), mono.clone(), p.text);
-                                job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() * 0.6);
-                                let g = ui.painter().layout_job(job);
-                                ui.painter().galley(pos2(rect.left() + 26.0, rect.center().y - g.size().y / 2.0), g, p.text);
+                                let mut detail_left = rect.right() - 6.0;
                                 if let Some(detail) = &it.detail {
                                     let mut job = egui::text::LayoutJob::simple_singleline(detail.clone(), egui::FontId::proportional(style::SMALL), p.text_faint);
-                                    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() * 0.36);
+                                    job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() * 0.36).max(40.0));
                                     let g = ui.painter().layout_job(job);
-                                    ui.painter().galley(pos2(rect.right() - 6.0 - g.size().x, rect.center().y - g.size().y / 2.0), g, p.text_faint);
+                                    detail_left = rect.right() - 6.0 - g.size().x;
+                                    ui.painter().galley(pos2(detail_left, rect.center().y - g.size().y / 2.0), g, p.text_faint);
+                                    detail_left -= 8.0;
                                 }
+                                let label_max = (detail_left - (rect.left() + 26.0)).max(40.0);
+                                let mut job = egui::text::LayoutJob::simple_singleline(it.label.clone(), mono.clone(), p.text);
+                                job.wrap = egui::text::TextWrapping::truncate_at_width(label_max);
+                                let g = ui.painter().layout_job(job);
+                                ui.painter().galley(pos2(rect.left() + 26.0, rect.center().y - g.size().y / 2.0), g, p.text);
                                 if resp.clicked() {
                                     clicked = Some(row);
                                 }
@@ -694,7 +701,7 @@ impl App {
                             }
                         }
                         if let Some(h) = hover {
-                            egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                            egui::ScrollArea::vertical().id_salt("ide-hover-docs").max_height(280.0).show(ui, |ui| {
                                 for (i, b) in h.blocks.iter().enumerate() {
                                     if b.code {
                                         let band = egui::Frame::NONE

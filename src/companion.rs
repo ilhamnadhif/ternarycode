@@ -63,6 +63,7 @@ pub enum CompanionCmd {
 pub struct CompanionSnapshot {
     pub host_os: String,
     pub failover_mode: String,
+    pub cross_provider: bool,
     pub projects: Vec<CompanionProject>,
     pub panes: Vec<CompanionPane>,
     pub profiles: Vec<CompanionProfile>,
