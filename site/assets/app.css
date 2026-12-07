@@ -82,18 +82,20 @@
 .k-pill.done { background: var(--done-t); color: var(--done); } .k-pill.fail { background: var(--fail-t); color: var(--fail); }
 .k-pill.lim { background: var(--lim-t); color: var(--lim); } .k-pill.idle, .k-pill.queue { background: var(--fill-sel); color: var(--tx-2); }
 
-/* agent marks on a small tile; project letters on their hue */
-.k-av { width: 16px; height: 16px; border-radius: 4px; background: var(--fill-active); display: inline-grid; place-items: center; flex: none; overflow: hidden; color: var(--tx-1); }
-.k-av > svg, .k-av > img { width: 11px; height: 11px; display: block; }
-.k-av > .ph { font-size: 11.5px; color: var(--tx-2); }
-.k-av.m { width: 20px; height: 20px; border-radius: 5px; }
-.k-av.m > svg, .k-av.m > img { width: 14px; height: 14px; } .k-av.m > .ph { font-size: 14px; }
-.k-pa { width: 20px; height: 20px; border-radius: 5px; display: inline-grid; place-items: center; flex: none;
-  font: 600 11px/14px "JBM", monospace; color: var(--hc); background: var(--hct); }
-.k-pa.s { width: 16px; height: 16px; border-radius: 4px; font-size: 10px; }
-.k-pa.blue { --hc: var(--h-blue); --hct: var(--h-blue-t); } .k-pa.violet { --hc: var(--h-violet); --hct: var(--h-violet-t); }
-.k-pa.green { --hc: var(--h-green); --hct: var(--h-green-t); } .k-pa.amber { --hc: var(--h-amber); --hct: var(--h-amber-t); }
-.k-pa.rose { --hc: var(--h-rose); --hct: var(--h-rose-t); } .k-pa.cyan { --hc: var(--h-cyan); --hct: var(--h-cyan-t); }
+/* frameless agent icons & sculpted metallic project folders (v0.3.44) */
+.k-av { width: 16px; height: 16px; display: inline-grid; place-items: center; flex: none; color: var(--tx-2); }
+.k-av > svg, .k-av > img { width: 14px; height: 14px; display: block; }
+.k-av > .ph { font-size: 13px; color: var(--tx-3); }
+.k-av.m { width: 18px; height: 18px; }
+.k-av.m > svg, .k-av.m > img { width: 16px; height: 16px; }
+.k-folder { position: relative; display: inline-grid; place-items: center; flex: none; }
+.k-fsvg { display: block; }
+.k-fdot { position: absolute; right: -1px; bottom: 0; width: 6px; height: 6px; border-radius: 50%; box-shadow: 0 0 0 1.6px var(--bg-window); }
+.k-fdot.sel { box-shadow: 0 0 0 1.6px var(--bg-raised); }
+.k-fdot.run { background: var(--run); } .k-fdot.inp { background: var(--inp); } .k-fdot.fail { background: var(--fail); } .k-fdot.done { background: var(--done); }
+.k-ibtn { position: relative; }
+.k-ib-dot { position: absolute; top: 4px; right: 4px; width: 5.5px; height: 5.5px; border-radius: 50%; box-shadow: 0 0 0 1.5px var(--bg-window); }
+.k-ib-dot.ok { background: var(--done); } .k-ib-dot.info { background: var(--run); }
 
 /* buttons: M 28 / S 24, radius 6 */
 .k-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 28px; padding: 0 12px; border-radius: 6px; flex: none;
@@ -127,18 +129,28 @@
 .k-sec .k-n { font: 11px/14px "JBM", monospace; color: var(--tx-4); }
 .k-sec .k-act { width: 22px; height: 22px; display: grid; place-items: center; border-radius: 5px; color: var(--tx-3); font-size: 14px; }
 .k-projects { display: flex; flex-direction: column; gap: 2px; min-height: 0; overflow: hidden; }
-.k-prow { height: 32px; flex: none; display: flex; align-items: center; gap: 9px; padding: 0 8px 0 6px; border-radius: 7px; color: var(--tx-2); }
+.k-gsep { height: 1px; margin: 5px 6px; background: var(--line-1); flex: none; }
+.k-ghead { height: 24px; flex: none; display: flex; align-items: center; gap: 6px; padding: 0 6px; color: var(--tx-3); font-size: 11px; font-weight: 500; }
+.k-ghead > .ph { font-size: 9.5px; color: var(--tx-4); }
+.k-ghead .k-gn { font: 11px/14px "JBM", monospace; color: var(--tx-4); }
+.k-prow { height: 32px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 8px; border-radius: 7px; color: var(--tx-2); }
 .k-prow .k-nm { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .k-prow.on { background: var(--bg-raised); box-shadow: inset 0 0 0 1px var(--line-1), var(--sh-raised); color: var(--tx-1); font-weight: 500; }
-.k-srow { height: 28px; flex: none; display: flex; align-items: center; gap: 7px; padding: 0 8px 0 6px; border-radius: 6px;
+.k-br-pill, .k-wt-pill { display: inline-flex; align-items: center; gap: 3px; height: 17px; padding: 0 5px; border-radius: 4px; flex: none;
+  background: var(--fill-hover); font: 10.5px/14px "JBM", monospace; color: var(--tx-3); }
+.k-wt-pill > .ph { font-size: 10px; }
+.k-srow { position: relative; height: 28px; flex: none; display: flex; align-items: center; gap: 7px; padding: 0 8px 0 8px; border-radius: 6px;
   font-size: 12px; line-height: 16px; color: var(--tx-2); white-space: nowrap; }
 .k-srow.on { background: var(--fill-sel); color: var(--tx-1); }
 .k-srow .k-nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .k-srow .k-meta { font: 11px/14px "JBM", monospace; color: var(--tx-3); }
-.k-srow > .ph { font-size: 14px; color: var(--tx-3); }
-.k-rail { width: 18px; align-self: stretch; display: flex; justify-content: center; flex: none; }
-.k-rail::before { content: ""; width: 1px; background: var(--line-2); }
-.k-usage { display: flex; flex-direction: column; gap: 7px; padding: 10px; border-radius: 8px; background: var(--fill-hover); flex: none; }
+.k-srow > .ph { font-size: 13px; color: var(--tx-3); }
+/* Conductor-style rounded L-elbow tree guides */
+.k-elbow { position: relative; width: 16px; align-self: stretch; flex: none; }
+.k-elbow::before { content: ""; position: absolute; left: 7px; top: 0; bottom: 0; width: 1px; background: var(--line-2); }
+.k-elbow.last::before { bottom: 50%; }
+.k-elbow::after { content: ""; position: absolute; left: 7px; top: 0; height: 50%; width: 9px; border-left: 1px solid var(--line-2); border-bottom: 1px solid var(--line-2); border-bottom-left-radius: 5px; }
+.k-usage { display: flex; flex-direction: column; gap: 6px; padding: 10px 8px; border-top: 1px solid var(--line-1); border-bottom: 1px solid var(--line-1); flex: none; }
 .k-usage .k-u1 { display: flex; align-items: center; gap: 8px; font-size: 12px; line-height: 16px; }
 .k-usage .k-u1 b { flex: 1; font-weight: 500; }
 .k-usage .k-u3 { display: flex; justify-content: space-between; font-size: 11px; line-height: 14px; color: var(--tx-3); }

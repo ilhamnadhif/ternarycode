@@ -1,11 +1,47 @@
-/* Slate components: plain functions that return HTML, composed the way the app composes its window
-   (spec: design/figcraft kit.py and components.py). app.css holds the tokens and the k- classes. */
+/* Slate (v0.3.44), the exact design system of TernaryCode drawn in HTML for the live preview.
+   Matches src/ui/kit.rs (sculpted metallic folders), src/ui/sidebar.rs (Active/Idle groups +
+   Conductor rounded tree elbows), src/ui/focus.rs (top bar + 5 panel toggles), and statusbar.rs. */
 
 const I = (n, cls = '') => { const cp = window.PH[n]; if (!cp) { console.warn('icon', n); return ''; } return `<i class="ph ${cls}">&#x${cp.toString(16)};</i>`; };
 const IF = (n, cls = '') => { const cp = window.PH[n]; if (!cp) { console.warn('icon', n); return ''; } return `<i class="phf ${cls}">&#x${cp.toString(16)};</i>`; };
 const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-// Theme follows explicit toggle (html[data-theme]), defaulting to Slate dark.
 const THEME = () => (document.documentElement.dataset.theme === 'light' ? 'light' : 'dark');
+
+/* Phosphor PLUGS icon (PanelTab::Services) as crisp inline SVG */
+const PLUGS_SVG = `<svg width="16" height="16" viewBox="0 0 256 256" fill="none" stroke="currentColor" stroke-width="18" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M144 144l-32-32"/><path d="M232 24l-24 24"/><path d="M24 232l24-24"/><path d="M132 100l24-24a24 24 0 0 1 33.94 0l14.06 14.06a24 24 0 0 1 0 33.94l-24 24"/><path d="M156 124l-24 24a24 24 0 0 1-33.94 0L84 133.94a24 24 0 0 1 0-33.94l24-24"/><path d="M116 140l-20 20"/><path d="M140 116l20-20"/></svg>`;
+
+/* ------------------------------------------------------------------ sculpted metallic folder (src/ui/kit.rs:1173) */
+const FOLDER_PAL = {
+  dark: {
+    idle:     ['#3E434F', '#5B6170', '#4A505E', 'rgba(255,255,255,.14)', 'rgba(0,0,0,.22)'],
+    hover:    ['#565D6D', '#81899C', '#6A7284', 'rgba(255,255,255,.22)', 'rgba(0,0,0,.25)'],
+    active:   ['#60687A', '#969FB3', '#7C8599', 'rgba(255,255,255,.28)', 'rgba(0,0,0,.27)'],
+    selected: ['#7B859C', '#CBD3E3', '#A7B1C4', 'rgba(255,255,255,.45)', 'rgba(0,0,0,.28)'],
+  },
+  light: {
+    idle:     ['#9BA2B0', '#BCC2CE', '#A5ACB9', 'rgba(255,255,255,.55)', 'rgba(0,0,0,.10)'],
+    hover:    ['#798294', '#9AA2B2', '#848C9E', 'rgba(255,255,255,.55)', 'rgba(0,0,0,.12)'],
+    active:   ['#596375', '#7B8599', '#667085', 'rgba(255,255,255,.45)', 'rgba(0,0,0,.13)'],
+    selected: ['#374151', '#525F73', '#3F4A5C', 'rgba(255,255,255,.35)', 'rgba(0,0,0,.15)'],
+  },
+};
+let _fid = 0;
+function folderSvg(tone = 'active', size = 17, th = THEME()) {
+  const [back, top, bot, rim, groove] = (FOLDER_PAL[th] || FOLDER_PAL.dark)[tone] || FOLDER_PAL.dark.active;
+  const gid = `tcf${++_fid}`;
+  return `<svg class="k-fsvg" width="${size}" height="${size}" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+    <defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${top}"/><stop offset="100%" stop-color="${bot}"/></linearGradient></defs>
+    <path d="M1.2 4.5C1.2 3.4 2.0 2.6 3.1 2.6H7.6C8.1 2.6 8.5 2.8 8.9 3.2L10.3 4.7H17.0C18.0 4.7 18.8 5.5 18.8 6.5V8.4H1.2V4.5Z" fill="${back}"/>
+    <line x1="2.0" y1="6.35" x2="18.0" y2="6.35" stroke="${groove}" stroke-width="0.9"/>
+    <rect x="1.2" y="6.6" width="17.6" height="10.8" rx="2.6" fill="url(#${gid})"/>
+    <line x1="3.0" y1="7.15" x2="17.0" y2="7.15" stroke="${rim}" stroke-width="0.9" stroke-linecap="round"/>
+  </svg>`;
+}
+function folderIcon(tone = 'active', opts = {}) {
+  const size = opts.size || 17;
+  const dot = opts.dot ? `<span class="k-fdot ${opts.dot} ${opts.selected ? 'sel' : ''}"></span>` : '';
+  return `<span class="k-folder" style="width:${size}px;height:${size}px">${folderSvg(tone, size, opts.theme || THEME())}${dot}</span>`;
+}
 
 /* ------------------------------------------------------------------ agent marks */
 const LOGO = {
@@ -16,13 +52,10 @@ const LOGO = {
   GM: c => `<svg viewBox="0 0 24 24" width="${c}" height="${c}"><path fill="#7AA7FF" d="M12 1.5c.8 5.2 4.3 9.7 10.5 10.5-6.2.8-9.7 5.3-10.5 10.5-.8-5.2-4.3-9.7-10.5-10.5C7.7 11.2 11.2 6.7 12 1.5Z"/></svg>`,
 };
 const AGN = { CC: 'Claude Code', Cx: 'Codex', OC: 'OpenCode', AG: 'Antigravity CLI', GM: 'Gemini CLI', SH: 'zsh' };
-// An agent's mark on its small tile; a shell shows >_.
-const av = (a, size = '') => `<span class="k-av ${size}">${a === 'SH' || !LOGO[a] ? I('terminal') : LOGO[a](24)}</span>`;
-// A project's letter on its hue.
-const pa = (p, size = '') => `<span class="k-pa ${p.hue} ${size}">${p.letter}</span>`;
+// Frameless crisp agent icon (as in v0.3.44 tabs & sidebar sessions).
+const av = (a, size = '') => `<span class="k-av ${size}">${a === 'SH' || !LOGO[a] ? I('terminal') : LOGO[a](size === 'm' ? 16 : 14)}</span>`;
 
 /* ------------------------------------------------------------------ status language */
-// One state, one glyph, one colour, one word, in every place it shows.
 const ST = {
   run:   { l: 'Running', g: 'circle-notch' },
   inp:   { l: 'Needs input', g: 'chat-circle-dots', f: 1 },
@@ -37,14 +70,12 @@ const pill = (st, label) => `<span class="k-pill ${st}">${si(st)}${label ?? ST[s
 
 /* ------------------------------------------------------------------ primitives */
 const kbd = k => `<span class="k-kbd">${k}</span>`;
-// o: {k: 'pri'|'sec'|'ghost', s: small, i: icon, sc: shortcut, attr}
 const btn = (label, o = {}) => `<span class="k-btn b-${o.k || 'sec'} ${o.s ? 's' : ''}" ${o.attr || ''}>${o.i ? I(o.i) : ''}${label}${o.sc ? `<span class="k-sc">${o.sc}</span>` : ''}</span>`;
-const ib = (n, o = {}) => `<span class="k-ibtn ${o.s ? 's' : ''} ${o.on ? 'on' : ''}">${I(n)}</span>`;
+const ib = (n, o = {}) => `<span class="k-ibtn ${o.s ? 's' : ''} ${o.on ? 'on' : ''}">${o.svg || I(n)}${o.dot ? `<span class="k-ib-dot ${o.dot}"></span>` : ''}</span>`;
 const track = (pct, cls = '') => `<span class="k-track"><i class="${cls}" style="width:${Math.max(0, Math.min(100, pct))}%"></i></span>`;
 
 /* ------------------------------------------------------------------ notice */
 const NOTICE = { inp: ['chat-circle-dots', 1], fail: ['x-circle', 1], done: ['check-circle', 1], info: ['clock-counter-clockwise', 0], lim: ['hourglass-medium', 1], neutral: ['power', 0] };
-// o: {body, pri, sec, dismiss, glyph, cls, priAttr}
 function notice(tone, title, o = {}) {
   const [g, f] = NOTICE[tone], gl = o.glyph || g;
   return `<div class="k-notice ${tone} ${o.cls || ''}">${f && !o.glyph ? IF(gl) : I(gl)}
@@ -52,28 +83,57 @@ function notice(tone, title, o = {}) {
     <span class="k-acts">${o.sec ? btn(o.sec, { s: true, attr: o.secAttr }) : ''}${o.pri ? btn(o.pri, { k: 'pri', s: true, sc: o.sc, attr: o.priAttr }) : ''}${o.dismiss ? `<span class="k-dis">${I('x')}</span>` : ''}</span></div>`;
 }
 
-/* ------------------------------------------------------------------ sidebar */
-// projects: [{n, letter, hue, st, count, on, sessions: [{a, t, meta, st, on}], worktrees: [{n, br, st}]}]
-function sidebar(o = {}) {
-  const rows = (o.projects || []).map(p => {
-    const row = `<div class="k-prow ${p.on ? 'on' : ''}" data-p="${p.n}">${pa(p)}<span class="k-nm">${p.n}</span>${p.count ? `<span class="k-count">${p.count}</span>` : ''}${p.st ? si(p.st) : ''}</div>`;
-    if (!p.on) return row;
-    const ss = (p.sessions || []).map(s => `<div class="k-srow ${s.on ? 'on' : ''}"><span class="k-rail"></span>${av(s.a)}<span class="k-nm">${s.t}</span><span class="k-meta">${s.meta || ''}</span>${s.st ? si(s.st) : ''}</div>`);
-    const wt = (p.worktrees || []).map(w => `<div class="k-srow"><span class="k-rail"></span>${I('git-fork')}<span class="k-nm">${w.n}</span><span class="k-meta">${w.br}</span>${w.st ? si(w.st) : ''}</div>`);
-    return row + ss.join('') + wt.join('');
+/* ------------------------------------------------------------------ sidebar (v0.3.44 Active / Idle groups + sculpted folders) */
+function renderProjectRow(p, isActive) {
+  const tone = p.on ? 'selected' : isActive ? 'active' : 'idle';
+  const dot = (p.st === 'inp' || p.st === 'run' || p.st === 'fail') ? p.st : '';
+  const expanded = Boolean(p.on && ((p.sessions && p.sessions.length) || (p.worktrees && p.worktrees.length)));
+  let right = '';
+  if (p.on && p.branch) {
+    right += `<span class="k-br-pill">${esc(p.branch)}</span>`;
+  } else if (!expanded) {
+    if (p.worktreesCount) right += `<span class="k-wt-pill">${I('git-fork')}${p.worktreesCount}</span>`;
+    if (p.count) right += `<span class="k-count">${p.count}</span>`;
+    if (p.st) right += si(p.st);
+  }
+  const row = `<div class="k-prow ${p.on ? 'on' : ''}" data-p="${p.n}">${folderIcon(tone, { size: 17, dot, selected: p.on })}<span class="k-nm">${p.n}</span>${right}</div>`;
+  if (!expanded) return row;
+  const children = [
+    ...(p.sessions || []).map(s => ({ kind: 's', ...s })),
+    ...(p.worktrees || []).map(w => ({ kind: 'w', ...w })),
+  ];
+  const kids = children.map((c, idx) => {
+    const last = idx === children.length - 1;
+    const guide = `<span class="k-elbow ${last ? 'last' : ''}"></span>`;
+    if (c.kind === 'w') {
+      return `<div class="k-srow">${guide}${I('git-fork')}<span class="k-nm">${c.n}</span><span class="k-meta">${c.br}</span>${c.st ? si(c.st) : ''}</div>`;
+    }
+    return `<div class="k-srow ${c.on ? 'on' : ''}">${guide}${av(c.a)}<span class="k-nm">${c.t}</span><span class="k-meta">${c.meta || ''}</span>${c.st ? si(c.st) : ''}</div>`;
   }).join('');
+  return row + kids;
+}
+
+function sidebar(o = {}) {
+  const list = o.projects || [];
+  const active = list.filter(p => p.st || p.on);
+  const idle = list.filter(p => !p.st && !p.on);
+  const groupHead = (label, count, sep) => `${sep ? '<div class="k-gsep"></div>' : ''}<div class="k-ghead">${I('caret-down')}<span class="k-gl">${label}</span><span class="k-gn">${count}</span></div>`;
+  const rows = [
+    active.length ? groupHead('Active', active.length, false) + active.map(p => renderProjectRow(p, true)).join('') : '',
+    idle.length ? groupHead('Idle', idle.length, active.length > 0) + idle.map(p => renderProjectRow(p, false)).join('') : '',
+  ].join('');
   const nav = (key, icon, label, right) => `<div class="k-navi ${o.nav === key ? 'on' : ''}" ${o.navAttr && o.navAttr[key] ? o.navAttr[key] : ''}>${I(icon)}<span class="k-sp">${label}</span>${right}</div>`;
   const u = o.usage;
   return `<aside class="k-sb">
-    <div class="k-sb-title"><span class="k-lights"><b></b><b></b><b></b></span><span class="k-sp"></span><span class="k-ib">${I('sidebar-simple')}</span></div>
+    <div class="k-sb-title"><span class="k-lights"><b></b><b></b><b></b></span><span class="k-sp"></span><span class="k-ib">${I('sidebar')}</span><span class="k-ib">${I('sidebar-simple')}</span></div>
     <div class="k-search">${I('magnifying-glass')}<span class="k-sp">Search…</span>${kbd('⌘K')}</div>
     <div class="k-nav">
       ${nav('inbox', 'tray', 'Inbox', o.inbox ? `<span class="k-count">${o.inbox}</span>` : '')}
       ${nav('overview', 'squares-four', 'Overview', '<span class="k-sc">⌘0</span>')}
-      ${nav('automations', 'clock', 'Automations', '')}
+      ${nav('automations', 'clock', 'Automations', '<span class="k-sc">⌥⌘A</span>')}
     </div>
     <div class="k-projects">
-      <div class="k-sec"><span class="k-lb">Projects</span><span class="k-n">${(o.projects || []).length}</span><span class="k-sp"></span><span class="k-act">${I('magnifying-glass')}</span><span class="k-act">${I('plus')}</span></div>
+      <div class="k-sec"><span class="k-lb">Projects</span><span class="k-n">${list.length}</span><span class="k-sp"></span><span class="k-act">${I('magnifying-glass')}</span><span class="k-act">${I('plus')}</span></div>
       ${rows}
     </div>
     <span class="k-sp"></span>
@@ -82,20 +142,23 @@ function sidebar(o = {}) {
   </aside>`;
 }
 
-/* ------------------------------------------------------------------ project bar */
-// o: {p, branch, changed, pr: [num, 'running'|'passed'|'failed'], server, panel}
+/* ------------------------------------------------------------------ project bar (v0.3.44) */
 function projectBar(o) {
   const PR = { running: [si('run'), 'checks running'], passed: [si('done'), 'checks passed'], failed: [si('fail'), 'check failed'] };
   const pr = o.pr ? `<span class="k-chip">${I('git-pull-request', 'k-acc-i')}<span class="k-t1">#${o.pr[0]}</span>${PR[o.pr[1]][0]}<span class="k-sans">${PR[o.pr[1]][1]}</span></span>` : '';
-  const tog = [['changes', 'git-diff'], ['files', 'folder-simple'], ['history', 'clock-counter-clockwise'], ['services', 'lightning'], ['browser', 'globe-simple']]
-    .map(([k, i]) => ib(i, { on: o.panel === k })).join('');
+  const tog = [
+    ['changes', 'git-diff'],
+    ['files', 'folder-simple'],
+    ['history', 'clock-counter-clockwise'],
+    ['services', null, PLUGS_SVG, o.server ? 'ok' : ''],
+    ['browser', 'globe-simple'],
+  ].map(([k, i, svg, dot]) => ib(i, { on: o.panel === k, svg, dot })).join('');
   return `<header class="k-pbar">
-    <span class="k-switch">${pa(o.p)}${o.p.n}${I('caret-down', 'k-car')}</span>
+    <span class="k-switch">${folderIcon('active', { size: 20 })}${o.p.n}${I('caret-down', 'k-car')}</span>
     <span class="k-chip">${I('git-branch')}${o.branch || 'main'}${o.changed ? ` · ${o.changed} changed` : ''}</span>
     ${pr}
     ${o.server ? `<span class="k-chip"><span class="k-live"></span>${o.server}${I('arrow-up-right', 'k-ext')}</span>` : ''}
     <span class="k-sp"></span>
-    ${btn('Commit', { i: 'git-commit', sc: '⇧⌘C' })}
     ${btn('Run agent', { k: 'pri', i: 'play', sc: '⇧⌘A' })}
     <span class="k-vline"></span>
     <span class="k-ptog">${tog}</span>
@@ -103,61 +166,46 @@ function projectBar(o) {
 }
 
 /* ------------------------------------------------------------------ stage */
-// tabs: [{a, t, st, on}]
-const tabStrip = tabs => `<div class="k-tabs">${tabs.map(t => `<span class="k-tab ${t.on ? 'on' : ''}">${av(t.a || 'SH')}${t.t}${t.st ? si(t.st) : ''}${t.on ? I('x', 'k-x') : ''}</span>`).join('')}
-  <span class="k-tadd">${I('plus')}</span><span class="k-sp"></span>${ib('square-split-horizontal', { s: true })}${ib('square-split-vertical', { s: true })}</div>`;
-// o: {a, name, st, stl, task, place, timer, profile, lim}
+const tabStrip = (tabs, profile) => `<div class="k-tabs">${tabs.map(t => `<span class="k-tab ${t.on ? 'on' : ''}">${av(t.a || 'SH')}${t.t}${t.st ? si(t.st) : ''}${t.on ? I('x', 'k-x') : ''}</span>`).join('')}
+  <span class="k-tadd">${I('plus')}</span><span class="k-sp"></span>
+  ${profile ? `<span class="k-prof"><span class="k-dot"></span>${profile}${I('caret-down', 'k-car')}</span>` : ''}
+  ${ib('square-split-horizontal', { s: true })}${ib('square-split-vertical', { s: true })}${ib('dots-three', { s: true })}</div>`;
 const paneHead = o => `<div class="k-ph">${o.a ? av(o.a) : I('terminal-window')}<span class="k-nm">${o.name}</span>${o.st ? pill(o.st, o.stl) : ''}
   ${o.task ? `<span class="k-task">${o.task}</span>` : '<span class="k-sp"></span>'}
   ${o.place ? `<span class="k-place">${o.place}</span>` : ''}${o.timer ? `<span class="k-timer">${o.timer}</span>` : ''}
   ${o.profile ? `<span class="k-prof"><span class="k-dot ${o.lim ? 'lim' : ''}"></span>${o.profile}${I('caret-down', 'k-car')}</span>` : ''}
   <span class="k-pmenu">${I('dots-three')}</span></div>`;
 const term = (lines, cls = '') => `<div class="k-term ${cls}">${lines.join('\n')}</div>`;
-// o: head options + {focus, wait, notice, lines, style}
 const pane = o => `<div class="k-pane ${o.focus ? 'focus' : ''} ${o.wait ? 'wait' : ''} ${o.notice ? 'notice' : ''}" style="${o.style || ''}">${paneHead(o)}${term(o.lines, o.tcls)}${o.notice || ''}</div>`;
 const hsplit = (...kids) => `<div class="k-split">${kids.join('')}</div>`;
 const vsplit = (...kids) => `<div class="k-split v">${kids.join('')}</div>`;
 
-/* ------------------------------------------------------------------ status bar */
-// o: {branch, ahead, lsp, waiting, running, mem}
+/* ------------------------------------------------------------------ status bar (v0.3.44 clean) */
 function statusBar(o = {}) {
   const wait = o.waiting
     ? `<span class="k-g">${si('inp')}<span class="k-wait">${o.waiting} waiting</span>${kbd('⌘J')}</span>`
     : `<span class="k-g">${I('check')}Nothing waiting</span>`;
   return `<footer class="k-stb">
-    <span class="k-g">${I('git-branch')}<span class="k-m k-t2">${o.branch || 'main'}</span><span class="k-m">${o.ahead || '↑2 ↓0'}</span></span>
-    <span class="k-g"><span class="k-lsp"></span><span class="k-m">${o.lsp || 'rust-analyzer'}</span></span>
-    <span class="k-g" style="gap:4px">${I('x-circle')}<span class="k-m">${o.errors ?? 0}</span>${I('warning')}<span class="k-m">${o.warnings ?? 2}</span></span>
+    <span class="k-g">${I('git-branch')}<span class="k-m k-t2">${o.branch || 'main'}</span></span>
     <span class="k-sp"></span>
     ${wait}
-    ${o.running ? `<span class="k-g" style="gap:6px">${si('run')}<span class="k-t2">${o.running} running</span></span>` : ''}
-    <span class="k-m">${o.mem || '312 MB'}</span>
+    <span class="k-g" style="gap:5px">${o.running ? si('run') : I('circle')}<span class="k-t2">${o.running ?? 0} running</span></span>
+    <span class="k-m">${o.mem || '188 MB'}</span>
   </footer>`;
 }
 
 /* ------------------------------------------------------------------ window */
-// o: {theme, sb, bar, stage, status}
 const win = o => `<div class="app ${o.theme || THEME()}"><div class="k-win">${o.sb}<div class="k-main">${o.bar}${o.stage}${o.status}</div></div></div>`;
-const stage = (tabs, body) => `<section class="k-sheet k-stage">${tabStrip(tabs)}${body}</section>`;
+const stage = (tabs, body, profile) => `<section class="k-sheet k-stage">${tabStrip(tabs, profile)}${body}</section>`;
 
-/* ------------------------------------------------------------------ Accounts & usage popover */
-// rows: [{a, id, plan, st, stl, p5, pw, reset}]
-const usagePop = rows => `<div class="k-pop">
-  <div style="display:flex;align-items:center"><h4>Accounts &amp; usage</h4><span class="k-sp"></span>${btn('Manage', { k: 'ghost', s: true })}</div>
-  ${rows.map(r => `<div class="k-acc"><div class="k-a1">${av(r.a)}${r.id}<span class="k-plan">${r.plan}</span><span class="k-sp"></span>${pill(r.st, r.stl)}</div>
-    <div class="k-meter"><span style="width:24px">5h</span>${track(r.p5, r.p5 >= 90 ? 'lim' : '')}<span class="k-v">${r.p5}%</span><span>${r.reset}</span></div>
-    <div class="k-meter"><span style="width:24px">Wk</span>${track(r.pw)}<span class="k-v">${r.pw}%</span></div></div>`).join('')}
-  <div style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--tx-2)">${I('lightning')}<span class="k-sp">Failover: switch automatically</span><span class="k-sw on"></span></div>
-</div>`;
-
-/* ------------------------------------------------------------------ the sample projects (design/figcraft data.py) */
+/* ------------------------------------------------------------------ sample projects */
 const PROJECTS = [
-  { n: 'storefront', letter: 'S', hue: 'blue' },
-  { n: 'ternarycode', letter: 'T', hue: 'violet' },
-  { n: 'api-gateway', letter: 'A', hue: 'green' },
-  { n: 'mobile-app', letter: 'M', hue: 'rose' },
-  { n: 'docs-site', letter: 'D', hue: 'amber' },
-  { n: 'infra', letter: 'I', hue: 'cyan' },
+  { n: 'storefront', branch: 'main', worktreesCount: 1 },
+  { n: 'ternarycode', branch: 'main' },
+  { n: 'api-gateway', branch: 'feat/ratelimit' },
+  { n: 'mobile-app', branch: 'dev' },
+  { n: 'docs-site', branch: 'main' },
+  { n: 'infra', branch: 'main' },
 ];
 const ps1 = (dir, br = 'main') => `<span class="b">~/code/${dir} </span><span class="m">${br} </span><span class="g">❯ </span>`;
 const CUR = '<span class="cur"> </span>';
@@ -180,11 +228,12 @@ const TX = {
   ],
   flutterFail: [
     `${ps1('mobile-app', 'dev')}flutter test`,
-    `00:04 +31: loading test/cart_test.dart`,
+    `<span class="d">00:04 +31: loading test/cart_test.dart</span>`,
     `<span class="r">00:05 +31 -1: Cart applies voucher [E]</span>`,
-    `<span class="r">  Expected: &lt;90.0&gt;</span>`,
-    `<span class="r">    Actual: &lt;100.0&gt;</span>`,
-    `<span class="d">  test/cart_test.dart 42:7  main.&lt;fn&gt;</span>`, '',
+    `  Expected: <span class="g">&lt;90.0&gt;</span>`,
+    `    Actual: <span class="r">&lt;100.0&gt;</span>`,
+    `  <span class="d">test/cart_test.dart 42:7  main.&lt;fn&gt;</span>`, '',
     `<span class="r">00:06 +44 -1: Some tests failed.</span>`,
+    `${ps1('mobile-app', 'dev')}${CUR}`,
   ],
 };

@@ -74,26 +74,26 @@
       desc: 'Inspect every file touched beside the agent, commit & open PRs with <span data-k="commit"><kbd>⇧</kbd><kbd>⌘</kbd><kbd>C</kbd></span>, or pull failing CI logs and merge conflict hunks straight into your agent.',
       pills: ['1-click Commit & PR', 'Fix failing CI logs', 'AI conflict resolver'],
     },
-    browser: {
-      img: 'assets/img/browser.webp',
-      alt: 'Built-in native Browser panel running a local web app beside Claude Code',
-      title: 'A native browser your agents can drive live.',
-      desc: 'Powered by WebKit, WebView2, and WebKitGTK. Agents open dev servers, click, type, inspect DOM & console logs — and you click in to take over anytime.',
-      pills: ['Real input events', 'Resizable console drawer', 'Isolated profiles'],
+    services: {
+      img: 'assets/img/services.webp',
+      alt: 'Services panel running web and api dev services with auto-port isolation, live logs, and top-bar preview chip',
+      title: 'Isolated dev services per worktree, zero port clashes.',
+      desc: 'Define <code class="mono">[services]</code> in <code class="mono">.ternarycode.toml</code> behind a SHA-256 trust gate. Watch live logs, open in the built-in browser, or send error logs straight to your agent.',
+      pills: ['Auto port offset', 'SHA-256 trust gate', 'Send logs to Agent'],
     },
     files: {
       img: 'assets/img/files.webp',
-      alt: 'Built-in code editor with LSP diagnostics and file tree next to the running agent',
+      alt: 'Built-in code editor with file tree, highlighted selection, Ask Agent pill, and inline composer strip',
       title: 'LSP-powered editor with inline Ask Agent.',
-      desc: 'Jump to definitions with rust-analyzer, TypeScript, gopls, or pyright. Highlight lines to open <b>Ask Agent</b> inline, or preview PDFs, CSVs, and Office docs natively.',
+      desc: 'Highlight any lines to open <b>Ask Agent</b> inline with exact file and line range context, collapse the file tree anytime, or preview PDFs, CSVs, and Office docs natively.',
       pills: ['Selection → Ask Agent', 'Built-in LSP', 'Collapsible file tree'],
     },
-    accounts: {
-      img: 'assets/img/accounts.webp',
-      alt: 'Settings Accounts page with multi-account 5-hour and weekly usage meters and automatic failover',
-      title: 'Multiple accounts per agent. Zero logout dance.',
-      desc: 'Stack Claude Code and Codex logins in isolated folders with live 5-hour and weekly meters. Automatic failover resumes the exact same conversation when a limit hits.',
-      pills: ['Isolated 0o700 folders', '5h & weekly meters', 'Auto-resume failover'],
+    palette: {
+      img: 'assets/img/palette.webp',
+      alt: 'Command palette open on the Prompts scope with project templates, built-in prompts, and live preview',
+      title: 'Reusable prompt library right inside ⌘K.',
+      desc: 'Type <kbd>/</kbd> in <span data-k="palette"><kbd>⌘</kbd><kbd>K</kbd></span> to browse built-in, custom, and repo <code class="mono">[[prompts]]</code> templates with live preview — <kbd>↵</kbd> sends, <kbd>⇧↵</kbd> inserts.',
+      pills: ['Repo [[prompts]]', 'Full Settings CRUD', 'Instant ⌘K / search'],
     },
     overview: {
       img: 'assets/img/overview.webp',
@@ -350,12 +350,21 @@
   let lastW = innerWidth;
   addEventListener('resize', () => { if (Math.abs(innerWidth - lastW) > 80) { lastW = innerWidth; drawFields(); } });
 
-  /* ---------------------------------------------------------- reveal on scroll */
+  /* ---------------------------------------------------------- reveal on scroll (pre-triggers 220px early, never blank) */
+  const revealAll = () => {
+    const h = innerHeight + 220;
+    $$('.rv:not(.in)').forEach(el => {
+      if (el.getBoundingClientRect().top < h) el.classList.add('in');
+    });
+  };
   if ('IntersectionObserver' in window) {
     const io = new IntersectionObserver(es => es.forEach(e => {
       if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); }
-    }), { rootMargin: '0px 0px -6% 0px' });
+    }), { rootMargin: '220px 0px 220px 0px', threshold: 0.01 });
     $$('.rv').forEach(el => io.observe(el));
+    addEventListener('scroll', revealAll, { passive: true });
+    addEventListener('hashchange', () => setTimeout(revealAll, 40));
+    revealAll();
   } else {
     $$('.rv').forEach(el => el.classList.add('in'));
   }

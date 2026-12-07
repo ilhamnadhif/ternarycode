@@ -256,12 +256,13 @@
     const waiting = P.filter(p => S.st[p] === 'inp').length;
     const running = 1 + ['storefront', 'ternarycode', 'api-gateway'].filter(p => S.st[p] === 'run').length;
     const proj = PROJECTS.find(p => p.n === S.view);
+    const prof = S.view === 'storefront' ? `claude1 · ${usagePct()}%` : S.view === 'ternarycode' ? 'codex1 · 18%' : S.view === 'api-gateway' ? 'claude2 · 12%' : '';
     return {
       q, html: win({
         sb: sidebar({ projects, inbox: q.length, navAttr: { inbox: 'data-jump' }, usage: { a: 'CC', label: 'Claude · claude1', pct: usagePct(), reset: 'resets 2h 14m' } }),
         bar: projectBar({ p: proj, ...sc.bar }),
-        stage: stage(sc.tabs, sc.body),
-        status: statusBar({ branch: sc.bar.branch, lsp: sc.lsp, waiting, running, mem: `${308 + Math.floor(vt / 4000) % 6} MB` }),
+        stage: stage(sc.tabs, sc.body, prof),
+        status: statusBar({ branch: sc.bar.branch, waiting, running, mem: `${182 + Math.floor(vt / 4000) % 7} MB` }),
       }),
     };
   }
@@ -360,7 +361,7 @@
   /* ------------------------------------------------------------ scale, theme & clock */
   const scaler = host.parentElement;
   const fit = () => { const s = scaler.clientWidth / 1440; host.style.transform = `scale(${s})`; scaler.style.height = `${Math.round(900 * s)}px`; };
-  new ResizeObserver(fit).observe(scaler);
+  new ResizeObserver(() => requestAnimationFrame(fit)).observe(scaler);
   fit();
   if (window.matchMedia) {
     const mq = matchMedia('(prefers-color-scheme: light)');

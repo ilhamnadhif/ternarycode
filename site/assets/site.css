@@ -590,7 +590,7 @@ h2 .q { color: var(--fg-3); }
 @media (max-width: 720px) { .foot-g { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } .foot-g > div:first-child { grid-column: 1 / -1; } }
 
 /* ============================================================== REVEAL */
-.rv { opacity: 0; transform: translateY(14px); transition: opacity .65s cubic-bezier(.2,.8,.2,1), transform .65s cubic-bezier(.2,.8,.2,1); }
+.rv { opacity: 0; transform: translateY(10px); transition: opacity .36s ease, transform .36s cubic-bezier(.2,.8,.2,1); }
 .rv.in, .no-js .rv { opacity: 1; transform: none; }
 .hero-in > * { animation: rise .75s cubic-bezier(.2,.8,.2,1) both; }
 .hero-in > :nth-child(2) { animation-delay: .05s; }
