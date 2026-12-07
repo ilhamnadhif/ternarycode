@@ -308,11 +308,27 @@ pub fn resolve_markdown_link(url: &str, cwd: &Path) -> Option<ResolvedLink> {
     if raw.starts_with("http://") || raw.starts_with("https://") {
         return Some(ResolvedLink::OpenUrl(raw.to_string()));
     }
-    let stripped = raw.strip_prefix("file://").unwrap_or(raw);
+    let (is_file_url, stripped) = if let Some(rest) = raw.strip_prefix("file://localhost") {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix("file://") {
+        (true, rest)
+    } else {
+        (false, raw)
+    };
     let (path_part, line) = split_path_and_line(stripped);
-    let decoded = percent_decode(path_part);
+    let mut decoded = percent_decode(path_part);
+    // RFC 8089 Windows `file:///C:/...` URIs carry a leading `/` before the drive letter;
+    // strip it so `PathBuf` resolves cleanly as `C:/...` on Windows (and cross-platform tests).
+    if is_file_url
+        && let Some(after_slash) = decoded.strip_prefix('/')
+        && is_windows_drive_path(after_slash)
+    {
+        decoded = after_slash.to_string();
+    }
     let candidate = PathBuf::from(&decoded);
-    if candidate.is_absolute() {
+    if candidate.is_absolute()
+        || (is_file_url && (decoded.starts_with('/') || is_windows_drive_path(&decoded)))
+    {
         return Some(ResolvedLink::OpenFile { path: candidate, line });
     }
     let joined = cwd.join(&candidate);
@@ -320,6 +336,14 @@ pub fn resolve_markdown_link(url: &str, cwd: &Path) -> Option<ResolvedLink> {
         return Some(ResolvedLink::OpenFile { path: joined, line });
     }
     None
+}
+
+fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
 }
 
 fn split_path_and_line(raw: &str) -> (&str, Option<usize>) {
@@ -447,6 +471,13 @@ mod tests {
             resolve_markdown_link("file:///Users/me/app/src/main.rs#L42-L55", cwd),
             Some(ResolvedLink::OpenFile {
                 path: PathBuf::from("/Users/me/app/src/main.rs"),
+                line: Some(42),
+            })
+        );
+        assert_eq!(
+            resolve_markdown_link("file:///C:/Users/me/app/src/main.rs#L42-L55", cwd),
+            Some(ResolvedLink::OpenFile {
+                path: PathBuf::from("C:/Users/me/app/src/main.rs"),
                 line: Some(42),
             })
         );
