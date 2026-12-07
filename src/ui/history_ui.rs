@@ -14,8 +14,10 @@ use crate::i18n::{t, tf};
 
 /// A commit's row in the list.
 const COMMIT_ROW_H: f32 = 56.0;
-/// The list's column once the panel is expanded.
-const LIST_W: f32 = 420.0;
+/// The list's default column width once the panel is expanded.
+const LIST_W: f32 = 380.0;
+/// Height of a minimized pane's restore bar.
+const COLLAPSED_BAR_H: f32 = 30.0;
 /// The narrowest commit side that offers Unified | Split.
 const SPLIT_MIN_W: f32 = 760.0;
 
@@ -41,6 +43,7 @@ struct Asks {
     select_issue: Option<usize>,
     switch_tab: Option<HistoryTab>,
     fix_in_worktree: Option<(String, Option<String>, String)>,
+    fix_pr_ci: Option<(u64, String, String)>,
     toggle_prs: bool,
     split: Option<bool>,
     open_url: Option<String>,
@@ -49,6 +52,12 @@ struct Asks {
     query: Option<String>,
     run_in_term: Option<String>,
     to_terminal: bool,
+    toggle_list_collapsed: bool,
+    toggle_detail_collapsed: bool,
+    toggle_files_collapsed: bool,
+    set_list_width: Option<f32>,
+    set_list_ratio: Option<f32>,
+    set_files_ratio: Option<f32>,
 }
 
 impl App {
@@ -60,258 +69,393 @@ impl App {
         let p = style::pal(ui);
         let Some(h) = self.history.as_ref() else { return };
         let pid = h.project;
+        let tab = h.tab;
         let wide = body.width() >= review::WIDE_W;
-        let (list_col, detail) = if wide {
-            let col = Rect::from_min_max(body.min, pos2(body.left() + LIST_W, body.bottom()));
-            ui.painter().vline(col.right() - 0.5, col.y_range(), Stroke::new(1.0, p.border));
-            (col, Rect::from_min_max(pos2(col.right(), body.top()), body.max))
-        } else {
-            let y = body.top() + stacked_split_h(body.height());
-            ui.painter().hline(body.x_range(), y + 0.5, Stroke::new(1.0, p.border));
-            (Rect::from_min_max(body.min, pos2(body.right(), y)), Rect::from_min_max(pos2(body.left(), y + 1.0), body.max))
-        };
+        let list_collapsed = h.list_collapsed;
+        let detail_collapsed = !list_collapsed && h.detail_collapsed;
+        let mut list_width = h.list_width;
+        let mut list_ratio = h.list_ratio;
+        let list_lo = 200.0_f32.min(body.width() * 0.45);
+        let list_hi = (body.width() - 240.0).max(list_lo);
         let mut asks = Asks::default();
+
+        let (list_col, detail, split_pos) = if list_collapsed {
+            let bar = Rect::from_min_size(body.min, vec2(body.width(), COLLAPSED_BAR_H.min(body.height())));
+            ui.painter().rect_filled(bar, CornerRadius::ZERO, p.hover);
+            ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, p.border));
+            let (icon, label) = match tab {
+                HistoryTab::Commits => (icons::GIT_COMMIT, crate::i18n::count(h.commits.len(), t("1 commit"), t("{} commits"))),
+                HistoryTab::PullRequests => (icons::GIT_PULL_REQUEST, crate::i18n::count(h.open_prs.len(), t("1 pull request"), t("{} pull requests"))),
+                HistoryTab::Issues => (icons::BUG, crate::i18n::count(h.open_issues.len(), t("1 issue"), t("{} issues"))),
+            };
+            let bar_resp = ui.interact(bar, egui::Id::new(("history-restore-list-bar", pid)), Sense::click());
+            let inner = Rect::from_min_max(pos2(bar.left() + 10.0, bar.top()), pos2(bar.right() - 8.0, bar.bottom()));
+            let mut restore = bar_resp.clicked();
+            ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                kit::icon(ui, icon, 13.0, p.text_muted);
+                ui.label(RichText::new(label).font(style::medium(style::SMALL)).color(p.text_muted));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn = kit::button_ex(
+                        ui,
+                        kit::Kind::Ghost,
+                        Some(if wide { icons::SIDEBAR_SIMPLE } else { icons::CARET_DOWN }),
+                        t("Show list"),
+                        true,
+                    );
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("history-toggle-list", btn.rect);
+                    if btn.clicked() {
+                        restore = true;
+                    }
+                });
+            });
+            if bar_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if restore {
+                asks.toggle_list_collapsed = true;
+            }
+            (None, Some(Rect::from_min_max(pos2(body.left(), bar.bottom()), body.max)), None)
+        } else if detail_collapsed {
+            let bar = Rect::from_min_max(pos2(body.left(), (body.bottom() - COLLAPSED_BAR_H).max(body.top())), body.max);
+            ui.painter().rect_filled(bar, CornerRadius::ZERO, p.hover);
+            ui.painter().hline(bar.x_range(), bar.top() + 0.5, Stroke::new(1.0, p.border));
+            let label = match tab {
+                HistoryTab::Commits => h
+                    .commits
+                    .get(h.selected)
+                    .map(|c| format!("{} · {}", c.short, clip_history_text(&c.subject, 64)))
+                    .unwrap_or_else(|| t("Commit detail").to_string()),
+                HistoryTab::PullRequests => h
+                    .open_prs
+                    .get(h.selected_pr)
+                    .map(|pr| format!("#{} · {}", pr.number, clip_history_text(&pr.title, 64)))
+                    .unwrap_or_else(|| t("Pull request detail").to_string()),
+                HistoryTab::Issues => h
+                    .open_issues
+                    .get(h.selected_issue)
+                    .map(|iss| format!("#{} · {}", iss.number, clip_history_text(&iss.title, 64)))
+                    .unwrap_or_else(|| t("Issue detail").to_string()),
+            };
+            let bar_resp = ui.interact(bar, egui::Id::new(("history-restore-detail-bar", pid)), Sense::click());
+            let inner = Rect::from_min_max(pos2(bar.left() + 10.0, bar.top()), pos2(bar.right() - 8.0, bar.bottom()));
+            let mut restore = bar_resp.clicked();
+            ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add(egui::Label::new(RichText::new(label).size(style::SMALL).color(p.text_muted)).truncate());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn = kit::button_ex(ui, kit::Kind::Ghost, Some(icons::CARET_UP), t("Show detail"), true);
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("history-toggle-detail", btn.rect);
+                    if btn.clicked() {
+                        restore = true;
+                    }
+                });
+            });
+            if bar_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if restore {
+                asks.toggle_detail_collapsed = true;
+            }
+            (Some(Rect::from_min_max(body.min, pos2(body.right(), bar.top()))), None, None)
+        } else if wide {
+            let col_w = list_width.clamp(list_lo, list_hi).round();
+            let col = Rect::from_min_max(body.min, pos2(body.left() + col_w, body.bottom()));
+            let det = Rect::from_min_max(pos2(col.right(), body.top()), body.max);
+            (Some(col), Some(det), Some(col.right()))
+        } else {
+            let y = body.top() + stacked_split_h_with(body.height(), list_ratio);
+            (
+                Some(Rect::from_min_max(body.min, pos2(body.right(), y))),
+                Some(Rect::from_min_max(pos2(body.left(), y + 1.0), body.max)),
+                Some(y),
+            )
+        };
         let keys_id = egui::Id::new("history-keys");
         let filter_id = egui::Id::new(("history-filter", pid));
 
         // ----- the forge, tabs (Commits | PRs | Issues), the filter -------------------------
-        let pad = 12.0;
-        let x0 = list_col.left() + pad;
-        let w = list_col.width() - pad * 2.0;
-        let card_bottom = self.history_forge_card(ui, pos2(x0, list_col.top() + pad), w, &mut asks);
-        let Some(h) = self.history.as_ref() else { return };
-        let tab = h.tab;
-        let prs_lbl = if h.open_prs.is_empty() {
-            t("PRs").to_string()
-        } else {
-            format!("{}  {}", t("PRs"), h.open_prs.len())
-        };
-        let issues_lbl = if h.open_issues.is_empty() {
-            t("Issues").to_string()
-        } else {
-            format!("{}  {}", t("Issues"), h.open_issues.len())
-        };
-        let tab_opts = [
-            kit::Seg::new(t("Commits"), t("Git commit history")).icon(icons::GIT_COMMIT),
-            kit::Seg::new(&prs_lbl, t("Open Pull Requests & review comments")).icon(icons::GIT_PULL_REQUEST),
-            kit::Seg::new(&issues_lbl, t("Open Issues · 1-click Fix in worktree")).icon(icons::BUG),
-        ];
-        let tab_on = match tab {
-            HistoryTab::Commits => 0,
-            HistoryTab::PullRequests => 1,
-            HistoryTab::Issues => 2,
-        };
-        let tab_rect = Rect::from_min_size(pos2(x0, card_bottom + 8.0), vec2(w, kit::SEGMENTED_H));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(tab_rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-            let sw = kit::segmented_width(ui, &tab_opts).min(tab_rect.width());
-            let (sr, _) = ui.allocate_exact_size(vec2(sw, kit::SEGMENTED_H), Sense::hover());
-            #[cfg(debug_assertions)]
-            for (r, name) in kit::segment_rects(sr, 3).into_iter().zip(["history-tab:commits", "history-tab:prs", "history-tab:issues"]) {
-                crate::devtest::record(name, r);
-            }
-            if let Some(i) = kit::segmented_in(ui, sr, egui::Id::new(("history-tabs", pid)), &tab_opts, tab_on) {
-                let next = match i {
-                    0 => HistoryTab::Commits,
-                    1 => HistoryTab::PullRequests,
-                    _ => HistoryTab::Issues,
-                };
-                if next != tab {
-                    asks.switch_tab = Some(next);
+        let (list_rect, filter_rect, filter_focused, q) = if let Some(list_col) = list_col {
+            let pad = 12.0;
+            let x0 = list_col.left() + pad;
+            let w = (list_col.width() - pad * 2.0).max(40.0);
+            let card_bottom = self.history_forge_card(ui, pos2(x0, list_col.top() + pad), w, &mut asks);
+            let Some(h) = self.history.as_ref() else { return };
+            let prs_lbl = if h.open_prs.is_empty() {
+                t("PRs").to_string()
+            } else {
+                format!("{}  {}", t("PRs"), h.open_prs.len())
+            };
+            let issues_lbl = if h.open_issues.is_empty() {
+                t("Issues").to_string()
+            } else {
+                format!("{}  {}", t("Issues"), h.open_issues.len())
+            };
+            let tab_opts = [
+                kit::Seg::new(t("Commits"), t("Git commit history")).icon(icons::GIT_COMMIT),
+                kit::Seg::new(&prs_lbl, t("Open Pull Requests & review comments")).icon(icons::GIT_PULL_REQUEST),
+                kit::Seg::new(&issues_lbl, t("Open Issues · 1-click Fix in worktree")).icon(icons::BUG),
+            ];
+            let tab_on = match tab {
+                HistoryTab::Commits => 0,
+                HistoryTab::PullRequests => 1,
+                HistoryTab::Issues => 2,
+            };
+            let tab_rect = Rect::from_min_size(pos2(x0, card_bottom + 8.0), vec2(w, kit::SEGMENTED_H));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(tab_rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                let sw = kit::segmented_width(ui, &tab_opts).min((tab_rect.width() - 28.0).max(80.0));
+                let (sr, _) = ui.allocate_exact_size(vec2(sw, kit::SEGMENTED_H), Sense::hover());
+                #[cfg(debug_assertions)]
+                for (r, name) in kit::segment_rects(sr, 3).into_iter().zip(["history-tab:commits", "history-tab:prs", "history-tab:issues"]) {
+                    crate::devtest::record(name, r);
                 }
-            }
-        });
-        let filter_rect = Rect::from_min_size(pos2(x0, tab_rect.bottom() + 8.0), vec2(w, 28.0));
-        let filter_hint = match tab {
-            HistoryTab::Commits => t("Filter commits"),
-            HistoryTab::PullRequests => t("Filter pull requests"),
-            HistoryTab::Issues => t("Filter issues"),
-        };
-        let mut q = h.query.clone();
-        let filter_resp = ui
-            .scope_builder(egui::UiBuilder::new().max_rect(filter_rect), |ui| {
-                kit::filter_field(ui, filter_id, &mut q, Some(icons::MAGNIFYING_GLASS), filter_hint, filter_rect.width())
-            })
-            .inner;
-        if q != h.query {
-            let cleared = q.trim().is_empty() && !h.active_query.is_empty();
-            asks.query = Some(q.clone());
-            if tab == HistoryTab::Commits && cleared {
-                asks.reload = true;
-            }
-        }
-        // `TextEdit::singleline` consumes Enter and gives up the keyboard in the same frame.
-        if tab == HistoryTab::Commits && filter_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-            asks.reload = true;
-        }
-        if filter_resp.has_focus() {
-            ui.memory_mut(|m| m.set_focus_lock_filter(filter_id, egui::EventFilter { escape: true, ..Default::default() }));
-        }
-        if filter_resp.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
-            if !q.is_empty() {
-                let cleared = !h.active_query.is_empty();
-                q.clear();
-                asks.query = Some(String::new());
+                if let Some(i) = kit::segmented_in(ui, sr, egui::Id::new(("history-tabs", pid)), &tab_opts, tab_on) {
+                    let next = match i {
+                        0 => HistoryTab::Commits,
+                        1 => HistoryTab::PullRequests,
+                        _ => HistoryTab::Issues,
+                    };
+                    if next != tab {
+                        asks.switch_tab = Some(next);
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let min_btn = kit::icon_button_ex(
+                        ui,
+                        if wide { icons::SIDEBAR_SIMPLE } else { icons::CARET_UP },
+                        t("Minimize list (maximize detail)"),
+                        false,
+                        22.0,
+                    );
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("history-toggle-list", min_btn.rect);
+                    if min_btn.clicked() {
+                        asks.toggle_list_collapsed = true;
+                    }
+                });
+            });
+            let filter_rect = Rect::from_min_size(pos2(x0, tab_rect.bottom() + 8.0), vec2(w, 28.0));
+            let filter_hint = match tab {
+                HistoryTab::Commits => t("Filter commits"),
+                HistoryTab::PullRequests => t("Filter pull requests"),
+                HistoryTab::Issues => t("Filter issues"),
+            };
+            let mut q = h.query.clone();
+            let filter_resp = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(filter_rect), |ui| {
+                    kit::filter_field(ui, filter_id, &mut q, Some(icons::MAGNIFYING_GLASS), filter_hint, filter_rect.width())
+                })
+                .inner;
+            if q != h.query {
+                let cleared = q.trim().is_empty() && !h.active_query.is_empty();
+                asks.query = Some(q.clone());
                 if tab == HistoryTab::Commits && cleared {
                     asks.reload = true;
                 }
-            } else {
-                ui.memory_mut(|m| m.request_focus(keys_id));
             }
-        }
+            // `TextEdit::singleline` consumes Enter and gives up the keyboard in the same frame.
+            if tab == HistoryTab::Commits && filter_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                asks.reload = true;
+            }
+            if filter_resp.has_focus() {
+                ui.memory_mut(|m| m.set_focus_lock_filter(filter_id, egui::EventFilter { escape: true, ..Default::default() }));
+            }
+            if filter_resp.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+                if !q.is_empty() {
+                    let cleared = !h.active_query.is_empty();
+                    q.clear();
+                    asks.query = Some(String::new());
+                    if tab == HistoryTab::Commits && cleared {
+                        asks.reload = true;
+                    }
+                } else {
+                    ui.memory_mut(|m| m.request_focus(keys_id));
+                }
+            }
+            let lr = Rect::from_min_max(
+                pos2(list_col.left() + pad, (filter_rect.bottom() + 10.0).min(list_col.bottom())),
+                pos2(list_col.right() - pad, (list_col.bottom() - 4.0).max(filter_rect.bottom() + 10.0)),
+            );
+            (Some(lr), filter_rect, filter_resp.has_focus(), q)
+        } else {
+            let q = self.history.as_ref().map(|h| h.query.clone()).unwrap_or_default();
+            (None, Rect::NOTHING, false, q)
+        };
 
-        let list_rect = Rect::from_min_max(pos2(list_col.left() + pad, filter_rect.bottom() + 10.0), pos2(list_col.right() - pad, list_col.bottom() - 4.0));
+        let Some(h) = self.history.as_ref() else { return };
         let q_trim = q.trim().to_string();
         let q_low = q_trim.to_ascii_lowercase();
 
         if tab == HistoryTab::PullRequests {
             self.history_prs_tab(ui, list_rect, detail, &q_low, &mut asks);
-            self.apply_history_asks(asks);
-            return;
-        }
-        if tab == HistoryTab::Issues {
+        } else if tab == HistoryTab::Issues {
             self.history_issues_tab(ui, list_rect, detail, &q_low, &mut asks);
-            self.apply_history_asks(asks);
-            return;
-        }
+        } else {
+            // ----- the commits ------------------------------------------------------------------
+            let server_filtered = !h.active_query.is_empty() && q_trim == h.active_query;
+            let visible: Vec<usize> = h
+                .commits
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    q_low.is_empty()
+                        || server_filtered
+                        || c.subject.to_ascii_lowercase().contains(&q_low)
+                        || c.body.to_ascii_lowercase().contains(&q_low)
+                        || c.author.to_ascii_lowercase().contains(&q_low)
+                        || c.hash.to_ascii_lowercase().starts_with(&q_low)
+                        || c.refs.iter().any(|r| r.to_ascii_lowercase().contains(&q_low))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            // The selection follows the filter.
+            if !visible.is_empty() && !visible.contains(&h.selected) {
+                asks.select_commit = Some(visible[0]);
+            }
 
-        // ----- the commits ------------------------------------------------------------------
-        let server_filtered = !h.active_query.is_empty() && q_trim == h.active_query;
-        let visible: Vec<usize> = h
-            .commits
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                q_low.is_empty()
-                    || server_filtered
-                    || c.subject.to_ascii_lowercase().contains(&q_low)
-                    || c.body.to_ascii_lowercase().contains(&q_low)
-                    || c.author.to_ascii_lowercase().contains(&q_low)
-                    || c.hash.to_ascii_lowercase().starts_with(&q_low)
-                    || c.refs.iter().any(|r| r.to_ascii_lowercase().contains(&q_low))
-            })
-            .map(|(i, _)| i)
-            .collect();
-        // The selection follows the filter.
-        if !visible.is_empty() && !visible.contains(&h.selected) {
-            asks.select_commit = Some(visible[0]);
-        }
+            // Keys (j / k / ↑ / ↓ / Esc) once History has been clicked.
+            let click_in_body = ui.input(|i| i.pointer.primary_pressed() && i.pointer.interact_pos().is_some_and(|pt| body.contains(pt) && !filter_rect.contains(pt)));
+            if click_in_body && !self.overlay_open() {
+                ui.memory_mut(|m| m.request_focus(keys_id));
+            }
+            let mut scroll_selected = false;
+            if ui.memory(|m| m.has_focus(keys_id)) && !filter_focused && !self.overlay_open() {
+                ui.memory_mut(|m| {
+                    m.set_focus_lock_filter(keys_id, egui::EventFilter { escape: true, vertical_arrows: true, ..Default::default() });
+                });
+                let mut step = 0i32;
+                let mut esc = false;
+                ui.input_mut(|i| {
+                    if i.consume_key(egui::Modifiers::NONE, Key::J) || i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
+                        step += 1;
+                    }
+                    if i.consume_key(egui::Modifiers::NONE, Key::K) || i.consume_key(egui::Modifiers::NONE, Key::ArrowUp) {
+                        step -= 1;
+                    }
+                    if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
+                        esc = true;
+                    }
+                });
+                if esc {
+                    ui.memory_mut(|m| m.surrender_focus(keys_id));
+                    asks.to_terminal = true;
+                } else if step != 0 && !visible.is_empty() {
+                    let at = visible.iter().position(|&idx| idx == h.selected);
+                    let next = match at {
+                        Some(pos) => (pos as i32 + step).clamp(0, visible.len() as i32 - 1) as usize,
+                        None => 0,
+                    };
+                    if visible[next] != h.selected {
+                        asks.select_commit = Some(visible[next]);
+                        scroll_selected = true;
+                    }
+                }
+            }
 
-        // Keys (j / k / ↑ / ↓ / Esc) once History has been clicked.
-        let click_in_body = ui.input(|i| i.pointer.primary_pressed() && i.pointer.interact_pos().is_some_and(|pt| body.contains(pt) && !filter_rect.contains(pt)));
-        if click_in_body && !self.overlay_open() {
-            ui.memory_mut(|m| m.request_focus(keys_id));
-        }
-        let mut scroll_selected = false;
-        if ui.memory(|m| m.has_focus(keys_id)) && !filter_resp.has_focus() && !self.overlay_open() {
-            ui.memory_mut(|m| {
-                m.set_focus_lock_filter(keys_id, egui::EventFilter { escape: true, vertical_arrows: true, ..Default::default() });
-            });
-            let mut step = 0i32;
-            let mut esc = false;
-            ui.input_mut(|i| {
-                if i.consume_key(egui::Modifiers::NONE, Key::J) || i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
-                    step += 1;
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::K) || i.consume_key(egui::Modifiers::NONE, Key::ArrowUp) {
-                    step -= 1;
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
-                    esc = true;
-                }
-            });
-            if esc {
-                ui.memory_mut(|m| m.surrender_focus(keys_id));
-                asks.to_terminal = true;
-            } else if step != 0 && !visible.is_empty() {
-                let at = visible.iter().position(|&idx| idx == h.selected);
-                let next = match at {
-                    Some(pos) => (pos as i32 + step).clamp(0, visible.len() as i32 - 1) as usize,
-                    None => 0,
-                };
-                if visible[next] != h.selected {
-                    asks.select_commit = Some(visible[next]);
-                    scroll_selected = true;
+            let dark = ui.visuals().dark_mode;
+            if let Some(list_rect) = list_rect {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
+                    ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
+                    if h.loading && h.commits.is_empty() {
+                        centered(ui.painter(), list_rect, t("Loading commit history…"), p.text_muted);
+                    } else if let Some(err) = &h.error {
+                        centered(ui.painter(), list_rect, err, p.err);
+                    } else if h.commits.is_empty() && h.active_query.is_empty() && q_trim.is_empty() {
+                        kit::empty_state_at(ui, list_rect, icons::GIT_COMMIT, t("No commits yet"), t("Make the first one from Changes."), None);
+                    } else if visible.is_empty() {
+                        let msg = t("No matching commits.");
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(((list_rect.height() - 48.0) / 2.0).max(16.0));
+                            ui.label(RichText::new(msg).size(style::BODY).color(p.text_muted));
+                            if !q_trim.is_empty() && q_trim != h.active_query {
+                                ui.add_space(6.0);
+                                if kit::button_ex(ui, kit::Kind::Secondary, Some(icons::MAGNIFYING_GLASS), t("Search full history"), true).clicked() {
+                                    asks.reload = true;
+                                }
+                            }
+                        });
+                    } else {
+                        egui::ScrollArea::vertical().id_salt(("history-commits", pid)).auto_shrink([false, false]).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let count = visible.len();
+                            let sel = asks.select_commit.unwrap_or(h.selected);
+                            for (pos, &idx) in visible.iter().enumerate() {
+                                let c = &h.commits[idx];
+                                let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), COMMIT_ROW_H), Sense::click());
+                                if scroll_selected && idx == sel {
+                                    ui.scroll_to_rect(row, Some(egui::Align::Center));
+                                }
+                                if !ui.is_rect_visible(row) {
+                                    continue;
+                                }
+                                let selected = idx == sel;
+                                let last = pos + 1 == count && !h.has_more;
+                                paint_commit_row(ui.painter(), row, c, selected, resp.hovered(), pos == 0, last, &p, dark);
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() && !selected {
+                                    asks.select_commit = Some(idx);
+                                }
+                            }
+                            ui.add_space(6.0);
+                            if !q_trim.is_empty() && q_trim != h.active_query {
+                                if kit::button_ex(ui, kit::Kind::Ghost, Some(icons::MAGNIFYING_GLASS), t("Search full history"), true).clicked() {
+                                    asks.reload = true;
+                                }
+                            } else if h.has_more {
+                                if h.loading_more {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(8.0);
+                                        ui.label(RichText::new(t("Loading more commits…")).size(style::SMALL).color(p.text_faint));
+                                    });
+                                } else if kit::button_ex(ui, kit::Kind::Ghost, Some(icons::CARET_DOWN), t("Load more commits"), true).clicked() {
+                                    asks.load_more = true;
+                                }
+                            }
+                            ui.add_space(8.0);
+                        });
+                    }
+                });
+            }
+
+            // ----- the commit ---------------------------------------------------------------------
+            if let Some(detail) = detail {
+                let active = asks.select_commit.unwrap_or(h.selected);
+                let commit = if visible.is_empty() && !q_low.is_empty() { None } else { h.commits.get(active) };
+                match commit {
+                    Some(_) => self.history_commit(ui, detail, active, wide, &mut asks),
+                    None => {
+                        if !h.loading && h.error.is_none() {
+                            let msg = if !q_low.is_empty() { t("No matching commits.") } else { t("Select a commit to inspect its changes.") };
+                            centered(ui.painter(), detail, msg, p.text_muted);
+                        }
+                    }
                 }
             }
         }
 
-        let dark = ui.visuals().dark_mode;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
-            ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
-            if h.loading && h.commits.is_empty() {
-                centered(ui.painter(), list_rect, t("Loading commit history…"), p.text_muted);
-            } else if let Some(err) = &h.error {
-                centered(ui.painter(), list_rect, err, p.err);
-            } else if h.commits.is_empty() && h.active_query.is_empty() && q_trim.is_empty() {
-                kit::empty_state_at(ui, list_rect, icons::GIT_COMMIT, t("No commits yet"), t("Make the first one from Changes."), None);
-            } else if visible.is_empty() {
-                let msg = t("No matching commits.");
-                ui.vertical_centered(|ui| {
-                    ui.add_space(((list_rect.height() - 48.0) / 2.0).max(16.0));
-                    ui.label(RichText::new(msg).size(style::BODY).color(p.text_muted));
-                    if !q_trim.is_empty() && q_trim != h.active_query {
-                        ui.add_space(6.0);
-                        if kit::button_ex(ui, kit::Kind::Secondary, Some(icons::MAGNIFYING_GLASS), t("Search full history"), true).clicked() {
-                            asks.reload = true;
-                        }
-                    }
-                });
+        // Draggable divider between the list and detail pane (drawn on top so it captures drags cleanly).
+        if let Some(pos) = split_pos {
+            if wide {
+                #[cfg(debug_assertions)]
+                crate::devtest::record("history-vsplit", Rect::from_min_max(pos2(pos - 4.0, body.top()), pos2(pos + 4.0, body.bottom())));
+                let (changed, _) = kit::vsplit_px(ui, ("history-vsplit", pid), pos, body.y_range(), body.left(), &mut list_width, list_lo, list_hi, LIST_W, false);
+                if changed {
+                    asks.set_list_width = Some(list_width);
+                }
             } else {
-                egui::ScrollArea::vertical().id_salt(("history-commits", pid)).auto_shrink([false, false]).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let count = visible.len();
-                    let sel = asks.select_commit.unwrap_or(h.selected);
-                    for (pos, &idx) in visible.iter().enumerate() {
-                        let c = &h.commits[idx];
-                        let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), COMMIT_ROW_H), Sense::click());
-                        if scroll_selected && idx == sel {
-                            ui.scroll_to_rect(row, Some(egui::Align::Center));
-                        }
-                        if !ui.is_rect_visible(row) {
-                            continue;
-                        }
-                        let selected = idx == sel;
-                        let last = pos + 1 == count && !h.has_more;
-                        paint_commit_row(ui.painter(), row, c, selected, resp.hovered(), pos == 0, last, &p, dark);
-                        if resp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if resp.clicked() && !selected {
-                            asks.select_commit = Some(idx);
-                        }
-                    }
-                    ui.add_space(6.0);
-                    if !q_trim.is_empty() && q_trim != h.active_query {
-                        if kit::button_ex(ui, kit::Kind::Ghost, Some(icons::MAGNIFYING_GLASS), t("Search full history"), true).clicked() {
-                            asks.reload = true;
-                        }
-                    } else if h.has_more {
-                        if h.loading_more {
-                            ui.horizontal(|ui| {
-                                ui.add_space(8.0);
-                                ui.label(RichText::new(t("Loading more commits…")).size(style::SMALL).color(p.text_faint));
-                            });
-                        } else if kit::button_ex(ui, kit::Kind::Ghost, Some(icons::CARET_DOWN), t("Load more commits"), true).clicked() {
-                            asks.load_more = true;
-                        }
-                    }
-                    ui.add_space(8.0);
-                });
-            }
-        });
-
-        // ----- the commit ---------------------------------------------------------------------
-        let active = asks.select_commit.unwrap_or(h.selected);
-        let commit = if visible.is_empty() && !q_low.is_empty() { None } else { h.commits.get(active) };
-        match commit {
-            Some(_) => self.history_commit(ui, detail, active, wide, &mut asks),
-            None => {
-                if !h.loading && h.error.is_none() {
-                    let msg = if !q_low.is_empty() { t("No matching commits.") } else { t("Select a commit to inspect its changes.") };
-                    centered(ui.painter(), detail, msg, p.text_muted);
+                #[cfg(debug_assertions)]
+                crate::devtest::record("history-hsplit", Rect::from_min_max(pos2(body.left(), pos - 4.0), pos2(body.right(), pos + 4.0)));
+                let (changed, _) = kit::hsplit_ratio(ui, ("history-hsplit", pid), body.x_range(), pos, body.top(), body.bottom(), &mut list_ratio, 0.14, 0.86, 0.42);
+                if changed {
+                    asks.set_list_ratio = Some(list_ratio);
                 }
             }
         }
+
         self.apply_history_asks(asks);
     }
 
@@ -568,15 +712,31 @@ impl App {
         let split = h.split && split_ok;
         let selected_f = h.files.get(h.selected_file);
         let inner = Rect::from_min_max(pos2(bar.left() + 12.0, bar.top()), pos2((bar.right() - 12.0).max(bar.left() + 12.0), bar.bottom()));
+        let files_collapsed = h.files_collapsed;
+        let list_collapsed = h.list_collapsed;
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
             egui::Sides::new().spacing(8.0).shrink_left().show(
                 ui,
                 |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     if h.files_loading {
                         ui.label(RichText::new(t("Loading changed files…")).size(style::SMALL).color(p.text_faint));
                     } else {
+                        if !h.files.is_empty() {
+                            let chev = kit::icon_button_ex(
+                                ui,
+                                if files_collapsed { icons::CARET_RIGHT } else { icons::CARET_DOWN },
+                                if files_collapsed { t("Show changed files list") } else { t("Collapse changed files list") },
+                                false,
+                                20.0,
+                            );
+                            #[cfg(debug_assertions)]
+                            crate::devtest::record("history-toggle-files", chev.rect);
+                            if chev.clicked() {
+                                asks.toggle_files_collapsed = true;
+                            }
+                        }
                         let count = crate::i18n::count(h.files.len(), t("1 file changed"), t("{} files changed"));
                         ui.label(RichText::new(count).font(style::medium(style::SMALL)).color(p.text));
                         ui.label(RichText::new(format!("+{adds}")).font(style::mono(style::DATA)).color(p.ok));
@@ -584,7 +744,27 @@ impl App {
                     }
                 },
                 |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if !list_collapsed {
+                        let min_d = kit::icon_button_ex(ui, icons::CARET_DOWN, t("Minimize commit detail"), false, 22.0);
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record("history-toggle-detail", min_d.rect);
+                        if min_d.clicked() {
+                            asks.toggle_detail_collapsed = true;
+                        }
+                    }
+                    let max_d = kit::icon_button_ex(
+                        ui,
+                        if list_collapsed { icons::ARROWS_IN_SIMPLE } else { icons::ARROWS_OUT_SIMPLE },
+                        if list_collapsed { t("Restore commit list") } else { t("Maximize commit detail") },
+                        list_collapsed,
+                        22.0,
+                    );
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("history-max-detail", max_d.rect);
+                    if max_d.clicked() {
+                        asks.toggle_list_collapsed = true;
+                    }
                     if let Some(f) = selected_f
                         && f.kind != ChangeKind::Deleted
                         && kit::button_ex(ui, kit::Kind::Secondary, Some(icons::ARROW_SQUARE_OUT), t("Open in editor"), true).on_hover_text(t("Open selected file in editor")).clicked()
@@ -603,15 +783,25 @@ impl App {
             );
         });
 
-        // The files.
+        // The files (collapsible + vertically resizable against the diff).
         let avail = (content.bottom() - bar.bottom()).max(0.0);
         let row_h = review::FILE_ROW_H + 1.0;
-        let files_h = if h.files.is_empty() || avail < 24.0 {
+        let natural_h = if h.files.is_empty() || avail < 24.0 {
             0.0
         } else {
-            (h.files.len() as f32 * row_h + 4.0).min((avail * 0.3).clamp(row_h * 2.0 + 4.0, 180.0)).min(avail * 0.5)
+            (h.files.len() as f32 * row_h + 4.0).min((avail * 0.30).clamp(row_h * 2.0 + 4.0, 180.0)).min(avail * 0.5)
+        };
+        let min_files_h = row_h.min(avail * 0.45);
+        let max_files_h = (avail - 48.0).max(min_files_h);
+        let files_h = if files_collapsed || h.files.is_empty() || avail < 24.0 {
+            0.0
+        } else if h.files_ratio > 0.0 {
+            (avail * h.files_ratio).clamp(min_files_h, max_files_h)
+        } else {
+            natural_h
         };
         let files = Rect::from_min_size(pos2(content.left() + 6.0, bar.bottom()), vec2(content.width() - 12.0, files_h));
+        let split_y = files.bottom() + 3.0;
         let diff_rect = Rect::from_min_max(pos2(content.left(), files.bottom() + if files_h > 0.0 { 6.0 } else { 0.0 }), content.max);
         if files_h > 0.0 {
             ui.scope_builder(egui::UiBuilder::new().max_rect(files), |ui| {
@@ -662,25 +852,67 @@ impl App {
                     }
                 });
             });
-            ui.painter().hline(content.x_range(), files.bottom() + 5.5, Stroke::new(1.0, p.border));
+        } else if files_collapsed {
+            ui.painter().hline(content.x_range(), bar.bottom() + 0.5, Stroke::new(1.0, p.border));
         }
 
         // The diff.
-        if let Some(err) = &h.files_error {
+        let diff_clone = h.diff.clone();
+        let diff_err = h.diff_error.clone();
+        let files_err = h.files_error.clone();
+        let files_loading = h.files_loading;
+        let files_empty = h.files.is_empty();
+        let sel_idx = h.selected;
+        let sel_file_idx = h.selected_file;
+        let sel_path = selected_f.map(|f| f.path.clone());
+        let saved_files_ratio = h.files_ratio;
+        if let Some(err) = &files_err {
             centered(ui.painter(), diff_rect, err, p.err);
-        } else if h.files_loading {
+        } else if files_loading {
             centered(ui.painter(), diff_rect, t("Loading the diff…"), p.text_muted);
-        } else if h.files.is_empty() {
+        } else if files_empty {
             centered(ui.painter(), diff_rect, t("No file changes in this commit."), p.text_muted);
-        } else if let Some(f) = selected_f {
-            match (&h.diff, &h.diff_error) {
+        } else if let Some(path) = sel_path {
+            match (&diff_clone, &diff_err) {
                 (_, Some(e)) => centered(ui.painter(), diff_rect, e, p.err),
                 (None, None) => centered(ui.painter(), diff_rect, t("Loading the diff…"), p.text_muted),
                 (Some(d), None) if d.binary => centered(ui.painter(), diff_rect, t("Binary file: no text diff."), p.text_muted),
                 (Some(d), None) if d.hunks.is_empty() => centered(ui.painter(), diff_rect, t("No text changes in this file."), p.text_muted),
                 (Some(d), None) => {
-                    review::diff_view(ui, diff_rect, ("history-diff", pid, h.selected, h.selected_file), d, &f.path, split, None, None, None);
+                    review::diff_view(
+                        ui,
+                        diff_rect,
+                        ("history-diff", pid, sel_idx, sel_file_idx),
+                        d,
+                        &path,
+                        split,
+                        Some(&mut self.diff_split_ratio),
+                        None,
+                        None,
+                        None,
+                    );
                 }
+            }
+        }
+        if files_h > 0.0 && avail >= 56.0 {
+            let def_r = (natural_h / avail.max(1.0)).clamp(0.10, 0.70);
+            let mut cur_r = if saved_files_ratio > 0.0 { saved_files_ratio } else { def_r };
+            #[cfg(debug_assertions)]
+            crate::devtest::record("history-files-hsplit", Rect::from_min_max(pos2(content.left(), split_y - 4.0), pos2(content.right(), split_y + 4.0)));
+            let (changed, _) = kit::hsplit_ratio(
+                ui,
+                ("history-files-hsplit", pid),
+                content.x_range(),
+                split_y,
+                bar.bottom(),
+                content.bottom(),
+                &mut cur_r,
+                0.08,
+                0.85,
+                def_r,
+            );
+            if changed {
+                asks.set_files_ratio = Some(if (cur_r - def_r).abs() < 0.001 && saved_files_ratio > 0.0 { 0.0 } else { cur_r });
             }
         }
     }
@@ -784,14 +1016,45 @@ impl App {
         {
             self.history_fix_in_worktree(pid, slug, base, prompt);
         }
+        if let Some((pr_num, pr_title, pr_branch)) = a.fix_pr_ci
+            && let Some(pid) = self.history.as_ref().map(|h| h.project)
+        {
+            self.ship_fix_failing_ci(pid, Some(pr_branch), Some((pr_num, pr_title)));
+        }
         if a.to_terminal {
             self.focus_request = self.current_pane();
+        }
+        if let Some(h) = self.history.as_mut() {
+            if a.toggle_list_collapsed {
+                h.list_collapsed = !h.list_collapsed;
+                if h.list_collapsed {
+                    h.detail_collapsed = false;
+                }
+            }
+            if a.toggle_detail_collapsed {
+                h.detail_collapsed = !h.detail_collapsed;
+                if h.detail_collapsed {
+                    h.list_collapsed = false;
+                }
+            }
+            if a.toggle_files_collapsed {
+                h.files_collapsed = !h.files_collapsed;
+            }
+            if let Some(w) = a.set_list_width {
+                h.list_width = w;
+            }
+            if let Some(r) = a.set_list_ratio {
+                h.list_ratio = r;
+            }
+            if let Some(r) = a.set_files_ratio {
+                h.files_ratio = r;
+            }
         }
     }
 
     /// Renders the `PRs` tab list and selected PR detail (with inline review comments + 1-click
     /// "Fix review comments in worktree").
-    fn history_prs_tab(&mut self, ui: &mut Ui, list_rect: Rect, detail: Rect, q_low: &str, asks: &mut Asks) {
+    fn history_prs_tab(&mut self, ui: &mut Ui, list_rect: Option<Rect>, detail: Option<Rect>, q_low: &str, asks: &mut Asks) {
         let p = style::pal(ui);
         let dark = ui.visuals().dark_mode;
         let Some(h) = self.history.as_ref() else { return };
@@ -813,7 +1076,8 @@ impl App {
             .map(|(i, _)| i)
             .collect();
 
-        ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
+        if let Some(list_rect) = list_rect {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
             ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
             if web.is_none() {
                 kit::empty_state_at(
@@ -905,8 +1169,10 @@ impl App {
                 });
             }
         });
+        }
 
         // Right detail pane for selected PR.
+        if let Some(detail) = detail {
         ui.scope_builder(egui::UiBuilder::new().max_rect(detail), |ui| {
             ui.set_clip_rect(detail.intersect(ui.clip_rect()));
             if h.pr_detail_loading {
@@ -948,6 +1214,25 @@ impl App {
                                     let prompt = crate::history::format_pr_comments_worktree_prompt(pr);
                                     let base = (!pr.branch.is_empty()).then(|| pr.branch.clone());
                                     asks.fix_in_worktree = Some((slug, base, prompt));
+                                }
+                                let pr_ci_failed = h
+                                    .open_prs
+                                    .iter()
+                                    .find(|item| item.number == pr.number)
+                                    .is_some_and(|item| item.checks == Checks::Failed);
+                                if pr_ci_failed && has_cli && !pr.branch.is_empty() {
+                                    let ci_btn = kit::button_ex(
+                                        ui,
+                                        kit::Kind::DangerFilled,
+                                        Some(icons::WRENCH),
+                                        t("Fix failing CI in worktree"),
+                                        false,
+                                    );
+                                    #[cfg(debug_assertions)]
+                                    crate::devtest::record("history-pr-fix-ci", ci_btn.rect);
+                                    if ci_btn.clicked() {
+                                        asks.fix_pr_ci = Some((pr.number, pr.title.clone(), pr.branch.clone()));
+                                    }
                                 }
                                 if !pr.url.is_empty()
                                     && kit::button_ex(ui, kit::Kind::Secondary, Some(icons::ARROW_SQUARE_OUT), t("Open"), false).clicked()
@@ -1031,10 +1316,11 @@ impl App {
                 centered(ui.painter(), detail, t("Select a pull request to inspect review comments."), p.text_muted);
             }
         });
+        }
     }
 
     /// Renders the `Issues` tab list and selected Issue detail (with 1-click "Fix in worktree").
-    fn history_issues_tab(&mut self, ui: &mut Ui, list_rect: Rect, detail: Rect, q_low: &str, asks: &mut Asks) {
+    fn history_issues_tab(&mut self, ui: &mut Ui, list_rect: Option<Rect>, detail: Option<Rect>, q_low: &str, asks: &mut Asks) {
         let p = style::pal(ui);
         let dark = ui.visuals().dark_mode;
         let Some(h) = self.history.as_ref() else { return };
@@ -1056,6 +1342,7 @@ impl App {
             .map(|(i, _)| i)
             .collect();
 
+        if let Some(list_rect) = list_rect {
         ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
             ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
             if web.is_none() {
@@ -1146,8 +1433,10 @@ impl App {
                 });
             }
         });
+        }
 
         // Right detail pane for selected Issue.
+        if let Some(detail) = detail {
         ui.scope_builder(egui::UiBuilder::new().max_rect(detail), |ui| {
             ui.set_clip_rect(detail.intersect(ui.clip_rect()));
             if h.issue_detail_loading {
@@ -1246,6 +1535,7 @@ impl App {
                 centered(ui.painter(), detail, t("Select an issue to inspect or fix in a worktree."), p.text_muted);
             }
         });
+        }
     }
 }
 
@@ -1421,22 +1711,31 @@ fn format_commit_time(unix: i64) -> String {
 }
 
 /// Height of the top commit list when History is stacked vertically in a narrow panel.
-fn stacked_split_h(body_h: f32) -> f32 {
+fn stacked_split_h_with(body_h: f32, ratio: f32) -> f32 {
     let body_h = body_h.max(0.0);
-    let hi = (body_h - 180.0).max(120.0).min(body_h);
-    let lo = 240.0_f32.min(body_h * 0.6).min(hi);
-    (body_h * 0.46).clamp(lo, hi)
+    let hi = (body_h - 90.0).max(80.0).min(body_h);
+    let lo = 120.0_f32.min(body_h * 0.5).min(hi);
+    (body_h * ratio.clamp(0.14, 0.86)).clamp(lo, hi)
+}
+
+#[cfg(test)]
+fn stacked_split_h(body_h: f32) -> f32 {
+    stacked_split_h_with(body_h, 0.46)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::stacked_split_h;
+    use super::{stacked_split_h, stacked_split_h_with};
 
     #[test]
     fn stacked_split_never_panics_across_heights() {
         for h in [0.0, 1.0, 50.0, 120.0, 180.0, 200.0, 250.0, 350.0, 400.0, 420.0, 600.0, 1200.0] {
             let y = stacked_split_h(h);
             assert!(y >= 0.0 && y <= h, "height={h} produced y={y}");
+            for r in [0.0, 0.14, 0.42, 0.86, 1.0] {
+                let y2 = stacked_split_h_with(h, r);
+                assert!(y2 >= 0.0 && y2 <= h, "height={h} ratio={r} produced y={y2}");
+            }
         }
     }
 }

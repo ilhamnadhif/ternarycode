@@ -29,6 +29,8 @@ pub enum SettingsPage {
     /// Browser panes: where web pages open, sleeping, logins, what agents may do.
     Browser,
     Editor,
+    /// Reusable prompt templates for the Command Palette (⌘K) and agents.
+    Prompts,
     Notifications,
     /// The phone companion: its server, pairing and paired phones.
     Phone,
@@ -51,7 +53,7 @@ const PAD_BOTTOM: f32 = 30.0;
 const GAP: f32 = 24.0;
 
 /// The nav, in order (None: the line before Updates), with each page's icon and name.
-const NAV: [Option<(SettingsPage, &str, &str)>; 12] = [
+const NAV: [Option<(SettingsPage, &str, &str)>; 13] = [
     Some((SettingsPage::General, icons::GEAR_SIX, "General")),
     Some((SettingsPage::Appearance, icons::PALETTE, "Appearance")),
     Some((SettingsPage::Terminal, icons::TERMINAL_WINDOW, "Terminal")),
@@ -59,6 +61,7 @@ const NAV: [Option<(SettingsPage, &str, &str)>; 12] = [
     Some((SettingsPage::Accounts, icons::USER_CIRCLE, "Accounts")),
     Some((SettingsPage::Browser, icons::GLOBE_SIMPLE, "Browser")),
     Some((SettingsPage::Editor, icons::CODE, "Editor")),
+    Some((SettingsPage::Prompts, icons::BOOK_OPEN, "Prompts")),
     Some((SettingsPage::Notifications, icons::BELL_SIMPLE, "Notifications")),
     Some((SettingsPage::Phone, icons::DEVICE_MOBILE, "Phone")),
     None,
@@ -83,6 +86,7 @@ fn page_rows(page: SettingsPage) -> &'static [&'static str] {
         SettingsPage::Accounts => &["Agents running", "Healthy accounts", "Rate-limited", "When an account hits its limit", "Switch", "Fall back to another provider", "Retry a limited account after", "Accounts, in failover order", "Add account", "Active sessions", "Recent events"],
         SettingsPage::Browser => &["Open web pages in TernaryCode", "When an agent opens a page", "Put pages to sleep after", "Pages in Grid tiles", "Profiles", "Global profile", "New profile", "Logins & cookies", "Agents can use the browser", "Ask before agents open a site", "Sites agents may open without asking", "Agents may run JavaScript in pages", "Sites added for a project"],
         SettingsPage::Editor => &["Language features", "Start servers only when needed", "Completion while typing", "Format on save", "Found on this computer"],
+        SettingsPage::Prompts => &["Saved prompts", "Built-in prompts", "New prompt", "Prompt library", ".ternarycode.toml"],
         SettingsPage::Notifications => {
             if cfg!(target_os = "macos") {
                 &["An agent needs you", "Something failed", "An agent finished its turn", "A long command finished", "Badge on the Dock icon"]
@@ -408,6 +412,7 @@ fn page_head_text(page: SettingsPage) -> (&'static str, String) {
         SettingsPage::Accounts => (t("Accounts & usage"), t("Several sign-ins per agent, their limits, and what happens when one runs out.").into()),
         SettingsPage::Browser => (t("Browser"), t("Web pages beside your terminals, for you and your agents.").into()),
         SettingsPage::Editor => (t("Editor"), t("For reading code, and small edits.").into()),
+        SettingsPage::Prompts => (t("Prompt library"), t("Reusable prompts surfaced in ⌘K (or type / in the palette). Repos can also define [[prompts]] in .ternarycode.toml.").into()),
         SettingsPage::Notifications => (t("Notifications"), t("Only when you are not already looking. The keyboard never moves by itself.").into()),
         SettingsPage::Phone => (t("Phone"), t("Watch agents, answer them and switch accounts from your phone on the same Wi-Fi.").into()),
         SettingsPage::Updates => (t("Updates"), t("TernaryCode updates itself from its GitHub releases.").into()),
@@ -628,6 +633,7 @@ impl App {
                             SettingsPage::Accounts => self.accounts_page(ui, &search),
                             SettingsPage::Browser => self.browser_page(ui, &search),
                             SettingsPage::Editor => self.editor_page(ui, &search),
+                            SettingsPage::Prompts => self.prompts_page(ui, &search),
                             SettingsPage::Notifications => self.notifications_page(ui, &search),
                             SettingsPage::Phone => self.phone_page(ui, &search),
                             SettingsPage::Updates => self.updates_page(ui, &search),
@@ -874,8 +880,8 @@ impl App {
             c.row(labels[1].0, labels[1].1, |ui| {
                 let w = self.settings.sidebar_width.round();
                 match kit::number_stepper(ui, &format!("{} px", w as i32), 70.0) {
-                    -1 => self.settings.sidebar_width = (w - 16.0).max(200.0),
-                    1 => self.settings.sidebar_width = (w + 16.0).min(420.0),
+                    -1 => self.settings.sidebar_width = (w - 16.0).max(160.0),
+                    1 => self.settings.sidebar_width = (w + 16.0).min(520.0),
                     _ => {}
                 }
             });
@@ -1356,6 +1362,248 @@ impl App {
         if copied {
             self.toast_ok(t("Install command copied.").into());
         }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Prompt library
+    // -----------------------------------------------------------------------------------------
+
+    fn prompts_page(&mut self, ui: &mut Ui, search: &str) {
+        let p = style::pal(ui);
+        let q = search.trim().to_ascii_lowercase();
+        let draft_id = egui::Id::new("settings-prompt-draft");
+        // Stored draft: (editing_index: Option<usize>, title, category, body)
+        let mut draft: Option<(Option<usize>, String, String, String)> = ui.data(|d| d.get_temp(draft_id)).flatten();
+
+        let matches = |title: &str, cat: &str, body: &str| -> bool {
+            q.is_empty()
+                || title.to_ascii_lowercase().contains(&q)
+                || cat.to_ascii_lowercase().contains(&q)
+                || body.to_ascii_lowercase().contains(&q)
+        };
+
+        // Top action row: "New prompt" button.
+        if draft.is_none() {
+            ui.horizontal(|ui| {
+                let add = kit::button_ex(ui, kit::Kind::Primary, Some(icons::PLUS), t("New prompt"), false);
+                #[cfg(debug_assertions)]
+                crate::devtest::record("settings-prompt-add", add.rect);
+                if add.clicked() {
+                    draft = Some((None, String::new(), "Custom".to_string(), String::new()));
+                }
+            });
+            ui.add_space(16.0);
+        }
+
+        // Inline New / Edit prompt card.
+        if let Some((edit_ix, mut title, mut category, mut body)) = draft.take() {
+            let mut save = false;
+            let mut cancel = false;
+            let card_w = ui.available_width();
+            egui::Frame::new()
+                .fill(p.surface)
+                .stroke(Stroke::new(1.0, p.accent))
+                .corner_radius(CornerRadius::same(style::RADIUS_CARD))
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        let inner_w = (card_w - 28.0).max(160.0);
+                        ui.set_width(inner_w);
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        let heading = if edit_ix.is_some() { t("Edit prompt template") } else { t("New prompt template") };
+                        ui.label(RichText::new(heading).font(style::semibold(style::BODY)).color(p.text));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let tw = (inner_w * 0.65).max(120.0);
+                            let cw = (inner_w - tw - 8.0).max(80.0);
+                            let te = ui.add(
+                                egui::TextEdit::singleline(&mut title)
+                                    .desired_width(tw)
+                                    .hint_text(t("Prompt title (e.g. Security audit)")),
+                            );
+                            #[cfg(debug_assertions)]
+                            crate::devtest::record("settings-prompt-title", te.rect);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut category)
+                                    .desired_width(cw)
+                                    .hint_text(t("Category")),
+                            );
+                        });
+                        let be = ui.add(
+                            egui::TextEdit::multiline(&mut body)
+                                .desired_rows(4)
+                                .desired_width(inner_w)
+                                .hint_text(t("Write the reusable instructions to send to your agent…")),
+                        );
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record("settings-prompt-body", be.rect);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let can_save = !title.trim().is_empty() && !body.trim().is_empty();
+                            ui.add_enabled_ui(can_save, |ui| {
+                                let sb = kit::button_ex(ui, kit::Kind::Primary, Some(icons::CHECK), t("Save prompt"), true);
+                                #[cfg(debug_assertions)]
+                                crate::devtest::record("settings-prompt-save", sb.rect);
+                                if sb.clicked() {
+                                    save = true;
+                                }
+                            });
+                            if kit::button_ex(ui, kit::Kind::Ghost, None, t("Cancel"), true).clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+                });
+            ui.add_space(16.0);
+            if save {
+                let tpl = tc_core::model::PromptTemplate {
+                    id: edit_ix
+                        .and_then(|i| self.settings.prompts.get(i).map(|x| x.id.clone()))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            let ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_millis());
+                            format!("prompt-{ms}")
+                        }),
+                    title: title.trim().to_string(),
+                    category: if category.trim().is_empty() { "Custom".to_string() } else { category.trim().to_string() },
+                    body: body.trim().to_string(),
+                };
+                if let Some(i) = edit_ix
+                    && i < self.settings.prompts.len()
+                {
+                    self.settings.prompts[i] = tpl;
+                } else {
+                    self.settings.prompts.push(tpl);
+                }
+            } else if !cancel {
+                draft = Some((edit_ix, title, category, body));
+            }
+        }
+
+        // User's saved prompts.
+        let mut delete_ix: Option<usize> = None;
+        let saved: Vec<(usize, tc_core::model::PromptTemplate)> = self
+            .settings
+            .prompts
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| matches(&x.title, &x.category, &x.body))
+            .map(|(i, x)| (i, x.clone()))
+            .collect();
+        if !saved.is_empty() || q.is_empty() {
+            group_head(ui, t("Saved prompts"), None);
+            egui::Frame::NONE
+                .fill(p.surface)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(style::RADIUS_CARD))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if saved.is_empty() {
+                        let inner_w = ui.available_width();
+                        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
+                            ui.set_width((inner_w - 28.0).max(120.0));
+                            ui.label(
+                                RichText::new(t("No custom prompts yet. Click New prompt above or customize a built-in template below."))
+                                    .size(style::SMALL)
+                                    .color(p.text_faint),
+                            );
+                        });
+                    } else {
+                        for (pos, (idx, tpl)) in saved.iter().enumerate() {
+                            if pos > 0 {
+                                let r = ui.available_rect_before_wrap();
+                                ui.painter().hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0, p.border));
+                            }
+                            let row_w = ui.available_width();
+                            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width((row_w - 28.0).max(120.0));
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.label(RichText::new(&tpl.title).font(style::semibold(style::BODY)).color(p.text));
+                                        if !tpl.category.is_empty() {
+                                            egui::Frame::NONE
+                                                .fill(p.accent_tint)
+                                                .corner_radius(CornerRadius::same(4))
+                                                .inner_margin(egui::Margin::symmetric(6, 1))
+                                                .show(ui, |ui| {
+                                                    ui.label(RichText::new(&tpl.category).font(style::mono(style::DATA)).color(p.accent_text));
+                                                });
+                                        }
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            if kit::icon_button_ex(ui, icons::TRASH, t("Delete prompt"), false, 22.0).clicked() {
+                                                delete_ix = Some(*idx);
+                                            }
+                                            if kit::icon_button_ex(ui, icons::PENCIL_SIMPLE, t("Edit prompt"), false, 22.0).clicked() {
+                                                draft = Some((Some(*idx), tpl.title.clone(), tpl.category.clone(), tpl.body.clone()));
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.add(egui::Label::new(RichText::new(&tpl.body).size(style::SMALL).color(p.text_muted)).wrap());
+                                });
+                            });
+                        }
+                    }
+                });
+            ui.add_space(GAP);
+        }
+        if let Some(i) = delete_ix
+            && i < self.settings.prompts.len()
+        {
+            self.settings.prompts.remove(i);
+        }
+
+        // Built-in prompts with 1-click Customize.
+        let builtins: Vec<tc_core::model::PromptTemplate> = tc_core::model::builtin_prompts()
+            .into_iter()
+            .filter(|x| matches(&x.title, &x.category, &x.body))
+            .collect();
+        if !builtins.is_empty() {
+            group_head(ui, t("Built-in prompts"), Some(t("Click Customize to save an edited copy, or add [[prompts]] to .ternarycode.toml.")));
+            egui::Frame::NONE
+                .fill(p.surface)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(style::RADIUS_CARD))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for (pos, tpl) in builtins.iter().enumerate() {
+                        if pos > 0 {
+                            let r = ui.available_rect_before_wrap();
+                            ui.painter().hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0, p.border));
+                        }
+                        let row_w = ui.available_width();
+                        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width((row_w - 28.0).max(120.0));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.label(RichText::new(&tpl.title).font(style::medium(style::BODY)).color(p.text));
+                                    egui::Frame::NONE
+                                        .fill(p.subtle)
+                                        .corner_radius(CornerRadius::same(4))
+                                        .inner_margin(egui::Margin::symmetric(6, 1))
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new(&tpl.category).font(style::mono(style::DATA)).color(p.text_muted));
+                                        });
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if kit::button_ex(ui, kit::Kind::Ghost, Some(icons::PENCIL_SIMPLE), t("Customize"), true).clicked() {
+                                            draft = Some((None, tpl.title.clone(), tpl.category.clone(), tpl.body.clone()));
+                                        }
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                ui.add(egui::Label::new(RichText::new(&tpl.body).size(style::SMALL).color(p.text_muted)).wrap());
+                            });
+                        });
+                    }
+                });
+        }
+
+        ui.data_mut(|d| d.insert_temp(draft_id, draft));
     }
 
     // -----------------------------------------------------------------------------------------

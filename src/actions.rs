@@ -78,6 +78,12 @@ pub enum Action {
     },
     /// Takes a pane out of its split into a tab of its own.
     PaneToTab(PaneId),
+    /// Maximizes a split pane inside its tab, or restores the full split layout when already zoomed.
+    ToggleZoomPane(PaneId),
+    /// Reorders an open Editor file tab from `from` to `to` within `project`.
+    MoveEditorTab { project: ProjectId, from: usize, to: usize },
+    /// Reorders a Browser panel page tab from `from` to `to` within `project`.
+    MoveBrowserTab { project: ProjectId, from: usize, to: usize },
     SplitRight,
     SplitDown,
     ClosePane,
@@ -152,6 +158,12 @@ pub enum Action {
     /// The sidebar narrow (project tiles only) or full.
     ToggleCompactSidebar,
     Palette,
+    /// Opens the Command Palette directly in the Prompts library scope.
+    OpenPrompts,
+    /// Opens the inline "Ask Agent" composer for the active editor selection (or caret line).
+    AskAgentSelection,
+    /// Sends (or inserts without pressing Enter) a reusable prompt template to the active agent/terminal.
+    SendPromptTemplate { title: String, body: String, submit: bool },
     SwitchProject,
     PickPreset,
     SetView(View),
@@ -205,6 +217,8 @@ pub enum Action {
     Review,
     /// Opens Commit History & GitHub/GitLab integration in the Code stage.
     History,
+    /// Opens Dev Services (`.ternarycode.toml` `[services]`) in the right panel.
+    ShowServices,
     /// ⇧⌘C: the commit box of the project in view (Review's Changes, its message focused).
     Commit,
     /// The pull request of the branch in view, in the Browser panel.

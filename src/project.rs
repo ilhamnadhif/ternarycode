@@ -12,6 +12,8 @@ pub struct Tab {
     pub layout: Layout,
     pub focused: PaneId,
     pub title: Option<String>,
+    /// Temporarily maximized split pane inside this tab (`None` = normal split layout).
+    pub zoomed: Option<PaneId>,
 }
 
 pub struct Project {
@@ -35,6 +37,8 @@ pub struct Project {
     pub worktree_setup: Option<WorktreeSetup>,
     /// SHA-256 hex digest of a `.ternarycode.toml` `[worktree].setup` command explicitly trusted by the user.
     pub trusted_worktree_setup_hash: Option<String>,
+    /// SHA-256 hex digest of `.ternarycode.toml` `[services]` commands explicitly trusted by the user.
+    pub trusted_services_hash: Option<String>,
     /// Its worktrees are folded away in the sidebar.
     pub folded: bool,
     /// Run Agent last chose a new worktree here.
@@ -148,7 +152,7 @@ pub fn place_panel(body: Rect, panel: &Panel, layout: &Layout, room: impl Fn(&[(
 impl Panel {
     /// The share of the area it takes.
     pub fn share(&self) -> f32 {
-        if self.width > 0.0 { self.width.clamp(0.25, 0.75) } else { PANEL_SHARE }
+        if self.width > 0.0 { self.width.clamp(0.15, 0.88) } else { PANEL_SHARE }
     }
 
     /// Shown with a page in front.
@@ -413,6 +417,7 @@ impl Project {
             worktree: saved.worktree.clone(),
             worktree_setup: saved.worktree_setup.clone(),
             trusted_worktree_setup_hash: saved.trusted_worktree_setup_hash.clone(),
+            trusted_services_hash: saved.trusted_services_hash.clone(),
             folded: saved.folded,
             new_worktree: saved.new_worktree,
             sites: saved.browser_sites.clone(),
@@ -491,6 +496,7 @@ impl Project {
             worktree: self.worktree.clone(),
             worktree_setup: self.worktree_setup.clone(),
             trusted_worktree_setup_hash: self.trusted_worktree_setup_hash.clone(),
+            trusted_services_hash: self.trusted_services_hash.clone(),
             folded: self.folded,
             new_worktree: self.new_worktree,
             browser_sites: self.sites.clone(),
@@ -781,7 +787,8 @@ mod tests {
         assert!(p.remove(5));
         assert_eq!((p.front, p.open, p.shown()), (None, false, None));
         assert!((Panel::default().share() - PANEL_SHARE).abs() < f32::EPSILON);
-        assert!((Panel { width: 0.9, ..Panel::default() }.share() - 0.75).abs() < f32::EPSILON);
+        assert!((Panel { width: 0.95, ..Panel::default() }.share() - 0.88).abs() < f32::EPSILON);
+        assert!((Panel { width: 0.05, ..Panel::default() }.share() - 0.15).abs() < f32::EPSILON);
     }
 
     #[test]

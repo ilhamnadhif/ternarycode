@@ -1021,6 +1021,123 @@ fn is_safe_repo_slug(repo: &str) -> bool {
         && parts.iter().all(|p| !p.is_empty() && *p != "." && *p != ".." && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
 }
 
+/// Summary and trimmed failure log tail for the latest failing CI run on a branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedCiReport {
+    pub run_id: String,
+    pub workflow: String,
+    pub branch: String,
+    pub url: String,
+    pub log: String,
+}
+
+/// Parses the latest failing run JSON returned by `gh run list --status failure --limit 1 --json databaseId,workflowName,displayTitle,url`.
+pub fn parse_gh_failed_run_json(json: &str) -> Option<(u64, String, String)> {
+    let JsonVal::Arr(items) = parse_json(json)? else {
+        return None;
+    };
+    let first = items.first()?;
+    let id = first.u64_field("databaseId")?;
+    let workflow = first
+        .str_field("workflowName")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| first.str_field("displayTitle").filter(|s| !s.trim().is_empty()))
+        .unwrap_or("CI")
+        .trim()
+        .to_string();
+    let url = first.str_field("url").unwrap_or("").trim().to_string();
+    Some((id, workflow, url))
+}
+
+/// Keeps at most the last `max_lines` lines and `max_bytes` UTF-8 bytes of a CI failure log.
+pub fn trim_ci_log_tail(raw: &str, max_lines: usize, max_bytes: usize) -> String {
+    let lines: Vec<&str> = raw.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let start = lines.len().saturating_sub(max_lines);
+    let mut kept: Vec<&str> = Vec::new();
+    let mut bytes = 0usize;
+    for &line in lines[start..].iter().rev() {
+        let add = line.len() + usize::from(!kept.is_empty());
+        if bytes + add > max_bytes {
+            if kept.is_empty() && max_bytes > 0 {
+                let mut cut = line.len().saturating_sub(max_bytes);
+                while cut < line.len() && !line.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                kept.push(&line[cut..]);
+            }
+            break;
+        }
+        kept.push(line);
+        bytes += add;
+    }
+    kept.reverse();
+    kept.join("\n")
+}
+
+/// Fetches the latest failing CI run and trimmed failed-step log tail for `branch` via `gh` or `glab`.
+pub fn failed_ci_logs(
+    cli_bin: &Path,
+    root: &Path,
+    web: &Web,
+    branch: &str,
+    path: Option<&OsStr>,
+) -> Result<FailedCiReport, GhError> {
+    match web.forge {
+        Forge::GitHub => {
+            let mut list = gh(cli_bin, root, path);
+            list.args([
+                "run",
+                "list",
+                "-R",
+                &web.gh_repo(),
+                "--branch",
+                branch,
+                "--status",
+                "failure",
+                "--limit",
+                "1",
+                "--json",
+                "databaseId,workflowName,displayTitle,url",
+            ]);
+            let list_out = output_of(&mut list, None, Some(NETWORK_TIMEOUT)).map_err(gh_error)?;
+            let Some((run_id, workflow, url)) = parse_gh_failed_run_json(&list_out) else {
+                return Err(GhError::Failed(format!("No failing GitHub Actions run found for branch '{branch}'.")));
+            };
+            let id_s = run_id.to_string();
+            let mut view = gh(cli_bin, root, path);
+            view.args(["run", "view", &id_s, "-R", &web.gh_repo(), "--log-failed"]);
+            let log_out = match output_of(&mut view, None, Some(NETWORK_TIMEOUT)) {
+                Ok(out) => out,
+                Err(err) => {
+                    // Fallback to summary output if raw failed logs are unavailable or expired.
+                    let mut fallback = gh(cli_bin, root, path);
+                    fallback.args(["run", "view", &id_s, "-R", &web.gh_repo()]);
+                    output_of(&mut fallback, None, Some(NETWORK_TIMEOUT)).unwrap_or(err)
+                }
+            };
+            Ok(FailedCiReport {
+                run_id: id_s,
+                workflow,
+                branch: branch.to_string(),
+                url,
+                log: trim_ci_log_tail(&log_out, 120, 12_288),
+            })
+        }
+        Forge::GitLab => {
+            let mut cmd = glab(cli_bin, root, web, path);
+            cmd.args(["ci", "trace", "-R", &web.glab_repo(), "-b", branch]);
+            let log_out = output_of(&mut cmd, None, Some(NETWORK_TIMEOUT)).map_err(glab_error)?;
+            Ok(FailedCiReport {
+                run_id: String::new(),
+                workflow: "GitLab CI".to_string(),
+                branch: branch.to_string(),
+                url: web.actions_url(),
+                log: trim_ci_log_tail(&log_out, 120, 12_288),
+            })
+        }
+    }
+}
+
 /// Parses JSON array emitted by `gh issue list --json ...`.
 pub fn parse_gh_issues_json(json: &str) -> Vec<RemoteIssue> {
     let Some(JsonVal::Arr(items)) = parse_json(json) else {
@@ -1966,5 +2083,22 @@ mod tests {
         assert_eq!(pr_detail.review_comments[0].author, "reviewer");
         assert!(is_safe_repo_slug("acme/app"));
         assert!(!is_safe_repo_slug("../evil/app"));
+    }
+
+    #[test]
+    fn parses_gh_failed_run_and_trims_ci_log_tail() {
+        let json = r#"[{"databaseId":987654,"workflowName":"CI","displayTitle":"test build","url":"https://github.com/acme/app/actions/runs/987654"}]"#;
+        let parsed = parse_gh_failed_run_json(json).unwrap();
+        assert_eq!(parsed, (987654, "CI".into(), "https://github.com/acme/app/actions/runs/987654".into()));
+        assert_eq!(parse_gh_failed_run_json("[]"), None);
+
+        let big: String = (1..=200).map(|i| format!("line-{i:03} failure detail\n")).collect();
+        let trimmed = trim_ci_log_tail(&big, 5, 10_000);
+        assert_eq!(trimmed.lines().count(), 5);
+        assert!(trimmed.starts_with("line-196"));
+        assert!(trimmed.ends_with("line-200 failure detail"));
+        let byte_capped = trim_ci_log_tail(&big, 200, 60);
+        assert!(byte_capped.len() <= 60);
+        assert!(byte_capped.contains("line-200"));
     }
 }

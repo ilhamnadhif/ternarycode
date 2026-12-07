@@ -75,6 +75,14 @@ pub struct History {
     pub issue_detail_loading: bool,
     pub issue_detail_error: Option<String>,
     pub loaded_at: Option<Instant>,
+    /// Resizable & collapsible History sub-pane layout state.
+    pub list_width: f32,
+    pub list_ratio: f32,
+    /// `0.0` = auto-fit natural height up to 30% of available height; `> 0.0` = user-dragged ratio.
+    pub files_ratio: f32,
+    pub list_collapsed: bool,
+    pub detail_collapsed: bool,
+    pub files_collapsed: bool,
     load: u64,
     files_load: u64,
     diff_load: u64,
@@ -125,6 +133,12 @@ impl History {
             issue_detail_loading: false,
             issue_detail_error: None,
             loaded_at: None,
+            list_width: 380.0,
+            list_ratio: 0.42,
+            files_ratio: 0.0,
+            list_collapsed: false,
+            detail_collapsed: false,
+            files_collapsed: false,
             load: 0,
             files_load: 0,
             diff_load: 0,
@@ -185,6 +199,7 @@ impl App {
         self.exit_zen_mode();
         self.review = None;
         self.review_close = false;
+        self.services_view = None;
         self.drawer_maximized = false;
         self.ensure_editor_for_project(pid, 0.0);
         if let Some(e) = self.editors.get_mut(&pid) {

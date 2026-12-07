@@ -59,6 +59,7 @@ pub mod profiles;
 pub mod project;
 pub mod prompt_answer;
 pub mod qr;
+pub mod services;
 pub mod ship;
 pub mod ui;
 pub mod update;

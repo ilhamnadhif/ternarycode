@@ -166,9 +166,21 @@ impl App {
         let foot = Rect::from_min_max(pos2(area.left(), foot.top() - 8.0), area.max);
 
         let body = Rect::from_min_max(pos2(area.left(), head.bottom()), pos2(area.right(), foot.top()));
-        // The filter.
+        // The filter + Hide Files toggle at the right.
         let frow = Rect::from_min_size(body.min, vec2(body.width(), 28.0 + 8.0));
-        let field = Rect::from_min_size(pos2(frow.left() + PAD_X, frow.top()), vec2(frow.width() - PAD_X * 2.0, 28.0));
+        let hide_r = Rect::from_center_size(pos2(frow.right() - PAD_X - 11.0, frow.top() + 14.0), vec2(22.0, 22.0));
+        let field_w = (hide_r.left() - 4.0 - (frow.left() + PAD_X)).max(40.0);
+        let field = Rect::from_min_size(pos2(frow.left() + PAD_X, frow.top()), vec2(field_w, 28.0));
+        let hide_btn = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(hide_r), |ui| {
+                kit::icon_button_ex(ui, icons::SIDEBAR_SIMPLE, t("Hide Files"), false, 22.0)
+            })
+            .inner;
+        #[cfg(debug_assertions)]
+        crate::devtest::record("hide-files", hide_btn.rect);
+        if hide_btn.clicked() {
+            self.actions.push(Action::ToggleFiles);
+        }
         let mut filter = self.explorers.get(&pid).map(|e| e.filter.clone()).unwrap_or_default();
         let fid = egui::Id::new(("files-filter", pid));
         let fr = ui

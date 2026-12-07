@@ -252,9 +252,15 @@ impl App {
         let foot = Rect::from_min_max(pos2(sheet.left(), sheet.bottom() - FOOT_H), sheet.max);
         let mut main = Rect::from_min_max(sheet.min, pos2(sheet.right(), foot.top()));
         if !auto_alerts.is_empty() {
-            let strip_h = (36.0 + auto_alerts.len().min(4) as f32 * 52.0 + 10.0).min(main.height() * 0.55);
+            let auto_col_id = egui::Id::new("inbox-auto-collapsed");
+            let auto_collapsed = ui.data(|d| d.get_temp::<bool>(auto_col_id)).unwrap_or(false);
+            let strip_h = if auto_collapsed && !items.is_empty() {
+                38.0
+            } else {
+                (36.0 + auto_alerts.len().min(4) as f32 * 52.0 + 10.0).min(main.height() * 0.55)
+            };
             let strip = Rect::from_min_max(main.min, pos2(main.right(), main.top() + strip_h));
-            self.inbox_automation_strip(ui, strip, &auto_alerts);
+            self.inbox_automation_strip(ui, strip, &auto_alerts, auto_collapsed && !items.is_empty());
             main = Rect::from_min_max(pos2(main.left(), strip.bottom()), main.max);
             if !items.is_empty() {
                 ui.painter().hline(sheet.x_range(), strip.bottom() + 0.5, Stroke::new(1.0, p.border));
@@ -265,12 +271,15 @@ impl App {
         } else if shown.is_empty() {
             self.inbox_filter_empty(ui, main);
         } else {
-            let with_detail = main.width() >= 640.0;
-            let list_w = if with_detail { LIST_W.min((main.width() * 0.42).max(300.0)) } else { main.width() };
+            let with_detail = main.width() >= 560.0;
+            let list_lo = 220.0_f32.min(main.width() * 0.45);
+            let list_hi = (main.width() - 260.0).max(list_lo);
+            let list_w = if with_detail {
+                self.inbox_list_w.clamp(list_lo, list_hi).round()
+            } else {
+                main.width()
+            };
             let list = Rect::from_min_max(main.min, pos2(main.left() + list_w, main.bottom()));
-            if with_detail {
-                ui.painter().vline(list.right() + 0.5, main.y_range(), Stroke::new(1.0, p.border));
-            }
             let rows = self.inbox_rows(&shown);
             if let Some((i, double)) = self.inbox_list(ui, list, &rows, sel, moved) {
                 sel = i;
@@ -283,6 +292,18 @@ impl App {
                 if let Some(d) = self.inbox_detail(ui, detail, shown[sel]) {
                     act = Some((shown[sel], d));
                 }
+                kit::vsplit_px(
+                    ui,
+                    "inbox-vsplit",
+                    list.right() + 0.5,
+                    main.y_range(),
+                    main.left(),
+                    &mut self.inbox_list_w,
+                    list_lo,
+                    list_hi,
+                    LIST_W,
+                    false,
+                );
             }
         }
         ui.painter().hline(sheet.x_range(), foot.top() + 0.5, Stroke::new(1.0, p.border));
@@ -369,16 +390,17 @@ impl App {
         out
     }
 
-    fn inbox_automation_strip(&mut self, ui: &mut Ui, area: Rect, alerts: &[InboxAutoAlert]) {
+    fn inbox_automation_strip(&mut self, ui: &mut Ui, area: Rect, alerts: &[InboxAutoAlert], collapsed: bool) {
         let p = style::pal(ui);
         let dark = ui.visuals().dark_mode;
         let mut open_auto: Option<(String, String)> = None;
         let mut review_run: Option<(String, String)> = None;
         let mut mark_seen: Option<(String, String)> = None;
+        let auto_col_id = egui::Id::new("inbox-auto-collapsed");
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
             ui.set_clip_rect(area.shrink(1.0).intersect(ui.clip_rect()));
-            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 8)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     kit::icon(ui, icons::CLOCK, 13.0, p.accent_text);
@@ -391,7 +413,22 @@ impl App {
                     let pw = kit::pill_width(ui.painter(), None, &badge);
                     let (pr, _) = ui.allocate_exact_size(vec2(pw, 16.0), Sense::hover());
                     kit::paint_pill(ui.painter(), pr.left_center(), None, &badge, p.warn, style::tint(p.warn, dark));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let toggle = kit::icon_button_ex(
+                            ui,
+                            if collapsed { icons::CARET_RIGHT } else { icons::CARET_DOWN },
+                            if collapsed { t("Expand automation findings") } else { t("Collapse automation findings") },
+                            false,
+                            20.0,
+                        );
+                        if toggle.clicked() {
+                            ui.data_mut(|d| d.insert_temp(auto_col_id, !collapsed));
+                        }
+                    });
                 });
+                if collapsed {
+                    return;
+                }
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical()
                     .id_salt("inbox-auto-alerts")

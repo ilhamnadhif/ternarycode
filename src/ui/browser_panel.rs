@@ -50,6 +50,7 @@ impl App {
         self.zen_mode
             || self.review.as_ref().is_some_and(|r| r.project == project && !r.expanded)
             || self.history.as_ref().is_some_and(|h| h.project == project)
+            || self.services_view == Some(project)
             || self.editors.get(&project).is_some_and(|e| e.visible)
     }
 
@@ -102,6 +103,9 @@ impl App {
         }
         if self.history.as_ref().is_some_and(|h| h.project == project) {
             self.history = None;
+        }
+        if self.services_view == Some(project) {
+            self.services_view = None;
         }
     }
 
@@ -301,17 +305,22 @@ impl App {
         // own left side.
         let mid = if float { x } else { x - style::GAP / 2.0 };
         let grab = Rect::from_min_max(pos2(mid - super::focus::DIVIDER_GRAB, full.top()), pos2(mid + super::focus::DIVIDER_GRAB, full.bottom()));
-        let r = ui.interact(grab, egui::Id::new(("panel-edge", project)), Sense::drag());
+        let r = ui.interact(grab, egui::Id::new(("panel-edge", project)), Sense::click_and_drag());
         #[cfg(debug_assertions)]
         crate::devtest::record("panel-edge", grab);
         if r.hovered() || r.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
-        if r.dragged()
+        if r.double_clicked()
+            && let Some(panel) = self.panel_mut(project)
+        {
+            panel.width = crate::project::PANEL_SHARE;
+            self.mark_dirty();
+        } else if r.dragged()
             && let Some(pos) = r.interact_pointer_pos()
             && let Some(panel) = self.panel_mut(project)
         {
-            panel.width = ((full.right() - pos.x) / full.width().max(1.0)).clamp(0.25, 0.75);
+            panel.width = ((full.right() - pos.x) / full.width().max(1.0)).clamp(0.15, 0.88);
         }
         if r.drag_stopped() {
             self.mark_dirty();
@@ -360,11 +369,19 @@ impl App {
         let mut x = left;
         let mut front = None;
         let mut close = None;
+        let drag_id = egui::Id::new(("browser-tab-drag", project));
+        let mut dragging: Option<PaneId> = ui.data(|d| d.get_temp(drag_id)).flatten();
+        let mut tab_rects: Vec<(PaneId, Rect)> = Vec::with_capacity(shown.len());
         for (id, w) in shown.iter().zip(&widths) {
             let r = Rect::from_min_size(pos2(x, cy - TAB_H / 2.0), vec2(*w, TAB_H));
             x += w + TAB_GAP;
             let Some(look) = looks.get(id) else { continue };
-            let (clicked, closed) = self.page_tab(ui, *id, r, panel.front == Some(*id), look);
+            tab_rects.push((*id, r));
+            let (clicked, closed, drag_started) = self.page_tab(ui, *id, r, panel.front == Some(*id), dragging == Some(*id), look);
+            if drag_started {
+                dragging = Some(*id);
+                front = Some(*id);
+            }
             if clicked {
                 front = Some(*id);
             }
@@ -372,6 +389,55 @@ impl App {
                 close = Some(*id);
             }
         }
+        if let Some(drag_pid) = dragging {
+            let down = ui.input(|i| i.pointer.primary_down());
+            let ptr = ui.input(|i| i.pointer.interact_pos());
+            let mut target_slot = None;
+            if let Some(pos) = ptr
+                && !tab_rects.is_empty()
+            {
+                let mut slot = tab_rects.len();
+                for (k, (_, tr)) in tab_rects.iter().enumerate() {
+                    if pos.x < tr.center().x {
+                        slot = k;
+                        break;
+                    }
+                }
+                let ix_x = if slot < tab_rects.len() {
+                    tab_rects[slot].1.left() - 1.0
+                } else {
+                    tab_rects.last().map_or(left, |(_, tr)| tr.right() + 1.0)
+                };
+                if down {
+                    ui.painter().rect_filled(
+                        Rect::from_center_size(pos2(ix_x.clamp(left, right), cy), vec2(2.0, 22.0)),
+                        CornerRadius::same(1),
+                        style::pal(ui).accent,
+                    );
+                }
+                target_slot = Some(slot);
+            }
+            if !down {
+                dragging = None;
+                if let Some(slot) = target_slot
+                    && let Some(from) = panel.pages.iter().position(|p| *p == drag_pid)
+                {
+                    let target_id = tab_rects.get(slot).map(|(pid, _)| *pid);
+                    let raw_to = match target_id {
+                        Some(tid) => panel.pages.iter().position(|p| *p == tid).unwrap_or(panel.pages.len()),
+                        None => tab_rects
+                            .last()
+                            .and_then(|(lid, _)| panel.pages.iter().position(|p| *p == *lid))
+                            .map_or(panel.pages.len(), |idx| idx + 1),
+                    };
+                    let to = if raw_to > from { raw_to.saturating_sub(1) } else { raw_to }.min(panel.pages.len().saturating_sub(1));
+                    if to != from {
+                        self.actions.push(Action::MoveBrowserTab { project, from, to });
+                    }
+                }
+            }
+        }
+        ui.data_mut(|d| d.insert_temp(drag_id, dragging));
         if !more.is_empty() {
             let r = Rect::from_min_size(pos2(x, cy - NEW_W / 2.0), Vec2::splat(NEW_W));
             x += NEW_W + TAB_GAP;
@@ -467,10 +533,10 @@ impl App {
         })
     }
 
-    /// One page's tab; returns (clicked, close asked).
-    fn page_tab(&mut self, ui: &mut Ui, id: PaneId, r: Rect, front: bool, look: &TabLook) -> (bool, bool) {
+    /// One page's tab; returns (clicked, close asked, drag started).
+    fn page_tab(&mut self, ui: &mut Ui, id: PaneId, r: Rect, front: bool, dragged: bool, look: &TabLook) -> (bool, bool, bool) {
         let p = style::pal(ui);
-        let Some(b) = self.browsers.get(&id) else { return (false, false) };
+        let Some(b) = self.browsers.get(&id) else { return (false, false, false) };
         let cy = r.center().y;
         let x_rect = Rect::from_center_size(pos2((r.right() - TAB_PAD - 5.0).round(), cy.round()), vec2(16.0, 16.0));
         let mut lead_x = r.left() + TAB_PAD;
@@ -494,7 +560,7 @@ impl App {
         // Register tab and child hitboxes unconditionally before computing `hovered`, so moving
         // the pointer onto `×` or the mute icon never steals hover from the tab and causes a
         // 60/120 Hz show/hide flicker loop when trying to close an inactive tab.
-        let resp = ui.interact(r, egui::Id::new(("page-tab", id)), Sense::click());
+        let resp = ui.interact(r, egui::Id::new(("page-tab", id)), Sense::click_and_drag());
         #[cfg(debug_assertions)]
         crate::devtest::record(format!("page-tab:{id}"), r);
         let mr = speaker.map(|sr| ui.interact(sr, egui::Id::new(("page-mute", id)), Sense::click()));
@@ -502,12 +568,17 @@ impl App {
         let mute_hovered = mr.as_ref().is_some_and(egui::Response::hovered);
         let close_hovered = xr.hovered();
         let hovered = resp.hovered() || mute_hovered || close_hovered;
-        if (hovered && !front) || close_hovered || mute_hovered {
+        let drag_started = resp.drag_started() && !close_hovered && !mute_hovered;
+        if dragged {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if (hovered && !front) || close_hovered || mute_hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let painter = ui.painter_at(r);
         let radius = CornerRadius::same(style::RADIUS_ROW);
-        if front {
+        if dragged {
+            painter.rect(r, radius, p.accent_tint, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+        } else if front {
             painter.rect(r, radius, p.surface, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
         } else if hovered {
             painter.rect_filled(r, radius, p.hover);
@@ -613,7 +684,7 @@ impl App {
             let on = !b.muted;
             b.set_muted(on);
         }
-        (resp.clicked() && !closed && !toggled, closed)
+        (resp.clicked() && !closed && !toggled, closed, drag_started)
     }
 
     /// The page a tile shows beside its terminals, and its zoom: when its project's panel shows

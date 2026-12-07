@@ -137,10 +137,12 @@ impl App {
         // The panel's four toggles, in an inset group (the open one tinted).
         let open = self.panel_tab(pid);
         let agent_page = matches!(self.browser_button_state(), Some(super::browser_ui::WebButton::Agent(..)));
+        let services_running = self.running_services_count(pid) > 0;
         let group = ui
             .scope(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                let (rect, _) = ui.allocate_exact_size(vec2(4.0 * 28.0 + 3.0 * 2.0 + 4.0, 32.0), Sense::hover());
+                let n = super::panel::PanelTab::ALL.len() as f32;
+                let (rect, _) = ui.allocate_exact_size(vec2(n * 28.0 + (n - 1.0) * 2.0 + 4.0, 32.0), Sense::hover());
                 ui.painter().rect_filled(rect, CornerRadius::same(8), style::pal(ui).hover);
                 let mut x = rect.left() + 2.0;
                 for tab in super::panel::PanelTab::ALL {
@@ -164,6 +166,11 @@ impl App {
                         let c = pos2(r.right() - 6.0, r.top() + 6.0);
                         ui.painter().circle_filled(c, 4.0, p.chrome);
                         ui.painter().circle_filled(c, 2.5, p.info);
+                    } else if tab == super::panel::PanelTab::Services && services_running {
+                        let p = style::pal(ui);
+                        let c = pos2(r.right() - 6.0, r.top() + 6.0);
+                        ui.painter().circle_filled(c, 4.0, p.chrome);
+                        ui.painter().circle_filled(c, 2.5, p.ok);
                     }
                     if resp.clicked() {
                         if tab == super::panel::PanelTab::Browser && ui.input(|i| i.modifiers.alt) {
@@ -235,11 +242,16 @@ impl App {
                 (i, label, waiting, doing, tab.focused, progress, web, agent)
             })
             .collect();
-        let servers: Vec<(String, String)> = self
+        let mut servers: Vec<(String, String)> = self
             .project_servers(pid)
             .into_iter()
             .map(|(id, s)| (s.url, self.panes.get(&id).map(|p| p.label()).unwrap_or_default()))
             .collect();
+        for (url, label) in self.project_service_urls(pid) {
+            if !servers.iter().any(|(u, _)| *u == url) {
+                servers.push((url, label));
+            }
+        }
         let letters = project.letters();
         let changed = git.as_ref().map_or(0, |g| g.changed);
         // The branch's pull / merge request (read with gh or glab), while it is open.
@@ -505,11 +517,17 @@ impl App {
             return;
         };
         let focused = tab.focused;
+        let zoomed_pane = tab.zoomed.filter(|z| tab.layout.contains(*z) && tab.layout.panes().len() > 1);
         // Beside the panel, panes side by side too narrow for a terminal show stacked instead.
         let cell = style.cell;
-        let (mut rects, mut dividers) = tab.layout.arrange(panes_area);
+        let (mut rects, mut dividers) = if let Some(z) = zoomed_pane {
+            (vec![(z, panes_area)], Vec::new())
+        } else {
+            tab.layout.arrange(panes_area)
+        };
         let kept_side = self.panel_of(pid).is_some_and(|x| x.side_by_side);
-        let too_narrow = rects.len() > 1
+        let too_narrow = zoomed_pane.is_none()
+            && rects.len() > 1
             && panel.is_some()
             && !kept_side
             && rects.iter().any(|(_, r)| widget::grid_for(term_rect(*r, false), cell).cols < super::browser_panel::MIN_COLS);
@@ -531,7 +549,7 @@ impl App {
                 Some((t("Keep side by side").to_string(), Action::PanelSideBySide(pid))),
             );
         }
-        let single = rects.len() == 1;
+        let single = rects.len() == 1 && zoomed_pane.is_none();
         // Where panes go, for sizing new ones before they start (no resize right after).
         self.last_body = Some(panes_area);
         let pane_areas = rects.clone();
@@ -680,7 +698,7 @@ impl App {
         for (i, d) in dividers.iter().enumerate() {
             let id = egui::Id::new(("divider", pid, active_tab, d.path.clone()));
             let grab = d.rect.expand(DIVIDER_GRAB - tc_term::layout::DIVIDER / 2.0);
-            let r = ui.interact(grab, id, Sense::drag());
+            let r = ui.interact(grab, id, Sense::click_and_drag());
             #[cfg(debug_assertions)]
             crate::devtest::record(format!("divider:{i}"), grab);
             let _ = i;
@@ -696,7 +714,12 @@ impl App {
                 };
                 ui.painter().rect_filled(line, CornerRadius::same(1), p.accent);
             }
-            if r.dragged()
+            if r.double_clicked() {
+                if let Some(tab) = self.projects.iter_mut().find(|x| x.id == pid).and_then(|x| x.tab_mut()) {
+                    tab.layout.set_ratio(&d.path, 0.5);
+                }
+                self.mark_dirty();
+            } else if r.dragged()
                 && let Some(pos) = r.interact_pointer_pos()
             {
                 let ratio = tc_term::layout::ratio_at(d, pos);
@@ -1255,16 +1278,37 @@ impl App {
         let unconnected = self.unconnected(pane).map(|a| (pane_id, a));
         let quiet = matches!(s, Status::Idle | Status::Ended) || (s == Status::Unknown && !has_agent);
 
-        // From the right: the menu, the account, how long, where it runs.
+        // From the right: the menu, maximize/restore split pane, the account, how long, where it runs.
         let mut right = rect.right() - 8.0;
         let menu_rect = Rect::from_center_size(pos2(right - 12.0, cy), vec2(24.0, 24.0));
-        right -= 24.0 + 6.0;
+        right -= 24.0 + 4.0;
         let menu = ui
             .scope_builder(egui::UiBuilder::new().max_rect(menu_rect), |ui| kit::icon_button_ex(ui, icons::DOTS_THREE, t("Pane"), false, 24.0))
             .inner;
         #[cfg(debug_assertions)]
         crate::devtest::record(format!("pane-menu:{pane_id}"), menu_rect);
         egui::Popup::menu(&menu).align(egui::RectAlign::BOTTOM_END).show(|ui| self.pane_menu(ui, pane_id));
+        let is_zoomed = self
+            .panes
+            .get(&pane_id)
+            .and_then(|x| self.project(x.project))
+            .and_then(|pr| pr.tab())
+            .is_some_and(|tb| tb.zoomed == Some(pane_id));
+        let zoom_rect = Rect::from_center_size(pos2(right - 12.0, cy), vec2(24.0, 24.0));
+        right -= 24.0 + 4.0;
+        let (z_icon, z_tip) = if is_zoomed {
+            (icons::ARROWS_IN_SIMPLE, t("Restore Split Panes"))
+        } else {
+            (icons::ARROWS_OUT_SIMPLE, t("Maximize Pane"))
+        };
+        let zoom_btn = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(zoom_rect), |ui| kit::icon_button_ex(ui, z_icon, z_tip, is_zoomed, 24.0))
+            .inner;
+        #[cfg(debug_assertions)]
+        crate::devtest::record(format!("pane-zoom:{pane_id}"), zoom_rect);
+        if zoom_btn.clicked() {
+            self.actions.push(Action::ToggleZoomPane(pane_id));
+        }
         // The agent's account (Claude Code, Codex, Antigravity): a chip, and a switch when another is ready.
         let show_profile = self
             .panes
@@ -1673,6 +1717,29 @@ impl App {
             self.actions.push(Action::FocusPane(pane_id));
             self.actions.push(Action::SplitDown);
             ui.close();
+        }
+        let is_split = self
+            .panes
+            .get(&pane_id)
+            .and_then(|x| self.project(x.project))
+            .and_then(|pr| pr.tab_of(pane_id).and_then(|i| pr.tabs.get(i)))
+            .is_some_and(|tb| tb.layout.panes().len() > 1);
+        if is_split {
+            let zoomed = self
+                .panes
+                .get(&pane_id)
+                .and_then(|x| self.project(x.project))
+                .and_then(|pr| pr.tab_of(pane_id).and_then(|i| pr.tabs.get(i)))
+                .is_some_and(|tb| tb.zoomed == Some(pane_id));
+            let (icon, label) = if zoomed {
+                (icons::ARROWS_IN_SIMPLE, t("Restore Split Panes"))
+            } else {
+                (icons::ARROWS_OUT_SIMPLE, t("Maximize Pane"))
+            };
+            if kit::menu_item(ui, Some(icon), label, None, false).clicked() {
+                self.actions.push(Action::ToggleZoomPane(pane_id));
+                ui.close();
+            }
         }
         if kit::menu_item(ui, Some(icons::ARROWS_OUT_SIMPLE), t("Move to New Tab"), None, false).clicked() {
             self.actions.push(Action::PaneToTab(pane_id));

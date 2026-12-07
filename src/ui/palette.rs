@@ -40,8 +40,15 @@ const MINI_H: f32 = 230.0;
 const SESSIONS_IN_ALL: usize = 5;
 const FILES_IN_ALL: usize = 5;
 /// The scopes, in the order ⇥ goes through them.
-const SCOPES: [PaletteMode; 6] =
-    [PaletteMode::All, PaletteMode::Projects, PaletteMode::Sessions, PaletteMode::Files, PaletteMode::Search, PaletteMode::Commands];
+const SCOPES: [PaletteMode; 7] = [
+    PaletteMode::All,
+    PaletteMode::Projects,
+    PaletteMode::Sessions,
+    PaletteMode::Files,
+    PaletteMode::Search,
+    PaletteMode::Prompts,
+    PaletteMode::Commands,
+];
 
 fn available_scopes(has_active: bool) -> Vec<PaletteMode> {
     SCOPES.into_iter().filter(|m| *m != PaletteMode::Files || has_active).collect()
@@ -97,6 +104,8 @@ enum Preview {
     Session(ProjectId, Box<ProjectSessionItem>),
     /// A file of a project.
     File(ProjectId, PathBuf),
+    /// A reusable prompt template.
+    Prompt { title: String, category: String, body: String, source: String },
 }
 
 #[derive(Clone)]
@@ -438,9 +447,39 @@ impl App {
                 items.push(it);
             }
         }
+        if matches!(mode, PaletteMode::All | PaletteMode::Prompts) {
+            let group = t("Prompts").to_string();
+            for (tpl, source) in self.all_prompt_templates() {
+                let mut it = Item::new(
+                    Lead::Icon(icons::BOOK_OPEN, Some(p.accent_text)),
+                    tpl.title.clone(),
+                    Action::SendPromptTemplate {
+                        title: tpl.title.clone(),
+                        body: tpl.body.clone(),
+                        submit: true,
+                    },
+                );
+                it.detail = if tpl.category.is_empty() {
+                    source.to_string()
+                } else {
+                    format!("{} · {source}", tpl.category)
+                };
+                it.right = Right::Word(t("↵ send · ⇧↵ insert").to_string());
+                it.group = group.clone();
+                it.cap = if mode == PaletteMode::All { 4 } else { 0 };
+                it.preview = Preview::Prompt {
+                    title: tpl.title,
+                    category: tpl.category,
+                    body: tpl.body,
+                    source: source.to_string(),
+                };
+                items.push(it);
+            }
+        }
         if matches!(mode, PaletteMode::All | PaletteMode::Commands) {
             // The editor's language commands, with a file open in it.
-            let code = self.settings.lsp && self.active.and_then(|id| self.editors.get(&id)).and_then(|e| e.file()).is_some();
+            let has_open_file = self.active.and_then(|id| self.editors.get(&id)).and_then(|e| e.file()).is_some();
+            let code = self.settings.lsp && has_open_file;
             let undo = self.lsp.ide.undo.is_some();
             let group = t("Commands").to_string();
             // Each with its shortcut, from the one table.
@@ -450,8 +489,13 @@ impl App {
                 it.group = group.clone();
                 items.push(it);
             };
+            add(icons::BOOK_OPEN, t("Prompt Library…"), Action::OpenPrompts);
+            if has_open_file {
+                add(icons::SPARKLE, t("Ask Agent about Selection…"), Action::AskAgentSelection);
+            }
             add(icons::GIT_DIFF, t("Review Changes…"), Action::Review);
             add(icons::CLOCK_COUNTER_CLOCKWISE, t("Commit History"), Action::History);
+            add(icons::PLUGS, t("Dev Services"), Action::ShowServices);
             add(icons::GIT_PULL_REQUEST, t("Commit…"), Action::Commit);
             // The branch's pull / merge request, once it is known.
             if let Some(s) = self.active.and_then(|id| self.ship.get(&id))
@@ -733,6 +777,28 @@ impl App {
                     rows.push((t("Folder").to_string(), crate::paths::contract_tilde(dir), true));
                 }
             }
+            Preview::Prompt { title, category, body, source } => {
+                let mut tj = egui::text::LayoutJob::simple(title.clone(), style::semibold(style::HEADING), p.text, inner.width());
+                tj.wrap.max_rows = 2;
+                let tg = painter.layout_job(tj);
+                let th = tg.size().y;
+                painter.galley(pos2(inner.left(), y), tg, p.text);
+                y += th + 10.0;
+                let box_h = (inner.bottom() - style::CONTROL_H - 78.0 - y).clamp(90.0, 260.0);
+                let card = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), box_h));
+                painter.rect(card, CornerRadius::same(10), p.canvas, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                let bg = painter.layout(body.clone(), egui::FontId::proportional(style::SMALL), p.text_muted, (card.width() - 20.0).max(80.0));
+                painter
+                    .with_clip_rect(card.shrink(8.0).intersect(painter.clip_rect()))
+                    .galley(pos2(card.left() + 10.0, card.top() + 10.0), bg, p.text_muted);
+                y = card.bottom() + 12.0;
+                if !category.is_empty() {
+                    rows.push((t("Category").to_string(), category.clone(), false));
+                }
+                rows.push((t("Source").to_string(), source.clone(), false));
+                rows.push((t("Insert only").to_string(), "⇧↵".to_string(), true));
+                open_label = t("Send to agent");
+            }
             Preview::None => {
                 // A command, an agent to run, a place: what it is, and its keys.
                 let mut job = egui::text::LayoutJob::simple(item.label.clone(), style::semibold(style::HEADING), p.text, inner.width());
@@ -887,12 +953,14 @@ impl App {
             PaletteMode::Sessions => t("Open or resume which session?"),
             PaletteMode::Files => t("Open which file of this project?"),
             PaletteMode::Search => t("Search the output of every pane…"),
+            PaletteMode::Prompts => t("Search reusable prompt templates…"),
             PaletteMode::Commands => t("Type a command…"),
             PaletteMode::Locations => title.as_str(),
         };
         let enter_label = match mode {
             PaletteMode::Projects => t("switch"),
             PaletteMode::Search => t("show in pane"),
+            PaletteMode::Prompts => t("send (⇧↵ insert)"),
             PaletteMode::Locations => t("go to"),
             _ => t("open"),
         };
@@ -958,6 +1026,9 @@ impl App {
                 if mode == PaletteMode::All && pal.query.starts_with('>') {
                     pal.query = pal.query[1..].trim_start().to_string();
                     scope = Some(PaletteMode::Commands);
+                } else if mode == PaletteMode::All && pal.query.starts_with('/') {
+                    pal.query = pal.query[1..].trim_start().to_string();
+                    scope = Some(PaletteMode::Prompts);
                 }
                 // The selection is kept in view when the keyboard moves it (the wheel scrolls freely).
                 let mut moved = r.changed();
@@ -977,11 +1048,12 @@ impl App {
                         )
                     });
                 }
-                let (down, up, enter, back_tab, tab) = ui.input_mut(|i| {
+                let (down, up, enter, shift, back_tab, tab) = ui.input_mut(|i| {
                     (
                         i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
                         i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
                         i.key_pressed(Key::Enter),
+                        i.modifiers.shift,
                         i.consume_key(egui::Modifiers::SHIFT, Key::Tab),
                         i.consume_key(egui::Modifiers::NONE, Key::Tab),
                     )
@@ -1016,6 +1088,7 @@ impl App {
                                 PaletteMode::Sessions => (t("Sessions"), None),
                                 PaletteMode::Files => (t("Files"), kit::keys(&Action::QuickOpen)),
                                 PaletteMode::Search => (t("Output"), kit::keys(&Action::FindAll)),
+                                PaletteMode::Prompts => (t("Prompts"), Some("/")),
                                 _ => (t("Commands"), Some(">")),
                             };
                             let on = m == mode;
@@ -1112,7 +1185,12 @@ impl App {
                             }
                             if !ui.is_rect_visible(rect) {
                                 if resp.clicked() || (enter && selected) {
-                                    chosen = Some(item.action.clone());
+                                    chosen = Some(match item.action.clone() {
+                                        Action::SendPromptTemplate { title, body, .. } if enter && shift => {
+                                            Action::SendPromptTemplate { title, body, submit: false }
+                                        }
+                                        other => other,
+                                    });
                                 }
                                 continue;
                             }
@@ -1212,7 +1290,12 @@ impl App {
                             let g = ui.painter().layout_job(job);
                             ui.painter().galley(pos2(x, cy - g.size().y / 2.0), g, p.text);
                             if !reviewed && (resp.clicked() || (enter && selected)) {
-                                chosen = Some(item.action.clone());
+                                chosen = Some(match item.action.clone() {
+                                    Action::SendPromptTemplate { title, body, .. } if enter && shift => {
+                                        Action::SendPromptTemplate { title, body, submit: false }
+                                    }
+                                    other => other,
+                                });
                             } else if reviewed {
                                 close = true;
                             }

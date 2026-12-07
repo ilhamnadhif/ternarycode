@@ -169,6 +169,72 @@ pub fn read_repo_config(repo: &Path) -> Option<RepoWorktreeConfig> {
     parse_repo_config(&text)
 }
 
+/// Parses optional `[[prompts]]` entries from `<repo>/.ternarycode.toml`.
+pub fn parse_repo_prompts(src: &str) -> Vec<tc_core::model::PromptTemplate> {
+    #[derive(serde::Deserialize)]
+    struct RootToml {
+        #[serde(default)]
+        prompts: Vec<PromptToml>,
+    }
+    #[derive(serde::Deserialize)]
+    struct PromptToml {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        category: Option<String>,
+    }
+    let Ok(parsed) = toml::from_str::<RootToml>(src) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (idx, p) in parsed.prompts.into_iter().enumerate() {
+        let title = p.title.trim().to_string();
+        let body = p.body.trim().to_string();
+        if title.is_empty() || body.is_empty() {
+            continue;
+        }
+        let id = p
+            .id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("repo-prompt-{idx}"));
+        let category = p
+            .category
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Project".to_string());
+        out.push(tc_core::model::PromptTemplate { id, title, body, category });
+    }
+    out
+}
+
+/// Reads optional `[[prompts]]` templates from `<repo>/.ternarycode.toml` (bounded to 64 KB).
+pub fn read_repo_prompts(repo: &Path) -> Vec<tc_core::model::PromptTemplate> {
+    const MAX_BYTES: u64 = 64 * 1024;
+    let direct = repo.join(".ternarycode.toml");
+    let candidate = if direct.is_file() {
+        direct
+    } else if let Some(root) = tc_git::repo_root(repo) {
+        root.join(".ternarycode.toml")
+    } else {
+        return Vec::new();
+    };
+    let Ok(meta) = std::fs::metadata(&candidate) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return Vec::new();
+    }
+    let Ok(text) = std::fs::read_to_string(&candidate) else {
+        return Vec::new();
+    };
+    parse_repo_prompts(&text)
+}
+
 /// The repository's branches, its current one, their last commits, what it ignores, and any
 /// declarative `.ternarycode.toml` worktree configuration.
 fn read_facts(root: &Path) -> Facts {
@@ -510,7 +576,7 @@ impl App {
             preset: Some(made.preset.clone()),
             ..Default::default()
         });
-        project.tabs = vec![Tab { layout: tc_term::layout::Layout::Pane(pane), focused: pane, title: None }];
+        project.tabs = vec![Tab { layout: tc_term::layout::Layout::Pane(pane), focused: pane, title: None, zoomed: None }];
         self.watch_project(ctx, &project);
         self.projects.push(project);
         if let Some(parent) = self.project_mut(made.root) {
@@ -755,6 +821,17 @@ base = "main"
         assert_ne!(cfg2.setup_sha256.as_deref(), Some(hash.as_str()));
         // Empty config returns None.
         assert!(parse_repo_config("[worktree]\n").is_none());
+
+        let prompts_toml = r#"
+[[prompts]]
+title = "Deploy check"
+category = "Release"
+body = "Verify release checklist and run tests."
+"#;
+        let parsed_prompts = parse_repo_prompts(prompts_toml);
+        assert_eq!(parsed_prompts.len(), 1);
+        assert_eq!(parsed_prompts[0].title, "Deploy check");
+        assert_eq!(parsed_prompts[0].category, "Release");
     }
 
     #[test]

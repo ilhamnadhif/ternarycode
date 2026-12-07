@@ -134,6 +134,17 @@ pub struct Ship {
     pub new_branch: Option<String>,
     pub show_commands: bool,
     pub run: Option<Run>,
+    /// True while fetching failing CI logs off the UI thread.
+    pub ci_fixing: bool,
+    /// True while reading git conflict hunks off the UI thread.
+    pub resolving_conflicts: bool,
+}
+
+/// Extracted conflict markers from one conflicted working-tree file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictFile {
+    pub path: String,
+    pub hunks: Vec<String>,
 }
 
 /// What the button does now.
@@ -656,6 +667,19 @@ pub enum ShipMsg {
     Written { project: ProjectId, load: u64, agent: AgentKind, result: Result<String, String> },
     /// A pull request's state read again (its checks).
     PrState { project: ProjectId, branch: String, pr: Option<Pr> },
+    /// Failing CI logs fetched off-thread for 1-click "Fix failing CI".
+    FailedCiLoaded {
+        project: ProjectId,
+        branch: String,
+        pr_worktree: Option<(u64, String)>,
+        result: Result<tc_git::ship::FailedCiReport, GhError>,
+    },
+    /// Conflict hunks collected off-thread for AI Merge Conflict Resolver.
+    ConflictsCollected {
+        project: ProjectId,
+        busy: Option<Busy>,
+        result: Result<Vec<ConflictFile>, String>,
+    },
 }
 
 /// Numbers runs and loads, so a late answer of an earlier one is told apart.
@@ -867,6 +891,74 @@ impl App {
                 let s = self.ship_mut(project);
                 if s.facts.as_ref().and_then(|f| f.branch.as_deref()) == Some(branch.as_str()) {
                     s.pr = pr;
+                }
+            }
+            ShipMsg::FailedCiLoaded { project, branch, pr_worktree, result } => {
+                self.ship_mut(project).ci_fixing = false;
+                match result {
+                    Ok(report) => {
+                        let prompt = format_failing_ci_prompt(&report);
+                        if let Some((num, title)) = pr_worktree {
+                            let slug = crate::history::slugify_worktree_topic("ci-pr", num, &title);
+                            self.history_fix_in_worktree(project, slug, Some(branch), prompt);
+                        } else {
+                            let target = self
+                                .ship_agent_pane(project)
+                                .map(|(id, _)| id)
+                                .or_else(|| self.project(project).and_then(crate::project::Project::current_pane))
+                                .or_else(|| self.current_pane());
+                            if let Some(target) = target {
+                                let ctx = self.ctx.clone();
+                                if self.send_prompt_to_pane(&ctx, target, &prompt, true) {
+                                    let who = self.panes.get(&target).map(crate::pane::Pane::label).unwrap_or_else(|| t("terminal").to_string());
+                                    self.toast_ok(tf("Sent failing CI logs to {}", &[&who]));
+                                } else {
+                                    self.toast_err(t("The target terminal is not running.").to_string());
+                                }
+                            } else {
+                                self.toast_err(t("No terminal pane available to receive failing CI logs.").to_string());
+                            }
+                        }
+                    }
+                    Err(GhError::SignedOut(_)) => {
+                        self.toast_err(t("Sign in to gh / glab CLI first to fetch failing CI logs.").to_string());
+                    }
+                    Err(GhError::Failed(msg)) => {
+                        self.toast_err(tf("Could not fetch CI logs: {}", &[&last_lines(&msg, 2)]));
+                    }
+                }
+            }
+            ShipMsg::ConflictsCollected { project, busy, result } => {
+                self.ship_mut(project).resolving_conflicts = false;
+                match result {
+                    Ok(files) if files.is_empty() => {
+                        self.toast(t("No unresolved merge conflicts found.").to_string());
+                    }
+                    Ok(files) => {
+                        let prompt = format_conflict_prompt(&files, busy);
+                        let target = self
+                            .ship_agent_pane(project)
+                            .map(|(id, _)| id)
+                            .or_else(|| self.project(project).and_then(crate::project::Project::current_pane))
+                            .or_else(|| self.current_pane());
+                        if let Some(target) = target {
+                            let ctx = self.ctx.clone();
+                            if self.send_prompt_to_pane(&ctx, target, &prompt, true) {
+                                let who = self.panes.get(&target).map(crate::pane::Pane::label).unwrap_or_else(|| t("terminal").to_string());
+                                self.toast_ok(tf(
+                                    "Sent {} to {}",
+                                    &[&crate::i18n::count(files.len(), t("1 conflicted file"), t("{} conflicted files")), &who],
+                                ));
+                            } else {
+                                self.toast_err(t("The target terminal is not running.").to_string());
+                            }
+                        } else {
+                            self.toast_err(t("No terminal pane available to resolve conflicts.").to_string());
+                        }
+                    }
+                    Err(e) => {
+                        self.toast_err(tf("Could not read conflicts: {}", &[&e]));
+                    }
                 }
             }
         }
@@ -1110,6 +1202,193 @@ impl App {
             self.toast(tf("Sent to {}.", &[agent.label()]));
         }
     }
+
+    /// Fetches the latest failing CI run logs off-thread and sends a fix prompt to the active agent
+    /// (or launches a fresh worktree when `pr_worktree` is `Some((pr_number, pr_title))`).
+    pub fn ship_fix_failing_ci(&mut self, project: ProjectId, branch_override: Option<String>, pr_worktree: Option<(u64, String)>) {
+        let Some(s) = self.ship.get(&project) else {
+            self.toast_err(t("Repository remote info is still loading.").to_string());
+            return;
+        };
+        if s.ci_fixing {
+            return;
+        }
+        let Some(web) = s.facts.as_ref().and_then(|f| f.remote.as_ref()).and_then(|r| r.web.clone()) else {
+            self.toast_err(t("No GitHub or GitLab remote found.").to_string());
+            return;
+        };
+        let Some(cli) = cli_for(Some(&web), &s.gh, &s.glab).cloned() else {
+            self.toast_err(tf("Install {} CLI to fetch failing CI logs.", &[web.forge.cli_name()]));
+            return;
+        };
+        let branch = branch_override
+            .filter(|b| !b.is_empty())
+            .or_else(|| s.facts.as_ref().and_then(|f| f.branch.clone()))
+            .unwrap_or_default();
+        if branch.is_empty() {
+            self.toast_err(t("No active branch found for CI logs.").to_string());
+            return;
+        }
+        let root = s
+            .root
+            .clone()
+            .or_else(|| self.project(project).map(|p| p.path.clone()))
+            .unwrap_or_default();
+        let path = self.lsp.path_env.clone();
+        self.ship_mut(project).ci_fixing = true;
+        self.toast(t("Fetching failing CI logs…").to_string());
+        let tx = self.app_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let path = path.or_else(|| Some(tc_lsp::servers::user_path()));
+            let result = tc_git::ship::failed_ci_logs(&cli, &root, &web, &branch, path.as_deref());
+            let _ = tx.send(AppMsg::Ship(ShipMsg::FailedCiLoaded {
+                project,
+                branch,
+                pr_worktree,
+                result,
+            }));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Reads conflicted files and `<<<<<<<`…`>>>>>>>` hunks off-thread and sends a structured
+    /// merge conflict resolution prompt to the active agent.
+    pub fn ship_resolve_conflicts(&mut self, project: ProjectId) {
+        if self.ship.get(&project).is_some_and(|s| s.resolving_conflicts) {
+            return;
+        }
+        let Some(folder) = self
+            .ship
+            .get(&project)
+            .and_then(|s| s.root.clone())
+            .or_else(|| self.project(project).map(|p| p.path.clone()))
+        else {
+            return;
+        };
+        let known_conflicts = self
+            .ship
+            .get(&project)
+            .and_then(|s| s.facts.as_ref())
+            .map(|f| (f.conflicts.clone(), f.busy));
+        self.ship_mut(project).resolving_conflicts = true;
+        let tx = self.app_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let root = tc_git::repo_root(&folder).unwrap_or(folder);
+            let (conflicts, busy) = match known_conflicts {
+                Some((c, b)) if !c.is_empty() => (c, b),
+                _ => {
+                    let f = tc_git::ship::facts(&root);
+                    (f.conflicts, f.busy)
+                }
+            };
+            let collected = collect_conflict_hunks(&root, &conflicts);
+            let _ = tx.send(AppMsg::Ship(ShipMsg::ConflictsCollected {
+                project,
+                busy,
+                result: Ok(collected),
+            }));
+            ctx.request_repaint();
+        });
+    }
+}
+
+/// Extracts `<<<<<<<` … `=======` … `>>>>>>>` conflict hunks (with up to 3 lines of context)
+/// from `content`, capped to keep prompts concise.
+pub fn extract_conflict_hunks(content: &str, max_hunks: usize, max_bytes_per_hunk: usize) -> Vec<String> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut hunks = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() && hunks.len() < max_hunks {
+        if lines[i].starts_with("<<<<<<<") {
+            let start = i.saturating_sub(3);
+            let mut end = i + 1;
+            while end < lines.len() && !lines[end].starts_with(">>>>>>>") {
+                end += 1;
+            }
+            let stop = (end + 4).min(lines.len());
+            let mut snippet = format!("(lines {}-{})\n", start + 1, stop);
+            for line in &lines[start..stop] {
+                if snippet.len() + line.len() + 1 > max_bytes_per_hunk {
+                    snippet.push_str("… (truncated)\n");
+                    break;
+                }
+                snippet.push_str(line);
+                snippet.push('\n');
+            }
+            hunks.push(snippet);
+            i = (end + 1).min(lines.len());
+        } else {
+            i += 1;
+        }
+    }
+    hunks
+}
+
+/// Collects conflict hunks for up to 12 conflicted files under `root` (skipping binary/huge files).
+pub fn collect_conflict_hunks(root: &Path, paths: &[String]) -> Vec<ConflictFile> {
+    const MAX_FILE_BYTES: u64 = 512 * 1024;
+    let mut out = Vec::new();
+    for rel in paths.iter().take(12) {
+        let full = root.join(rel);
+        let hunks = match std::fs::metadata(&full) {
+            Ok(meta) if meta.is_file() && meta.len() <= MAX_FILE_BYTES => match std::fs::read(&full) {
+                Ok(bytes) if !bytes.iter().take(1024).any(|&b| b == 0) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    extract_conflict_hunks(&text, 6, 2_400)
+                }
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        out.push(ConflictFile { path: rel.clone(), hunks });
+    }
+    out
+}
+
+/// Formats a failing CI report into a direct, self-contained fix prompt for an AI coding agent.
+pub fn format_failing_ci_prompt(report: &tc_git::ship::FailedCiReport) -> String {
+    let mut out = format!(
+        "CI workflow `{}` failed on branch `{}`.\n",
+        report.workflow, report.branch
+    );
+    if !report.url.is_empty() {
+        out.push_str(&format!("Run URL: {}\n", report.url));
+    }
+    out.push_str("\n## Failed CI Log Tail\n```\n");
+    out.push_str(report.log.trim());
+    out.push_str("\n```\n\nPlease diagnose the CI failure, fix the root cause in this repository, and run the relevant local tests/checks to verify it passes.\n");
+    out
+}
+
+/// Formats conflicted files and their exact conflict markers into an AI conflict-resolution prompt.
+pub fn format_conflict_prompt(files: &[ConflictFile], busy: Option<Busy>) -> String {
+    let op = match busy {
+        Some(Busy::Merge) => "git merge",
+        Some(Busy::Rebase) => "git rebase",
+        Some(Busy::CherryPick) => "git cherry-pick",
+        Some(Busy::Revert) => "git revert",
+        None => "git conflict",
+    };
+    let mut out = format!(
+        "Please resolve the {op} conflicts in the following {} cleanly, preserving the intended behavior from both sides:\n",
+        if files.len() == 1 { "file" } else { "files" }
+    );
+    for f in files {
+        out.push_str(&format!("\n### `{}`\n", f.path));
+        if f.hunks.is_empty() {
+            out.push_str("(Inspect this file in the working tree — no standard text conflict markers extracted.)\n");
+        } else {
+            for h in &f.hunks {
+                out.push_str("```diff\n");
+                out.push_str(h.trim_end());
+                out.push_str("\n```\n");
+            }
+        }
+    }
+    out.push_str("\nAfter resolving all conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`), verify the code builds/passes tests and stage the resolved files (`git add`). Do not force-push.\n");
+    out
 }
 
 /// Paths with changes, one map per project root, for Review's checkboxes: whether a file goes
@@ -1291,5 +1570,31 @@ mod tests {
         let uncommitted: HashSet<String> = ["a", "b"].iter().map(|s| s.to_string()).collect();
         let out: HashSet<String> = ["a"].iter().map(|s| s.to_string()).collect();
         assert_eq!(checked(&files, &uncommitted, &out), vec!["b".to_string(), "old-b".to_string()]);
+    }
+
+    #[test]
+    fn extracts_conflict_hunks_and_formats_prompts() {
+        let src = "line1\nline2\n<<<<<<< HEAD\nlet x = 1;\n=======\nlet x = 2;\n>>>>>>> feat\nline8\n";
+        let hunks = extract_conflict_hunks(src, 4, 2_000);
+        assert_eq!(hunks.len(), 1);
+        assert!(hunks[0].contains("<<<<<<< HEAD"));
+        assert!(hunks[0].contains("let x = 2;"));
+        let prompt = format_conflict_prompt(
+            &[ConflictFile { path: "src/main.rs".into(), hunks }],
+            Some(Busy::Merge),
+        );
+        assert!(prompt.contains("git merge conflicts"));
+        assert!(prompt.contains("src/main.rs"));
+        assert!(prompt.contains("<<<<<<< HEAD"));
+
+        let ci = format_failing_ci_prompt(&tc_git::ship::FailedCiReport {
+            run_id: "123".into(),
+            workflow: "CI".into(),
+            branch: "feat/x".into(),
+            url: "https://github.com/acme/app/actions/runs/123".into(),
+            log: "error[E0425]: cannot find value `foo`".into(),
+        });
+        assert!(ci.contains("CI workflow `CI` failed on branch `feat/x`"));
+        assert!(ci.contains("error[E0425]"));
     }
 }

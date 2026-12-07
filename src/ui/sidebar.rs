@@ -144,6 +144,17 @@ impl App {
         let title = Rect::from_min_size(full.min, vec2(full.width(), TITLE_H));
         super::view::window_drag_area(ui, title, "sidebar-top");
         let toggle = Rect::from_center_size(pos2(full.right() - 6.0 - 13.0, title.center().y), vec2(26.0, 26.0));
+        let compact_btn = Rect::from_center_size(pos2(toggle.left() - 2.0 - 13.0, title.center().y), vec2(26.0, 26.0));
+        let cr = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(compact_btn), |ui| {
+                kit::icon_button_ex(ui, icons::COLUMNS, &kit::tip(t("Compact Sidebar"), Action::ToggleCompactSidebar), false, 26.0)
+            })
+            .inner;
+        #[cfg(debug_assertions)]
+        crate::devtest::record("sidebar-compact", cr.rect);
+        if cr.clicked() {
+            self.actions.push(Action::ToggleCompactSidebar);
+        }
         let r = ui
             .scope_builder(egui::UiBuilder::new().max_rect(toggle), |ui| {
                 kit::icon_button_ex(ui, icons::SIDEBAR_SIMPLE, &kit::tip(t("Hide Sidebar"), Action::ToggleSidebar), false, 26.0)
@@ -1099,6 +1110,14 @@ impl App {
         let cx = full.center().x;
         let cell = |y: f32| Rect::from_min_size(pos2(cx - 18.0, y), vec2(36.0, 32.0));
         let mut y = title.bottom();
+        // Expand back to full sidebar (one click from the compact rail).
+        let r = rail_button(ui, cell(y), icons::SIDEBAR_SIMPLE, &kit::tip(t("Expand Sidebar"), Action::ToggleCompactSidebar), false, false, &p);
+        #[cfg(debug_assertions)]
+        crate::devtest::record("sidebar-expand", r.rect);
+        if r.clicked() {
+            self.actions.push(Action::ToggleCompactSidebar);
+        }
+        y += 32.0 + 8.0;
         // Search (the full sidebar comes back with the field in it).
         let r = rail_button(ui, cell(y), icons::MAGNIFYING_GLASS, &kit::tip(t("Search"), Action::Palette), false, true, &p);
         if r.clicked() {

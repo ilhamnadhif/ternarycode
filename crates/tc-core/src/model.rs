@@ -304,6 +304,9 @@ pub struct ProjectSave {
     /// SHA-256 hex digest of a `.ternarycode.toml` `[worktree].setup` command explicitly trusted by the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted_worktree_setup_hash: Option<String>,
+    /// SHA-256 hex digest of `.ternarycode.toml` `[services]` commands explicitly trusted by the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_services_hash: Option<String>,
     /// Its worktrees are folded away in the sidebar.
     pub folded: bool,
     /// Run Agent last chose to work in a new worktree here.
@@ -634,6 +637,55 @@ pub struct Settings {
     /// again, at the latest when the app starts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub web_profiles_doomed: Vec<String>,
+    /// User-saved reusable prompt templates surfaced in the Command Palette (`⌘K`) and Settings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompts: Vec<PromptTemplate>,
+}
+
+/// A reusable prompt template for sending structured tasks to AI agents.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptTemplate {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub category: String,
+}
+
+/// Built-in high-signal engineering prompt templates shipped with TernaryCode.
+pub fn builtin_prompts() -> Vec<PromptTemplate> {
+    vec![
+        PromptTemplate {
+            id: "builtin-review-diff".into(),
+            title: "Review uncommitted changes".into(),
+            category: "Review".into(),
+            body: "Review my current uncommitted git changes (`git diff` and untracked files). Identify bugs, regressions, edge cases, security issues, and missing tests. Be concise and cite exact files and line numbers.".into(),
+        },
+        PromptTemplate {
+            id: "builtin-write-tests".into(),
+            title: "Write unit tests".into(),
+            category: "Tests".into(),
+            body: "Write focused, deterministic unit tests for the recent changes in this repository. Cover both happy paths and edge cases/regressions, then run the test suite and verify everything passes.".into(),
+        },
+        PromptTemplate {
+            id: "builtin-root-cause".into(),
+            title: "Find & fix root cause".into(),
+            category: "Debug".into(),
+            body: "Investigate the failing test or bug in this repository. Reproduce it first, trace the true root cause instead of patching symptoms, implement a clean fix, add a regression test, and verify all checks pass.".into(),
+        },
+        PromptTemplate {
+            id: "builtin-explain-arch".into(),
+            title: "Explain architecture".into(),
+            category: "Understand".into(),
+            body: "Summarize the architecture of this codebase: key modules, data flow, state ownership, and important invariants to respect before making changes.".into(),
+        },
+        PromptTemplate {
+            id: "builtin-refactor".into(),
+            title: "Refactor for clarity".into(),
+            category: "Refactor".into(),
+            body: "Refactor the recently touched code for clarity and maintainability without changing observable behavior. Eliminate duplication, tighten error handling, and verify all existing tests still pass.".into(),
+        },
+    ]
 }
 
 /// A browser profile: logins, cookies, site permissions and storage of its own, which the
@@ -807,6 +859,7 @@ impl Default for Settings {
             web_profile: None,
             web_default_name: None,
             web_profiles_doomed: Vec::new(),
+            prompts: Vec::new(),
         }
     }
 }
@@ -819,10 +872,10 @@ impl Settings {
         let d = Settings::default();
         let fix = |v: f32, lo: f32, hi: f32, default: f32| if v.is_finite() { v.clamp(lo, hi) } else { default };
         self.font_size = fix(self.font_size, 6.0, 72.0, d.font_size);
-        self.sidebar_width = fix(self.sidebar_width, 180.0, 420.0, d.sidebar_width);
+        self.sidebar_width = fix(self.sidebar_width, 160.0, 520.0, d.sidebar_width);
         self.sidebar_font_size = fix(self.sidebar_font_size, 11.0, 18.0, d.sidebar_font_size);
         self.files_height = fix(self.files_height, 0.0, 4000.0, d.files_height);
-        self.files_width = fix(self.files_width, 150.0, 520.0, d.files_width);
+        self.files_width = fix(self.files_width, 120.0, 680.0, d.files_width);
         self.drawer_size = fix(self.drawer_size, 0.18, 0.70, d.drawer_size);
         self.scrollback = self.scrollback.clamp(100, 1_000_000);
         self.scrollback_budget_mb = self.scrollback_budget_mb.clamp(16, 16_384);

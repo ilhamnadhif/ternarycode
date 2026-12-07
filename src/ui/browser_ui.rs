@@ -124,14 +124,26 @@ impl App {
         if self.browsers.get(&id).is_some_and(|b| b.picker.is_some()) {
             top += self.picker_bar(ui, id, at(top), width) + EDGE;
         }
-        // The console's drawer at the foot of the pane, a card under the page's.
+        // The console's drawer at the foot of the pane (resizable & maximizable).
         let mut bottom = rect.bottom() - EDGE;
-        if self.browsers.get(&id).is_some_and(|b| b.console_open) {
-            let h = (rect.height() * 0.32).clamp(110.0, 260.0).min((bottom - top - 60.0 - EDGE).max(0.0));
+        let mut console_split_y: Option<(f32, f32, f32)> = None;
+        let console_open = self.browsers.get(&id).is_some_and(|b| b.console_open);
+        if console_open {
+            let avail = (bottom - top).max(0.0);
+            let h = if self.browser_console_max {
+                avail.max(80.0)
+            } else {
+                let min_h = 80.0_f32.min(avail * 0.5);
+                let max_h = (avail - 64.0).max(min_h);
+                (avail * self.browser_console_ratio.clamp(0.12, 0.88)).clamp(min_h, max_h)
+            };
             if h >= 60.0 {
-                let r = Rect::from_min_max(pos2(rect.left() + EDGE, bottom - h), pos2(rect.right() - EDGE, bottom));
+                let r = Rect::from_min_max(pos2(rect.left() + EDGE, (bottom - h).max(top)), pos2(rect.right() - EDGE, bottom));
                 self.console_drawer(ui, id, r);
-                bottom = r.top() - EDGE;
+                if !self.browser_console_max && avail >= 140.0 {
+                    console_split_y = Some((r.top() - EDGE * 0.5, top, bottom));
+                }
+                bottom = (r.top() - EDGE).max(top);
             }
         }
         // The page: inset in the sheet, snapped to exact physical pixels, a crisp border round it;
@@ -174,6 +186,29 @@ impl App {
             b.corner_want = (WEB_FRAME_ROUND - border_w).max(0.0);
         }
         self.browser_pages.insert(id, page);
+        if let Some((sy, span_top, span_bottom)) = console_split_y {
+            let mut page_ratio = 1.0 - self.browser_console_ratio.clamp(0.12, 0.88);
+            #[cfg(debug_assertions)]
+            crate::devtest::record(
+                format!("browser-console-hsplit:{id}"),
+                Rect::from_min_max(pos2(rect.left() + EDGE, sy - 4.0), pos2(rect.right() - EDGE, sy + 4.0)),
+            );
+            let (changed, _) = kit::hsplit_ratio(
+                ui,
+                ("browser-console-hsplit", id),
+                egui::Rangef::new(rect.left() + EDGE, rect.right() - EDGE),
+                sy,
+                span_top,
+                span_bottom,
+                &mut page_ratio,
+                0.12,
+                0.88,
+                0.68,
+            );
+            if changed {
+                self.browser_console_ratio = (1.0 - page_ratio).clamp(0.12, 0.88);
+            }
+        }
         if self.focus_request == Some(id) {
             self.focus_request = None;
             self.browser_focus_request = Some(id);
@@ -498,13 +533,34 @@ impl App {
                 x += pill.width() + 6.0;
             }
         }
-        // Close, Clear, then All / Errors, at the right.
+        // Close, Maximize/Restore, Clear, then All / Errors, at the right.
         let close_r = Rect::from_min_size(pos2(head.right() - 8.0 - ICON_S, cy - ICON_S / 2.0), vec2(ICON_S, ICON_S));
-        let clear_r = close_r.translate(vec2(-(ICON_S + 6.0), 0.0));
+        let max_r = close_r.translate(vec2(-(ICON_S + 4.0), 0.0));
+        let clear_r = max_r.translate(vec2(-(ICON_S + 4.0), 0.0));
         let mut clear = false;
         let mut close = false;
+        let mut toggle_max = false;
+        let is_max = self.browser_console_max;
         ui.scope_builder(egui::UiBuilder::new().max_rect(clear_r), |ui| clear = kit::icon_button_ex(ui, icons::TRASH, t("Clear"), false, ICON_S).clicked());
+        ui.scope_builder(egui::UiBuilder::new().max_rect(max_r), |ui| {
+            let mb = kit::icon_button_ex(
+                ui,
+                if is_max { icons::ARROWS_IN_SIMPLE } else { icons::ARROWS_OUT_SIMPLE },
+                if is_max { t("Restore console height") } else { t("Maximize console") },
+                is_max,
+                ICON_S,
+            );
+            #[cfg(debug_assertions)]
+            crate::devtest::record(format!("browser-console-max:{id}"), mb.rect);
+            toggle_max = mb.clicked();
+        });
         ui.scope_builder(egui::UiBuilder::new().max_rect(close_r), |ui| close = kit::icon_button_ex(ui, icons::X, t("Close"), false, ICON_S).clicked());
+        if toggle_max {
+            self.browser_console_max = !self.browser_console_max;
+        }
+        if close {
+            self.browser_console_max = false;
+        }
         let mut seg_right = clear_r.left() - 6.0;
         let mut pick = None;
         for (i, label) in [(1, t("Errors")), (0, t("All"))] {

@@ -70,7 +70,7 @@ impl App {
                 .show_separator_line(false)
                 .resizable(!sync)
                 .default_size(self.settings.sidebar_width)
-                .size_range(200.0..=420.0)
+                .size_range(160.0..=520.0)
                 .frame(egui::Frame::NONE.fill(p.chrome));
             if sync {
                 panel = panel.exact_size(self.settings.sidebar_width);

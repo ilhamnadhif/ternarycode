@@ -3340,6 +3340,7 @@ impl App {
                     layout: tc_term::layout::Layout::Pane(pane_id),
                     focused: pane_id,
                     title: Some(tab_title.clone()),
+                    zoomed: None,
                 });
                 if !keep_user_tab {
                     proj.active_tab = proj.tabs.len() - 1;
@@ -3369,6 +3370,7 @@ impl App {
                 layout: tc_term::layout::Layout::Pane(pane_id),
                 focused: pane_id,
                 title: Some(tab_title.clone()),
+                zoomed: None,
             }];
             self.watch_project(&ctx, &proj);
             self.projects.push(proj);
@@ -3387,6 +3389,7 @@ impl App {
                     layout: tc_term::layout::Layout::Pane(pane_id),
                     focused: pane_id,
                     title: Some(tab_title.clone()),
+                    zoomed: None,
                 });
                 if !keep_user_tab {
                     proj.active_tab = proj.tabs.len() - 1;
@@ -4163,6 +4166,7 @@ impl App {
                 layout: tc_term::layout::Layout::Pane(pane_id),
                 focused: pane_id,
                 title: None,
+                zoomed: None,
             }];
             self.watch_project(ctx, &proj);
             self.projects.push(proj);

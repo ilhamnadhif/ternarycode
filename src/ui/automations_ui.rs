@@ -255,20 +255,31 @@ impl App {
         if self.automations.is_empty() {
             self.automations_empty_canvas(ui, main);
         } else {
-            let with_detail = main.width() >= 720.0;
+            let with_detail = main.width() >= 600.0;
+            let list_lo = 200.0_f32.min(main.width() * 0.45);
+            let list_hi = (main.width() - 260.0).max(list_lo);
             let list_w = if with_detail {
-                LIST_W.min((main.width() * 0.34).max(276.0))
+                self.automations_list_w.clamp(list_lo, list_hi).round()
             } else {
                 main.width()
             };
             let list_rect = Rect::from_min_max(main.min, pos2(main.left() + list_w, main.bottom()));
-            if with_detail {
-                ui.painter().vline(list_rect.right() + 0.5, main.y_range(), Stroke::new(1.0, p.border));
-            }
             self.automations_list_pane(ui, list_rect, &ordered_ids);
             if with_detail {
                 let detail_rect = Rect::from_min_max(pos2(list_rect.right() + 1.0, main.top()), main.max);
                 self.automations_detail_pane(ui, detail_rect);
+                kit::vsplit_px(
+                    ui,
+                    "automations-vsplit",
+                    list_rect.right() + 0.5,
+                    main.y_range(),
+                    main.left(),
+                    &mut self.automations_list_w,
+                    list_lo,
+                    list_hi,
+                    LIST_W,
+                    false,
+                );
             }
         }
 
@@ -1481,7 +1492,9 @@ fn draw_runs_tab(
 
                 ui.add_space(12.0);
 
-                // Output / Live terminal transcript box.
+                // Output / Live terminal transcript box (expandable height).
+                let log_exp_id = egui::Id::new(("auto-log-expanded", &sel_run.id));
+                let mut log_expanded = ui.data(|d| d.get_temp::<bool>(log_exp_id)).unwrap_or(false);
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(t("SESSION OUTPUT"))
@@ -1489,6 +1502,17 @@ fn draw_runs_tab(
                             .color(p.text_faint),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let exp_btn = kit::icon_button_ex(
+                            ui,
+                            if log_expanded { icons::ARROWS_IN_SIMPLE } else { icons::ARROWS_OUT_SIMPLE },
+                            if log_expanded { t("Restore output log height") } else { t("Expand output log") },
+                            log_expanded,
+                            20.0,
+                        );
+                        if exp_btn.clicked() {
+                            log_expanded = !log_expanded;
+                            ui.data_mut(|d| d.insert_temp(log_exp_id, log_expanded));
+                        }
                         if sel_run.status == RunStatus::Running {
                             ui.label(RichText::new(t("● LIVE")).font(style::mono_semibold(10.5)).color(p.info));
                         } else {
@@ -1512,7 +1536,7 @@ fn draw_runs_tab(
                     egui::ScrollArea::vertical()
                         .id_salt(("auto-run-log-scroll", &sel_run.id))
                         .min_scrolled_height(150.0)
-                        .max_height(260.0)
+                        .max_height(if log_expanded { 640.0 } else { 260.0 })
                         .stick_to_bottom(sel_run.status == RunStatus::Running)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {

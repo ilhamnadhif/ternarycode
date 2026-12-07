@@ -79,6 +79,8 @@ pub struct OpenFile {
     pub goto_line: Option<usize>,
     /// Put the caret here (a char range, selected) on the next frame.
     pub select: Option<(usize, usize)>,
+    /// Active non-empty text selection `(start_char, end_char)` tracked from the editor widget.
+    pub selection: Option<(usize, usize)>,
     /// Where lines start, for the revision it was made for (language server positions).
     pub index: Option<(u64, tc_lsp::pos::LineIndex)>,
     /// Cached line byte ranges for the virtualized viewer, keyed by `rev`.
@@ -358,6 +360,7 @@ pub fn load(path: &Path) -> Result<OpenFile, OpenError> {
         rev: 0,
         goto_line: None,
         select: None,
+        selection: None,
         index: None,
         virtual_lines: None,
         syntax: syntax_for(path),
@@ -406,6 +409,7 @@ impl OpenFile {
             rev: 0,
             goto_line: None,
             select: None,
+            selection: None,
             index: None,
             virtual_lines: None,
             syntax: String::new(),
@@ -1476,4 +1480,111 @@ mod incremental_highlight {
         std::fs::create_dir(&path).unwrap();
         assert!(matches!(super::save(&mut f, false), Err(super::SaveError::Io(_))));
     }
+
+    #[test]
+    fn extracts_editor_selection_and_formats_ask_agent_prompt() {
+        let src = "fn alpha() {\n    let msg = \"héllo\";\n    println!(\"{msg}\");\n}\n";
+        let start = src[..src.find("let").unwrap()].chars().count();
+        let end = src.find(");").map(|b| src[..b + 2].chars().count()).unwrap();
+        let (l0, l1, code) = super::extract_selection(src, (start, end)).unwrap();
+        assert_eq!((l0, l1), (2, 3));
+        assert!(code.contains("héllo"));
+        assert!(code.contains("println!"));
+
+        let prompt = super::format_editor_selection_prompt("src/lib.rs", l0, l1, "rs", &code, "Check UTF-8 safety");
+        assert!(prompt.starts_with("In `src/lib.rs` (L2-L3):\n```rs\n"));
+        assert!(prompt.contains("Check UTF-8 safety"));
+    }
+}
+
+/// Extracts `(start_line_1based, end_line_1based, snippet)` for a sorted char range `(lo, hi)`
+/// inside `text`, capped cleanly at 12 KB.
+pub fn extract_selection(text: &str, range: (usize, usize)) -> Option<(usize, usize, String)> {
+    let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
+    if lo >= hi {
+        return None;
+    }
+    let mut start_byte = None;
+    let mut end_byte = text.len();
+    let mut start_line = 1usize;
+    let mut end_line = 1usize;
+    let mut line = 1usize;
+    for (ci, (bi, ch)) in text.char_indices().enumerate() {
+        if ci == lo {
+            start_byte = Some(bi);
+            start_line = line;
+        }
+        if ci == hi {
+            end_byte = bi;
+            end_line = if bi > 0 && text.as_bytes()[bi - 1] == b'\n' {
+                line.saturating_sub(1).max(start_line)
+            } else {
+                line
+            };
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+        }
+    }
+    let sb = start_byte?;
+    if sb >= end_byte {
+        return None;
+    }
+    if end_byte == text.len() {
+        end_line = if end_byte > sb && text.as_bytes()[end_byte - 1] == b'\n' {
+            line.saturating_sub(1).max(start_line)
+        } else {
+            line
+        };
+    }
+    let slice = text.get(sb..end_byte)?;
+    if slice.trim().is_empty() {
+        return None;
+    }
+    const MAX_BYTES: usize = 12_000;
+    let clipped = if slice.len() > MAX_BYTES {
+        let mut cut = MAX_BYTES;
+        while cut > 0 && !slice.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}…", &slice[..cut])
+    } else {
+        slice.to_string()
+    };
+    Some((start_line, end_line.max(start_line), clipped))
+}
+
+/// Extracts a single 1-based line from `text` (fallback when asking about caret line without selection).
+pub fn extract_line(text: &str, line_1based: usize) -> Option<(usize, usize, String)> {
+    let ln = line_1based.max(1);
+    let line = text.lines().nth(ln - 1)?;
+    if line.trim().is_empty() {
+        return None;
+    }
+    Some((ln, ln, line.to_string()))
+}
+
+/// Formats an editor code selection + user question into a clean prompt for the active AI agent.
+pub fn format_editor_selection_prompt(
+    rel_path: &str,
+    start_line: usize,
+    end_line: usize,
+    syntax: &str,
+    code: &str,
+    question: &str,
+) -> String {
+    let loc = if start_line == end_line {
+        format!("L{start_line}")
+    } else {
+        format!("L{start_line}-L{end_line}")
+    };
+    let lang = syntax.trim();
+    let ask = question.trim();
+    let ask = if ask.is_empty() {
+        "Please review and explain or improve this code."
+    } else {
+        ask
+    };
+    format!("In `{rel_path}` ({loc}):\n```{lang}\n{}\n```\n\n{ask}\n", code.trim_end_matches(['\r', '\n']))
 }

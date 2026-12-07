@@ -78,6 +78,8 @@ pub enum AppMsg {
     Ship(crate::ship::ShipMsg),
     /// Commit History: paginated git log, commit changed files & diffs, remote fetch, open PRs/MRs.
     History(crate::history::HistoryMsg),
+    /// Managed dev services (`.ternarycode.toml` `[services]`): streamed stdout/stderr & process exit.
+    Service(crate::services::ServiceMsg),
     /// Async CLI / auth readiness check for a multi-account agent profile.
     ProfileTest(String, Result<String, String>),
     /// Multi-window (5h + weekly + 24h) token usage & server quota telemetry parsed from a profile batch.
@@ -288,8 +290,24 @@ pub enum PaletteMode {
     Files,
     Search,
     Locations,
+    /// Reusable prompt library (built-in, saved in Settings, and repo `.ternarycode.toml` `[[prompts]]`).
+    Prompts,
     /// Only the commands.
     Commands,
+}
+
+/// Active inline "Ask Agent" composer draft anchored to an editor file selection.
+#[derive(Clone, Debug)]
+pub struct EditorAskDraft {
+    pub project: ProjectId,
+    pub path: PathBuf,
+    pub rel_path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub syntax: String,
+    pub snippet: String,
+    pub question: String,
+    pub focus: bool,
 }
 
 /// The tab a Grid tile shows, by a pane of it (tab indices change when tabs move or close).
@@ -537,6 +555,14 @@ pub struct App {
     pub review: Option<crate::ui::review::Review>,
     /// Commit History & GitHub/GitLab integration view inside the Code Editor stage.
     pub history: Option<crate::history::History>,
+    /// Managed dev services per project/worktree (`.ternarycode.toml` `[services]`).
+    pub services: HashMap<ProjectId, crate::services::ProjectServices>,
+    /// Project currently showing the Services right panel (`PanelTab::Services`).
+    pub services_view: Option<ProjectId>,
+    /// Inline "Ask Agent" composer draft for selected code in the editor.
+    pub editor_ask: Option<EditorAskDraft>,
+    /// Project-level `[[prompts]]` templates cached from the active project's `.ternarycode.toml`.
+    pub repo_prompts: Vec<tc_core::model::PromptTemplate>,
     /// Files an agent changed on disk while it worked, by project (kept while git still lists
     /// them as changed): the Files column marks them with its logo.
     pub agent_touched: HashMap<ProjectId, HashMap<PathBuf, tc_core::agent::AgentKind>>,
@@ -547,6 +573,16 @@ pub struct App {
     pub review_scroll: bool,
     pub review_close: bool,
     pub review_switch: Option<crate::ui::review::Base>,
+    /// Resizable & collapsible panel/sub-pane layout state (never hardcoded fixed sizes).
+    pub review_files_width: f32,
+    pub review_files_ratio: f32,
+    pub review_files_collapsed: bool,
+    pub diff_split_ratio: f32,
+    pub ship_box_collapsed: bool,
+    pub browser_console_ratio: f32,
+    pub browser_console_max: bool,
+    pub automations_list_w: f32,
+    pub inbox_list_w: f32,
     /// Inline review comments per project, sent to the active agent on demand.
     pub diff_comments: HashMap<ProjectId, Vec<crate::ui::review::DiffComment>>,
     /// Active inline comment composer draft `(project, draft)` in Changes.
@@ -922,6 +958,10 @@ impl App {
             pane_search: None,
             review: None,
             history: None,
+            services: HashMap::new(),
+            services_view: None,
+            editor_ask: None,
+            repo_prompts: Vec::new(),
             agent_touched: HashMap::new(),
             review_split: false,
             review_filter: String::new(),
@@ -929,6 +969,15 @@ impl App {
             review_scroll: false,
             review_close: false,
             review_switch: None,
+            review_files_width: 380.0,
+            review_files_ratio: 0.0,
+            review_files_collapsed: false,
+            diff_split_ratio: 0.5,
+            ship_box_collapsed: false,
+            browser_console_ratio: 0.32,
+            browser_console_max: false,
+            automations_list_w: 348.0,
+            inbox_list_w: 420.0,
             diff_comments: HashMap::new(),
             diff_draft: None,
             diff_comment_seq: 0,
@@ -1343,6 +1392,7 @@ impl App {
                     layout,
                     focused,
                     title: tab.title.clone(),
+                    zoomed: None,
                 });
             }
             if project.tabs.is_empty() {
@@ -1354,6 +1404,7 @@ impl App {
                     layout: Layout::Pane(id),
                     focused: id,
                     title: None,
+                    zoomed: None,
                 });
             }
             project.active_tab = restored.active.min(project.tabs.len() - 1);
@@ -2257,6 +2308,7 @@ impl App {
                 AppMsg::LspPath(path) => self.lsp_path_found(ctx, path),
                 AppMsg::Ship(msg) => self.on_ship_msg(msg),
                 AppMsg::History(msg) => self.on_history_msg(msg),
+                AppMsg::Service(msg) => self.on_service_msg(msg),
                 AppMsg::Sessions(agent, path, list) => {
                     self.session_lists.insert((agent, path), Some(list));
                 }
@@ -2874,6 +2926,7 @@ impl App {
             layout: Layout::Pane(pane),
             focused: pane,
             title: None,
+            zoomed: None,
         }];
         self.watchers
             .watch(project.id, project.path.clone(), self.app_tx.clone(), ctx.clone());
@@ -2950,6 +3003,11 @@ impl App {
         };
         let project = self.projects.remove(idx);
         self.watchers.unwatch(id);
+        self.stop_project_services(id);
+        self.services.remove(&id);
+        if self.services_view == Some(id) {
+            self.services_view = None;
+        }
         self.editors.remove(&id);
         self.explorers.remove(&id);
         self.git_due.remove(&id);
@@ -3068,6 +3126,7 @@ impl App {
             layout: Layout::Pane(new),
             focused: new,
             title: None,
+            zoomed: None,
         });
         p.active_tab = p.tabs.len() - 1;
         self.focus_request = Some(new);
@@ -3104,6 +3163,9 @@ impl App {
             if tab.focused == id {
                 tab.focused = tab.layout.panes()[0];
             }
+            if tab.zoomed == Some(id) || tab.layout.panes().len() <= 1 {
+                tab.zoomed = None;
+            }
         } else if p.tabs.len() > 1 {
             p.tabs.remove(tab_idx);
             // The tab in view stays in view when one before it closes.
@@ -3122,6 +3184,7 @@ impl App {
                     layout: Layout::Pane(new),
                     focused: new,
                     title: None,
+                    zoomed: None,
                 };
             }
             if take_focus {
@@ -3596,6 +3659,7 @@ impl App {
     /// makes sure none is left behind (waits at most 1.5 s, only for those that do not end).
     fn end_programs(&mut self) {
         self.stop_all_automations();
+        self.stop_all_services();
         let ptys: Vec<_> = self.panes.values_mut().filter_map(Pane::take_for_quit).collect();
         tc_term::pty::hang_up_all(&ptys, Duration::from_millis(1500));
     }
@@ -3609,6 +3673,7 @@ impl App {
         // Nothing is lost on the way: hooks sent from now on wait in the socket, and output in
         // the terminals, for the new run; what already arrived is taken in first.
         self.stop_background_automations();
+        self.stop_all_services();
         let hooks = self.hooks.take().and_then(|h| h.handoff().ok());
         for pane in self.panes.values() {
             pane.stop_reading();
@@ -3997,17 +4062,67 @@ impl App {
                     if p.tabs[i].focused == pane {
                         p.tabs[i].focused = p.tabs[i].layout.panes()[0];
                     }
+                    if p.tabs[i].zoomed == Some(pane) || p.tabs[i].layout.panes().len() <= 1 {
+                        p.tabs[i].zoomed = None;
+                    }
                     p.tabs.insert(
                         i + 1,
                         Tab {
                             layout: Layout::Pane(pane),
                             focused: pane,
                             title: None,
+                            zoomed: None,
                         },
                     );
                     p.active_tab = i + 1;
                     self.focus_request = Some(pane);
                     self.mark_dirty();
+                }
+            }
+            Action::ToggleZoomPane(pane) => {
+                if let Some(pid) = self.panes.get(&pane).map(|x| x.project).or_else(|| self.browsers.get(&pane).map(|b| b.project))
+                    && let Some(p) = self.projects.iter_mut().find(|p| p.id == pid)
+                    && let Some(ti) = p.tab_of(pane)
+                {
+                    let tab = &mut p.tabs[ti];
+                    if tab.layout.panes().len() > 1 {
+                        tab.zoomed = if tab.zoomed == Some(pane) { None } else { Some(pane) };
+                        tab.focused = pane;
+                        self.focus_request = Some(pane);
+                    } else {
+                        tab.zoomed = None;
+                    }
+                }
+            }
+            Action::MoveEditorTab { project, from, to } => {
+                if let Some(ed) = self.editors.get_mut(&project)
+                    && from < ed.files.len()
+                    && to <= ed.files.len()
+                {
+                    let target = if from < to { to.saturating_sub(1) } else { to }.min(ed.files.len() - 1);
+                    if from != target {
+                        let active_path = ed.files.get(ed.active).map(|f| f.path.clone());
+                        let moved = ed.files.remove(from);
+                        ed.files.insert(target, moved);
+                        if let Some(ap) = active_path
+                            && let Some(idx) = ed.files.iter().position(|f| f.path == ap)
+                        {
+                            ed.active = idx;
+                        }
+                    }
+                }
+            }
+            Action::MoveBrowserTab { project, from, to } => {
+                if let Some(panel) = self.panel_mut(project)
+                    && from < panel.pages.len()
+                    && to <= panel.pages.len()
+                {
+                    let target = if from < to { to.saturating_sub(1) } else { to }.min(panel.pages.len() - 1);
+                    if from != target {
+                        let moved = panel.pages.remove(from);
+                        panel.pages.insert(target, moved);
+                        self.mark_dirty();
+                    }
                 }
             }
             Action::SplitRight => {
@@ -4189,6 +4304,9 @@ impl App {
                 self.settings_changed();
             }
             Action::Palette => self.open_palette(PaletteMode::All),
+            Action::OpenPrompts => self.open_palette(PaletteMode::Prompts),
+            Action::AskAgentSelection => self.start_editor_ask_agent(),
+            Action::SendPromptTemplate { title, body, submit } => self.send_prompt_template(ctx, &title, &body, submit),
             Action::SwitchProject => self.open_palette(PaletteMode::Projects),
             Action::PickPreset => {
                 if self.active.is_none() {
@@ -4708,6 +4826,9 @@ impl App {
                     self.open_history();
                 }
             }
+            Action::ShowServices => {
+                self.switch_panel(crate::ui::panel::PanelTab::Services, true);
+            }
             Action::ReviewAgent => self.open_review_with(None, true),
             Action::Commit => self.ship_open(),
             Action::OpenPullRequest => {
@@ -5093,6 +5214,11 @@ impl App {
         self.monitor_popover = false;
         self.dialog = None;
         self.release_page_keyboard();
+        if let Some(root) = self.active_project().map(|p| p.path.clone()) {
+            self.repo_prompts = crate::worktree::read_repo_prompts(&root);
+        } else {
+            self.repo_prompts.clear();
+        }
         if mode == PaletteMode::Files && self.active.is_none() {
             return;
         }
@@ -5119,6 +5245,95 @@ impl App {
             locations: Vec::new(),
             from_editor: self.editor_keyboard || mode == PaletteMode::Locations,
         });
+    }
+
+    /// Merges project `.ternarycode.toml` prompts, saved user prompts, and built-in prompts.
+    pub fn all_prompt_templates(&self) -> Vec<(tc_core::model::PromptTemplate, &'static str)> {
+        let mut out: Vec<(tc_core::model::PromptTemplate, &'static str)> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut seen_titles: HashSet<String> = HashSet::new();
+        let mut push = |tpl: tc_core::model::PromptTemplate, source: &'static str| {
+            let title_key = tpl.title.trim().to_ascii_lowercase();
+            if title_key.is_empty() || tpl.body.trim().is_empty() {
+                return;
+            }
+            if (!tpl.id.is_empty() && seen_ids.contains(&tpl.id)) || seen_titles.contains(&title_key) {
+                return;
+            }
+            if !tpl.id.is_empty() {
+                seen_ids.insert(tpl.id.clone());
+            }
+            seen_titles.insert(title_key);
+            out.push((tpl, source));
+        };
+        for tpl in &self.repo_prompts {
+            push(tpl.clone(), "Project");
+        }
+        for tpl in &self.settings.prompts {
+            push(tpl.clone(), "Saved");
+        }
+        for tpl in tc_core::model::builtin_prompts() {
+            push(tpl, "Built-in");
+        }
+        out
+    }
+
+    /// Opens the inline "Ask Agent" composer for the active editor selection (or current line).
+    pub fn start_editor_ask_agent(&mut self) {
+        let Some(pid) = self.active else { return };
+        let Some(root) = self.project(pid).map(|p| p.path.clone()) else { return };
+        let Some(file) = self.editors.get(&pid).and_then(|e| e.file()) else {
+            self.toast(t("Open a file in the editor first.").to_string());
+            return;
+        };
+        let extracted = file
+            .selection
+            .and_then(|sel| crate::editor::extract_selection(&file.text, sel))
+            .or_else(|| crate::editor::extract_line(&file.text, file.caret.0));
+        let Some((start_line, end_line, snippet)) = extracted else {
+            self.toast(t("Select some code in the editor first.").to_string());
+            return;
+        };
+        let rel_path = file
+            .path
+            .strip_prefix(&root)
+            .unwrap_or(&file.path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        self.editor_ask = Some(EditorAskDraft {
+            project: pid,
+            path: file.path.clone(),
+            rel_path,
+            start_line,
+            end_line,
+            syntax: file.syntax.clone(),
+            snippet,
+            question: String::new(),
+            focus: true,
+        });
+    }
+
+    /// Sends (or inserts without Enter) a prompt template to the active project's agent/terminal pane.
+    pub fn send_prompt_template(&mut self, ctx: &egui::Context, title: &str, body: &str, submit: bool) {
+        let target = self
+            .active
+            .and_then(|pid| self.ship_agent_pane(pid).map(|(id, _)| id))
+            .or_else(|| self.active.and_then(|pid| self.project(pid)).and_then(Project::current_pane))
+            .or_else(|| self.current_pane());
+        let Some(target) = target else {
+            self.toast_err(t("No terminal pane available to receive this prompt.").to_string());
+            return;
+        };
+        if self.send_prompt_to_pane(ctx, target, body, submit) {
+            let who = self.panes.get(&target).map(Pane::label).unwrap_or_else(|| t("terminal").to_string());
+            self.toast_ok(if submit {
+                tf("Sent “{}” to {}", &[title, &who])
+            } else {
+                tf("Inserted “{}” into {}", &[title, &who])
+            });
+        } else {
+            self.toast_err(t("The target terminal is not running.").to_string());
+        }
     }
 
     // ----- input ------------------------------------------------------------------------------
@@ -5458,6 +5673,7 @@ impl App {
         }
         self.review_follow();
         self.history_follow();
+        self.services_follow();
         self.update_attention();
         self.ade_tick(ctx);
         self.answer_jobs_tick(ctx);

@@ -17,10 +17,10 @@ const CRUMB_H: f32 = 30.0;
 const STATUS_H: f32 = 28.0;
 /// Default width, drag bounds, and minimum drawer width for the resizable Files column.
 pub const FILES_W: f32 = 230.0;
-pub const FILES_MIN_W: f32 = 150.0;
-pub const FILES_MAX_W: f32 = 520.0;
-const EDITOR_MIN_W: f32 = 240.0;
-pub const FILES_MIN_DRAWER: f32 = 520.0;
+pub const FILES_MIN_W: f32 = 120.0;
+pub const FILES_MAX_W: f32 = 680.0;
+const EDITOR_MIN_W: f32 = 160.0;
+pub const FILES_MIN_DRAWER: f32 = 300.0;
 
 impl App {
     /// The Code drawer at the right of the panes: the resizable Files column (unless hidden, or
@@ -120,12 +120,21 @@ impl App {
             self.doc_panel(ui, project, body);
             return;
         }
-        // Path of the file and the status line at the bottom (Problems lives in the unified Secondary Drawer).
+        // Path of the file, optional inline Ask-Agent composer, and the status line at the bottom.
         let crumb = Rect::from_min_size(body.min, vec2(body.width(), CRUMB_H));
         let status = Rect::from_min_max(pos2(body.left(), body.bottom() - STATUS_H), body.max);
-        let text_rect = Rect::from_min_max(pos2(body.left(), crumb.bottom()), pos2(body.right(), status.top()));
+        let active_path = self.editors.get(&project).and_then(|e| e.file()).map(|f| f.path.clone());
+        let show_ask = active_path.as_ref().is_some_and(|p| {
+            self.editor_ask.as_ref().is_some_and(|d| d.project == project && &d.path == p)
+        });
+        let ask_h = if show_ask { 44.0 } else { 0.0 };
+        let ask_rect = Rect::from_min_size(pos2(body.left(), crumb.bottom()), vec2(body.width(), ask_h));
+        let text_rect = Rect::from_min_max(pos2(body.left(), ask_rect.bottom()), pos2(body.right(), status.top()));
         self.want_line_marks(project);
         self.editor_crumb(ui, project, &root, crumb);
+        if show_ask {
+            self.editor_ask_strip(ui, ask_rect);
+        }
         self.editor_status(ui, project, status);
         ui.scope_builder(
             egui::UiBuilder::new()
@@ -168,6 +177,9 @@ impl App {
         let strip = Rect::from_min_max(pos2(rect.left() + 8.0, rect.top()), pos2(rect.right() - 8.0, rect.bottom()));
         let mut select = None;
         let mut close_file = None;
+        let drag_id = egui::Id::new(("editor-tab-drag", project));
+        let mut dragging: Option<usize> = ui.data(|d| d.get_temp(drag_id)).flatten();
+        let mut tab_rects: Vec<(usize, Rect)> = Vec::with_capacity(files.len());
         let seen_id = egui::Id::new(("editor-tabs-active", project));
         let scroll_to_active = ui.data(|d| d.get_temp::<(usize, usize)>(seen_id)) != Some((active, files.len()));
         ui.data_mut(|d| d.insert_temp(seen_id, (active, files.len())));
@@ -189,18 +201,30 @@ impl App {
                             let letter = changed.map(|c| ui.painter().layout_no_wrap(c.letter().to_string(), style::mono_semibold(style::DATA), super::explorer_ui::change_color(c, &p)));
                             let mark_w = letter.as_ref().map_or(0.0, |g| g.size().x + 6.0);
                             let w = 9.0 + 13.0 + 6.0 + galley.size().x + mark_w + 6.0 + 12.0 + 9.0;
-                            let (r, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+                            let (r, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click_and_drag());
+                            tab_rects.push((i, r));
+                            #[cfg(debug_assertions)]
+                            crate::devtest::record(format!("editor-tab:{i}"), r);
                             if on && scroll_to_active {
                                 resp.scroll_to_me(None);
                             }
                             let close_r = Rect::from_center_size(pos2((r.right() - 9.0 - 6.0).round(), r.center().y.round()), vec2(16.0, 16.0));
                             let close_resp = ui.interact(close_r, egui::Id::new(("tab-close", project, i)), Sense::click());
                             let tab_hot = resp.hovered() || close_resp.hovered();
-                            if tab_hot {
+                            if resp.drag_started() && !close_resp.hovered() {
+                                dragging = Some(i);
+                                select = Some(i);
+                            }
+                            let is_dragged = dragging == Some(i);
+                            if is_dragged {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                            } else if tab_hot {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
                             let painter = ui.painter();
-                            if on {
+                            if is_dragged {
+                                painter.rect(r, CornerRadius::same(style::RADIUS_ROW), p.accent_tint, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+                            } else if on {
                                 painter.rect(r, CornerRadius::same(style::RADIUS_ROW), p.surface, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
                             } else if tab_hot {
                                 painter.rect_filled(r, CornerRadius::same(style::RADIUS_ROW), p.hover);
@@ -245,6 +269,48 @@ impl App {
                 kit::fade(ui.painter(), r, p.canvas, true);
             }
         });
+        // Drag-to-reorder indicator & drop handling for editor tabs.
+        if let Some(from) = dragging {
+            let down = ui.input(|i| i.pointer.primary_down());
+            let ptr = ui.input(|i| i.pointer.interact_pos());
+            let mut target_slot = None;
+            if let Some(pos) = ptr
+                && !tab_rects.is_empty()
+            {
+                let mut slot = tab_rects.len();
+                for (k, (_, tr)) in tab_rects.iter().enumerate() {
+                    if pos.x < tr.center().x {
+                        slot = k;
+                        break;
+                    }
+                }
+                let ix_x = if slot < tab_rects.len() {
+                    tab_rects[slot].1.left() - 1.0
+                } else {
+                    tab_rects.last().map_or(strip.left(), |(_, tr)| tr.right() + 1.0)
+                };
+                if down {
+                    ui.painter().rect_filled(
+                        Rect::from_center_size(pos2(ix_x.clamp(strip.left(), strip.right()), strip.center().y), vec2(2.0, 22.0)),
+                        CornerRadius::same(1),
+                        p.accent,
+                    );
+                }
+                target_slot = Some(slot);
+            }
+            if !down {
+                dragging = None;
+                if let Some(slot) = target_slot
+                    && from < files.len()
+                {
+                    let to = if slot > from { slot.saturating_sub(1) } else { slot }.min(files.len().saturating_sub(1));
+                    if to != from {
+                        self.actions.push(Action::MoveEditorTab { project, from, to });
+                    }
+                }
+            }
+        }
+        ui.data_mut(|d| d.insert_temp(drag_id, dragging));
         if let Some(i) = select
             && let Some(e) = self.editors.get_mut(&project)
         {
@@ -374,6 +440,35 @@ impl App {
                 right -= w + 6.0;
             }
         }
+        let sel_range = self
+            .editors
+            .get(&project)
+            .and_then(|e| e.file())
+            .and_then(|f| f.selection.and_then(|s| crate::editor::extract_selection(&f.text, s)).map(|(a, b, _)| (a, b)));
+        if let Some((l0, l1)) = sel_range {
+            let label = if l0 == l1 {
+                tf("Ask Agent (L{})", &[&l0.to_string()])
+            } else {
+                tf("Ask Agent (L{}-L{})", &[&l0.to_string(), &l1.to_string()])
+            };
+            let w = kit::button_width(ui, Some(icons::SPARKLE), &label, None, true);
+            if right - w > rect.left() + 80.0 {
+                let r = Rect::from_min_size(pos2(right - w, rect.center().y - 11.0), vec2(w, 22.0));
+                let clicked = ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+                        kit::button_ex(ui, kit::Kind::Primary, Some(icons::SPARKLE), &label, true)
+                            .on_hover_text(t("Ask the active agent about the selected code"))
+                            .clicked()
+                    })
+                    .inner;
+                #[cfg(debug_assertions)]
+                crate::devtest::record("editor-ask-agent", r);
+                if clicked {
+                    self.actions.push(Action::AskAgentSelection);
+                }
+                right -= w + 6.0;
+            }
+        }
         let Some(file) = self.editors.get(&project).and_then(|e| e.file()) else { return };
         let crumb_clip = Rect::from_min_max(rect.min, pos2((right - 6.0).max(rect.left()), rect.max.y));
         let crumb_end = ui
@@ -396,6 +491,93 @@ impl App {
                 let g = clip_painter.layout_job(job);
                 clip_painter.galley(pos2(x + 18.0, rect.center().y - g.size().y / 2.0), g, p.text_muted);
             }
+        }
+    }
+
+    /// Inline composer strip above the editor for sending the captured selection + question to the active agent.
+    fn editor_ask_strip(&mut self, ui: &mut Ui, rect: Rect) {
+        let p = style::pal(ui);
+        let dark = ui.visuals().dark_mode;
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, style::tint(p.accent, dark));
+        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.border));
+        let Some(mut draft) = self.editor_ask.take() else { return };
+        let loc = if draft.start_line == draft.end_line {
+            format!("L{}", draft.start_line)
+        } else {
+            format!("L{}-L{}", draft.start_line, draft.end_line)
+        };
+        let mut send: Option<bool> = None;
+        let mut cancel = false;
+        let inner = Rect::from_min_max(pos2(rect.left() + 10.0, rect.top() + 4.0), pos2(rect.right() - 8.0, rect.bottom() - 4.0));
+        let input_id = egui::Id::new("editor-ask-input");
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                kit::icon(ui, icons::SPARKLE, 14.0, p.accent_text);
+                ui.label(RichText::new(&loc).font(style::mono_semibold(style::DATA)).color(p.accent_text));
+
+                // Measure right-side controls so the text field fills the exact remaining width without clipping X.
+                let send_w = kit::button_width(ui, Some(icons::PAPER_PLANE_TILT), t("Send"), None, true);
+                let ins_w = kit::button_width(ui, None, t("Insert"), None, true);
+                let buttons_w = send_w + ins_w + 22.0 + 24.0;
+                let field_w = (ui.available_width() - buttons_w).max(48.0);
+                if draft.focus {
+                    draft.focus = false;
+                    ui.memory_mut(|m| m.request_focus(input_id));
+                }
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut draft.question)
+                        .id(input_id)
+                        .desired_width(field_w)
+                        .hint_text(t("Ask agent about selection… (↵ send · ⇧↵ insert · Esc cancel)")),
+                );
+                #[cfg(debug_assertions)]
+                crate::devtest::record("editor-ask-input", edit.rect);
+                if edit.has_focus() {
+                    self.editor_seen = true;
+                    ui.memory_mut(|m| m.set_focus_lock_filter(input_id, egui::EventFilter { escape: true, ..Default::default() }));
+                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                        cancel = true;
+                    }
+                }
+                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    send = Some(!shift);
+                }
+                let send_btn = kit::button_ex(ui, kit::Kind::Primary, Some(icons::PAPER_PLANE_TILT), t("Send"), true);
+                #[cfg(debug_assertions)]
+                crate::devtest::record("editor-ask-send", send_btn.rect);
+                if send_btn.clicked() {
+                    send = Some(true);
+                }
+                let ins_btn = kit::button_ex(ui, kit::Kind::Secondary, None, t("Insert"), true);
+                #[cfg(debug_assertions)]
+                crate::devtest::record("editor-ask-insert", ins_btn.rect);
+                if ins_btn.on_hover_text(t("Insert into terminal without pressing Enter")).clicked() {
+                    send = Some(false);
+                }
+                if kit::icon_button_ex(ui, icons::X, t("Cancel"), false, 22.0).clicked() {
+                    cancel = true;
+                }
+            },
+        );
+        if let Some(submit) = send {
+            let prompt = crate::editor::format_editor_selection_prompt(
+                &draft.rel_path,
+                draft.start_line,
+                draft.end_line,
+                &draft.syntax,
+                &draft.snippet,
+                &draft.question,
+            );
+            let title = format!("{}:{loc}", draft.rel_path);
+            let ctx = ui.ctx().clone();
+            self.send_prompt_template(&ctx, &title, &prompt, submit);
+        } else if !cancel {
+            self.editor_ask = Some(draft);
         }
     }
 
@@ -643,7 +825,8 @@ impl App {
                 None => t("On disk").to_string(),
             };
             let area = ui.available_rect_before_wrap();
-            let half = (area.width() / 2.0).floor();
+            let half = (area.width() * self.diff_split_ratio.clamp(0.20, 0.80)).floor();
+            let right_w = (area.width() - half).max(0.0);
             let mono = egui::FontId::monospace(font_size - 1.0);
             type CompareRow<'a> = (Option<(char, &'a str)>, Option<(char, &'a str)>);
             let mut rows: Vec<CompareRow<'_>> = Vec::new();
@@ -681,10 +864,10 @@ impl App {
                     if !ui.is_rect_visible(row) {
                         continue;
                     }
-                    for (side, x0) in [(left.as_ref(), row.left()), (right.as_ref(), row.left() + half)] {
+                    for (side, x0, cw) in [(left.as_ref(), row.left(), half), (right.as_ref(), row.left() + half, right_w)] {
                         let Some((mark, text)) = side else { continue };
                         let changed = *mark == '-' || *mark == '+';
-                        let cell = Rect::from_min_size(pos2(x0, row.top()), vec2(half, row.height()));
+                        let cell = Rect::from_min_size(pos2(x0, row.top()), vec2(cw, row.height()));
                         let (sc, bg) = match mark {
                             '-' => (p.err, style::soft(p.err, 0.10)),
                             '+' => (p.ok, style::soft(p.ok, 0.10)),
@@ -700,6 +883,20 @@ impl App {
                     ui.painter().vline(row.left() + half, row.y_range(), Stroke::new(1.0, p.border));
                 }
             });
+            if area.width() > 80.0 {
+                kit::vsplit_ratio(
+                    ui,
+                    ("editor-compare-split", project),
+                    area.left() + half,
+                    area.y_range(),
+                    area.left(),
+                    area.right(),
+                    &mut self.diff_split_ratio,
+                    0.20,
+                    0.80,
+                    0.5,
+                );
+            }
             return;
         }
 
@@ -821,7 +1018,7 @@ impl App {
                 file.refresh_dirty();
                 file.compare_diff = None;
             }
-            // Caret position (worked out only when it moved or the text changed).
+            // Caret position & active text selection (preserved when clicking crumb buttons).
             let caret_row = output.cursor_range.map(|c| {
                 let index = c.primary.index.0;
                 if file.caret_index != Some(index) || file.caret_rev != file.rev {
@@ -829,6 +1026,14 @@ impl App {
                     file.caret = (lc.row + 1, lc.column.0 + 1);
                     file.caret_index = Some(index);
                     file.caret_rev = file.rev;
+                }
+                let a = c.primary.index.0;
+                let b = c.secondary.index.0;
+                let (lo, hi) = (a.min(b), a.max(b));
+                if lo < hi {
+                    file.selection = Some((lo, hi));
+                } else if resp.has_focus() {
+                    file.selection = None;
                 }
                 file.caret.0 - 1
             });
@@ -926,6 +1131,9 @@ impl App {
             self.editor_seen = true;
         }
         if let Some(g) = geom {
+            if g.ask_agent {
+                self.actions.push(Action::AskAgentSelection);
+            }
             self.ide_popups(&ctx, &path, &g, &mut ide_cmds);
         }
         for cmd in ide_cmds {

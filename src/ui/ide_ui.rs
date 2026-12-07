@@ -31,6 +31,8 @@ pub struct Geom {
     pub diag_rect: Option<Rect>,
     /// Messages of the diagnostics under the pointer.
     pub diags: Vec<(Color32, String)>,
+    /// User chose "Ask Agent…" from the editor context menu this frame.
+    pub ask_agent: bool,
 }
 
 fn is_ident(c: char) -> bool {
@@ -115,7 +117,7 @@ pub fn overlay(
         file.index = Some((file.rev, LineIndex::new(&file.text)));
     }
     let Some((_, ix)) = file.index.as_ref() else {
-        return Geom { caret: None, word: None, diag_rect: None, diags: Vec::new() };
+        return Geom { caret: None, word: None, diag_rect: None, diags: Vec::new(), ask_agent: false };
     };
     let text = file.text.as_str();
     let first = galley.rows.partition_point(|r| origin.y + r.rect().bottom() < clip.top());
@@ -223,7 +225,7 @@ pub fn overlay(
     }
 
     // ----- the pointer: ⌘-click, hover, diagnostics under it ---------------------------------
-    let mut geom = Geom { caret: caret_rect, word: None, diag_rect: None, diags: Vec::new() };
+    let mut geom = Geom { caret: caret_rect, word: None, diag_rect: None, diags: Vec::new(), ask_agent: false };
     let pointer = resp.hover_pos().filter(|p| clip.contains(*p));
     let mut on_word = None;
     if let Some(pos) = pointer {
@@ -309,20 +311,34 @@ pub fn overlay(
         }
     }
 
-    // ----- right-click: the commands, at the place clicked -----------------------------------
+    // ----- right-click: preserve active selection when right-clicking inside it ---------------
     if resp.secondary_clicked()
         && let Some(pos) = resp.interact_pointer_pos()
     {
         let at = galley.cursor_from_pos(pos - origin).index.0;
-        let line = ix.line_of(at);
-        file.caret = (line + 1, at - ix.line_start(line) + 1);
-        file.caret_index = Some(at);
-        kit::select_text(ui.ctx(), resp.id, at, at);
+        let inside_selection = file.selection.is_some_and(|(lo, hi)| at >= lo && at <= hi);
+        if !inside_selection {
+            let line = ix.line_of(at);
+            file.caret = (line + 1, at - ix.line_start(line) + 1);
+            file.caret_index = Some(at);
+            file.selection = None;
+            kit::select_text(ui.ctx(), resp.id, at, at);
+        }
     }
-    // Right-click: copy and paste always; the language's commands when they are on.
+    // Right-click: Ask Agent, copy and paste always; the language's commands when they are on.
     resp.context_menu(|ui| {
         kit::menu_body(ui);
         let ctx = ui.ctx().clone();
+        let ask_label = if file.selection.is_some() {
+            t("Ask Agent about selection…").to_string()
+        } else {
+            crate::i18n::tf("Ask Agent about line {}…", &[&file.caret.0.to_string()])
+        };
+        if kit::menu_item(ui, Some(icons::SPARKLE), &ask_label, None, false).clicked() {
+            geom.ask_agent = true;
+            ui.close();
+        }
+        kit::menu_sep(ui);
         if kit::menu_item(ui, Some(icons::COPY), t("Copy"), kit::keys(&crate::actions::Action::Copy), false).clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestCopy);
             ui.close();

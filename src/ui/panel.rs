@@ -15,10 +15,10 @@ use crate::i18n::{t, tf};
 /// Height of the panel's header (aligned with the terminal tab strip beside it).
 pub const HEAD_H: f32 = 40.0;
 /// The least the panel is wide, and the least the terminals keep beside it.
-const MIN_W: f32 = 440.0;
-const MIN_STAGE: f32 = 360.0;
-/// The least Files is wide: its tree and the code beside it.
-const FILES_MIN_W: f32 = 600.0;
+const MIN_W: f32 = 240.0;
+const MIN_STAGE: f32 = 180.0;
+/// The least Files is wide when its file tree is shown beside the editor.
+const FILES_MIN_W: f32 = 320.0;
 
 /// What the right panel shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,17 +26,19 @@ pub enum PanelTab {
     Changes,
     Files,
     History,
+    Services,
     Browser,
 }
 
 impl PanelTab {
-    pub const ALL: [PanelTab; 4] = [PanelTab::Changes, PanelTab::Files, PanelTab::History, PanelTab::Browser];
+    pub const ALL: [PanelTab; 5] = [PanelTab::Changes, PanelTab::Files, PanelTab::History, PanelTab::Services, PanelTab::Browser];
 
     pub fn icon(self) -> &'static str {
         match self {
             PanelTab::Changes => icons::GIT_DIFF,
             PanelTab::Files => icons::FOLDER_SIMPLE,
             PanelTab::History => icons::CLOCK_COUNTER_CLOCKWISE,
+            PanelTab::Services => icons::PLUGS,
             PanelTab::Browser => icons::GLOBE_SIMPLE,
         }
     }
@@ -46,6 +48,7 @@ impl PanelTab {
             PanelTab::Changes => t("Changes"),
             PanelTab::Files => t("Files"),
             PanelTab::History => t("History"),
+            PanelTab::Services => t("Services"),
             PanelTab::Browser => t("Browser"),
         }
     }
@@ -55,6 +58,7 @@ impl PanelTab {
             PanelTab::Changes => Action::Review,
             PanelTab::Files => Action::ToggleEditor,
             PanelTab::History => Action::History,
+            PanelTab::Services => Action::ShowServices,
             PanelTab::Browser => Action::ShowBrowser,
         }
     }
@@ -69,6 +73,9 @@ impl App {
         }
         if self.history.as_ref().is_some_and(|h| h.project == project) {
             return Some(PanelTab::History);
+        }
+        if self.services_view == Some(project) {
+            return Some(PanelTab::Services);
         }
         if self.editors.get(&project).is_some_and(|e| e.visible) {
             return Some(PanelTab::Files);
@@ -99,6 +106,7 @@ impl App {
             PanelTab::Files => {
                 self.review = None;
                 self.history = None;
+                self.services_view = None;
                 self.ensure_editor_for_project(pid, 0.0);
                 if let Some(e) = self.editors.get_mut(&pid) {
                     e.visible = true;
@@ -108,12 +116,19 @@ impl App {
             PanelTab::Changes => {
                 if self.panel_tab(pid) != Some(PanelTab::Changes) {
                     self.history = None;
+                    self.services_view = None;
                     self.open_review(None);
                 }
             }
             PanelTab::History => {
                 if self.panel_tab(pid) != Some(PanelTab::History) {
+                    self.services_view = None;
                     self.open_history();
+                }
+            }
+            PanelTab::Services => {
+                if self.panel_tab(pid) != Some(PanelTab::Services) {
+                    self.open_services();
                 }
             }
         }
@@ -150,11 +165,11 @@ impl App {
         if self.panel_expanded(project) || self.zen_mode {
             return if self.zen_mode { (Some(body), None) } else { (None, Some((body, tab))) };
         }
-        let share = self.panel_of(project).map_or(crate::project::PANEL_SHARE, |p| p.share()).clamp(0.25, 0.75);
-        let max_w = (body.width() - MIN_STAGE - style::GAP).max(MIN_W.min(body.width() * 0.5));
-        // Files keeps room for its tree beside the code.
-        let least = if tab == PanelTab::Files { FILES_MIN_W } else { MIN_W };
-        let w = (body.width() * share).max(least).min(max_w).round();
+        let share = self.panel_of(project).map_or(crate::project::PANEL_SHARE, |p| p.share()).clamp(0.15, 0.88);
+        let least = if tab == PanelTab::Files && !self.settings.files_hidden { FILES_MIN_W } else { MIN_W };
+        let least = least.min(body.width() * 0.5);
+        let max_w = (body.width() - MIN_STAGE - style::GAP).max(least);
+        let w = (body.width() * share).clamp(least, max_w).round();
         let panel = Rect::from_min_max(pos2(body.right() - w, body.top()), body.max);
         let stage = Rect::from_min_max(body.min, pos2(panel.left() - style::GAP, body.bottom()));
         (Some(stage), Some((panel, tab)))
@@ -191,6 +206,7 @@ impl App {
             match tab {
                 PanelTab::Changes => self.review_drawer(ui),
                 PanelTab::History => self.history_drawer(ui),
+                PanelTab::Services => self.services_drawer(ui, project),
                 PanelTab::Files => {
                     let root = self.project(project).map(|x| x.path.clone()).unwrap_or_default();
                     self.code_drawer(ui, project, root);
@@ -198,6 +214,18 @@ impl App {
                 PanelTab::Browser => {}
             }
         });
+        // Filling the window: Esc puts any expanded right panel back beside the terminals
+        // when no text field, dialog, or inner panel key-focus owns Escape.
+        if self.panel_expanded(project)
+            && !ui.ctx().egui_wants_keyboard_input()
+            && self.terminals_take_keys()
+            && self.browser_focus.is_none()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            && let Some(panel) = self.panel_mut(project)
+        {
+            panel.max = false;
+            self.mark_dirty();
+        }
     }
 
     /// Right-side panel header controls (expanded hint, Expand / Back beside the terminals, Close),
@@ -259,6 +287,11 @@ impl App {
             x += gw;
             if tab == PanelTab::Changes && changed > 0 {
                 painter.text(pos2(x + 7.0, cy), Align2::LEFT_CENTER, changed.to_string(), style::mono(style::DATA), p.text_faint);
+            } else if tab == PanelTab::Services {
+                let running = self.running_services_count(project);
+                if running > 0 {
+                    painter.text(pos2(x + 7.0, cy), Align2::LEFT_CENTER, format!("{running} running"), style::mono(style::DATA), p.ok);
+                }
             }
         }
         // Beside the Files title: live changes summary + quick button that jumps straight to Changes.
@@ -375,23 +408,28 @@ impl App {
         }
     }
 
-    /// The edge between the terminals and the panel, dragged to size it.
+    /// The edge between the terminals and the panel, dragged to size it (double-click resets to 50/50).
     pub fn panel_resize_edge(&mut self, ui: &mut Ui, project: ProjectId, panel: Rect, body: Rect) {
         let p = style::pal(ui);
         let mid = panel.left() - style::GAP / 2.0;
         let grab = Rect::from_min_max(pos2(mid - super::focus::DIVIDER_GRAB, body.top()), pos2(mid + super::focus::DIVIDER_GRAB, body.bottom()));
-        let r = ui.interact(grab, egui::Id::new(("panel-edge", project)), Sense::drag());
+        let r = ui.interact(grab, egui::Id::new(("panel-edge", project)), Sense::click_and_drag());
         #[cfg(debug_assertions)]
         crate::devtest::record("panel-edge", grab);
         if r.hovered() || r.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             ui.painter().rect_filled(Rect::from_center_size(pos2(mid, body.center().y), vec2(2.0, body.height() - 16.0)), CornerRadius::same(1), p.accent);
         }
-        if r.dragged()
+        if r.double_clicked()
+            && let Some(panel) = self.panel_mut(project)
+        {
+            panel.width = crate::project::PANEL_SHARE;
+            self.mark_dirty();
+        } else if r.dragged()
             && let Some(pos) = r.interact_pointer_pos()
             && let Some(panel) = self.panel_mut(project)
         {
-            panel.width = ((body.right() - pos.x) / body.width().max(1.0)).clamp(0.25, 0.75);
+            panel.width = ((body.right() - pos.x) / body.width().max(1.0)).clamp(0.15, 0.88);
         }
         if r.drag_stopped() {
             self.mark_dirty();

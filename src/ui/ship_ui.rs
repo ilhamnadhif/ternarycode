@@ -45,6 +45,8 @@ enum Ask {
     OpenPr(String),
     Copy(String),
     Fix(String),
+    FixFailingCi,
+    ResolveConflicts,
 }
 
 /// A notice of the composer: blocked, nothing to commit, no remote, a failure and its way on.
@@ -128,9 +130,48 @@ impl App {
         let show_commands = s.show_commands;
         let pr = s.pr.clone();
         let facts = s.facts.clone();
+        let ci_fixing = s.ci_fixing;
+        let resolving_conflicts = s.resolving_conflicts;
         let loading = s.facts.is_none() || review_loading;
 
         let w = area.width() - PAD_X * 2.0;
+        if self.ship_box_collapsed && run.is_none() {
+            let bar_h = 32.0;
+            let bar = Rect::from_min_max(pos2(area.left(), (area.bottom() - bar_h).max(area.top())), area.max);
+            ui.painter().hline(bar.x_range(), bar.top() + 0.5, Stroke::new(1.0, p.border));
+            ui.data_mut(|d| d.insert_temp(egui::Id::new("ship-box-rect"), bar));
+            #[cfg(debug_assertions)]
+            crate::devtest::record("ship-box", bar);
+            let resp = ui.interact(bar, egui::Id::new(("ship-expand-bar", project)), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(bar, CornerRadius::ZERO, p.hover);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let inner = Rect::from_min_max(pos2(bar.left() + PAD_X, bar.top()), pos2(bar.right() - PAD_X, bar.bottom()));
+            let mut expand = resp.clicked();
+            ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                kit::icon(ui, icons::GIT_COMMIT, 13.0, p.text_muted);
+                let title = if n_files > 0 {
+                    tf("Commit · {}", &[&crate::i18n::count(n_files, t("1 file"), t("{} files"))])
+                } else {
+                    t("Commit & ship").to_string()
+                };
+                ui.label(egui::RichText::new(title).font(style::medium(style::SMALL)).color(p.text_muted));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn = kit::icon_button_ex(ui, icons::CARET_UP, t("Expand commit box"), false, 22.0);
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("ship-collapse", btn.rect);
+                    if btn.clicked() {
+                        expand = true;
+                    }
+                });
+            });
+            if expand {
+                self.ship_box_collapsed = false;
+            }
+            return bar.top();
+        }
         let mut asks: Vec<Ask> = Vec::new();
         let quiet = |ui: &Ui, text: &str, color: Color32, indent: f32| ui.painter().layout(text.to_string(), egui::FontId::proportional(style::SMALL), color, w - indent);
 
@@ -222,7 +263,18 @@ impl App {
             let note = |tone, glyph, title: String, body: Option<String>| Part::Notice(Note { tone, glyph, title, body, buttons: Vec::new() });
             if let Some(b) = &plan.blocked {
                 let (title, body) = split_note(b);
-                parts.push(note(kit::Tone::Input, Some(icons::WARNING), title, body));
+                let has_conflicts = facts.as_ref().is_some_and(|f| !f.conflicts.is_empty());
+                let buttons = if has_conflicts {
+                    let lbl = if resolving_conflicts {
+                        t("Reading…").to_string()
+                    } else {
+                        t("Resolve with Agent").to_string()
+                    };
+                    vec![(lbl, kit::Kind::Primary, None, Ask::ResolveConflicts)]
+                } else {
+                    Vec::new()
+                };
+                parts.push(Part::Notice(Note { tone: kit::Tone::Input, glyph: Some(icons::WARNING), title, body, buttons }));
             } else if plan.idle() {
                 let branch = facts.as_ref().and_then(|f| f.branch.clone()).unwrap_or_default();
                 let body = match (&pr, facts.as_ref().and_then(|f| f.remote.as_ref())) {
@@ -244,6 +296,29 @@ impl App {
                     (t("GitHub CLI isn’t installed"), t("After the push, the pull request form opens in the Browser panel, filled in."))
                 };
                 parts.push(note(kit::Tone::Neutral, Some(icons::INFO), title.to_string(), Some(body.to_string())));
+            }
+            if has_cli
+                && let Some(pr) = &pr
+                && pr.checks == tc_git::ship::Checks::Failed
+                && matches!(pr.state, tc_git::ship::PrState::Open | tc_git::ship::PrState::Draft)
+            {
+                let ci_title = if is_gitlab {
+                    tf("Pipeline failed on MR !{}", &[&pr.number.to_string()])
+                } else {
+                    tf("CI checks failed on PR #{}", &[&pr.number.to_string()])
+                };
+                let btn_lbl = if ci_fixing {
+                    t("Fetching…").to_string()
+                } else {
+                    t("Fix failing CI").to_string()
+                };
+                parts.push(Part::Notice(Note {
+                    tone: kit::Tone::Failed,
+                    glyph: Some(icons::X_CIRCLE),
+                    title: ci_title,
+                    body: Some(t("Fetch failed CI logs and ask the active agent to fix them.").to_string()),
+                    buttons: vec![(btn_lbl, kit::Kind::Primary, None, Ask::FixFailingCi)],
+                }));
             }
             if !plan.idle() || plan.blocked.is_some() {
                 parts.push(Part::Go);
@@ -272,17 +347,39 @@ impl App {
                 Part::Commands(c) => c.len() as f32 * 15.0 + 14.0,
             }
         };
+        let header_h = if run.is_none() { 26.0 } else { 0.0 };
         let total: f32 = parts.iter().map(height).sum::<f32>() + GAP * (parts.len().saturating_sub(1)) as f32;
-        let top = (area.bottom() - total - PAD_TOP - PAD_BOTTOM).max(area.top());
+        let top = (area.bottom() - total - header_h - PAD_TOP - PAD_BOTTOM).max(area.top());
         let rect = Rect::from_min_max(pos2(area.left(), top), area.max);
         ui.painter().hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, p.border));
         ui.data_mut(|d| d.insert_temp(egui::Id::new("ship-box-rect"), rect));
         #[cfg(debug_assertions)]
         crate::devtest::record("ship-box", rect);
+        if header_h > 0.0 {
+            let hdr = Rect::from_min_size(pos2(rect.left() + PAD_X, rect.top() + 2.0), vec2(w, header_h - 2.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(hdr).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                kit::icon(ui, icons::GIT_COMMIT, 12.0, p.text_faint);
+                let title = if n_files > 0 {
+                    tf("Commit · {}", &[&crate::i18n::count(n_files, t("1 file"), t("{} files"))])
+                } else {
+                    t("Commit & ship").to_string()
+                };
+                ui.label(egui::RichText::new(title).font(style::medium(style::SMALL)).color(p.text_faint));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn = kit::icon_button_ex(ui, icons::CARET_DOWN, t("Minimize commit box"), false, 20.0);
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("ship-collapse", btn.rect);
+                    if btn.clicked() {
+                        self.ship_box_collapsed = true;
+                    }
+                });
+            });
+        }
 
         // ----- drawn top-down (scrolling when the panel is short) ----------------------------
         let plan_label = plan.as_ref().map(ship::label).unwrap_or_default();
-        let inner = Rect::from_min_max(pos2(rect.left() + PAD_X - 4.0, rect.top() + 1.0), pos2(rect.right() - PAD_X + 4.0, rect.bottom()));
+        let inner = Rect::from_min_max(pos2(rect.left() + PAD_X - 4.0, rect.top() + header_h + 1.0), pos2(rect.right() - PAD_X + 4.0, rect.bottom()));
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
             egui::ScrollArea::vertical()
@@ -299,7 +396,15 @@ impl App {
                                 let buttons: Vec<kit::NoticeButton> = n.buttons.iter().map(|(label, kind, keys, _)| kit::NoticeButton { label, kind: *kind, keys: *keys }).collect();
                                 let (clicked, nr) = kit::notice_ex(ui, w, n.tone, n.glyph, &n.title, n.body.as_deref(), &buttons);
                                 #[cfg(debug_assertions)]
-                                crate::devtest::record("ship-notice", nr);
+                                {
+                                    crate::devtest::record("ship-notice", nr);
+                                    if n.buttons.iter().any(|(_, _, _, a)| matches!(a, Ask::FixFailingCi)) {
+                                        crate::devtest::record("ship-fix-ci", Rect::from_min_max(pos2(nr.right() - 120.0, nr.top()), nr.max));
+                                    }
+                                    if n.buttons.iter().any(|(_, _, _, a)| matches!(a, Ask::ResolveConflicts)) {
+                                        crate::devtest::record("ship-resolve-conflicts", Rect::from_min_max(pos2(nr.right() - 140.0, nr.top()), nr.max));
+                                    }
+                                }
                                 let _ = nr;
                                 if let Some(i) = clicked {
                                     asks.push(n.buttons[i].3.clone());
@@ -792,6 +897,8 @@ impl App {
                     self.toast(t("Copied.").to_string());
                 }
                 Ask::Fix(out) => self.ship_ask_fix(project, &out),
+                Ask::FixFailingCi => self.ship_fix_failing_ci(project, None, None),
+                Ask::ResolveConflicts => self.ship_resolve_conflicts(project),
             }
         }
         top

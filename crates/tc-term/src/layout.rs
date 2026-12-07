@@ -162,7 +162,7 @@ impl Layout {
         if let Layout::Split { ratio, .. } = node
             && value.is_finite()
         {
-            *ratio = value.clamp(0.1, 0.9);
+            *ratio = value.clamp(0.08, 0.92);
         }
     }
 

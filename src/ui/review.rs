@@ -232,6 +232,7 @@ impl App {
             self.review_hunk = 0;
         }
         self.history = None;
+        self.services_view = None;
         self.drawer_maximized = false;
         self.editors.entry(project_id).or_insert_with(|| crate::editor::Editor { width: 0.54, ..Default::default() }).visible = true;
         let load = next_work();
@@ -631,169 +632,265 @@ impl App {
         let fell_back = r.fell_back;
         let loading = r.loading;
         let (adds, dels): (u32, u32) = r.files.iter().fold((0, 0), |(a, d), f| (a + f.additions.unwrap_or(0), d + f.deletions.unwrap_or(0)));
-        let col = if wide { Rect::from_min_max(body.min, pos2(body.left() + FILES_COL_W, body.bottom())) } else { body };
-        if wide {
-            ui.painter().vline(col.right() - 0.5, col.y_range(), Stroke::new(1.0, p.border));
-        }
-        let margin = if wide { 4.0 } else { 12.0 };
-        let mut top;
-        if wide {
-            // A well of the bases at the top of the column.
-            let (picked, bottom) = since_well(ui, pos2(col.left() + margin, col.top() + 12.0), col.width() - margin * 2.0, &since, base, &p);
-            if picked.is_some() {
-                asks.switch = picked;
-            }
-            top = bottom + 10.0;
+        let wide_collapsed = wide && self.review_files_collapsed && has_box && !r.files.is_empty();
+        let col_lo = 200.0_f32.min(body.width() * 0.45);
+        let col_hi = (body.width() - 260.0).max(col_lo);
+        let col_w = self.review_files_width.clamp(col_lo, col_hi).round();
+        let col = if wide {
+            Rect::from_min_max(body.min, pos2(body.left() + col_w, body.bottom()))
         } else {
-            // A row: the bases as a segmented control, how much changed at the right.
-            let row = Rect::from_min_size(pos2(body.left() + 12.0, body.top() + 10.0), vec2(body.width() - 24.0, kit::SEGMENTED_H));
-            let labels: Vec<String> = since.iter().map(|s| match s.count {
-                Some(n) => format!("{}  {n}", s.label),
-                None => s.label.clone(),
-            }).collect();
-            let options: Vec<kit::Seg> = since
-                .iter()
-                .zip(&labels)
-                .map(|(s, l)| {
-                    let seg = kit::Seg::new(l, &s.tip);
-                    if s.base == Base::Run { seg.icon(icons::SPARKLE) } else { seg }
-                })
-                .collect();
-            let on = since.iter().position(|s| s.base == base).unwrap_or(0);
-            let seg_right = ui
-                .scope_builder(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-                    let at = ui.cursor().min.x;
-                    if let Some(i) = kit::segmented(ui, &options, on) {
-                        asks.switch = since.get(i).map(|s| s.base);
-                    }
+            body
+        };
+        let mut stacked_split: Option<(f32, f32, f32, f32)> = None;
+        let diff_rect = if wide_collapsed {
+            body
+        } else {
+            let margin = if wide { 4.0 } else { 12.0 };
+            let mut top;
+            if wide {
+                // A well of the bases at the top of the column.
+                let (picked, bottom) = since_well(ui, pos2(col.left() + margin, col.top() + 12.0), col.width() - margin * 2.0, &since, base, &p);
+                if picked.is_some() {
+                    asks.switch = picked;
+                }
+                top = bottom + 10.0;
+            } else {
+                // A row: the bases as a segmented control, how much changed + collapse toggle at the right.
+                let row = Rect::from_min_size(pos2(body.left() + 12.0, body.top() + 10.0), vec2(body.width() - 24.0, kit::SEGMENTED_H));
+                let labels: Vec<String> = since.iter().map(|s| match s.count {
+                    Some(n) => format!("{}  {n}", s.label),
+                    None => s.label.clone(),
+                }).collect();
+                let options: Vec<kit::Seg> = since
+                    .iter()
+                    .zip(&labels)
+                    .map(|(s, l)| {
+                        let seg = kit::Seg::new(l, &s.tip);
+                        if s.base == Base::Run { seg.icon(icons::SPARKLE) } else { seg }
+                    })
+                    .collect();
+                let on = since.iter().position(|s| s.base == base).unwrap_or(0);
+                let seg_right = ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                        let at = ui.cursor().min.x;
+                        if let Some(i) = kit::segmented(ui, &options, on) {
+                            asks.switch = since.get(i).map(|s| s.base);
+                        }
+                        #[cfg(debug_assertions)]
+                        {
+                            let mut x = at + 2.0;
+                            for (s, l) in since.iter().zip(&labels) {
+                                let w = ui.painter().layout_no_wrap(l.clone(), style::medium(12.0), Color32::PLACEHOLDER).size().x
+                                    + if s.base == Base::Run { 13.0 + 5.0 } else { 0.0 }
+                                    + 20.0;
+                                crate::devtest::record(format!("review-base:{:?}", s.base), Rect::from_min_size(pos2(x, row.top() + 2.0), vec2(w, row.height() - 4.0)));
+                                x += w + 2.0;
+                            }
+                        }
+                        let _ = at;
+                        ui.min_rect().right()
+                    })
+                    .inner;
+                let mut right_edge = row.right();
+                if !loading && has_box && nfiles > 0 {
+                    let btn_r = Rect::from_center_size(pos2(right_edge - 11.0, row.center().y), vec2(22.0, 22.0));
+                    let cbtn = ui
+                        .scope_builder(egui::UiBuilder::new().max_rect(btn_r), |ui| {
+                            kit::icon_button_ex(
+                                ui,
+                                if self.review_files_collapsed { icons::CARET_RIGHT } else { icons::CARET_DOWN },
+                                if self.review_files_collapsed { t("Show changed files list") } else { t("Collapse changed files list") },
+                                self.review_files_collapsed,
+                                22.0,
+                            )
+                        })
+                        .inner;
                     #[cfg(debug_assertions)]
-                    {
-                        let mut x = at + 2.0;
-                        for (s, l) in since.iter().zip(&labels) {
-                            let w = ui.painter().layout_no_wrap(l.clone(), style::medium(12.0), Color32::PLACEHOLDER).size().x
-                                + if s.base == Base::Run { 13.0 + 5.0 } else { 0.0 }
-                                + 20.0;
-                            crate::devtest::record(format!("review-base:{:?}", s.base), Rect::from_min_size(pos2(x, row.top() + 2.0), vec2(w, row.height() - 4.0)));
-                            x += w + 2.0;
+                    crate::devtest::record("review-toggle-files", cbtn.rect);
+                    if cbtn.clicked() {
+                        asks.toggle_files = true;
+                    }
+                    right_edge = btn_r.left() - 6.0;
+                    let text = format!("{} · +{adds} −{dels}", crate::i18n::count(nfiles, t("1 file"), t("{} files")));
+                    let g = ui.painter().layout_no_wrap(text, style::mono(style::DATA), p.text_faint);
+                    if seg_right + 12.0 + g.size().x <= right_edge {
+                        ui.painter().galley(pos2(right_edge - g.size().x, row.center().y - g.size().y / 2.0), g, p.text_faint);
+                    }
+                }
+                top = row.bottom() + 4.0;
+            }
+
+            // A worktree's branch summary above its files: where it goes, ahead / behind, its last commits.
+            if base == Base::Branch
+                && let Some(b) = &branch
+            {
+                top = branch_summary(ui, col, top + 4.0, b, &p);
+            }
+
+            // Per-turn checkpoints strip (when inspecting This run) + restore confirmation / undo banner.
+            top = self.review_checkpoint_strip(ui, col, top + 2.0, margin, &mut asks);
+
+            // Prominent 1-click AI Merge Conflict Resolver banner whenever unresolved conflicts exist.
+            let (conflict_count, resolving_conflicts, rev_pid) = {
+                let rev_pid = self.review.as_ref().map(|r| r.project);
+                let ship_s = rev_pid.and_then(|pid| self.ship.get(&pid));
+                let cnt = ship_s.and_then(|s| s.facts.as_ref()).map_or(0, |f| f.conflicts.len());
+                let busy = ship_s.is_some_and(|s| s.resolving_conflicts);
+                (cnt, busy, rev_pid)
+            };
+            if conflict_count > 0
+                && let Some(pid) = rev_pid
+            {
+                let dark = ui.visuals().dark_mode;
+                let banner_area = Rect::from_min_max(pos2(col.left() + margin, top + 2.0), pos2(col.right() - margin, col.bottom()));
+                let mut resolve_clicked = false;
+                let resp = ui.scope_builder(egui::UiBuilder::new().max_rect(banner_area), |ui| {
+                    egui::Frame::new()
+                        .fill(style::tint(p.err, dark))
+                        .stroke(Stroke::new(1.0, p.err))
+                        .corner_radius(CornerRadius::same(style::RADIUS))
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width((banner_area.width() - 20.0).max(120.0));
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                                    kit::icon(ui, icons::WARNING, 14.0, p.err);
+                                    ui.label(
+                                        RichText::new(tf(
+                                            "Merge conflicts in {}",
+                                            &[&crate::i18n::count(conflict_count, t("1 file"), t("{} files"))],
+                                        ))
+                                        .font(style::semibold(style::SMALL))
+                                        .color(p.text),
+                                    );
+                                    let lbl = if resolving_conflicts {
+                                        t("Reading conflicts…")
+                                    } else {
+                                        t("Resolve with Agent")
+                                    };
+                                    let btn = kit::button_ex(ui, kit::Kind::Primary, Some(icons::WRENCH), lbl, true);
+                                    #[cfg(debug_assertions)]
+                                    crate::devtest::record("review-resolve-conflicts", btn.rect);
+                                    if btn.clicked() && !resolving_conflicts {
+                                        resolve_clicked = true;
+                                    }
+                                });
+                            });
+                        });
+                });
+                top = resp.response.rect.bottom() + 6.0;
+                if resolve_clicked {
+                    self.ship_resolve_conflicts(pid);
+                }
+            }
+
+            // A filter over the files: always when expanded, else once there are many.
+            let mut filter = self.review_filter.clone();
+            if !self.review_files_collapsed && (wide || nfiles > FILTER_FROM || !filter.is_empty() || filter_focused) {
+                let filter_rect = Rect::from_min_size(pos2(col.left() + margin, top), vec2(col.width() - margin * 2.0, 28.0));
+                let fresp = ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(filter_rect), |ui| {
+                        kit::filter_field(ui, filter_id, &mut filter, Some(icons::FUNNEL), t("Filter changed files"), filter_rect.width())
+                    })
+                    .inner;
+                if fresp.has_focus() {
+                    ui.memory_mut(|m| m.set_focus_lock_filter(filter_id, egui::EventFilter { escape: true, ..Default::default() }));
+                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+                        if !filter.is_empty() {
+                            filter.clear();
+                        } else {
+                            ui.memory_mut(|m| m.request_focus(keys_id));
                         }
                     }
-                    let _ = at;
-                    ui.min_rect().right()
-                })
-                .inner;
-            if !loading && has_box && nfiles > 0 {
-                let text = format!("{} · +{adds} −{dels}", crate::i18n::count(nfiles, t("1 file"), t("{} files")));
-                let g = ui.painter().layout_no_wrap(text, style::mono(style::DATA), p.text_faint);
-                if seg_right + 12.0 + g.size().x <= row.right() {
-                    ui.painter().galley(pos2(row.right() - g.size().x, row.center().y - g.size().y / 2.0), g, p.text_faint);
+                }
+                self.review_filter = filter.clone();
+                top = filter_rect.bottom() + if wide { 10.0 } else { 4.0 };
+                ui.data_mut(|d| d.insert_temp(egui::Id::new("review-filter-rect"), filter_rect));
+            } else {
+                ui.data_mut(|d| d.insert_temp(egui::Id::new("review-filter-rect"), Rect::NOTHING));
+            }
+
+            // The foot: a worktree's Merge and Remove at the bottom, the composer above them; with an
+            // error and no composer, how much changed and against what.
+            let mut foot_top = col.bottom();
+            if base == Base::Branch && branch.is_some() {
+                foot_top = self.review_branch_actions(ui, col, branch.as_ref()).top();
+            }
+            if has_box {
+                // The composer may take all but two file rows (and, stacked, a little of the diff).
+                let limit = (top + 2.0 * (FILE_ROW_H + 1.0) + if wide { 0.0 } else { 120.0 }).min(foot_top);
+                foot_top = self.ship_box(ui, Rect::from_min_max(pos2(col.left(), limit), pos2(col.right(), foot_top)));
+            } else if !(base == Base::Branch && branch.is_some()) {
+                let note = match base {
+                    _ if fell_back => String::new(),
+                    Base::Run => tf("since {} started", &[who.as_deref().unwrap_or("")]),
+                    _ => t("not committed").to_string(),
+                };
+                let foot = Rect::from_min_max(pos2(col.left(), col.bottom() - COL_FOOT_H), pos2(col.right(), foot_top));
+                let painter = ui.painter();
+                painter.hline(foot.x_range(), foot.top() + 0.5, Stroke::new(1.0, p.border));
+                let mut job = egui::text::LayoutJob::default();
+                job.append(&format!("+{adds}"), 0.0, egui::TextFormat::simple(style::mono(style::DATA), p.ok));
+                job.append(&format!("−{dels}"), 6.0, egui::TextFormat::simple(style::mono(style::DATA), p.err));
+                if !note.is_empty() {
+                    job.append("·", 6.0, egui::TextFormat::simple(egui::FontId::proportional(style::SMALL), p.text_ghost));
+                    job.append(&note, 6.0, egui::TextFormat::simple(egui::FontId::proportional(style::SMALL), p.text_faint));
+                }
+                job.wrap = egui::text::TextWrapping::truncate_at_width(foot.width() - 24.0);
+                let g = painter.layout_job(job);
+                painter.galley(pos2(foot.left() + 12.0, foot.center().y - g.size().y / 2.0), g, p.text_faint);
+                foot_top = foot.top();
+            }
+            // The agent's run changed nothing: why these are the changes since the last commit.
+            if fell_back {
+                let text = tf("{} changed nothing since it started: these are the changes since the last commit.", &[who.as_deref().unwrap_or("")]);
+                let g = ui.painter().layout(text, egui::FontId::proportional(style::SMALL), p.text_faint, col.width() - 28.0);
+                let note_top = foot_top - g.size().y - 20.0;
+                if note_top > top + 40.0 {
+                    ui.painter().hline(col.x_range(), note_top + 0.5, Stroke::new(1.0, p.border));
+                    ui.painter().galley(pos2(col.left() + 14.0, note_top + 10.0), g, p.text_faint);
+                    foot_top = note_top;
                 }
             }
-            top = row.bottom() + 4.0;
-        }
 
-        // A worktree's branch summary above its files: where it goes, ahead / behind, its last commits.
-        if base == Base::Branch
-            && let Some(b) = &branch
-        {
-            top = branch_summary(ui, col, top + 4.0, b, &p);
-        }
-
-        // Per-turn checkpoints strip (when inspecting This run) + restore confirmation / undo banner.
-        top = self.review_checkpoint_strip(ui, col, top + 2.0, margin, &mut asks);
-
-        // A filter over the files: always when expanded, else once there are many.
-        let mut filter = self.review_filter.clone();
-        if wide || nfiles > FILTER_FROM || !filter.is_empty() || filter_focused {
-            let filter_rect = Rect::from_min_size(pos2(col.left() + margin, top), vec2(col.width() - margin * 2.0, 28.0));
-            let fresp = ui
-                .scope_builder(egui::UiBuilder::new().max_rect(filter_rect), |ui| {
-                    kit::filter_field(ui, filter_id, &mut filter, Some(icons::FUNNEL), t("Filter changed files"), filter_rect.width())
-                })
-                .inner;
-            if fresp.has_focus() {
-                ui.memory_mut(|m| m.set_focus_lock_filter(filter_id, egui::EventFilter { escape: true, ..Default::default() }));
-                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
-                    if !filter.is_empty() {
-                        filter.clear();
-                    } else {
-                        ui.memory_mut(|m| m.request_focus(keys_id));
-                    }
+            // The files, then (stacked) the diff under them.
+            let Some(r) = self.review.as_ref() else { return };
+            let rows = file_row_count(r, &filter);
+            let show_files_list = rows > 0 && (wide || !self.review_files_collapsed);
+            let list = if wide {
+                Rect::from_min_max(pos2(col.left() + margin, top), pos2(col.right() - margin, foot_top.max(top)))
+            } else if !show_files_list {
+                Rect::from_min_size(pos2(col.left() + 6.0, top), vec2(col.width() - 12.0, 0.0))
+            } else {
+                let natural = rows as f32 * (FILE_ROW_H + 1.0) - 1.0;
+                let span_top = top + 6.0;
+                let room = (foot_top - span_top - 6.0).max(0.0);
+                let def_h = natural.min((room * 0.42).max(room.min(2.0 * (FILE_ROW_H + 1.0)))).max(0.0);
+                let min_h = FILE_ROW_H.min(room * 0.45);
+                let max_h = (room - 48.0).max(min_h);
+                let h = if self.review_files_ratio > 0.0 {
+                    (room * self.review_files_ratio).clamp(min_h, max_h)
+                } else {
+                    def_h
+                };
+                if room >= 64.0 {
+                    stacked_split = Some((span_top + h + 3.0, span_top, foot_top, (def_h / room.max(1.0)).clamp(0.10, 0.72)));
                 }
-            }
-            self.review_filter = filter.clone();
-            top = filter_rect.bottom() + if wide { 10.0 } else { 4.0 };
-            ui.data_mut(|d| d.insert_temp(egui::Id::new("review-filter-rect"), filter_rect));
-        } else {
-            ui.data_mut(|d| d.insert_temp(egui::Id::new("review-filter-rect"), Rect::NOTHING));
-        }
-
-        // The foot: a worktree's Merge and Remove at the bottom, the composer above them; with an
-        // error and no composer, how much changed and against what.
-        let mut foot_top = col.bottom();
-        if base == Base::Branch && branch.is_some() {
-            foot_top = self.review_branch_actions(ui, col, branch.as_ref()).top();
-        }
-        if has_box {
-            // The composer may take all but two file rows (and, stacked, a little of the diff).
-            let limit = (top + 2.0 * (FILE_ROW_H + 1.0) + if wide { 0.0 } else { 120.0 }).min(foot_top);
-            foot_top = self.ship_box(ui, Rect::from_min_max(pos2(col.left(), limit), pos2(col.right(), foot_top)));
-        } else if !(base == Base::Branch && branch.is_some()) {
-            let note = match base {
-                _ if fell_back => String::new(),
-                Base::Run => tf("since {} started", &[who.as_deref().unwrap_or("")]),
-                _ => t("not committed").to_string(),
+                Rect::from_min_size(pos2(col.left() + 6.0, span_top), vec2(col.width() - 12.0, h))
             };
-            let foot = Rect::from_min_max(pos2(col.left(), col.bottom() - COL_FOOT_H), pos2(col.right(), foot_top));
-            let painter = ui.painter();
-            painter.hline(foot.x_range(), foot.top() + 0.5, Stroke::new(1.0, p.border));
-            let mut job = egui::text::LayoutJob::default();
-            job.append(&format!("+{adds}"), 0.0, egui::TextFormat::simple(style::mono(style::DATA), p.ok));
-            job.append(&format!("−{dels}"), 6.0, egui::TextFormat::simple(style::mono(style::DATA), p.err));
-            if !note.is_empty() {
-                job.append("·", 6.0, egui::TextFormat::simple(egui::FontId::proportional(style::SMALL), p.text_ghost));
-                job.append(&note, 6.0, egui::TextFormat::simple(egui::FontId::proportional(style::SMALL), p.text_faint));
+            if show_files_list {
+                self.review_file_rows(ui, list, &filter, has_box, &mut asks);
             }
-            job.wrap = egui::text::TextWrapping::truncate_at_width(foot.width() - 24.0);
-            let g = painter.layout_job(job);
-            painter.galley(pos2(foot.left() + 12.0, foot.center().y - g.size().y / 2.0), g, p.text_faint);
-            foot_top = foot.top();
-        }
-        // The agent's run changed nothing: why these are the changes since the last commit.
-        if fell_back {
-            let text = tf("{} changed nothing since it started: these are the changes since the last commit.", &[who.as_deref().unwrap_or("")]);
-            let g = ui.painter().layout(text, egui::FontId::proportional(style::SMALL), p.text_faint, col.width() - 28.0);
-            let note_top = foot_top - g.size().y - 20.0;
-            if note_top > top + 40.0 {
-                ui.painter().hline(col.x_range(), note_top + 0.5, Stroke::new(1.0, p.border));
-                ui.painter().galley(pos2(col.left() + 14.0, note_top + 10.0), g, p.text_faint);
-                foot_top = note_top;
+            if wide {
+                Rect::from_min_max(pos2(col.right(), body.top()), body.max)
+            } else {
+                let y = if show_files_list { list.bottom() + 6.0 } else { top };
+                if !show_files_list && rows > 0 {
+                    ui.painter().hline(body.x_range(), y + 0.5, Stroke::new(1.0, p.border));
+                }
+                Rect::from_min_max(pos2(body.left(), y + if rows > 0 { 1.0 } else { 0.0 }), pos2(body.right(), foot_top.max(y)))
             }
-        }
-
-        // The files, then (stacked) the diff under them.
-        let Some(r) = self.review.as_ref() else { return };
-        let rows = file_row_count(r, &filter);
-        let list = if wide {
-            Rect::from_min_max(pos2(col.left() + margin, top), pos2(col.right() - margin, foot_top.max(top)))
-        } else if rows == 0 {
-            Rect::from_min_size(pos2(col.left() + 6.0, top), vec2(col.width() - 12.0, 0.0))
-        } else {
-            let natural = rows as f32 * (FILE_ROW_H + 1.0) - 1.0;
-            let room = (foot_top - top - 12.0).max(0.0);
-            let h = natural.min((room * 0.42).max(room.min(2.0 * (FILE_ROW_H + 1.0)))).max(0.0);
-            Rect::from_min_size(pos2(col.left() + 6.0, top + 6.0), vec2(col.width() - 12.0, h))
-        };
-        if rows > 0 {
-            self.review_file_rows(ui, list, &filter, has_box, &mut asks);
-        }
-        let diff_rect = if wide {
-            Rect::from_min_max(pos2(col.right(), body.top()), body.max)
-        } else {
-            let y = if rows > 0 { list.bottom() + 6.0 } else { top };
-            if rows > 0 {
-                ui.painter().hline(body.x_range(), y + 0.5, Stroke::new(1.0, p.border));
-            }
-            Rect::from_min_max(pos2(body.left(), y + if rows > 0 { 1.0 } else { 0.0 }), pos2(body.right(), foot_top.max(y)))
         };
 
         // The diff side when there is nothing to show: why.
@@ -830,7 +927,26 @@ impl App {
             asks.switch = Some(Base::Head);
         }
 
+        // Draggable splitters between the files column/list and the diff.
+        if wide && !wide_collapsed {
+            #[cfg(debug_assertions)]
+            crate::devtest::record("review-vsplit", Rect::from_min_max(pos2(col.right() - 4.0, body.top()), pos2(col.right() + 4.0, body.bottom())));
+            kit::vsplit_px(ui, "review-vsplit", col.right(), body.y_range(), body.left(), &mut self.review_files_width, col_lo, col_hi, FILES_COL_W, false);
+        } else if let Some((split_y, span_top, span_bottom, def_r)) = stacked_split {
+            let prev = self.review_files_ratio;
+            let mut cur = if prev > 0.0 { prev } else { def_r };
+            #[cfg(debug_assertions)]
+            crate::devtest::record("review-hsplit", Rect::from_min_max(pos2(body.left(), split_y - 4.0), pos2(body.right(), split_y + 4.0)));
+            let (changed, _) = kit::hsplit_ratio(ui, "review-hsplit", body.x_range(), split_y, span_top, span_bottom, &mut cur, 0.08, 0.84, def_r);
+            if changed {
+                self.review_files_ratio = if (cur - def_r).abs() < 0.001 && prev > 0.0 { 0.0 } else { cur };
+            }
+        }
+
         // ----- what was asked -----------------------------------------------------------------
+        if asks.toggle_files {
+            self.review_files_collapsed = !self.review_files_collapsed;
+        }
         if let Some(i) = asks.split {
             self.review_split = i;
         }
@@ -1076,12 +1192,32 @@ impl App {
             })
             .inner;
 
-        // Left: the change, the path, + − and (expanded) their share.
+        // Left: optional Hide/Show files toggle (wide), then the change, the path, + − and their share.
+        let mut x = head.left() + 12.0;
+        if wide {
+            let tb = Rect::from_center_size(pos2(x + 11.0, cy), vec2(22.0, 22.0));
+            let tbtn = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(tb), |ui| {
+                    kit::icon_button_ex(
+                        ui,
+                        icons::SIDEBAR_SIMPLE,
+                        if self.review_files_collapsed { t("Show changed files") } else { t("Hide changed files") },
+                        self.review_files_collapsed,
+                        22.0,
+                    )
+                })
+                .inner;
+            #[cfg(debug_assertions)]
+            crate::devtest::record("review-toggle-files", tbtn.rect);
+            if tbtn.clicked() {
+                asks.toggle_files = true;
+            }
+            x = tb.right() + 8.0;
+        }
         let (letter, lcolor) = change_letter(f.kind, &p);
         let painter = ui.painter();
         let gap = if wide { 10.0 } else { 8.0 };
         let lg = painter.layout_no_wrap(letter.to_string(), style::mono_semibold(style::DATA), lcolor);
-        let mut x = head.left() + 12.0;
         let lw = lg.size().x;
         painter.galley(pos2(x, cy - lg.size().y / 2.0), lg, lcolor);
         x += lw + gap;
@@ -1166,11 +1302,12 @@ impl App {
             ui.painter().galley(pos2(inner.left() + 20.0, comment_bar.center().y - g.size().y / 2.0), g, p.text);
         }
 
-        // Split: what each side is.
+        // Split: what each side is (following the draggable split ratio).
         if split {
-            let half = (sides.width() / 2.0).floor();
+            let half = (sides.width() * self.diff_split_ratio.clamp(0.20, 0.80)).floor();
             let (l, rt) = side_names(base, r.branch.as_ref(), r.run.as_ref().map(|(a, ..)| a.as_str()));
             ui.painter().hline(sides.x_range(), sides.bottom() - 0.5, Stroke::new(1.0, p.border));
+            ui.painter().vline(sides.left() + half, sides.y_range(), Stroke::new(1.0, p.border));
             let font = style::medium(style::SMALL);
             for (text, x0, w) in [(l, sides.left(), half), (rt, sides.left() + half, sides.width() - half)] {
                 let mut job = egui::text::LayoutJob::simple_singleline(text, font.clone(), p.text_muted);
@@ -1202,7 +1339,18 @@ impl App {
                     actions: Vec::new(),
                     draft_rect: Rect::NOTHING,
                 };
-                let step = diff_view(ui, lines_rect, ("review-diff", selected_idx), d, &file_path, split, Some(cur_hunk), scroll_to, Some(&mut comments_ui));
+                let step = diff_view(
+                    ui,
+                    lines_rect,
+                    ("review-diff", selected_idx),
+                    d,
+                    &file_path,
+                    split,
+                    Some(&mut self.diff_split_ratio),
+                    Some(cur_hunk),
+                    scroll_to,
+                    Some(&mut comments_ui),
+                );
                 comment_actions = comments_ui.actions;
                 draft_rect = comments_ui.draft_rect;
                 if step != 0 {
@@ -1585,6 +1733,7 @@ struct Asks {
     switch: Option<Base>,
     checkpoint: Option<Option<u64>>,
     hunk_step: i32,
+    toggle_files: bool,
     open: bool,
     split: Option<bool>,
 }
@@ -2106,6 +2255,7 @@ pub(super) fn diff_view(
     d: &FileDiff,
     path: &str,
     split: bool,
+    split_ratio: Option<&mut f32>,
     nav: Option<usize>,
     scroll_to: Option<usize>,
     mut comments: Option<&mut DiffCommentsUi<'_>>,
@@ -2115,6 +2265,7 @@ pub(super) fn diff_view(
     let syntax = crate::editor::syntax_for(std::path::Path::new(path));
     let look = LineLook::DIFF;
     let char_w = ui.fonts_mut(|f| f.glyph_width(&style::mono(look.font), '0'));
+    let cur_split_ratio = split_ratio.as_deref().copied().unwrap_or(0.5).clamp(0.20, 0.80);
     let max_cols = if split {
         0
     } else {
@@ -2140,7 +2291,7 @@ pub(super) fn diff_view(
                     step = s;
                 }
                 if split {
-                    paint_split(ui, w, card_w, &h.lines, &syntax, dark, &p, &look, comments.as_deref_mut());
+                    paint_split(ui, w, card_w, cur_split_ratio, &h.lines, &syntax, dark, &p, &look, comments.as_deref_mut());
                 } else {
                     let pairs = word_pairs(&h.lines);
                     for (li, l) in h.lines.iter().enumerate() {
@@ -2181,6 +2332,13 @@ pub(super) fn diff_view(
             ui.add_space(12.0);
         });
     });
+    if split
+        && let Some(ratio) = split_ratio
+        && rect.width() > 80.0
+    {
+        let div_x = rect.left() + (rect.width() * cur_split_ratio).floor();
+        kit::vsplit_ratio(ui, ("diff-split-divider", path), div_x, rect.y_range(), rect.left(), rect.right(), ratio, 0.20, 0.80, 0.5);
+    }
     step
 }
 
@@ -2416,6 +2574,7 @@ pub(super) fn paint_split(
     ui: &mut Ui,
     w: f32,
     card_w: f32,
+    split_ratio: f32,
     lines: &[tc_git::DiffLine],
     syntax: &str,
     dark: bool,
@@ -2442,7 +2601,7 @@ pub(super) fn paint_split(
             }
         }
     }
-    let half = (w / 2.0).floor();
+    let half = (w * split_ratio.clamp(0.20, 0.80)).floor();
     for (ri, (l, rgt)) in rows.into_iter().enumerate() {
         let (row, _) = ui.allocate_exact_size(vec2(w, look.h), Sense::hover());
         let left = Rect::from_min_size(row.min, vec2(half, row.height()));

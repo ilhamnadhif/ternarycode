@@ -1980,3 +1980,141 @@ pub fn notice_ex(ui: &mut Ui, width: f32, tone: Tone, glyph: Option<&str>, title
     }
     (clicked, rect)
 }
+
+// ---------------------------------------------------------------------------------------------
+// Resizable split dividers (horizontal & vertical, with double-click reset)
+// ---------------------------------------------------------------------------------------------
+
+const SPLIT_GRAB_HALF: f32 = 4.0;
+
+/// Draggable vertical split divider at `x` spanning `y_range`, updating a pixel width (`lo..=hi`).
+/// Double-clicking resets `*width` to `default`. Returns `(changed, drag_stopped)`.
+#[allow(clippy::too_many_arguments)]
+pub fn vsplit_px(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    x: f32,
+    y_range: egui::Rangef,
+    origin_x: f32,
+    width: &mut f32,
+    lo: f32,
+    hi: f32,
+    default: f32,
+    invert: bool,
+) -> (bool, bool) {
+    let p = style::pal(ui);
+    let hi = hi.max(lo);
+    let grab = Rect::from_min_max(egui::pos2(x - SPLIT_GRAB_HALF, y_range.min), egui::pos2(x + SPLIT_GRAB_HALF, y_range.max));
+    let r = ui.interact(grab, egui::Id::new(id), Sense::click_and_drag());
+    let active = r.hovered() || r.dragged();
+    if active {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        let h = (y_range.max - y_range.min - 8.0).max(8.0);
+        ui.painter().rect_filled(Rect::from_center_size(egui::pos2(x, (y_range.min + y_range.max) * 0.5), vec2(2.0, h)), CornerRadius::same(1), p.accent);
+    } else {
+        ui.painter().vline(x, y_range, Stroke::new(1.0, p.border));
+    }
+    let mut changed = false;
+    if r.double_clicked() {
+        *width = default.clamp(lo, hi);
+        changed = true;
+    } else if r.dragged()
+        && let Some(pos) = r.interact_pointer_pos()
+    {
+        let raw = if invert { origin_x - pos.x } else { pos.x - origin_x };
+        let next = raw.clamp(lo, hi).round();
+        if (next - *width).abs() >= 0.5 {
+            *width = next;
+            changed = true;
+        }
+    }
+    (changed, r.drag_stopped())
+}
+
+/// Draggable horizontal split divider at `y` spanning `x_range`, updating a ratio (`lo..=hi`)
+/// relative to `span_top..span_bottom`. Double-clicking resets `*ratio` to `default`.
+#[allow(clippy::too_many_arguments)]
+pub fn hsplit_ratio(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    x_range: egui::Rangef,
+    y: f32,
+    span_top: f32,
+    span_bottom: f32,
+    ratio: &mut f32,
+    lo: f32,
+    hi: f32,
+    default: f32,
+) -> (bool, bool) {
+    let p = style::pal(ui);
+    let hi = hi.max(lo);
+    let grab = Rect::from_min_max(egui::pos2(x_range.min, y - SPLIT_GRAB_HALF), egui::pos2(x_range.max, y + SPLIT_GRAB_HALF));
+    let r = ui.interact(grab, egui::Id::new(id), Sense::click_and_drag());
+    let active = r.hovered() || r.dragged();
+    if active {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        let w = (x_range.max - x_range.min - 8.0).max(8.0);
+        ui.painter().rect_filled(Rect::from_center_size(egui::pos2((x_range.min + x_range.max) * 0.5, y), vec2(w, 2.0)), CornerRadius::same(1), p.accent);
+    } else {
+        ui.painter().hline(x_range, y, Stroke::new(1.0, p.border));
+    }
+    let mut changed = false;
+    if r.double_clicked() {
+        *ratio = default.clamp(lo, hi);
+        changed = true;
+    } else if r.dragged()
+        && let Some(pos) = r.interact_pointer_pos()
+    {
+        let span = (span_bottom - span_top).max(1.0);
+        let next = ((pos.y - span_top) / span).clamp(lo, hi);
+        if (next - *ratio).abs() >= 0.002 {
+            *ratio = next;
+            changed = true;
+        }
+    }
+    (changed, r.drag_stopped())
+}
+
+/// Draggable vertical split divider at `x` spanning `y_range`, updating a ratio (`lo..=hi`)
+/// relative to `span_left..span_right`. Double-clicking resets `*ratio` to `default`.
+#[allow(clippy::too_many_arguments)]
+pub fn vsplit_ratio(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    x: f32,
+    y_range: egui::Rangef,
+    span_left: f32,
+    span_right: f32,
+    ratio: &mut f32,
+    lo: f32,
+    hi: f32,
+    default: f32,
+) -> (bool, bool) {
+    let p = style::pal(ui);
+    let hi = hi.max(lo);
+    let grab = Rect::from_min_max(egui::pos2(x - SPLIT_GRAB_HALF, y_range.min), egui::pos2(x + SPLIT_GRAB_HALF, y_range.max));
+    let r = ui.interact(grab, egui::Id::new(id), Sense::click_and_drag());
+    let active = r.hovered() || r.dragged();
+    if active {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        let h = (y_range.max - y_range.min - 8.0).max(8.0);
+        ui.painter().rect_filled(Rect::from_center_size(egui::pos2(x, (y_range.min + y_range.max) * 0.5), vec2(2.0, h)), CornerRadius::same(1), p.accent);
+    } else {
+        ui.painter().vline(x, y_range, Stroke::new(1.0, p.border));
+    }
+    let mut changed = false;
+    if r.double_clicked() {
+        *ratio = default.clamp(lo, hi);
+        changed = true;
+    } else if r.dragged()
+        && let Some(pos) = r.interact_pointer_pos()
+    {
+        let span = (span_right - span_left).max(1.0);
+        let next = ((pos.x - span_left) / span).clamp(lo, hi);
+        if (next - *ratio).abs() >= 0.002 {
+            *ratio = next;
+            changed = true;
+        }
+    }
+    (changed, r.drag_stopped())
+}
