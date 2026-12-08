@@ -59,6 +59,8 @@ pub struct ProfileDraft {
     pub id: String,
     pub name: String,
     pub account_hint: String,
+    pub cached_email: Option<String>,
+    pub cached_plan: Option<String>,
     pub agent: AgentKind,
     pub config_dir: String,
     pub api_key: String,
@@ -97,12 +99,17 @@ impl ProfileDraft {
     pub fn new_for(agent: AgentKind, existing: &[AgentProfile]) -> Self {
         let agent = if profiles::supports_profile(agent) { agent } else { AgentKind::Claude };
         let (id, name) = Self::suggest_id_and_name(agent, existing);
-        let single = !profiles::supports_multi_profile(agent);
+        let has_default_for_agent = existing
+            .iter()
+            .any(|p| p.agent == agent && p.use_default_auth);
+        let use_default_auth = !profiles::supports_multi_profile(agent) || !has_default_for_agent;
         Self {
             editing_id: None,
             name,
             id,
             account_hint: String::new(),
+            cached_email: None,
+            cached_plan: None,
             agent,
             config_dir: String::new(),
             api_key: String::new(),
@@ -111,7 +118,7 @@ impl ProfileDraft {
             limit_5h_text: String::new(),
             limit_weekly_text: String::new(),
             budget_text: String::new(),
-            use_default_auth: single,
+            use_default_auth,
             enabled: true,
         }
     }
@@ -128,6 +135,8 @@ impl ProfileDraft {
             id: p.id.clone(),
             name: p.name.clone(),
             account_hint: p.account_hint.clone().unwrap_or_default(),
+            cached_email: p.cached_email.clone(),
+            cached_plan: p.cached_plan.clone(),
             agent: p.agent,
             config_dir: p.config_dir.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
             api_key: p.api_key.clone().unwrap_or_default(),
@@ -205,6 +214,8 @@ impl ProfileDraft {
             limit_5h_tokens,
             limit_weekly_tokens,
             account_hint,
+            cached_email: self.cached_email,
+            cached_plan: self.cached_plan,
             use_default_auth: single || self.use_default_auth,
         }
     }
@@ -212,25 +223,14 @@ impl ProfileDraft {
 
 impl App {
     /// Configured agent account profiles, falling back to starter defaults (`claude1`, `chatgpt1`,
-    /// `agy1`) until customized. Claude & Codex allow multiple accounts; Antigravity allows 1.
+    /// `agy1`) until customized. Claude & Codex use isolated config folders; Antigravity supports
+    /// multiple accounts via manual OS keyring switching.
     pub fn effective_profiles(&self) -> Vec<AgentProfile> {
-        let mut seen_agy = false;
         let mut list: Vec<AgentProfile> = self
             .settings
             .profiles
             .iter()
-            .filter(|p| match p.agent {
-                AgentKind::Claude | AgentKind::Codex => true,
-                AgentKind::Antigravity => {
-                    if seen_agy {
-                        false
-                    } else {
-                        seen_agy = true;
-                        true
-                    }
-                }
-                _ => false,
-            })
+            .filter(|p| matches!(p.agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity))
             .cloned()
             .collect();
         if list.is_empty() {
@@ -242,19 +242,9 @@ impl App {
 
     /// Materializes default profiles into `settings.profiles` before mutating.
     pub fn ensure_mutable_profiles(&mut self) {
-        let mut seen_agy = false;
-        self.settings.profiles.retain(|p| match p.agent {
-            AgentKind::Claude | AgentKind::Codex => true,
-            AgentKind::Antigravity => {
-                if seen_agy {
-                    false
-                } else {
-                    seen_agy = true;
-                    true
-                }
-            }
-            _ => false,
-        });
+        self.settings
+            .profiles
+            .retain(|p| matches!(p.agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity));
         if self.settings.profiles.is_empty() {
             self.settings.profiles = profiles::default_profiles();
         }
@@ -276,6 +266,11 @@ impl App {
         if !profiles::supports_profile(agent) {
             return None;
         }
+        // Antigravity keeps a single active login in the OS keyring, so every Antigravity pane
+        // resolves to the currently active Antigravity profile.
+        if agent == AgentKind::Antigravity {
+            return self.active_agy_profile_id();
+        }
         if let Some(id) = pane.active_profile.as_deref()
             && profiles.iter().any(|p| p.id == id && p.agent == agent)
         {
@@ -292,6 +287,10 @@ impl App {
     pub fn preferred_profile_for(&self, agent: AgentKind, project: Option<ProjectId>) -> Option<AgentProfile> {
         if !profiles::supports_profile(agent) {
             return None;
+        }
+        if agent == AgentKind::Antigravity {
+            let active = self.active_agy_profile_id()?;
+            return self.effective_profiles().into_iter().find(|p| p.id == active);
         }
         let now = Instant::now();
         let all = self.effective_profiles();
@@ -615,9 +614,16 @@ impl App {
             }
         }
         if let Some(plan) = agy_plan
-            && let Some(p) = profiles.iter().find(|p| p.agent == AgentKind::Antigravity)
+            && let Some(active_id) = self.active_agy_profile_id()
         {
-            self.profiles_rt.entry(p.id.clone()).or_default().live_plan_type = Some(plan);
+            self.profiles_rt.entry(active_id.clone()).or_default().live_plan_type = Some(plan.clone());
+            if let Some(slot) = self.settings.profiles.iter_mut().find(|p| p.id == active_id)
+                && slot.cached_plan.as_deref() != Some(plan.as_str())
+            {
+                slot.cached_plan = Some(plan);
+                self.settings_changed();
+            }
+            self.save_agy_quota_snapshot(&active_id);
         }
         for (pane_id, hit) in detected {
             self.handle_rate_limit(ctx, pane_id, hit);
@@ -680,8 +686,15 @@ impl App {
                 env: Vec<(String, String)>,
                 unset: Vec<String>,
             }
+            let active_agy_id = self.active_agy_profile_id();
             let scan_list: Vec<UsageScanTarget> = profiles
                 .iter()
+                // Only scan the currently active Antigravity profile against the live OS keyring;
+                // inactive Antigravity profiles keep their own last-known quota snapshot.
+                .filter(|p| {
+                    p.agent != AgentKind::Antigravity
+                        || active_agy_id.as_deref() == Some(p.id.as_str())
+                })
                 .map(|p| {
                     let mut penv = base_env.clone();
                     let mut punset: Vec<String> = Vec::new();
@@ -749,6 +762,11 @@ impl App {
                                         Ok(snap) => {
                                             if let Ok(mut g) = lock.lock() {
                                                 *g = Some((Instant::now(), snap.clone()));
+                                            }
+                                            // Re-read Antigravity auth log now that `agy usage` just refreshed it
+                                            // under the newly switched OS keyring account.
+                                            if let Some(fresh_email) = tc_agent::sessions::antigravity_auth_email(&root) {
+                                                rep.account_email = Some(fresh_email);
                                             }
                                             Some(snap)
                                         }
@@ -1068,9 +1086,15 @@ impl App {
             format!("Rate limit detected on {from_profile}: {}", hit.reason),
         );
 
+        let active_agy = self.active_agy_profile_id();
+        let failover_profiles: Vec<AgentProfile> = profiles
+            .iter()
+            .filter(|p| p.agent != AgentKind::Antigravity || active_agy.as_deref() == Some(p.id.as_str()))
+            .cloned()
+            .collect();
         if self.settings.failover.mode == FailoverMode::Auto
             && let Some(next) = profiles::pick_failover_profile(
-                &profiles,
+                &failover_profiles,
                 &self.profiles_rt,
                 &from_profile,
                 agent,
@@ -1239,19 +1263,18 @@ impl App {
             }
             if same_agent {
                 if let Some(chat) = self.chats.get_mut(&pane_id) {
+                    chat.pending_driver_reconnect = false;
                     chat.stop_driver();
                     if !keep_sid {
                         chat.session_id = None;
+                        if !chat.items.is_empty() {
+                            chat.push_system(
+                                format!("Switched account to {} (new session)", target.id),
+                                false,
+                            );
+                        }
                     }
                     chat.last_error = None;
-                    chat.push_system(
-                        if keep_sid {
-                            format!("Switched account to {} (session preserved)", target.id)
-                        } else {
-                            format!("Switched account to {}", target.id)
-                        },
-                        false,
-                    );
                 }
             } else {
                 if let Some(old) = self.chats.get_mut(&pane_id) {
@@ -1507,17 +1530,25 @@ impl App {
     }
 
     /// Runs an interactive login session inside a terminal pane with `profile_id`'s isolated auth
-    /// directory (`CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `AGY_DATA_DIR`).
+    /// directory (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`), or via OS keyring backup+clear for Antigravity.
     pub fn login_profile(&mut self, ctx: &egui::Context, profile_id: &str) {
         let Some(profile) = self.profile_by_id(profile_id) else { return };
+        if profile.agent == AgentKind::Antigravity {
+            self.agy_login_profile(&profile.id);
+            return;
+        }
+        self.open_login_terminal(ctx, &profile);
+    }
+
+    fn open_login_terminal(&mut self, ctx: &egui::Context, profile: &AgentProfile) {
         if self.active.is_none() {
             self.toast(t("Add a project first.").into());
             return;
         }
         self.dialog = None;
         self.monitor_popover = false;
-        let env = profiles::profile_env(&profile, &paths::home_dir(), paths::data_dir());
-        let mut unset = profiles::profile_unset_env(&profile);
+        let env = profiles::profile_env(profile, &paths::home_dir(), paths::data_dir());
+        let mut unset = profiles::profile_unset_env(profile);
         unset.retain(|k| !env.contains_key(*k));
         let cmd = integrate::with_env_and_unset(profiles::login_command(profile.agent), &env, &unset);
         self.show_focus();
@@ -2194,7 +2225,7 @@ impl App {
                     id: prof.id.clone(),
                     name: prof.name.clone(),
                     provider: prof.agent.label().into(),
-                    account_hint: prof.account_hint.clone().or_else(|| rt.usage.account_email.clone()),
+                    account_hint: self.profile_display_identity(prof, &rt),
                     plan_type: rt.effective_plan().map(str::to_string),
                     signed_in: if prof.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
                         Some(true)
@@ -2305,9 +2336,17 @@ impl App {
         }
         let profiles = self.effective_profiles();
         let active_id = self.resolved_pane_profile_id(pane, agent, &profiles)?;
+        let active_agy = self.active_agy_profile_id();
         let mut candidates: Vec<&AgentProfile> = profiles
             .iter()
             .filter(|p| p.enabled && p.id != active_id)
+            // Antigravity switching is strictly manual (never auto-offer agy -> agy failover,
+            // and never auto-failover onto an inactive Antigravity vault profile).
+            .filter(|p| !(p.agent == AgentKind::Antigravity && agent == AgentKind::Antigravity))
+            .filter(|p| {
+                p.agent != AgentKind::Antigravity
+                    || active_agy.as_deref() == Some(p.id.as_str())
+            })
             .filter(|p| self.settings.failover.cross_provider || p.agent == agent)
             .filter(|p| self.profiles_rt.get(&p.id).is_none_or(|rt| rt.is_ready(p, now)))
             .collect();
@@ -2358,6 +2397,587 @@ impl App {
     pub fn is_dock_right(&self) -> bool {
         self.settings.drawer_dock == DrawerDock::Right
     }
+
+    /// Canonical ID of the Antigravity profile currently holding `agy`'s live OS keyring login.
+    pub fn active_agy_profile_id(&self) -> Option<String> {
+        let profiles = self.effective_profiles();
+        if let Some(active) = self.settings.agy_active_account.as_deref()
+            && profiles
+                .iter()
+                .any(|p| p.agent == AgentKind::Antigravity && p.id == active)
+        {
+            return Some(active.to_string());
+        }
+        profiles
+            .iter()
+            .find(|p| p.agent == AgentKind::Antigravity && p.enabled)
+            .or_else(|| profiles.iter().find(|p| p.agent == AgentKind::Antigravity))
+            .map(|p| p.id.clone())
+    }
+
+    /// True if `id` is the Antigravity profile currently active in `agy`'s live OS keyring.
+    pub fn is_agy_profile_active(&self, id: &str) -> bool {
+        self.active_agy_profile_id().as_deref() == Some(id)
+    }
+
+    /// True if `id` has a saved credential snapshot in TernaryCode's OS keyring vault.
+    pub fn is_agy_profile_saved(&self, id: &str) -> bool {
+        self.settings.agy_saved_profiles.iter().any(|s| s == id)
+    }
+
+    /// Effective auth status for `prof`: inactive Antigravity profiles reflect whether their
+    /// snapshot is saved in the OS keyring vault instead of reading the active account's status.
+    pub fn effective_profile_auth(
+        &self,
+        prof: &AgentProfile,
+        rt: &profiles::ProfileRuntime,
+    ) -> profiles::AuthStatus {
+        if prof.agent == AgentKind::Antigravity && !self.is_agy_profile_active(&prof.id) {
+            if self.is_agy_profile_saved(&prof.id) {
+                profiles::AuthStatus::SignedIn
+            } else {
+                profiles::AuthStatus::NotSignedIn
+            }
+        } else {
+            rt.auth_status(prof)
+        }
+    }
+
+    /// Best human-readable identity string (detected email + optional custom note) so users can
+    /// always tell which email each profile's quota belongs to.
+    pub fn profile_display_identity(
+        &self,
+        prof: &AgentProfile,
+        rt: &profiles::ProfileRuntime,
+    ) -> Option<String> {
+        let email = rt
+            .usage
+            .account_email
+            .as_deref()
+            .or(prof.cached_email.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let hint = prof
+            .account_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (email, hint) {
+            (Some(e), Some(h)) if !e.eq_ignore_ascii_case(h) => Some(format!("{e} · {h}")),
+            (Some(e), _) => Some(e.to_string()),
+            (None, Some(h)) => Some(h.to_string()),
+            (None, None) => {
+                let n = prof.name.trim();
+                (!n.is_empty() && !n.eq_ignore_ascii_case(&prof.id)).then(|| n.to_string())
+            }
+        }
+    }
+
+    /// Best subscription plan tier badge (`ULTRA`, `AI PRO`, `FREE`, ...) falling back to persisted
+    /// metadata so inactive vault accounts still show their plan across restarts.
+    pub fn profile_display_plan(
+        &self,
+        prof: &AgentProfile,
+        rt: &profiles::ProfileRuntime,
+    ) -> Option<String> {
+        rt.effective_plan()
+            .map(str::to_string)
+            .or_else(|| prof.cached_plan.clone())
+    }
+
+    /// Concise contextual error / rate-limit detail for a profile card so `Error` or `Limited`
+    /// pills explain why without requiring the user to hunt through panes.
+    pub fn profile_status_detail(
+        &self,
+        rt: &profiles::ProfileRuntime,
+        now: Instant,
+    ) -> Option<String> {
+        let eff = rt.effective_state(now);
+        match eff {
+            ProfileState::Error => {
+                if let Some(profiles::ConnectionTest::Err(e)) = &rt.connection {
+                    return Some(e.clone());
+                }
+                for (pid, pane_id) in &rt.active_panes {
+                    if let Some(pane) = self.panes.get(pane_id)
+                        && matches!(pane.tracker.status, Status::Failed(_))
+                    {
+                        let msg = self
+                            .chats
+                            .get(pane_id)
+                            .and_then(|c| c.last_error.as_deref())
+                            .or(pane.tracker.message.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let proj = self.project_label(*pid);
+                        return Some(match msg {
+                            Some(m) => format!("{proj}: {m}"),
+                            None => format!("Last turn failed in {proj}"),
+                        });
+                    }
+                }
+                rt.reset_reason.clone()
+            }
+            ProfileState::RateLimited | ProfileState::Cooldown => {
+                let reason = rt.reset_reason.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let rem = rt.reset_remaining_secs(now).map(profiles::format_countdown);
+                match (reason, rem) {
+                    (Some(r), Some(c)) => Some(format!("{r} · resets in {c}")),
+                    (Some(r), None) => Some(r.to_string()),
+                    (None, Some(c)) => Some(format!("Resets in {c}")),
+                    (None, None) => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Number of open live Antigravity Chat panes (for restart hint after manual account switch).
+    pub fn open_agy_chat_count(&self) -> usize {
+        self.panes
+            .values()
+            .filter(|p| {
+                p.mode == tc_core::model::PaneMode::Chat
+                    && self.chats.get(&p.id).is_some_and(|c| c.agent == AgentKind::Antigravity)
+            })
+            .count()
+    }
+
+    /// Path to the non-secret per-profile Antigravity quota snapshot cache (`agy_quota_snapshots.json`).
+    fn agy_quota_snapshots_path() -> std::path::PathBuf {
+        paths::data_dir().join("agy_quota_snapshots.json")
+    }
+
+    /// Loads last-known non-secret Antigravity quota snapshots (groups, reset timestamps, email,
+    /// plan) from disk so inactive vault accounts retain their usage bars and countdowns across
+    /// app restarts without touching OS Keychain.
+    pub fn load_agy_quota_snapshots(&mut self) {
+        let path = Self::agy_quota_snapshots_path();
+        let map: BTreeMap<String, CachedAgyQuota> = tc_core::persist::load_json(&path);
+        if map.is_empty() {
+            return;
+        }
+        let agy_ids: Vec<String> = self
+            .effective_profiles()
+            .into_iter()
+            .filter(|p| p.agent == AgentKind::Antigravity)
+            .map(|p| p.id)
+            .collect();
+        for id in agy_ids {
+            let Some(cached) = map.get(&id) else {
+                continue;
+            };
+            let rt = self.profiles_rt.entry(id).or_default();
+            if !cached.groups.is_empty() && rt.usage.quota_groups.is_empty() {
+                let snap = tc_agent::sessions::AgyQuotaSnapshot {
+                    description: None,
+                    groups: cached.groups.clone(),
+                    fetched_at_unix: cached.fetched_at_unix,
+                };
+                tc_agent::sessions::apply_agy_quota(&mut rt.usage, &snap);
+            }
+            if rt.usage.account_email.is_none()
+                && let Some(email) = &cached.email
+            {
+                rt.usage.account_email = Some(email.clone());
+            }
+            if rt.live_plan_type.is_none()
+                && rt.usage.plan_type.is_none()
+                && let Some(plan) = &cached.plan
+            {
+                rt.live_plan_type = Some(plan.clone());
+            }
+        }
+    }
+
+    /// Persists the current non-secret Antigravity quota snapshot for `id` into
+    /// `agy_quota_snapshots.json` whenever its groups, email, or plan changed.
+    pub fn save_agy_quota_snapshot(&self, id: &str) {
+        let Some(rt) = self.profiles_rt.get(id) else {
+            return;
+        };
+        let prof = self.profile_by_id(id);
+        let email = rt
+            .usage
+            .account_email
+            .clone()
+            .or_else(|| prof.as_ref().and_then(|p| p.cached_email.clone()));
+        let plan = rt
+            .effective_plan()
+            .map(str::to_string)
+            .or_else(|| prof.as_ref().and_then(|p| p.cached_plan.clone()));
+        if rt.usage.quota_groups.is_empty() && email.is_none() && plan.is_none() {
+            return;
+        }
+        let next = CachedAgyQuota {
+            email,
+            plan,
+            fetched_at_unix: rt
+                .usage
+                .quota_fetched_at_unix
+                .unwrap_or_else(profiles::now_unix_secs),
+            groups: rt.usage.quota_groups.clone(),
+        };
+        let path = Self::agy_quota_snapshots_path();
+        let mut map: BTreeMap<String, CachedAgyQuota> = tc_core::persist::load_json(&path);
+        if map.get(id) == Some(&next) {
+            return;
+        }
+        map.insert(id.to_string(), next);
+        let _ = tc_core::persist::save_json(&path, &map);
+    }
+
+    fn delete_agy_quota_snapshot(id: &str) {
+        let path = Self::agy_quota_snapshots_path();
+        let mut map: BTreeMap<String, CachedAgyQuota> = tc_core::persist::load_json(&path);
+        if map.remove(id).is_some() {
+            let _ = tc_core::persist::save_json(&path, &map);
+        }
+    }
+
+    fn rename_agy_quota_snapshot(old_id: &str, new_id: &str) {
+        let path = Self::agy_quota_snapshots_path();
+        let mut map: BTreeMap<String, CachedAgyQuota> = tc_core::persist::load_json(&path);
+        if let Some(val) = map.remove(old_id) {
+            map.insert(new_id.to_string(), val);
+            let _ = tc_core::persist::save_json(&path, &map);
+        }
+    }
+
+    /// Snapshots the currently active `agy` OS keyring login into vault slot `profile_id`.
+    pub fn agy_save_profile_snapshot(&mut self, profile_id: String) {
+        self.save_agy_quota_snapshot(&profile_id);
+        if self.agy_vault_busy {
+            self.toast(crate::i18n::t("An Antigravity keyring operation is already in progress.").into());
+            return;
+        }
+        let is_update = self.is_agy_profile_saved(&profile_id);
+        self.agy_vault_busy = true;
+        let tx = self.app_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let store = crate::agy_vault::default_store();
+            let outcome = match crate::agy_vault::save_current_account(store.as_ref(), &profile_id) {
+                Ok(()) => crate::agy_vault::AgyVaultOutcome::Saved {
+                    id: profile_id,
+                    is_update,
+                },
+                Err(err) => crate::agy_vault::AgyVaultOutcome::Failed(err),
+            };
+            let _ = tx.send(AppMsg::AgyVault(outcome));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Manually switches `agy`'s live OS keyring credential to saved Antigravity profile `target_id`.
+    /// Automatically backs up the outgoing active Antigravity profile first so rotated OAuth
+    /// refresh tokens are preserved cleanly.
+    pub fn agy_switch_account(&mut self, target_id: String) {
+        if self.agy_vault_busy {
+            self.toast(crate::i18n::t("An Antigravity keyring operation is already in progress.").into());
+            return;
+        }
+        if !self
+            .effective_profiles()
+            .iter()
+            .any(|p| p.agent == AgentKind::Antigravity && p.id == target_id)
+        {
+            return;
+        }
+        let current_active = self.active_agy_profile_id();
+        if current_active.as_deref() == Some(target_id.as_str()) {
+            return;
+        }
+        if let Some(cur) = current_active.as_deref() {
+            self.save_agy_quota_snapshot(cur);
+        }
+        self.agy_vault_busy = true;
+        let tx = self.app_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let store = crate::agy_vault::default_store();
+            let outcome = match crate::agy_vault::switch_to_account(
+                store.as_ref(),
+                &target_id,
+                current_active.as_deref(),
+            ) {
+                Ok(backed_up_id) => crate::agy_vault::AgyVaultOutcome::Switched {
+                    id: target_id,
+                    backed_up_id,
+                },
+                Err(err) => crate::agy_vault::AgyVaultOutcome::Failed(err),
+            };
+            let _ = tx.send(AppMsg::AgyVault(outcome));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Backs up the currently active Antigravity login (if different from `target_id`), clears
+    /// live `agy` OS keyring credentials, activates `target_id`, and opens an `agy` login tab.
+    pub fn agy_login_profile(&mut self, target_id: &str) {
+        if self.agy_vault_busy {
+            self.toast(crate::i18n::t("An Antigravity keyring operation is already in progress.").into());
+            return;
+        }
+        let target = target_id.to_string();
+        let current_active = self.active_agy_profile_id();
+        if let Some(cur) = current_active.as_deref() {
+            self.save_agy_quota_snapshot(cur);
+        }
+        self.agy_vault_busy = true;
+        let tx = self.app_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let store = crate::agy_vault::default_store();
+            let outcome = match crate::agy_vault::prepare_login_for_profile(
+                store.as_ref(),
+                current_active.as_deref(),
+                &target,
+            ) {
+                Ok(backed_up_id) => crate::agy_vault::AgyVaultOutcome::PreparedProfileLogin {
+                    target_id: target,
+                    backed_up_id,
+                },
+                Err(err) => crate::agy_vault::AgyVaultOutcome::Failed(err),
+            };
+            let _ = tx.send(AppMsg::AgyVault(outcome));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Removes a deleted Antigravity profile's saved snapshot from TernaryCode's OS keyring vault
+    /// without touching the currently active live `agy` login.
+    pub fn agy_delete_vault_entry(&mut self, id: String) {
+        self.settings.agy_saved_profiles.retain(|s| s != &id);
+        if self.settings.agy_active_account.as_deref() == Some(id.as_str()) {
+            self.settings.agy_active_account = None;
+        }
+        Self::delete_agy_quota_snapshot(&id);
+        let tx = self.app_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let store = crate::agy_vault::default_store();
+            let outcome = match crate::agy_vault::delete_saved_account(store.as_ref(), &id) {
+                Ok(()) => crate::agy_vault::AgyVaultOutcome::Deleted { id },
+                Err(err) => crate::agy_vault::AgyVaultOutcome::Failed(err),
+            };
+            let _ = tx.send(AppMsg::AgyVault(outcome));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Moves a saved Antigravity vault entry when its profile ID is renamed.
+    pub fn agy_rename_vault_entry(&mut self, old_id: String, new_id: String) {
+        if old_id == new_id {
+            return;
+        }
+        if self.settings.agy_active_account.as_deref() == Some(old_id.as_str()) {
+            self.settings.agy_active_account = Some(new_id.clone());
+        }
+        for s in &mut self.settings.agy_saved_profiles {
+            if *s == old_id {
+                *s = new_id.clone();
+            }
+        }
+        Self::rename_agy_quota_snapshot(&old_id, &new_id);
+        let tx = self.app_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let store = crate::agy_vault::default_store();
+            let outcome = match crate::agy_vault::rename_saved_account(store.as_ref(), &old_id, &new_id) {
+                Ok(()) => crate::agy_vault::AgyVaultOutcome::Renamed { old_id, new_id },
+                Err(err) => crate::agy_vault::AgyVaultOutcome::Failed(err),
+            };
+            let _ = tx.send(AppMsg::AgyVault(outcome));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Silently reconnects open Antigravity Chat drivers under the active OS keyring account while
+    /// preserving `session_id`, `items`, `model`, `effort`, and `mode` so conversations continue
+    /// seamlessly on the exact same session via ACP `session/load`. Busy panes finish their active
+    /// turn cleanly and reconnect right after `TurnCompleted`.
+    fn reconnect_agy_chats_seamlessly(&mut self) -> (usize, usize) {
+        let agy_panes: Vec<(PaneId, bool)> = self
+            .panes
+            .values()
+            .filter_map(|p| {
+                if p.mode != tc_core::model::PaneMode::Chat {
+                    return None;
+                }
+                let chat = self.chats.get(&p.id)?;
+                if chat.agent != AgentKind::Antigravity {
+                    return None;
+                }
+                Some((p.id, chat.turn_state.is_busy()))
+            })
+            .collect();
+        let mut reconnected = 0usize;
+        let mut deferred_busy = 0usize;
+        for (pane_id, busy) in agy_panes {
+            if busy {
+                if let Some(chat) = self.chats.get_mut(&pane_id) {
+                    chat.pending_driver_reconnect = true;
+                }
+                deferred_busy += 1;
+                continue;
+            }
+            if let Some(chat) = self.chats.get_mut(&pane_id) {
+                chat.pending_driver_reconnect = false;
+                chat.stop_driver();
+                chat.last_error = None;
+            }
+            self.ensure_chat_driver(pane_id);
+            reconnected += 1;
+        }
+        (reconnected, deferred_busy)
+    }
+
+    /// Manually reconnects open Antigravity Chat drivers under the active OS keyring account while
+    /// preserving each pane's existing conversation session and history.
+    pub fn agy_restart_idle_chats(&mut self) {
+        let (reconnected, deferred_busy) = self.reconnect_agy_chats_seamlessly();
+        if reconnected > 0 && deferred_busy > 0 {
+            self.toast_ok(format!(
+                "Reconnected {reconnected} Antigravity chat(s) on the same session ({deferred_busy} busy turn(s) will reconnect when done)."
+            ));
+        } else if reconnected > 0 {
+            self.toast_ok(format!(
+                "Reconnected {reconnected} Antigravity chat(s) on the active account (session preserved)."
+            ));
+        } else if deferred_busy > 0 {
+            self.toast(format!(
+                "{deferred_busy} busy Antigravity chat(s) will reconnect automatically when their turn finishes."
+            ));
+        } else {
+            self.toast("No open Antigravity chats to reconnect.".into());
+        }
+    }
+
+    /// Applies the outcome of a background manual Antigravity keyring vault operation.
+    pub fn handle_agy_vault_outcome(
+        &mut self,
+        ctx: &egui::Context,
+        outcome: crate::agy_vault::AgyVaultOutcome,
+    ) {
+        self.agy_vault_busy = false;
+        match outcome {
+            crate::agy_vault::AgyVaultOutcome::Saved { id, is_update } => {
+                if !self.settings.agy_saved_profiles.iter().any(|s| s == &id) {
+                    self.settings.agy_saved_profiles.push(id.clone());
+                }
+                self.settings.agy_active_account = Some(id.clone());
+                self.settings_changed();
+                invalidate_agy_quota_cache();
+                self.usage_scan_at = None;
+                let msg = if is_update {
+                    format!("Refreshed OS keyring snapshot for {id}.")
+                } else {
+                    format!("Saved {id} to OS keyring vault.")
+                };
+                self.toast_ok(msg);
+            }
+            crate::agy_vault::AgyVaultOutcome::Switched { id, backed_up_id } => {
+                if let Some(bid) = backed_up_id
+                    && !self.settings.agy_saved_profiles.iter().any(|s| s == &bid)
+                {
+                    self.settings.agy_saved_profiles.push(bid);
+                }
+                if !self.settings.agy_saved_profiles.iter().any(|s| s == &id) {
+                    self.settings.agy_saved_profiles.push(id.clone());
+                }
+                self.settings.agy_active_account = Some(id.clone());
+                self.settings_changed();
+                // Update open Antigravity panes' profile tags to match the newly active account.
+                for pane in self.panes.values_mut() {
+                    if pane.tracker.agent == Some(AgentKind::Antigravity)
+                        || pane.last_agent == Some(AgentKind::Antigravity)
+                    {
+                        pane.active_profile = Some(id.clone());
+                    }
+                }
+                invalidate_agy_quota_cache();
+                self.usage_scan_at = None;
+                let now = Instant::now();
+                self.clear_profile_rate_limit(&id, now);
+                let (reconnected, deferred_busy) = self.reconnect_agy_chats_seamlessly();
+                let msg = if reconnected > 0 && deferred_busy > 0 {
+                    format!(
+                        "Switched Antigravity to {id} ({reconnected} chat(s) reconnected on same session; {deferred_busy} busy turn(s) will reconnect when done)."
+                    )
+                } else if reconnected > 0 {
+                    format!(
+                        "Switched Antigravity to {id} ({reconnected} chat(s) continued on same session)."
+                    )
+                } else if deferred_busy > 0 {
+                    format!(
+                        "Switched Antigravity to {id} ({deferred_busy} busy chat(s) will reconnect when done)."
+                    )
+                } else {
+                    format!("Switched Antigravity to {id}. Refreshing quota…")
+                };
+                self.toast_ok(msg);
+            }
+            crate::agy_vault::AgyVaultOutcome::PreparedProfileLogin {
+                target_id,
+                backed_up_id,
+            } => {
+                if let Some(bid) = backed_up_id.as_ref()
+                    && !self.settings.agy_saved_profiles.iter().any(|s| s == bid)
+                {
+                    self.settings.agy_saved_profiles.push(bid.clone());
+                }
+                self.settings.agy_active_account = Some(target_id.clone());
+                self.settings_changed();
+                for pane in self.panes.values_mut() {
+                    if pane.tracker.agent == Some(AgentKind::Antigravity)
+                        || pane.last_agent == Some(AgentKind::Antigravity)
+                    {
+                        pane.active_profile = Some(target_id.clone());
+                    }
+                }
+                invalidate_agy_quota_cache();
+                self.usage_scan_at = None;
+                if let Some(rt) = self.profiles_rt.get_mut(&target_id) {
+                    rt.usage.quota_groups.clear();
+                    rt.usage.window_5h.used_percent = None;
+                    rt.usage.window_weekly.used_percent = None;
+                    rt.live_plan_type = None;
+                    rt.usage.account_email = None;
+                    rt.usage.signed_in = Some(false);
+                }
+                if let Some(prof) = self.profile_by_id(&target_id) {
+                    self.open_login_terminal(ctx, &prof);
+                }
+                let msg = match backed_up_id {
+                    Some(prev) => format!(
+                        "Saved {prev} to OS keyring vault. Complete sign-in for {target_id} in the new tab."
+                    ),
+                    None => format!("Complete sign-in for {target_id} in the new tab."),
+                };
+                self.toast_ok(msg);
+            }
+            crate::agy_vault::AgyVaultOutcome::Deleted { .. }
+            | crate::agy_vault::AgyVaultOutcome::Renamed { .. } => {}
+            crate::agy_vault::AgyVaultOutcome::Failed(err) => {
+                self.toast_err(err);
+            }
+        }
+    }
+}
+
+/// Non-secret cached quota snapshot persisted in `<data_dir>/agy_quota_snapshots.json` so
+/// inactive Antigravity vault accounts keep showing their last-known email, plan, quota bars, and
+/// live reset countdowns across app restarts.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct CachedAgyQuota {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan: Option<String>,
+    fetched_at_unix: i64,
+    groups: Vec<tc_agent::sessions::QuotaGroup>,
 }
 
 /// Returns a zero-allocation slice covering at most the last `max` lines of `s`.
@@ -2406,5 +3026,33 @@ mod status_slug_tests {
         assert_eq!(status_slug(Status::Running), "running");
         assert_eq!(status_slug(Status::Idle), "idle");
         assert_eq!(status_slug(Status::NeedsInput), "needs_input");
+    }
+
+    #[test]
+    fn cached_agy_quota_roundtrips_json_cleanly() {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "agy1".to_string(),
+            CachedAgyQuota {
+                email: Some("user@example.com".into()),
+                plan: Some("AI PRO".into()),
+                fetched_at_unix: 1_796_700_000,
+                groups: vec![tc_agent::sessions::QuotaGroup {
+                    name: "Gemini Models".into(),
+                    description: None,
+                    buckets: vec![tc_agent::sessions::QuotaBucket {
+                        id: "g-5h".into(),
+                        name: "5h".into(),
+                        description: None,
+                        window: "5h".into(),
+                        remaining_fraction: 0.72,
+                        resets_at_unix: Some(1_796_718_000),
+                    }],
+                }],
+            },
+        );
+        let raw = serde_json::to_string(&map).unwrap();
+        let dec: BTreeMap<String, CachedAgyQuota> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(dec, map);
     }
 }

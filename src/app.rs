@@ -82,6 +82,8 @@ pub enum AppMsg {
     Service(crate::services::ServiceMsg),
     /// Async CLI / auth readiness check for a multi-account agent profile.
     ProfileTest(String, Result<String, String>),
+    /// Background manual Antigravity OS keyring vault operation finished.
+    AgyVault(crate::agy_vault::AgyVaultOutcome),
     /// Multi-window (5h + weekly + 24h) token usage & server quota telemetry parsed from a profile batch.
     ProfileUsages(Vec<(String, tc_agent::sessions::ProfileUsageReport)>),
     /// Aggregated historical sessions for a project across all configured profiles.
@@ -672,6 +674,8 @@ pub struct App {
     pub answer_jobs: HashMap<PaneId, crate::prompt_answer::AnswerJob>,
     /// Active add/edit form draft in the Profiles & Accounts view.
     pub profile_draft: Option<crate::ade::ProfileDraft>,
+    /// True while a manual Antigravity OS keyring vault operation is running off the UI thread.
+    pub agy_vault_busy: bool,
     /// Last workspace view (`Focus` or `Grid`) before opening Profiles / Monitor / Pairing.
     pub prev_view: View,
     /// Search/filter query in the Agent Logs drawer tab.
@@ -1050,6 +1054,7 @@ impl App {
             companion_last_push: Instant::now(),
             answer_jobs: HashMap::new(),
             profile_draft: None,
+            agy_vault_busy: false,
             prev_view: View::Focus,
             logs_filter: String::new(),
             automations: Self::load_automations(),
@@ -1092,6 +1097,7 @@ impl App {
         }
         #[cfg(not(unix))]
         let _ = handoff;
+        app.load_agy_quota_snapshots();
         app.lsp_find_path();
         for path in open {
             app.actions.push(Action::OpenTarget(path.to_string_lossy().into_owned()));
@@ -2536,12 +2542,20 @@ impl App {
                         });
                     }
                 }
+                AppMsg::AgyVault(outcome) => {
+                    self.handle_agy_vault_outcome(ctx, outcome);
+                    companion_dirty = true;
+                }
                 AppMsg::ProfileUsages(reports) => {
                     self.usage_scan_running = false;
                     let valid = self.effective_profiles();
                     let mut auto_clear_limits: Vec<String> = Vec::new();
+                    let mut cached_meta_changed = false;
+                    let mut agy_snapshots_to_save: Vec<String> = Vec::new();
                     for (id, report) in reports {
-                        if valid.iter().any(|p| p.id == id) {
+                        if let Some(prof_agent) = valid.iter().find(|p| p.id == id).map(|p| p.agent) {
+                            let new_email = report.account_email.clone();
+                            let new_plan = report.plan_type.clone();
                             let rt = self.profiles_rt.entry(id.clone()).or_default();
                             let was_limited = matches!(
                                 rt.state,
@@ -2566,10 +2580,33 @@ impl App {
                             rt.tokens_out = report.recent_24h.output;
                             rt.usage = report;
                             rt.usage_updated = Some(now);
+                            if prof_agent == AgentKind::Antigravity {
+                                agy_snapshots_to_save.push(id.clone());
+                            }
+                            if let Some(slot) = self.settings.profiles.iter_mut().find(|p| p.id == id) {
+                                if let Some(email) = new_email
+                                    && slot.cached_email.as_deref() != Some(email.as_str())
+                                {
+                                    slot.cached_email = Some(email);
+                                    cached_meta_changed = true;
+                                }
+                                if let Some(plan) = new_plan
+                                    && slot.cached_plan.as_deref() != Some(plan.as_str())
+                                {
+                                    slot.cached_plan = Some(plan);
+                                    cached_meta_changed = true;
+                                }
+                            }
                             if was_limited && (email_changed || auth_changed || fresh_quota_ok) {
                                 auto_clear_limits.push(id);
                             }
                         }
+                    }
+                    for agy_id in agy_snapshots_to_save {
+                        self.save_agy_quota_snapshot(&agy_id);
+                    }
+                    if cached_meta_changed {
+                        self.settings_changed();
                     }
                     for id in auto_clear_limits {
                         self.clear_profile_rate_limit(&id, now);
@@ -5604,6 +5641,14 @@ impl App {
                     self.toast_err(tf("Profile {} not found.", &[&profile_id]));
                     return;
                 };
+                if prof.agent == AgentKind::Antigravity && !self.is_agy_profile_active(&prof.id) {
+                    if self.is_agy_profile_saved(&prof.id) {
+                        self.agy_switch_account(prof.id);
+                    } else {
+                        self.agy_login_profile(&prof.id);
+                    }
+                    return;
+                }
                 // If an agent with multi-profile support is actively running OR paused on a rate
                 // limit in this pane, perform a live account switch + seamless session resume.
                 let should_live_switch = self.panes.get(&pane).is_some_and(|p| {
@@ -5669,6 +5714,15 @@ impl App {
             Action::ClearProfileCooldown(id) => {
                 self.clear_profile_rate_limit(&id, Instant::now());
                 self.toast_ok(tf("Cleared cooldown for {}.", &[&id]));
+            }
+            Action::AgySaveAccount(id) => {
+                self.agy_save_profile_snapshot(id);
+            }
+            Action::AgySwitchAccount(id) => {
+                self.agy_switch_account(id);
+            }
+            Action::AgyRestartChats => {
+                self.agy_restart_idle_chats();
             }
             Action::ToggleCompanionServer => {
                 self.settings.companion.enabled = !self.settings.companion.enabled;

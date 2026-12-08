@@ -317,12 +317,18 @@ pub fn supports_profile(agent: AgentKind) -> bool {
     matches!(agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity)
 }
 
-/// Whether `agent` supports multiple isolated account profiles (separate sign-in folders).
+/// Whether `agent` supports multiple isolated account folders (separate sign-in directories).
 /// Claude Code (`CLAUDE_CONFIG_DIR`) and ChatGPT / Codex (`CODEX_HOME` + file-backed auth)
-/// support multi-account isolation; Antigravity CLI (`agy`) is strictly limited to 1 account
-/// profile per Google's policy.
+/// isolate accounts per directory; Antigravity CLI (`agy`) keeps one active login in the OS
+/// keyring and switches manually via TernaryCode's OS keyring vault.
 pub fn supports_multi_profile(agent: AgentKind) -> bool {
     matches!(agent, AgentKind::Claude | AgentKind::Codex)
+}
+
+/// Whether `agent` allows registering multiple account rows in Settings → Accounts & Usage
+/// (folder-isolated for Claude/Codex, or OS-keyring manual switching for Antigravity).
+pub fn supports_multiple_accounts(agent: AgentKind) -> bool {
+    matches!(agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity)
 }
 
 /// Built-in default starter profiles when the user has not customized `settings.profiles` yet.
@@ -1092,11 +1098,15 @@ pub fn pick_failover_profile<'a>(
     let mut ordered: Vec<&AgentProfile> = profiles
         .iter()
         .filter(|p| p.enabled && p.id != current_id)
+        // Antigravity switching is strictly manual (never auto-failover agy -> agy).
+        .filter(|p| !(current_agent == AgentKind::Antigravity && p.agent == AgentKind::Antigravity))
         .filter(|p| runtime.get(&p.id).is_none_or(|rt| rt.is_ready(p, now)))
         .collect();
     ordered.sort_by_key(|p| (p.fallback_order, p.id.as_str()));
-    // Same provider first.
-    if let Some(same) = ordered.iter().copied().find(|p| p.agent == current_agent) {
+    // Same provider first (except Antigravity, which never auto-failovers within itself).
+    if current_agent != AgentKind::Antigravity
+        && let Some(same) = ordered.iter().copied().find(|p| p.agent == current_agent)
+    {
         return Some(same);
     }
     if policy.cross_provider {
@@ -1454,5 +1464,47 @@ Enter to confirm · Esc to cancel";
         };
         assert_eq!(expired.effective_state(now), ProfileState::Idle);
         assert!(expired.is_ready(&prof, now));
+    }
+
+    #[test]
+    fn antigravity_never_auto_failovers_to_another_antigravity_profile() {
+        assert!(supports_multiple_accounts(AgentKind::Antigravity));
+        assert!(!supports_multi_profile(AgentKind::Antigravity));
+        let now = Instant::now();
+        let profiles = vec![
+            AgentProfile {
+                id: "agy1".into(),
+                agent: AgentKind::Antigravity,
+                fallback_order: 1,
+                enabled: true,
+                use_default_auth: true,
+                ..Default::default()
+            },
+            AgentProfile {
+                id: "agy2".into(),
+                agent: AgentKind::Antigravity,
+                fallback_order: 2,
+                enabled: true,
+                use_default_auth: true,
+                ..Default::default()
+            },
+            AgentProfile {
+                id: "claude1".into(),
+                agent: AgentKind::Claude,
+                fallback_order: 3,
+                enabled: true,
+                use_default_auth: true,
+                ..Default::default()
+            },
+        ];
+        let rt = std::collections::HashMap::new();
+        let strict = FailoverSettings { cross_provider: false, ..Default::default() };
+        assert!(
+            pick_failover_profile(&profiles, &rt, "agy1", AgentKind::Antigravity, &strict, now).is_none(),
+            "agy1 must NEVER auto-failover to agy2"
+        );
+        let cross = FailoverSettings { cross_provider: true, ..Default::default() };
+        let pick = pick_failover_profile(&profiles, &rt, "agy1", AgentKind::Antigravity, &cross, now).unwrap();
+        assert_eq!(pick.id, "claude1", "cross-provider failover should skip agy2 and pick claude1");
     }
 }

@@ -2004,6 +2004,10 @@ impl App {
             .filter(|pr| {
                 pr.enabled
                     && pr.id != banner.from_profile
+                    && !(pr.agent == tc_core::agent::AgentKind::Antigravity
+                        && banner.agent == tc_core::agent::AgentKind::Antigravity)
+                    && (pr.agent != tc_core::agent::AgentKind::Antigravity
+                        || self.is_agy_profile_active(&pr.id))
                     && (cross || pr.agent == banner.agent)
                     && self.profiles_rt.get(&pr.id).is_none_or(|rt| rt.is_ready(pr, now))
             })

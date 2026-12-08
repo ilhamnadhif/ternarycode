@@ -4,6 +4,7 @@
 pub mod actions;
 pub mod ade;
 pub mod agent_prompt;
+pub mod agy_vault;
 pub mod app;
 pub mod automations;
 pub mod backdrop;

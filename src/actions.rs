@@ -330,6 +330,12 @@ pub enum Action {
     LoginProfile(String),
     /// Clears a profile's rate-limit / cooldown timer manually.
     ClearProfileCooldown(String),
+    /// Snapshots the currently active Antigravity OS keyring credential into vault slot `profile_id`.
+    AgySaveAccount(String),
+    /// Manually switches Antigravity CLI (`agy`)'s live OS keyring credential to profile `profile_id`.
+    AgySwitchAccount(String),
+    /// Restarts idle Antigravity Chat panes so they reconnect under the newly active account.
+    AgyRestartChats,
     /// Starts or stops the embedded Mobile Companion HTTP/SSE server.
     ToggleCompanionServer,
     /// Enables or disables zero-setup Cloudflare Relay remote access.

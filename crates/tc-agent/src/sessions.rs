@@ -1007,24 +1007,29 @@ pub struct WindowQuota {
 }
 
 /// One quota window bucket reported natively by `agy usage --json` (e.g. `gemini-5h`, `gemini-weekly`).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct QuotaBucket {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// `"5h"`, `"weekly"`, or provider-defined window slug.
     pub window: String,
     /// Remaining quota fraction (`0.0..=1.0`, e.g. `0.72` = 72% remaining).
     pub remaining_fraction: f32,
     /// Unix epoch seconds when this bucket refreshes (`None` when untouched / epoch `1970-01-01`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at_unix: Option<i64>,
 }
 
 /// One model-family quota group reported natively by `agy usage --json` (e.g. `Gemini Models`,
 /// `Claude and GPT models`).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct QuotaGroup {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub buckets: Vec<QuotaBucket>,
 }
@@ -1614,7 +1619,7 @@ pub fn is_signed_in(agent: AgentKind, root: &Path) -> Option<bool> {
 /// Reads the most recent signed-in Google email from Antigravity CLI's newest local log
 /// (`cli.log` or `log/cli-*.log`, sorted newest mtime first so switching Google accounts
 /// in a newer session is detected immediately even if an older `cli.log` still exists).
-fn antigravity_auth_email(root: &Path) -> Option<String> {
+pub fn antigravity_auth_email(root: &Path) -> Option<String> {
     let mut logs: Vec<(SystemTime, PathBuf)> = Vec::new();
     let root_log = root.join("cli.log");
     if root_log.is_file() {
@@ -1693,6 +1698,60 @@ fn apply_codex_window(
         target.resets_at_unix = resets;
     }
     if is_short { (expired_reset, None) } else { (None, expired_reset) }
+}
+
+/// Decodes a JWT payload segment (URL-safe base64 without padding) into JSON claims.
+fn decode_jwt_payload_json(jwt: &str) -> Option<Value> {
+    let payload_b64 = jwt.split('.').nth(1)?;
+    let mut out = Vec::with_capacity(payload_b64.len() * 3 / 4 + 3);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in payload_b64.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    serde_json::from_slice(&out).ok()
+}
+
+/// Reads the signed-in email and optional fallback plan tier (`free`, `plus`, `pro`, `team`, ...)
+/// from Codex's local `auth.json` (`tokens.id_token` JWT claims). Never exposes any secret token.
+fn codex_auth_identity(root: &Path) -> (Option<String>, Option<String>) {
+    let Ok(raw) = fs::read_to_string(root.join("auth.json")) else {
+        return (None, None);
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return (None, None);
+    };
+    let id_token = v["tokens"]["id_token"]
+        .as_str()
+        .or_else(|| v["id_token"].as_str());
+    let Some(claims) = id_token.and_then(decode_jwt_payload_json) else {
+        return (None, None);
+    };
+    let email = claims["email"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| s.contains('@') && s.len() <= 160)
+        .map(str::to_string);
+    let plan = claims["https://api.openai.com/auth"]["chatgpt_plan_type"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 32)
+        .map(str::to_string);
+    (email, plan)
 }
 
 /// Applies Claude Code's server-reported `cachedUsageUtilization` & `oauthAccount` plan tier
@@ -2107,6 +2166,15 @@ pub fn profile_usage(agent: AgentKind, root: &Path) -> ProfileUsageReport {
         }
         AgentKind::Codex => {
             report.signed_in = is_signed_in(AgentKind::Codex, root);
+            let (codex_email, codex_jwt_plan) = codex_auth_identity(root);
+            if let Some(email) = codex_email {
+                report.account_email = Some(email);
+            }
+            if report.plan_type.is_none()
+                && let Some(plan) = codex_jwt_plan
+            {
+                report.plan_type = Some(plan);
+            }
             let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
             let mut scanned = 0usize;
             'days: for year in names_desc(&root.join("sessions")) {
@@ -2988,9 +3056,15 @@ mod tests {
         fs::create_dir_all(&empty_codex).unwrap();
         assert_eq!(profile_usage(AgentKind::Codex, &empty_codex).signed_in, Some(false));
 
-        // Codex Free plan (30d primary only, secondary: null): does NOT fabricate a 5h window.
+        // Codex Free plan (30d primary only, secondary: null): does NOT fabricate a 5h window,
+        // and extracts account_email + fallback plan from `tokens.id_token` JWT payload.
         let codex_free = dir.path().join("codex-free");
-        write(&codex_free.join("auth.json"), "{\"access_token\":\"ok\"}");
+        // Header `{"alg":"none"}` + payload `{"email":"dev@openai.test","https://api.openai.com/auth":{"chatgpt_plan_type":"plus"}}`
+        let fake_jwt = "eyJhbGciOiJub25lIn0.eyJlbWFpbCI6ImRldkBvcGVuYWkudGVzdCIsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X3BsYW5fdHlwZSI6InBsdXMifX0.sig";
+        write(
+            &codex_free.join("auth.json"),
+            &format!("{{\"tokens\":{{\"access_token\":\"ok\",\"id_token\":\"{fake_jwt}\"}}}}"),
+        );
         write(
             &codex_free.join("sessions/2026/11/23/rollout-free.jsonl"),
             &format!(
@@ -3002,12 +3076,23 @@ mod tests {
             ),
         );
         let free_rep = profile_usage(AgentKind::Codex, &codex_free);
+        assert_eq!(free_rep.account_email.as_deref(), Some("dev@openai.test"));
         assert_eq!(free_rep.plan_type.as_deref(), Some("free"));
         assert_eq!(free_rep.window_5h.used_percent, None);
         assert_eq!(free_rep.window_5h.window_minutes, None);
         assert_eq!(free_rep.window_5h.resets_at_unix, None);
         assert_eq!(free_rep.window_weekly.used_percent, Some(7.0));
         assert_eq!(free_rep.window_weekly.window_minutes, Some(43200));
+
+        // Codex with only auth.json (no sessions yet): falls back to JWT plan_type + email.
+        let codex_fresh = dir.path().join("codex-fresh");
+        write(
+            &codex_fresh.join("auth.json"),
+            &format!("{{\"tokens\":{{\"access_token\":\"ok\",\"id_token\":\"{fake_jwt}\"}}}}"),
+        );
+        let fresh_rep = profile_usage(AgentKind::Codex, &codex_fresh);
+        assert_eq!(fresh_rep.account_email.as_deref(), Some("dev@openai.test"));
+        assert_eq!(fresh_rep.plan_type.as_deref(), Some("plus"));
 
         // Claude Code: reads real `cachedUsageUtilization` & `oauthAccount.planDisplayName` from `.claude.json`.
         let claude_home = dir.path().join("claude-home");

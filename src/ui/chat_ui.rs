@@ -1218,16 +1218,13 @@ impl App {
         }
 
         // Composer bottom control strip
-        let active_prof_tag = self
-            .panes
-            .get(&pane_id)
-            .and_then(|pn| pn.active_profile.clone())
-            .and_then(|pid| {
-                let agent = self.chats.get(&pane_id).map(|c| c.agent)?;
-                let profs = self.effective_profiles();
-                let first = profs.iter().find(|pr| pr.agent == agent && pr.enabled)?;
-                (first.id != pid).then_some(pid)
-            });
+        let active_prof_tag = self.panes.get(&pane_id).and_then(|pn| {
+            let agent = self.chats.get(&pane_id).map(|c| c.agent)?;
+            let profs = self.effective_profiles();
+            let pid = self.resolved_pane_profile_id(pn, agent, &profs)?;
+            let first = profs.iter().find(|pr| pr.agent == agent && pr.enabled)?;
+            (first.id != pid).then_some(pid)
+        });
 
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return active_ac;
@@ -3518,11 +3515,14 @@ impl App {
                     )
                 };
                 let profiles = self.effective_profiles();
+                let active_prof = self
+                    .panes
+                    .get(&pane_id)
+                    .and_then(|pn| self.resolved_pane_profile_id(pn, agent, &profiles));
                 let agent_profiles: Vec<_> = profiles
                     .into_iter()
-                    .filter(|pr| pr.agent == agent && pr.enabled && crate::profiles::supports_multi_profile(agent))
+                    .filter(|pr| pr.agent == agent && pr.enabled && crate::profiles::supports_multiple_accounts(agent))
                     .collect();
-                let active_prof = self.panes.get(&pane_id).and_then(|pn| pn.active_profile.clone());
 
                 let x = triggers
                     .agent_model
@@ -3660,20 +3660,32 @@ impl App {
                                     ui.add_space(4.0);
                                     ui.label(RichText::new("Account").font(FontId::proportional(11.0)).color(p.text_faint));
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        for (idx, prof) in agent_profiles.iter().enumerate().rev() {
-                                            let is_cur = active_prof.as_deref() == Some(prof.id.as_str())
-                                                || (active_prof.is_none() && idx == 0);
-                                            if quiet_pill_btn(
-                                                ui,
-                                                &prof.id,
-                                                if is_cur { p.text } else { p.text_muted },
-                                                if is_cur { p.subtle } else { Color32::TRANSPARENT },
-                                            )
-                                            .clicked()
-                                            {
-                                                self.actions.push(Action::SetPaneProfile(pane_id, prof.id.clone()));
+                                        let agy_busy = agent == AgentKind::Antigravity && self.agy_vault_busy;
+                                        ui.add_enabled_ui(!agy_busy, |ui| {
+                                            for (idx, prof) in agent_profiles.iter().enumerate().rev() {
+                                                let is_cur = active_prof.as_deref() == Some(prof.id.as_str())
+                                                    || (active_prof.is_none() && idx == 0);
+                                                if quiet_pill_btn(
+                                                    ui,
+                                                    &prof.id,
+                                                    if is_cur { p.text } else { p.text_muted },
+                                                    if is_cur { p.subtle } else { Color32::TRANSPARENT },
+                                                )
+                                                .clicked()
+                                                && !is_cur
+                                                {
+                                                    if agent == AgentKind::Antigravity {
+                                                        if self.is_agy_profile_saved(&prof.id) {
+                                                            self.actions.push(Action::AgySwitchAccount(prof.id.clone()));
+                                                        } else {
+                                                            self.actions.push(Action::LoginProfile(prof.id.clone()));
+                                                        }
+                                                    } else {
+                                                        self.actions.push(Action::SetPaneProfile(pane_id, prof.id.clone()));
+                                                    }
+                                                }
                                             }
-                                        }
+                                        });
                                     });
                                 });
                             }

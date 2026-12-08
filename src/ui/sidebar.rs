@@ -383,8 +383,11 @@ impl App {
         let now_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         let mut best: Option<(&tc_core::model::AgentProfile, &crate::profiles::ProfileRuntime, Option<f32>, bool, f32)> = None;
         for pr in profiles.iter().filter(|pr| pr.enabled) {
+            if pr.agent == tc_core::agent::AgentKind::Antigravity && !self.is_agy_profile_active(&pr.id) {
+                continue;
+            }
             let Some(rt) = self.profiles_rt.get(&pr.id) else { continue };
-            if rt.auth_status(pr) == crate::profiles::AuthStatus::NotSignedIn {
+            if self.effective_profile_auth(pr, rt) == crate::profiles::AuthStatus::NotSignedIn {
                 continue;
             }
             let p5 = rt.quota_5h_used_pct(pr);

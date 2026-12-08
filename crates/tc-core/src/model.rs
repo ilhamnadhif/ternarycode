@@ -100,6 +100,13 @@ pub struct AgentProfile {
     /// Optional human account label / email hint (e.g. `work@gmail.com` or `Plus #2`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_hint: Option<String>,
+    /// Last detected account email from local auth metadata (persisted so inactive vault accounts
+    /// still display which email owns them across restarts; never stores credentials).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_email: Option<String>,
+    /// Last detected subscription plan tier (e.g. `ULTRA`, `AI PRO`, `FREE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_plan: Option<String>,
     /// Uses the system default auth folder (`~/.claude`, `~/.codex`, `~/.gemini/antigravity-cli`)
     /// rather than an isolated subfolder.
     #[serde(default)]
@@ -121,6 +128,8 @@ impl Default for AgentProfile {
             limit_5h_tokens: None,
             limit_weekly_tokens: None,
             account_hint: None,
+            cached_email: None,
+            cached_plan: None,
             use_default_auth: false,
         }
     }
@@ -804,9 +813,17 @@ pub struct Settings {
     /// Agents may run their own JavaScript in pages (`browser_evaluate`).
     #[serde(default)]
     pub browser_agent_js: bool,
-    /// Multi-account agent profiles (e.g. `claude1`, `claude2`, `chatgpt1`, `agy1`).
+    /// Multi-account agent profiles (e.g. `claude1`, `claude2`, `chatgpt1`, `agy1`, `agy2`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<AgentProfile>,
+    /// Profile IDs of Antigravity (`agy`) accounts whose credentials are stored in TernaryCode's
+    /// OS keyring vault (`com.ternarycode.agy-accounts`). Only the active profile resides in `agy`'s
+    /// live Keychain slot (`gemini`/`antigravity`); others remain in vault until manually switched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agy_saved_profiles: Vec<String>,
+    /// Profile ID of the currently active Antigravity account in `agy`'s live OS keyring slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_active_account: Option<String>,
     /// Rate-limit failover policy (auto-resume vs manual recovery banner).
     #[serde(default)]
     pub failover: FailoverSettings,
@@ -1061,6 +1078,8 @@ impl Default for Settings {
             cursor_shape: CursorShape::Block,
             worktrees: WorktreeSettings::default(),
             profiles: Vec::new(),
+            agy_saved_profiles: Vec::new(),
+            agy_active_account: None,
             failover: FailoverSettings::default(),
             drawer_dock: DrawerDock::Bottom,
             drawer_open: true,
@@ -1114,21 +1133,11 @@ impl Settings {
             self.web_profile = None;
         }
         self.web_profiles_doomed.retain(|d| WebProfile::valid_id(d) && !ids.contains(d));
-        // Claude Code and ChatGPT / Codex support multi-account profiles; Antigravity CLI is
-        // strictly limited to 1 profile using its single system sign-in (Google policy).
-        // Legacy Gemini / OpenCode / Custom profiles are dropped cleanly.
-        let mut seen_agy = false;
-        self.profiles.retain(|pr| match pr.agent {
-            AgentKind::Claude | AgentKind::Codex => true,
-            AgentKind::Antigravity => {
-                if seen_agy {
-                    false
-                } else {
-                    seen_agy = true;
-                    true
-                }
-            }
-            _ => false,
+        // Claude Code, ChatGPT / Codex, and Antigravity CLI support multiple account profiles.
+        // Antigravity accounts share `agy`'s live OS keyring via manual switching (never custom
+        // config folders). Legacy Gemini / OpenCode / Custom profiles are dropped cleanly.
+        self.profiles.retain(|pr| {
+            matches!(pr.agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity)
         });
         for pr in &mut self.profiles {
             if pr.agent == AgentKind::Antigravity {
@@ -1570,6 +1579,7 @@ mod tests {
             limit_weekly_tokens: Some(10_000_000),
             account_hint: Some("work@example.com".into()),
             use_default_auth: false,
+            ..Default::default()
         });
         s.failover.mode = FailoverMode::Manual;
         s.companion.enabled = true;
@@ -1593,8 +1603,8 @@ mod tests {
             let dec: View = serde_json::from_str(&enc).unwrap();
             assert_eq!(dec, v);
         }
-        // Claude & Codex support multi-account; Antigravity is capped at 1 default-auth profile;
-        // legacy Gemini profiles are stripped cleanly on sanitize.
+        // Claude, Codex, and Antigravity support multiple accounts (Antigravity profiles always
+        // normalize to default-auth with no custom config_dir); legacy Gemini profiles are dropped.
         let mut legacy = Settings::default();
         legacy.profiles.push(AgentProfile {
             id: "agy1".into(),
@@ -1634,13 +1644,17 @@ mod tests {
             ..Default::default()
         });
         assert!(legacy.sanitize());
-        assert_eq!(legacy.profiles.len(), 2);
+        assert_eq!(legacy.profiles.len(), 3);
         assert_eq!(legacy.profiles[0].id, "agy1");
         assert_eq!(legacy.profiles[0].agent, AgentKind::Antigravity);
         assert!(legacy.profiles[0].use_default_auth);
         assert_eq!(legacy.profiles[0].config_dir, None);
-        assert_eq!(legacy.profiles[1].id, "chatgpt1");
-        assert_eq!(legacy.profiles[1].agent, AgentKind::Codex);
+        assert_eq!(legacy.profiles[1].id, "agy2");
+        assert_eq!(legacy.profiles[1].agent, AgentKind::Antigravity);
+        assert!(legacy.profiles[1].use_default_auth);
+        assert_eq!(legacy.profiles[1].config_dir, None);
+        assert_eq!(legacy.profiles[2].id, "chatgpt1");
+        assert_eq!(legacy.profiles[2].agent, AgentKind::Codex);
     }
 
     #[test]

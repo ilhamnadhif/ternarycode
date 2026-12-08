@@ -8,7 +8,8 @@ use tc_core::agent::AgentKind;
 use tc_core::model::FailoverMode;
 
 use super::profiles_ui::{
-    Meter, paint_agent_tile, paint_plan_badge, paint_profile_pill, profile_meters, profile_pill_width, short_countdown,
+    Meter, paint_agent_tile, paint_plan_badge, paint_profile_pill, paint_saved_vault_pill,
+    profile_meters, profile_pill_width, saved_vault_pill_width, short_countdown,
 };
 use super::settings::{SettingsPage, galley};
 use super::{icons, kit, style};
@@ -18,7 +19,7 @@ use crate::i18n::{t, tf};
 use crate::profiles::{self, AuthStatus};
 
 /// The popover's width.
-const POPOVER_W: f32 = 360.0;
+const POPOVER_W: f32 = 412.0;
 
 fn popover_meter_color(pct: f32, p: &style::Palette) -> Color32 {
     if pct >= 90.0 {
@@ -210,42 +211,144 @@ impl App {
                             });
                         });
 
-                        // Nested Slate account cards (clean separation, aligned meters, zero "Active in" clutter).
+                        // Nested Slate account cards grouped cleanly by provider (Claude -> Antigravity -> Codex -> OpenCode).
                         egui::ScrollArea::vertical()
                             .id_salt("monitor-popover-scroll")
                             .max_height(max_scroll_h)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 8.0;
-                                for prof in &profiles {
+                                let agy_count = profiles.iter().filter(|pr| pr.agent == AgentKind::Antigravity).count();
+                                const GROUP_ORDER: [AgentKind; 4] = [
+                                    AgentKind::Claude,
+                                    AgentKind::Antigravity,
+                                    AgentKind::Codex,
+                                    AgentKind::OpenCode,
+                                ];
+                                let mut first_group = true;
+                                for group_agent in GROUP_ORDER {
+                                    let mut group_profiles: Vec<&tc_core::model::AgentProfile> = profiles
+                                        .iter()
+                                        .filter(|pr| pr.agent == group_agent)
+                                        .collect();
+                                    if group_profiles.is_empty() {
+                                        continue;
+                                    }
+                                    if group_agent == AgentKind::Antigravity {
+                                        group_profiles.sort_by_key(|pr| {
+                                            (
+                                                !self.is_agy_profile_active(&pr.id),
+                                                pr.fallback_order,
+                                                pr.id.as_str(),
+                                            )
+                                        });
+                                    } else {
+                                        group_profiles.sort_by_key(|pr| (pr.fallback_order, pr.id.as_str()));
+                                    }
+                                    if !first_group {
+                                        ui.add_space(4.0);
+                                    }
+                                    first_group = false;
+
+                                    // Clean provider group header (`Claude Code`, `Antigravity CLI`, `Codex`, `OpenCode`).
+                                    let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+                                    let hcy = hr.center().y;
+                                    let logo_r = Rect::from_center_size(pos2(hr.left() + 7.0, hcy), vec2(12.0, 12.0));
+                                    let painted_logo = super::agent_logo::paint(ui.painter(), logo_r, group_agent, p.text_muted, false);
+                                    let label_x = if painted_logo { hr.left() + 18.0 } else { hr.left() + 2.0 };
+                                    let hg = galley(ui, group_agent.label(), style::semibold(style::SMALL), p.text_muted, None, 15.0);
+                                    let hw = hg.size().x;
+                                    ui.painter().galley(pos2(label_x, hcy - hg.size().y / 2.0), hg, p.text_muted);
+                                    if group_profiles.len() > 1 {
+                                        let cg = galley(
+                                            ui,
+                                            &group_profiles.len().to_string(),
+                                            style::mono(style::DATA - 1.0),
+                                            p.text_faint,
+                                            None,
+                                            13.0,
+                                        );
+                                        let pill_r = Rect::from_min_size(
+                                            pos2(label_x + hw + 6.0, hcy - 7.5),
+                                            vec2(cg.size().x + 8.0, 15.0),
+                                        );
+                                        ui.painter().rect_filled(pill_r, CornerRadius::same(7), p.subtle);
+                                        ui.painter().galley(pill_r.center() - cg.size() / 2.0, cg, p.text_faint);
+                                    }
+
+                                    for prof in group_profiles {
                                     let rt = self.profiles_rt.get(&prof.id).cloned().unwrap_or_default();
-                                    let auth = rt.auth_status(prof);
+                                    let auth = self.effective_profile_auth(prof, &rt);
+                                    let is_agy = prof.agent == AgentKind::Antigravity;
+                                    let is_active_agy = is_agy && self.is_agy_profile_active(&prof.id);
+                                    let is_inactive_saved_agy =
+                                        is_agy && !is_active_agy && self.is_agy_profile_saved(&prof.id);
+                                    let agy_busy = self.agy_vault_busy;
                                     let meters = profile_meters(prof, &rt, now_unix, now, true);
-                                    let card_fill = if dark { p.hover } else { p.surface };
+                                    let identity = self.profile_display_identity(prof, &rt);
+                                    let plan_badge = self.profile_display_plan(prof, &rt);
+                                    let eff_state = rt.effective_state(now);
+                                    let exhausted = rt.is_quota_exhausted(prof, now_unix);
+                                    let status_detail = self.profile_status_detail(&rt, now);
+                                    let base_fill = if dark { p.hover } else { p.surface };
+                                    let card_fill = if is_active_agy && agy_count > 1 {
+                                        style::over(base_fill, p.ok, if dark { 0.06 } else { 0.045 })
+                                    } else {
+                                        base_fill
+                                    };
+                                    let card_stroke = if eff_state == profiles::ProfileState::Error {
+                                        style::soft(p.err, 0.45)
+                                    } else if is_active_agy && agy_count > 1 {
+                                        style::soft(p.ok, 0.35)
+                                    } else {
+                                        p.border
+                                    };
                                     egui::Frame::NONE
                                         .fill(card_fill)
-                                        .stroke(Stroke::new(1.0, p.border))
+                                        .stroke(Stroke::new(1.0, card_stroke))
                                         .corner_radius(CornerRadius::same(9))
-                                        .inner_margin(egui::Margin::symmetric(11, 9))
+                                        .inner_margin(egui::Margin::symmetric(12, 10))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
-                                            ui.spacing_mut().item_spacing.y = 7.0;
+                                            ui.spacing_mut().item_spacing.y = 6.0;
 
                                             // Row 1: Agent logo, account id, plan pill … Switch/Sign in + consistent state pill.
                                             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
                                             let cy = r.center().y;
-                                            let eff_state = rt.effective_state(now);
-                                            let exhausted = rt.is_quota_exhausted(prof, now_unix);
-                                            let pw = profile_pill_width(ui.painter(), eff_state, prof.enabled, auth, exhausted, &p);
-                                            let pill = paint_profile_pill(ui.painter(), pos2(r.right() - pw, cy), eff_state, prof.enabled, auth, exhausted, &p, dark);
+                                            let pill = if is_inactive_saved_agy {
+                                                let pw = saved_vault_pill_width(ui.painter());
+                                                paint_saved_vault_pill(ui.painter(), pos2(r.right() - pw, cy), &p, dark)
+                                            } else {
+                                                let pw = profile_pill_width(ui.painter(), eff_state, prof.enabled, auth, exhausted, &p);
+                                                paint_profile_pill(ui.painter(), pos2(r.right() - pw, cy), eff_state, prof.enabled, auth, exhausted, &p, dark)
+                                            };
                                             let mut right_limit = pill.left() - 6.0;
-                                            if auth == AuthStatus::NotSignedIn {
+                                            if is_inactive_saved_agy {
+                                                let bw = kit::button_width(ui, Some(icons::USER_SWITCH), t("Switch"), None, true);
+                                                let br = Rect::from_min_size(pos2(pill.left() - 6.0 - bw, cy - 11.0), vec2(bw, 22.0));
+                                                right_limit = br.left() - 6.0;
+                                                let b = ui
+                                                    .scope_builder(egui::UiBuilder::new().max_rect(br), |ui| {
+                                                        ui.add_enabled_ui(!agy_busy, |ui| {
+                                                            kit::button_ex(ui, kit::Kind::Ghost, Some(icons::USER_SWITCH), t("Switch"), true)
+                                                        })
+                                                        .inner
+                                                    })
+                                                    .inner;
+                                                if b.on_hover_text(tf("Switch live Antigravity OS keyring login to {}", &[&prof.id])).clicked() {
+                                                    self.actions.push(Action::AgySwitchAccount(prof.id.clone()));
+                                                    self.monitor_popover = false;
+                                                }
+                                            } else if auth == AuthStatus::NotSignedIn {
                                                 let bw = kit::button_width(ui, None, t("Sign in"), None, true);
                                                 let br = Rect::from_min_size(pos2(pill.left() - 6.0 - bw, cy - 11.0), vec2(bw, 22.0));
                                                 right_limit = br.left() - 6.0;
                                                 let b = ui
                                                     .scope_builder(egui::UiBuilder::new().max_rect(br), |ui| {
-                                                        kit::button_ex(ui, kit::Kind::Ghost, None, t("Sign in"), true)
+                                                        ui.add_enabled_ui(!(is_agy && agy_busy), |ui| {
+                                                            kit::button_ex(ui, kit::Kind::Ghost, None, t("Sign in"), true)
+                                                        })
+                                                        .inner
                                                     })
                                                     .inner;
                                                 if b.on_hover_text(tf("Sign in to {}", &[&prof.id])).clicked() {
@@ -254,6 +357,8 @@ impl App {
                                                 }
                                             } else if let Some(pane_id) = cur_agent_pane
                                                 && prof.enabled
+                                                && !(is_agy && cur_pane_agent == Some(AgentKind::Antigravity))
+                                                && (!is_agy || is_active_agy)
                                                 && cur_pane_profile.as_deref() != Some(prof.id.as_str())
                                                 && (self.settings.failover.cross_provider
                                                     || cur_pane_agent.is_none_or(|a| prof.agent == a))
@@ -280,8 +385,130 @@ impl App {
                                             let iw = ig.size().x;
                                             lp.galley(pos2(lx, cy - 7.0), ig, idc);
                                             lx += iw + 7.0;
-                                            if let Some(plan) = rt.effective_plan() {
+                                            if let Some(plan) = plan_badge.as_deref() {
                                                 let _ = paint_plan_badge(&lp, pos2(lx, cy), plan, 16.0, &p);
+                                            }
+
+                                            // Row 2: Account email / identity on left + contextual metadata (Active / tokens / open panes) on right.
+                                            let best_tok = rt
+                                                .usage
+                                                .window_weekly
+                                                .tokens
+                                                .total()
+                                                .max(rt.usage.window_5h.tokens.total());
+                                            let best_turns = rt
+                                                .usage
+                                                .window_weekly
+                                                .turns
+                                                .max(rt.usage.window_5h.turns);
+                                            let meta_right: Option<(String, Color32, Option<String>)> =
+                                                if is_active_agy && agy_count > 1 {
+                                                    Some((
+                                                        t("Active").to_string(),
+                                                        p.ok,
+                                                        Some(t("Currently active in Antigravity OS keyring").to_string()),
+                                                    ))
+                                                } else if is_inactive_saved_agy {
+                                                    if let Some(ts) = rt.usage.quota_fetched_at_unix.filter(|&t| t > 0) {
+                                                        let age = now_unix.saturating_sub(ts).max(0) as u64;
+                                                        let age_lbl = if age < 60 {
+                                                            format!("{age}s")
+                                                        } else {
+                                                            short_countdown(age)
+                                                        };
+                                                        Some((
+                                                            tf("Synced {} ago", &[&age_lbl]),
+                                                            p.text_faint,
+                                                            Some(tf(
+                                                                "Last synced {} ago · click Switch to refresh live quota",
+                                                                &[&age_lbl],
+                                                            )),
+                                                        ))
+                                                    } else {
+                                                        Some((
+                                                            t("OS keyring").to_string(),
+                                                            p.text_faint,
+                                                            Some(t("Saved in OS keyring vault — click Switch to sync live usage").to_string()),
+                                                        ))
+                                                    }
+                                                } else if best_tok > 0 {
+                                                    let label = tf("{} tok", &[&profiles::format_tokens(best_tok)]);
+                                                    let tip = if best_turns > 0 {
+                                                        Some(format!(
+                                                            "{label} · {}",
+                                                            tf("{} turns", &[&best_turns.to_string()])
+                                                        ))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    Some((label, p.text_faint, tip))
+                                                } else if !rt.active_panes.is_empty() {
+                                                    let n = rt.active_panes.len();
+                                                    let lbl = if n == 1 {
+                                                        t("1 open").to_string()
+                                                    } else {
+                                                        tf("{} open", &[&n.to_string()])
+                                                    };
+                                                    Some((lbl, p.text_faint, None))
+                                                } else {
+                                                    None
+                                                };
+
+                                            if identity.is_some() || meta_right.is_some() {
+                                                let (ir, iresp) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
+                                                let icy = ir.center().y;
+                                                let mut ir_right = ir.right();
+                                                if let Some((ref mtxt, mcol, _)) = meta_right {
+                                                    let mg = ui.painter().layout_no_wrap(
+                                                        mtxt.clone(),
+                                                        style::mono(style::DATA - 0.5),
+                                                        mcol,
+                                                    );
+                                                    let mw = mg.size().x;
+                                                    ir_right -= mw;
+                                                    ui.painter().galley(pos2(ir_right, icy - mg.size().y / 2.0), mg, mcol);
+                                                    if is_active_agy && agy_count > 1 {
+                                                        ir_right -= 8.0;
+                                                        ui.painter().circle_filled(pos2(ir_right + 3.0, icy), 2.5, p.ok);
+                                                    }
+                                                    ir_right -= 8.0;
+                                                }
+                                                if let Some(ref ident) = identity {
+                                                    let ix = ir.left();
+                                                    let id_clip = Rect::from_min_max(
+                                                        pos2(ix, ir.top()),
+                                                        pos2(ir_right.max(ix), ir.bottom()),
+                                                    )
+                                                    .intersect(ui.clip_rect());
+                                                    let ip = ui.painter().with_clip_rect(id_clip);
+                                                    ip.text(
+                                                        pos2(ix + 5.5, icy),
+                                                        Align2::CENTER_CENTER,
+                                                        icons::USER,
+                                                        style::icon_font(11.0),
+                                                        p.text_faint,
+                                                    );
+                                                    let text_x = ix + 15.0;
+                                                    let avail = (ir_right - text_x).max(20.0);
+                                                    let mut job = egui::text::LayoutJob::simple_singleline(
+                                                        ident.clone(),
+                                                        FontId::proportional(style::SMALL),
+                                                        p.text_muted,
+                                                    );
+                                                    job.wrap = egui::text::TextWrapping::truncate_at_width(avail);
+                                                    let eg = ui.painter().layout_job(job);
+                                                    ip.galley(pos2(text_x, icy - eg.size().y / 2.0), eg, p.text_muted);
+                                                }
+                                                let mut tip_parts: Vec<String> = Vec::new();
+                                                if let Some(ref ident) = identity {
+                                                    tip_parts.push(ident.clone());
+                                                }
+                                                if let Some((_, _, Some(ref mtip))) = meta_right {
+                                                    tip_parts.push(mtip.clone());
+                                                }
+                                                if !tip_parts.is_empty() {
+                                                    iresp.on_hover_text(tip_parts.join(" · "));
+                                                }
                                             }
 
                                             // Row 2..N: Native per-model quota groups (Antigravity `agy usage`) OR standard aligned meters.
@@ -339,7 +566,9 @@ impl App {
                                                     }
                                                 }
                                             } else if meters.is_empty() {
-                                                let msg = if auth == AuthStatus::NotSignedIn {
+                                                let msg = if is_inactive_saved_agy {
+                                                    t("Switch once to sync usage")
+                                                } else if auth == AuthStatus::NotSignedIn {
                                                     t("Sign in to use this account")
                                                 } else {
                                                     t("No usage reported yet")
@@ -358,7 +587,36 @@ impl App {
                                                     }
                                                 }
                                             }
+
+                                            // Optional contextual detail line for Error / RateLimited / Cooldown cards.
+                                            if let Some(ref detail) = status_detail {
+                                                let tint_col = match eff_state {
+                                                    profiles::ProfileState::Error => p.err,
+                                                    profiles::ProfileState::RateLimited => p.rate_limited,
+                                                    _ => p.cooldown,
+                                                };
+                                                let (dr, dresp) = ui.allocate_exact_size(vec2(ui.available_width(), 15.0), Sense::hover());
+                                                let dcy = dr.center().y;
+                                                let dp = ui.painter().with_clip_rect(dr.intersect(ui.clip_rect()));
+                                                dp.text(
+                                                    pos2(dr.left() + 5.5, dcy),
+                                                    Align2::CENTER_CENTER,
+                                                    icons::WARNING,
+                                                    style::icon_font(11.0),
+                                                    tint_col,
+                                                );
+                                                let mut job = egui::text::LayoutJob::simple_singleline(
+                                                    detail.clone(),
+                                                    FontId::proportional(style::SMALL - 0.5),
+                                                    tint_col,
+                                                );
+                                                job.wrap = egui::text::TextWrapping::truncate_at_width((dr.width() - 16.0).max(20.0));
+                                                let dg = ui.painter().layout_job(job);
+                                                dp.galley(pos2(dr.left() + 15.0, dcy - dg.size().y / 2.0), dg, tint_col);
+                                                dresp.on_hover_text(detail);
+                                            }
                                         });
+                                    }
                                 }
                             });
 

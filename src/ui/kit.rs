@@ -1440,6 +1440,10 @@ pub fn select(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, curr
     let w = (g.size().x + 10.0 + 8.0 + 11.0 + 8.0).max(min_width);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, style::CONTROL_H), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    #[cfg(debug_assertions)]
+    let dt_salt = format!("{id_salt:?}").trim_matches('"').to_string();
+    #[cfg(debug_assertions)]
+    crate::devtest::record(format!("select:{dt_salt}"), rect);
     let id = ui.id().with(id_salt);
     if ui.is_rect_visible(rect) {
         let dark = ui.visuals().dark_mode;
@@ -1453,7 +1457,10 @@ pub fn select(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, curr
         menu_body(ui);
         for (i, o) in options.iter().enumerate() {
             let on = *o == current;
-            if menu_item(ui, on.then_some(super::icons::CHECK), o, None, false).clicked() {
+            let item = menu_item(ui, on.then_some(super::icons::CHECK), o, None, false);
+            #[cfg(debug_assertions)]
+            crate::devtest::record(format!("select-opt:{dt_salt}:{i}"), item.rect);
+            if item.clicked() {
                 picked = Some(i);
                 ui.close();
             }
@@ -1637,38 +1644,69 @@ pub fn paint_quota_bar(painter: &egui::Painter, rect: Rect, pct: f32, color: Col
     }
 }
 
-/// Interactive account profile chip (`claude1 · 82%`) with crisp 1 px border and status dot.
+/// Sleek elevated account profile pill rendered in pane headers (e.g. `● agy1 [89%] ⌄`).
+/// When `badge_tint` is `Some(c)`, renders the quota/status micro-badge with a subtle tinted pill.
 pub fn profile_chip(
     ui: &mut Ui,
     name: &str,
-    detail: Option<&str>,
+    badge: Option<&str>,
     dot_color: Color32,
+    badge_tint: Option<Color32>,
     active: bool,
 ) -> Response {
     let p = style::pal(ui);
-    let name_g = ui.painter().layout_no_wrap(name.to_string(), style::mono_medium(11.0), p.text);
-    let detail_g = detail.map(|d| ui.painter().layout_no_wrap(d.to_string(), style::mono(10.5), p.text_faint));
-    let dw = detail_g.as_ref().map_or(0.0, |g| 6.0 + g.size().x);
-    let w = 8.0 + 6.0 + 6.0 + name_g.size().x + dw + 5.0 + 9.0 + 7.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 22.0), Sense::click());
+    let dark = ui.visuals().dark_mode;
+    let name_g = ui.painter().layout_no_wrap(name.to_string(), style::medium(11.5), p.text);
+    let badge_g = badge.map(|d| {
+        let (font, col) = match badge_tint {
+            Some(c) => (style::mono_semibold(10.0), c),
+            None => (style::mono(10.0), p.text_muted),
+        };
+        (ui.painter().layout_no_wrap(d.to_string(), font, col), col)
+    });
+    let bw = badge_g.as_ref().map_or(0.0, |(g, _)| 6.0 + g.size().x + 10.0);
+    let w = 9.0 + 6.0 + 6.0 + name_g.size().x + bw + 5.0 + 9.0 + 7.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
     if ui.is_rect_visible(rect) {
-        let fill = if active { p.surface } else if resp.hovered() { p.hover } else { Color32::TRANSPARENT };
-        let stroke = Stroke::new(1.0, if active || resp.hovered() { p.border_strong } else { p.border });
-        ui.painter().rect(rect, CornerRadius::same(6), fill, stroke, StrokeKind::Inside);
+        let fill = if active {
+            p.surface
+        } else if resp.hovered() {
+            p.subtle
+        } else {
+            p.hover
+        };
+        let stroke = Stroke::new(
+            1.0,
+            if active || resp.hovered() {
+                p.border_strong
+            } else {
+                style::soft(p.border_strong, 0.55)
+            },
+        );
+        ui.painter().rect(rect, CornerRadius::same(7), fill, stroke, StrokeKind::Inside);
         let cy = rect.center().y;
-        let mut x = rect.left() + 8.0;
-        ui.painter().circle_filled(egui::pos2(x + 3.0, cy), 3.0, dot_color);
+        let mut x = rect.left() + 9.0;
+        let dot_c = egui::pos2(x + 3.0, cy);
+        ui.painter().circle_filled(dot_c, 4.6, style::soft(dot_color, if dark { 0.22 } else { 0.16 }));
+        ui.painter().circle_filled(dot_c, 2.5, dot_color);
         x += 6.0 + 6.0;
         let nw = name_g.size().x;
         ui.painter().galley(egui::pos2(x, cy - name_g.size().y / 2.0), name_g, p.text);
         x += nw;
-        if let Some(dg) = detail_g {
+        if let Some((bg, bc)) = badge_g {
             x += 6.0;
-            let dgw = dg.size().x;
-            ui.painter().galley(egui::pos2(x, cy - dg.size().y / 2.0), dg, p.text_faint);
-            x += dgw;
+            let pill_w = bg.size().x + 10.0;
+            let pill = Rect::from_min_size(egui::pos2(x, cy - 8.0), vec2(pill_w, 16.0));
+            let pill_fill = match badge_tint {
+                Some(c) => style::soft(c, if dark { 0.18 } else { 0.13 }),
+                None => style::over(p.subtle, if dark { Color32::WHITE } else { Color32::BLACK }, 0.04),
+            };
+            ui.painter().rect_filled(pill, CornerRadius::same(4), pill_fill);
+            ui.painter().galley(pill.center() - bg.size() / 2.0, bg, bc);
+            x += pill_w;
         }
-        ui.painter().text(egui::pos2(x + 5.0 + 4.5, cy), Align2::CENTER_CENTER, super::icons::CARET_DOWN, style::icon_font(9.0), p.text_faint);
+        let caret_c = if resp.hovered() || active { p.text_muted } else { p.text_faint };
+        ui.painter().text(egui::pos2(x + 5.0 + 4.5, cy), Align2::CENTER_CENTER, super::icons::CARET_DOWN, style::icon_font(9.0), caret_c);
     }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

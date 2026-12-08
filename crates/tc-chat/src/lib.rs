@@ -327,6 +327,135 @@ for line in sys.stdin:
         handle.shutdown();
     }
 
+    #[tokio::test]
+    async fn codex_driver_queues_early_prompt_until_thread_resume_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_mock_script(
+            dir.path(),
+            "fake-codex-resume",
+            r#"#!/usr/bin/env python3
+import json, sys, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        time.sleep(0.12)
+        print(json.dumps({"id":rid,"result":{"server":"mock-codex"}}), flush=True)
+    elif m == "model/list":
+        print(json.dumps({"id":rid,"result":{"models":[{"id":"gpt-6-luna","label":"GPT-6 Luna","efforts":["high"]}]}}), flush=True)
+    elif m == "skills/list":
+        print(json.dumps({"id":rid,"result":{"data":[]}}), flush=True)
+    elif m == "thread/start":
+        raise SystemExit("BUG: thread/start called instead of thread/resume!")
+    elif m == "thread/resume":
+        tid = msg["params"]["threadId"]
+        print(json.dumps({"id":rid,"result":{"thread":{"id":tid}}}), flush=True)
+    elif m == "turn/start":
+        tid = msg["params"]["threadId"]
+        print(json.dumps({"method":"turn/started","params":{"turn":{"id":"turn_2"}}}), flush=True)
+        print(json.dumps({"method":"item/agentMessage/delta","params":{"delta":f"Resumed {tid} cleanly!"}}), flush=True)
+        print(json.dumps({"method":"turn/completed","params":{"turn":{"id":"turn_2","status":"completed"}}}), flush=True)
+"#,
+        );
+
+        let events: Arc<Mutex<Vec<ChatEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_c = Arc::clone(&events);
+        let handle = spawn_driver(
+            &tokio::runtime::Handle::current(),
+            ChatAgentConfig {
+                agent: AgentKind::Codex,
+                program: script,
+                extra_args: vec![],
+                cwd: dir.path().to_path_buf(),
+                env: BTreeMap::new(),
+                unset_env: vec![],
+                mcp_servers: vec![],
+                resume_session_id: Some("thr_existing_99".into()),
+                model: None,
+                effort: None,
+                mode: None,
+            },
+            move |e| ev_c.lock().unwrap().push(e),
+        );
+
+        // Send a prompt immediately BEFORE `initialize` replies (simulates typing right after switching accounts).
+        handle.send(ChatCommand::SendPrompt {
+            text: "continue on account 2".into(),
+            attachments: vec![],
+            model: None,
+            effort: None,
+            mode: None,
+        });
+
+        wait_for(&events, |evs| evs.iter().any(|e| matches!(e, ChatEvent::TurnCompleted { error: None, .. }))).await;
+        let snapshot = events.lock().unwrap().clone();
+        assert!(snapshot.iter().any(|e| matches!(e, ChatEvent::TextDelta(t) if t == "Resumed thr_existing_99 cleanly!")));
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn acp_driver_reloads_same_session_and_queues_early_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_mock_script(
+            dir.path(),
+            "fake-acp-reload",
+            r#"#!/usr/bin/env python3
+import json, sys, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        time.sleep(0.08)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True}}}), flush=True)
+    elif m == "session/new":
+        raise SystemExit("BUG: session/new called instead of session/load!")
+    elif m == "session/load":
+        sid = msg["params"]["sessionId"]
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":sid}}), flush=True)
+    elif m == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"Loaded {sid} seamlessly!"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#,
+        );
+
+        let events: Arc<Mutex<Vec<ChatEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_c = Arc::clone(&events);
+        let handle = spawn_driver(
+            &tokio::runtime::Handle::current(),
+            ChatAgentConfig {
+                agent: AgentKind::Antigravity,
+                program: script,
+                extra_args: vec![],
+                cwd: dir.path().to_path_buf(),
+                env: BTreeMap::new(),
+                unset_env: vec![],
+                mcp_servers: vec![],
+                resume_session_id: Some("agy_same_ses_7".into()),
+                model: None,
+                effort: None,
+                mode: None,
+            },
+            move |e| ev_c.lock().unwrap().push(e),
+        );
+
+        // Send prompt immediately before `session/load` completes.
+        handle.send(ChatCommand::SendPrompt {
+            text: "continue under agy2".into(),
+            attachments: vec![],
+            model: None,
+            effort: None,
+            mode: None,
+        });
+
+        wait_for(&events, |evs| evs.iter().any(|e| matches!(e, ChatEvent::TurnCompleted { error: None, .. }))).await;
+        let snapshot = events.lock().unwrap().clone();
+        assert!(snapshot.iter().any(|e| matches!(e, ChatEvent::TextDelta(t) if t == "Loaded agy_same_ses_7 seamlessly!")));
+        handle.shutdown();
+    }
+
     /// Real-CLI live handshake smoke test (run manually via `cargo test -p tc-chat -- --ignored --nocapture`).
     /// Verifies `Ready` + live model/effort/mode discovery against actual installed `claude`, `codex`,
     /// `agy`, and `opencode` binaries without invoking any billable LLM prompt.

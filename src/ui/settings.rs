@@ -2076,12 +2076,31 @@ impl App {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    // Head: the agent, its name and how it reports, its commands; at the right
-                    // how many panes run it (or Install / Uninstall), and the caret. A click
-                    // opens it.
-                    let (head, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 12.0 + 35.0 + 12.0), Sense::click());
+                    // Head: the agent, its name and how it reports, its commands (when collapsed);
+                    // at the right how many panes run it (or Install / Uninstall when collapsed),
+                    // and the caret. A click opens or closes it.
+                    let head_h = if expanded { 52.0 } else { 62.0 };
+                    let (head, resp) = ui.allocate_exact_size(vec2(ui.available_width(), head_h), Sense::click());
                     #[cfg(debug_assertions)]
                     crate::devtest::record(format!("agent-card:{}", preset.id), head);
+                    if expanded {
+                        ui.painter().rect_filled(
+                            head,
+                            CornerRadius {
+                                nw: style::RADIUS_CARD,
+                                ne: style::RADIUS_CARD,
+                                sw: 0,
+                                se: 0,
+                            },
+                            style::over(p.surface, if dark { Color32::WHITE } else { Color32::BLACK }, 0.015),
+                        );
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(
+                            head,
+                            CornerRadius::same(style::RADIUS_CARD),
+                            style::over(p.surface, if dark { Color32::WHITE } else { Color32::BLACK }, 0.018),
+                        );
+                    }
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
@@ -2089,21 +2108,32 @@ impl App {
                     let avatar = Rect::from_center_size(pos2(head.left() + 16.0 + 14.0, cy), vec2(28.0, 28.0));
                     super::profiles_ui::paint_agent_tile(ui.painter(), avatar, preset.agent, &agent_mark(preset), &p);
                     let caret_x = head.right() - 16.0 - 6.0;
-                    ui.painter().text(pos2(caret_x, cy), Align2::CENTER_CENTER, if expanded { icons::CARET_UP } else { icons::CARET_DOWN }, style::icon_font(12.0), p.text_faint);
+                    ui.painter().text(
+                        pos2(caret_x, cy),
+                        Align2::CENTER_CENTER,
+                        if expanded { icons::CARET_UP } else { icons::CARET_DOWN },
+                        style::icon_font(12.0),
+                        if resp.hovered() || expanded { p.text_muted } else { p.text_faint },
+                    );
                     let mut right = caret_x - 6.0 - 12.0;
-                    if !hooks.hooked && hooks.can_install && self.installed(agent).is_none() && !hooks.off {
+                    let mut header_btn_clicked = false;
+                    // Use `new_child` so right-aligned header buttons never perturb the outer vertical cursor.
+                    if !expanded && !hooks.hooked && hooks.can_install && self.installed(agent).is_none() && !hooks.off {
                         let w = kit::button_width(ui, None, t("Install…"), None, true);
                         let br = Rect::from_min_size(pos2(right - w, cy - 12.0), vec2(w, 24.0));
-                        if ui.scope_builder(egui::UiBuilder::new().max_rect(br), |ui| kit::button_ex(ui, kit::Kind::Primary, None, t("Install…"), true)).inner.clicked() {
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(br));
+                        if kit::button_ex(&mut child, kit::Kind::Primary, None, t("Install…"), true).clicked() {
                             self.actions.push(Action::PlanInstall(agent));
+                            header_btn_clicked = true;
                         }
                         right = br.left() - 12.0;
-                    } else if hooks.installed && !matches!(agent, AgentKind::Claude | AgentKind::Codex) && !expanded {
-                        // An agent whose hooks are only ever installed: Uninstall right here.
+                    } else if !expanded && hooks.installed && !matches!(agent, AgentKind::Claude | AgentKind::Codex) {
                         let w = kit::button_width(ui, None, t("Uninstall"), None, true);
                         let br = Rect::from_min_size(pos2(right - w, cy - 12.0), vec2(w, 24.0));
-                        if ui.scope_builder(egui::UiBuilder::new().max_rect(br), |ui| kit::button_ex(ui, kit::Kind::Ghost, None, t("Uninstall"), true)).inner.clicked() {
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(br));
+                        if kit::button_ex(&mut child, kit::Kind::Ghost, None, t("Uninstall"), true).clicked() {
                             self.actions.push(Action::Uninstall(agent));
+                            header_btn_clicked = true;
                         }
                         right = br.left() - 12.0;
                     } else if hooks.active > 0 {
@@ -2118,92 +2148,126 @@ impl App {
                     let (status, pill_text) = hooks.pill();
                     let pill_w = kit::state_pill_width(ui.painter(), status, &pill_text);
                     let name_max = if room > pill_w + 68.0 { room - pill_w - 8.0 } else { room };
-                    let mut njob = egui::text::LayoutJob::simple_singleline(preset.name.clone(), style::medium(style::BODY), p.text);
+                    let mut njob = egui::text::LayoutJob::simple_singleline(preset.name.clone(), style::semibold(style::BODY), p.text);
                     njob.wrap = egui::text::TextWrapping::truncate_at_width(name_max);
                     let g = ui.painter().layout_job(njob);
                     let nw = g.size().x;
-                    let name_cy = cy - 17.5 + 9.0;
+                    let name_cy = if expanded { cy } else { head.top() + 21.0 };
                     ui.painter().galley(pos2(x, name_cy - g.size().y / 2.0), g, p.text);
                     if x + nw + 8.0 + pill_w <= right {
                         kit::paint_state_pill(ui.painter(), pos2(x + nw + 8.0, name_cy), status, &pill_text, &p, dark);
                     }
-                    let sub = match &preset.resume {
-                        Some(r) if !r.is_empty() => format!("{} · {} {r}", preset.command, t("resume:")),
-                        _ => format!("{} · {} —", preset.command, t("resume:")),
-                    };
-                    let mut sjob = egui::text::LayoutJob::simple_singleline(sub, style::mono(style::DATA), p.text_faint);
-                    sjob.wrap = egui::text::TextWrapping::truncate_at_width(room);
-                    let sg = ui.painter().layout_job(sjob);
-                    ui.painter().galley(pos2(x, cy - 17.5 + 18.0 + 3.0), sg, p.text_faint);
-                    if resp.clicked() {
+                    if !expanded {
+                        let sub = match &preset.resume {
+                            Some(r) if !r.is_empty() => format!("{}  ·  {} {r}", preset.command, t("resume:")),
+                            _ => format!("{}  ·  {} —", preset.command, t("resume:")),
+                        };
+                        let mut sjob = egui::text::LayoutJob::simple_singleline(sub, style::mono(style::DATA), p.text_faint);
+                        sjob.wrap = egui::text::TextWrapping::truncate_at_width(room);
+                        let sg = ui.painter().layout_job(sjob);
+                        ui.painter().galley(pos2(x, head.top() + 34.0), sg, p.text_faint);
+                    }
+                    if resp.clicked() && !header_btn_clicked {
                         open = if expanded { None } else { Some(preset.id.clone()) };
                     }
                     if !expanded {
                         return;
                     }
-                    // Opened: the commands, the environment, the hooks and what they report, the
-                    // browser tools.
+                    // Opened: crisp 2-column launch fields, then clean Integration section.
                     let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
                     ui.painter().hline(line.x_range(), line.center().y, Stroke::new(1.0, p.border));
-                    egui::Frame::NONE.inner_margin(egui::Margin { left: 16, right: 16, top: 6, bottom: 16 }).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 12.0;
-                        const LABEL_W: f32 = 110.0;
-                        let field_row = |ui: &mut Ui, label: &str, top: bool, add: &mut dyn FnMut(&mut Ui)| {
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = 12.0;
-                                let (r, _) = ui.allocate_exact_size(vec2(LABEL_W, if top { 16.0 } else { 30.0 }), Sense::hover());
-                                let g = galley(ui, label, FontId::proportional(style::SMALL), p.text_faint, None, 16.0);
-                                ui.painter().galley(pos2(r.left(), if top { r.top() + 6.0 } else { r.center().y - 8.0 }), g, p.text_faint);
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 8.0;
-                                    add(ui);
-                                });
-                            });
+                    egui::Frame::NONE.inner_margin(egui::Margin::same(16)).show(ui, |ui| {
+                        let body_w = ui.available_width();
+                        ui.set_width(body_w);
+                        ui.spacing_mut().item_spacing.y = 14.0;
+
+                        let field_label = |ui: &mut Ui, left: &str, right_hint: Option<&str>| {
+                            let (lr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 15.0), Sense::hover());
+                            let lg = galley(ui, left, style::medium(style::SMALL), p.text_muted, None, 15.0);
+                            ui.painter().galley(pos2(lr.left(), lr.center().y - lg.size().y / 2.0), lg, p.text_muted);
+                            if let Some(hint) = right_hint {
+                                let hg = galley(ui, hint, style::mono(style::DATA - 0.5), p.text_faint, None, 14.0);
+                                ui.painter().galley(pos2(lr.right() - hg.size().x, lr.center().y - hg.size().y / 2.0), hg, p.text_faint);
+                            }
                         };
+
                         if !preset.builtin {
-                            field_row(ui, t("Name"), false, &mut |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(body_w);
+                                ui.spacing_mut().item_spacing.y = 5.0;
+                                field_label(ui, t("Name"), None);
                                 let id = egui::Id::new(("preset-name", i));
-                                changed |= mono_field(ui, id, &mut preset.name, "", 0.0, false).changed();
+                                changed |= mono_field(ui, id, &mut preset.name, "", body_w, false).changed();
                             });
                         }
-                        field_row(ui, t("Command"), false, &mut |ui| {
-                            let id = egui::Id::new(("preset-command", i));
-                            changed |= mono_field(ui, id, &mut preset.command, "", 0.0, false).changed();
+
+                        // Command + Resume side-by-side in two clean equal columns.
+                        let col_gap = 12.0;
+                        let col_w = ((body_w - col_gap) / 2.0).max(120.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = col_gap;
+                            ui.vertical(|ui| {
+                                ui.set_width(col_w);
+                                ui.spacing_mut().item_spacing.y = 5.0;
+                                field_label(ui, t("Command"), None);
+                                let id = egui::Id::new(("preset-command", i));
+                                changed |= mono_field(ui, id, &mut preset.command, "", col_w, false).changed();
+                            });
+                            ui.vertical(|ui| {
+                                ui.set_width(col_w);
+                                ui.spacing_mut().item_spacing.y = 5.0;
+                                field_label(ui, t("Resume"), None);
+                                let id = egui::Id::new(("preset-resume", i));
+                                let mut resume = preset.resume.clone().unwrap_or_default();
+                                if mono_field(ui, id, &mut resume, "", col_w, false).changed() {
+                                    preset.resume = Some(resume).filter(|r| !r.trim().is_empty());
+                                    changed = true;
+                                }
+                            });
                         });
-                        field_row(ui, t("Resume"), false, &mut |ui| {
-                            let id = egui::Id::new(("preset-resume", i));
-                            let mut resume = preset.resume.clone().unwrap_or_default();
-                            if mono_field(ui, id, &mut resume, "", 0.0, false).changed() {
-                                preset.resume = Some(resume).filter(|r| !r.trim().is_empty());
-                                changed = true;
-                            }
-                        });
-                        field_row(ui, t("Environment"), false, &mut |ui| {
-                            // KEY=value, one per line (kept as typed while the field has the
-                            // keyboard; read into the preset as it changes).
+
+                        // Environment field with inline right-aligned format hint.
+                        ui.vertical(|ui| {
+                            ui.set_width(body_w);
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            field_label(ui, t("Environment"), Some(t("KEY=value, one per line")));
                             let id = egui::Id::new(("preset-env", i));
                             let typed_id = id.with("typed");
                             let focused = ui.memory(|m| m.has_focus(id));
-                            let mut text: String = match ui.data(|d| d.get_temp::<String>(typed_id)).filter(|_| focused) {
+                            let mut env_text: String = match ui.data(|d| d.get_temp::<String>(typed_id)).filter(|_| focused) {
                                 Some(t) => t,
                                 None => preset.env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n"),
                             };
-                            if mono_field(ui, id, &mut text, t("KEY=value, one per line"), 0.0, true).changed() {
-                                preset.env = text
+                            if mono_field(ui, id, &mut env_text, "ANTHROPIC_BASE_URL=https://…", body_w, true).changed() {
+                                preset.env = env_text
                                     .lines()
                                     .filter_map(|kv| kv.trim().split_once('=').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
                                     .filter(|(k, _)| !k.is_empty())
                                     .collect();
                                 changed = true;
                             }
-                            ui.data_mut(|d| d.insert_temp(typed_id, text));
+                            ui.data_mut(|d| d.insert_temp(typed_id, env_text));
                         });
+
+                        // Subtle divider between Launch settings and Integrations.
+                        let (sep, _) = ui.allocate_exact_size(vec2(body_w, 1.0), Sense::hover());
+                        ui.painter().hline(sep.x_range(), sep.center().y, Stroke::new(1.0, p.border));
+
                         if agent != AgentKind::Custom {
-                            field_row(ui, t("Status signals"), true, &mut |ui| {
-                                self.hooks_controls(ui, agent);
+                            // Status signals: label on left, segmented mode + single action on right.
+                            ui.vertical(|ui| {
+                                ui.set_width(body_w);
+                                ui.spacing_mut().item_spacing.y = 8.0;
+                                ui.horizontal(|ui| {
+                                    ui.set_width(body_w);
+                                    let lg = galley(ui, t("Status signals"), style::medium(style::BODY), p.text, None, 20.0);
+                                    let (lr, _) = ui.allocate_exact_size(vec2(lg.size().x, 26.0), Sense::hover());
+                                    ui.painter().galley(pos2(lr.left(), lr.center().y - lg.size().y / 2.0), lg, p.text);
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        self.hooks_controls(ui, agent, !hooks.hooked && !hooks.off);
+                                    });
+                                });
                                 text(ui, hooks_note(agent), FontId::proportional(style::SMALL), p.text_faint, 16.0, true);
-                                // What the hooks report, and the version they were checked with.
                                 health_strip(ui, &hooks, agent, &p, dark);
                                 if hooks.unconnected > 0 {
                                     let msg = crate::i18n::count(
@@ -2214,8 +2278,40 @@ impl App {
                                     text(ui, &msg, FontId::proportional(style::SMALL), p.warn, 16.0, true);
                                 }
                             });
+
+                            // Browser tools: clean flush row with label + note on left and status pill on right.
+                            let (ok, status_text) = self.browser_tools_status(agent);
+                            let per_launch_note = matches!(agent, AgentKind::Claude | AgentKind::Codex) && self.settings.integration(agent) == Integration::PerLaunch;
+                            let note = if per_launch_note {
+                                let n = tc_agent::mcp::tools().as_array().map_or(0, |a| a.len());
+                                tf("{} tools via Per launch", &[&n.to_string()])
+                            } else if ok {
+                                String::new()
+                            } else {
+                                status_text.to_string()
+                            };
+                            let (br, _) = ui.allocate_exact_size(vec2(body_w, 24.0), Sense::hover());
+                            let bcy = br.center().y;
+                            let (st, label) = if ok { (Status::Done, status_text) } else { (Status::Idle, t("Not added")) };
+                            let pw = kit::state_pill_width(ui.painter(), st, label);
+                            let pill_r = kit::paint_state_pill(ui.painter(), pos2(br.right() - pw, bcy), st, label, &p, dark);
+                            let bg = galley(ui, t("Browser tools"), style::medium(style::SMALL), p.text_muted, None, 16.0);
+                            let bw = bg.size().x;
+                            ui.painter().galley(pos2(br.left(), bcy - bg.size().y / 2.0), bg, p.text_muted);
+                            if !note.is_empty() {
+                                let nx = br.left() + bw + 10.0;
+                                let nroom = (pill_r.left() - 10.0 - nx).max(0.0);
+                                if nroom > 24.0 {
+                                    let mut job = egui::text::LayoutJob::simple_singleline(note, FontId::proportional(style::SMALL), p.text_faint);
+                                    job.wrap = egui::text::TextWrapping::truncate_at_width(nroom);
+                                    let ng = ui.painter().layout_job(job);
+                                    ui.painter().galley(pos2(nx, bcy - ng.size().y / 2.0), ng, p.text_faint);
+                                }
+                            }
                         } else {
-                            field_row(ui, "", true, &mut |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(body_w);
+                                ui.spacing_mut().item_spacing.y = 10.0;
                                 let note = t("A custom agent reports through ternarycode-hook with start, working, needs-input, done and end; without it, its status comes from the terminal.");
                                 text(ui, note, FontId::proportional(style::SMALL), p.text_faint, 16.0, true);
                                 if confirm.as_deref() == Some(preset.id.as_str()) {
@@ -2233,32 +2329,6 @@ impl App {
                                 } else if kit::button_ex(ui, kit::Kind::Danger, Some(icons::TRASH), t("Delete Preset"), true).clicked() {
                                     confirm = Some(preset.id.clone());
                                 }
-                            });
-                        }
-                        // The browser tools: what this agent gets in its runs.
-                        if agent != AgentKind::Custom {
-                            let (ok, status_text) = self.browser_tools_status(agent);
-                            let per_launch_note = matches!(agent, AgentKind::Claude | AgentKind::Codex) && self.settings.integration(agent) == Integration::PerLaunch;
-                            field_row(ui, t("Browser tools"), false, &mut |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.set_min_height(30.0);
-                                    ui.spacing_mut().item_spacing.x = 10.0;
-                                    let (st, label) = if ok { (Status::Done, status_text) } else { (Status::Idle, t("Not added")) };
-                                    let w = kit::state_pill_width(ui.painter(), st, label);
-                                    let (r, _) = ui.allocate_exact_size(vec2(w, kit::PILL_H), Sense::hover());
-                                    kit::paint_state_pill(ui.painter(), r.left_center(), st, label, &p, dark);
-                                    let note = if per_launch_note {
-                                        let n = tc_agent::mcp::tools().as_array().map_or(0, |a| a.len());
-                                        tf("{} tools, from presets started with Per launch", &[&n.to_string()])
-                                    } else if ok {
-                                        String::new()
-                                    } else {
-                                        status_text.to_string()
-                                    };
-                                    if !note.is_empty() {
-                                        text(ui, &note, FontId::proportional(style::SMALL), p.text_faint, 16.0, true);
-                                    }
-                                });
                             });
                         }
                     });
@@ -2334,12 +2404,10 @@ impl App {
         }
     }
 
-    /// Per launch | Installed | Off, and Install… or Uninstall.
-    fn hooks_controls(&mut self, ui: &mut Ui, agent: AgentKind) {
+    /// Per launch | Installed | Off, and Install… or Uninstall (rendered right-to-left in card header row).
+    fn hooks_controls(&mut self, ui: &mut Ui, agent: AgentKind, emphasize_install: bool) {
         let per_launch = matches!(agent, AgentKind::Claude | AgentKind::Codex);
         let installed = self.installed(agent);
-        // Per launch is the default (and what Uninstall leaves), but an agent without it gets no
-        // hooks then: that is Off. Nothing is saved unless a choice is made.
         let shown = match self.settings.integration(agent) {
             Integration::PerLaunch if !per_launch => Integration::Off,
             m => m,
@@ -2354,29 +2422,32 @@ impl App {
         let on = modes.iter().position(|(m, _)| *m == shown).unwrap_or(0);
         let mut action = None;
         let mut mode = None;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            if let Some(i) = kit::segmented(ui, &options, on) {
-                let m = modes[i].0;
-                if m == Integration::Installed && installed.is_none() {
-                    action = Some(Action::PlanInstall(agent));
-                } else {
-                    mode = Some(m);
-                }
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if installed.is_some() {
+            if kit::button_ex(ui, kit::Kind::Ghost, None, t("Uninstall"), true).clicked() {
+                action = Some(Action::Uninstall(agent));
             }
-            if installed.is_some() {
-                if kit::button_ex(ui, kit::Kind::Secondary, None, t("Uninstall"), true).clicked() {
-                    action = Some(Action::Uninstall(agent));
-                }
+        } else {
+            let kind = if emphasize_install {
+                kit::Kind::Primary
             } else {
-                let r = kit::button_ex(ui, kit::Kind::Secondary, None, t("Install…"), true);
-                #[cfg(debug_assertions)]
-                crate::devtest::record(format!("install:{}", agent.slug()), r.rect);
-                if r.clicked() {
-                    action = Some(Action::PlanInstall(agent));
-                }
+                kit::Kind::Secondary
+            };
+            let r = kit::button_ex(ui, kind, None, t("Install…"), true);
+            #[cfg(debug_assertions)]
+            crate::devtest::record(format!("install:{}", agent.slug()), r.rect);
+            if r.clicked() {
+                action = Some(Action::PlanInstall(agent));
             }
-        });
+        }
+        if let Some(i) = kit::segmented(ui, &options, on) {
+            let m = modes[i].0;
+            if m == Integration::Installed && installed.is_none() {
+                action = Some(Action::PlanInstall(agent));
+            } else {
+                mode = Some(m);
+            }
+        }
         if let Some(m) = mode {
             self.settings.integrations.insert(agent.slug().into(), m);
         }
@@ -2611,10 +2682,16 @@ fn health_strip(ui: &mut Ui, hooks: &Hooks, agent: AgentKind, p: &style::Palette
         _ => None,
     };
     let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
     let painter = ui.painter();
-    let fill = if hooks.hooked { style::tint(p.ok, dark) } else { p.hover };
-    painter.rect_filled(rect, CornerRadius::same(7), fill);
+    let (fill, stroke_col) = if hooks.hooked {
+        (style::tint(p.ok, dark), style::soft(p.ok, 0.28))
+    } else if hooks.off {
+        (p.hover, p.border)
+    } else {
+        (style::tint(p.warn, dark), style::soft(p.warn, 0.28))
+    };
+    painter.rect(rect, CornerRadius::same(7), fill, Stroke::new(1.0, stroke_col), StrokeKind::Inside);
     painter.text(pos2(rect.left() + 10.0 + 7.0, rect.center().y), Align2::CENTER_CENTER, icon, style::icon_fill(14.0), color);
     let mut right = rect.right() - 10.0;
     if let Some(v) = checked {

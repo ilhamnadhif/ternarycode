@@ -151,6 +151,10 @@ pub struct ChatSession {
     pub driver_gen: u64,
     pub driver: Option<DriverHandle>,
     pub driver_ready: bool,
+    /// Deferred silent driver reconnect requested mid-turn (e.g. after switching Antigravity OS
+    /// keyring account while streaming); executes right when the active turn completes, keeping
+    /// `session_id` and `items` intact.
+    pub pending_driver_reconnect: bool,
     /// True once at least one user prompt or hydrated turn exists in this session (prevents
     /// passing an unpersisted empty Claude init UUID to `--resume` when switching back early).
     pub has_turns: bool,
@@ -244,6 +248,7 @@ impl ChatSession {
             driver_gen: 0,
             driver: None,
             driver_ready: false,
+            pending_driver_reconnect: false,
             has_turns: false,
             from_terminal_agent: false,
             handoff_syncing: false,
@@ -3286,19 +3291,31 @@ impl App {
                     && target == PaneMode::Terminal
                 {
                     self.execute_handoff_to_terminal(ctx, pane);
-                } else if is_turn_done
-                    && new_turn_state == TurnState::Idle
-                    && self
-                        .chats
-                        .get(&pane)
-                        .is_some_and(|c| c.last_error.is_none() && !c.queued_prompts.is_empty())
-                {
-                    let next = self
-                        .chats
-                        .get_mut(&pane)
-                        .and_then(|c| c.queued_prompts.pop_front());
-                    if let Some(qp) = next {
-                        self.chat_send_queued_prompt(pane, qp);
+                } else {
+                    if is_turn_done
+                        && new_turn_state == TurnState::Idle
+                        && self.chats.get(&pane).is_some_and(|c| c.pending_driver_reconnect)
+                    {
+                        if let Some(chat) = self.chats.get_mut(&pane) {
+                            chat.pending_driver_reconnect = false;
+                            chat.stop_driver();
+                        }
+                        self.ensure_chat_driver(pane);
+                    }
+                    if is_turn_done
+                        && new_turn_state == TurnState::Idle
+                        && self
+                            .chats
+                            .get(&pane)
+                            .is_some_and(|c| c.last_error.is_none() && !c.queued_prompts.is_empty())
+                    {
+                        let next = self
+                            .chats
+                            .get_mut(&pane)
+                            .and_then(|c| c.queued_prompts.pop_front());
+                        if let Some(qp) = next {
+                            self.chat_send_queued_prompt(pane, qp);
+                        }
                     }
                 }
             }

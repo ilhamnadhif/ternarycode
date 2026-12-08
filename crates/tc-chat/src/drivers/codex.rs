@@ -86,6 +86,7 @@ pub async fn run(
         }
     }));
 
+    let mut init_done = false;
     let mut model_list_id: Option<i64> = None;
     let mut skills_list_id: Option<i64> = None;
     let mut thread_start_id: Option<i64> = None;
@@ -312,6 +313,7 @@ pub async fn run(
                     }
                     let result = v.get("result").unwrap_or(&Value::Null);
                     if id_num == Some(init_id) {
+                        init_done = true;
                         let _ = proc.send_json(&json!({
                             "jsonrpc": "2.0",
                             "method": "initialized",
@@ -351,6 +353,26 @@ pub async fn run(
                                 "jsonrpc": "2.0",
                                 "id": rid,
                                 "method": "thread/resume",
+                                "params": params
+                            }));
+                        } else if let Some(ref pp) = pending_prompt {
+                            let sid = next_id();
+                            thread_start_id = Some(sid);
+                            let mut params = json!({ "cwd": cwd_str });
+                            if let Some(m) = pp.model.as_deref().filter(|s| !s.is_empty() && *s != "default") {
+                                params["model"] = json!(m);
+                            }
+                            if let Some(ap) = pp
+                                .mode
+                                .as_deref()
+                                .filter(|m| matches!(*m, "on-request" | "untrusted" | "never"))
+                            {
+                                params["approvalPolicy"] = json!(ap);
+                            }
+                            let _ = proc.send_json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": sid,
+                                "method": "thread/start",
                                 "params": params
                             }));
                         }
@@ -739,7 +761,7 @@ pub async fn run(
                             && thread_attached
                         {
                             send_turn_start(&proc, next_id(), &tid, &pp, &cwd_str);
-                        } else if thread_resume_id.is_some() || thread_start_id.is_some() {
+                        } else if !init_done || thread_resume_id.is_some() || thread_start_id.is_some() {
                             pending_prompt = Some(pp);
                         } else {
                             let sid = next_id();

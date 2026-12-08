@@ -95,6 +95,27 @@ pub(super) fn paint_profile_pill(painter: &egui::Painter, left_center: egui::Pos
     }
 }
 
+/// Paints a subtle muted pill ("Saved") for an inactive Antigravity profile stored in OS keyring vault.
+pub(super) fn saved_vault_pill_width(painter: &egui::Painter) -> f32 {
+    kit::pill_width(painter, Some(icons::LOCK_SIMPLE), t("Saved"))
+}
+
+pub(super) fn paint_saved_vault_pill(
+    painter: &egui::Painter,
+    left_center: egui::Pos2,
+    p: &style::Palette,
+    dark: bool,
+) -> Rect {
+    kit::paint_pill(
+        painter,
+        left_center,
+        Some(icons::LOCK_SIMPLE),
+        t("Saved"),
+        p.text_muted,
+        style::tint(p.text_muted, dark),
+    )
+}
+
 /// A plan as a small accent badge ("MAX", "PRO"), `h` high; returns its rectangle.
 pub(super) fn paint_plan_badge(painter: &egui::Painter, left_center: egui::Pos2, plan: &str, h: f32, p: &style::Palette) -> Rect {
     let g = painter.layout_no_wrap(plan.to_uppercase(), style::mono(style::DATA), p.accent_text);
@@ -290,6 +311,9 @@ enum RowAction {
     Clear,
     Test,
     SignIn,
+    AgySwitch,
+    AgySave,
+    AgyRestartChats,
     Edit,
     Delete,
 }
@@ -338,7 +362,19 @@ impl App {
         let (running, limited, _errors, _) = self.telemetry_summary();
         let (total_5h, total_weekly) = self.deduped_window_totals();
         let enabled = profiles.iter().filter(|pr| pr.enabled).count();
-        let healthy = profiles.iter().filter(|pr| pr.enabled && self.profiles_rt.get(&pr.id).is_none_or(|r| r.is_ready(pr, now))).count();
+        let healthy = profiles
+            .iter()
+            .filter(|pr| {
+                if !pr.enabled {
+                    return false;
+                }
+                let rt = self.profiles_rt.get(&pr.id);
+                let auth = rt
+                    .map(|r| self.effective_profile_auth(pr, r))
+                    .unwrap_or_else(|| self.effective_profile_auth(pr, &Default::default()));
+                auth != AuthStatus::NotSignedIn && rt.is_none_or(|r| r.is_ready(pr, now))
+            })
+            .count();
         let cells = [
             (t("Agents running"), running.to_string(), p.text),
             (t("Healthy accounts"), format!("{healthy} / {enabled}"), if healthy > 0 { p.ok } else { p.text }),
@@ -437,6 +473,9 @@ impl App {
             ui.data_mut(|d| d.remove::<usize>(drag_id));
         }
         let can_drag = profiles.len() > 1 && search.trim().is_empty();
+        let agy_count = profiles.iter().filter(|pr| pr.agent == AgentKind::Antigravity).count();
+        let open_agy_chats = self.open_agy_chat_count();
+        let agy_busy = self.agy_vault_busy;
         let mut row_rects: Vec<Rect> = Vec::with_capacity(profiles.len());
 
         gap(ui);
@@ -445,17 +484,27 @@ impl App {
             for &idx in &shown {
                 let prof = &profiles[idx];
                 let rt = self.profiles_rt.get(&prof.id).cloned().unwrap_or_default();
-                let auth = rt.auth_status(prof);
+                let auth = self.effective_profile_auth(prof, &rt);
+                let is_agy = prof.agent == AgentKind::Antigravity;
+                let is_active_agy = is_agy && self.is_agy_profile_active(&prof.id);
+                let is_saved_agy = is_agy && self.is_agy_profile_saved(&prof.id);
+                let is_inactive_saved_agy = is_agy && !is_active_agy && is_saved_agy;
                 let is_dragged = dragging == Some(idx);
                 let dir = crate::paths::contract_tilde(&profiles::resolved_config_dir(prof, &home, data));
                 let meters = profile_meters(prof, &rt, now_unix, now, true);
                 c.divider();
-                let fill = if is_dragged { p.accent_tint } else { Color32::TRANSPARENT };
+                let fill = if is_dragged {
+                    p.accent_tint
+                } else if is_active_agy && agy_count > 1 {
+                    style::soft(p.ok, if dark { 0.06 } else { 0.045 })
+                } else {
+                    Color32::TRANSPARENT
+                };
                 let resp = egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(16, 12)).show(c.ui, |ui| {
                     let w = ui.available_width();
                     ui.set_width(w);
                     ui.spacing_mut().item_spacing.y = 10.0;
-                    // Row 1: grip, rank, avatar, id, hint, plan, state … sign-in, enabled, ⋯
+                    // Row 1: grip, rank, avatar, id, hint, plan, state … switch/sign-in, enabled, ⋯
                     let (r1, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
                     let cy = r1.center().y;
                     let handle = Rect::from_min_size(r1.min, vec2(14.0 + 10.0 + 22.0, 24.0));
@@ -493,23 +542,58 @@ impl App {
                     }
                     swr.on_hover_text(t("In the failover order"));
                     right = sw.left() - 10.0;
-                    if auth == AuthStatus::NotSignedIn {
+                    if is_inactive_saved_agy {
+                        let bw = kit::button_width(ui, Some(icons::USER_SWITCH), t("Switch"), None, true);
+                        let br = Rect::from_min_size(pos2(right - bw, cy - 11.0), vec2(bw, 22.0));
+                        let b = ui
+                            .scope_builder(egui::UiBuilder::new().max_rect(br), |ui| {
+                                ui.add_enabled_ui(!agy_busy, |ui| {
+                                    kit::button_ex(ui, kit::Kind::Secondary, Some(icons::USER_SWITCH), t("Switch"), true)
+                                })
+                                .inner
+                            })
+                            .inner;
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record(format!("agy-switch:{}", prof.id), b.rect);
+                        if b.on_hover_text(tf("Switch live Antigravity OS keyring login to {}", &[&prof.id])).clicked() {
+                            row_action = Some((prof.id.clone(), RowAction::AgySwitch));
+                        }
+                        right = br.left() - 10.0;
+                    } else if auth == AuthStatus::NotSignedIn {
                         let bw = kit::button_width(ui, Some(icons::KEY), t("Sign in"), None, true);
                         let br = Rect::from_min_size(pos2(right - bw, cy - 11.0), vec2(bw, 22.0));
                         let b = ui
                             .scope_builder(egui::UiBuilder::new().max_rect(br), |ui| {
-                                kit::button_ex(ui, kit::Kind::Ghost, Some(icons::KEY), t("Sign in"), true)
+                                ui.add_enabled_ui(!(is_agy && agy_busy), |ui| {
+                                    kit::button_ex(ui, kit::Kind::Ghost, Some(icons::KEY), t("Sign in"), true)
+                                })
+                                .inner
                             })
                             .inner;
-                        if b.on_hover_text(tf("Sign in to {}", &[&prof.id])).clicked() {
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record(format!("profile-signin:{}", prof.id), b.rect);
+                        let tip = if is_agy && agy_count > 1 {
+                            tf("Back up active Antigravity account to vault and sign in to {}", &[&prof.id])
+                        } else {
+                            tf("Sign in to {}", &[&prof.id])
+                        };
+                        if b.on_hover_text(tip).clicked() {
                             row_action = Some((prof.id.clone(), RowAction::SignIn));
                         }
                         right = br.left() - 10.0;
                     } else {
-                        let (auth_text, auth_c) = match auth {
-                            AuthStatus::SignedIn => (t("Signed in"), p.ok),
-                            AuthStatus::ApiKey => (t("API key"), p.text_muted),
-                            AuthStatus::NotSignedIn | AuthStatus::Unknown => ("", p.text_faint),
+                        let (auth_text, auth_c) = if is_active_agy && agy_count > 1 {
+                            if agy_busy {
+                                (t("Switching…"), p.info)
+                            } else {
+                                (t("Active"), p.ok)
+                            }
+                        } else {
+                            match auth {
+                                AuthStatus::SignedIn => (t("Signed in"), p.ok),
+                                AuthStatus::ApiKey => (t("API key"), p.text_muted),
+                                AuthStatus::NotSignedIn | AuthStatus::Unknown => ("", p.text_faint),
+                            }
                         };
                         if !auth_text.is_empty() {
                             let g = galley(ui, auth_text, FontId::proportional(style::SMALL), auth_c, None, 16.0);
@@ -527,16 +611,25 @@ impl App {
                     let idg = galley(ui, &prof.id, style::mono_semibold(style::DATA), id_c, None, 14.0);
                     let id_rect = Rect::from_min_size(pos2(x, cy - 7.0), idg.size());
                     lp.galley(id_rect.min, idg, id_c);
-                    ui.interact(id_rect.intersect(left_clip), egui::Id::new(("profile-id", &prof.id)), Sense::hover()).on_hover_text(tf("Sign-in folder: {}", &[&dir]));
+                    let id_tip = if is_active_agy {
+                        t("Active in OS keyring (gemini / antigravity)").to_string()
+                    } else if is_inactive_saved_agy {
+                        t("Saved in OS keyring vault (click Switch to activate)").to_string()
+                    } else if is_agy {
+                        t("Not signed in yet (click Sign in to add this account)").to_string()
+                    } else {
+                        tf("Sign-in folder: {}", &[&dir])
+                    };
+                    ui.interact(id_rect.intersect(left_clip), egui::Id::new(("profile-id", &prof.id)), Sense::hover()).on_hover_text(id_tip);
                     x = id_rect.right() + 10.0;
-                    let pill_w = profile_pill_width(ui.painter(), eff_state, prof.enabled, auth, exhausted, &p);
-                    let plan = rt.effective_plan().map(str::to_string);
+                    let pill_w = if is_inactive_saved_agy {
+                        saved_vault_pill_width(ui.painter())
+                    } else {
+                        profile_pill_width(ui.painter(), eff_state, prof.enabled, auth, exhausted, &p)
+                    };
+                    let plan = self.profile_display_plan(prof, &rt);
                     let plan_w = plan.as_ref().map_or(0.0, |s| ui.painter().layout_no_wrap(s.to_uppercase(), style::mono(style::DATA), p.accent_text).size().x + 12.0 + 10.0);
-                    let hint = prof
-                        .account_hint
-                        .clone()
-                        .or_else(|| rt.usage.account_email.clone())
-                        .unwrap_or_else(|| prof.name.clone());
+                    let hint = self.profile_display_identity(prof, &rt).unwrap_or_default();
                     let hint_room = right - x - plan_w - pill_w - 10.0;
                     if hint_room > 24.0 && !hint.is_empty() {
                         let mut job = egui::text::LayoutJob::simple_singleline(hint, FontId::proportional(style::SMALL), p.text_faint);
@@ -553,22 +646,60 @@ impl App {
                         x = b.right() + 10.0;
                     }
                     if x + pill_w <= right {
-                        paint_profile_pill(&lp, pos2(x, cy), eff_state, prof.enabled, auth, exhausted, &p, dark);
+                        if is_inactive_saved_agy {
+                            paint_saved_vault_pill(&lp, pos2(x, cy), &p, dark);
+                        } else {
+                            paint_profile_pill(&lp, pos2(x, cy), eff_state, prof.enabled, auth, exhausted, &p, dark);
+                        }
                     }
                     // The ⋯ menu.
-                    egui::Popup::menu(&more_resp).align(egui::RectAlign::BOTTOM_END).width(220.0).show(|ui| {
+                    egui::Popup::menu(&more_resp).align(egui::RectAlign::BOTTOM_END).width(240.0).show(|ui| {
                         kit::menu_body(ui);
-                        ui.set_min_width(200.0);
+                        ui.set_min_width(220.0);
+                        if is_inactive_saved_agy
+                            && ui
+                                .add_enabled_ui(!agy_busy, |ui| {
+                                    kit::menu_item(ui, Some(icons::USER_SWITCH), t("Switch to this account"), None, false)
+                                })
+                                .inner
+                                .clicked()
+                        {
+                            row_action = Some((prof.id.clone(), RowAction::AgySwitch));
+                        }
+                        if is_active_agy
+                            && ui
+                                .add_enabled_ui(!agy_busy, |ui| {
+                                    kit::menu_item(ui, Some(icons::FLOPPY_DISK), t("Save snapshot to keyring"), None, false)
+                                })
+                                .inner
+                                .clicked()
+                        {
+                            row_action = Some((prof.id.clone(), RowAction::AgySave));
+                        }
+                        if is_active_agy
+                            && open_agy_chats > 0
+                            && kit::menu_item(ui, Some(icons::ARROWS_CLOCKWISE), t("Reconnect open Antigravity chats"), None, false).clicked()
+                        {
+                            row_action = Some((prof.id.clone(), RowAction::AgyRestartChats));
+                        }
                         if matches!(rt.state, ProfileState::RateLimited | ProfileState::Cooldown)
                             && kit::menu_item(ui, Some(icons::ARROW_COUNTER_CLOCKWISE), t("Clear cooldown"), None, false).clicked()
                         {
                             row_action = Some((prof.id.clone(), RowAction::Clear));
                         }
-                        if kit::menu_item(ui, Some(icons::PLUGS_CONNECTED), t("Test connection"), None, false).clicked() {
+                        if (!is_agy || is_active_agy)
+                            && kit::menu_item(ui, Some(icons::PLUGS_CONNECTED), t("Test connection"), None, false).clicked()
+                        {
                             row_action = Some((prof.id.clone(), RowAction::Test));
                         }
                         let sign = if auth == AuthStatus::SignedIn { t("Sign in again") } else { t("Sign in") };
-                        if kit::menu_item(ui, Some(icons::KEY), sign, None, false).clicked() {
+                        if ui
+                            .add_enabled_ui(!(is_agy && agy_busy), |ui| {
+                                kit::menu_item(ui, Some(icons::KEY), sign, None, false)
+                            })
+                            .inner
+                            .clicked()
+                        {
                             row_action = Some((prof.id.clone(), RowAction::SignIn));
                         }
                         if kit::menu_item(ui, Some(icons::PENCIL_SIMPLE), t("Edit…"), None, false).clicked() {
@@ -632,7 +763,9 @@ impl App {
                         }
                     } else if meters.is_empty() {
                         let (r2, _) = ui.allocate_exact_size(vec2(w, 14.0), Sense::hover());
-                        let msg = if auth == AuthStatus::NotSignedIn {
+                        let msg = if is_inactive_saved_agy {
+                            t("Saved in OS keyring — switch once to sync usage")
+                        } else if auth == AuthStatus::NotSignedIn {
                             t("Sign in to use this account")
                         } else {
                             t("No usage reported yet")
@@ -667,7 +800,12 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.add_space(indent);
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            text(ui, &tf("Delete {}? Its sign-in folder stays on this computer.", &[&prof.id]), FontId::proportional(style::SMALL), p.text, 16.0, false);
+                            let del_msg = if is_agy {
+                                tf("Delete {}? Its saved OS keyring vault entry will be removed.", &[&prof.id])
+                            } else {
+                                tf("Delete {}? Its sign-in folder stays on this computer.", &[&prof.id])
+                            };
+                            text(ui, &del_msg, FontId::proportional(style::SMALL), p.text, 16.0, false);
                             if kit::button_ex(ui, kit::Kind::Ghost, None, t("Cancel"), true).clicked() {
                                 confirm = None;
                             }
@@ -754,6 +892,9 @@ impl App {
                 RowAction::Clear => self.actions.push(Action::ClearProfileCooldown(id)),
                 RowAction::Test => self.actions.push(Action::TestProfile(id)),
                 RowAction::SignIn => self.actions.push(Action::LoginProfile(id)),
+                RowAction::AgySwitch => self.actions.push(Action::AgySwitchAccount(id)),
+                RowAction::AgySave => self.actions.push(Action::AgySaveAccount(id)),
+                RowAction::AgyRestartChats => self.actions.push(Action::AgyRestartChats),
                 RowAction::Edit => {
                     if let Some(prof) = profiles.iter().find(|x| x.id == id) {
                         self.profile_draft = Some(ProfileDraft::from_profile(prof));
@@ -802,8 +943,16 @@ impl App {
         if self.settings.profiles.len() <= 1 {
             return;
         }
+        let was_agy = self
+            .settings
+            .profiles
+            .iter()
+            .any(|x| x.id == id && x.agent == AgentKind::Antigravity);
         self.settings.profiles.retain(|x| x.id != id);
         self.profiles_rt.remove(id);
+        if was_agy {
+            self.agy_delete_vault_entry(id.to_string());
+        }
         for pane in self.panes.values_mut() {
             if pane.active_profile.as_deref() == Some(id) {
                 pane.active_profile = None;
@@ -845,10 +994,8 @@ impl App {
         let sanitized_id = profiles::sanitize_id(draft.id.trim());
         let id_empty = draft.id.trim().is_empty();
         let id_dup = !id_empty && existing.iter().any(|x| x.id == sanitized_id && draft.editing_id.as_deref() != Some(x.id.as_str()));
-        let agy_exists = existing.iter().any(|x| x.agent == AgentKind::Antigravity && draft.editing_id.as_deref() != Some(x.id.as_str()));
-        let agy_dup = draft.agent == AgentKind::Antigravity && agy_exists;
-        let single_account = !profiles::supports_multi_profile(draft.agent);
-        if single_account {
+        let single_folder = !profiles::supports_multi_profile(draft.agent);
+        if single_folder {
             draft.use_default_auth = true;
             draft.config_dir.clear();
         }
@@ -861,7 +1008,7 @@ impl App {
         } else {
             t("Sign in and track usage separately for this agent.")
         };
-        let ok = !id_empty && !id_dup && !agy_dup;
+        let ok = !id_empty && !id_dup;
         let body_h = (ctx.content_rect().height() - 190.0).clamp(260.0, 560.0);
 
         let modal = egui::Modal::new(egui::Id::new("profile-editor-modal"))
@@ -875,9 +1022,8 @@ impl App {
                 super::dialogs::body(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("profile-editor-scroll")
-                        .min_scrolled_height(body_h)
                         .max_height(body_h)
-                        .auto_shrink([false, false])
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
                             card(ui, "", |c| {
                                 let agent_picker = |ui: &mut Ui, draft: &mut ProfileDraft| {
@@ -901,7 +1047,12 @@ impl App {
                                                 if draft.name == old_name || draft.name.trim().is_empty() {
                                                     draft.name = nname;
                                                 }
-                                                draft.use_default_auth = !profiles::supports_multi_profile(new_agent);
+                                                let has_default = existing
+                                                    .iter()
+                                                    .any(|p| p.agent == new_agent && p.use_default_auth);
+                                                draft.use_default_auth =
+                                                    !profiles::supports_multi_profile(new_agent) || !has_default;
+                                                draft.config_dir.clear();
                                             }
                                             draft.agent = new_agent;
                                             if !profiles::supports_multi_profile(new_agent) {
@@ -911,15 +1062,16 @@ impl App {
                                         }
                                     }
                                 };
-                                if agy_dup {
-                                    c.row_note(t("Agent"), t("Antigravity CLI supports 1 account only (Google policy)."), p.err, |ui| {
-                                        agent_picker(ui, &mut draft);
-                                    });
+                                let agent_note = if draft.agent == AgentKind::Antigravity {
+                                    t("1 active login in OS keyring; extra accounts stay in keyring vault until switched.")
+                                } else if draft.use_default_auth {
+                                    t("Uses your default CLI sign-in folder automatically.")
                                 } else {
-                                    c.row(t("Agent"), t("Which agent signs in with this account."), |ui| {
-                                        agent_picker(ui, &mut draft);
-                                    });
-                                }
+                                    t("Uses an isolated profile folder automatically so accounts stay separate.")
+                                };
+                                c.row(t("Agent"), agent_note, |ui| {
+                                    agent_picker(ui, &mut draft);
+                                });
                                 if id_dup {
                                     c.row_note(t("Account id"), t("Another account has this id."), p.err, |ui| {
                                         mono_field(ui, egui::Id::new("prof-id"), &mut draft.id, "claude2", 140.0, false);
@@ -932,23 +1084,6 @@ impl App {
                                 c.row(t("Name"), "", |ui| {
                                     kit::field(ui, egui::Id::new("prof-name"), &mut draft.name, None, "Claude 2", 200.0, false);
                                 });
-                                c.row(t("Email or note"), t("Optional, to tell accounts apart."), |ui| {
-                                    kit::field(ui, egui::Id::new("prof-hint"), &mut draft.account_hint, None, "work@acme.dev", 220.0, false);
-                                });
-                                c.row(t("Token limits"), t("Claude and Codex report their own limits. Set caps only for other plans: 500k, 2M."), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    text(ui, "5h", style::mono(style::DATA), p.text_faint, 14.0, false);
-                                    mono_field(ui, egui::Id::new("prof-lim-5h"), &mut draft.limit_5h_text, "500k", 76.0, false);
-                                    ui.add_space(4.0);
-                                    text(ui, "Wk", style::mono(style::DATA), p.text_faint, 14.0, false);
-                                    mono_field(ui, egui::Id::new("prof-lim-wk"), &mut draft.limit_weekly_text, "5M", 76.0, false);
-                                });
-                                if !single_account && !draft.use_default_auth {
-                                    let hint = crate::paths::contract_tilde(&crate::paths::data_dir().join("profiles").join(&sanitized_id));
-                                    c.row(t("Sign-in folder"), t("Where this account keeps its sign-in."), |ui| {
-                                        kit::field(ui, egui::Id::new("prof-dir"), &mut draft.config_dir, Some(icons::FOLDER), &hint, 236.0, false);
-                                    });
-                                }
                                 c.row(t("API key"), t("Optional: used instead of signing in."), |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     key_field(ui, egui::Id::new("prof-key"), &mut draft.api_key, draft.reveal_key, 200.0);
@@ -999,10 +1134,14 @@ impl App {
             {
                 let order = slot.fallback_order;
                 let updated = draft.into_profile(order);
+                let is_agy = updated.agent == AgentKind::Antigravity;
                 let new_id = updated.id.clone();
                 *slot = updated;
                 if old_id != new_id {
                     self.rename_profile_refs(&old_id, &new_id);
+                    if is_agy {
+                        self.agy_rename_vault_entry(old_id, new_id);
+                    }
                 }
             } else {
                 let new_prof = draft.into_profile(next_order);
@@ -1159,38 +1298,45 @@ fn key_field(ui: &mut Ui, id: egui::Id, key: &mut String, reveal: bool, width: f
 }
 
 impl App {
-    /// Compact interactive Active Profile Switcher + 1-Click Switch Account button rendered inside
-    /// a pane's header bar (right-to-left layout).
+    /// Compact interactive Active Profile Switcher pill rendered inside a pane's header bar
+    /// (right-to-left layout).
     pub fn pane_profile_switcher(&mut self, ui: &mut Ui, pane_id: PaneId) {
         let p = style::pal(ui);
         let now = Instant::now();
         let now_unix = profiles::now_unix_secs();
         let profiles = self.effective_profiles();
-        let Some((active_id, agent, has_live_agent)) = self.panes.get(&pane_id).and_then(|pane| {
+        let Some((active_id, agent)) = self.panes.get(&pane_id).and_then(|pane| {
             let agent = pane.tracker.agent.or(pane.last_agent)?;
             if !profiles::supports_profile(agent) {
                 return None;
             }
             let id = self.resolved_pane_profile_id(pane, agent, &profiles);
-            let live = pane.is_live()
-                && pane.tracker.agent.is_some()
-                && (pane.mode == tc_core::model::PaneMode::Chat
-                    || !matches!(pane.tracker.fg, tc_core::status::Foreground::Shell | tc_core::status::Foreground::Gone));
-            Some((id, Some(agent), live))
+            Some((id, Some(agent)))
         }) else {
             return;
         };
-        let label = active_id.as_deref().unwrap_or("default");
+        let chip_label = active_id.as_deref().unwrap_or("default");
         let rt = active_id.as_deref().and_then(|id| self.profiles_rt.get(id));
         let prof_cfg = active_id.as_deref().and_then(|id| profiles.iter().find(|x| x.id == id));
+        let mut badge_tint: Option<Color32> = None;
         let dot = if let Some((r, c)) = rt.zip(prof_cfg) {
             let eff = r.effective_state(now);
             if eff == ProfileState::RateLimited || r.is_quota_exhausted(c, now_unix) {
+                badge_tint = Some(p.rate_limited);
                 p.rate_limited
-            } else if r.auth_status(c) == AuthStatus::NotSignedIn {
+            } else if self.effective_profile_auth(c, r) == AuthStatus::NotSignedIn {
+                badge_tint = Some(p.warn);
                 p.warn
             } else if let Some(used) = r.quota_5h_used_pct(c) {
-                if used >= 90.0 { p.rate_limited } else if used >= 70.0 { p.warn } else { profile_state_color(eff, &p) }
+                if used >= 90.0 {
+                    badge_tint = Some(p.rate_limited);
+                    p.rate_limited
+                } else if used >= 70.0 {
+                    badge_tint = Some(p.warn);
+                    p.warn
+                } else {
+                    profile_state_color(eff, &p)
+                }
             } else {
                 profile_state_color(eff, &p)
             }
@@ -1198,88 +1344,143 @@ impl App {
             p.idle
         };
         let detail = rt.zip(prof_cfg).and_then(|(r, c)| {
-            if r.auth_status(c) == AuthStatus::NotSignedIn {
-                Some(format!("· {}", t("Not signed in")))
+            if self.effective_profile_auth(c, r) == AuthStatus::NotSignedIn {
+                Some(t("Not signed in").to_string())
             } else if let Some(secs) = r.reset_remaining_secs(now) {
                 Some(profiles::format_countdown(secs))
             } else if let Some(used) = r.quota_5h_used_pct(c) {
-                Some(format!("· {used:.0}%"))
+                Some(format!("{used:.0}%"))
             } else if r.usage.window_5h.tokens.total() > 0 {
-                Some(format!("· {}", profiles::format_tokens(r.usage.window_5h.tokens.total())))
+                Some(profiles::format_tokens(r.usage.window_5h.tokens.total()))
             } else {
                 None
             }
         });
-        let resp = kit::profile_chip(ui, label, detail.as_deref(), dot, false);
+        let resp = kit::profile_chip(ui, chip_label, detail.as_deref(), dot, badge_tint, false);
+        let tip = if let Some((r, c)) = rt.zip(prof_cfg) {
+            let mut parts = vec![chip_label.to_string()];
+            if let Some(ident) = self.profile_display_identity(c, r) {
+                parts.push(ident);
+            }
+            let sum = compact_window_summary(c, Some(r), now_unix, now);
+            if !sum.is_empty() {
+                parts.push(sum);
+            }
+            parts.join(" · ")
+        } else {
+            chip_label.to_string()
+        };
+        let resp = resp.on_hover_text(tip);
         #[cfg(debug_assertions)]
         crate::devtest::record(format!("pane-profile:{pane_id}"), resp.rect);
 
-        // One-click Switch Account button right beside the active profile chip when another
-        // pre-registered account is ready (no logout / re-login required).
-        // Shown only while the account runs out and the user has not dismissed failover for this pane.
-        let dismissed = self.panes.get(&pane_id).is_some_and(|x| x.rate_limit_dismissed);
-        let urgent = !dismissed
-            && rt.zip(prof_cfg).is_some_and(|(r, c)| {
-                r.state == ProfileState::RateLimited || r.quota_5h_used_pct(c).is_some_and(|u| u >= 85.0)
-            });
-        if has_live_agent
-            && urgent
-            && let Some(next_prof) = self.next_switch_profile(pane_id)
-        {
-            let next_rt = self.profiles_rt.get(&next_prof.id);
-            let next_sum = compact_window_summary(&next_prof, next_rt, now_unix, now);
-            let tip = tf("Switch immediately to {} ({}) and resume session without logout", &[&next_prof.id, &next_sum]);
-            let sw = kit::button_ex(
-                ui,
-                if urgent { kit::Kind::Primary } else { kit::Kind::Ghost },
-                Some(icons::ARROWS_CLOCKWISE),
-                &next_prof.id,
-                true,
-            )
-            .on_hover_text(tip);
-            #[cfg(debug_assertions)]
-            crate::devtest::record(format!("pane-switch:{pane_id}"), sw.rect);
-            if sw.clicked() {
-                self.actions.push(Action::ResumeWithProfile {
-                    pane: pane_id,
-                    profile_id: next_prof.id.clone(),
-                });
-            }
-        }
+        let agy_busy = self.agy_vault_busy;
+        let agy_open_chats = self.open_agy_chat_count();
+        let agy_count = profiles.iter().filter(|pr| pr.agent == AgentKind::Antigravity).count();
 
         egui::Popup::menu(&resp).align(egui::RectAlign::BOTTOM_END).show(|ui| {
             kit::menu_body(ui);
-            ui.set_min_width(300.0);
-            kit::menu_header(ui, t("Switch Account Profile"));
-            let mut ordered: Vec<&AgentProfile> = profiles.iter().filter(|p| p.enabled).collect();
-            ordered.sort_by_key(|p| (agent.is_some_and(|a| p.agent != a), p.fallback_order, p.id.as_str()));
-            for prof in ordered {
-                let prt = self.profiles_rt.get(&prof.id);
-                let state = prt.map(|r| r.state).unwrap_or(ProfileState::Idle);
-                let auth = prt.map(|r| r.auth_status(prof)).unwrap_or(AuthStatus::Unknown);
-                let right = if auth == AuthStatus::NotSignedIn {
-                    t("Not signed in").to_string()
-                } else {
-                    compact_window_summary(prof, prt, now_unix, now)
-                };
-                let is_cur = active_id.as_deref() == Some(prof.id.as_str());
-                let mut row_label = prof.id.clone();
-                if let Some(hint) = &prof.account_hint {
-                    row_label.push_str(&format!(" · {hint}"));
-                } else if agent.is_some_and(|a| a != prof.agent) {
-                    row_label.push_str(&format!(" ({})", prof.agent.label()));
+            ui.set_min_width(340.0);
+            const BASE_ORDER: [AgentKind; 4] = [
+                AgentKind::Claude,
+                AgentKind::Antigravity,
+                AgentKind::Codex,
+                AgentKind::OpenCode,
+            ];
+            let mut group_order: Vec<AgentKind> = Vec::with_capacity(4);
+            if let Some(a) = agent {
+                group_order.push(a);
+            }
+            for a in BASE_ORDER {
+                if !group_order.contains(&a) {
+                    group_order.push(a);
                 }
-                let warn_row = state == ProfileState::RateLimited || auth == AuthStatus::NotSignedIn;
-                if kit::menu_item(ui, is_cur.then_some(icons::CHECK), &row_label, Some(&right), warn_row).clicked() {
-                    if is_cur {
-                        ui.close();
-                    } else if auth == AuthStatus::NotSignedIn {
-                        self.actions.push(Action::LoginProfile(prof.id.clone()));
-                        ui.close();
+            }
+            let mut first_group = true;
+            for group_agent in group_order {
+                let mut group_items: Vec<&AgentProfile> = profiles
+                    .iter()
+                    .filter(|p| {
+                        p.enabled
+                            && p.agent == group_agent
+                            && (p.agent != AgentKind::Antigravity
+                                || agent == Some(AgentKind::Antigravity)
+                                || self.is_agy_profile_active(&p.id))
+                    })
+                    .collect();
+                if group_items.is_empty() {
+                    continue;
+                }
+                if group_agent == AgentKind::Antigravity {
+                    group_items.sort_by_key(|p| {
+                        (!self.is_agy_profile_active(&p.id), p.fallback_order, p.id.as_str())
+                    });
+                } else {
+                    group_items.sort_by_key(|p| (p.fallback_order, p.id.as_str()));
+                }
+                if !first_group {
+                    kit::menu_sep(ui);
+                }
+                first_group = false;
+                kit::menu_header(ui, group_agent.label());
+                for prof in group_items {
+                    let prt = self.profiles_rt.get(&prof.id);
+                    let state = prt.map(|r| r.state).unwrap_or(ProfileState::Idle);
+                    let auth = prt
+                        .map(|r| self.effective_profile_auth(prof, r))
+                        .unwrap_or_else(|| self.effective_profile_auth(prof, &Default::default()));
+                    let is_agy = prof.agent == AgentKind::Antigravity;
+                    let is_inactive_agy = is_agy && !self.is_agy_profile_active(&prof.id);
+                    let is_cur = active_id.as_deref() == Some(prof.id.as_str());
+                    let right = if auth == AuthStatus::NotSignedIn {
+                        t("Not signed in").to_string()
+                    } else if is_inactive_agy {
+                        t("Switch").to_string()
                     } else {
-                        self.actions.push(Action::SetPaneProfile(pane_id, prof.id.clone()));
-                        ui.close();
+                        compact_window_summary(prof, prt, now_unix, now)
+                    };
+                    let mut row_label = prof.id.clone();
+                    let default_rt = profiles::ProfileRuntime::default();
+                    let rt_ref = prt.unwrap_or(&default_rt);
+                    if let Some(ident) = self.profile_display_identity(prof, rt_ref) {
+                        row_label.push_str(&format!(" · {ident}"));
                     }
+                    let warn_row = state == ProfileState::RateLimited || auth == AuthStatus::NotSignedIn;
+                    let row_icon = if is_cur {
+                        Some(icons::CHECK)
+                    } else if is_inactive_agy && auth != AuthStatus::NotSignedIn {
+                        Some(icons::USER_SWITCH)
+                    } else {
+                        None
+                    };
+                    let item_r = ui
+                        .add_enabled_ui(!(is_agy && agy_busy), |ui| {
+                            kit::menu_item(ui, row_icon, &row_label, Some(&right), warn_row)
+                        })
+                        .inner;
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record(format!("pane-prof-opt:{}", prof.id), item_r.rect);
+                    if item_r.clicked() {
+                        if is_cur {
+                            ui.close();
+                        } else if auth == AuthStatus::NotSignedIn {
+                            self.actions.push(Action::LoginProfile(prof.id.clone()));
+                            ui.close();
+                        } else if is_inactive_agy {
+                            self.actions.push(Action::AgySwitchAccount(prof.id.clone()));
+                            ui.close();
+                        } else {
+                            self.actions.push(Action::SetPaneProfile(pane_id, prof.id.clone()));
+                            ui.close();
+                        }
+                    }
+                }
+            }
+            if agent == Some(AgentKind::Antigravity) && agy_count > 1 && agy_open_chats > 0 {
+                kit::menu_sep(ui);
+                if kit::menu_item(ui, Some(icons::ARROWS_CLOCKWISE), t("Reconnect open Antigravity chats"), None, false).clicked() {
+                    self.actions.push(Action::AgyRestartChats);
+                    ui.close();
                 }
             }
             kit::menu_sep(ui);
@@ -1333,6 +1534,8 @@ impl App {
             .filter(|pr| {
                 pr.enabled
                     && pr.id != banner.from_profile
+                    && !(pr.agent == AgentKind::Antigravity && banner.agent == AgentKind::Antigravity)
+                    && (pr.agent != AgentKind::Antigravity || self.is_agy_profile_active(&pr.id))
                     && (cross || pr.agent == banner.agent)
                     && self.profiles_rt.get(&pr.id).is_none_or(|rt| rt.is_ready(pr, now))
             })
