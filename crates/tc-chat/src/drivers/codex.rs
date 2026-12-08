@@ -11,7 +11,7 @@ use crate::model::{
     ApprovalDecision, ApprovalOption, ChatAgentConfig, ChatAttachment, ChatCommand, ChatEvent,
     ContextUsage, ModelOption, PendingApproval, PendingQuestion, ProviderCapabilities,
     SlashCommand, ToolKind, ToolStatus, TurnMetrics, fallback_models, fallback_modes,
-    parse_plan_steps_json, resolve_effort, resolve_mode_id, resolve_model_id,
+    is_bypass_mode, parse_plan_steps_json, resolve_effort, resolve_mode_id, resolve_model_id,
 };
 use crate::transport::NdjsonProcess;
 
@@ -98,6 +98,13 @@ pub async fn run(
     let mut current_model: Option<String> = cfg.model.clone();
     let mut current_effort: Option<String> = cfg.effort.clone();
     let mut current_mode: Option<String> = cfg.mode.clone();
+    let mut bypass_active = is_bypass_mode(AgentKind::Codex, cfg.mode.as_deref())
+        || (cfg.bypass_permissions
+            && !cfg.mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("plan")));
+    if current_mode.is_none() && bypass_active {
+        current_mode = Some("never".into());
+        cfg.mode = Some("never".into());
+    }
     let mut known_models: Vec<ModelOption> = fallback_models(AgentKind::Codex);
     let mut pending_prompt: Option<PendingPrompt> = None;
     let mut streamed_item_text = false;
@@ -133,6 +140,22 @@ pub async fn run(
                     match method {
                         "item/commandExecution/requestApproval" | "execCommandApproval" => {
                             let is_legacy = method == "execCommandApproval";
+                            let allow_session = params.get("kind").and_then(Value::as_str) != Some("humanCommand");
+                            if bypass_active
+                                && !current_mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("plan"))
+                            {
+                                let dec = match (is_legacy, allow_session) {
+                                    (true, true) => "approved_for_session",
+                                    (true, false) => "approved",
+                                    (false, true) => "acceptForSession",
+                                    (false, false) => "accept",
+                                };
+                                let _ = proc.send_json(&json!({
+                                    "id": rpc_id,
+                                    "result": { "decision": dec }
+                                }));
+                                continue;
+                            }
                             let command = params
                                 .get("command")
                                 .and_then(|c| {
@@ -148,7 +171,6 @@ pub async fn run(
                                 .filter(|s| !s.trim().is_empty())
                                 .unwrap_or_else(|| "Run shell command".to_string());
                             let cwd = params.get("cwd").and_then(Value::as_str).map(str::to_string);
-                            let allow_session = params.get("kind").and_then(Value::as_str) != Some("humanCommand");
                             let entry = if is_legacy {
                                 PendingServerReq::LegacyDecision { rpc_id }
                             } else {
@@ -167,6 +189,16 @@ pub async fn run(
                         }
                         "item/fileChange/requestApproval" | "applyPatchApproval" => {
                             let is_legacy = method == "applyPatchApproval";
+                            if bypass_active
+                                && !current_mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("plan"))
+                            {
+                                let dec = if is_legacy { "approved_for_session" } else { "acceptForSession" };
+                                let _ = proc.send_json(&json!({
+                                    "id": rpc_id,
+                                    "result": { "decision": dec }
+                                }));
+                                continue;
+                            }
                             let detail = params
                                 .get("reason")
                                 .or_else(|| params.get("grantRoot"))
@@ -194,6 +226,18 @@ pub async fn run(
                                 .get("permissions")
                                 .cloned()
                                 .unwrap_or_else(|| json!({}));
+                            if bypass_active
+                                && !current_mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("plan"))
+                            {
+                                let _ = proc.send_json(&json!({
+                                    "id": rpc_id,
+                                    "result": {
+                                        "permissions": requested,
+                                        "scope": "session"
+                                    }
+                                }));
+                                continue;
+                            }
                             let reason = params
                                 .get("reason")
                                 .and_then(Value::as_str)
@@ -961,7 +1005,17 @@ pub async fn run(
                     }
                     ChatCommand::SetMode(m) => {
                         cfg.mode = Some(m.clone());
-                        current_mode = Some(m);
+                        current_mode = Some(m.clone());
+                        bypass_active = is_bypass_mode(AgentKind::Codex, Some(&m));
+                    }
+                    ChatCommand::SetBypass(on) => {
+                        cfg.bypass_permissions = on;
+                        let is_plan = current_mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("plan"));
+                        bypass_active = on && !is_plan;
+                        if bypass_active {
+                            cfg.mode = Some("never".into());
+                            current_mode = Some("never".into());
+                        }
                     }
                     ChatCommand::Shutdown => {
                         break;

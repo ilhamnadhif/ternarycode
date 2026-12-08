@@ -21,9 +21,10 @@ pub use model::{
     ChatEvent, ChatItem, ContextUsage, ModeOption, ModelOption, PendingApproval, PendingQuestion,
     PlanStep, PlanStepStatus, ProviderCapabilities, QuestionItem, QuestionOption,
     QuestionSubmitMode, SessionSettings, SlashCommand, ToolKind, ToolStatus, TurnMetrics,
-    TurnState, classify_tool, default_program, detect_mime_type, diff_line_counts,
-    effort_full_label, effort_meter_level, effort_short_label, encode_base64, fallback_models,
-    fallback_modes, format_cost_usd, format_duration_ms, format_tokens, parse_markdown_questions,
+    TurnState, bypass_mode_id, classify_tool, default_program, detect_mime_type,
+    diff_line_counts, effort_full_label, effort_meter_level, effort_short_label, encode_base64,
+    ensure_bypass_mode_option, fallback_models, fallback_modes, format_cost_usd,
+    format_duration_ms, format_tokens, is_bypass_mode, parse_markdown_questions,
     parse_plan_steps_json, parse_questions_json, read_attachment_base64, resolve_effort,
     resolve_mode_id, resolve_model_id,
 };
@@ -126,6 +127,7 @@ for line in sys.stdin:
                 model: None,
                 effort: None,
                 mode: None,
+                bypass_permissions: false,
             },
             move |e| ev_c.lock().unwrap().push(e),
         );
@@ -207,6 +209,7 @@ for line in sys.stdin:
                 model: None,
                 effort: None,
                 mode: None,
+                bypass_permissions: false,
             },
             move |e| ev_c.lock().unwrap().push(e),
         );
@@ -300,6 +303,7 @@ for line in sys.stdin:
                 model: None,
                 effort: None,
                 mode: None,
+                bypass_permissions: false,
             },
             move |e| ev_c.lock().unwrap().push(e),
         );
@@ -375,6 +379,7 @@ for line in sys.stdin:
                 model: None,
                 effort: None,
                 mode: None,
+                bypass_permissions: false,
             },
             move |e| ev_c.lock().unwrap().push(e),
         );
@@ -437,6 +442,7 @@ for line in sys.stdin:
                 model: None,
                 effort: None,
                 mode: None,
+                bypass_permissions: false,
             },
             move |e| ev_c.lock().unwrap().push(e),
         );
@@ -510,6 +516,7 @@ for line in sys.stdin:
                 model: None,
                 effort: None,
                 mode: Some("on-request".into()),
+                bypass_permissions: false,
             },
             move |e| ev_c.lock().unwrap().push(e),
         );
@@ -616,6 +623,7 @@ for line in sys.stdin:
                 model: None,
                 effort: None,
                 mode: Some("never".into()),
+                bypass_permissions: false,
             },
             move |e| ev_c.lock().unwrap().push(e),
         );
@@ -730,6 +738,7 @@ for line in sys.stdin:
                     model: None,
                     effort: None,
                     mode: None,
+                    bypass_permissions: false,
                 },
                 move |e| ev_c.lock().unwrap().push(e),
             );
@@ -815,6 +824,7 @@ for line in sys.stdin:
                     model: None,
                     effort: None,
                     mode: None,
+                    bypass_permissions: false,
                 },
                 move |e| ev_c.lock().unwrap().push(e),
             );
@@ -861,5 +871,535 @@ for line in sys.stdin:
             );
             assert!(!models.is_empty(), "{agent:?} returned empty models");
         }
+    }
+
+    #[tokio::test]
+    async fn claude_driver_bypass_mode_auto_approves_tools_except_questions() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_mock_script(
+            dir.path(),
+            "fake-claude-bypass",
+            r#"#!/usr/bin/env python3
+import json, sys
+
+argv = sys.argv[1:]
+assert "--allow-dangerously-skip-permissions" in argv, f"missing allow flag: {argv}"
+assert "--dangerously-skip-permissions" in argv, f"missing bypass flag: {argv}"
+assert "--permission-mode" in argv and "bypassPermissions" in argv, f"missing mode flag: {argv}"
+
+saw_plan_switch = False
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mtype = msg.get("type")
+    if mtype == "control_request":
+        req = msg.get("request", {})
+        subtype = req.get("subtype")
+        rid = msg.get("request_id")
+        if subtype == "initialize":
+            print(json.dumps({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": rid,
+                    "response": {
+                        "commands": [],
+                        "models": [{"value": "sonnet", "displayName": "Sonnet", "description": "Default"}],
+                        "account": {},
+                    },
+                },
+            }), flush=True)
+        elif subtype == "set_permission_mode":
+            if req.get("mode") == "plan":
+                saw_plan_switch = True
+            print(json.dumps({
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": rid, "response": {"mode": req.get("mode")}},
+            }), flush=True)
+    elif mtype == "user":
+        print(json.dumps({"type": "system", "subtype": "init", "session_id": "cl_bypass_1"}), flush=True)
+        if not saw_plan_switch:
+            # 1) Tool permission -> must be auto-approved in bypass mode with updatedPermissions preserved
+            print(json.dumps({
+                "type": "control_request",
+                "request_id": "perm_bash_1",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "Bash",
+                    "input": {"command": "cargo test"},
+                    "permission_suggestions": [{"type": "addRules", "behavior": "allow"}],
+                },
+            }), flush=True)
+        else:
+            # 3) Plan mode -> bypass MUST be off, so Write triggers ApprovalRequested
+            print(json.dumps({
+                "type": "control_request",
+                "request_id": "perm_write_plan",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "Write",
+                    "input": {"file_path": "/tmp/plan.md"},
+                },
+            }), flush=True)
+    elif mtype == "control_response":
+        resp = msg.get("response", {})
+        rid = resp.get("request_id")
+        payload = resp.get("response", {})
+        if rid == "perm_bash_1":
+            assert payload.get("behavior") == "allow", f"expected auto-allow: {msg}"
+            assert payload.get("updatedPermissions"), f"expected updatedPermissions preserved: {msg}"
+            # 2) AskUserQuestion MUST remain interactive even during bypass!
+            print(json.dumps({
+                "type": "control_request",
+                "request_id": "ask_q_1",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "AskUserQuestion",
+                    "input": {
+                        "questions": [{
+                            "question": "Deploy now?",
+                            "header": "Confirm",
+                            "options": [{"label": "Yes", "description": "Ship"}, {"label": "No", "description": "Wait"}],
+                        }]
+                    },
+                },
+            }), flush=True)
+        elif rid == "ask_q_1":
+            assert payload.get("behavior") == "allow", f"expected question allow: {msg}"
+            assert payload.get("updatedInput", {}).get("answers", {}).get("Deploy now?") == "Yes", f"missing answer: {msg}"
+            print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "duration_ms": 20}), flush=True)
+        elif rid == "perm_write_plan":
+            assert payload.get("behavior") == "allow", f"expected user plan approval: {msg}"
+            print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "duration_ms": 15}), flush=True)
+"#,
+        );
+
+        let events: Arc<Mutex<Vec<ChatEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_c = Arc::clone(&events);
+        let handle = spawn_driver(
+            &tokio::runtime::Handle::current(),
+            ChatAgentConfig {
+                agent: AgentKind::Claude,
+                program: script,
+                extra_args: vec![],
+                cwd: dir.path().to_path_buf(),
+                env: BTreeMap::new(),
+                unset_env: vec![],
+                mcp_servers: vec![],
+                resume_session_id: None,
+                model: None,
+                effort: None,
+                mode: Some("bypassPermissions".into()),
+                bypass_permissions: true,
+            },
+            move |e| ev_c.lock().unwrap().push(e),
+        );
+
+        wait_for(&events, |evs| evs.iter().any(|e| matches!(e, ChatEvent::Ready { .. }))).await;
+        handle.send(ChatCommand::SendPrompt {
+            text: "run tests".into(),
+            attachments: vec![],
+            model: None,
+            effort: None,
+            mode: Some("bypassPermissions".into()),
+        });
+
+        wait_for(&events, |evs| evs.iter().any(|e| matches!(e, ChatEvent::QuestionRequested(_)))).await;
+        assert!(
+            !events.lock().unwrap().iter().any(|e| matches!(e, ChatEvent::ApprovalRequested(_))),
+            "Bash tool must be auto-approved without ApprovalRequested in Claude bypass mode"
+        );
+
+        let mut answers = BTreeMap::new();
+        answers.insert("Deploy now?".into(), vec!["Yes".into()]);
+        handle.send(ChatCommand::RespondQuestion {
+            request_id: "ask_q_1".into(),
+            answers,
+        });
+        wait_for(&events, |evs| {
+            evs.iter().filter(|e| matches!(e, ChatEvent::TurnCompleted { error: None, .. })).count() >= 1
+        })
+        .await;
+
+        // Switching to Plan must disable bypass immediately so tools prompt again.
+        handle.send(ChatCommand::SetMode("plan".into()));
+        handle.send(ChatCommand::SetBypass(false));
+        handle.send(ChatCommand::SendPrompt {
+            text: "draft plan".into(),
+            attachments: vec![],
+            model: None,
+            effort: None,
+            mode: Some("plan".into()),
+        });
+        wait_for(&events, |evs| {
+            evs.iter().any(|e| matches!(e, ChatEvent::ApprovalRequested(a) if a.request_id == "perm_write_plan"))
+        })
+        .await;
+        handle.send(ChatCommand::RespondApproval {
+            request_id: "perm_write_plan".into(),
+            decision: ApprovalDecision::AllowOnce,
+            option_id: None,
+            raw_input: Value::Null,
+        });
+        wait_for(&events, |evs| {
+            evs.iter().filter(|e| matches!(e, ChatEvent::TurnCompleted { error: None, .. })).count() >= 2
+        })
+        .await;
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn acp_driver_bypass_mode_passes_flag_preserves_ui_mode_and_auto_approves() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_mock_script(
+            dir.path(),
+            "fake-agy-acp-bypass",
+            r#"#!/usr/bin/env python3
+import json, sys
+
+argv = sys.argv[1:]
+assert "acp" in argv, f"missing acp subcommand: {argv}"
+assert "--dangerously-skip-permissions" in argv, f"missing bypass CLI flag: {argv}"
+
+saw_modes = []
+turn = 0
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params", {})
+
+    if method == "initialize":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True},
+                "agentInfo": {"name": "FakeAgy", "version": "1.0"},
+            },
+        }), flush=True)
+    elif method == "session/new":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "sessionId": "conv-bypass-1",
+                "models": {
+                    "availableModels": [{"modelId": "gemini-4-neon", "name": "Gemini 4 Neon"}],
+                    "currentModelId": "gemini-4-neon",
+                },
+                "modes": {
+                    "availableModes": [
+                        {"id": "default", "name": "Ask"},
+                        {"id": "auto", "name": "Auto"},
+                        {"id": "plan", "name": "Plan"},
+                    ],
+                    "currentModeId": "auto",
+                },
+            },
+        }), flush=True)
+    elif method == "session/set_mode":
+        mode_id = params.get("modeId")
+        assert mode_id != "bypass", f"UI sentinel 'bypass' must never be sent on wire to agy acp: {params}"
+        saw_modes.append(mode_id)
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "conv-bypass-1",
+                "update": {"sessionUpdate": "current_mode_update", "currentModeId": mode_id},
+            },
+        }), flush=True)
+    elif method == "session/prompt":
+        turn += 1
+        req_id = f"acp_perm_{turn}"
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "conv-bypass-1",
+                "toolCall": {"toolCallId": f"tc_{turn}", "kind": "execute", "title": "Run shell"},
+                "options": [
+                    {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"},
+                    {"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
+                ],
+            },
+        }), flush=True)
+        globals()[f"pending_prompt_{turn}"] = rid
+    elif "result" in msg and str(msg.get("id", "")).startswith("acp_perm_"):
+        t = int(str(msg["id"]).split("_")[-1])
+        outcome = msg["result"].get("outcome", {})
+        assert outcome.get("optionId") == "allow_once", f"expected allow_once: {msg}"
+        prompt_rid = globals()[f"pending_prompt_{t}"]
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": prompt_rid,
+            "result": {"stopReason": "end_turn"},
+        }), flush=True)
+"#,
+        );
+
+        let events: Arc<Mutex<Vec<ChatEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_c = Arc::clone(&events);
+        let handle = spawn_driver(
+            &tokio::runtime::Handle::current(),
+            ChatAgentConfig {
+                agent: AgentKind::Antigravity,
+                program: script,
+                extra_args: vec![],
+                cwd: dir.path().to_path_buf(),
+                env: BTreeMap::new(),
+                unset_env: vec![],
+                mcp_servers: vec![],
+                resume_session_id: None,
+                model: None,
+                effort: None,
+                mode: Some("bypass".into()),
+                bypass_permissions: true,
+            },
+            move |e| ev_c.lock().unwrap().push(e),
+        );
+
+        wait_for(&events, |evs| evs.iter().any(|e| matches!(e, ChatEvent::Ready { .. }))).await;
+        {
+            let snapshot = events.lock().unwrap();
+            let ready = snapshot.iter().find_map(|e| match e {
+                ChatEvent::Ready { modes, current_mode, .. } => Some((modes, current_mode)),
+                _ => None,
+            }).unwrap();
+            assert_eq!(ready.1.as_deref(), Some("bypass"), "UI mode should stay 'bypass' despite server wire 'auto'");
+            assert!(ready.0.iter().any(|m| m.id == "bypass"), "modes must include synthetic Bypass entry");
+        }
+
+        // Turn 1 in Bypass -> auto-approved with zero ApprovalRequested events.
+        handle.send(ChatCommand::SendPrompt {
+            text: "run cargo test".into(),
+            attachments: vec![],
+            model: None,
+            effort: None,
+            mode: Some("bypass".into()),
+        });
+        wait_for(&events, |evs| {
+            evs.iter().filter(|e| matches!(e, ChatEvent::TurnCompleted { error: None, .. })).count() >= 1
+        })
+        .await;
+        assert!(
+            !events.lock().unwrap().iter().any(|e| matches!(e, ChatEvent::ApprovalRequested(_))),
+            "ACP permission request must be auto-approved in bypass mode"
+        );
+
+        // Switching to Plan must stop auto-approval immediately.
+        handle.send(ChatCommand::SetMode("plan".into()));
+        handle.send(ChatCommand::SetBypass(false));
+        handle.send(ChatCommand::SendPrompt {
+            text: "inspect safely".into(),
+            attachments: vec![],
+            model: None,
+            effort: None,
+            mode: Some("plan".into()),
+        });
+        wait_for(&events, |evs| {
+            evs.iter().any(|e| {
+                matches!(e, ChatEvent::ApprovalRequested(a) if a.request_id.trim_matches('"') == "acp_perm_2")
+            })
+        })
+        .await;
+        let plan_req_id = events
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|e| match e {
+                ChatEvent::ApprovalRequested(a) if a.request_id.trim_matches('"') == "acp_perm_2" => {
+                    Some(a.request_id.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        handle.send(ChatCommand::RespondApproval {
+            request_id: plan_req_id,
+            decision: ApprovalDecision::AllowOnce,
+            option_id: Some("allow_once".into()),
+            raw_input: Value::Null,
+        });
+        wait_for(&events, |evs| {
+            evs.iter().filter(|e| matches!(e, ChatEvent::TurnCompleted { error: None, .. })).count() >= 2
+        })
+        .await;
+
+        // Switching Plan -> Bypass re-enables auto-approval cleanly and still translates to wire "auto".
+        handle.send(ChatCommand::SetMode("bypass".into()));
+        handle.send(ChatCommand::SetBypass(true));
+        handle.send(ChatCommand::SendPrompt {
+            text: "resume bypass".into(),
+            attachments: vec![],
+            model: None,
+            effort: None,
+            mode: Some("bypass".into()),
+        });
+        wait_for(&events, |evs| {
+            evs.iter().filter(|e| matches!(e, ChatEvent::TurnCompleted { error: None, .. })).count() >= 3
+        })
+        .await;
+        let approval_count = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, ChatEvent::ApprovalRequested(_)))
+            .count();
+        assert_eq!(
+            approval_count, 1,
+            "only Plan mode turn should emit ApprovalRequested across Bypass -> Plan -> Bypass"
+        );
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn codex_driver_bypass_mode_auto_approves_approvals_except_user_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_mock_script(
+            dir.path(),
+            "fake-codex-bypass",
+            r#"#!/usr/bin/env python3
+import json, sys
+
+turn = 0
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params", {})
+
+    if method == "initialize":
+        print(json.dumps({"id": rid, "result": {"userAgent": "FakeCodex"}}), flush=True)
+    elif method == "model/list":
+        print(json.dumps({
+            "id": rid,
+            "result": {"data": [{"id": "gpt-6-luna", "displayName": "GPT-6 Luna", "isDefault": True, "supportedReasoningEfforts": ["medium"]}]},
+        }), flush=True)
+    elif method == "thread/start":
+        print(json.dumps({"id": rid, "result": {"thread": {"id": "thr_bypass_1"}}}), flush=True)
+    elif method == "turn/start":
+        turn += 1
+        print(json.dumps({"id": rid, "result": {"turn": {"id": f"t_{turn}"}}}), flush=True)
+        print(json.dumps({"method": "turn/started", "params": {"turn": {"id": f"t_{turn}"}}}), flush=True)
+        if turn == 1:
+            assert params.get("approvalPolicy") == "never", f"expected approvalPolicy=never: {params}"
+            assert params.get("sandboxPolicy", {}).get("type") == "dangerFullAccess", f"expected dangerFullAccess: {params}"
+            print(json.dumps({"id": 10, "method": "item/commandExecution/requestApproval", "params": {"command": "cargo clippy"}}), flush=True)
+        else:
+            assert params.get("approvalPolicy") == "on-request", f"expected approvalPolicy=on-request: {params}"
+            print(json.dumps({"id": 14, "method": "item/commandExecution/requestApproval", "params": {"command": "rm -rf /tmp/x"}}), flush=True)
+    elif "result" in msg:
+        res = msg["result"]
+        if rid == 10:
+            assert res.get("decision") in ("accept", "acceptForSession"), f"expected auto accept cmd: {msg}"
+            print(json.dumps({"id": 11, "method": "item/fileChange/requestApproval", "params": {"reason": "Edit file"}}), flush=True)
+        elif rid == 11:
+            assert res.get("decision") in ("accept", "acceptForSession"), f"expected auto accept fileChange: {msg}"
+            print(json.dumps({"id": 12, "method": "item/permissions/requestApproval", "params": {"reason": "Network", "permissions": {"network": True}}}), flush=True)
+        elif rid == 12:
+            assert res.get("permissions", {}).get("network") is True, f"expected granted permissions: {msg}"
+            print(json.dumps({
+                "id": 13,
+                "method": "item/tool/requestUserInput",
+                "params": {
+                    "questions": [{"id": "q1", "question": "Proceed?", "header": "Check", "options": [{"label": "Yes"}, {"label": "No"}]}]
+                },
+            }), flush=True)
+        elif rid == 13:
+            assert res.get("answers", {}).get("q1", {}).get("answers") == ["Yes"], f"missing user input answer: {msg}"
+            print(json.dumps({"method": "turn/completed", "params": {"turn": {"id": "t_1", "status": "completed"}}}), flush=True)
+        elif rid == 14:
+            assert res.get("decision") == "accept", f"expected user allow once switch off bypass: {msg}"
+            print(json.dumps({"method": "turn/completed", "params": {"turn": {"id": "t_2", "status": "completed"}}}), flush=True)
+"#,
+        );
+
+        let events: Arc<Mutex<Vec<ChatEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_c = Arc::clone(&events);
+        let handle = spawn_driver(
+            &tokio::runtime::Handle::current(),
+            ChatAgentConfig {
+                agent: AgentKind::Codex,
+                program: script,
+                extra_args: vec![],
+                cwd: dir.path().to_path_buf(),
+                env: BTreeMap::new(),
+                unset_env: vec![],
+                mcp_servers: vec![],
+                resume_session_id: None,
+                model: None,
+                effort: None,
+                mode: Some("never".into()),
+                bypass_permissions: true,
+            },
+            move |e| ev_c.lock().unwrap().push(e),
+        );
+
+        wait_for(&events, |evs| evs.iter().any(|e| matches!(e, ChatEvent::Ready { .. }))).await;
+        handle.send(ChatCommand::SendPrompt {
+            text: "bypass check".into(),
+            attachments: vec![],
+            model: None,
+            effort: None,
+            mode: Some("never".into()),
+        });
+
+        wait_for(&events, |evs| evs.iter().any(|e| matches!(e, ChatEvent::QuestionRequested(_)))).await;
+        assert!(
+            !events.lock().unwrap().iter().any(|e| matches!(e, ChatEvent::ApprovalRequested(_))),
+            "Codex approvals must be auto-approved in Bypass while keeping requestUserInput interactive"
+        );
+
+        let mut answers = BTreeMap::new();
+        answers.insert("q1".into(), vec!["Yes".into()]);
+        handle.send(ChatCommand::RespondQuestion {
+            request_id: "13".into(),
+            answers,
+        });
+        wait_for(&events, |evs| {
+            evs.iter().filter(|e| matches!(e, ChatEvent::TurnCompleted { error: None, .. })).count() >= 1
+        })
+        .await;
+
+        // Switching away from Bypass re-enables interactive approvals on next turn.
+        handle.send(ChatCommand::SetMode("on-request".into()));
+        handle.send(ChatCommand::SetBypass(false));
+        handle.send(ChatCommand::SendPrompt {
+            text: "safe check".into(),
+            attachments: vec![],
+            model: None,
+            effort: None,
+            mode: Some("on-request".into()),
+        });
+        wait_for(&events, |evs| {
+            evs.iter().any(|e| matches!(e, ChatEvent::ApprovalRequested(a) if a.request_id == "14"))
+        })
+        .await;
+        handle.send(ChatCommand::RespondApproval {
+            request_id: "14".into(),
+            decision: ApprovalDecision::AllowOnce,
+            option_id: None,
+            raw_input: Value::Null,
+        });
+        wait_for(&events, |evs| {
+            evs.iter().filter(|e| matches!(e, ChatEvent::TurnCompleted { error: None, .. })).count() >= 2
+        })
+        .await;
+        handle.shutdown();
     }
 }

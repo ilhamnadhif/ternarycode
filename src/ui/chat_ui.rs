@@ -91,11 +91,7 @@ impl App {
         is_focused: bool,
     ) {
         // Lazily initialize ChatSession & spawn driver on first view.
-        if !self.chats.contains_key(&pane_id) {
-            let agent = self.resolve_pane_agent(pane_id);
-            let sid = self.panes.get(&pane_id).and_then(|p| p.agent_session.clone());
-            self.chats.insert(pane_id, ChatSession::new(agent, None, sid));
-        }
+        self.ensure_chat_session(pane_id);
         if self
             .chats
             .get(&pane_id)
@@ -1353,6 +1349,8 @@ impl App {
             let mode_id = chat.mode.as_deref().unwrap_or("");
             let dot_col = if mode_id.contains("plan") {
                 p.accent
+            } else if tc_chat::is_bypass_mode(chat.agent, Some(mode_id)) {
+                p.warn
             } else if mode_id == "auto" || mode_id == "never" || mode_id == "yolo" {
                 p.ok
             } else {

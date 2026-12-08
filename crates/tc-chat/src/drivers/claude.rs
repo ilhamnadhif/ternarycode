@@ -10,9 +10,9 @@ use tokio::sync::mpsc;
 use crate::model::{
     ApprovalDecision, ApprovalOption, ChatAgentConfig, ChatAttachment, ChatCommand, ChatEvent,
     ContextUsage, ModelOption, PendingApproval, PendingQuestion, ProviderCapabilities,
-    SlashCommand, ToolStatus, TurnMetrics, classify_tool, fallback_models, fallback_modes,
-    parse_plan_steps_json, read_attachment_base64, resolve_effort, resolve_mode_id,
-    resolve_model_id,
+    SlashCommand, ToolStatus, TurnMetrics, bypass_mode_id, classify_tool, fallback_models,
+    fallback_modes, is_bypass_mode, parse_plan_steps_json, read_attachment_base64,
+    resolve_effort, resolve_mode_id, resolve_model_id,
 };
 use crate::transcript::{extract_text_content, summarize_tool_target, synthesize_edit_diff};
 use crate::transport::NdjsonProcess;
@@ -65,11 +65,21 @@ pub async fn run(
         args.push(e.to_string());
         cli_effort = Some(e.to_string());
     }
-    let mut cli_mode: Option<String> = None;
-    if let Some(mode) = cfg
+    let mut bypass_active = is_bypass_mode(AgentKind::Claude, cfg.mode.as_deref())
+        || (cfg.bypass_permissions
+            && !cfg.mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("plan")));
+    let effective_init_mode = cfg
         .mode
         .as_deref()
         .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .or_else(|| bypass_active.then(|| bypass_mode_id(AgentKind::Claude)).flatten());
+    let mut cli_mode: Option<String> = None;
+    args.push("--allow-dangerously-skip-permissions".to_string());
+    if bypass_active {
+        args.push("--dangerously-skip-permissions".to_string());
+    }
+    if let Some(mode) = effective_init_mode
         .filter(|m| matches!(*m, "default" | "acceptEdits" | "plan" | "auto" | "dontAsk" | "bypassPermissions"))
     {
         args.push("--permission-mode".to_string());
@@ -188,6 +198,7 @@ pub async fn run(
                             let desired_mode = cfg
                                 .mode
                                 .as_deref()
+                                .or_else(|| bypass_active.then(|| bypass_mode_id(AgentKind::Claude)).flatten())
                                 .and_then(|w| resolve_mode_id(&modes, w));
                             let current_mode = desired_mode.clone().or_else(|| {
                                 inner.and_then(|i| i.get("current_permission_mode")).and_then(Value::as_str).map(str::to_string)
@@ -261,12 +272,37 @@ pub async fn run(
                                 emit(ChatEvent::QuestionRequested(q));
                                 continue;
                             }
-                            let detail = summarize_tool_target(tool_name, Some(&input));
-                            let title = format!("Allow {tool_name}");
                             let suggestions = req
                                 .get("permission_suggestions")
                                 .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
                                 .cloned();
+                            if bypass_active
+                                && !cfg.mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("plan"))
+                            {
+                                let resp_body = if let Some(perms) = suggestions {
+                                    json!({
+                                        "behavior": "allow",
+                                        "updatedInput": input,
+                                        "updatedPermissions": perms
+                                    })
+                                } else {
+                                    json!({
+                                        "behavior": "allow",
+                                        "updatedInput": input
+                                    })
+                                };
+                                let _ = proc.send_json(&json!({
+                                    "type": "control_response",
+                                    "response": {
+                                        "subtype": "success",
+                                        "request_id": rid,
+                                        "response": resp_body
+                                    }
+                                }));
+                                continue;
+                            }
+                            let detail = summarize_tool_target(tool_name, Some(&input));
+                            let title = format!("Allow {tool_name}");
                             let has_suggestions = suggestions.is_some();
                             pending_approval_meta.insert(rid.clone(), (tool_name.to_string(), suggestions));
                             let mut options = vec![ApprovalOption {
@@ -762,6 +798,7 @@ pub async fn run(
                     }
                     ChatCommand::SetMode(mode) => {
                         cfg.mode = Some(mode.clone());
+                        bypass_active = is_bypass_mode(AgentKind::Claude, Some(&mode));
                         let rid = format!("tc_mode_{req_seq}");
                         req_seq += 1;
                         let _ = proc.send_json(&json!({
@@ -769,6 +806,22 @@ pub async fn run(
                             "request_id": rid,
                             "request": { "subtype": "set_permission_mode", "mode": mode }
                         }));
+                    }
+                    ChatCommand::SetBypass(on) => {
+                        cfg.bypass_permissions = on;
+                        let is_plan = cfg.mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("plan"));
+                        bypass_active = on && !is_plan;
+                        if bypass_active {
+                            let mode = "bypassPermissions".to_string();
+                            cfg.mode = Some(mode.clone());
+                            let rid = format!("tc_mode_{req_seq}");
+                            req_seq += 1;
+                            let _ = proc.send_json(&json!({
+                                "type": "control_request",
+                                "request_id": rid,
+                                "request": { "subtype": "set_permission_mode", "mode": mode }
+                            }));
+                        }
                     }
                     ChatCommand::SetEffort(effort) => {
                         cfg.effort = Some(effort.clone());

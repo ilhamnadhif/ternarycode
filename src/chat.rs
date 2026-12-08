@@ -13,9 +13,9 @@ use tc_chat::{
     ChatItem, ContextUsage, DriverHandle, HandoffGuard, ModeOption, ModelOption, PendingApproval,
     PendingQuestion, PlanStep, PlanStepStatus, ProviderCapabilities, QuestionSubmitMode,
     SessionSettings, SlashCommand, ToolStatus, TurnMetrics, TurnState, default_program,
-    diff_line_counts, fallback_models, fallback_modes, parse_markdown_questions, resolve_effort,
-    resolve_mode_id, resolve_model_id, spawn_driver, split_command_line,
-    terminal_handoff_command_with_config,
+    diff_line_counts, ensure_bypass_mode_option, fallback_models, fallback_modes,
+    is_bypass_mode, parse_markdown_questions, resolve_effort, resolve_mode_id, resolve_model_id,
+    spawn_driver, split_command_line, terminal_handoff_command_with_config,
 };
 use tc_core::PaneId;
 use tc_core::agent::AgentKind;
@@ -460,6 +460,7 @@ impl ChatSession {
         }
         if !catalog.modes.is_empty() {
             self.modes = catalog.modes.clone();
+            ensure_bypass_mode_option(self.agent, &mut self.modes);
             self.capabilities.supports_modes = true;
             if self
                 .mode
@@ -585,6 +586,7 @@ impl ChatSession {
                 }
                 if !modes.is_empty() {
                     self.modes = modes;
+                    ensure_bypass_mode_option(self.agent, &mut self.modes);
                 }
                 if let Some(md) = current_mode {
                     self.mode = Some(md);
@@ -668,6 +670,9 @@ impl ChatSession {
                 }
                 if let Some(mds) = modes {
                     self.modes = mds;
+                    if !self.modes.is_empty() {
+                        ensure_bypass_mode_option(self.agent, &mut self.modes);
+                    }
                 }
                 if let Some(md) = current_mode {
                     self.mode = Some(md);
@@ -1404,6 +1409,9 @@ impl App {
             }
         }
 
+        let mode = mode.or_else(|| self.default_chat_mode_for(agent));
+        let bypass_permissions = is_bypass_mode(agent, mode.as_deref())
+            || (mode.is_none() && self.skips_permissions(agent));
         ChatAgentConfig {
             agent,
             program,
@@ -1416,6 +1424,7 @@ impl App {
             model,
             effort,
             mode,
+            bypass_permissions,
         }
     }
 
@@ -1754,6 +1763,12 @@ impl App {
                 ctx.request_repaint();
             });
         } else {
+            let default_mode = self.default_chat_mode_for(agent);
+            if let Some(chat) = self.chats.get_mut(&pane_id)
+                && chat.mode.is_none()
+            {
+                chat.mode = default_mode;
+            }
             if should_hydrate_idle && let Some(sid) = existing_sid {
                 let roots = self.roots_for_profile(profile_id.as_deref());
                 let tx = self.app_tx.clone();
@@ -1774,6 +1789,20 @@ impl App {
         self.mark_dirty();
         if had_live_agent {
             self.toast(format!("Resumed {} in Chat", agent.label()));
+        }
+    }
+
+    /// Lazily initializes the `ChatSession` for `pane_id`, applying the default `skip_permissions`
+    /// bypass mode when enabled for the pane's agent.
+    pub(crate) fn ensure_chat_session(&mut self, pane_id: PaneId) {
+        if !self.chats.contains_key(&pane_id) {
+            let agent = self.resolve_pane_agent(pane_id);
+            let sid = self.panes.get(&pane_id).and_then(|p| p.agent_session.clone());
+            let mut session = ChatSession::new(agent, None, sid);
+            if session.mode.is_none() {
+                session.mode = self.default_chat_mode_for(agent);
+            }
+            self.chats.insert(pane_id, session);
         }
     }
 
@@ -1894,7 +1923,7 @@ impl App {
             let explicit_non_auto_mode = mode.as_deref().is_some_and(|m| {
                 !matches!(
                     m,
-                    "" | "auto" | "never" | "yolo" | "bypassPermissions" | "dontAsk"
+                    "" | "auto" | "never" | "yolo" | "bypassPermissions" | "dontAsk" | "bypass"
                 )
             });
             let launch_cmd = if let Some(pr) = preset {
@@ -1942,11 +1971,7 @@ impl App {
             return;
         }
         let text = trimmed.to_string();
-        if !self.chats.contains_key(&pane_id) {
-            let agent = self.resolve_pane_agent(pane_id);
-            let sid = self.panes.get(&pane_id).and_then(|p| p.agent_session.clone());
-            self.chats.insert(pane_id, ChatSession::new(agent, None, sid));
-        }
+        self.ensure_chat_session(pane_id);
 
         // Record non-empty prompt history for Up/Down recall.
         if !text.is_empty()
@@ -3086,12 +3111,35 @@ impl App {
     }
 
     pub(crate) fn chat_select_mode(&mut self, pane_id: PaneId, mode: String) {
+        let mut needs_silent_respawn = false;
         if let Some(chat) = self.chats.get_mut(&pane_id) {
+            let was_bypass = is_bypass_mode(chat.agent, chat.mode.as_deref());
+            let next_bypass = is_bypass_mode(chat.agent, Some(&mode));
             chat.mode = Some(mode.clone());
-            if let Some(driver) = &chat.driver {
+            if was_bypass
+                && !next_bypass
+                && matches!(chat.agent, AgentKind::Antigravity | AgentKind::Gemini)
+                && chat.driver.is_some()
+            {
+                // `agy acp` / `gemini --acp` bake bypass CLI flags onto argv at spawn; restart
+                // silently when leaving Bypass so the child drops `--dangerously-skip-permissions`/`--yolo`.
+                if chat.turn_state == TurnState::Idle {
+                    chat.stop_driver();
+                    needs_silent_respawn = true;
+                } else {
+                    chat.pending_driver_reconnect = true;
+                }
+            }
+            if !needs_silent_respawn
+                && let Some(driver) = &chat.driver
+            {
                 driver.send(ChatCommand::SetMode(mode));
+                driver.send(ChatCommand::SetBypass(next_bypass));
             }
             chat.active_popover = ChatPopover::None;
+        }
+        if needs_silent_respawn {
+            self.ensure_chat_driver_silent(pane_id);
         }
         self.record_chat_pane_sdk_catalog(pane_id);
         self.mark_dirty();
@@ -3253,6 +3301,7 @@ impl App {
                 if self.pane_mode(pane) != PaneMode::Chat {
                     return;
                 }
+                let default_mode = self.default_chat_mode_for(agent);
                 let proceed = {
                     let Some(chat) = self.chats.get_mut(&pane) else {
                         return;
@@ -3263,6 +3312,9 @@ impl App {
                     chat.handoff_syncing = false;
                     if !settings.is_empty() {
                         chat.apply_synced_settings(&settings);
+                    }
+                    if chat.mode.is_none() {
+                        chat.mode = default_mode;
                     }
                     if let Some(ref sid) = session_id {
                         chat.session_id = Some(sid.clone());
@@ -4305,5 +4357,45 @@ mod handoff_merge_tests {
             current_mode: None,
         });
         assert_eq!(chat.model.as_deref(), Some("gemini-4-hydrogen"));
+    }
+
+    #[test]
+    fn bypass_mode_survives_server_updates_and_plan_blocks_bypass() {
+        let mut chat = ChatSession::new(AgentKind::Antigravity, None, None);
+        chat.mode = tc_chat::bypass_mode_id(AgentKind::Antigravity).map(str::to_string);
+        assert!(is_bypass_mode(AgentKind::Antigravity, chat.mode.as_deref()));
+
+        // Server reports modes without synthetic "bypass" + omits/sets current_mode -> Bypass option kept
+        chat.apply_event(ChatEvent::Ready {
+            session_id: Some("conv-1".into()),
+            models: Vec::new(),
+            current_model: None,
+            efforts: Vec::new(),
+            current_effort: None,
+            modes: vec![
+                ModeOption { id: "default".into(), label: "Ask".into(), description: String::new() },
+                ModeOption { id: "auto".into(), label: "Auto".into(), description: String::new() },
+                ModeOption { id: "plan".into(), label: "Plan".into(), description: String::new() },
+            ],
+            current_mode: Some("bypass".into()),
+            capabilities: ProviderCapabilities::default_for(AgentKind::Antigravity),
+        });
+        assert!(chat.modes.iter().any(|m| m.id == "bypass"));
+        assert_eq!(chat.mode.as_deref(), Some("bypass"));
+
+        // Switching into Plan must never be treated as bypass.
+        chat.apply_event(ChatEvent::ConfigUpdated {
+            models: None,
+            current_model: None,
+            efforts: None,
+            current_effort: None,
+            modes: Some(vec![
+                ModeOption { id: "auto".into(), label: "Auto".into(), description: String::new() },
+                ModeOption { id: "plan".into(), label: "Plan".into(), description: String::new() },
+            ]),
+            current_mode: Some("plan".into()),
+        });
+        assert!(chat.modes.iter().any(|m| m.id == "bypass"));
+        assert!(!is_bypass_mode(AgentKind::Antigravity, chat.mode.as_deref()));
     }
 }

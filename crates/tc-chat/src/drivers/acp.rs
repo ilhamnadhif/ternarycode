@@ -11,9 +11,10 @@ use tokio::sync::mpsc;
 use crate::model::{
     ApprovalDecision, ApprovalOption, ChatAgentConfig, ChatAttachment, ChatCommand, ChatEvent,
     ChatItem, ContextUsage, ModeOption, ModelOption, PendingApproval, ProviderCapabilities,
-    SlashCommand, ToolStatus, TurnMetrics, classify_tool, diff_line_counts, fallback_models,
-    fallback_modes, parse_plan_steps_json, read_attachment_base64, resolve_effort,
-    resolve_mode_id, resolve_model_id,
+    SlashCommand, ToolStatus, TurnMetrics, acp_wire_mode, bypass_mode_id, classify_tool,
+    diff_line_counts, ensure_bypass_mode_option, fallback_models, fallback_modes, is_bypass_mode,
+    parse_plan_steps_json, read_attachment_base64, resolve_effort, resolve_mode_id,
+    resolve_model_id,
 };
 use crate::transcript::{summarize_tool_target, synthesize_edit_diff};
 use crate::transport::NdjsonProcess;
@@ -41,7 +42,10 @@ pub async fn run(
             })
         })
         .collect();
-    let mut args = acp_args_for(cfg.agent, &cwd_str, &cfg.extra_args);
+    let mut bypass_active = is_bypass_mode(cfg.agent, cfg.mode.as_deref())
+        || (cfg.bypass_permissions
+            && !cfg.mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("plan")));
+    let mut args = acp_args_for(cfg.agent, &cwd_str, bypass_active, &cfg.extra_args);
     if cfg.agent == AgentKind::Custom && !args.iter().any(|a| a == "acp" || a == "--acp") {
         args.insert(0, "acp".to_string());
     }
@@ -165,15 +169,25 @@ pub async fn run(
                             raw_title
                         };
                         let options = parse_acp_permission_options(params.get("options"));
-                        // Auto-approve TernaryCode's own Browser MCP tools so agents never double-prompt
-                        // (TernaryCode's Browser panel itself enforces per-site permissions, matching
-                        // Claude's `permissions.allow: ["mcp__ternarycode__*"]` and Codex's `approve`).
-                        if is_tc_browser_mcp
-                            && let Some(allow_opt) = options
+                        // Auto-approve TernaryCode's own Browser MCP tools so agents never double-prompt,
+                        // and auto-approve every tool prompt whenever permission Bypass is active
+                        // (unless explicitly in read-only `plan` mode).
+                        let bypass_now = bypass_active
+                            && !cfg.mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("plan"));
+                        let auto_opt = if is_tc_browser_mcp {
+                            options
                                 .iter()
                                 .find(|o| o.decision == ApprovalDecision::AllowOnce)
                                 .or_else(|| options.iter().find(|o| o.decision == ApprovalDecision::AllowSession))
-                        {
+                        } else if bypass_now {
+                            options
+                                .iter()
+                                .find(|o| o.decision == ApprovalDecision::AllowSession)
+                                .or_else(|| options.iter().find(|o| o.decision == ApprovalDecision::AllowOnce))
+                        } else {
+                            None
+                        };
+                        if let Some(allow_opt) = auto_opt {
                             let _ = proc.send_json(&json!({
                                 "jsonrpc": "2.0",
                                 "id": rpc_id,
@@ -354,6 +368,7 @@ pub async fn run(
                         let desired_mode = cfg
                             .mode
                             .as_deref()
+                            .or_else(|| bypass_active.then(|| bypass_mode_id(cfg.agent)).flatten())
                             .and_then(|w| resolve_mode_id(&parsed.modes, w));
 
                         let parsed_model_valid = parsed
@@ -377,10 +392,15 @@ pub async fn run(
                             .clone()
                             .or(parsed_effort_valid)
                             .or_else(|| parsed.efforts.first().cloned());
-                        let effective_mode = desired_mode
-                            .clone()
-                            .or(parsed_mode_valid)
-                            .or_else(|| parsed.modes.first().map(|m| m.id.clone()));
+                        let effective_mode = preserve_ui_mode(
+                            cfg.agent,
+                            bypass_active,
+                            cfg.mode.as_deref(),
+                            desired_mode
+                                .clone()
+                                .or(parsed_mode_valid)
+                                .or_else(|| parsed.modes.first().map(|m| m.id.clone())),
+                        );
 
                         let mut caps = ProviderCapabilities::default_for(cfg.agent);
                         caps.supports_resume = can_load_session || cfg.agent != AgentKind::Custom;
@@ -433,15 +453,16 @@ pub async fn run(
                                     value: e.to_string(),
                                 });
                             }
-                            if let Some(md) = desired_mode.as_deref()
-                                && parsed.current_mode.as_deref() != Some(md)
-                            {
-                                pending_config_queue.push_back(QueuedAcpConfig {
-                                    config_id: mode_config_id.clone(),
-                                    fallback_method: "session/set_mode",
-                                    fallback_key: "modeId",
-                                    value: md.to_string(),
-                                });
+                            if let Some(md) = desired_mode.as_deref() {
+                                let wire_md = acp_wire_mode(cfg.agent, md);
+                                if parsed.current_mode.as_deref() != Some(wire_md) {
+                                    pending_config_queue.push_back(QueuedAcpConfig {
+                                        config_id: mode_config_id.clone(),
+                                        fallback_method: "session/set_mode",
+                                        fallback_key: "modeId",
+                                        value: wire_md.to_string(),
+                                    });
+                                }
                             }
                             dispatch_next_acp_config(
                                 &proc,
@@ -491,13 +512,19 @@ pub async fn run(
                                 if updated.mode_config_id.is_some() {
                                     mode_config_id = updated.mode_config_id;
                                 }
+                                let cur_mode = preserve_ui_mode(
+                                    cfg.agent,
+                                    bypass_active,
+                                    cfg.mode.as_deref(),
+                                    updated.current_mode,
+                                );
                                 emit(ChatEvent::ConfigUpdated {
                                     models: (!updated.models.is_empty()).then_some(updated.models),
                                     current_model: updated.current_model,
                                     efforts: Some(updated.efforts),
                                     current_effort: updated.current_effort,
                                     modes: (!updated.modes.is_empty()).then_some(updated.modes),
-                                    current_mode: updated.current_mode,
+                                    current_mode: cur_mode,
                                 });
                             }
                             if prompt_req_id.is_none()
@@ -560,6 +587,8 @@ pub async fn run(
                                     cfg.agent,
                                     update,
                                     suppress_cfg,
+                                    bypass_active,
+                                    cfg.mode.as_deref(),
                                     &mut suppressed_call_ids,
                                     &mut model_config_id,
                                     &mut effort_config_id,
@@ -572,6 +601,8 @@ pub async fn run(
                                 cfg.agent,
                                 update,
                                 suppress_cfg,
+                                bypass_active,
+                                cfg.mode.as_deref(),
                                 &mut suppressed_call_ids,
                                 &mut model_config_id,
                                 &mut effort_config_id,
@@ -701,12 +732,14 @@ pub async fn run(
                     }
                     ChatCommand::SetMode(m) => {
                         cfg.mode = Some(m.clone());
+                        bypass_active = is_bypass_mode(cfg.agent, Some(&m));
+                        let wire_m = acp_wire_mode(cfg.agent, &m).to_string();
                         if let Some(sid) = session_id.as_deref() {
                             pending_config_queue.push_back(QueuedAcpConfig {
                                 config_id: mode_config_id.clone(),
                                 fallback_method: "session/set_mode",
                                 fallback_key: "modeId",
-                                value: m,
+                                value: wire_m,
                             });
                             dispatch_next_acp_config(
                                 &proc,
@@ -715,6 +748,32 @@ pub async fn run(
                                 &mut active_config_req,
                                 &mut pending_config_queue,
                             );
+                        }
+                    }
+                    ChatCommand::SetBypass(on) => {
+                        cfg.bypass_permissions = on;
+                        let is_plan = cfg.mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("plan"));
+                        bypass_active = on && !is_plan;
+                        if bypass_active
+                            && let Some(bm) = bypass_mode_id(cfg.agent)
+                        {
+                            cfg.mode = Some(bm.to_string());
+                            if let Some(sid) = session_id.as_deref() {
+                                let wire_m = acp_wire_mode(cfg.agent, bm).to_string();
+                                pending_config_queue.push_back(QueuedAcpConfig {
+                                    config_id: mode_config_id.clone(),
+                                    fallback_method: "session/set_mode",
+                                    fallback_key: "modeId",
+                                    value: wire_m,
+                                });
+                                dispatch_next_acp_config(
+                                    &proc,
+                                    sid,
+                                    &mut next_id,
+                                    &mut active_config_req,
+                                    &mut pending_config_queue,
+                                );
+                            }
                         }
                     }
                     ChatCommand::Steer { .. } | ChatCommand::RespondQuestion { .. } => {}
@@ -732,11 +791,37 @@ pub async fn run(
     emit(ChatEvent::Exited { code, stderr_tail });
 }
 
-fn acp_args_for(agent: AgentKind, cwd: &str, extra: &[String]) -> Vec<String> {
+fn preserve_ui_mode(
+    agent: AgentKind,
+    bypass_active: bool,
+    cfg_mode: Option<&str>,
+    server_mode: Option<String>,
+) -> Option<String> {
+    if bypass_active && !cfg_mode.is_some_and(|m| m.eq_ignore_ascii_case("plan")) {
+        return bypass_mode_id(agent)
+            .map(str::to_string)
+            .or(server_mode);
+    }
+    server_mode
+}
+
+fn acp_args_for(agent: AgentKind, cwd: &str, bypass_permissions: bool, extra: &[String]) -> Vec<String> {
     let mut args = match agent {
-        AgentKind::Antigravity => vec!["acp".into()],
+        AgentKind::Antigravity => {
+            let mut a = vec!["acp".into()];
+            if bypass_permissions && !extra.iter().any(|x| x == "--dangerously-skip-permissions") {
+                a.push("--dangerously-skip-permissions".into());
+            }
+            a
+        }
         AgentKind::OpenCode => vec!["acp".into(), "--cwd".into(), cwd.to_string()],
-        AgentKind::Gemini => vec!["--acp".into()],
+        AgentKind::Gemini => {
+            let mut a = vec!["--acp".into()];
+            if bypass_permissions && !extra.iter().any(|x| x == "--yolo") {
+                a.push("--yolo".into());
+            }
+            a
+        }
         _ => Vec::new(),
     };
     args.extend(extra.iter().cloned());
@@ -942,6 +1027,10 @@ fn parse_acp_session_config(agent: AgentKind, result: &Value, use_fallbacks: boo
         modes = fallback_modes(agent);
     }
 
+    if !modes.is_empty() {
+        ensure_bypass_mode_option(agent, &mut modes);
+    }
+
     ParsedAcpConfig {
         model_config_id,
         effort_config_id,
@@ -1021,6 +1110,8 @@ fn handle_acp_update(
     agent: AgentKind,
     update: &Value,
     suppress_config_updates: bool,
+    bypass_active: bool,
+    cfg_mode: Option<&str>,
     suppressed_call_ids: &mut std::collections::HashSet<String>,
     model_config_id: &mut Option<String>,
     effort_config_id: &mut Option<String>,
@@ -1276,13 +1367,19 @@ fn handle_acp_update(
             if !suppress_config_updates
                 && let Some(mid) = update.get("currentModeId").and_then(Value::as_str)
             {
+                let cur_mode = preserve_ui_mode(
+                    agent,
+                    bypass_active,
+                    cfg_mode,
+                    Some(mid.to_string()),
+                );
                 emit(ChatEvent::ConfigUpdated {
                     models: None,
                     current_model: None,
                     efforts: None,
                     current_effort: None,
                     modes: None,
-                    current_mode: Some(mid.to_string()),
+                    current_mode: cur_mode,
                 });
             }
         }
@@ -1298,6 +1395,12 @@ fn handle_acp_update(
                     *mode_config_id = parsed.mode_config_id;
                 }
             }
+            let cur_mode = preserve_ui_mode(
+                agent,
+                bypass_active,
+                cfg_mode,
+                parsed.current_mode,
+            );
             emit(ChatEvent::ConfigUpdated {
                 models: (!parsed.models.is_empty()).then_some(parsed.models),
                 current_model: parsed.current_model,
@@ -1308,7 +1411,7 @@ fn handle_acp_update(
                 },
                 current_effort: parsed.current_effort,
                 modes: (!parsed.modes.is_empty()).then_some(parsed.modes),
-                current_mode: parsed.current_mode,
+                current_mode: cur_mode,
             });
         }
         _ => {}

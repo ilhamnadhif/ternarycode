@@ -1364,6 +1364,7 @@ impl App {
                 }
 
                 let mut fresh = crate::chat::ChatSession::new(target.agent, None, None);
+                fresh.mode = self.default_chat_mode_for(target.agent);
                 fresh.items = carried_items;
                 fresh.next_item_id = fresh.next_item_id.max(carried_next_id);
                 fresh.prompt_history = carried_history;

@@ -604,14 +604,8 @@ impl App {
                     proj.last_pane_mode = Some(tc_core::model::PaneMode::Chat);
                 }
                 let mut session = crate::chat::ChatSession::new(agent_kind, None, None);
-                if self.skips_permissions(agent_kind) && session.mode.is_none() {
-                    session.mode = match agent_kind {
-                        tc_core::agent::AgentKind::Antigravity => Some("auto".into()),
-                        tc_core::agent::AgentKind::Claude => Some("bypassPermissions".into()),
-                        tc_core::agent::AgentKind::Codex => Some("never".into()),
-                        tc_core::agent::AgentKind::Gemini => Some("yolo".into()),
-                        _ => None,
-                    };
+                if session.mode.is_none() {
+                    session.mode = self.default_chat_mode_for(agent_kind);
                 }
                 self.chats.insert(pane, session);
                 self.ensure_chat_driver(pane);

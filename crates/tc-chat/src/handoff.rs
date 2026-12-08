@@ -166,11 +166,17 @@ pub fn terminal_handoff_command_with_config(
                 out.push_str(e);
             }
             if let Some(md) = clean_mode
-                && matches!(md, "accept-edits" | "auto" | "plan")
                 && !has_flag(&out, "--mode")
             {
-                out.push_str(" --mode ");
-                out.push_str(md);
+                let cli_mode = if md.eq_ignore_ascii_case("bypass") {
+                    "auto"
+                } else {
+                    md
+                };
+                if matches!(cli_mode, "accept-edits" | "auto" | "plan") {
+                    out.push_str(" --mode ");
+                    out.push_str(cli_mode);
+                }
             }
         }
         AgentKind::Claude => {
@@ -234,11 +240,17 @@ pub fn terminal_handoff_command_with_config(
                 out.push_str(m);
             }
             if let Some(md) = clean_mode
-                && matches!(md, "build" | "plan")
                 && !has_flag(&out, "--agent")
             {
-                out.push_str(" --agent ");
-                out.push_str(md);
+                let cli_agent = if md.eq_ignore_ascii_case("bypass") {
+                    "build"
+                } else {
+                    md
+                };
+                if matches!(cli_agent, "build" | "plan") {
+                    out.push_str(" --agent ");
+                    out.push_str(cli_agent);
+                }
             }
         }
         _ => {}
@@ -412,6 +424,65 @@ mod tests {
                 Some("plan"),
             ),
             "claude --resume ses_1 --permission-mode plan"
+        );
+    }
+
+    #[test]
+    fn terminal_handoff_maps_chat_bypass_modes_cleanly() {
+        assert_eq!(
+            terminal_handoff_command_with_config(
+                AgentKind::Antigravity,
+                None,
+                Some("conv-9"),
+                None,
+                None,
+                Some("bypass"),
+            ),
+            "agy --conversation conv-9 --mode auto"
+        );
+        assert_eq!(
+            terminal_handoff_command_with_config(
+                AgentKind::OpenCode,
+                None,
+                Some("ses_oc9"),
+                None,
+                None,
+                Some("bypass"),
+            ),
+            "opencode --session ses_oc9 --agent build"
+        );
+        assert_eq!(
+            terminal_handoff_command_with_config(
+                AgentKind::Claude,
+                None,
+                Some("ses_cl9"),
+                None,
+                None,
+                Some("bypassPermissions"),
+            ),
+            "claude --resume ses_cl9 --permission-mode bypassPermissions"
+        );
+        assert_eq!(
+            terminal_handoff_command_with_config(
+                AgentKind::Codex,
+                None,
+                Some("thr_9"),
+                None,
+                None,
+                Some("never"),
+            ),
+            "codex resume thr_9 -c check_for_update_on_startup=false -a never"
+        );
+        assert_eq!(
+            terminal_handoff_command_with_config(
+                AgentKind::Gemini,
+                None,
+                Some("gem_9"),
+                None,
+                None,
+                Some("yolo"),
+            ),
+            "gemini --resume gem_9"
         );
     }
 }

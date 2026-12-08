@@ -1831,11 +1831,7 @@ impl App {
         }
         // Pure Chat UI panes receive prompts directly in the composer or dispatch/queue them live.
         if self.pane_mode(target) == tc_core::model::PaneMode::Chat {
-            if !self.chats.contains_key(&target) {
-                let agent = self.resolve_pane_agent(target);
-                let sid = self.panes.get(&target).and_then(|p| p.agent_session.clone());
-                self.chats.insert(target, crate::chat::ChatSession::new(agent, None, sid));
-            }
+            self.ensure_chat_session(target);
             if submit {
                 let busy = self.chats.get(&target).is_some_and(|c| {
                     matches!(c.turn_state, tc_chat::TurnState::Running | tc_chat::TurnState::WaitingApproval)
@@ -3703,14 +3699,8 @@ impl App {
             }
             let mut session = crate::chat::ChatSession::new(agent, None, resume_sid.clone());
             // Respect the user's global `skip_permissions` preference on fresh agent launches.
-            if self.skips_permissions(agent) && session.mode.is_none() {
-                session.mode = match agent {
-                    AgentKind::Antigravity => Some("auto".into()),
-                    AgentKind::Claude => Some("bypassPermissions".into()),
-                    AgentKind::Codex => Some("never".into()),
-                    AgentKind::Gemini => Some("yolo".into()),
-                    _ => None,
-                };
+            if session.mode.is_none() {
+                session.mode = self.default_chat_mode_for(agent);
             }
             session.has_turns = resume_sid.is_some();
             if is_resume_last || resume_sid.is_some() {
@@ -3879,10 +3869,55 @@ impl App {
         self.settings.skip_permissions.iter().any(|s| s == agent.slug())
     }
 
+    /// Default Chat permission mode for `agent`, respecting global `skip_permissions`.
+    pub(crate) fn default_chat_mode_for(&self, agent: AgentKind) -> Option<String> {
+        self.skips_permissions(agent)
+            .then(|| tc_chat::bypass_mode_id(agent).map(str::to_string))
+            .flatten()
+    }
+
     pub fn set_skips_permissions(&mut self, agent: AgentKind, on: bool) {
+        const fn safe_default_chat_mode(agent: AgentKind) -> &'static str {
+            match agent {
+                AgentKind::Antigravity => "auto",
+                AgentKind::Claude => "acceptEdits",
+                AgentKind::Codex => "on-request",
+                AgentKind::OpenCode => "build",
+                AgentKind::Gemini | AgentKind::Custom => "default",
+            }
+        }
         self.settings.skip_permissions.retain(|s| s != agent.slug());
         if on {
             self.settings.skip_permissions.push(agent.slug().to_string());
+        }
+        let matching_panes: Vec<(tc_core::PaneId, Option<String>)> = self
+            .chats
+            .iter()
+            .filter(|(_, chat)| chat.agent == agent)
+            .map(|(&pane_id, chat)| (pane_id, chat.mode.clone()))
+            .collect();
+        for (pane_id, cur_mode) in matching_panes {
+            let is_plan = cur_mode
+                .as_deref()
+                .is_some_and(|m| m.to_ascii_lowercase().contains("plan"));
+            if is_plan {
+                continue;
+            }
+            if on {
+                if let Some(bypass_id) = tc_chat::bypass_mode_id(agent) {
+                    self.chat_select_mode(pane_id, bypass_id.to_string());
+                } else if let Some(driver) = self.chats.get(&pane_id).and_then(|c| c.driver.as_ref()) {
+                    driver.send(tc_chat::ChatCommand::SetBypass(true));
+                }
+            } else if cur_mode
+                .as_deref()
+                .is_some_and(|m| tc_chat::is_bypass_mode(agent, Some(m)))
+            {
+                let safe_mode = safe_default_chat_mode(agent).to_string();
+                self.chat_select_mode(pane_id, safe_mode);
+            } else if let Some(driver) = self.chats.get(&pane_id).and_then(|c| c.driver.as_ref()) {
+                driver.send(tc_chat::ChatCommand::SetBypass(false));
+            }
         }
         self.settings_changed();
     }

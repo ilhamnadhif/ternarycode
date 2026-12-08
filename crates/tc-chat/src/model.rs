@@ -34,6 +34,9 @@ pub struct ChatAgentConfig {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub mode: Option<String>,
+    /// True when permission prompts should be bypassed automatically without user approval cards
+    /// (ignored while explicitly in read-only `"plan"` mode).
+    pub bypass_permissions: bool,
 }
 
 /// One selectable model advertised by an agent (or fallback defaults before init finishes).
@@ -188,10 +191,98 @@ pub fn resolve_mode_id(modes: &[ModeOption], wanted: &str) -> Option<String> {
         return Some(m.id.clone());
     }
     let wn = norm_key(w);
-    modes
+    if let Some(m) = modes
         .iter()
         .find(|m| norm_key(&m.id) == wn || norm_key(&m.label) == wn)
-        .map(|m| m.id.clone())
+    {
+        return Some(m.id.clone());
+    }
+    if matches!(wn.as_str(), "bypass" | "bypasspermissions" | "never" | "yolo") {
+        return modes
+            .iter()
+            .find(|m| {
+                matches!(
+                    m.id.to_ascii_lowercase().as_str(),
+                    "bypass" | "bypasspermissions" | "never" | "yolo"
+                )
+            })
+            .map(|m| m.id.clone());
+    }
+    None
+}
+
+/// Canonical virtual mode ID injected for ACP agents whose server `configOptions` omit a full
+/// permission-bypass option (e.g. `Antigravity` `auto`, `OpenCode` `build`).
+pub const CHAT_BYPASS_MODE_ID: &str = "bypass";
+
+/// Returns the canonical Chat mode ID representing full permission bypass for `agent`.
+pub fn bypass_mode_id(agent: AgentKind) -> Option<&'static str> {
+    match agent {
+        AgentKind::Claude => Some("bypassPermissions"),
+        AgentKind::Codex => Some("never"),
+        AgentKind::Gemini => Some("yolo"),
+        AgentKind::Antigravity | AgentKind::OpenCode => Some(CHAT_BYPASS_MODE_ID),
+        AgentKind::Custom => None,
+    }
+}
+
+/// Returns true when `mode` represents full permission bypass for `agent` (never true in `plan`).
+pub fn is_bypass_mode(agent: AgentKind, mode: Option<&str>) -> bool {
+    let Some(m) = mode.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if m.eq_ignore_ascii_case("plan") {
+        return false;
+    }
+    match agent {
+        AgentKind::Claude => {
+            m.eq_ignore_ascii_case("bypassPermissions") || m.eq_ignore_ascii_case("bypass")
+        }
+        AgentKind::Codex => {
+            m.eq_ignore_ascii_case("never")
+                || m.eq_ignore_ascii_case("bypass")
+                || m.eq_ignore_ascii_case("bypassPermissions")
+        }
+        AgentKind::Gemini => {
+            m.eq_ignore_ascii_case("yolo")
+                || m.eq_ignore_ascii_case("bypass")
+                || m.eq_ignore_ascii_case("bypassPermissions")
+        }
+        AgentKind::Antigravity | AgentKind::OpenCode | AgentKind::Custom => {
+            m.eq_ignore_ascii_case("bypass") || m.eq_ignore_ascii_case("bypassPermissions")
+        }
+    }
+}
+
+/// Maps UI mode `ui_mode` to the underlying ACP server wire mode so virtual client-side `"bypass"`
+/// never sends an unrecognized mode ID in `session/set_mode` / `session/set_config_option`.
+pub fn acp_wire_mode(agent: AgentKind, ui_mode: &str) -> &str {
+    if ui_mode.eq_ignore_ascii_case(CHAT_BYPASS_MODE_ID) {
+        match agent {
+            AgentKind::Antigravity => "auto",
+            AgentKind::OpenCode => "build",
+            AgentKind::Gemini => "yolo",
+            _ => ui_mode,
+        }
+    } else {
+        ui_mode
+    }
+}
+
+/// Ensures `modes` exposes a selectable Bypass permissions option even when a server-provided ACP
+/// `configOptions` list only advertises `default` / `accept-edits` / `auto` / `plan`.
+pub fn ensure_bypass_mode_option(agent: AgentKind, modes: &mut Vec<ModeOption>) {
+    let Some(bypass_id) = bypass_mode_id(agent) else {
+        return;
+    };
+    if modes.iter().any(|m| m.id.eq_ignore_ascii_case(bypass_id)) {
+        return;
+    }
+    modes.push(ModeOption {
+        id: bypass_id.into(),
+        label: "Bypass".into(),
+        description: "Skip all permission prompts and auto-approve every tool".into(),
+    });
 }
 
 /// Honest capabilities declared by each driver so the UI never displays fake controls.
@@ -357,18 +448,19 @@ pub fn fallback_models(agent: AgentKind) -> Vec<ModelOption> {
 }
 
 pub fn fallback_modes(agent: AgentKind) -> Vec<ModeOption> {
-    match agent {
+    let mut modes = match agent {
         AgentKind::Claude => vec![
             ModeOption { id: "default".into(), label: "Default".into(), description: "Prompt before edits and commands".into() },
             ModeOption { id: "acceptEdits".into(), label: "Accept edits".into(), description: "Auto-apply file edits, ask before shell commands".into() },
             ModeOption { id: "plan".into(), label: "Plan".into(), description: "Read-only planning before changing files".into() },
             ModeOption { id: "auto".into(), label: "Auto".into(), description: "Run edits and safe commands autonomously".into() },
+            ModeOption { id: "bypassPermissions".into(), label: "Bypass".into(), description: "Skip all permission prompts and run tools without asking".into() },
         ],
         AgentKind::Codex => vec![
             ModeOption { id: "on-request".into(), label: "Ask on request".into(), description: "Prompt when a command or edit needs approval".into() },
             ModeOption { id: "plan".into(), label: "Plan".into(), description: "Read-only architecture & planning before changing files".into() },
             ModeOption { id: "untrusted".into(), label: "Strict".into(), description: "Confirm every non-read-only action".into() },
-            ModeOption { id: "never".into(), label: "Auto".into(), description: "Run without approval prompts".into() },
+            ModeOption { id: "never".into(), label: "Bypass".into(), description: "Skip all permission prompts and run without approval".into() },
         ],
         AgentKind::Antigravity => vec![
             ModeOption { id: "default".into(), label: "Default".into(), description: "Ask before edits and commands".into() },
@@ -384,12 +476,14 @@ pub fn fallback_modes(agent: AgentKind) -> Vec<ModeOption> {
             ModeOption { id: "default".into(), label: "Ask".into(), description: "Prompt before edits and commands".into() },
             ModeOption { id: "auto_edit".into(), label: "Accept edits".into(), description: "Auto-approve file edits".into() },
             ModeOption { id: "plan".into(), label: "Plan".into(), description: "Read-only mode".into() },
-            ModeOption { id: "yolo".into(), label: "Auto".into(), description: "Auto-approve all tool actions".into() },
+            ModeOption { id: "yolo".into(), label: "Bypass".into(), description: "Skip all permission prompts and auto-approve every tool".into() },
         ],
         AgentKind::Custom => vec![
             ModeOption { id: "default".into(), label: "Default".into(), description: "Use the ACP server's default mode".into() },
         ],
-    }
+    };
+    ensure_bypass_mode_option(agent, &mut modes);
+    modes
 }
 
 /// Default program name for an agent when no custom preset overrides it.
@@ -843,6 +937,7 @@ pub enum ChatCommand {
     SetModel(String),
     SetEffort(String),
     SetMode(String),
+    SetBypass(bool),
     Shutdown,
 }
 
