@@ -643,6 +643,8 @@ pub struct App {
     pub(crate) restart_to: Option<PathBuf>,
     /// Live runtime health, tokens, and reset timers per multi-account profile ID.
     pub profiles_rt: HashMap<String, crate::profiles::ProfileRuntime>,
+    /// Non-secret cached per-account SDK model/effort/mode catalogs for instant zero-delay switches.
+    pub profile_sdk_cache: HashMap<String, crate::ade::ProfileSdkCatalog>,
     /// Historical disk sessions per project across default + isolated profile roots.
     pub project_sessions: HashMap<ProjectId, Vec<crate::profiles::ProjectSessionItem>>,
     pub sessions_scan_at: HashMap<ProjectId, Instant>,
@@ -1039,6 +1041,7 @@ impl App {
             updating: false,
             restart_to: None,
             profiles_rt: HashMap::new(),
+            profile_sdk_cache: HashMap::new(),
             project_sessions: HashMap::new(),
             sessions_scan_at: HashMap::new(),
             sessions_running: HashSet::new(),
@@ -1104,6 +1107,7 @@ impl App {
         #[cfg(not(unix))]
         let _ = handoff;
         app.load_agy_quota_snapshots();
+        app.load_profile_sdk_cache();
         app.lsp_find_path();
         for path in open {
             app.actions.push(Action::OpenTarget(path.to_string_lossy().into_owned()));

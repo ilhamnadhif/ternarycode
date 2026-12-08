@@ -692,15 +692,22 @@ pub fn tint(c: Color32, dark: bool) -> Color32 {
     soft(c, if dark { 0.12 } else { 0.09 })
 }
 
-/// `c` at `alpha` laid over `base`, opaque (a tinted surface that hides what is behind it).
-/// A translucent `base` (a line) gives a colour with its opacity.
+/// Composites `c` at `alpha` over `base`, preserving translucency when `base` is semi-transparent.
 pub fn over(base: Color32, c: Color32, alpha: f32) -> Color32 {
-    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * alpha).round() as u8;
-    if base.a() < 255 {
-        let a = base.a().max((alpha * 255.0) as u8);
-        return Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a);
+    let alpha = alpha.clamp(0.0, 1.0);
+    let [cr, cg, cb, ca] = c.to_srgba_unmultiplied();
+    let eff_a = alpha * (ca as f32 / 255.0);
+    let [br, bg, bb, ba] = base.to_srgba_unmultiplied();
+    if ba == 0 {
+        return Color32::from_rgba_unmultiplied(cr, cg, cb, (eff_a * 255.0).round() as u8);
     }
-    Color32::from_rgb(mix(base.r(), c.r()), mix(base.g(), c.g()), mix(base.b(), c.b()))
+    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * eff_a).round() as u8;
+    if ba == 255 {
+        return Color32::from_rgb(mix(br, cr), mix(bg, cg), mix(bb, cb));
+    }
+    let ba_f = ba as f32 / 255.0;
+    let out_a = ((ba_f + eff_a * (1.0 - ba_f)) * 255.0).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(mix(br, cr), mix(bg, cg), mix(bb, cb), out_a)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -972,5 +979,23 @@ mod tests {
         assert_eq!(ThemeConfig::unpack(cfg.pack()), cfg);
         let eff = cfg.sheet_alpha() + cfg.chrome_alpha() * (1.0 - cfg.sheet_alpha());
         assert!((eff - cfg.opacity()).abs() < 0.02, "expected combined alpha ~{}, got {eff}", cfg.opacity());
+    }
+
+    #[test]
+    fn over_preserves_translucent_surface_hue_instead_of_turning_white() {
+        let dark_glass_surface = rgba(28, 28, 34, 192);
+        let tinted = over(dark_glass_surface, Color32::WHITE, 0.015);
+        let [r, g, b, a] = tinted.to_srgba_unmultiplied();
+        assert!(r < 40 && g < 40 && b < 45, "translucent dark surface must stay dark, got ({r}, {g}, {b}, {a})");
+        assert!((192..210).contains(&a), "expected slightly lifted translucency, got alpha={a}");
+
+        let light_glass_surface = rgba(246, 245, 241, 200);
+        let darkened = over(light_glass_surface, Color32::BLACK, 0.04);
+        let [lr, lg, lb, la] = darkened.to_srgba_unmultiplied();
+        assert!(lr > 220 && lg > 220 && lb > 215 && lr < 246, "got ({lr}, {lg}, {lb}, {la})");
+        assert!(la >= 200);
+
+        let transparent_tinted = over(Color32::TRANSPARENT, Color32::WHITE, 0.25);
+        assert_eq!(transparent_tinted.to_srgba_unmultiplied(), [255, 255, 255, 64]);
     }
 }

@@ -480,8 +480,34 @@ impl App {
                 let in_subtree = active_root == Some(pr.id);
                 // Expand ALL Active projects (so every running agent across every active project
                 // or worktree is listed immediately), plus the currently selected subtree even when Idle.
-                let expanded = is_active || in_subtree;
+                let want_expand = is_active || in_subtree;
                 let parent_of_selected = in_focus && in_subtree && !root_selected;
+                let wts: Vec<usize> = if want_expand {
+                    self.projects
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, x)| x.parent == Some(pr.id))
+                        .map(|(j, _)| j)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let mut rows = if want_expand { collect_panes(pr) } else { Vec::new() };
+                // When root itself isn't selected (either a worktree of this project is focused,
+                // or another project is focused while this one is Active), list only root's live
+                // / agent panes — hiding idle `zsh` noise above its worktrees.
+                if want_expand && !root_selected {
+                    let agent_rows: Vec<(usize, tc_core::PaneId, bool)> =
+                        rows.iter().copied().filter(|(_, pane_id, _)| is_live_pane(*pane_id)).collect();
+                    if !agent_rows.is_empty() {
+                        rows = agent_rows;
+                    } else if !wts.is_empty() {
+                        rows.clear();
+                    } else {
+                        rows.truncate(1);
+                    }
+                }
+                let expanded = want_expand && (!rows.is_empty() || !wts.is_empty());
                 lines.push(Line::Project {
                     idx: i,
                     marks: Vec::new(),
@@ -492,28 +518,6 @@ impl App {
                 });
                 if !expanded {
                     return;
-                }
-                let wts: Vec<usize> = self
-                    .projects
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, x)| x.parent == Some(pr.id))
-                    .map(|(j, _)| j)
-                    .collect();
-                let mut rows = collect_panes(pr);
-                // When root itself isn't selected (either a worktree of this project is focused,
-                // or another project is focused while this one is Active), list only root's live
-                // / agent panes — hiding idle `zsh` noise above its worktrees.
-                if !root_selected {
-                    let agent_rows: Vec<(usize, tc_core::PaneId, bool)> =
-                        rows.iter().copied().filter(|(_, pane_id, _)| is_live_pane(*pane_id)).collect();
-                    if !agent_rows.is_empty() {
-                        rows = agent_rows;
-                    } else if !wts.is_empty() {
-                        rows.clear();
-                    } else {
-                        rows.truncate(1);
-                    }
                 }
                 let row_count = rows.len();
                 for (idx, (k, pane_id, first_in_tab)) in rows.into_iter().enumerate() {
@@ -1074,7 +1078,7 @@ impl App {
                         let on = active_root == Some(*id) && self.view == View::Focus && !self.attention_open;
                         let back = Rect::from_center_size(cell.center(), vec2(36.0, 36.0));
                         if on {
-                            raised(ui.painter(), back, 8, &p);
+                            ui.painter().rect(back, CornerRadius::same(8), p.subtle, Stroke::new(1.0, p.border), StrokeKind::Inside);
                         } else if resp.hovered() {
                             ui.painter().rect_filled(back, CornerRadius::same(8), p.hover);
                         }
@@ -1429,11 +1433,13 @@ fn shows_status(s: Status) -> bool {
     !matches!(s, Status::Idle | Status::Unknown | Status::Ended)
 }
 
-/// Something selected in the sidebar: the raised surface, its hairline and a soft shadow.
-fn raised(painter: &egui::Painter, rect: Rect, radius: u8, p: &style::Palette) {
-    let shadow = egui::epaint::Shadow { offset: [0, 1], blur: 2, spread: 0, color: egui::Color32::from_black_alpha(64) };
-    painter.add(shadow.as_shape(rect, CornerRadius::same(radius)));
-    painter.rect(rect, CornerRadius::same(radius), p.surface, Stroke::new(1.0, p.border), StrokeKind::Inside);
+/// Selected item highlight in the sidebar: clean borderless tinted glass + subtle left accent pill.
+fn selected_row(painter: &egui::Painter, rect: Rect, radius: u8, p: &style::Palette, dark: bool) {
+    let fill = style::over(p.surface, p.accent, if dark { 0.16 } else { 0.09 });
+    painter.rect_filled(rect, CornerRadius::same(radius), fill);
+    let bar_h = (rect.height() - 10.0).clamp(10.0, 14.0);
+    let bar = Rect::from_min_size(pos2(rect.left() + 1.5, rect.center().y - bar_h * 0.5), vec2(2.5, bar_h));
+    painter.rect_filled(bar, CornerRadius::same(2), p.accent_text);
 }
 
 /// A place at the top (Inbox, Overview): its icon, its name, a count of what waits, its keys.
@@ -1442,7 +1448,7 @@ fn nav_item(ui: &mut Ui, rect: Rect, icon: &str, label: &str, count: Option<usiz
     let r = ui.interact(rect, egui::Id::new(("nav", label)), Sense::click());
     let painter = ui.painter();
     if on {
-        raised(painter, rect, style::RADIUS_ROW, p);
+        selected_row(painter, rect, style::RADIUS_ROW, p, ui.visuals().dark_mode);
     } else if r.hovered() {
         painter.rect_filled(rect, CornerRadius::same(style::RADIUS_ROW), p.hover);
     }
@@ -1488,7 +1494,7 @@ fn rail_button(ui: &mut Ui, rect: Rect, icon: &str, tip: &str, on: bool, filled:
     }
     let painter = ui.painter();
     if on {
-        raised(painter, rect, style::RADIUS_ROW, p);
+        painter.rect(rect, CornerRadius::same(style::RADIUS_ROW), p.subtle, Stroke::new(1.0, p.border), StrokeKind::Inside);
     } else if r.hovered() || filled {
         painter.rect_filled(rect, CornerRadius::same(style::RADIUS_ROW), if r.hovered() && filled { p.subtle } else { p.hover });
     }
@@ -1578,8 +1584,8 @@ fn paint_project_row(
     p: &style::Palette,
 ) {
     let painter = ui.painter();
-    if selected {
-        raised(painter, rect, style::RADIUS_ROW, p);
+    if selected && !expanded {
+        selected_row(painter, rect, style::RADIUS_ROW, p, dark);
     } else if hovered {
         painter.rect_filled(rect, CornerRadius::same(style::RADIUS_ROW), p.hover);
     }
@@ -1608,7 +1614,11 @@ fn paint_project_row(
         })
     {
         let dot_at = pos2(tile.right() - 1.2, tile.bottom() - 2.2);
-        let halo = if selected { p.surface } else { p.chrome };
+        let halo = if selected && !expanded {
+            style::over(p.surface, p.accent, if dark { 0.16 } else { 0.09 })
+        } else {
+            p.chrome
+        };
         painter.circle_filled(dot_at, 3.6, halo);
         painter.circle_filled(dot_at, 2.3, status::color(st, p));
     }
@@ -1731,8 +1741,8 @@ fn paint_worktree_row(ui: &Ui, rect: Rect, w: &WorktreeRowInfo<'_>, dark: bool, 
     let painter = ui.painter();
     let rail_x = rect.left() + 8.0 + sc.icon / 2.0;
     let body = Rect::from_min_max(pos2(rail_x + 9.0, rect.top()), rect.max);
-    if w.selected {
-        raised(painter, body, 6, p);
+    if w.selected && !w.children_expanded {
+        selected_row(painter, body, 6, p, dark);
     } else if w.hovered {
         painter.rect_filled(body, CornerRadius::same(6), p.hover);
     }
@@ -1867,7 +1877,7 @@ fn paint_session_row(
         (body, sc.icon, 8.0, 7.0, sc.small, 12.0)
     };
     if s.on {
-        painter.rect_filled(body, CornerRadius::same(6), p.accent_soft);
+        selected_row(painter, body, 6, p, dark);
     } else if hovered {
         painter.rect_filled(body, CornerRadius::same(6), p.hover);
     }

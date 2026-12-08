@@ -104,10 +104,8 @@ impl ProfileDraft {
     pub fn new_for(agent: AgentKind, existing: &[AgentProfile]) -> Self {
         let agent = if profiles::supports_profile(agent) { agent } else { AgentKind::Claude };
         let (id, name) = Self::suggest_id_and_name(agent, existing);
-        let has_default_for_agent = existing
-            .iter()
-            .any(|p| p.agent == agent && p.use_default_auth);
-        let use_default_auth = !profiles::supports_multi_profile(agent) || !has_default_for_agent;
+        let has_any_for_agent = existing.iter().any(|p| p.agent == agent);
+        let use_default_auth = !profiles::supports_multi_profile(agent) || !has_any_for_agent;
         Self {
             editing_id: None,
             name,
@@ -1286,6 +1284,7 @@ impl App {
             let mut auto_handoff_resume = false;
             let mut handed_over = false;
             if same_agent {
+                self.sync_chat_pane_sdk_for_profile(pane_id, target.agent, &target.id);
                 if let Some(chat) = self.chats.get_mut(&pane_id) {
                     chat.pending_driver_reconnect = false;
                     chat.stop_driver();
@@ -1399,7 +1398,12 @@ impl App {
                 }
                 self.chats.insert(pane_id, fresh);
             }
-            self.ensure_chat_driver(pane_id);
+            if same_agent {
+                self.ensure_chat_driver_silent(pane_id);
+            } else {
+                self.sync_chat_pane_sdk_for_profile(pane_id, target.agent, &target.id);
+                self.ensure_chat_driver(pane_id);
+            }
             if auto_handoff_resume {
                 let prompt = format!(
                     "Continue the interrupted task from {} ({}). Pick up right where the previous agent stopped.",
@@ -2907,6 +2911,7 @@ impl App {
             self.settings.agy_active_account = None;
         }
         Self::delete_agy_quota_snapshot(&id);
+        self.delete_profile_sdk_cache(AgentKind::Antigravity, &id);
         let tx = self.app_tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn_blocking(move || {
@@ -2934,6 +2939,7 @@ impl App {
             }
         }
         Self::rename_agy_quota_snapshot(&old_id, &new_id);
+        self.rename_profile_sdk_cache(AgentKind::Antigravity, &old_id, &new_id);
         let tx = self.app_tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn_blocking(move || {
@@ -2948,10 +2954,9 @@ impl App {
     }
 
     /// Silently reconnects open Antigravity Chat drivers under the active OS keyring account while
-    /// preserving `session_id`, `items`, `model`, `effort`, and `mode` so conversations continue
-    /// seamlessly on the exact same session via ACP `session/load`. Busy panes finish their active
-    /// turn cleanly and reconnect right after `TurnCompleted`.
-    fn reconnect_agy_chats_seamlessly(&mut self) -> (usize, usize) {
+    /// updating SDK model catalogs in place immediately and keeping `TurnState::Idle` (no session
+    /// restart UI). Busy panes finish their active turn cleanly and reconnect right after `TurnCompleted`.
+    fn reconnect_agy_chats_seamlessly(&mut self, target_profile_id: &str) -> (usize, usize) {
         let agy_panes: Vec<(PaneId, bool)> = self
             .panes
             .values()
@@ -2976,12 +2981,13 @@ impl App {
                 deferred_busy += 1;
                 continue;
             }
+            self.sync_chat_pane_sdk_for_profile(pane_id, AgentKind::Antigravity, target_profile_id);
             if let Some(chat) = self.chats.get_mut(&pane_id) {
                 chat.pending_driver_reconnect = false;
                 chat.stop_driver();
                 chat.last_error = None;
             }
-            self.ensure_chat_driver(pane_id);
+            self.ensure_chat_driver_silent(pane_id);
             reconnected += 1;
         }
         (reconnected, deferred_busy)
@@ -2990,7 +2996,8 @@ impl App {
     /// Manually reconnects open Antigravity Chat drivers under the active OS keyring account while
     /// preserving each pane's existing conversation session and history.
     pub fn agy_restart_idle_chats(&mut self) {
-        let (reconnected, deferred_busy) = self.reconnect_agy_chats_seamlessly();
+        let active_id = self.active_agy_profile_id().unwrap_or_else(|| "agy1".to_string());
+        let (reconnected, deferred_busy) = self.reconnect_agy_chats_seamlessly(&active_id);
         if reconnected > 0 && deferred_busy > 0 {
             self.toast_ok(format!(
                 "Reconnected {reconnected} Antigravity chat(s) on the same session ({deferred_busy} busy turn(s) will reconnect when done)."
@@ -3053,19 +3060,13 @@ impl App {
                 self.force_usage_refresh_now(ctx, true);
                 let now = Instant::now();
                 self.clear_profile_rate_limit(&id, now);
-                let (reconnected, deferred_busy) = self.reconnect_agy_chats_seamlessly();
-                let msg = if reconnected > 0 && deferred_busy > 0 {
+                let (reconnected, deferred_busy) = self.reconnect_agy_chats_seamlessly(&id);
+                let msg = if deferred_busy > 0 {
                     format!(
-                        "Switched Antigravity to {id} ({reconnected} chat(s) reconnected on same session; {deferred_busy} busy turn(s) will reconnect when done)."
+                        "Switched Antigravity to {id} ({deferred_busy} busy turn(s) will sync when done)."
                     )
                 } else if reconnected > 0 {
-                    format!(
-                        "Switched Antigravity to {id} ({reconnected} chat(s) continued on same session)."
-                    )
-                } else if deferred_busy > 0 {
-                    format!(
-                        "Switched Antigravity to {id} ({deferred_busy} busy chat(s) will reconnect when done)."
-                    )
+                    format!("Switched Antigravity to {id}.")
                 } else {
                     format!("Switched Antigravity to {id}. Refreshing quota…")
                 };
@@ -3082,6 +3083,7 @@ impl App {
                 }
                 self.settings.agy_active_account = Some(target_id.clone());
                 self.settings_changed();
+                invalidate_agy_quota_cache();
                 for pane in self.panes.values_mut() {
                     if pane.tracker.agent == Some(AgentKind::Antigravity)
                         || pane.last_agent == Some(AgentKind::Antigravity)
@@ -3089,8 +3091,14 @@ impl App {
                         pane.active_profile = Some(target_id.clone());
                     }
                 }
+                for chat in self.chats.values_mut() {
+                    if chat.agent == AgentKind::Antigravity {
+                        chat.pending_driver_reconnect = false;
+                        chat.stop_driver();
+                    }
+                }
                 self.agy_switched_at = Some(SystemTime::now());
-                self.force_usage_refresh_now(ctx, true);
+                self.delete_profile_sdk_cache(AgentKind::Antigravity, &target_id);
                 if let Some(rt) = self.profiles_rt.get_mut(&target_id) {
                     rt.usage.quota_groups.clear();
                     rt.usage.window_5h.used_percent = None;
@@ -3115,6 +3123,134 @@ impl App {
             crate::agy_vault::AgyVaultOutcome::Failed(err) => {
                 self.toast_err(err);
             }
+        }
+    }
+}
+
+/// Non-secret cached SDK model/effort/mode catalog per account profile (`<agent>:<profile_id>`)
+/// so switching accounts (e.g. Pro <-> Free) updates selectable models in 0ms without delay.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ProfileSdkCatalog {
+    pub models: Vec<tc_chat::ModelOption>,
+    pub efforts: Vec<String>,
+    pub modes: Vec<tc_chat::ModeOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+}
+
+impl App {
+    fn profile_sdk_cache_path() -> std::path::PathBuf {
+        paths::data_dir().join("profile_sdk_cache.json")
+    }
+
+    pub(crate) fn profile_sdk_cache_key(agent: AgentKind, profile_id: &str) -> String {
+        format!("{}:{}", agent.slug(), profile_id)
+    }
+
+    pub fn load_profile_sdk_cache(&mut self) {
+        let map: BTreeMap<String, ProfileSdkCatalog> =
+            tc_core::persist::load_json(&Self::profile_sdk_cache_path());
+        if !map.is_empty() {
+            self.profile_sdk_cache = map.into_iter().collect();
+        }
+    }
+
+    fn save_profile_sdk_cache_disk(&self) {
+        let ordered: BTreeMap<String, ProfileSdkCatalog> = self
+            .profile_sdk_cache
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let _ = tc_core::persist::save_json(&Self::profile_sdk_cache_path(), &ordered);
+    }
+
+    pub(crate) fn delete_profile_sdk_cache(&mut self, agent: AgentKind, profile_id: &str) {
+        let key = Self::profile_sdk_cache_key(agent, profile_id);
+        if self.profile_sdk_cache.remove(&key).is_some() {
+            self.save_profile_sdk_cache_disk();
+        }
+    }
+
+    pub(crate) fn rename_profile_sdk_cache(&mut self, agent: AgentKind, old_id: &str, new_id: &str) {
+        let old_key = Self::profile_sdk_cache_key(agent, old_id);
+        let new_key = Self::profile_sdk_cache_key(agent, new_id);
+        if let Some(v) = self.profile_sdk_cache.remove(&old_key) {
+            self.profile_sdk_cache.insert(new_key, v);
+            self.save_profile_sdk_cache_disk();
+        }
+    }
+
+    pub(crate) fn record_chat_pane_sdk_catalog(&mut self, pane_id: PaneId) {
+        let Some((agent, models, efforts, modes, model)) = self.chats.get(&pane_id).map(|c| {
+            (
+                c.agent,
+                c.models.clone(),
+                c.efforts.clone(),
+                c.modes.clone(),
+                c.model.clone(),
+            )
+        }) else {
+            return;
+        };
+        // Never cache synthetic `"default"` placeholder rows as an account's real SDK catalog.
+        if !models.iter().any(|m| !m.id.eq_ignore_ascii_case("default")) {
+            return;
+        }
+        let profiles = self.effective_profiles();
+        let prof_id = self
+            .panes
+            .get(&pane_id)
+            .and_then(|pn| self.resolved_pane_profile_id(pn, agent, &profiles))
+            .or_else(|| (agent == AgentKind::Antigravity).then(|| self.active_agy_profile_id()).flatten());
+        let Some(prof_id) = prof_id else {
+            return;
+        };
+        let key = Self::profile_sdk_cache_key(agent, &prof_id);
+        let selected_valid = model
+            .as_deref()
+            .and_then(|m| {
+                models
+                    .iter()
+                    .find(|opt| opt.id.eq_ignore_ascii_case(m))
+                    .map(|opt| opt.id.clone())
+                    .or_else(|| tc_chat::resolve_model_id(&models, m))
+            })
+            .or_else(|| {
+                self.profile_sdk_cache
+                    .get(&key)
+                    .and_then(|prev| prev.default_model.as_deref())
+                    .and_then(|m| tc_chat::resolve_model_id(&models, m))
+            })
+            .or_else(|| models.first().map(|m| m.id.clone()));
+        let next = ProfileSdkCatalog {
+            models,
+            efforts,
+            modes,
+            default_model: selected_valid,
+        };
+        if self.profile_sdk_cache.get(&key) == Some(&next) {
+            return;
+        }
+        self.profile_sdk_cache.insert(key, next);
+        self.save_profile_sdk_cache_disk();
+    }
+
+    pub(crate) fn sync_chat_pane_sdk_for_profile(
+        &mut self,
+        pane_id: PaneId,
+        agent: AgentKind,
+        profile_id: &str,
+    ) {
+        let key = Self::profile_sdk_cache_key(agent, profile_id);
+        let cached = self.profile_sdk_cache.get(&key).cloned();
+        let Some(chat) = self.chats.get_mut(&pane_id) else {
+            return;
+        };
+        if let Some(ref catalog) = cached {
+            chat.apply_profile_sdk_catalog(catalog);
+        } else {
+            chat.reset_models_for_uncached_account_switch();
         }
     }
 }
@@ -3207,5 +3343,32 @@ mod status_slug_tests {
         let raw = serde_json::to_string(&map).unwrap();
         let dec: BTreeMap<String, CachedAgyQuota> = serde_json::from_str(&raw).unwrap();
         assert_eq!(dec, map);
+    }
+
+    #[test]
+    fn new_profile_draft_isolates_additional_multi_profile_accounts() {
+        let existing = vec![AgentProfile {
+            id: "claude1".into(),
+            name: "Claude 1".into(),
+            agent: AgentKind::Claude,
+            config_dir: Some(std::path::PathBuf::from("/tmp/c1")),
+            api_key: None,
+            extra_env: BTreeMap::new(),
+            fallback_order: 1,
+            enabled: true,
+            daily_token_budget: None,
+            limit_5h_tokens: None,
+            limit_weekly_tokens: None,
+            account_hint: None,
+            cached_email: None,
+            cached_plan: None,
+            use_default_auth: false,
+        }];
+        let draft = ProfileDraft::new_for(AgentKind::Claude, &existing);
+        assert!(!draft.use_default_auth, "second account must not fall back to default auth dir");
+        let prof = draft.into_profile(2);
+        let unset = profiles::profile_unset_env(&prof);
+        assert!(unset.contains(&"CLAUDE_CODE_OAUTH_TOKEN"));
+        assert!(unset.contains(&"ANTHROPIC_API_KEY"));
     }
 }

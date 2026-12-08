@@ -456,16 +456,9 @@ impl App {
         let enter = ctx.input(|i| i.key_pressed(Key::Enter));
         let dark_mode = ctx.global_style().visuals.dark_mode;
         let p = style::palette(dark_mode);
-        let modal_scrim = if matches!(&dialog, Dialog::Settings(super::settings::SettingsPage::Appearance))
-            && self.settings.backdrop != tc_core::model::BackdropMode::Solid
-        {
-            Color32::from_black_alpha(if dark_mode { 56 } else { 28 })
-        } else {
-            scrim(dark_mode)
-        };
         let modal = egui::Modal::new(egui::Id::new("dialog"))
             .frame(frame(ctx))
-            .backdrop_color(modal_scrim)
+            .backdrop_color(scrim(dark_mode))
             .show(ctx, |ui| match &mut dialog {
                 Dialog::AddProject { path, name, then, found } => {
                     begin(ui, W_FORM);

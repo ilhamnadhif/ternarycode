@@ -341,7 +341,8 @@ pub async fn run(
                         mode_config_id = parsed.mode_config_id;
 
                         // Resolve TUI / saved preferences against the server's live option lists
-                        // BEFORE emitting `Ready` so we never clobber synced settings with defaults.
+                        // BEFORE emitting `Ready` so we never clobber synced settings or keep a model
+                        // only available on a different account tier (e.g. Pro vs Free).
                         let desired_model = cfg
                             .model
                             .as_deref()
@@ -355,15 +356,31 @@ pub async fn run(
                             .as_deref()
                             .and_then(|w| resolve_mode_id(&parsed.modes, w));
 
+                        let parsed_model_valid = parsed
+                            .current_model
+                            .as_deref()
+                            .and_then(|w| resolve_model_id(&parsed.models, w));
+                        let parsed_effort_valid = parsed
+                            .current_effort
+                            .as_deref()
+                            .and_then(|e| resolve_effort(&parsed.efforts, e));
+                        let parsed_mode_valid = parsed
+                            .current_mode
+                            .as_deref()
+                            .and_then(|m| resolve_mode_id(&parsed.modes, m));
+
                         let effective_model = desired_model
                             .clone()
-                            .or_else(|| parsed.current_model.clone());
+                            .or_else(|| parsed_model_valid.clone())
+                            .or_else(|| parsed.models.first().map(|m| m.id.clone()));
                         let effective_effort = desired_effort
                             .clone()
-                            .or_else(|| parsed.current_effort.clone());
+                            .or(parsed_effort_valid)
+                            .or_else(|| parsed.efforts.first().cloned());
                         let effective_mode = desired_mode
                             .clone()
-                            .or_else(|| parsed.current_mode.clone());
+                            .or(parsed_mode_valid)
+                            .or_else(|| parsed.modes.first().map(|m| m.id.clone()));
 
                         let mut caps = ProviderCapabilities::default_for(cfg.agent);
                         caps.supports_resume = can_load_session || cfg.agent != AgentKind::Custom;
@@ -375,11 +392,11 @@ pub async fn run(
                         emit(ChatEvent::Ready {
                             session_id: sid.clone(),
                             models: parsed.models,
-                            current_model: effective_model,
+                            current_model: effective_model.clone(),
                             efforts: parsed.efforts,
-                            current_effort: effective_effort,
+                            current_effort: effective_effort.clone(),
                             modes: parsed.modes,
-                            current_mode: effective_mode,
+                            current_mode: effective_mode.clone(),
                             capabilities: caps,
                         });
                         if !replay_items.is_empty() {
@@ -387,11 +404,15 @@ pub async fn run(
                         }
                         session_req_was_load = false;
 
-                        // Apply desired preferences STRICTLY SEQUENTIALLY (`model` -> `effort` -> `mode`)
-                        // because ACP servers like `agy acp` handle pipelined RPCs concurrently and
-                        // store model+effort as one combined ID (e.g. `gemini-4-hydrogen-low`).
+                        // Apply desired preferences (or replace a stale tier-invalid server model)
+                        // STRICTLY SEQUENTIALLY (`model` -> `effort` -> `mode`) because ACP servers like
+                        // `agy acp` handle pipelined RPCs concurrently and store model+effort as one
+                        // combined ID (e.g. `gemini-4-hydrogen-low`).
                         if let Some(ref s) = sid {
-                            if let Some(m) = desired_model.as_deref()
+                            let needs_model_fix = desired_model.is_some()
+                                || (parsed.current_model.is_some() && parsed_model_valid.is_none());
+                            if needs_model_fix
+                                && let Some(m) = effective_model.as_deref()
                                 && parsed.current_model.as_deref() != Some(m)
                             {
                                 pending_config_queue.push_back(QueuedAcpConfig {

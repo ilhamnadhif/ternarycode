@@ -17,6 +17,16 @@ pub const AGY_ACCOUNT: &str = "antigravity";
 /// TernaryCode's private OS keyring vault service name for saved Antigravity snapshots.
 pub const VAULT_SERVICE: &str = "com.ternarycode.agy-accounts";
 
+/// Known live Antigravity CLI OS keyring slots cleared when signing into a fresh account.
+const AGY_LIVE_CLEANUP_SLOTS: &[(&str, &str)] = &[
+    (AGY_SERVICE, AGY_ACCOUNT),
+    ("antigravity-unified", AGY_ACCOUNT),
+    ("antigravity-unified", "jetski-standalone-oauth-token"),
+    (AGY_SERVICE, "jetski-standalone-oauth-token"),
+    ("jetski-standalone-oauth-token", AGY_ACCOUNT),
+    ("jetski-standalone-oauth-token", "jetski-standalone-oauth-token"),
+];
+
 /// Background result returned to the UI thread after a manual vault operation finishes.
 #[derive(Clone, Debug)]
 pub enum AgyVaultOutcome {
@@ -124,24 +134,32 @@ pub fn switch_to_account(
 /// Prepares the live OS keyring for signing into `target_id`:
 /// - If a different Antigravity profile (`active_id`) currently holds a live login, saves its
 ///   live credential bytes into `VAULT_SERVICE / active_id` first so it is never lost.
-/// - Clears `AGY_SERVICE / AGY_ACCOUNT` so `agy` opens a fresh Google OAuth sign-in flow.
+/// - Clears all known live `agy` OS keyring slots so the sign-in flow always starts logged out.
 pub fn prepare_login_for_profile(
     store: &dyn KeyringStore,
     active_id: Option<&str>,
     target_id: &str,
 ) -> Result<Option<String>, String> {
-    let live = store.read(AGY_SERVICE, AGY_ACCOUNT)?;
-    let Some(live_bytes) = live.filter(|b| !b.is_empty()) else {
-        return Ok(None);
-    };
+    let mut live_bytes = store.read(AGY_SERVICE, AGY_ACCOUNT)?.filter(|b| !b.is_empty());
+    if live_bytes.is_none() {
+        for &(svc, acct) in &AGY_LIVE_CLEANUP_SLOTS[1..] {
+            if let Some(bytes) = store.read(svc, acct)?.filter(|b| !b.is_empty()) {
+                live_bytes = Some(bytes);
+                break;
+            }
+        }
+    }
     let mut backed_up_id = None;
-    if let Some(cur_id) = active_id
+    if let Some(bytes) = live_bytes
+        && let Some(cur_id) = active_id
         && cur_id != target_id
     {
-        store.write(VAULT_SERVICE, cur_id, &live_bytes)?;
+        store.write(VAULT_SERVICE, cur_id, &bytes)?;
         backed_up_id = Some(cur_id.to_string());
     }
-    store.delete(AGY_SERVICE, AGY_ACCOUNT)?;
+    for &(svc, acct) in AGY_LIVE_CLEANUP_SLOTS {
+        store.delete(svc, acct)?;
+    }
     Ok(backed_up_id)
 }
 
@@ -734,6 +752,26 @@ mod tests {
         assert_eq!(
             store.read(VAULT_SERVICE, "agy-personal").unwrap().as_deref(),
             Some(b"agy1-live-token".as_slice())
+        );
+    }
+
+    #[test]
+    fn prepare_login_clears_slotted_entries_even_when_primary_absent() {
+        let store = MemoryStore::default();
+        store
+            .write("antigravity-unified", "jetski-standalone-oauth-token", b"slotted-tok")
+            .unwrap();
+        let backed = prepare_login_for_profile(&store, Some("agy1"), "agy2").unwrap();
+        assert_eq!(backed.as_deref(), Some("agy1"));
+        assert_eq!(
+            store.read(VAULT_SERVICE, "agy1").unwrap().as_deref(),
+            Some(b"slotted-tok".as_slice())
+        );
+        assert_eq!(
+            store
+                .read("antigravity-unified", "jetski-standalone-oauth-token")
+                .unwrap(),
+            None
         );
     }
 

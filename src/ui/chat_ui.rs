@@ -166,7 +166,7 @@ impl App {
                 let g = ui
                     .painter()
                     .layout(text_for_measure, FontId::proportional(14.0), p.text, wrap_w);
-                let ih = (g.size().y + 14.0).clamp(39.0, 152.0);
+                let ih = (g.size().y + 6.0).clamp(24.0, 144.0);
                 (
                     c.pending_approval.clone(),
                     c.pending_question.clone(),
@@ -188,10 +188,10 @@ impl App {
         } else {
             0.0
         };
-        let min_composer_h = if narrow_bar { 126.0 } else { 100.0 };
-        let composer_h = (15.0 + chips_h + input_height + 6.0 + bar_h + 10.0)
+        let min_composer_h = if narrow_bar { 106.0 } else { 78.0 };
+        let composer_h = (11.0 + chips_h + input_height + 3.0 + bar_h + 8.0)
             .clamp(min_composer_h, (body.height() * 0.52).max(min_composer_h));
-        let bottom_margin = 18.0;
+        let bottom_margin = 14.0;
 
         let composer_rect = Rect::from_min_max(
             pos2(col_left, (body.bottom() - bottom_margin - composer_h).max(body.top() + 40.0)),
@@ -208,7 +208,7 @@ impl App {
                 (
                     !c.queued_prompts.is_empty(),
                     c.queued_prompts.len(),
-                    !c.plan.is_empty() && !c.plan_dismissed,
+                    !c.plan.is_empty(),
                     c.plan_collapsed,
                     c.plan.len(),
                     c.question_draft.active_step,
@@ -488,18 +488,12 @@ impl App {
                     option_id: opt.map(|o| o.id.clone()),
                 });
             }
-        } else if let Some(q) = chat.pending_question.clone() {
-            if q.submit_mode == QuestionSubmitMode::ReplyMessage
-                && (!composer_focused || composer_empty)
-                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
-            {
-                self.actions.push(Action::ChatDismissQuestion(pane_id));
-            }
-        } else if chat.turn_state == TurnState::Running
+        } else if let Some(q) = chat.pending_question.clone()
+            && q.submit_mode == QuestionSubmitMode::ReplyMessage
             && (!composer_focused || composer_empty)
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
         {
-            self.actions.push(Action::ChatStop(pane_id));
+            self.actions.push(Action::ChatDismissQuestion(pane_id));
         }
     }
 
@@ -1067,20 +1061,20 @@ impl App {
             chat.attachments.remove(idx);
         }
 
-        // Composer layout: clean airy framing (16px horizontal, 15px top + chips, 10px bottom).
+        // Composer layout: tight, balanced framing (16px horizontal, 11px top + chips, 8px bottom).
         // Responsive: switches bottom bar into 2 tidy non-overlapping rows when pane is narrow!
         let narrow_bar = (composer_rect.width() - 24.0) < 340.0;
         let bar_h = if narrow_bar { 58.0 } else { 30.0 };
         let input_zone = Rect::from_min_max(
-            pos2(composer_rect.left() + 16.0, composer_rect.top() + 15.0 + chips_h),
+            pos2(composer_rect.left() + 16.0, composer_rect.top() + 11.0 + chips_h),
             pos2(
                 composer_rect.right() - 16.0,
-                (composer_rect.bottom() - 10.0 - bar_h - 6.0).max(composer_rect.top() + 38.0 + chips_h),
+                (composer_rect.bottom() - 8.0 - bar_h - 3.0).max(composer_rect.top() + 24.0 + chips_h),
             ),
         );
         let bar_rect = Rect::from_min_max(
-            pos2(composer_rect.left() + 12.0, composer_rect.bottom() - 10.0 - bar_h),
-            pos2(composer_rect.right() - 12.0, composer_rect.bottom() - 10.0),
+            pos2(composer_rect.left() + 12.0, composer_rect.bottom() - 8.0 - bar_h),
+            pos2(composer_rect.right() - 12.0, composer_rect.bottom() - 8.0),
         );
         #[cfg(debug_assertions)]
         crate::devtest::record("chat-composer", input_zone);
@@ -1249,7 +1243,7 @@ impl App {
                     .id_salt(("chat-composer-scroll", pane_id))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let min_h = (input_zone.height() - 6.0).max(34.0);
+                        let min_h = (input_zone.height() - 2.0).max(20.0);
                         let edit = TextEdit::multiline(&mut chat.composer_text)
                             .id(composer_id)
                             .frame(egui::Frame::NONE)
@@ -1519,7 +1513,7 @@ impl App {
             ui.scope_builder(UiBuilder::new().max_rect(bar_rect), |ui| {
                 ui.set_clip_rect(bar_rect.intersect(ui.clip_rect()));
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.spacing_mut().item_spacing.x = 2.0;
 
                     // Clean `+` button opening Attach / Insert menu (`@` file, `/` skills, attach image/file, new chat)
                     let plus_r = ghost_icon_btn(ui, icons::PLUS, 13.5, &p);
@@ -1534,17 +1528,17 @@ impl App {
                     }
 
                     // Hairline divider
-                    let sep = ui.allocate_exact_size(vec2(7.0, 14.0), Sense::hover()).0;
+                    let sep = ui.allocate_exact_size(vec2(5.0, 14.0), Sense::hover()).0;
                     ui.painter().vline(sep.center().x, sep.y_range(), Stroke::new(1.0, p.border));
 
                     // Exact sibling reservation so left controls NEVER collide with right-aligned controls.
                     let eff_w = effort_meta.as_ref().map_or(0.0, |(_, tb, short)| {
                         let gw = ui.painter().layout_no_wrap((*short).to_string(), style::medium(12.0), p.text_muted).size().x;
-                        16.0 + if *tb >= 5 { 16.5 } else { 14.0 } + 6.0 + gw + 4.0
+                        12.0 + if *tb >= 5 { 16.5 } else { 14.0 } + 5.0 + gw + 2.0
                     });
                     let mode_w = mode_meta.as_ref().map_or(0.0, |(_, lbl)| {
                         let gw = ui.painter().layout_no_wrap(truncate_line(lbl, 18), style::medium(12.0), p.text_muted).size().x;
-                        27.0 + gw + 4.0
+                        22.0 + gw + 2.0
                     });
                     let right_w = 34.0
                         + (if chat.context_usage.has_data() { 68.0 } else { 0.0 })
@@ -1882,38 +1876,17 @@ impl App {
         }
 
         let mut toggle_collapse = false;
-        let mut close_plan = false;
         let inner = rect.shrink2(vec2(12.0, 6.0));
         ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
             ui.spacing_mut().item_spacing.y = 4.0;
 
-            // Header row: left/middle toggles collapse/expand, far-right `×` closes the plan card.
+            // Header row toggles collapse/expand cleanly; no manual close while plan/job runs.
             let (hr, _) = ui.allocate_exact_size(vec2(inner.width(), 22.0), Sense::hover());
             let cy = hr.center().y;
 
-            let close_r = Rect::from_center_size(pos2(hr.right() - 10.0, cy), vec2(20.0, 20.0));
-            let close_resp = ui
-                .interact(close_r, Id::new(("chat-plan-close", pane_id)), Sense::click())
-                .on_hover_text("Close plan");
-            if close_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                ui.painter().rect_filled(close_r, CornerRadius::same(5), p.hover);
-            }
-            ui.painter().text(
-                close_r.center(),
-                Align2::CENTER_CENTER,
-                icons::X,
-                style::icon_font(11.0),
-                if close_resp.hovered() { p.text } else { p.text_faint },
-            );
-            if close_resp.clicked() {
-                close_plan = true;
-            }
-
-            let toggle_r = Rect::from_min_max(hr.min, pos2((close_r.left() - 2.0).max(hr.left()), hr.max.y));
             let toggle_resp = ui.interact(
-                toggle_r,
+                hr,
                 Id::new(("chat-plan-toggle", pane_id)),
                 if force_compact { Sense::hover() } else { Sense::click() },
             );
@@ -1959,17 +1932,17 @@ impl App {
                     .map(|e| truncate_line(e, 58))
                     .unwrap_or_else(|| "Task plan".to_string())
             };
-            // Right side (left of close `×`): expand/collapse caret + `done/total` counter + mini bar.
-            let mut rx = close_r.left() - 4.0;
+            // Right side: expand/collapse caret + `done/total` counter + mini bar.
+            let mut rx = hr.right();
             if !force_compact {
                 ui.painter().text(
-                    pos2(rx - 6.0, cy),
+                    pos2(rx - 8.0, cy),
                     Align2::CENTER_CENTER,
                     if collapsed { icons::CARET_UP } else { icons::CARET_DOWN },
                     style::icon_font(10.5),
                     if toggle_hovered { p.text_muted } else { p.text_faint },
                 );
-                rx -= 18.0;
+                rx -= 20.0;
             }
             let count_s = format!("{done_n}/{total}");
             let cg = ui.painter().layout_no_wrap(count_s, style::mono(10.5), p.text_faint);
@@ -2082,14 +2055,7 @@ impl App {
         });
 
         let _ = dark;
-        if close_plan && let Some(c) = self.chats.get_mut(&pane_id) {
-            c.plan_dismissed = true;
-            c.plan_collapsed = false;
-            if done_n == total {
-                c.plan.clear();
-                c.plan_explanation = None;
-            }
-        } else if toggle_collapse && let Some(c) = self.chats.get_mut(&pane_id) {
+        if toggle_collapse && let Some(c) = self.chats.get_mut(&pane_id) {
             c.plan_collapsed = !c.plan_collapsed;
         }
     }
@@ -7620,19 +7586,19 @@ fn paint_model_trigger(
     p: &style::Palette,
 ) -> egui::Response {
     let fg = if open { p.text } else { p.text_muted };
-    let base_chrome_w = 8.0 + 13.0 + 6.0 + 5.0 + 10.0 + 7.0;
+    let base_chrome_w = 6.0 + 13.0 + 4.5 + 4.5 + 10.0 + 5.0;
     // Drop optional `· profile` suffix cleanly whenever horizontal room is tight so the model
     // name never gets crushed and text NEVER overflows into adjacent triggers!
     let g_prof = profile_tag.and_then(|t| {
         let g = ui.painter().layout_no_wrap(format!("· {t}"), style::mono(10.5), p.text_faint);
-        (max_width >= base_chrome_w + 5.0 + g.size().x + 48.0).then_some(g)
+        (max_width >= base_chrome_w + 4.0 + g.size().x + 48.0).then_some(g)
     });
-    let chrome_w = base_chrome_w + g_prof.as_ref().map_or(0.0, |g| 5.0 + g.size().x);
+    let chrome_w = base_chrome_w + g_prof.as_ref().map_or(0.0, |g| 4.0 + g.size().x);
     let max_lbl_w = (max_width - chrome_w).max(20.0);
     let mut lbl_job = egui::text::LayoutJob::simple_singleline(model_label.to_string(), style::medium(12.0), fg);
     lbl_job.wrap = egui::text::TextWrapping::truncate_at_width(max_lbl_w);
     let g_lbl = ui.painter().layout_job(lbl_job);
-    let w = (chrome_w + g_lbl.size().x).min(max_width).max(38.0);
+    let w = (chrome_w + g_lbl.size().x).min(max_width).max(36.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -7641,23 +7607,23 @@ fn paint_model_trigger(
     if open || resp.hovered() {
         painter.rect_filled(rect, CornerRadius::same(7), p.hover);
     }
-    let mut x = rect.left() + 8.0;
+    let mut x = rect.left() + 6.0;
     let cy = rect.center().y;
     let logo_r = Rect::from_center_size(pos2(x + 6.5, cy), vec2(13.0, 13.0));
     if !agent_logo::paint(&painter, logo_r, agent, p.text, false) {
         painter.text(logo_r.center(), Align2::CENTER_CENTER, agent.mark(), style::mono(9.5), fg);
     }
-    x += 13.0 + 6.0;
+    x += 13.0 + 4.5;
     let lw = g_lbl.size().x;
     painter.galley(pos2(x, cy - g_lbl.size().y * 0.5), g_lbl, fg);
     x += lw;
     if let Some(gp) = g_prof {
-        x += 5.0;
+        x += 4.0;
         let pw = gp.size().x;
         painter.galley(pos2(x, cy - gp.size().y * 0.5), gp, p.text_faint);
         x += pw;
     }
-    let caret_x = (x + 9.0).min(rect.right() - 8.0);
+    let caret_x = (x + 8.0).min(rect.right() - 7.0);
     painter.text(
         pos2(caret_x, cy),
         Align2::CENTER_CENTER,
@@ -7706,9 +7672,9 @@ fn paint_effort_trigger(
     let bars_w = if total_bars >= 5 { 16.5 } else { 14.0 };
     let g = (!bars_only).then(|| ui.painter().layout_no_wrap(label.to_string(), style::medium(12.0), fg));
     let w = if let Some(ref g) = g {
-        8.0 + bars_w + 6.0 + g.size().x + 8.0
+        6.0 + bars_w + 5.0 + g.size().x + 6.0
     } else {
-        6.0 + bars_w + 6.0
+        5.0 + bars_w + 5.0
     };
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
     if resp.hovered() {
@@ -7718,7 +7684,7 @@ fn paint_effort_trigger(
     if open || resp.hovered() {
         painter.rect_filled(rect, CornerRadius::same(7), p.hover);
     }
-    let bx0 = rect.left() + if bars_only { 6.0 } else { 8.0 };
+    let bx0 = rect.left() + if bars_only { 5.0 } else { 6.0 };
     let by_bot = rect.center().y + 5.0;
     let bar_spec = if total_bars >= 5 { vec2(1.8, 1.6) } else { vec2(2.0, 1.7) };
     paint_effort_bars(
@@ -7731,7 +7697,7 @@ fn paint_effort_trigger(
         p.text_ghost,
     );
     if let Some(g) = g {
-        painter.galley(pos2(bx0 + bars_w + 6.0, rect.center().y - g.size().y * 0.5), g, fg);
+        painter.galley(pos2(bx0 + bars_w + 5.0, rect.center().y - g.size().y * 0.5), g, fg);
     }
     resp
 }
@@ -7745,11 +7711,11 @@ fn paint_mode_trigger(
     p: &style::Palette,
 ) -> egui::Response {
     let fg = if open { p.text } else { p.text_muted };
-    let max_lbl_w = (max_width - 27.0).max(16.0);
+    let max_lbl_w = (max_width - 22.0).max(16.0);
     let mut job = egui::text::LayoutJob::simple_singleline(truncate_line(label, 18), style::medium(12.0), fg);
     job.wrap = egui::text::TextWrapping::truncate_at_width(max_lbl_w);
     let g = ui.painter().layout_job(job);
-    let w = (8.0 + 5.0 + 6.0 + g.size().x + 8.0).min(max_width).max(30.0);
+    let w = (6.0 + 5.0 + 5.0 + g.size().x + 6.0).min(max_width).max(28.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -7758,8 +7724,8 @@ fn paint_mode_trigger(
     if open || resp.hovered() {
         painter.rect_filled(rect, CornerRadius::same(7), p.hover);
     }
-    painter.circle_filled(pos2(rect.left() + 10.5, rect.center().y), 2.5, dot_col);
-    painter.galley(pos2(rect.left() + 19.0, rect.center().y - g.size().y * 0.5), g, fg);
+    painter.circle_filled(pos2(rect.left() + 8.5, rect.center().y), 2.5, dot_col);
+    painter.galley(pos2(rect.left() + 16.0, rect.center().y - g.size().y * 0.5), g, fg);
     resp
 }
 

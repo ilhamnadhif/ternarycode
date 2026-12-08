@@ -394,6 +394,97 @@ impl ChatSession {
         }
     }
 
+    /// Validates `self.model` and `self.effort` against `self.models` so switching accounts
+    /// (e.g. Pro -> Free) never leaves a tier-unavailable model selected.
+    pub fn reconcile_model_and_effort(&mut self, preferred_model: Option<&str>) {
+        if self.models.is_empty() {
+            return;
+        }
+        let find_valid = |models: &[ModelOption], target: &str| -> Option<String> {
+            models
+                .iter()
+                .find(|opt| opt.id.eq_ignore_ascii_case(target))
+                .map(|opt| opt.id.clone())
+                .or_else(|| resolve_model_id(models, target))
+        };
+        let valid_current = self
+            .model
+            .as_deref()
+            .and_then(|m| find_valid(&self.models, m));
+        let fallback = preferred_model
+            .and_then(|m| find_valid(&self.models, m))
+            .or_else(|| self.models.first().map(|m| m.id.clone()));
+        self.model = valid_current.or(fallback);
+        if let Some(m_id) = self.model.as_deref()
+            && let Some(found) = self.models.iter().find(|m| m.id == m_id)
+            && !found.efforts.is_empty()
+        {
+            self.efforts = found.efforts.clone();
+            self.capabilities.supports_effort = true;
+        }
+        if self.efforts.is_empty() {
+            self.effort = None;
+        } else if self
+            .effort
+            .as_deref()
+            .is_none_or(|cur| resolve_effort(&self.efforts, cur).is_none())
+        {
+            self.effort = self
+                .efforts
+                .iter()
+                .find(|e| e.eq_ignore_ascii_case("high"))
+                .cloned()
+                .or_else(|| self.efforts.first().cloned());
+        }
+    }
+
+    /// Applies an account's cached live SDK catalog immediately (0 ms) on account switch.
+    pub fn apply_profile_sdk_catalog(&mut self, catalog: &crate::ade::ProfileSdkCatalog) {
+        if !catalog.models.is_empty() {
+            self.models = catalog.models.clone();
+            self.capabilities.supports_models = true;
+            let pref = catalog.default_model.as_deref().and_then(|m| {
+                self.models
+                    .iter()
+                    .find(|opt| opt.id.eq_ignore_ascii_case(m))
+                    .map(|opt| opt.id.clone())
+                    .or_else(|| resolve_model_id(&self.models, m))
+            });
+            if let Some(p) = pref {
+                self.model = Some(p);
+            }
+        }
+        if !catalog.efforts.is_empty() {
+            self.efforts = catalog.efforts.clone();
+            self.capabilities.supports_effort = true;
+        }
+        if !catalog.modes.is_empty() {
+            self.modes = catalog.modes.clone();
+            self.capabilities.supports_modes = true;
+            if self
+                .mode
+                .as_deref()
+                .is_none_or(|md| resolve_mode_id(&self.modes, md).is_none())
+            {
+                self.mode = self.modes.first().map(|m| m.id.clone());
+            }
+        }
+        self.reconcile_model_and_effort(catalog.default_model.as_deref());
+    }
+
+    /// Clears stale account-specific models when switching to an account whose SDK models haven't
+    /// been cached yet, so tier-gated models from the previous account disappear immediately.
+    pub fn reset_models_for_uncached_account_switch(&mut self) {
+        self.models = fallback_models(self.agent);
+        self.model = None;
+        self.efforts = self
+            .models
+            .first()
+            .map(|m| m.efforts.clone())
+            .unwrap_or_default();
+        self.reconcile_model_and_effort(None);
+    }
+
     pub fn current_model_label(&self) -> String {
         if let Some(id) = self.model.as_deref()
             && let Some(opt) = self.models.iter().find(|m| m.id == id)
@@ -438,6 +529,13 @@ impl ChatSession {
         let id = self.alloc_id();
         self.items.push(ChatItem::SystemNote { id, text, is_error });
         self.scroll_to_bottom = true;
+    }
+
+    fn clear_plan(&mut self) {
+        self.plan.clear();
+        self.plan_explanation = None;
+        self.plan_collapsed = false;
+        self.plan_dismissed = false;
     }
 
     pub fn apply_event(&mut self, event: ChatEvent) {
@@ -492,6 +590,7 @@ impl ChatSession {
                     self.mode = Some(md);
                 }
                 self.capabilities = capabilities;
+                self.reconcile_model_and_effort(None);
                 if self.turn_state == TurnState::Connecting {
                     self.turn_state = TurnState::Idle;
                 }
@@ -504,16 +603,13 @@ impl ChatSession {
                 self.commands = cmds;
             }
             ChatEvent::PlanUpdated { explanation, steps } => {
-                if plan_all_done(&steps) && self.turn_state == TurnState::Idle {
-                    self.plan.clear();
-                    self.plan_explanation = None;
-                    self.plan_collapsed = false;
-                    self.plan_dismissed = false;
+                if steps.is_empty() || plan_all_done(&steps) {
+                    self.clear_plan();
                 } else {
                     let has_active = steps.iter().any(|s| s.status == PlanStepStatus::InProgress);
                     self.plan = steps;
                     self.plan_explanation = explanation;
-                    if has_active && !self.plan_dismissed {
+                    if has_active {
                         self.plan_collapsed = false;
                     }
                 }
@@ -576,6 +672,7 @@ impl ChatSession {
                 if let Some(md) = current_mode {
                     self.mode = Some(md);
                 }
+                self.reconcile_model_and_effort(None);
             }
             ChatEvent::TurnStarted { .. } => {
                 self.turn_state = TurnState::Running;
@@ -966,12 +1063,9 @@ impl ChatSession {
                     self.question_draft = QuestionDraft::default();
                 }
 
-                // Auto-close the task plan checklist once all steps finished cleanly.
-                if error.is_none() && plan_all_done(&self.plan) {
-                    self.plan.clear();
-                    self.plan_explanation = None;
-                    self.plan_collapsed = false;
-                    self.plan_dismissed = false;
+                // Auto-close the task plan checklist once all steps finish OR the job itself finishes.
+                if !waiting_reply_question || plan_all_done(&self.plan) {
+                    self.clear_plan();
                 }
 
                 if let Some(err) = error {
@@ -1012,6 +1106,7 @@ impl ChatSession {
                 self.pending_question = None;
                 self.interrupt_deadline = None;
                 self.handoff.clear();
+                self.clear_plan();
                 let failed = code.is_some_and(|c| c != 0) || self.last_error.is_some();
                 for item in self.items.iter_mut().rev().take(12) {
                     match item {
@@ -1326,16 +1421,47 @@ impl App {
 
     /// Spawns (or respawns) the live structured driver for a Chat pane.
     pub(crate) fn ensure_chat_driver(&mut self, pane_id: PaneId) {
+        self.ensure_chat_driver_inner(pane_id, true);
+    }
+
+    /// Silently swaps in a refreshed background driver without flashing `TurnState::Connecting`.
+    pub(crate) fn ensure_chat_driver_silent(&mut self, pane_id: PaneId) {
+        self.ensure_chat_driver_inner(pane_id, false);
+    }
+
+    fn ensure_chat_driver_inner(&mut self, pane_id: PaneId, set_connecting: bool) {
         if self.chats.get(&pane_id).is_some_and(|c| c.driver.is_some()) {
             return;
         }
         self.ensure_pane_hook_env(pane_id);
+        if let Some((agent, should_seed)) = self.chats.get(&pane_id).map(|c| {
+            (
+                c.agent,
+                set_connecting && !c.models.iter().any(|m| !m.id.eq_ignore_ascii_case("default")),
+            )
+        }) && should_seed
+        {
+            let profiles = self.effective_profiles();
+            let prof_id = self
+                .panes
+                .get(&pane_id)
+                .and_then(|pn| self.resolved_pane_profile_id(pn, agent, &profiles))
+                .or_else(|| (agent == AgentKind::Antigravity).then(|| self.active_agy_profile_id()).flatten());
+            if let Some(pid) = prof_id {
+                let key = Self::profile_sdk_cache_key(agent, &pid);
+                if let Some(catalog) = self.profile_sdk_cache.get(&key).cloned()
+                    && let Some(chat) = self.chats.get_mut(&pane_id)
+                {
+                    chat.apply_profile_sdk_catalog(&catalog);
+                }
+            }
+        }
         // For fresh Antigravity Chat panes with no synced/saved settings yet, honor `agy`'s own
         // local `settings.json` default (e.g. `Gemini 4 Hydrogen (Low)`) so UI matches TUI out of the box.
         if let Some((sid, needs_agy_defaults)) = self.chats.get(&pane_id).map(|c| {
             (
                 c.session_id.clone(),
-                c.agent == AgentKind::Antigravity && c.model.is_none() && c.effort.is_none(),
+                set_connecting && c.agent == AgentKind::Antigravity && c.model.is_none() && c.effort.is_none(),
             )
         }) && needs_agy_defaults
         {
@@ -1387,7 +1513,9 @@ impl App {
         };
         chat.driver_gen = chat.driver_gen.wrapping_add(1);
         let generation = chat.driver_gen;
-        chat.turn_state = TurnState::Connecting;
+        if set_connecting {
+            chat.turn_state = TurnState::Connecting;
+        }
         chat.driver_ready = false;
 
         let tx = self.app_tx.clone();
@@ -2539,7 +2667,7 @@ impl App {
             "- **`@file`** — Fuzzy-mention any workspace file or folder".into(),
             "- **`/command`** — Run built-in commands or live agent skills".into(),
             "- **`Shift+Tab`** — Cycle execution mode (including **Plan mode** on all 4 agents)".into(),
-            "- **`Esc`** — Stop an active turn · **`⌘F`** — Search messages in this chat".into(),
+            "- **`⌘F`** — Search messages in this chat".into(),
             "- **`⌘V` / Drag & Drop** — Attach screenshots, images, or workspace files".into(),
             "- **`↑` / `↓`** — Recall previous prompts · **`Shift+Enter`** — New line".into(),
             "".into(),
@@ -2941,6 +3069,7 @@ impl App {
             }
             chat.active_popover = ChatPopover::None;
         }
+        self.record_chat_pane_sdk_catalog(pane_id);
         self.mark_dirty();
     }
 
@@ -2952,6 +3081,7 @@ impl App {
             }
             chat.active_popover = ChatPopover::None;
         }
+        self.record_chat_pane_sdk_catalog(pane_id);
         self.mark_dirty();
     }
 
@@ -2963,6 +3093,7 @@ impl App {
             }
             chat.active_popover = ChatPopover::None;
         }
+        self.record_chat_pane_sdk_catalog(pane_id);
         self.mark_dirty();
     }
 
@@ -3247,6 +3378,7 @@ impl App {
                 let is_exited = matches!(event, ChatEvent::Exited { .. });
                 let is_error = matches!(event, ChatEvent::Error(_));
                 let is_ready = matches!(event, ChatEvent::Ready { .. });
+                let is_config_models = matches!(event, ChatEvent::ConfigUpdated { models: Some(_), .. });
                 let was_busy = chat.turn_state.is_busy() || chat.turn_state == TurnState::Connecting;
                 let turn_err = match &event {
                     ChatEvent::TurnCompleted { error, .. } => error.clone(),
@@ -3430,11 +3562,25 @@ impl App {
                         && new_turn_state == TurnState::Idle
                         && self.chats.get(&pane).is_some_and(|c| c.pending_driver_reconnect)
                     {
+                        let agent = self.chats.get(&pane).map(|c| c.agent);
+                        if let Some(ag) = agent {
+                            let prof_id = if ag == AgentKind::Antigravity {
+                                self.active_agy_profile_id()
+                            } else {
+                                let profiles = self.effective_profiles();
+                                self.panes
+                                    .get(&pane)
+                                    .and_then(|pn| self.resolved_pane_profile_id(pn, ag, &profiles))
+                            };
+                            if let Some(pid) = prof_id {
+                                self.sync_chat_pane_sdk_for_profile(pane, ag, &pid);
+                            }
+                        }
                         if let Some(chat) = self.chats.get_mut(&pane) {
                             chat.pending_driver_reconnect = false;
                             chat.stop_driver();
                         }
-                        self.ensure_chat_driver(pane);
+                        self.ensure_chat_driver_silent(pane);
                     }
                     if is_turn_done
                         && new_turn_state == TurnState::Idle
@@ -3451,6 +3597,9 @@ impl App {
                             self.chat_send_queued_prompt(pane, qp);
                         }
                     }
+                }
+                if is_ready || is_config_models {
+                    self.record_chat_pane_sdk_catalog(pane);
                 }
             }
         }
@@ -4047,7 +4196,7 @@ mod handoff_merge_tests {
     }
 
     #[test]
-    fn plan_auto_closes_when_completed_and_respects_manual_dismiss() {
+    fn plan_auto_closes_when_completed_or_job_finishes() {
         let mut chat = ChatSession::new(AgentKind::Antigravity, None, None);
         chat.apply_event(ChatEvent::TurnStarted { turn_id: None });
         chat.apply_event(ChatEvent::PlanUpdated {
@@ -4060,13 +4209,13 @@ mod handoff_merge_tests {
         assert_eq!(chat.plan.len(), 2);
         assert!(!chat.plan_collapsed);
 
-        // User collapses & expands freely
+        // User collapses & expands freely during an active plan
         chat.plan_collapsed = true;
         assert!(chat.plan_collapsed);
         chat.plan_collapsed = false;
         assert!(!chat.plan_collapsed);
 
-        // All steps finish while running -> visible briefly until TurnCompleted, then auto-closed
+        // All steps finish while running -> auto-closes immediately
         chat.apply_event(ChatEvent::PlanUpdated {
             explanation: Some("Implement UI".into()),
             steps: vec![
@@ -4074,21 +4223,87 @@ mod handoff_merge_tests {
                 PlanStep { label: "Step 2".into(), status: PlanStepStatus::Completed },
             ],
         });
-        assert_eq!(chat.plan.len(), 2);
-        chat.apply_event(ChatEvent::TurnCompleted { error: None, usage: None });
-        assert!(chat.plan.is_empty(), "completed plan must auto-close on TurnCompleted");
+        assert!(chat.plan.is_empty(), "completed plan must auto-close immediately");
 
-        // All-done PlanUpdated while already Idle auto-closes immediately
+        // Unfinished plan when the job finishes -> auto-closes on TurnCompleted
+        chat.apply_event(ChatEvent::TurnStarted { turn_id: None });
+        chat.apply_event(ChatEvent::PlanUpdated {
+            explanation: Some("Still pending".into()),
+            steps: vec![PlanStep { label: "Step 1".into(), status: PlanStepStatus::InProgress }],
+        });
+        assert_eq!(chat.plan.len(), 1);
+        chat.apply_event(ChatEvent::TurnCompleted { error: None, usage: None });
+        assert!(chat.plan.is_empty(), "unfinished plan must auto-close when job finishes");
+
+        // Driver exit also clears an active plan
+        chat.apply_event(ChatEvent::TurnStarted { turn_id: None });
         chat.apply_event(ChatEvent::PlanUpdated {
             explanation: None,
-            steps: vec![PlanStep { label: "Done".into(), status: PlanStepStatus::Completed }],
+            steps: vec![PlanStep { label: "Step 1".into(), status: PlanStepStatus::InProgress }],
         });
-        assert!(chat.plan.is_empty());
+        assert_eq!(chat.plan.len(), 1);
+        chat.apply_event(ChatEvent::Exited { code: Some(0), stderr_tail: String::new() });
+        assert!(chat.plan.is_empty(), "active plan must clear when process exits");
+    }
 
-        // Dismissed plan stays dismissed within turn, then resets on next TurnStarted
-        chat.apply_event(ChatEvent::TurnStarted { turn_id: None });
-        chat.plan_dismissed = true;
-        chat.apply_event(ChatEvent::TurnStarted { turn_id: None });
-        assert!(!chat.plan_dismissed);
+    #[test]
+    fn switching_account_sdk_catalogs_syncs_models_without_stale_pro_tier() {
+        let pro_catalog = crate::ade::ProfileSdkCatalog {
+            models: vec![
+                ModelOption {
+                    id: "gemini-4-neon".into(),
+                    label: "Gemini 4 Neon".into(),
+                    tag: None,
+                    efforts: vec!["low".into(), "high".into()],
+                },
+                ModelOption {
+                    id: "gemini-4-hydrogen".into(),
+                    label: "Gemini 4 Hydrogen".into(),
+                    tag: None,
+                    efforts: vec!["low".into(), "medium".into(), "high".into()],
+                },
+            ],
+            efforts: vec!["low".into(), "high".into()],
+            modes: fallback_modes(AgentKind::Antigravity),
+            default_model: Some("gemini-4-neon".into()),
+        };
+        let free_catalog = crate::ade::ProfileSdkCatalog {
+            models: vec![ModelOption {
+                id: "gemini-4-hydrogen".into(),
+                label: "Gemini 4 Hydrogen".into(),
+                tag: None,
+                efforts: vec!["low".into(), "medium".into(), "high".into()],
+            }],
+            efforts: vec!["low".into(), "medium".into(), "high".into()],
+            modes: fallback_modes(AgentKind::Antigravity),
+            default_model: Some("gemini-4-hydrogen".into()),
+        };
+
+        let mut chat = ChatSession::new(AgentKind::Antigravity, None, None);
+        chat.apply_profile_sdk_catalog(&pro_catalog);
+        assert_eq!(chat.models.len(), 2);
+        assert_eq!(chat.model.as_deref(), Some("gemini-4-neon"));
+
+        // Switch Pro -> Free: Neon vanishes instantaneously and active model falls back to Hydrogen.
+        chat.apply_profile_sdk_catalog(&free_catalog);
+        assert_eq!(chat.models.len(), 1);
+        assert_eq!(chat.models[0].id, "gemini-4-hydrogen");
+        assert_eq!(chat.model.as_deref(), Some("gemini-4-hydrogen"));
+
+        // Switch Free -> Pro: Neon returns and Pro's remembered selection is restored instantaneously.
+        chat.apply_profile_sdk_catalog(&pro_catalog);
+        assert_eq!(chat.models.len(), 2);
+        assert_eq!(chat.model.as_deref(), Some("gemini-4-neon"));
+
+        // Even if Ready omits current_model or sends only Free models, reconcile evicts Neon.
+        chat.apply_event(ChatEvent::ConfigUpdated {
+            models: Some(free_catalog.models.clone()),
+            current_model: None,
+            efforts: Some(free_catalog.efforts.clone()),
+            current_effort: None,
+            modes: None,
+            current_mode: None,
+        });
+        assert_eq!(chat.model.as_deref(), Some("gemini-4-hydrogen"));
     }
 }

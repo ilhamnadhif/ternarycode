@@ -551,6 +551,8 @@ pub fn profile_unset_env(profile: &AgentProfile) -> Vec<&'static str> {
             }
             if !has_key {
                 unset.push("ANTHROPIC_API_KEY");
+                unset.push("ANTHROPIC_AUTH_TOKEN");
+                unset.push("CLAUDE_CODE_OAUTH_TOKEN");
             }
         }
         AgentKind::Codex => {
@@ -559,6 +561,7 @@ pub fn profile_unset_env(profile: &AgentProfile) -> Vec<&'static str> {
             }
             if !has_key {
                 unset.push("OPENAI_API_KEY");
+                unset.push("CODEX_API_KEY");
             }
         }
         AgentKind::Antigravity => {
@@ -567,6 +570,7 @@ pub fn profile_unset_env(profile: &AgentProfile) -> Vec<&'static str> {
             }
             if !has_key {
                 unset.push("GEMINI_API_KEY");
+                unset.push("GOOGLE_API_KEY");
             }
         }
         AgentKind::Gemini => {
@@ -576,6 +580,7 @@ pub fn profile_unset_env(profile: &AgentProfile) -> Vec<&'static str> {
             }
             if !has_key {
                 unset.push("GEMINI_API_KEY");
+                unset.push("GOOGLE_API_KEY");
             }
         }
         AgentKind::OpenCode => {
@@ -673,7 +678,7 @@ pub fn login_command(agent: AgentKind) -> &'static str {
         AgentKind::Codex => "codex login",
         AgentKind::Gemini => "gemini",
         AgentKind::OpenCode => "opencode auth login",
-        AgentKind::Antigravity => "agy",
+        AgentKind::Antigravity => "agy acp --login",
         AgentKind::Custom => "echo 'Configure credentials for this custom profile'",
     }
 }
@@ -685,7 +690,7 @@ pub fn default_command(agent: AgentKind) -> &'static str {
         AgentKind::Codex => "codex",
         AgentKind::Gemini => "gemini",
         AgentKind::OpenCode => "opencode",
-        AgentKind::Antigravity => "agy",
+        AgentKind::Antigravity => "agy acp --login",
         AgentKind::Custom => "claude",
     }
 }
