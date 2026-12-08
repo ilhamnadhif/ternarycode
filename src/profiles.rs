@@ -1141,6 +1141,25 @@ pub fn write_handoff_context(
     Some(path)
 }
 
+/// Writes a structured, secret-redacted Chat conversation handoff markdown file so switching
+/// providers mid-conversation (`Codex -> Antigravity`, `Claude -> Codex`, etc.) carries full context.
+pub fn write_chat_handoff_context(
+    data_dir: &Path,
+    pane: PaneId,
+    from_agent_label: &str,
+    from_profile: &str,
+    transcript_md: &str,
+) -> Option<PathBuf> {
+    let dir = data_dir.join("handoffs");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("pane-{pane}.md"));
+    let out = format!(
+        "# Chat Conversation Handoff\n\nPrevious agent: `{from_agent_label}` (`{from_profile}`)\n\n{transcript_md}\n"
+    );
+    tc_core::persist::write_private(&path, out.as_bytes()).ok()?;
+    Some(path)
+}
+
 /// Formats a compact human-readable token count (`12.4k`, `1.8M`, `840`).
 pub fn format_tokens(n: u64) -> String {
     if n >= 1_000_000 {

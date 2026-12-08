@@ -1,7 +1,7 @@
 //! Codex native JSON-RPC 2.0 driver (`codex app-server`).
 //! Verified against `codex-cli 0.172.0` (`codex app-server generate-json-schema`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 use tc_core::agent::AgentKind;
@@ -101,7 +101,10 @@ pub async fn run(
     let mut known_models: Vec<ModelOption> = fallback_models(AgentKind::Codex);
     let mut pending_prompt: Option<PendingPrompt> = None;
     let mut streamed_item_text = false;
-    let mut emitted_turn_text = false;
+    let mut active_text_item_id: Option<String> = None;
+    let mut streamed_text_ids: HashSet<String> = HashSet::new();
+    let mut started_tool_ids: HashSet<String> = HashSet::new();
+    let mut assistant_block_open = false;
     let mut emitted_turn_thinking = false;
     let mut last_turn_usage: Option<TurnMetrics> = None;
     let mut pending_server_reqs: HashMap<String, PendingServerReq> = HashMap::new();
@@ -152,6 +155,7 @@ pub async fn run(
                                 PendingServerReq::Decision { rpc_id }
                             };
                             pending_server_reqs.insert(req_key.clone(), entry);
+                            assistant_block_open = false;
                             emit(ChatEvent::ApprovalRequested(PendingApproval {
                                 request_id: req_key,
                                 title: "Run shell command".into(),
@@ -175,6 +179,7 @@ pub async fn run(
                                 PendingServerReq::Decision { rpc_id }
                             };
                             pending_server_reqs.insert(req_key.clone(), entry);
+                            assistant_block_open = false;
                             emit(ChatEvent::ApprovalRequested(PendingApproval {
                                 request_id: req_key,
                                 title: "Approve file changes".into(),
@@ -207,6 +212,7 @@ pub async fn run(
                                 req_key.clone(),
                                 PendingServerReq::Permissions { rpc_id, requested },
                             );
+                            assistant_block_open = false;
                             emit(ChatEvent::ApprovalRequested(PendingApproval {
                                 request_id: req_key,
                                 title: "Approve permissions".into(),
@@ -234,6 +240,7 @@ pub async fn run(
                                     // complete while preserving the Question Card for user's reply.
                                     let _ = proc.send_json(&json!({ "id": rpc_id, "result": { "answers": {} } }));
                                 }
+                                assistant_block_open = false;
                                 emit(ChatEvent::QuestionRequested(q));
                             } else {
                                 let _ = proc.send_json(&json!({ "id": rpc_id, "result": { "answers": {} } }));
@@ -283,7 +290,10 @@ pub async fn run(
                             if let Some(ref pp) = pending_prompt {
                                 let sid = next_id();
                                 thread_start_id = Some(sid);
-                                let mut params = json!({ "cwd": cwd_str });
+                                let mut params = json!({
+                                    "cwd": cwd_str,
+                                    "sandbox": codex_sandbox_mode(pp.mode.as_deref()),
+                                });
                                 if let Some(m) = pp.model.as_deref().filter(|s| !s.is_empty() && *s != "default") {
                                     params["model"] = json!(m);
                                 }
@@ -338,14 +348,17 @@ pub async fn run(
                         if let Some(tid) = thread_id.clone() {
                             let rid = next_id();
                             thread_resume_id = Some(rid);
+                            let resolved_mode = current_mode
+                                .as_deref()
+                                .and_then(|m| resolve_mode_id(&fallback_modes(AgentKind::Codex), m));
                             let mut params = json!({
                                 "threadId": tid,
                                 "cwd": cwd_str,
+                                "sandbox": codex_sandbox_mode(resolved_mode.as_deref()),
                             });
-                            if let Some(ap) = current_mode
+                            if let Some(ap) = resolved_mode
                                 .as_deref()
-                                .and_then(|m| resolve_mode_id(&fallback_modes(AgentKind::Codex), m))
-                                .filter(|m| matches!(m.as_str(), "on-request" | "untrusted" | "never"))
+                                .filter(|m| matches!(*m, "on-request" | "untrusted" | "never"))
                             {
                                 params["approvalPolicy"] = json!(ap);
                             }
@@ -358,7 +371,10 @@ pub async fn run(
                         } else if let Some(ref pp) = pending_prompt {
                             let sid = next_id();
                             thread_start_id = Some(sid);
-                            let mut params = json!({ "cwd": cwd_str });
+                            let mut params = json!({
+                                "cwd": cwd_str,
+                                "sandbox": codex_sandbox_mode(pp.mode.as_deref()),
+                            });
                             if let Some(m) = pp.model.as_deref().filter(|s| !s.is_empty() && *s != "default") {
                                 params["model"] = json!(m);
                             }
@@ -538,7 +554,10 @@ pub async fn run(
                         }
                         "turn/started" => {
                             streamed_item_text = false;
-                            emitted_turn_text = false;
+                            active_text_item_id = None;
+                            streamed_text_ids.clear();
+                            started_tool_ids.clear();
+                            assistant_block_open = false;
                             emitted_turn_thinking = false;
                             last_turn_usage = None;
                             let tid = params
@@ -603,11 +622,26 @@ pub async fn run(
                             if let Some(delta) = params.get("delta").and_then(Value::as_str)
                                 && !delta.is_empty()
                             {
-                                if !streamed_item_text && emitted_turn_text {
-                                    emit(ChatEvent::TextDelta("\n\n".to_string()));
+                                let item_id = params
+                                    .get("itemId")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty());
+                                let switched_item = item_id.is_some()
+                                    && active_text_item_id.is_some()
+                                    && active_text_item_id.as_deref() != item_id;
+                                let starting_new_item = !streamed_item_text || switched_item;
+                                if starting_new_item && assistant_block_open && !delta.starts_with("\n\n") {
+                                    let sep = if delta.starts_with('\n') { "\n" } else { "\n\n" };
+                                    emit(ChatEvent::TextDelta(sep.to_string()));
                                 }
                                 streamed_item_text = true;
-                                emitted_turn_text = true;
+                                assistant_block_open = true;
+                                if let Some(iid) = item_id {
+                                    if active_text_item_id.as_deref() != Some(iid) {
+                                        active_text_item_id = Some(iid.to_string());
+                                    }
+                                    streamed_text_ids.insert(iid.to_string());
+                                }
                                 emit(ChatEvent::TextDelta(delta.to_string()));
                             }
                         }
@@ -621,6 +655,7 @@ pub async fn run(
                                 && !delta.is_empty()
                             {
                                 emitted_turn_thinking = true;
+                                assistant_block_open = false;
                                 emit(ChatEvent::ThinkingDelta(delta.to_string()));
                             }
                         }
@@ -631,14 +666,24 @@ pub async fn run(
                                     Some("agentMessage" | "plan")
                                 ) {
                                     streamed_item_text = false;
+                                    active_text_item_id = item
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string);
+                                } else if handle_codex_item_started(item, &mut started_tool_ids, &emit) {
+                                    assistant_block_open = false;
+                                    streamed_item_text = false;
+                                    active_text_item_id = None;
                                 }
-                                handle_codex_item_started(item, &emit);
                             }
                         }
                         "item/fileChange/patchUpdated" => {
                             let call_id = params.get("itemId").and_then(Value::as_str).unwrap_or("").to_string();
                             let (target, diff) = extract_codex_file_changes(params);
                             if !call_id.is_empty() && diff.is_some() {
+                                started_tool_ids.insert(call_id.clone());
+                                assistant_block_open = false;
                                 emit(ChatEvent::ToolStarted {
                                     call_id,
                                     kind: ToolKind::Edit,
@@ -663,8 +708,11 @@ pub async fn run(
                             if let Some(item) = params.get("item") {
                                 handle_codex_item_completed(
                                     item,
-                                    streamed_item_text,
-                                    &mut emitted_turn_text,
+                                    &mut streamed_item_text,
+                                    &mut active_text_item_id,
+                                    &streamed_text_ids,
+                                    &mut started_tool_ids,
+                                    &mut assistant_block_open,
                                     &emit,
                                 );
                             }
@@ -688,7 +736,10 @@ pub async fn run(
                         "turn/completed" => {
                             current_turn_id = None;
                             streamed_item_text = false;
-                            emitted_turn_text = false;
+                            active_text_item_id = None;
+                            streamed_text_ids.clear();
+                            started_tool_ids.clear();
+                            assistant_block_open = false;
                             emitted_turn_thinking = false;
                             let turn = params.get("turn");
                             let status = turn.and_then(|t| t.get("status")).and_then(Value::as_str).unwrap_or("");
@@ -755,7 +806,10 @@ pub async fn run(
                             mode: current_mode.clone(),
                         };
                         streamed_item_text = false;
-                        emitted_turn_text = false;
+                        active_text_item_id = None;
+                        streamed_text_ids.clear();
+                        started_tool_ids.clear();
+                        assistant_block_open = false;
                         emitted_turn_thinking = false;
                         if let Some(tid) = thread_id.clone()
                             && thread_attached
@@ -766,7 +820,10 @@ pub async fn run(
                         } else {
                             let sid = next_id();
                             thread_start_id = Some(sid);
-                            let mut params = json!({ "cwd": cwd_str });
+                            let mut params = json!({
+                                "cwd": cwd_str,
+                                "sandbox": codex_sandbox_mode(pp.mode.as_deref()),
+                            });
                             if let Some(m) = pp.model.as_deref().filter(|s| !s.is_empty() && *s != "default") {
                                 params["model"] = json!(m);
                             }
@@ -920,6 +977,14 @@ pub async fn run(
     emit(ChatEvent::Exited { code, stderr_tail });
 }
 
+fn codex_sandbox_mode(mode: Option<&str>) -> &'static str {
+    if mode == Some("plan") {
+        "read-only"
+    } else {
+        "danger-full-access"
+    }
+}
+
 fn send_turn_start(
     proc: &NdjsonProcess,
     id: i64,
@@ -992,10 +1057,11 @@ fn send_turn_start(
     if is_plan {
         params["sandboxPolicy"] = json!({ "type": "readOnly" });
     } else {
-        params["sandboxPolicy"] = json!({
-            "type": "workspaceWrite",
-            "writableRoots": [cwd]
-        });
+        // Use `dangerFullAccess` for all non-Plan modes so `.git/` writes (e.g. `git pull`,
+        // `git commit`) and network access are never blocked by `workspaceWrite`'s read-only
+        // `.git` rule or restricted network, while `approvalPolicy` continues to gate commands
+        // in `on-request` and `untrusted` modes.
+        params["sandboxPolicy"] = json!({ "type": "dangerFullAccess" });
         if let Some(ap) = pp
             .mode
             .as_deref()
@@ -1110,12 +1176,44 @@ fn parse_codex_user_input(
     crate::model::parse_questions_json(req_key, submit_mode, params.get("questions")?)
 }
 
-fn handle_codex_item_started(item: &Value, emit: &impl Fn(ChatEvent)) {
-    let id = item.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+fn codex_tool_call_id(item: &Value, itype: &str) -> String {
+    let raw = item.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    if raw.is_empty() {
+        format!("codex-{itype}")
+    } else {
+        raw.to_string()
+    }
+}
+
+fn extract_function_call_output_text(output: Option<&Value>) -> Option<String> {
+    let v = output?;
+    if let Some(s) = v.as_str() {
+        return (!s.is_empty()).then(|| s.to_string());
+    }
+    if let Some(arr) = v.as_array() {
+        let parts: Vec<&str> = arr
+            .iter()
+            .filter_map(|entry| entry.get("text").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    None
+}
+
+fn handle_codex_item_started(
+    item: &Value,
+    started_tool_ids: &mut HashSet<String>,
+    emit: &impl Fn(ChatEvent),
+) -> bool {
     let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
+    let id = codex_tool_call_id(item, itype);
     match itype {
         "commandExecution" => {
             let cmd = item.get("command").and_then(Value::as_str).unwrap_or("shell").to_string();
+            started_tool_ids.insert(id.clone());
             emit(ChatEvent::ToolStarted {
                 call_id: id,
                 kind: ToolKind::Bash,
@@ -1124,9 +1222,11 @@ fn handle_codex_item_started(item: &Value, emit: &impl Fn(ChatEvent)) {
                 input_preview: None,
                 diff: None,
             });
+            true
         }
         "fileChange" => {
             let (target, diff) = extract_codex_file_changes(item);
+            started_tool_ids.insert(id.clone());
             emit(ChatEvent::ToolStarted {
                 call_id: id,
                 kind: ToolKind::Edit,
@@ -1135,9 +1235,11 @@ fn handle_codex_item_started(item: &Value, emit: &impl Fn(ChatEvent)) {
                 input_preview: None,
                 diff,
             });
+            true
         }
         "mcpToolCall" | "dynamicToolCall" => {
             let tool = item.get("tool").and_then(Value::as_str).unwrap_or("Tool").to_string();
+            started_tool_ids.insert(id.clone());
             emit(ChatEvent::ToolStarted {
                 call_id: id,
                 kind: ToolKind::Mcp,
@@ -1146,9 +1248,41 @@ fn handle_codex_item_started(item: &Value, emit: &impl Fn(ChatEvent)) {
                 input_preview: item.get("arguments").and_then(|a| serde_json::to_string_pretty(a).ok()),
                 diff: None,
             });
+            true
+        }
+        "functionCallOutput" => {
+            let name = item.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            if name.is_empty() || matches!(name, "request_user_input" | "update_plan") {
+                return false;
+            }
+            let ns = item
+                .get("namespace")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let (kind, title, target) = if matches!(name, "exec" | "shell" | "exec_command" | "shell_command") {
+                (ToolKind::Bash, "Ran".to_string(), name.to_string())
+            } else {
+                let full = match ns {
+                    Some(prefix) => format!("{prefix}.{name}"),
+                    None => name.to_string(),
+                };
+                (ToolKind::Other, full.clone(), full)
+            };
+            started_tool_ids.insert(id.clone());
+            emit(ChatEvent::ToolStarted {
+                call_id: id,
+                kind,
+                title,
+                target,
+                input_preview: None,
+                diff: None,
+            });
+            true
         }
         "webSearch" => {
             let q = item.get("query").and_then(Value::as_str).unwrap_or("web").to_string();
+            started_tool_ids.insert(id.clone());
             emit(ChatEvent::ToolStarted {
                 call_id: id,
                 kind: ToolKind::Web,
@@ -1157,9 +1291,11 @@ fn handle_codex_item_started(item: &Value, emit: &impl Fn(ChatEvent)) {
                 input_preview: None,
                 diff: None,
             });
+            true
         }
         "imageView" => {
             let path = item.get("path").and_then(Value::as_str).unwrap_or("image").to_string();
+            started_tool_ids.insert(id.clone());
             emit(ChatEvent::ToolStarted {
                 call_id: id,
                 kind: ToolKind::Read,
@@ -1168,10 +1304,12 @@ fn handle_codex_item_started(item: &Value, emit: &impl Fn(ChatEvent)) {
                 input_preview: None,
                 diff: None,
             });
+            true
         }
         "collabAgentToolCall" => {
             let tool = item.get("tool").and_then(Value::as_str).unwrap_or("Subagent").to_string();
             let prompt = item.get("prompt").and_then(Value::as_str).unwrap_or("").to_string();
+            started_tool_ids.insert(id.clone());
             emit(ChatEvent::ToolStarted {
                 call_id: id,
                 kind: ToolKind::Other,
@@ -1180,9 +1318,11 @@ fn handle_codex_item_started(item: &Value, emit: &impl Fn(ChatEvent)) {
                 input_preview: None,
                 diff: None,
             });
+            true
         }
         "enteredReviewMode" => {
             let rev = item.get("review").and_then(Value::as_str).unwrap_or("workspace").to_string();
+            started_tool_ids.insert(id.clone());
             emit(ChatEvent::ToolStarted {
                 call_id: id,
                 kind: ToolKind::Search,
@@ -1191,8 +1331,9 @@ fn handle_codex_item_started(item: &Value, emit: &impl Fn(ChatEvent)) {
                 input_preview: None,
                 diff: None,
             });
+            true
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -1229,12 +1370,16 @@ fn summarize_codex_permissions(requested: &Value) -> String {
 
 fn handle_codex_item_completed(
     item: &Value,
-    streamed_text: bool,
-    emitted_turn_text: &mut bool,
+    streamed_item_text: &mut bool,
+    active_text_item_id: &mut Option<String>,
+    streamed_text_ids: &HashSet<String>,
+    started_tool_ids: &mut HashSet<String>,
+    assistant_block_open: &mut bool,
     emit: &impl Fn(ChatEvent),
 ) {
-    let id = item.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    let raw_id = item.get("id").and_then(Value::as_str).unwrap_or("").trim();
     let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
+    let id = codex_tool_call_id(item, itype);
     match itype {
         "agentMessage" => {
             // Codex v2 Plan mode emits structured `AsyncUserInputQuestion` arrays directly on
@@ -1242,26 +1387,41 @@ fn handle_codex_item_completed(
             // ReplyMessage Question Card instead of dropping or duplicating raw bullet lists.
             if let Some(raw_q) = item.get("questions").filter(|v| !v.is_null())
                 && let Some(q) = crate::model::parse_questions_json(
-                    if id.is_empty() { "codex-async-q" } else { &id },
+                    if raw_id.is_empty() { "codex-async-q" } else { raw_id },
                     crate::model::QuestionSubmitMode::ReplyMessage,
                     raw_q,
                 )
             {
+                *streamed_item_text = false;
+                *active_text_item_id = None;
+                *assistant_block_open = false;
                 emit(ChatEvent::QuestionRequested(q));
                 return;
             }
-            if !streamed_text
+            let already_streamed = (!raw_id.is_empty() && streamed_text_ids.contains(raw_id))
+                || (raw_id.is_empty() && *streamed_item_text);
+            if !already_streamed
                 && let Some(text) = item.get("text").and_then(Value::as_str)
                 && !text.is_empty()
             {
-                if *emitted_turn_text {
-                    emit(ChatEvent::TextDelta("\n\n".to_string()));
+                if *assistant_block_open && !text.starts_with("\n\n") {
+                    let sep = if text.starts_with('\n') { "\n" } else { "\n\n" };
+                    emit(ChatEvent::TextDelta(sep.to_string()));
                 }
-                *emitted_turn_text = true;
+                *assistant_block_open = true;
                 emit(ChatEvent::TextDelta(text.to_string()));
+            }
+            *streamed_item_text = false;
+            if raw_id.is_empty() || active_text_item_id.as_deref() == Some(raw_id) {
+                *active_text_item_id = None;
             }
         }
         "commandExecution" => {
+            if !started_tool_ids.contains(&id) && handle_codex_item_started(item, started_tool_ids, emit) {
+                *assistant_block_open = false;
+                *streamed_item_text = false;
+                *active_text_item_id = None;
+            }
             let exit = item.get("exitCode").and_then(Value::as_i64);
             let output = item.get("aggregatedOutput").and_then(Value::as_str).map(str::to_string);
             let status = if exit.is_some_and(|c| c != 0)
@@ -1279,6 +1439,11 @@ fn handle_codex_item_completed(
             });
         }
         "fileChange" => {
+            if !started_tool_ids.contains(&id) && handle_codex_item_started(item, started_tool_ids, emit) {
+                *assistant_block_open = false;
+                *streamed_item_text = false;
+                *active_text_item_id = None;
+            }
             let (_, diff) = extract_codex_file_changes(item);
             let status = if matches!(item.get("status").and_then(Value::as_str), Some("failed" | "declined")) {
                 ToolStatus::Error
@@ -1292,6 +1457,26 @@ fn handle_codex_item_completed(
                 status,
             });
         }
+        "functionCallOutput" => {
+            let started_now = !started_tool_ids.contains(&id)
+                && handle_codex_item_started(item, started_tool_ids, emit);
+            if started_now {
+                *assistant_block_open = false;
+                *streamed_item_text = false;
+                *active_text_item_id = None;
+            }
+            if started_tool_ids.contains(&id) {
+                let output = extract_function_call_output_text(item.get("output"));
+                let failed = item.get("error").is_some_and(|e| !e.is_null())
+                    || matches!(item.get("status").and_then(Value::as_str), Some("failed" | "declined"));
+                emit(ChatEvent::ToolCompleted {
+                    call_id: id,
+                    output,
+                    diff: None,
+                    status: if failed { ToolStatus::Error } else { ToolStatus::Done },
+                });
+            }
+        }
         "contextCompaction" => {
             let summary = item
                 .get("summary")
@@ -1302,18 +1487,30 @@ fn handle_codex_item_completed(
             emit(ChatEvent::Compacted { summary });
         }
         "plan" => {
-            if !streamed_text
+            let already_streamed = (!raw_id.is_empty() && streamed_text_ids.contains(raw_id))
+                || (raw_id.is_empty() && *streamed_item_text);
+            if !already_streamed
                 && let Some(text) = item.get("text").and_then(Value::as_str)
                 && !text.is_empty()
             {
-                if *emitted_turn_text {
-                    emit(ChatEvent::TextDelta("\n\n".to_string()));
+                if *assistant_block_open && !text.starts_with("\n\n") {
+                    let sep = if text.starts_with('\n') { "\n" } else { "\n\n" };
+                    emit(ChatEvent::TextDelta(sep.to_string()));
                 }
-                *emitted_turn_text = true;
+                *assistant_block_open = true;
                 emit(ChatEvent::TextDelta(text.to_string()));
+            }
+            *streamed_item_text = false;
+            if raw_id.is_empty() || active_text_item_id.as_deref() == Some(raw_id) {
+                *active_text_item_id = None;
             }
         }
         "imageView" | "enteredReviewMode" => {
+            if !started_tool_ids.contains(&id) && handle_codex_item_started(item, started_tool_ids, emit) {
+                *assistant_block_open = false;
+                *streamed_item_text = false;
+                *active_text_item_id = None;
+            }
             emit(ChatEvent::ToolCompleted {
                 call_id: id,
                 output: None,
@@ -1322,6 +1519,11 @@ fn handle_codex_item_completed(
             });
         }
         "mcpToolCall" | "dynamicToolCall" | "webSearch" | "collabAgentToolCall" => {
+            if !started_tool_ids.contains(&id) && handle_codex_item_started(item, started_tool_ids, emit) {
+                *assistant_block_open = false;
+                *streamed_item_text = false;
+                *active_text_item_id = None;
+            }
             let failed = item.get("error").is_some_and(|e| !e.is_null())
                 || item.get("status").and_then(Value::as_str) == Some("failed");
             let output = item

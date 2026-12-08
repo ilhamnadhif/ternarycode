@@ -225,9 +225,19 @@ impl App {
             self.sidebar_footer(ui, foot, sc);
             let mut top = foot.top() - GAP;
             if let Some(meter) = self.usage_meter_data() {
-                let rect = Rect::from_min_max(pos2(inner_l, top - sc.usage_h), pos2(inner_r, top));
-                if rect.top() > y + SECTION_H + 3.0 * sc.project_h {
-                    self.usage_meter(ui, rect, &meter, sc);
+                let min_top = y + SECTION_H + 3.0 * sc.project_h;
+                let full_h = meter.height(sc, false);
+                let compact_h = meter.height(sc, true);
+                let (h, compact) = if top - full_h > min_top {
+                    (full_h, false)
+                } else if top - compact_h > min_top {
+                    (compact_h, true)
+                } else {
+                    (0.0, true)
+                };
+                if h > 0.0 {
+                    let rect = Rect::from_min_max(pos2(inner_l, top - h), pos2(inner_r, top));
+                    self.usage_meter(ui, rect, &meter, sc, compact);
                     top = rect.top() - GAP;
                 }
             }
@@ -400,7 +410,7 @@ impl App {
                 || rt.usage.window_weekly.tokens.total() > 0
                 || rt.usage.window_5h.turns > 0
                 || rt.usage.window_weekly.turns > 0;
-            if pct.is_none() && !has_tokens {
+            if pct.is_none() && !has_tokens && rt.usage.quota_groups.is_empty() {
                 continue;
             }
             let eff = rt.effective_state(now);
@@ -423,116 +433,263 @@ impl App {
                 best = Some((pr, rt, pct, running, score));
             }
         }
-        let (pr, rt, pct, _, _) = best?;
-        let p5 = rt.quota_5h_used_pct(pr);
-        let pw = rt.quota_weekly_used_pct(pr);
-        let short = match (p5, pw) {
-            (Some(a), Some(b)) => a >= b,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => rt.usage.window_5h.tokens.total() > 0 || rt.usage.window_5h.turns > 0,
-        };
-        let (window, reset, tok, turns) = if short {
-            (
-                rt.window_5h_label(),
-                rt.window_5h_reset_secs(now_unix, now),
-                rt.usage.window_5h.tokens.total(),
-                rt.usage.window_5h.turns,
-            )
+        let (pr, rt, _, _, _) = best?;
+        let limited = matches!(
+            rt.effective_state(now),
+            crate::profiles::ProfileState::RateLimited | crate::profiles::ProfileState::Cooldown
+        ) || rt.is_quota_exhausted(pr, now_unix);
+
+        let mut groups: Vec<UsageGroup> = Vec::new();
+        if !rt.usage.quota_groups.is_empty() {
+            for grp in &rt.usage.quota_groups {
+                let mut buckets = Vec::new();
+                for b in &grp.buckets {
+                    let expired = b.resets_at_unix.is_some_and(|ts| ts <= now_unix);
+                    let used_pct = if expired {
+                        0.0
+                    } else {
+                        ((1.0 - b.remaining_fraction) * 100.0).clamp(0.0, 100.0)
+                    };
+                    let rem_pct = if expired {
+                        100
+                    } else {
+                        (b.remaining_fraction * 100.0).round() as u32
+                    };
+                    let short_lbl = short_window_tag(&b.window);
+                    let reset = (!expired)
+                        .then_some(b.resets_at_unix)
+                        .flatten()
+                        .and_then(|ts| {
+                            let rem = ts.saturating_sub(now_unix);
+                            (rem > 0).then(|| crate::profiles::format_countdown(rem as u64))
+                        });
+                    let mut tip = format!("{}: {} · {}% used ({rem_pct}% left)", grp.name, b.name, used_pct.round() as u32);
+                    if let Some(ref rs) = reset {
+                        tip.push_str(&format!(" · resets in {rs}"));
+                    }
+                    buckets.push(UsageBucket {
+                        label: short_lbl,
+                        full_label: b.name.clone(),
+                        pct: Some(used_pct),
+                        fallback_metric: String::new(),
+                        reset,
+                        tooltip: tip,
+                    });
+                }
+                if !buckets.is_empty() {
+                    groups.push(UsageGroup {
+                        name: Some(short_group_name(&grp.name)),
+                        buckets,
+                    });
+                }
+            }
         } else {
-            (
-                rt.window_weekly_label(),
-                rt.window_weekly_reset_secs(now_unix),
-                rt.usage.window_weekly.tokens.total(),
-                rt.usage.window_weekly.turns,
-            )
-        };
-        let metric = if let Some(v) = pct {
-            format!("{}%", v.round() as u32)
-        } else if tok > 0 {
-            tf("{} tok", &[&crate::profiles::format_tokens(tok)])
-        } else {
-            tf("{} turns", &[&turns.to_string()])
-        };
+            let p5 = rt.quota_5h_used_pct(pr);
+            let pw = rt.quota_weekly_used_pct(pr);
+            let mut buckets = Vec::new();
+            let r5 = rt.window_5h_reset_secs(now_unix, now).map(crate::profiles::format_countdown);
+            let rw = rt.window_weekly_reset_secs(now_unix).map(crate::profiles::format_countdown);
+            let l5 = rt.window_5h_label();
+            let lw = rt.window_weekly_label();
+            if let Some(v5) = p5 {
+                let mut tip = format!("{l5} window: {}% used", v5.round() as u32);
+                if let Some(ref rs) = r5 {
+                    tip.push_str(&format!(" · resets in {rs}"));
+                }
+                buckets.push(UsageBucket {
+                    label: short_window_tag(&l5),
+                    full_label: l5.clone(),
+                    pct: Some(v5),
+                    fallback_metric: String::new(),
+                    reset: r5.clone(),
+                    tooltip: tip,
+                });
+            }
+            if let Some(vw) = pw {
+                let mut tip = format!("{lw} window: {}% used", vw.round() as u32);
+                if let Some(ref rs) = rw {
+                    tip.push_str(&format!(" · resets in {rs}"));
+                }
+                buckets.push(UsageBucket {
+                    label: short_window_tag(&lw),
+                    full_label: lw.clone(),
+                    pct: Some(vw),
+                    fallback_metric: String::new(),
+                    reset: rw.clone(),
+                    tooltip: tip,
+                });
+            }
+            if buckets.is_empty() {
+                // Local token/turn fallback when provider doesn't expose quota %
+                let t5 = rt.usage.window_5h.tokens.total();
+                let tw = rt.usage.window_weekly.tokens.total();
+                let m5 = if t5 > 0 {
+                    crate::profiles::format_tokens(t5)
+                } else {
+                    format!("{}t", rt.usage.window_5h.turns)
+                };
+                let mw = if tw > 0 {
+                    crate::profiles::format_tokens(tw)
+                } else {
+                    format!("{}t", rt.usage.window_weekly.turns)
+                };
+                buckets.push(UsageBucket {
+                    label: short_window_tag(&l5),
+                    full_label: l5,
+                    pct: None,
+                    fallback_metric: m5.clone(),
+                    reset: r5,
+                    tooltip: format!("5h local usage: {m5}"),
+                });
+                buckets.push(UsageBucket {
+                    label: short_window_tag(&lw),
+                    full_label: lw,
+                    pct: None,
+                    fallback_metric: mw.clone(),
+                    reset: rw,
+                    tooltip: format!("Weekly local usage: {mw}"),
+                });
+            }
+            groups.push(UsageGroup { name: None, buckets });
+        }
+
+        let plan = self.profile_display_plan(pr, rt);
         Some(UsageMeter {
             agent: pr.agent,
             label: format!("{} · {}", short_agent(pr.agent), pr.id),
-            pct,
-            metric,
-            window,
-            reset: reset.map(|s| tf("resets {}", &[&crate::profiles::format_countdown(s)])),
-            limited: matches!(rt.effective_state(now), crate::profiles::ProfileState::RateLimited | crate::profiles::ProfileState::Cooldown)
-                || rt.is_quota_exhausted(pr, now_unix),
+            plan,
+            groups,
+            limited,
         })
     }
 
-    /// The meter: the agent's mark, "Claude · claude1", how much is used, a bar, the window and
-    /// when it resets. A click opens Accounts & usage.
-    fn usage_meter(&mut self, ui: &mut Ui, rect: Rect, m: &UsageMeter, sc: SidebarScale) {
+    /// Circular-gauge usage card at the foot of the sidebar: shows daily/5h + weekly windows
+    /// (and all model groups for providers like Antigravity). Clicking opens Accounts & usage.
+    fn usage_meter(&mut self, ui: &mut Ui, rect: Rect, m: &UsageMeter, sc: SidebarScale, compact: bool) {
         let p = style::pal(ui);
+        let dark = ui.visuals().dark_mode;
         let r = ui.interact(rect, egui::Id::new("usage-meter"), Sense::click());
         #[cfg(debug_assertions)]
         crate::devtest::record("usage-meter", rect);
         let painter = ui.painter();
         let open = self.monitor_popover;
-        painter.rect_filled(rect, CornerRadius::same(8), if r.hovered() || open { p.subtle } else { p.hover });
+        let card_fill = if r.hovered() || open { p.subtle } else { p.hover };
+        painter.rect_filled(rect, CornerRadius::same(10), card_fill);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(10),
+            Stroke::new(1.0, if r.hovered() || open { p.border_strong } else { p.border }),
+            StrokeKind::Inside,
+        );
         if r.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        let inner = rect.shrink(10.0);
-        let av = sc.icon;
-        let row1 = inner.top() + av / 2.0;
-        kit::paint_agent_avatar(painter, Rect::from_center_size(pos2(inner.left() + av / 2.0, row1), vec2(av, av)), Some(m.agent), &p);
-        let pg = painter.layout_no_wrap(m.metric.clone(), style::mono(sc.data), p.text_muted);
-        let pw = pg.size().x;
-        painter.galley(pos2(inner.right() - pw, row1 - pg.size().y / 2.0), pg, p.text_muted);
-        let mut job = egui::text::LayoutJob::simple_singleline(m.label.clone(), style::medium(sc.small), p.text);
-        job.wrap = egui::text::TextWrapping::truncate_at_width((inner.width() - (av + 8.0) - pw - 8.0).max(20.0));
-        let g = painter.layout_job(job);
-        painter.galley(pos2(inner.left() + av + 8.0, row1 - g.size().y / 2.0), g, p.text);
-        let track_y = inner.center().y;
-        let row3 = inner.bottom() - sc.label / 2.0;
-        if let Some(pct) = m.pct {
-            let track = Rect::from_min_size(pos2(inner.left(), track_y - 2.0), vec2(inner.width(), 4.0));
-            painter.rect_filled(track, CornerRadius::same(2), p.subtle);
-            let fill_c = if m.limited || pct >= 90.0 { p.rate_limited } else { p.accent };
-            let fw = (track.width() * (pct / 100.0).clamp(0.0, 1.0)).max(if pct > 0.0 { 4.0 } else { 0.0 });
-            painter.rect_filled(Rect::from_min_size(track.min, vec2(fw, 4.0)), CornerRadius::same(2), fill_c);
-            let mut right_w = 0.0;
-            if let Some(reset) = &m.reset {
-                ui.ctx().request_repaint_after(std::time::Duration::from_secs(30));
-                let rg = painter.layout_no_wrap(reset.clone(), egui::FontId::proportional(sc.label), p.text_faint);
-                right_w = rg.size().x + 6.0;
-                painter.galley(pos2(inner.right() - rg.size().x, row3 - rg.size().y / 2.0), rg, p.text_faint);
+
+        let inner = rect.shrink2(vec2(10.0, 9.0));
+        let av = (sc.icon - 1.0).max(14.0);
+        let row1_y = inner.top() + av * 0.5;
+        kit::paint_agent_avatar(
+            painter,
+            Rect::from_center_size(pos2(inner.left() + av * 0.5, row1_y), vec2(av, av)),
+            Some(m.agent),
+            &p,
+        );
+
+        // Optional crisp plan badge + subtle chevron on the right of the header row
+        let mut right_edge = inner.right();
+        let chev_x = right_edge - 4.0;
+        painter.text(
+            pos2(chev_x, row1_y),
+            Align2::CENTER_CENTER,
+            icons::CARET_RIGHT,
+            style::icon_font(10.0),
+            if r.hovered() || open { p.text_muted } else { p.text_ghost },
+        );
+        right_edge -= 13.0;
+        if let Some(ref plan) = m.plan {
+            let pg = painter.layout_no_wrap(plan.clone(), style::mono_semibold((sc.label - 1.5).max(8.5)), p.accent_text);
+            let pw = pg.size().x + 8.0;
+            if right_edge - pw > inner.left() + av + 58.0 {
+                let pr = Rect::from_min_size(pos2(right_edge - pw, row1_y - 7.5), vec2(pw, 15.0));
+                painter.rect_filled(pr, CornerRadius::same(4), style::tint(p.accent, dark));
+                painter.galley(pr.center() - pg.size() * 0.5, pg, p.accent_text);
+                right_edge = pr.left() - 6.0;
             }
-            let left_room = (inner.width() - right_w).max(20.0);
-            let mut lj = egui::text::LayoutJob::simple_singleline(
-                tf("{} window", &[&m.window]),
-                egui::FontId::proportional(sc.label),
-                p.text_faint,
-            );
-            lj.wrap = egui::text::TextWrapping::truncate_at_width(left_room);
-            let lg = painter.layout_job(lj);
-            painter.galley(pos2(inner.left(), row3 - lg.size().y / 2.0), lg, p.text_faint);
-        } else {
-            // Provider does not expose server quota % (e.g. Antigravity CLI): draw a clean divider
-            // instead of a misleading empty 0% progress bar.
-            painter.hline(inner.left()..=inner.right(), track_y, Stroke::new(1.0, p.border));
-            let right = m.reset.as_deref().unwrap_or_else(|| t("Local only"));
-            let rg = painter.layout_no_wrap(right.to_string(), egui::FontId::proportional(sc.label), p.text_faint);
-            let right_w = rg.size().x + 6.0;
-            painter.galley(pos2(inner.right() - rg.size().x, row3 - rg.size().y / 2.0), rg, p.text_faint);
-            let left_room = (inner.width() - right_w).max(20.0);
-            let mut lj = egui::text::LayoutJob::simple_singleline(
-                tf("{} local", &[&m.window]),
-                egui::FontId::proportional(sc.label),
-                p.text_faint,
-            );
-            lj.wrap = egui::text::TextWrapping::truncate_at_width(left_room);
-            let lg = painter.layout_job(lj);
-            painter.galley(pos2(inner.left(), row3 - lg.size().y / 2.0), lg, p.text_faint);
         }
-        if r.on_hover_text(t("Accounts & usage")).clicked() {
+
+        let title_x = inner.left() + av + 7.0;
+        let mut job = egui::text::LayoutJob::simple_singleline(m.label.clone(), style::medium(sc.small), p.text);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((right_edge - title_x).max(24.0));
+        let g = painter.layout_job(job);
+        painter.galley(pos2(title_x, row1_y - g.size().y * 0.5), g, p.text);
+
+        let mut y = inner.top() + av + 7.0;
+        let mut any_reset = false;
+        let visible_groups: &[UsageGroup] = if compact && !m.groups.is_empty() {
+            &m.groups[..1]
+        } else {
+            &m.groups[..]
+        };
+
+        for (g_ix, grp) in visible_groups.iter().enumerate() {
+            if g_ix > 0 {
+                y += 4.0;
+                painter.hline(inner.left()..=inner.right(), y, Stroke::new(1.0, style::soft(p.border, 0.7)));
+                y += 5.0;
+            }
+            if let Some(ref gname) = grp.name {
+                let mut gj = egui::text::LayoutJob::simple_singleline(
+                    gname.clone(),
+                    style::medium((sc.label - 0.5).max(9.5)),
+                    p.text_faint,
+                );
+                gj.wrap = egui::text::TextWrapping::truncate_at_width(inner.width());
+                let gg = painter.layout_job(gj);
+                painter.galley(pos2(inner.left(), y), gg, p.text_faint);
+                y += 15.0;
+            }
+
+            if grp.buckets.len() == 1 {
+                let b = &grp.buckets[0];
+                if b.reset.is_some() {
+                    any_reset = true;
+                }
+                let cell = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), 30.0));
+                paint_sidebar_single_gauge(painter, cell, b, m.limited, sc, &p);
+                y += 30.0;
+            } else {
+                let pairs: Vec<&[UsageBucket]> = grp.buckets.chunks(2).collect();
+                for (p_ix, pair) in pairs.iter().enumerate() {
+                    if p_ix > 0 {
+                        y += 4.0;
+                    }
+                    let row_h = 28.0;
+                    let col_gap = 6.0;
+                    let half_w = ((inner.width() - col_gap) * 0.5).max(60.0);
+                    for (ci, b) in pair.iter().enumerate() {
+                        if b.reset.is_some() {
+                            any_reset = true;
+                        }
+                        let cx0 = inner.left() + ci as f32 * (half_w + col_gap);
+                        let cell = Rect::from_min_size(pos2(cx0, y), vec2(half_w, row_h));
+                        paint_sidebar_mini_gauge(painter, cell, b, m.limited, sc, &p);
+                    }
+                    y += row_h;
+                }
+            }
+        }
+
+        if any_reset {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(30));
+        }
+
+        let mut tip_lines = vec![format!("{} — {}", m.label, t("Accounts & usage"))];
+        for grp in &m.groups {
+            for b in &grp.buckets {
+                tip_lines.push(b.tooltip.clone());
+            }
+        }
+        if r.on_hover_text(tip_lines.join("\n")).clicked() {
             self.monitor_popover = !self.monitor_popover;
             if self.monitor_popover {
                 self.request_usage_refresh(std::time::Instant::now());
@@ -1605,14 +1762,249 @@ impl RowMark {
 
 
 /// The account in use, for the meter at the foot.
+struct UsageBucket {
+    label: String,
+    full_label: String,
+    pct: Option<f32>,
+    fallback_metric: String,
+    reset: Option<String>,
+    tooltip: String,
+}
+
+struct UsageGroup {
+    name: Option<String>,
+    buckets: Vec<UsageBucket>,
+}
+
 struct UsageMeter {
     agent: tc_core::agent::AgentKind,
     label: String,
-    pct: Option<f32>,
-    metric: String,
-    window: String,
-    reset: Option<String>,
+    plan: Option<String>,
+    groups: Vec<UsageGroup>,
     limited: bool,
+}
+
+impl UsageMeter {
+    fn height(&self, sc: SidebarScale, compact: bool) -> f32 {
+        let av = (sc.icon - 1.0).max(14.0);
+        let mut h = 18.0 + av + 7.0;
+        let slice: &[UsageGroup] = if compact && !self.groups.is_empty() {
+            &self.groups[..1]
+        } else {
+            &self.groups[..]
+        };
+        for (idx, grp) in slice.iter().enumerate() {
+            if idx > 0 {
+                h += 9.0;
+            }
+            if grp.name.is_some() {
+                h += 15.0;
+            }
+            if grp.buckets.len() == 1 {
+                h += 30.0;
+            } else {
+                let rows = grp.buckets.len().div_ceil(2) as f32;
+                h += rows * 28.0 + (rows - 1.0).max(0.0) * 4.0;
+            }
+        }
+        h.max(sc.usage_h)
+    }
+}
+
+fn short_window_tag(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    if low == "5h" || low.starts_with("5-") || low.contains("5 hour") {
+        "5h".to_string()
+    } else if low == "daily" || low == "24h" || low.contains("day") && !low.contains("7") && !low.contains("30") {
+        "Daily".to_string()
+    } else if low == "weekly" || low == "wk" || low.contains("week") || low.contains("7-day") || low.contains("7d") {
+        "Wk".to_string()
+    } else if low.contains("30") || low.contains("month") {
+        "30d".to_string()
+    } else {
+        raw.split_whitespace().next().unwrap_or(raw).to_string()
+    }
+}
+
+fn short_group_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("gemini models") {
+        "Gemini".to_string()
+    } else if trimmed.eq_ignore_ascii_case("claude and gpt models") {
+        "Claude & GPT".to_string()
+    } else {
+        trimmed.strip_suffix(" models").or_else(|| trimmed.strip_suffix(" Models")).unwrap_or(trimmed).to_string()
+    }
+}
+
+fn gauge_color(pct: f32, limited: bool, p: &style::Palette) -> egui::Color32 {
+    if limited || pct >= 90.0 {
+        p.rate_limited
+    } else if pct >= 75.0 {
+        p.warn
+    } else {
+        p.accent
+    }
+}
+
+/// Paints an anti-aliased circular progress ring starting at 12 o'clock with smooth rounded caps.
+fn paint_ring(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    stroke_w: f32,
+    pct: Option<f32>,
+    limited: bool,
+    p: &style::Palette,
+) {
+    let dark = p.is_dark();
+    let track_col = if dark {
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 26)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(24, 26, 32, 26)
+    };
+    painter.circle_stroke(center, radius, Stroke::new(stroke_w, track_col));
+    let Some(pct) = pct else { return };
+    let ratio = (pct / 100.0).clamp(0.0, 1.0);
+    if ratio <= 0.005 {
+        return;
+    }
+    let col = gauge_color(pct, limited, p);
+    let segs = ((ratio * 32.0).ceil() as usize).max(4);
+    let start = -std::f32::consts::FRAC_PI_2;
+    let pts: Vec<egui::Pos2> = (0..=segs)
+        .map(|k| {
+            let a = start + ratio * std::f32::consts::TAU * (k as f32 / segs as f32);
+            pos2(center.x + a.cos() * radius, center.y + a.sin() * radius)
+        })
+        .collect();
+    let cap_r = stroke_w * 0.48;
+    if let Some(&first) = pts.first() {
+        painter.circle_filled(first, cap_r, col);
+    }
+    if let Some(&last) = pts.last() {
+        painter.circle_filled(last, cap_r, col);
+    }
+    painter.add(egui::Shape::line(pts, Stroke::new(stroke_w, col)));
+}
+
+/// Compact half-width circular gauge cell (`[Ring]  5h 89% / ↻ 3h 21m`) for 2-column window pairs.
+fn paint_sidebar_mini_gauge(
+    painter: &egui::Painter,
+    cell: Rect,
+    b: &UsageBucket,
+    limited: bool,
+    sc: SidebarScale,
+    p: &style::Palette,
+) {
+    let cp = painter.with_clip_rect(cell.intersect(painter.clip_rect()));
+    let radius = 9.0;
+    let ring_c = pos2(cell.left() + radius + 1.5, cell.center().y);
+    paint_ring(&cp, ring_c, radius, 2.5, b.pct, limited, p);
+
+    let tx = ring_c.x + radius + 6.0;
+    let avail = (cell.right() - tx).max(16.0);
+    let top_y = cell.top() + 1.5;
+    let bot_y = cell.bottom() - 12.0;
+
+    let lbl_g = cp.layout_no_wrap(b.label.clone(), style::medium((sc.label - 0.5).max(9.5)), p.text_muted);
+    let (val_str, val_col) = if let Some(pct) = b.pct {
+        let col = if pct >= 75.0 || limited {
+            gauge_color(pct, limited, p)
+        } else if pct > 0.0 {
+            p.text
+        } else {
+            p.text_faint
+        };
+        (format!("{}%", pct.round() as u32), col)
+    } else {
+        (b.fallback_metric.clone(), p.text_muted)
+    };
+    let val_g = cp.layout_no_wrap(val_str, style::mono_semibold((sc.data - 0.5).max(10.0)), val_col);
+    let lw = lbl_g.size().x;
+    cp.galley(pos2(tx, top_y), lbl_g, p.text_muted);
+    let vx = (tx + lw + 4.0).min(cell.right() - val_g.size().x).max(tx + lw + 2.0);
+    cp.galley(pos2(vx, top_y - 0.5), val_g, val_col);
+
+    if let Some(ref rs) = b.reset {
+        cp.text(
+            pos2(tx + 4.0, bot_y + 5.5),
+            Align2::CENTER_CENTER,
+            icons::CLOCK_COUNTER_CLOCKWISE,
+            style::icon_font(9.5),
+            p.text_faint,
+        );
+        let rx = tx + 11.0;
+        let mut sj = egui::text::LayoutJob::simple_singleline(
+            rs.clone(),
+            egui::FontId::proportional((sc.label - 1.0).max(9.0)),
+            p.text_faint,
+        );
+        sj.wrap = egui::text::TextWrapping::truncate_at_width((cell.right() - rx).max(12.0));
+        let sg = cp.layout_job(sj);
+        cp.galley(pos2(rx, bot_y), sg, p.text_faint);
+    } else {
+        let sub = if b.pct.is_some() { t("Ready") } else { t("Local") };
+        let mut sj = egui::text::LayoutJob::simple_singleline(
+            sub.to_string(),
+            egui::FontId::proportional((sc.label - 1.0).max(9.0)),
+            p.text_faint,
+        );
+        sj.wrap = egui::text::TextWrapping::truncate_at_width(avail);
+        let sg = cp.layout_job(sj);
+        cp.galley(pos2(tx, bot_y), sg, p.text_faint);
+    }
+}
+
+/// Full-width circular gauge row for 1-window providers (e.g. Codex Free 30-day window).
+fn paint_sidebar_single_gauge(
+    painter: &egui::Painter,
+    cell: Rect,
+    b: &UsageBucket,
+    limited: bool,
+    sc: SidebarScale,
+    p: &style::Palette,
+) {
+    let cp = painter.with_clip_rect(cell.intersect(painter.clip_rect()));
+    let radius = 11.0;
+    let ring_c = pos2(cell.left() + radius + 2.0, cell.center().y);
+    paint_ring(&cp, ring_c, radius, 2.8, b.pct, limited, p);
+
+    let tx = ring_c.x + radius + 9.0;
+    let top_y = cell.top() + 2.0;
+    let bot_y = cell.bottom() - 12.5;
+
+    let (val_str, val_col) = if let Some(pct) = b.pct {
+        let col = if pct >= 75.0 || limited {
+            gauge_color(pct, limited, p)
+        } else {
+            p.text
+        };
+        (format!("{}%", pct.round() as u32), col)
+    } else {
+        (b.fallback_metric.clone(), p.text_muted)
+    };
+    let vg = cp.layout_no_wrap(val_str, style::mono_semibold(sc.data), val_col);
+    let vw = vg.size().x;
+    cp.galley(pos2(cell.right() - vw, top_y), vg, val_col);
+
+    let mut lj = egui::text::LayoutJob::simple_singleline(
+        tf("{} window", &[&b.full_label]),
+        style::medium((sc.small - 0.5).max(10.5)),
+        p.text_muted,
+    );
+    lj.wrap = egui::text::TextWrapping::truncate_at_width((cell.right() - vw - 6.0 - tx).max(20.0));
+    let lg = cp.layout_job(lj);
+    cp.galley(pos2(tx, top_y), lg, p.text_muted);
+
+    let sub = match &b.reset {
+        Some(rs) => tf("resets in {}", &[rs]),
+        None => t("Ready").to_string(),
+    };
+    let mut sj = egui::text::LayoutJob::simple_singleline(sub, egui::FontId::proportional((sc.label - 0.5).max(9.5)), p.text_faint);
+    sj.wrap = egui::text::TextWrapping::truncate_at_width((cell.right() - tx).max(20.0));
+    let sg = cp.layout_job(sj);
+    cp.galley(pos2(tx, bot_y), sg, p.text_faint);
 }
 
 /// An agent's short name in the meter ("Claude", "Codex").

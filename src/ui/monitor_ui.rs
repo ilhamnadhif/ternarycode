@@ -360,17 +360,21 @@ impl App {
                                                 && !(is_agy && cur_pane_agent == Some(AgentKind::Antigravity))
                                                 && (!is_agy || is_active_agy)
                                                 && cur_pane_profile.as_deref() != Some(prof.id.as_str())
-                                                && (self.settings.failover.cross_provider
-                                                    || cur_pane_agent.is_none_or(|a| prof.agent == a))
                                                 && rt.is_ready(prof, now)
                                             {
+                                                let cross = cur_pane_agent.is_some_and(|a| a != prof.agent);
                                                 let bw = kit::button_width(ui, Some(icons::ARROWS_CLOCKWISE), t("Switch"), None, true);
                                                 let br = Rect::from_min_size(pos2(pill.left() - 6.0 - bw, cy - 11.0), vec2(bw, 22.0));
                                                 right_limit = br.left() - 6.0;
                                                 let b = ui.scope_builder(egui::UiBuilder::new().max_rect(br), |ui| {
                                                     kit::button_ex(ui, kit::Kind::Ghost, Some(icons::ARROWS_CLOCKWISE), t("Switch"), true)
                                                 }).inner;
-                                                if b.on_hover_text(tf("Resume the pane in view on {}", &[&prof.id])).clicked() {
+                                                let tip = if cross {
+                                                    tf("Hand over the conversation in view to {}", &[&prof.id])
+                                                } else {
+                                                    tf("Resume the pane in view on {}", &[&prof.id])
+                                                };
+                                                if b.on_hover_text(tip).clicked() {
                                                     self.actions.push(Action::ResumeWithProfile { pane: pane_id, profile_id: prof.id.clone() });
                                                     self.monitor_popover = false;
                                                 }

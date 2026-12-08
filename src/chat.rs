@@ -94,6 +94,15 @@ pub struct QuestionDraft {
     pub selections: BTreeMap<usize, Vec<String>>,
 }
 
+/// Context carried over when a Chat pane switches to a different agent provider (e.g. Codex -> Antigravity).
+#[derive(Clone, Debug)]
+pub struct PendingChatHandoff {
+    pub from_agent: AgentKind,
+    pub from_profile: String,
+    pub handoff_path: Option<PathBuf>,
+    pub inline_context: String,
+}
+
 /// Per-pane live Chat session state (only allocated when a pane uses Chat mode).
 pub struct ChatSession {
     pub agent: AgentKind,
@@ -155,6 +164,9 @@ pub struct ChatSession {
     /// keyring account while streaming); executes right when the active turn completes, keeping
     /// `session_id` and `items` intact.
     pub pending_driver_reconnect: bool,
+    /// Cross-provider conversation context ready to be injected on the next prompt after switching
+    /// a Chat pane from one agent provider to another (e.g. `Codex -> Antigravity`).
+    pub pending_handoff: Option<PendingChatHandoff>,
     /// True once at least one user prompt or hydrated turn exists in this session (prevents
     /// passing an unpersisted empty Claude init UUID to `--resume` when switching back early).
     pub has_turns: bool,
@@ -249,6 +261,7 @@ impl ChatSession {
             driver: None,
             driver_ready: false,
             pending_driver_reconnect: false,
+            pending_handoff: None,
             has_turns: false,
             from_terminal_agent: false,
             handoff_syncing: false,
@@ -518,6 +531,9 @@ impl ChatSession {
                 if let Some(ChatItem::Thinking { text, done: false, .. }) = self.items.last_mut() {
                     text.push_str(&delta);
                 } else {
+                    if let Some(ChatItem::Assistant { done, .. }) = self.items.last_mut() {
+                        *done = true;
+                    }
                     let id = self.alloc_id();
                     self.thinking_started_at = Some(Instant::now());
                     self.items.push(ChatItem::Thinking {
@@ -1853,7 +1869,7 @@ impl App {
         self.send_chat_turn_with(pane_id, text.clone(), text, Some(qp.attachments), false);
     }
 
-    fn send_chat_turn_now(&mut self, pane_id: PaneId, display_text: String, wire_text: String) {
+    pub(crate) fn send_chat_turn_now(&mut self, pane_id: PaneId, display_text: String, wire_text: String) {
         self.send_chat_turn_with(pane_id, display_text, wire_text, None, true);
     }
 
@@ -1861,7 +1877,7 @@ impl App {
         &mut self,
         pane_id: PaneId,
         display_text: String,
-        wire_text: String,
+        mut wire_text: String,
         explicit_attachments: Option<Vec<ChatAttachment>>,
         clear_composer: bool,
     ) {
@@ -1869,6 +1885,29 @@ impl App {
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return;
         };
+        if let Some(ho) = chat.pending_handoff.take() {
+            let mut wrapped = format!(
+                "<conversation_handoff from=\"{} ({})\"",
+                ho.from_agent.label(),
+                ho.from_profile
+            );
+            if let Some(ref hp) = ho.handoff_path {
+                wrapped.push_str(&format!(" file=\"{}\"", hp.display()));
+            }
+            wrapped.push_str(
+                ">\nThe user switched this chat conversation from another AI agent. Continue seamlessly with full awareness of the prior conversation below. Do not mention this handoff wrapper unless asked.\n\n",
+            );
+            wrapped.push_str(&ho.inline_context);
+            wrapped.push_str("\n</conversation_handoff>\n\n");
+            if wire_text.trim().is_empty() {
+                wrapped.push_str(
+                    "Please continue based on the handed-over conversation and any attached files.",
+                );
+            } else {
+                wrapped.push_str(&wire_text);
+            }
+            wire_text = wrapped;
+        }
         let attachments = match explicit_attachments {
             Some(atts) => atts,
             None => std::mem::take(&mut chat.attachments),
@@ -3653,6 +3692,120 @@ pub(crate) fn merge_hydrated_items(existing: &[ChatItem], mut hydrated: Vec<Chat
     hydrated
 }
 
+/// Builds a concise, UTF-8-safe Markdown transcript of recent Chat turns and active plan steps
+/// for cross-provider Chat handoff (`Codex -> Antigravity`, `Claude -> Codex`, etc.).
+pub(crate) fn build_chat_handoff_transcript(
+    items: &[ChatItem],
+    plan: &[PlanStep],
+    max_chars: usize,
+) -> String {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut pending_tools: Vec<String> = Vec::new();
+    let flush_tools = |tools: &mut Vec<String>, out: &mut Vec<String>| {
+        if !tools.is_empty() {
+            let shown: Vec<String> = tools.drain(..).take(8).collect();
+            out.push(format!("_Actions: {}_", shown.join(" · ")));
+        }
+    };
+
+    for item in items {
+        match item {
+            ChatItem::User { text, attachments, .. } => {
+                flush_tools(&mut pending_tools, &mut blocks);
+                let mut body = truncate_handoff_chars(text.trim(), 1_400);
+                if !attachments.is_empty() {
+                    let names: Vec<&str> = attachments.iter().map(|a| a.display_name.as_str()).collect();
+                    if body.is_empty() {
+                        body = format!("[Attachments: {}]", names.join(", "));
+                    } else {
+                        body.push_str(&format!("\n[Attachments: {}]", names.join(", ")));
+                    }
+                }
+                if !body.is_empty() {
+                    blocks.push(format!("**User:**\n{body}"));
+                }
+            }
+            ChatItem::Assistant { text, .. } => {
+                flush_tools(&mut pending_tools, &mut blocks);
+                let body = truncate_handoff_chars(text.trim(), 1_800);
+                if !body.is_empty() {
+                    blocks.push(format!("**Assistant:**\n{body}"));
+                }
+            }
+            ChatItem::ToolCall { title, target, status, .. } => {
+                let t = title.trim();
+                let g = truncate_handoff_chars(target.trim(), 90);
+                let mark = if *status == ToolStatus::Error { " (failed)" } else { "" };
+                let entry = if g.is_empty() || g == t {
+                    format!("{t}{mark}")
+                } else {
+                    format!("{t} `{g}`{mark}")
+                };
+                if !entry.trim().is_empty() {
+                    pending_tools.push(entry);
+                }
+            }
+            _ => {}
+        }
+    }
+    flush_tools(&mut pending_tools, &mut blocks);
+
+    let mut plan_block = String::new();
+    if !plan.is_empty() {
+        plan_block.push_str("## Active Plan\n");
+        for step in plan.iter().take(12) {
+            let tag = match step.status {
+                PlanStepStatus::Completed => "[x]",
+                PlanStepStatus::InProgress => "[~]",
+                PlanStepStatus::Skipped => "[-]",
+                PlanStepStatus::Failed => "[!]",
+                PlanStepStatus::Pending => "[ ]",
+            };
+            plan_block.push_str(&format!("- {tag} {}\n", step.label.trim()));
+        }
+    }
+
+    // Keep the most recent blocks within `max_chars` so the new provider gets fresh, complete context.
+    let budget = max_chars.saturating_sub(plan_block.len() + 64).max(400);
+    let mut kept_rev: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    let mut omitted = 0usize;
+    for block in blocks.into_iter().rev() {
+        let need = block.len() + 2;
+        if used + need > budget && !kept_rev.is_empty() {
+            omitted += 1;
+            continue;
+        }
+        used += need;
+        kept_rev.push(block);
+    }
+    kept_rev.reverse();
+
+    let mut out = String::new();
+    if !plan_block.is_empty() {
+        out.push_str(&plan_block);
+        out.push('\n');
+    }
+    if !kept_rev.is_empty() {
+        out.push_str("## Prior Conversation\n");
+        if omitted > 0 {
+            out.push_str(&format!("_(Earlier {omitted} message(s) omitted for brevity.)_\n\n"));
+        }
+        out.push_str(&kept_rev.join("\n\n"));
+    }
+    out
+}
+
+fn truncate_handoff_chars(s: &str, max_chars: usize) -> String {
+    let mut it = s.chars();
+    let head: String = it.by_ref().take(max_chars).collect();
+    if it.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 #[cfg(test)]
 mod handoff_merge_tests {
     use super::*;
@@ -3733,5 +3886,43 @@ mod handoff_merge_tests {
             &chat.items[0],
             ChatItem::ToolCall { status: ToolStatus::Error, .. }
         ));
+    }
+
+    #[test]
+    fn builds_concise_chat_handoff_transcript_with_plan_and_tools() {
+        let items = vec![
+            ChatItem::User { id: 1, text: "Check git pull error".into(), attachments: vec![] },
+            ChatItem::ToolCall {
+                id: 2,
+                call_id: "c1".into(),
+                kind: tc_chat::ToolKind::Bash,
+                title: "Ran".into(),
+                target: "git pull".into(),
+                input_preview: None,
+                output: "fatal: read-only".into(),
+                diff: None,
+                status: ToolStatus::Error,
+                lines_added: 0,
+                lines_removed: 0,
+                duration_ms: Some(120),
+            },
+            ChatItem::Assistant {
+                id: 3,
+                text: "Found hardcoded workspaceWrite in codex.rs.".into(),
+                done: true,
+                metrics: None,
+            },
+        ];
+        let plan = vec![
+            PlanStep { label: "Fix codex sandboxPolicy".into(), status: PlanStepStatus::Completed },
+            PlanStep { label: "Run tests".into(), status: PlanStepStatus::InProgress },
+        ];
+        let md = build_chat_handoff_transcript(&items, &plan, 4_000);
+        assert!(md.contains("## Active Plan"));
+        assert!(md.contains("[x] Fix codex sandboxPolicy"));
+        assert!(md.contains("[~] Run tests"));
+        assert!(md.contains("**User:**\nCheck git pull error"));
+        assert!(md.contains("Ran `git pull` (failed)"));
+        assert!(md.contains("Found hardcoded workspaceWrite in codex.rs."));
     }
 }

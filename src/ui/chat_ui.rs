@@ -153,11 +153,11 @@ impl App {
         let col_right = col_left + col_w;
 
         // Measure composer input height, optional attachment chip strip & optional floating Action Card.
-        let (approval, question, input_height, has_attachments) = self
+        let (approval, question, input_height, has_attachments, has_img_attachments, has_handoff) = self
             .chats
             .get(&pane_id)
             .map(|c| {
-                let wrap_w = (col_w - 36.0).max(160.0);
+                let wrap_w = (col_w - 32.0).max(88.0);
                 let text_for_measure = if c.composer_text.is_empty() {
                     "A".to_string()
                 } else {
@@ -172,14 +172,25 @@ impl App {
                     c.pending_question.clone(),
                     ih,
                     !c.attachments.is_empty(),
+                    c.attachments.iter().any(|a| a.is_image),
+                    c.pending_handoff.is_some(),
                 )
             })
-            .unwrap_or((None, None, 39.0, false));
+            .unwrap_or((None, None, 39.0, false, false, false));
 
-        // Sleek, spacious composer framing: 15px top + optional 32px chips + 39..152px input + 6px gap + 30px bar + 10px bottom.
-        let chips_h = if has_attachments { 32.0 } else { 0.0 };
-        let composer_h = (15.0 + chips_h + input_height + 6.0 + 30.0 + 10.0)
-            .clamp(100.0, (body.height() * 0.48).max(100.0));
+        // Sleek, spacious composer framing — automatically switches toolbar to 2 tidy rows in narrow split panes!
+        let narrow_bar = (col_w - 24.0) < 340.0;
+        let bar_h = if narrow_bar { 58.0 } else { 30.0 };
+        let chips_h = if has_img_attachments {
+            50.0
+        } else if has_attachments {
+            34.0
+        } else {
+            0.0
+        };
+        let min_composer_h = if narrow_bar { 126.0 } else { 100.0 };
+        let composer_h = (15.0 + chips_h + input_height + 6.0 + bar_h + 10.0)
+            .clamp(min_composer_h, (body.height() * 0.52).max(min_composer_h));
         let bottom_margin = 18.0;
 
         let composer_rect = Rect::from_min_max(
@@ -188,7 +199,7 @@ impl App {
         );
 
         // Optional stacked floating trays cleanly above composer:
-        //   [Plan Checklist] -> [Approval / Question Card] -> [Queued Prompts] -> [Composer]
+        //   [Plan Checklist] -> [Approval / Question Card] -> [Queued Prompts] -> [Handover Strip] -> [Composer]
         let card_gap = 8.0;
         let (has_queued, queued_count, has_plan, plan_collapsed, plan_len, active_q_step) = self
             .chats
@@ -206,6 +217,21 @@ impl App {
             .unwrap_or((false, 0, false, false, 0, 0));
 
         let mut stack_top = composer_rect.top();
+
+        // 0. Subtle cross-provider Handover Context strip right above the composer
+        let handoff_rect = if has_handoff && stack_top - 32.0 > body.top() + 24.0 {
+            let hh = 26.0;
+            let h_gap = 5.0;
+            let inset_x = 8.0_f32.min((col_w - 140.0).max(0.0) * 0.5);
+            let r = Rect::from_min_max(
+                pos2(col_left + inset_x, stack_top - h_gap - hh),
+                pos2(col_right - inset_x, stack_top - h_gap),
+            );
+            stack_top = r.top();
+            Some(r)
+        } else {
+            None
+        };
 
         // A. Queued prompts shelf (tucked sleekly right above the composer when non-empty)
         let queued_rect = if has_queued {
@@ -327,6 +353,9 @@ impl App {
         }
         if let Some(qr) = queued_rect {
             self.render_queued_card(ui, pane_id, qr);
+        }
+        if let Some(hr) = handoff_rect {
+            self.render_handoff_banner(ui, pane_id, hr);
         }
 
         // 4. Independent Floating Composer Dock (with `@` file & `/` skill autocomplete keyboard handling)
@@ -684,11 +713,11 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
-        let mut feed_thumbs: std::collections::HashMap<std::path::PathBuf, egui::TextureId> =
+        let mut feed_thumbs: std::collections::HashMap<std::path::PathBuf, (egui::TextureId, [usize; 2])> =
             std::collections::HashMap::new();
         for img_p in feed_img_paths {
-            if let Some(tid) = self.chat_image_thumb(ui.ctx(), &img_p) {
-                feed_thumbs.insert(img_p, tid);
+            if let Some(info) = self.chat_image_thumb(ui.ctx(), &img_p) {
+                feed_thumbs.insert(img_p, info);
             }
         }
 
@@ -869,90 +898,137 @@ impl App {
             .map(|c| c.attachments.iter().map(|a| (a.is_image, a.path.clone())).collect())
             .unwrap_or_default();
         let has_attachments = !att_paths.is_empty();
-        let att_thumbs: Vec<Option<egui::TextureId>> = att_paths
+        let has_img_attachments = att_paths.iter().any(|(is_img, _)| *is_img);
+        let att_thumbs: Vec<Option<(egui::TextureId, [usize; 2])>> = att_paths
             .iter()
             .map(|(is_img, path)| is_img.then(|| self.chat_image_thumb(ui.ctx(), path)).flatten())
             .collect();
-        let chips_h = if has_attachments { 34.0 } else { 0.0 };
+        let chips_h = if has_img_attachments {
+            50.0
+        } else if has_attachments {
+            34.0
+        } else {
+            0.0
+        };
 
-        // Optional removable Attachment Chips strip at top of composer dock (with real image thumbnails!)
+        // Optional removable Attachment Chips strip at top of composer dock (crisp rounded image cards + Material file chips!)
         let mut remove_att_idx: Option<usize> = None;
         let mut open_att_path: Option<(std::path::PathBuf, bool)> = None;
         if has_attachments
             && let Some(chat) = self.chats.get(&pane_id)
         {
+            let strip_h = if has_img_attachments { 44.0 } else { 28.0 };
             let chips_rect = Rect::from_min_max(
                 pos2(composer_rect.left() + 14.0, composer_rect.top() + 9.0),
-                pos2(composer_rect.right() - 14.0, composer_rect.top() + 9.0 + 28.0),
+                pos2(composer_rect.right() - 14.0, composer_rect.top() + 9.0 + strip_h),
             );
             ui.scope_builder(UiBuilder::new().max_rect(chips_rect), |ui| {
                 ScrollArea::horizontal()
                     .id_salt(("chat-attach-chips", pane_id))
                     .show(ui, |ui| {
                         ui.horizontal_centered(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.spacing_mut().item_spacing.x = 7.0;
                             for (idx, att) in chat.attachments.iter().enumerate() {
                                 let thumb = att_thumbs.get(idx).copied().flatten();
-                                let ico = if att.is_image { icons::IMAGE } else { icons::FILE_TEXT };
-                                let lbl = truncate_line(&att.display_name, 26);
-                                let g = ui.painter().layout_no_wrap(lbl.clone(), style::medium(11.0), p.text_muted);
-                                let lead_w = if thumb.is_some() { 20.0 } else { 14.0 };
-                                let cw = 6.0 + lead_w + 6.0 + g.size().x + 6.0 + 16.0 + 4.0;
-                                let (cr, _) = ui.allocate_exact_size(vec2(cw, 26.0), Sense::hover());
-                                #[cfg(debug_assertions)]
-                                crate::devtest::record(format!("chat-attach-chip-{idx}"), cr);
-                                ui.painter().rect_filled(cr, CornerRadius::same(7), p.hover);
-                                ui.painter().rect_stroke(cr, CornerRadius::same(7), Stroke::new(1.0, p.border_strong), StrokeKind::Inside);
-
-                                let xr = Rect::from_center_size(pos2(cr.right() - 11.0, cr.center().y), vec2(16.0, 16.0));
-                                let body_r = Rect::from_min_max(cr.min, pos2(xr.left() - 2.0, cr.max.y));
-                                let bresp = ui
-                                    .interact(body_r, Id::new(("chat-att-open", pane_id, idx)), Sense::click())
-                                    .on_hover_text(att.path.display().to_string());
-                                if bresp.hovered() {
-                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                if bresp.clicked() {
-                                    open_att_path = Some((att.path.clone(), att.is_image));
-                                }
-
-                                if let Some(tid) = thumb {
-                                    let ir = Rect::from_center_size(pos2(cr.left() + 6.0 + 10.0, cr.center().y), vec2(20.0, 20.0));
-                                    ui.painter().image(
-                                        tid,
-                                        ir,
-                                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                if let Some((tid, [tw, th])) = thumb {
+                                    // Sleek aspect-preserving rounded image thumbnail tile with corner dismiss button
+                                    let tile_h = 40.0_f32;
+                                    let aspect = (tw.max(1) as f32) / (th.max(1) as f32);
+                                    let tile_w = (tile_h * aspect).clamp(40.0, 74.0);
+                                    let (cr, _) = ui.allocate_exact_size(vec2(tile_w, tile_h), Sense::hover());
+                                    #[cfg(debug_assertions)]
+                                    crate::devtest::record(format!("chat-attach-chip-{idx}"), cr);
+                                    let xr = Rect::from_center_size(pos2(cr.right() - 8.5, cr.top() + 8.5), vec2(15.0, 15.0));
+                                    let bresp = ui
+                                        .interact(cr, Id::new(("chat-att-open", pane_id, idx)), Sense::click())
+                                        .on_hover_text(format!("{}\n{}", att.display_name, att.path.display()));
+                                    let xresp = ui.interact(xr, Id::new(("chat-att-rm", pane_id, idx)), Sense::click());
+                                    if bresp.hovered() || xresp.hovered() {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    }
+                                    paint_rounded_image(ui.painter(), cr, tid, CornerRadius::same(8));
+                                    ui.painter().rect_stroke(
+                                        cr,
+                                        CornerRadius::same(8),
+                                        Stroke::new(1.0, if bresp.hovered() { p.border_strong } else { p.border }),
+                                        StrokeKind::Inside,
+                                    );
+                                    // Crisp dark-glass circular close badge at top-right corner
+                                    let badge_bg = if xresp.hovered() {
+                                        Color32::from_rgba_unmultiplied(15, 16, 20, 235)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(15, 16, 20, 175)
+                                    };
+                                    ui.painter().circle_filled(xr.center(), 6.8, badge_bg);
+                                    ui.painter().circle_stroke(
+                                        xr.center(),
+                                        6.8,
+                                        Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 55)),
+                                    );
+                                    ui.painter().text(
+                                        xr.center(),
+                                        Align2::CENTER_CENTER,
+                                        icons::X,
+                                        style::icon_font(8.5),
                                         Color32::WHITE,
                                     );
-                                    ui.painter().rect_stroke(ir, CornerRadius::same(4), Stroke::new(1.0, p.border), StrokeKind::Inside);
+                                    if xresp.clicked() {
+                                        remove_att_idx = Some(idx);
+                                    } else if bresp.clicked() {
+                                        open_att_path = Some((att.path.clone(), att.is_image));
+                                    }
                                 } else {
-                                    ui.painter().text(
-                                        pos2(cr.left() + 6.0 + 7.0, cr.center().y),
-                                        Align2::CENTER_CENTER,
-                                        ico,
-                                        style::icon_font(12.0),
-                                        if att.is_image { p.accent_text } else { p.text_muted },
+                                    let lbl = truncate_line(&att.display_name, 26);
+                                    let g = ui.painter().layout_no_wrap(lbl.clone(), style::medium(11.0), p.text_muted);
+                                    let cw = 7.0 + 14.0 + 6.0 + g.size().x + 6.0 + 16.0 + 4.0;
+                                    let (cr, _) = ui.allocate_exact_size(vec2(cw, 26.0), Sense::hover());
+                                    #[cfg(debug_assertions)]
+                                    crate::devtest::record(format!("chat-attach-chip-{idx}"), cr);
+                                    ui.painter().rect_filled(cr, CornerRadius::same(8), p.hover);
+                                    ui.painter().rect_stroke(cr, CornerRadius::same(8), Stroke::new(1.0, p.border_strong), StrokeKind::Inside);
+
+                                    let xr = Rect::from_center_size(pos2(cr.right() - 11.0, cr.center().y), vec2(16.0, 16.0));
+                                    let body_r = Rect::from_min_max(cr.min, pos2(xr.left() - 2.0, cr.max.y));
+                                    let bresp = ui
+                                        .interact(body_r, Id::new(("chat-att-open", pane_id, idx)), Sense::click())
+                                        .on_hover_text(att.path.display().to_string());
+                                    if bresp.hovered() {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    }
+                                    if bresp.clicked() {
+                                        open_att_path = Some((att.path.clone(), att.is_image));
+                                    }
+                                    icons::paint_entry_icon(
+                                        ui.painter(),
+                                        pos2(cr.left() + 7.0 + 7.0, cr.center().y),
+                                        13.0,
+                                        &att.display_name,
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        &p,
                                     );
-                                }
-                                ui.painter().galley(
-                                    pos2(cr.left() + 6.0 + lead_w + 6.0, cr.center().y - g.size().y * 0.5),
-                                    g,
-                                    if bresp.hovered() { p.text } else { p.text_muted },
-                                );
-                                let xresp = ui.interact(xr, Id::new(("chat-att-rm", pane_id, idx)), Sense::click());
-                                if xresp.hovered() {
-                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                    ui.painter().circle_filled(xr.center(), 7.0, p.subtle);
-                                }
-                                ui.painter().text(
-                                    xr.center(),
-                                    Align2::CENTER_CENTER,
-                                    icons::X,
-                                    style::icon_font(9.5),
-                                    if xresp.hovered() { p.text } else { p.text_faint },
-                                );
-                                if xresp.clicked() {
-                                    remove_att_idx = Some(idx);
+                                    ui.painter().galley(
+                                        pos2(cr.left() + 7.0 + 14.0 + 6.0, cr.center().y - g.size().y * 0.5),
+                                        g,
+                                        if bresp.hovered() { p.text } else { p.text_muted },
+                                    );
+                                    let xresp = ui.interact(xr, Id::new(("chat-att-rm", pane_id, idx)), Sense::click());
+                                    if xresp.hovered() {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                        ui.painter().circle_filled(xr.center(), 7.0, p.subtle);
+                                    }
+                                    ui.painter().text(
+                                        xr.center(),
+                                        Align2::CENTER_CENTER,
+                                        icons::X,
+                                        style::icon_font(9.5),
+                                        if xresp.hovered() { p.text } else { p.text_faint },
+                                    );
+                                    if xresp.clicked() {
+                                        remove_att_idx = Some(idx);
+                                    }
                                 }
                             }
                         });
@@ -979,7 +1055,9 @@ impl App {
         }
 
         // Composer layout: clean airy framing (16px horizontal, 15px top + chips, 10px bottom).
-        let bar_h = 30.0;
+        // Responsive: switches bottom bar into 2 tidy non-overlapping rows when pane is narrow!
+        let narrow_bar = (composer_rect.width() - 24.0) < 340.0;
+        let bar_h = if narrow_bar { 58.0 } else { 30.0 };
         let input_zone = Rect::from_min_max(
             pos2(composer_rect.left() + 16.0, composer_rect.top() + 15.0 + chips_h),
             pos2(
@@ -1239,154 +1317,151 @@ impl App {
         let mut click_steer = false;
         let mut click_queue = false;
 
-        ui.scope_builder(UiBuilder::new().max_rect(bar_rect), |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
+        let model_lbl = chat.current_model_label();
+        let compact_model_lbl = model_lbl.strip_prefix("OpenCode/").unwrap_or(&model_lbl);
+        let has_effort_btn = chat.capabilities.supports_effort && !chat.efforts.is_empty();
+        let has_mode_btn = chat.capabilities.supports_modes && !chat.modes.is_empty();
+        let can_send = !chat.composer_text.trim().is_empty() || !chat.attachments.is_empty();
 
-                // Clean `+` button opening Attach / Insert menu (`@` file, `/` skills, attach image/file, new chat)
-                let plus_r = ghost_icon_btn(ui, icons::PLUS, 13.5, &p);
-                triggers.attach = plus_r.rect;
-                #[cfg(debug_assertions)]
-                crate::devtest::record("chat-btn-plus", plus_r.rect);
-                if plus_r
-                    .on_hover_text(t("Attach file, mention (@), or run skill (/)"))
-                    .clicked()
-                {
-                    click_attach = true;
-                }
+        // Pre-compute Effort & Mode metadata once for both wide (1-row) and narrow (2-row) layouts.
+        let effort_meta = has_effort_btn.then(|| {
+            let cur_eff = chat
+                .effort
+                .as_deref()
+                .or_else(|| {
+                    chat.efforts
+                        .iter()
+                        .find(|e| e.eq_ignore_ascii_case("medium"))
+                        .map(String::as_str)
+                })
+                .or_else(|| chat.efforts.first().map(String::as_str))
+                .unwrap_or("medium");
+            let total_bars = if chat.efforts.len() >= 5 { 5 } else { 4 };
+            let lvl = effort_meter_level(&chat.efforts, cur_eff);
+            let short = effort_short_label(cur_eff);
+            (lvl, total_bars, short)
+        });
+        let mode_meta = has_mode_btn.then(|| {
+            let mode_lbl = chat.current_mode_label();
+            let mode_id = chat.mode.as_deref().unwrap_or("");
+            let dot_col = if mode_id.contains("plan") {
+                p.accent
+            } else if mode_id == "auto" || mode_id == "never" || mode_id == "yolo" {
+                p.ok
+            } else {
+                p.text_faint
+            };
+            (dot_col, mode_lbl)
+        });
 
-                // Hairline divider
-                let sep = ui.allocate_exact_size(vec2(7.0, 14.0), Sense::hover()).0;
-                ui.painter().vline(sep.center().x, sep.y_range(), Stroke::new(1.0, p.border));
+        let bar_w = bar_rect.width().max(120.0);
+        let tight_config = narrow_bar && bar_w < 245.0;
 
-                // 1. Focused Model Trigger (strictly for THIS pane's agent — no agent switching!)
-                let model_lbl = chat.current_model_label();
-                let compact_model_lbl = model_lbl
-                    .strip_prefix("OpenCode/")
-                    .unwrap_or(&model_lbl);
-                let has_effort_btn = chat.capabilities.supports_effort && !chat.efforts.is_empty();
-                let has_mode_btn = chat.capabilities.supports_modes && !chat.modes.is_empty();
-                let can_send_est = !chat.composer_text.trim().is_empty() || !chat.attachments.is_empty();
-                let reserved_siblings = (if has_effort_btn { 64.0 } else { 0.0 })
-                    + (if has_mode_btn { 78.0 } else { 0.0 })
-                    + 36.0
-                    + (if chat.context_usage.has_data() { 64.0 } else { 0.0 })
-                    + (if is_running && can_send_est { 72.0 } else { 0.0 });
-                let max_model_w = (ui.available_width() - reserved_siblings).clamp(76.0, 230.0);
-                let am_resp = paint_model_trigger(
-                    ui,
-                    chat.agent,
-                    compact_model_lbl,
-                    active_prof_tag.as_deref(),
-                    chat.active_popover == ChatPopover::AgentModel,
-                    max_model_w,
-                    &p,
-                );
-                triggers.agent_model = am_resp.rect;
-                #[cfg(debug_assertions)]
-                crate::devtest::record("chat-trigger-model", am_resp.rect);
-                if am_resp.clicked() {
-                    click_model = true;
-                }
+        if narrow_bar {
+            // Responsive 2-row layout for narrow split panes — zero overlapping pills, Send always visible!
+            let row1 = Rect::from_min_max(bar_rect.min, pos2(bar_rect.right(), bar_rect.top() + 26.0));
+            let row2 = Rect::from_min_max(pos2(bar_rect.left(), bar_rect.bottom() - 30.0), bar_rect.max);
 
-                // 2. Monochrome hairline Effort trigger (auto-hidden if unsupported!)
-                if chat.capabilities.supports_effort && !chat.efforts.is_empty() {
-                    let cur_eff = chat
-                        .effort
-                        .as_deref()
-                        .or_else(|| {
-                            chat.efforts
-                                .iter()
-                                .find(|e| e.eq_ignore_ascii_case("medium"))
-                                .map(String::as_str)
-                        })
-                        .or_else(|| chat.efforts.first().map(String::as_str))
-                        .unwrap_or("medium");
-                    let total_bars = if chat.efforts.len() >= 5 { 5 } else { 4 };
-                    let lvl = effort_meter_level(&chat.efforts, cur_eff);
-                    let short = effort_short_label(cur_eff);
-                    let ef_resp = paint_effort_trigger(
-                        ui,
-                        lvl,
-                        total_bars,
-                        short,
-                        chat.active_popover == ChatPopover::Effort,
-                        &p,
-                    );
-                    triggers.effort = ef_resp.rect;
-                    #[cfg(debug_assertions)]
-                    crate::devtest::record("chat-trigger-effort", ef_resp.rect);
-                    if ef_resp
-                        .on_hover_text(t("Reasoning effort (Shift+Click to cycle)"))
-                        .clicked()
-                    {
-                        if ui.input(|i| i.modifiers.shift) {
-                            shift_click_effort = true;
+            // Row 1: Model + Effort + Mode cleanly budgeted inside `bar_w`
+            ui.scope_builder(UiBuilder::new().max_rect(row1), |ui| {
+                ui.set_clip_rect(row1.intersect(ui.clip_rect()));
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let eff_est = effort_meta.as_ref().map_or(0.0, |(_, tb, short)| {
+                        if tight_config {
+                            if *tb >= 5 { 28.0 } else { 26.0 }
                         } else {
-                            click_effort = true;
+                            let gw = ui.painter().layout_no_wrap((*short).to_string(), style::medium(11.5), p.text_muted).size().x;
+                            (14.0 + if *tb >= 5 { 16.5 } else { 14.0 } + 5.0 + gw).min(70.0)
                         }
-                    }
-                }
-
-                // 3. Quiet Mode trigger (auto-hidden if unsupported!)
-                if chat.capabilities.supports_modes && !chat.modes.is_empty() {
-                    let mode_lbl = chat.current_mode_label();
-                    let mode_id = chat.mode.as_deref().unwrap_or("");
-                    let dot_col = if mode_id.contains("plan") {
-                        p.accent
-                    } else if mode_id == "auto" || mode_id == "never" || mode_id == "yolo" {
-                        p.ok
-                    } else {
-                        p.text_faint
-                    };
-                    let md_resp = paint_mode_trigger(
+                    });
+                    let mode_est = mode_meta.as_ref().map_or(0.0, |(_, lbl)| {
+                        let gw = ui.painter().layout_no_wrap(truncate_line(lbl, 12), style::medium(11.5), p.text_muted).size().x;
+                        (24.0 + gw).min(if tight_config { 68.0 } else { 96.0 })
+                    });
+                    let gaps = (if has_effort_btn { 2.0 } else { 0.0 }) + (if has_mode_btn { 2.0 } else { 0.0 });
+                    let max_model_w = (bar_w - eff_est - mode_est - gaps).clamp(52.0, 220.0);
+                    let am_resp = paint_model_trigger(
                         ui,
-                        dot_col,
-                        &mode_lbl,
-                        chat.active_popover == ChatPopover::Mode,
+                        chat.agent,
+                        compact_model_lbl,
+                        active_prof_tag.as_deref(),
+                        chat.active_popover == ChatPopover::AgentModel,
+                        max_model_w,
                         &p,
                     );
-                    triggers.mode = md_resp.rect;
+                    triggers.agent_model = am_resp.rect;
                     #[cfg(debug_assertions)]
-                    crate::devtest::record("chat-trigger-mode", md_resp.rect);
-                    if md_resp
-                        .on_hover_text(t("Execution mode (Shift+Tab to cycle)"))
-                        .clicked()
-                    {
-                        click_mode = true;
-                    }
-                }
-
-                // Right side: Circular Send/Stop button + optional Steer pill + live SDK Context Ring
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let can_send = !chat.composer_text.trim().is_empty() || !chat.attachments.is_empty();
-                    let send_r = paint_send_circle(ui, is_running, can_send, &p, dark);
-                    #[cfg(debug_assertions)]
-                    crate::devtest::record("chat-send", send_r.rect);
-                    if send_r
-                        .on_hover_text(if is_running { t("Stop turn") } else { t("Send (Enter)") })
-                        .clicked()
-                    {
-                        click_send = true;
+                    crate::devtest::record("chat-trigger-model", am_resp.rect);
+                    if am_resp.on_hover_text(compact_model_lbl).clicked() {
+                        click_model = true;
                     }
 
-                    if is_running && can_send {
-                        if supports_steer && chat.attachments.is_empty() && !chat.composer_text.trim().is_empty() {
-                            if quiet_pill_btn(ui, "Steer ↵", p.text_muted, p.subtle).clicked() {
-                                click_steer = true;
-                            }
-                        } else {
-                            let qr = quiet_pill_btn(ui, "Queue ↵", p.accent_text, p.accent_tint);
-                            #[cfg(debug_assertions)]
-                            crate::devtest::record("chat-btn-queue", qr.rect);
-                            if qr.on_hover_text(t("Queue message to send when turn finishes")).clicked() {
-                                click_queue = true;
+                    if let Some((lvl, total_bars, short)) = effort_meta {
+                        let ef_resp = paint_effort_trigger(
+                            ui,
+                            lvl,
+                            total_bars,
+                            short,
+                            tight_config,
+                            chat.active_popover == ChatPopover::Effort,
+                            &p,
+                        );
+                        triggers.effort = ef_resp.rect;
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record("chat-trigger-effort", ef_resp.rect);
+                        if ef_resp
+                            .on_hover_text(format!("{short} · {}", t("Reasoning effort (Shift+Click to cycle)")))
+                            .clicked()
+                        {
+                            if ui.input(|i| i.modifiers.shift) {
+                                shift_click_effort = true;
+                            } else {
+                                click_effort = true;
                             }
                         }
                     }
 
-                    if chat.context_usage.has_data() {
+                    if let Some((dot_col, ref mode_lbl)) = mode_meta {
+                        let max_mode_w = ui.available_width().clamp(36.0, if tight_config { 68.0 } else { 110.0 });
+                        let md_resp = paint_mode_trigger(
+                            ui,
+                            dot_col,
+                            mode_lbl,
+                            max_mode_w,
+                            chat.active_popover == ChatPopover::Mode,
+                            &p,
+                        );
+                        triggers.mode = md_resp.rect;
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record("chat-trigger-mode", md_resp.rect);
+                        if md_resp
+                            .on_hover_text(format!("{mode_lbl} · {}", t("Execution mode (Shift+Tab to cycle)")))
+                            .clicked()
+                        {
+                            click_mode = true;
+                        }
+                    }
+                });
+            });
+
+            // Row 2: `+` on left, Context Ring + Queue/Steer + Send/Stop cleanly right-aligned
+            ui.scope_builder(UiBuilder::new().max_rect(row2), |ui| {
+                ui.set_clip_rect(row2.intersect(ui.clip_rect()));
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let plus_r = ghost_icon_btn(ui, icons::PLUS, 13.5, &p);
+                    triggers.attach = plus_r.rect;
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("chat-btn-plus", plus_r.rect);
+                    if plus_r
+                        .on_hover_text(t("Attach file, mention (@), or run skill (/)"))
+                        .clicked()
+                    {
+                        click_attach = true;
+                    }
+
+                    if chat.context_usage.has_data() && ui.available_width() > 96.0 {
                         let _ctx_r = paint_context_usage_ring(
                             ui,
                             &chat.context_usage,
@@ -1397,9 +1472,180 @@ impl App {
                         #[cfg(debug_assertions)]
                         crate::devtest::record("chat-context-ring", _ctx_r.rect);
                     }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let send_r = paint_send_circle(ui, is_running, can_send, &p, dark);
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record("chat-send", send_r.rect);
+                        if send_r
+                            .on_hover_text(if is_running { t("Stop turn") } else { t("Send (Enter)") })
+                            .clicked()
+                        {
+                            click_send = true;
+                        }
+
+                        if is_running && can_send && ui.available_width() > 54.0 {
+                            if supports_steer && chat.attachments.is_empty() && !chat.composer_text.trim().is_empty() {
+                                if quiet_pill_btn(ui, "Steer ↵", p.text_muted, p.subtle).clicked() {
+                                    click_steer = true;
+                                }
+                            } else {
+                                let qr = quiet_pill_btn(ui, "Queue ↵", p.accent_text, p.accent_tint);
+                                #[cfg(debug_assertions)]
+                                crate::devtest::record("chat-btn-queue", qr.rect);
+                                if qr.on_hover_text(t("Queue message to send when turn finishes")).clicked() {
+                                    click_queue = true;
+                                }
+                            }
+                        }
+                    });
                 });
             });
-        });
+        } else {
+            ui.scope_builder(UiBuilder::new().max_rect(bar_rect), |ui| {
+                ui.set_clip_rect(bar_rect.intersect(ui.clip_rect()));
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+
+                    // Clean `+` button opening Attach / Insert menu (`@` file, `/` skills, attach image/file, new chat)
+                    let plus_r = ghost_icon_btn(ui, icons::PLUS, 13.5, &p);
+                    triggers.attach = plus_r.rect;
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("chat-btn-plus", plus_r.rect);
+                    if plus_r
+                        .on_hover_text(t("Attach file, mention (@), or run skill (/)"))
+                        .clicked()
+                    {
+                        click_attach = true;
+                    }
+
+                    // Hairline divider
+                    let sep = ui.allocate_exact_size(vec2(7.0, 14.0), Sense::hover()).0;
+                    ui.painter().vline(sep.center().x, sep.y_range(), Stroke::new(1.0, p.border));
+
+                    // Exact sibling reservation so left controls NEVER collide with right-aligned controls.
+                    let eff_w = effort_meta.as_ref().map_or(0.0, |(_, tb, short)| {
+                        let gw = ui.painter().layout_no_wrap((*short).to_string(), style::medium(12.0), p.text_muted).size().x;
+                        16.0 + if *tb >= 5 { 16.5 } else { 14.0 } + 6.0 + gw + 4.0
+                    });
+                    let mode_w = mode_meta.as_ref().map_or(0.0, |(_, lbl)| {
+                        let gw = ui.painter().layout_no_wrap(truncate_line(lbl, 18), style::medium(12.0), p.text_muted).size().x;
+                        27.0 + gw + 4.0
+                    });
+                    let right_w = 34.0
+                        + (if chat.context_usage.has_data() { 68.0 } else { 0.0 })
+                        + (if is_running && can_send { 76.0 } else { 0.0 });
+                    let max_model_w = (ui.available_width() - eff_w - mode_w - right_w).clamp(64.0, 240.0);
+
+                    // 1. Focused Model Trigger
+                    let am_resp = paint_model_trigger(
+                        ui,
+                        chat.agent,
+                        compact_model_lbl,
+                        active_prof_tag.as_deref(),
+                        chat.active_popover == ChatPopover::AgentModel,
+                        max_model_w,
+                        &p,
+                    );
+                    triggers.agent_model = am_resp.rect;
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("chat-trigger-model", am_resp.rect);
+                    if am_resp.clicked() {
+                        click_model = true;
+                    }
+
+                    // 2. Monochrome hairline Effort trigger
+                    if let Some((lvl, total_bars, short)) = effort_meta {
+                        let ef_resp = paint_effort_trigger(
+                            ui,
+                            lvl,
+                            total_bars,
+                            short,
+                            false,
+                            chat.active_popover == ChatPopover::Effort,
+                            &p,
+                        );
+                        triggers.effort = ef_resp.rect;
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record("chat-trigger-effort", ef_resp.rect);
+                        if ef_resp
+                            .on_hover_text(t("Reasoning effort (Shift+Click to cycle)"))
+                            .clicked()
+                        {
+                            if ui.input(|i| i.modifiers.shift) {
+                                shift_click_effort = true;
+                            } else {
+                                click_effort = true;
+                            }
+                        }
+                    }
+
+                    // 3. Quiet Mode trigger
+                    if let Some((dot_col, ref mode_lbl)) = mode_meta {
+                        let max_mode_w = (ui.available_width() - right_w).clamp(48.0, 148.0);
+                        let md_resp = paint_mode_trigger(
+                            ui,
+                            dot_col,
+                            mode_lbl,
+                            max_mode_w,
+                            chat.active_popover == ChatPopover::Mode,
+                            &p,
+                        );
+                        triggers.mode = md_resp.rect;
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record("chat-trigger-mode", md_resp.rect);
+                        if md_resp
+                            .on_hover_text(t("Execution mode (Shift+Tab to cycle)"))
+                            .clicked()
+                        {
+                            click_mode = true;
+                        }
+                    }
+
+                    // Right side: Circular Send/Stop button + optional Steer pill + live SDK Context Ring
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let send_r = paint_send_circle(ui, is_running, can_send, &p, dark);
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record("chat-send", send_r.rect);
+                        if send_r
+                            .on_hover_text(if is_running { t("Stop turn") } else { t("Send (Enter)") })
+                            .clicked()
+                        {
+                            click_send = true;
+                        }
+
+                        if is_running && can_send {
+                            if supports_steer && chat.attachments.is_empty() && !chat.composer_text.trim().is_empty() {
+                                if quiet_pill_btn(ui, "Steer ↵", p.text_muted, p.subtle).clicked() {
+                                    click_steer = true;
+                                }
+                            } else {
+                                let qr = quiet_pill_btn(ui, "Queue ↵", p.accent_text, p.accent_tint);
+                                #[cfg(debug_assertions)]
+                                crate::devtest::record("chat-btn-queue", qr.rect);
+                                if qr.on_hover_text(t("Queue message to send when turn finishes")).clicked() {
+                                    click_queue = true;
+                                }
+                            }
+                        }
+
+                        if chat.context_usage.has_data() && ui.available_width() >= 58.0 {
+                            let _ctx_r = paint_context_usage_ring(
+                                ui,
+                                &chat.context_usage,
+                                chat.agent,
+                                chat.capabilities.protocol_label,
+                                &p,
+                            );
+                            #[cfg(debug_assertions)]
+                            crate::devtest::record("chat-context-ring", _ctx_r.rect);
+                        }
+                    });
+                });
+            });
+        }
 
         if shift_tab_cycle_mode && !chat.modes.is_empty() {
             let cur = chat.mode.as_deref().unwrap_or("");
@@ -1466,14 +1712,14 @@ impl App {
         active_ac
     }
 
-    /// Lazily decodes and caches a crisp square thumbnail texture for an attached image file.
+    /// Lazily decodes and caches a crisp aspect-preserving thumbnail texture for an attached image file.
     fn chat_image_thumb(
         &mut self,
         ctx: &egui::Context,
         path: &std::path::Path,
-    ) -> Option<egui::TextureId> {
+    ) -> Option<(egui::TextureId, [usize; 2])> {
         if let Some(entry) = self.chat_thumbs.get(path) {
-            return entry.as_ref().map(egui::TextureHandle::id);
+            return entry.as_ref().map(|h| (h.id(), h.size()));
         }
         if self.chat_thumbs.len() >= 64 {
             self.chat_thumbs.clear();
@@ -1483,7 +1729,7 @@ impl App {
             .filter(|m| m.is_file() && m.len() <= 16 * 1024 * 1024)
             .and_then(|_| image::open(path).ok())
             .map(|img| {
-                let thumb = img.thumbnail(96, 96).to_rgba8();
+                let thumb = img.thumbnail(320, 320).to_rgba8();
                 let (w, h) = thumb.dimensions();
                 let ci = egui::ColorImage::from_rgba_unmultiplied(
                     [w as usize, h as usize],
@@ -1495,9 +1741,94 @@ impl App {
                     egui::TextureOptions::LINEAR,
                 )
             });
-        let tid = handle.as_ref().map(egui::TextureHandle::id);
+        let info = handle.as_ref().map(|h| (h.id(), h.size()));
         self.chat_thumbs.insert(path.to_path_buf(), handle);
-        tid
+        info
+    }
+
+    /// Subtle dismissible banner above the composer indicating cross-provider conversation handover
+    /// context is armed and will attach automatically on the next prompt.
+    fn render_handoff_banner(&mut self, ui: &mut Ui, pane_id: PaneId, rect: Rect) {
+        let Some((from_agent, from_profile, has_file)) = self.chats.get(&pane_id).and_then(|c| {
+            c.pending_handoff
+                .as_ref()
+                .map(|h| (h.from_agent, h.from_profile.clone(), h.handoff_path.is_some()))
+        }) else {
+            return;
+        };
+        let p = style::pal(ui);
+        let dark = p.is_dark();
+        let rad = CornerRadius::same(9);
+        let fill = style::over(dock_surface_fill(&p), p.accent, if dark { 0.08 } else { 0.055 });
+        let border = style::soft(p.accent, if dark { 0.28 } else { 0.24 });
+        ui.painter().rect_filled(rect, rad, fill);
+        ui.painter().rect_stroke(rect, rad, Stroke::new(1.0, border), StrokeKind::Inside);
+
+        let cy = rect.center().y;
+        let xr = Rect::from_center_size(pos2(rect.right() - 13.0, cy), vec2(18.0, 18.0));
+        let xresp = ui
+            .interact(xr, Id::new(("chat-handoff-dismiss", pane_id)), Sense::click())
+            .on_hover_text(t("Discard handed-over context and start clean"));
+        if xresp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            ui.painter().circle_filled(xr.center(), 7.5, p.hover);
+        }
+        ui.painter().text(
+            xr.center(),
+            Align2::CENTER_CENTER,
+            icons::X,
+            style::icon_font(10.0),
+            if xresp.hovered() { p.text } else { p.text_faint },
+        );
+
+        let icon_r = Rect::from_center_size(pos2(rect.left() + 14.0, cy), vec2(12.0, 12.0));
+        if !agent_logo::paint(ui.painter(), icon_r, from_agent, p.accent_text, false) {
+            ui.painter().text(
+                icon_r.center(),
+                Align2::CENTER_CENTER,
+                icons::ARROWS_CLOCKWISE,
+                style::icon_font(11.5),
+                p.accent_text,
+            );
+        }
+
+        let label_left = rect.left() + 26.0;
+        let label_avail = (xr.left() - 6.0 - label_left).max(20.0);
+        let text = if label_avail < 180.0 {
+            format!("Handover: {}", from_profile)
+        } else {
+            format!(
+                "Context from {} ({}) · attaches on next message",
+                from_agent.label(),
+                from_profile
+            )
+        };
+        let mut job = egui::text::LayoutJob::simple_singleline(text, style::medium(11.0), p.text_muted);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(label_avail);
+        let g = ui.painter().layout_job(job);
+        let tip_r = Rect::from_min_max(rect.min, pos2(xr.left() - 2.0, rect.max.y));
+        ui.painter().galley(pos2(label_left, cy - g.size().y * 0.5), g, p.text_muted);
+        let tip = if has_file {
+            format!(
+                "Prior conversation from {} ({}) will be handed over cleanly on your next message (full transcript also saved).",
+                from_agent.label(),
+                from_profile
+            )
+        } else {
+            format!(
+                "Prior conversation from {} ({}) will be handed over cleanly on your next message.",
+                from_agent.label(),
+                from_profile
+            )
+        };
+        ui.interact(tip_r, Id::new(("chat-handoff-tip", pane_id)), Sense::hover())
+            .on_hover_text(tip);
+
+        if xresp.clicked()
+            && let Some(chat) = self.chats.get_mut(&pane_id)
+        {
+            chat.pending_handoff = None;
+        }
     }
 
     /// Docked collapsible Live Plan / Task Checklist Card (ACP `plan`, Codex `turn/plan/updated`,
@@ -4776,7 +5107,7 @@ fn render_chat_items(
     chat: &mut ChatSession,
     col_w: f32,
     p: &style::Palette,
-    thumbs: &std::collections::HashMap<std::path::PathBuf, egui::TextureId>,
+    thumbs: &std::collections::HashMap<std::path::PathBuf, (egui::TextureId, [usize; 2])>,
     refresh_usage_out: &mut Option<u64>,
     clicked_link_out: &mut Option<String>,
     clicked_retry_out: &mut bool,
@@ -4804,117 +5135,226 @@ fn render_chat_items(
             ChatItem::User { id, text, attachments } => {
                 let item_id = *id;
                 let is_search_hit = active_search_id == Some(item_id);
-                // Snug right-aligned bubble (+ optional attached image/file chips with real thumbnails right above).
+                // Cohesive right-aligned user turn: crisp image preview cards & file pills flush with
+                // the text bubble directly underneath (tight 5px internal gap, pixel-flush right edge!).
                 let text = text.clone();
                 let attachments: Vec<ChatAttachment> = attachments.clone();
-                if !attachments.is_empty() {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        for (a_ix, att) in attachments.iter().enumerate().rev() {
-                            let thumb = att.is_image.then(|| thumbs.get(&att.path).copied()).flatten();
-                            let ico = if att.is_image { icons::IMAGE } else { icons::FILE_TEXT };
-                            let lbl = truncate_line(&att.display_name, 26);
-                            let g = ui.painter().layout_no_wrap(lbl, style::mono(10.5), p.text_muted);
-                            let chip_h = if thumb.is_some() { 32.0 } else { 22.0 };
-                            let lead_w = if thumb.is_some() { 24.0 } else { 12.0 };
-                            let cw = 6.0 + lead_w + 6.0 + g.size().x + 8.0;
-                            let (cr, r) = ui.allocate_exact_size(vec2(cw, chip_h), Sense::click());
-                            #[cfg(debug_assertions)]
-                            if att.is_image {
-                                crate::devtest::record("chat-att-image-chip", cr);
-                            }
-                            let _ = a_ix;
-                            if r.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            ui.painter().rect_filled(cr, CornerRadius::same(8), user_bubble_fill(p));
-                            ui.painter().rect_stroke(
-                                cr,
-                                CornerRadius::same(8),
-                                Stroke::new(1.0, if r.hovered() { p.border_strong } else { p.border }),
-                                StrokeKind::Inside,
-                            );
-                            if let Some(tid) = thumb {
-                                let ir = Rect::from_center_size(pos2(cr.left() + 6.0 + 12.0, cr.center().y), vec2(24.0, 24.0));
-                                ui.painter().image(
-                                    tid,
-                                    ir,
-                                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                    Color32::WHITE,
-                                );
-                                ui.painter().rect_stroke(ir, CornerRadius::same(5), Stroke::new(1.0, p.border), StrokeKind::Inside);
+                let max_bubble_w = (col_w * 0.78).min(col_w).max(80.0);
+
+                ui.vertical(|ui| {
+                    ui.set_width(col_w);
+                    ui.spacing_mut().item_spacing.y = 5.0;
+
+                    if !attachments.is_empty() {
+                        let mut img_atts: Vec<(&ChatAttachment, (egui::TextureId, [usize; 2]))> = Vec::new();
+                        let mut file_atts: Vec<&ChatAttachment> = Vec::new();
+                        for att in &attachments {
+                            if att.is_image
+                                && let Some(info) = thumbs.get(&att.path).copied()
+                            {
+                                img_atts.push((att, info));
                             } else {
-                                ui.painter().text(
-                                    pos2(cr.left() + 6.0 + 6.0, cr.center().y),
-                                    Align2::CENTER_CENTER,
-                                    ico,
-                                    style::icon_font(11.5),
-                                    if att.is_image { p.accent_text } else { p.text_muted },
-                                );
-                            }
-                            ui.painter().galley(
-                                pos2(cr.left() + 6.0 + lead_w + 6.0, cr.center().y - g.size().y * 0.5),
-                                g,
-                                if r.hovered() { p.text } else { p.text_muted },
-                            );
-                            if r.on_hover_text(att.path.display().to_string()).clicked() {
-                                *open_att_out = Some((att.path.clone(), att.is_image));
+                                file_atts.push(att);
                             }
                         }
-                    });
-                }
-                if !text.is_empty() {
-                    let pad_x = 15.0;
-                    let pad_y = 9.0;
-                    let max_bubble_w = (col_w * 0.74).max(160.0);
-                    let max_text_w = (max_bubble_w - pad_x * 2.0).max(80.0);
-                    let mut job = egui::text::LayoutJob::default();
-                    job.wrap.max_width = max_text_w;
-                    job.append(
-                        &text,
-                        0.0,
-                        egui::TextFormat {
-                            font_id: FontId::proportional(13.5),
-                            color: p.text,
-                            line_height: Some(13.5 * 1.48),
-                            ..Default::default()
-                        },
-                    );
-                    let galley = ui.painter().layout_job(job.clone());
-                    let bubble_w = (galley.size().x.ceil() + pad_x * 2.0 + 4.0).clamp(48.0, max_bubble_w);
-                    let bubble_h = (galley.size().y.ceil() + pad_y * 2.0).max(36.0);
 
-                    let (row_r, _) = ui.allocate_exact_size(vec2(col_w, bubble_h), Sense::hover());
-                    let bubble_r = Rect::from_min_size(
-                        pos2(row_r.right() - bubble_w, row_r.top()),
-                        vec2(bubble_w, bubble_h),
-                    );
-                    #[cfg(debug_assertions)]
-                    if i == 0 {
-                        crate::devtest::record("chat-user-bubble-0", bubble_r);
+                        // 1. Sleek rounded image preview cards (aspect-preserved, right-aligned flush with bubble!)
+                        if !img_atts.is_empty() {
+                            let target_h = if col_w < 260.0 { 68.0 } else { 96.0 };
+                            let gap = 6.0;
+                            // Lay out into right-aligned rows that fit inside `max_bubble_w`.
+                            let mut rows: Vec<Vec<(usize, f32, f32)>> = Vec::new();
+                            let mut cur_row: Vec<(usize, f32, f32)> = Vec::new();
+                            let mut cur_w = 0.0_f32;
+                            for (idx, (_, (_, [tw, th]))) in img_atts.iter().enumerate() {
+                                let aspect = ((*tw).max(1) as f32) / ((*th).max(1) as f32);
+                                let card_w = (target_h * aspect).clamp(64.0, (max_bubble_w).min(210.0));
+                                let need = if cur_row.is_empty() { card_w } else { gap + card_w };
+                                if !cur_row.is_empty() && cur_w + need > max_bubble_w {
+                                    rows.push(std::mem::take(&mut cur_row));
+                                    cur_w = card_w;
+                                    cur_row.push((idx, card_w, target_h));
+                                } else {
+                                    cur_w += need;
+                                    cur_row.push((idx, card_w, target_h));
+                                }
+                            }
+                            if !cur_row.is_empty() {
+                                rows.push(cur_row);
+                            }
+
+                            for row in rows {
+                                let total_w: f32 = row.iter().map(|(_, w, _)| *w).sum::<f32>()
+                                    + gap * row.len().saturating_sub(1) as f32;
+                                let (row_r, _) = ui.allocate_exact_size(vec2(col_w, target_h), Sense::hover());
+                                let mut x = (row_r.right() - total_w).max(row_r.left());
+                                for (idx, cw, ch) in row {
+                                    let (att, (tid, _)) = img_atts[idx];
+                                    let cr = Rect::from_min_size(pos2(x, row_r.top()), vec2(cw, ch));
+                                    x += cw + gap;
+                                    let r = ui
+                                        .interact(cr, Id::new(("chat-user-img", item_id, idx)), Sense::click())
+                                        .on_hover_text(format!("{}\n{}", att.display_name, att.path.display()));
+                                    #[cfg(debug_assertions)]
+                                    if idx == 0 {
+                                        crate::devtest::record("chat-att-image-chip", cr);
+                                    }
+                                    if r.hovered() {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    }
+                                    let rad = CornerRadius::same(12);
+                                    ui.painter().rect_filled(cr, rad, user_bubble_fill(p));
+                                    paint_rounded_image(ui.painter(), cr, tid, rad);
+                                    if r.hovered() {
+                                        ui.painter().rect_filled(
+                                            cr,
+                                            rad,
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, if dark { 14 } else { 18 }),
+                                        );
+                                    }
+                                    ui.painter().rect_stroke(
+                                        cr,
+                                        rad,
+                                        Stroke::new(1.0, if r.hovered() { p.border_strong } else { p.border }),
+                                        StrokeKind::Inside,
+                                    );
+                                    if r.clicked() {
+                                        *open_att_out = Some((att.path.clone(), true));
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2. Non-image file chips (or fallback if an image couldn't decode), Material icon + flush right edge
+                        if !file_atts.is_empty() {
+                            let gap = 6.0;
+                            let chip_h = 26.0;
+                            let measured: Vec<(&ChatAttachment, std::sync::Arc<egui::Galley>, f32)> = file_atts
+                                .into_iter()
+                                .map(|att| {
+                                    let lbl = truncate_line(&att.display_name, 28);
+                                    let g = ui.painter().layout_no_wrap(lbl, style::medium(11.5), p.text_muted);
+                                    let cw = (8.0 + 14.0 + 6.0 + g.size().x + 10.0).min(max_bubble_w);
+                                    (att, g, cw)
+                                })
+                                .collect();
+                            let mut rows: Vec<Vec<usize>> = Vec::new();
+                            let mut cur_row: Vec<usize> = Vec::new();
+                            let mut cur_w = 0.0_f32;
+                            for (idx, (_, _, cw)) in measured.iter().enumerate() {
+                                let need = if cur_row.is_empty() { *cw } else { gap + *cw };
+                                if !cur_row.is_empty() && cur_w + need > max_bubble_w {
+                                    rows.push(std::mem::take(&mut cur_row));
+                                    cur_w = *cw;
+                                    cur_row.push(idx);
+                                } else {
+                                    cur_w += need;
+                                    cur_row.push(idx);
+                                }
+                            }
+                            if !cur_row.is_empty() {
+                                rows.push(cur_row);
+                            }
+                            for row in rows {
+                                let total_w: f32 = row.iter().map(|&idx| measured[idx].2).sum::<f32>()
+                                    + gap * row.len().saturating_sub(1) as f32;
+                                let (row_r, _) = ui.allocate_exact_size(vec2(col_w, chip_h), Sense::hover());
+                                let mut x = (row_r.right() - total_w).max(row_r.left());
+                                for idx in row {
+                                    let (att, ref g, cw) = measured[idx];
+                                    let cr = Rect::from_min_size(pos2(x, row_r.top()), vec2(cw, chip_h));
+                                    x += cw + gap;
+                                    let r = ui
+                                        .interact(cr, Id::new(("chat-user-file", item_id, idx)), Sense::click())
+                                        .on_hover_text(att.path.display().to_string());
+                                    if r.hovered() {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    }
+                                    let rad = CornerRadius::same(9);
+                                    ui.painter().rect_filled(cr, rad, user_bubble_fill(p));
+                                    ui.painter().rect_stroke(
+                                        cr,
+                                        rad,
+                                        Stroke::new(1.0, if r.hovered() { p.border_strong } else { p.border }),
+                                        StrokeKind::Inside,
+                                    );
+                                    let cp = ui.painter().with_clip_rect(cr.intersect(ui.clip_rect()));
+                                    icons::paint_entry_icon(
+                                        &cp,
+                                        pos2(cr.left() + 8.0 + 7.0, cr.center().y),
+                                        13.0,
+                                        &att.display_name,
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        p,
+                                    );
+                                    cp.galley(
+                                        pos2(cr.left() + 8.0 + 14.0 + 6.0, cr.center().y - g.size().y * 0.5),
+                                        std::sync::Arc::clone(g),
+                                        if r.hovered() { p.text } else { p.text_muted },
+                                    );
+                                    if r.clicked() {
+                                        *open_att_out = Some((att.path.clone(), att.is_image));
+                                    }
+                                }
+                            }
+                        }
                     }
-                    let r_rad = CornerRadius::same(16);
-                    ui.painter().rect_filled(bubble_r, r_rad, user_bubble_fill(p));
-                    if style::is_translucent() {
-                        ui.painter().rect_stroke(bubble_r, r_rad, Stroke::new(1.0, p.border), StrokeKind::Inside);
-                    }
-                    let text_r = bubble_r.shrink2(vec2(pad_x, pad_y));
-                    ui.scope_builder(UiBuilder::new().max_rect(text_r), |ui| {
-                        ui.add(egui::Label::new(job).selectable(true));
-                    });
-                    if is_search_hit {
-                        ui.painter().rect_stroke(
-                            bubble_r.expand(1.5),
-                            CornerRadius::same(17),
-                            Stroke::new(2.0, p.accent),
-                            StrokeKind::Outside,
+
+                    if !text.is_empty() {
+                        let pad_x = 15.0;
+                        let pad_y = 9.0;
+                        let max_text_w = (max_bubble_w - pad_x * 2.0).max(48.0);
+                        let mut job = egui::text::LayoutJob::default();
+                        job.wrap.max_width = max_text_w;
+                        job.append(
+                            &text,
+                            0.0,
+                            egui::TextFormat {
+                                font_id: FontId::proportional(13.5),
+                                color: p.text,
+                                line_height: Some(13.5 * 1.48),
+                                ..Default::default()
+                            },
                         );
+                        let galley = ui.painter().layout_job(job.clone());
+                        let bubble_w = (galley.size().x.ceil() + pad_x * 2.0 + 4.0).clamp(48.0, max_bubble_w);
+                        let bubble_h = (galley.size().y.ceil() + pad_y * 2.0).max(36.0);
+
+                        let (row_r, _) = ui.allocate_exact_size(vec2(col_w, bubble_h), Sense::hover());
+                        let bubble_r = Rect::from_min_size(
+                            pos2(row_r.right() - bubble_w, row_r.top()),
+                            vec2(bubble_w, bubble_h),
+                        );
+                        #[cfg(debug_assertions)]
+                        if i == 0 {
+                            crate::devtest::record("chat-user-bubble-0", bubble_r);
+                        }
+                        let r_rad = CornerRadius::same(16);
+                        ui.painter().rect_filled(bubble_r, r_rad, user_bubble_fill(p));
+                        if style::is_translucent() {
+                            ui.painter().rect_stroke(bubble_r, r_rad, Stroke::new(1.0, p.border), StrokeKind::Inside);
+                        }
+                        let text_r = bubble_r.shrink2(vec2(pad_x, pad_y));
+                        ui.scope_builder(UiBuilder::new().max_rect(text_r), |ui| {
+                            ui.add(egui::Label::new(job).selectable(true));
+                        });
+                        if is_search_hit {
+                            ui.painter().rect_stroke(
+                                bubble_r.expand(1.5),
+                                CornerRadius::same(17),
+                                Stroke::new(2.0, p.accent),
+                                StrokeKind::Outside,
+                            );
+                        }
+                        if chat.search_scroll_item == Some(item_id) {
+                            chat.search_scroll_item = None;
+                            ui.scroll_to_rect(bubble_r, Some(Align::Center));
+                        }
                     }
-                    if chat.search_scroll_item == Some(item_id) {
-                        chat.search_scroll_item = None;
-                        ui.scroll_to_rect(bubble_r, Some(Align::Center));
-                    }
-                }
+                });
                 i += 1;
             }
             ChatItem::Thinking { id, .. } | ChatItem::ToolCall { id, .. } => {
@@ -6902,6 +7342,17 @@ fn render_code_frame(
         });
 }
 
+/// Paints a textured image with smooth GPU-clipped rounded corners.
+fn paint_rounded_image(
+    painter: &egui::Painter,
+    rect: Rect,
+    tid: egui::TextureId,
+    radius: CornerRadius,
+) {
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    painter.add(egui::epaint::RectShape::filled(rect, radius, Color32::WHITE).with_texture(tid, uv));
+}
+
 fn paint_model_trigger(
     ui: &mut Ui,
     agent: AgentKind,
@@ -6912,38 +7363,46 @@ fn paint_model_trigger(
     p: &style::Palette,
 ) -> egui::Response {
     let fg = if open { p.text } else { p.text_muted };
-    let g_prof = profile_tag.map(|t| ui.painter().layout_no_wrap(format!("· {t}"), style::mono(10.5), p.text_faint));
-    let chrome_w = 8.0 + 13.0 + 6.0 + g_prof.as_ref().map_or(0.0, |g| 5.0 + g.size().x) + 5.0 + 10.0 + 7.0;
-    let max_lbl_w = (max_width - chrome_w).max(36.0);
+    let base_chrome_w = 8.0 + 13.0 + 6.0 + 5.0 + 10.0 + 7.0;
+    // Drop optional `· profile` suffix cleanly whenever horizontal room is tight so the model
+    // name never gets crushed and text NEVER overflows into adjacent triggers!
+    let g_prof = profile_tag.and_then(|t| {
+        let g = ui.painter().layout_no_wrap(format!("· {t}"), style::mono(10.5), p.text_faint);
+        (max_width >= base_chrome_w + 5.0 + g.size().x + 48.0).then_some(g)
+    });
+    let chrome_w = base_chrome_w + g_prof.as_ref().map_or(0.0, |g| 5.0 + g.size().x);
+    let max_lbl_w = (max_width - chrome_w).max(20.0);
     let mut lbl_job = egui::text::LayoutJob::simple_singleline(model_label.to_string(), style::medium(12.0), fg);
     lbl_job.wrap = egui::text::TextWrapping::truncate_at_width(max_lbl_w);
     let g_lbl = ui.painter().layout_job(lbl_job);
-    let w = (chrome_w + g_lbl.size().x).min(max_width);
+    let w = (chrome_w + g_lbl.size().x).min(max_width).max(38.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     if open || resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(7), p.hover);
+        painter.rect_filled(rect, CornerRadius::same(7), p.hover);
     }
     let mut x = rect.left() + 8.0;
     let cy = rect.center().y;
     let logo_r = Rect::from_center_size(pos2(x + 6.5, cy), vec2(13.0, 13.0));
-    if !agent_logo::paint(ui.painter(), logo_r, agent, p.text, false) {
-        ui.painter().text(logo_r.center(), Align2::CENTER_CENTER, agent.mark(), style::mono(9.5), fg);
+    if !agent_logo::paint(&painter, logo_r, agent, p.text, false) {
+        painter.text(logo_r.center(), Align2::CENTER_CENTER, agent.mark(), style::mono(9.5), fg);
     }
     x += 13.0 + 6.0;
     let lw = g_lbl.size().x;
-    ui.painter().galley(pos2(x, cy - g_lbl.size().y * 0.5), g_lbl, fg);
+    painter.galley(pos2(x, cy - g_lbl.size().y * 0.5), g_lbl, fg);
     x += lw;
     if let Some(gp) = g_prof {
         x += 5.0;
         let pw = gp.size().x;
-        ui.painter().galley(pos2(x, cy - gp.size().y * 0.5), gp, p.text_faint);
+        painter.galley(pos2(x, cy - gp.size().y * 0.5), gp, p.text_faint);
         x += pw;
     }
-    ui.painter().text(
-        pos2(x + 9.0, cy),
+    let caret_x = (x + 9.0).min(rect.right() - 8.0);
+    painter.text(
+        pos2(caret_x, cy),
         Align2::CENTER_CENTER,
         if open { icons::CARET_UP } else { icons::CARET_DOWN },
         style::icon_font(10.0),
@@ -6982,25 +7441,31 @@ fn paint_effort_trigger(
     level: u8,
     total_bars: u8,
     label: &str,
+    bars_only: bool,
     open: bool,
     p: &style::Palette,
 ) -> egui::Response {
     let fg = if open { p.text } else { p.text_muted };
-    let g = ui.painter().layout_no_wrap(label.to_string(), style::medium(12.0), fg);
     let bars_w = if total_bars >= 5 { 16.5 } else { 14.0 };
-    let w = 8.0 + bars_w + 6.0 + g.size().x + 8.0;
+    let g = (!bars_only).then(|| ui.painter().layout_no_wrap(label.to_string(), style::medium(12.0), fg));
+    let w = if let Some(ref g) = g {
+        8.0 + bars_w + 6.0 + g.size().x + 8.0
+    } else {
+        6.0 + bars_w + 6.0
+    };
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     if open || resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(7), p.hover);
+        painter.rect_filled(rect, CornerRadius::same(7), p.hover);
     }
-    let bx0 = rect.left() + 8.0;
+    let bx0 = rect.left() + if bars_only { 6.0 } else { 8.0 };
     let by_bot = rect.center().y + 5.0;
     let bar_spec = if total_bars >= 5 { vec2(1.8, 1.6) } else { vec2(2.0, 1.7) };
     paint_effort_bars(
-        ui.painter(),
+        &painter,
         pos2(bx0, by_bot),
         level,
         total_bars,
@@ -7008,7 +7473,9 @@ fn paint_effort_trigger(
         if open || resp.hovered() { p.text } else { p.text_muted },
         p.text_ghost,
     );
-    ui.painter().galley(pos2(bx0 + bars_w + 6.0, rect.center().y - g.size().y * 0.5), g, fg);
+    if let Some(g) = g {
+        painter.galley(pos2(bx0 + bars_w + 6.0, rect.center().y - g.size().y * 0.5), g, fg);
+    }
     resp
 }
 
@@ -7016,21 +7483,26 @@ fn paint_mode_trigger(
     ui: &mut Ui,
     dot_col: Color32,
     label: &str,
+    max_width: f32,
     open: bool,
     p: &style::Palette,
 ) -> egui::Response {
     let fg = if open { p.text } else { p.text_muted };
-    let g = ui.painter().layout_no_wrap(truncate_line(label, 18), style::medium(12.0), fg);
-    let w = 8.0 + 5.0 + 6.0 + g.size().x + 8.0;
+    let max_lbl_w = (max_width - 27.0).max(16.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(truncate_line(label, 18), style::medium(12.0), fg);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_lbl_w);
+    let g = ui.painter().layout_job(job);
+    let w = (8.0 + 5.0 + 6.0 + g.size().x + 8.0).min(max_width).max(30.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     if open || resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(7), p.hover);
+        painter.rect_filled(rect, CornerRadius::same(7), p.hover);
     }
-    ui.painter().circle_filled(pos2(rect.left() + 10.5, rect.center().y), 2.5, dot_col);
-    ui.painter().galley(pos2(rect.left() + 19.0, rect.center().y - g.size().y * 0.5), g, fg);
+    painter.circle_filled(pos2(rect.left() + 10.5, rect.center().y), 2.5, dot_col);
+    painter.galley(pos2(rect.left() + 19.0, rect.center().y - g.size().y * 0.5), g, fg);
     resp
 }
 

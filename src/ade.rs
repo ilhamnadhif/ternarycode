@@ -1261,6 +1261,8 @@ impl App {
             if let Some(proj) = self.project_mut(project_id) {
                 proj.active_profile = Some(target.id.clone());
             }
+            let mut auto_handoff_resume = false;
+            let mut handed_over = false;
             if same_agent {
                 if let Some(chat) = self.chats.get_mut(&pane_id) {
                     chat.pending_driver_reconnect = false;
@@ -1277,19 +1279,123 @@ impl App {
                     chat.last_error = None;
                 }
             } else {
+                let secrets = self.known_profile_secrets();
+                let mut carried_items: Vec<tc_chat::ChatItem> = Vec::new();
+                let mut carried_next_id = 1u64;
+                let mut carried_history: Vec<String> = Vec::new();
+                let mut carried_plan: Vec<tc_chat::PlanStep> = Vec::new();
+                let mut carried_plan_exp: Option<String> = None;
+                let mut pending_handoff: Option<crate::chat::PendingChatHandoff> = None;
+
                 if let Some(old) = self.chats.get_mut(&pane_id) {
                     old.stop_driver();
+                    let has_convo = old.items.iter().any(|it| {
+                        matches!(
+                            it,
+                            tc_chat::ChatItem::User { .. } | tc_chat::ChatItem::Assistant { .. }
+                        )
+                    });
+                    if has_convo {
+                        let full_md = crate::chat::build_chat_handoff_transcript(
+                            &old.items,
+                            &old.plan,
+                            24_000,
+                        );
+                        let inline_md = crate::chat::build_chat_handoff_transcript(
+                            &old.items,
+                            &old.plan,
+                            6_000,
+                        );
+                        let safe_full = profiles::redact_secrets(&full_md, &secrets);
+                        let safe_inline = profiles::redact_secrets(&inline_md, &secrets);
+                        let handoff_path = profiles::write_chat_handoff_context(
+                            data,
+                            pane_id,
+                            from_agent.label(),
+                            &from_profile_id,
+                            &safe_full,
+                        );
+                        pending_handoff = Some(crate::chat::PendingChatHandoff {
+                            from_agent,
+                            from_profile: from_profile_id.clone(),
+                            handoff_path,
+                            inline_context: safe_inline,
+                        });
+                        handed_over = true;
+                    }
+                    carried_items = std::mem::take(&mut old.items);
+                    for it in &mut carried_items {
+                        match it {
+                            tc_chat::ChatItem::Assistant { done, .. }
+                            | tc_chat::ChatItem::Thinking { done, .. } => *done = true,
+                            tc_chat::ChatItem::ToolCall { status, .. }
+                                if *status == tc_chat::ToolStatus::Running =>
+                            {
+                                *status = tc_chat::ToolStatus::Done;
+                            }
+                            _ => {}
+                        }
+                    }
+                    carried_next_id = old.next_item_id;
+                    carried_history = std::mem::take(&mut old.prompt_history);
+                    carried_plan = std::mem::take(&mut old.plan);
+                    carried_plan_exp = old.plan_explanation.take();
                 }
+
                 let mut fresh = crate::chat::ChatSession::new(target.agent, None, None);
-                fresh.push_system(
-                    format!("Switched to {} ({})", target.agent.label(), target.id),
-                    false,
-                );
+                fresh.items = carried_items;
+                fresh.next_item_id = fresh.next_item_id.max(carried_next_id);
+                fresh.prompt_history = carried_history;
+                fresh.plan = carried_plan;
+                fresh.plan_explanation = carried_plan_exp;
+                fresh.pending_handoff = pending_handoff;
+                if handed_over {
+                    let note = if auto {
+                        format!(
+                            "Auto-handed over from {} ({}) to {} ({}) — continuing task…",
+                            from_agent.label(),
+                            from_profile_id,
+                            target.agent.label(),
+                            target.id
+                        )
+                    } else {
+                        format!(
+                            "Switched from {} ({}) to {} ({}) — conversation handed over",
+                            from_agent.label(),
+                            from_profile_id,
+                            target.agent.label(),
+                            target.id
+                        )
+                    };
+                    fresh.push_system(note, false);
+                    auto_handoff_resume = auto;
+                } else {
+                    fresh.push_system(
+                        format!("Switched to {} ({})", target.agent.label(), target.id),
+                        false,
+                    );
+                }
                 self.chats.insert(pane_id, fresh);
             }
             self.ensure_chat_driver(pane_id);
-            let msg = if auto {
+            if auto_handoff_resume {
+                let prompt = format!(
+                    "Continue the interrupted task from {} ({}). Pick up right where the previous agent stopped.",
+                    from_agent.label(),
+                    from_profile_id
+                );
+                self.send_chat_turn_now(
+                    pane_id,
+                    format!("Continue task from {}", from_profile_id),
+                    prompt,
+                );
+            }
+            let msg = if auto && handed_over {
+                format!("Auto-handed over to {} ({})", target.agent.label(), target.id)
+            } else if auto {
                 format!("Auto-switched to {}", target.id)
+            } else if handed_over {
+                format!("Handed over to {} ({})", target.agent.label(), target.id)
             } else {
                 format!("Switched account to {}", target.id)
             };
