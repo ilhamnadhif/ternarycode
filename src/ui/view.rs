@@ -130,6 +130,7 @@ impl App {
         self.palette_ui(&ctx);
         self.dialogs(&ctx);
         self.chat_switch_modal_ui(&ctx);
+        self.chat_image_preview_modal_ui(&ctx);
         self.automation_editor_modal(&ctx);
         self.updates(&ctx);
         self.toast_ui(&ctx);
@@ -149,6 +150,7 @@ impl App {
         !stage_blocks_term
             && !focused_chat
             && self.chat_switch_modal_pane().is_none()
+            && self.chat_image_preview.is_none()
             && self.dialog.is_none()
             && self.automation_draft.is_none()
             && self.palette.is_none()

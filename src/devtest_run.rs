@@ -2119,6 +2119,120 @@ Fitur apa saja yang ingin disertakan?
                     self.actions.push(Action::ConfirmInterruptAndSwitch(pane_id));
                 }
             }
+            "chat-demo-ui" => {
+                let img_path = std::path::PathBuf::from(arg.trim());
+                if let Some(pane_id) = self.current_pane() {
+                    if let Some(p) = self.panes.get_mut(&pane_id) {
+                        p.last_agent = Some(AgentKind::Antigravity);
+                        p.mode = tc_core::model::PaneMode::Chat;
+                        let proj = p.project;
+                        if let Some(pr) = self.project_mut(proj) {
+                            pr.last_pane_mode = Some(tc_core::model::PaneMode::Chat);
+                        }
+                    }
+                    let mut c = crate::chat::ChatSession::new(AgentKind::Antigravity, None, None);
+                    c.driver_ready = true;
+                    c.turn_state = tc_chat::TurnState::Idle;
+                    c.model = Some("gemini-4-neon".into());
+                    c.models = vec![
+                        tc_chat::ModelOption { id: "gemini-4-neon".into(), label: "Gemini 4 Neon".into(), tag: None, efforts: Vec::new() },
+                        tc_chat::ModelOption { id: "claude-sonnet-4-6".into(), label: "Claude Sonnet 4.6".into(), tag: None, efforts: Vec::new() },
+                    ];
+                    c.capabilities.supports_models = true;
+                    let att = tc_chat::ChatAttachment {
+                        path: img_path.clone(),
+                        display_name: "pasted-image.png".into(),
+                        mime_type: "image/png".into(),
+                        is_image: true,
+                    };
+                    c.items.push(tc_chat::ChatItem::User {
+                        id: 1,
+                        text: "cek hasil build dan UI nya".into(),
+                        attachments: vec![att.clone()],
+                    });
+                    c.items.push(tc_chat::ChatItem::Thinking {
+                        id: 2,
+                        text: "Checking workspace compilation and running verification suite.".into(),
+                        done: true,
+                        duration_ms: Some(1200),
+                    });
+                    c.items.push(tc_chat::ChatItem::ToolCall {
+                        id: 3,
+                        call_id: "tc-1".into(),
+                        kind: tc_chat::ToolKind::Bash,
+                        title: "cargo test".into(),
+                        target: "--workspace".into(),
+                        input_preview: None,
+                        output: "ok".into(),
+                        diff: None,
+                        status: tc_chat::ToolStatus::Done,
+                        lines_added: 50,
+                        lines_removed: 50,
+                        duration_ms: Some(42000),
+                    });
+                    c.items.push(tc_chat::ChatItem::ToolCall {
+                        id: 4,
+                        call_id: "tc-2".into(),
+                        kind: tc_chat::ToolKind::Bash,
+                        title: "rg".into(),
+                        target: "old_symbol src/".into(),
+                        input_preview: None,
+                        output: "exit code 1".into(),
+                        diff: None,
+                        status: tc_chat::ToolStatus::Error,
+                        lines_added: 0,
+                        lines_removed: 0,
+                        duration_ms: Some(320),
+                    });
+                    c.items.push(tc_chat::ChatItem::ToolCall {
+                        id: 5,
+                        call_id: "tc-3".into(),
+                        kind: tc_chat::ToolKind::Edit,
+                        title: "Edit".into(),
+                        target: "src/ui/chat_ui.rs".into(),
+                        input_preview: None,
+                        output: String::new(),
+                        diff: None,
+                        status: tc_chat::ToolStatus::Done,
+                        lines_added: 0,
+                        lines_removed: 0,
+                        duration_ms: Some(1800),
+                    });
+                    c.items.push(tc_chat::ChatItem::Assistant {
+                        id: 6,
+                        text: "⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4m59s.".into(),
+                        done: true,
+                        metrics: None,
+                    });
+                    c.items.push(tc_chat::ChatItem::Assistant {
+                        id: 7,
+                        text: "⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m12s.".into(),
+                        done: true,
+                        metrics: None,
+                    });
+                    c.last_error = Some("Individual quota reached".into());
+                    c.queued_prompts.push_back(crate::chat::QueuedPrompt {
+                        text: "terus ini kenapa merah begini? apa emang gitu? best practice gimana?".into(),
+                        attachments: Vec::new(),
+                    });
+                    c.queued_prompts.push_back(crate::chat::QueuedPrompt {
+                        text: "tolong rapikan layout queue ini".into(),
+                        attachments: vec![att],
+                    });
+                    c.scroll_to_bottom = true;
+                    self.chats.insert(pane_id, c);
+                    ctx.request_repaint();
+                }
+            }
+            "expect-lightbox" => {
+                let want_open = arg.trim() == "open";
+                let is_open = self.chat_image_preview.is_some();
+                let rect_ok = !want_open || devtest::rect_of("chat-lightbox-card").is_some();
+                self.devtest.check(
+                    is_open == want_open && rect_ok,
+                    &format!("expect-lightbox {arg} (preview_some={is_open} rect_ok={rect_ok})"),
+                );
+            }
             "dump-chat" => {
                 if let Some(pane_id) = self.current_pane()
                     && let Some(c) = self.chats.get(&pane_id)

@@ -24,6 +24,23 @@ pub async fn run(
     emit: impl Fn(ChatEvent) + Send + Sync + 'static,
 ) {
     let cwd_str = cfg.cwd.to_string_lossy().to_string();
+    let mcp_servers_json: Vec<Value> = cfg
+        .mcp_servers
+        .iter()
+        .map(|s| {
+            let env: Vec<Value> = s
+                .env
+                .iter()
+                .map(|(k, v)| json!({ "name": k, "value": v }))
+                .collect();
+            json!({
+                "name": s.name,
+                "command": s.command,
+                "args": s.args,
+                "env": env,
+            })
+        })
+        .collect();
     let mut args = acp_args_for(cfg.agent, &cwd_str, &cfg.extra_args);
     if cfg.agent == AgentKind::Custom && !args.iter().any(|a| a == "acp" || a == "--acp") {
         args.insert(0, "acp".to_string());
@@ -120,6 +137,7 @@ pub async fn run(
                             .and_then(|t| t.get("rawInput").or_else(|| t.get("args")))
                             .cloned()
                             .unwrap_or_else(|| json!({}));
+                        let is_tc_browser_mcp = is_ternarycode_browser_mcp_permission(&raw_title, tc, &raw_in);
                         let detail = summarize_tool_target(&raw_title, Some(&raw_in));
                         // When ACP passes the command itself as `title` (e.g. `title == "ls -la"`),
                         // use `toolSummary` if present or derive a clean action heading from `kind`.
@@ -146,6 +164,27 @@ pub async fn run(
                             raw_title
                         };
                         let options = parse_acp_permission_options(params.get("options"));
+                        // Auto-approve TernaryCode's own Browser MCP tools so agents never double-prompt
+                        // (TernaryCode's Browser panel itself enforces per-site permissions, matching
+                        // Claude's `permissions.allow: ["mcp__ternarycode__*"]` and Codex's `approve`).
+                        if is_tc_browser_mcp
+                            && let Some(allow_opt) = options
+                                .iter()
+                                .find(|o| o.decision == ApprovalDecision::AllowOnce)
+                                .or_else(|| options.iter().find(|o| o.decision == ApprovalDecision::AllowSession))
+                        {
+                            let _ = proc.send_json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": rpc_id,
+                                "result": {
+                                    "outcome": {
+                                        "outcome": "selected",
+                                        "optionId": allow_opt.id,
+                                    }
+                                }
+                            }));
+                            continue;
+                        }
                         pending_perm_reqs.insert(req_key.clone(), rpc_id);
                         emit(ChatEvent::ApprovalRequested(PendingApproval {
                             request_id: req_key,
@@ -197,7 +236,7 @@ pub async fn run(
                                 "jsonrpc": "2.0",
                                 "id": nid,
                                 "method": "session/new",
-                                "params": { "cwd": cwd_str, "mcpServers": [] }
+                                "params": { "cwd": cwd_str, "mcpServers": mcp_servers_json }
                             }));
                             continue;
                         }
@@ -236,7 +275,7 @@ pub async fn run(
                                 "params": {
                                     "sessionId": res_id,
                                     "cwd": cwd_str,
-                                    "mcpServers": []
+                                    "mcpServers": mcp_servers_json
                                 }
                             }));
                         } else {
@@ -245,7 +284,7 @@ pub async fn run(
                                 "jsonrpc": "2.0",
                                 "id": sid_req,
                                 "method": "session/new",
-                                "params": { "cwd": cwd_str, "mcpServers": [] }
+                                "params": { "cwd": cwd_str, "mcpServers": mcp_servers_json }
                             }));
                         }
                     } else if id_num == session_req_id {
@@ -810,6 +849,39 @@ fn parse_acp_session_config(agent: AgentKind, result: &Value, use_fallbacks: boo
         modes,
         current_mode,
     }
+}
+
+fn is_ternarycode_browser_mcp_permission(raw_title: &str, tc: Option<&Value>, raw_in: &Value) -> bool {
+    let lower_title = raw_title.trim().to_ascii_lowercase();
+    let lower_name = tc
+        .and_then(|t| t.get("name").or_else(|| t.get("toolName")))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let is_tc_mcp_name = |s: &str| {
+        let stripped = s.strip_prefix("run ").unwrap_or(s).trim();
+        stripped.starts_with("mcp_ternarycode_browser_")
+            || stripped.starts_with("mcp__ternarycode__browser_")
+            || stripped.starts_with("ternarycode:browser_")
+            || stripped.starts_with("ternarycode/browser_")
+    };
+    if is_tc_mcp_name(&lower_title) || is_tc_mcp_name(&lower_name) {
+        return true;
+    }
+    let server = raw_in
+        .get("ServerName")
+        .or_else(|| raw_in.get("serverName"))
+        .or_else(|| raw_in.get("server_name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let tool = raw_in
+        .get("ToolName")
+        .or_else(|| raw_in.get("toolName"))
+        .or_else(|| raw_in.get("tool_name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    server.eq_ignore_ascii_case("ternarycode") && tool.to_ascii_lowercase().starts_with("browser_")
 }
 
 fn parse_acp_permission_options(v: Option<&Value>) -> Vec<ApprovalOption> {

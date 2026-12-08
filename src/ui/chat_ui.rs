@@ -207,12 +207,17 @@ impl App {
 
         let mut stack_top = composer_rect.top();
 
-        // A. Queued prompts strip (sits immediately above composer when non-empty)
+        // A. Queued prompts shelf (tucked sleekly right above the composer when non-empty)
         let queued_rect = if has_queued {
             let visible_rows = queued_count.min(3) as f32;
-            let qh = (22.0 + visible_rows * 26.0 + 10.0).min((body.height() * 0.22).max(56.0));
-            let top = (stack_top - card_gap - qh).max(body.top() + 20.0);
-            let r = Rect::from_min_max(pos2(col_left, top), pos2(col_right, stack_top - card_gap));
+            let qh = (22.0 + visible_rows * 26.0 + 6.0).min((body.height() * 0.22).max(54.0));
+            let q_gap = 4.0;
+            let inset_x = 10.0_f32.min((col_w - 160.0).max(0.0) * 0.5);
+            let top = (stack_top - q_gap - qh).max(body.top() + 20.0);
+            let r = Rect::from_min_max(
+                pos2(col_left + inset_x, top),
+                pos2(col_right - inset_x, stack_top - q_gap),
+            );
             stack_top = r.top();
             Some(r)
         } else {
@@ -703,7 +708,8 @@ impl App {
         let mut refresh_usage_id: Option<u64> = None;
         let mut clicked_link: Option<String> = None;
         let mut clicked_retry = false;
-        let mut open_att_path: Option<std::path::PathBuf> = None;
+        let mut open_att_path: Option<(std::path::PathBuf, bool)> = None;
+        let mut quota_action: Option<QuotaCardAction> = None;
 
         ui.scope_builder(UiBuilder::new().max_rect(feed_rect), |ui| {
             ui.set_clip_rect(feed_rect.intersect(ui.clip_rect()));
@@ -731,6 +737,7 @@ impl App {
                             &mut clicked_link,
                             &mut clicked_retry,
                             &mut open_att_path,
+                            &mut quota_action,
                         );
                     });
                 });
@@ -750,8 +757,36 @@ impl App {
         if clicked_retry {
             self.actions.push(Action::ChatRetry(pane_id));
         }
-        if let Some(ap) = open_att_path {
-            self.actions.push(Action::OpenFile(ap, None));
+        if let Some(qa) = quota_action {
+            match qa {
+                QuotaCardAction::SwitchModel => {
+                    if let Some(c) = self.chats.get_mut(&pane_id) {
+                        c.model_filter.clear();
+                        c.active_popover = ChatPopover::AgentModel;
+                    }
+                }
+                QuotaCardAction::CheckQuota => {
+                    self.chat_send_prompt(pane_id, "/usage".to_string());
+                }
+                QuotaCardAction::SwitchAccount => {
+                    self.monitor_popover = true;
+                }
+                QuotaCardAction::Retry => {
+                    self.actions.push(Action::ChatRetry(pane_id));
+                }
+            }
+        }
+        if let Some((ap, is_img)) = open_att_path {
+            if is_img || is_image_attachment_path(&ap) {
+                self.chat_image_preview = Some(ap);
+                ui.ctx().memory_mut(|m| {
+                    if let Some(f) = m.focused() {
+                        m.surrender_focus(f);
+                    }
+                });
+            } else {
+                self.open_file_in_active(ap, None);
+            }
         }
         if let Some(url) = clicked_link {
             let cwd = self
@@ -762,7 +797,16 @@ impl App {
             if let Some(resolved) = chat_autocomplete::resolve_markdown_link(&url, &cwd) {
                 match resolved {
                     ResolvedLink::OpenFile { path, line } => {
-                        self.actions.push(Action::OpenFile(path, line));
+                        if line.is_none() && is_image_attachment_path(&path) {
+                            self.chat_image_preview = Some(path);
+                            ui.ctx().memory_mut(|m| {
+                                if let Some(f) = m.focused() {
+                                    m.surrender_focus(f);
+                                }
+                            });
+                        } else {
+                            self.actions.push(Action::OpenFile(path, line));
+                        }
                     }
                     ResolvedLink::OpenUrl(web) => {
                         crate::platform::open_url(&web);
@@ -841,7 +885,7 @@ impl App {
 
         // Optional removable Attachment Chips strip at top of composer dock (with real image thumbnails!)
         let mut remove_att_idx: Option<usize> = None;
-        let mut open_att_path: Option<std::path::PathBuf> = None;
+        let mut open_att_path: Option<(std::path::PathBuf, bool)> = None;
         if has_attachments
             && let Some(chat) = self.chats.get(&pane_id)
         {
@@ -877,7 +921,7 @@ impl App {
                                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                 }
                                 if bresp.clicked() {
-                                    open_att_path = Some(att.path.clone());
+                                    open_att_path = Some((att.path.clone(), att.is_image));
                                 }
 
                                 if let Some(tid) = thumb {
@@ -923,8 +967,17 @@ impl App {
                     });
             });
         }
-        if let Some(ap) = open_att_path {
-            self.actions.push(Action::OpenFile(ap, None));
+        if let Some((ap, is_img)) = open_att_path {
+            if is_img || is_image_attachment_path(&ap) {
+                self.chat_image_preview = Some(ap);
+                ui.ctx().memory_mut(|m| {
+                    if let Some(f) = m.focused() {
+                        m.surrender_focus(f);
+                    }
+                });
+            } else {
+                self.open_file_in_active(ap, None);
+            }
         }
         if let Some(idx) = remove_att_idx
             && let Some(chat) = self.chats.get_mut(&pane_id)
@@ -1004,7 +1057,7 @@ impl App {
                     vis.text_cursor.stroke = Stroke::new(1.8, p.text);
                 }
 
-                let focused_now = ui.ctx().memory(|m| m.has_focus(composer_id));
+                let focused_now = no_overlay && ui.ctx().memory(|m| m.has_focus(composer_id));
 
                 // 1. Autocomplete keyboard control (ArrowUp / ArrowDown / Tab / Enter / Escape)
                 if focused_now && let Some(ref ac) = active_ac {
@@ -1652,7 +1705,7 @@ impl App {
         }
     }
 
-    /// Docked compact strip listing prompts queued while the active turn is still running.
+    /// Sleek nested shelf tucked cleanly above the composer listing queued follow-up prompts.
     fn render_queued_card(&mut self, ui: &mut Ui, pane_id: PaneId, rect: Rect) {
         let Some((queued, is_idle)) = self.chats.get(&pane_id).map(|c| {
             (
@@ -1666,72 +1719,127 @@ impl App {
             return;
         }
         let p = style::pal(ui);
-        let rad = CornerRadius::same(12);
-        ui.painter().rect_filled(rect, rad, dock_surface_fill(&p));
-        ui.painter().rect_stroke(rect, rad, Stroke::new(1.0, p.border), StrokeKind::Inside);
+        let dark = p.is_dark();
+        let rad = CornerRadius {
+            nw: 10,
+            ne: 10,
+            sw: 4,
+            se: 4,
+        };
+        let shelf_bg = if style::is_translucent() {
+            dock_surface_fill(&p)
+        } else if dark {
+            Color32::from_rgba_unmultiplied(
+                p.surface.r().saturating_sub(2),
+                p.surface.g().saturating_sub(2),
+                p.surface.b().saturating_sub(2),
+                255,
+            )
+        } else {
+            p.surface
+        };
+        ui.painter().rect_filled(rect, rad, shelf_bg);
+        ui.painter().rect_stroke(
+            rect,
+            rad,
+            Stroke::new(1.0, style::soft(p.border, 0.9)),
+            StrokeKind::Inside,
+        );
 
         let mut edit_idx: Option<usize> = None;
         let mut remove_idx: Option<usize> = None;
         let mut send_now_idx: Option<usize> = None;
+        let mut clear_all = false;
 
-        let inner = rect.shrink2(vec2(12.0, 6.0));
+        let inner = rect.shrink2(vec2(12.0, 5.0));
         ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
-            ui.spacing_mut().item_spacing.y = 3.0;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(
-                    RichText::new(format!("Queued ({})", queued.len()))
-                        .font(style::semibold(11.0))
-                        .color(p.accent_text),
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            // Ultra-clean slim header row
+            let (hdr_r, _) = ui.allocate_exact_size(vec2(inner.width(), 18.0), Sense::hover());
+            let hcy = hdr_r.center().y;
+            let mut hx = hdr_r.left() + 2.0;
+            ui.painter().text(
+                pos2(hx + 5.0, hcy),
+                Align2::CENTER_CENTER,
+                if is_idle { icons::WARNING_CIRCLE } else { icons::CLOCK },
+                style::icon_font(10.5),
+                if is_idle { p.warn } else { p.text_faint },
+            );
+            hx += 15.0;
+            let title_str = if is_idle { "Paused · Up next" } else { "Up next" };
+            let title_col = if is_idle { p.warn } else { p.text_faint };
+            let tg = ui.painter().layout_no_wrap(title_str.to_string(), style::medium(10.5), title_col);
+            let tw = tg.size().x;
+            ui.painter().galley(pos2(hx, hcy - tg.size().y * 0.5), tg, title_col);
+            hx += tw + 6.0;
+
+            // Compact count pill
+            let cnt_g = ui.painter().layout_no_wrap(queued.len().to_string(), style::mono(9.5), p.text_muted);
+            let cnt_w = (cnt_g.size().x + 9.0).max(16.0);
+            let cnt_r = Rect::from_center_size(pos2(hx + cnt_w * 0.5, hcy), vec2(cnt_w, 14.0));
+            ui.painter().rect_filled(cnt_r, CornerRadius::same(7), p.subtle);
+            ui.painter().galley(
+                pos2(cnt_r.center().x - cnt_g.size().x * 0.5, hcy - cnt_g.size().y * 0.5),
+                cnt_g,
+                p.text_muted,
+            );
+
+            if queued.len() > 1 {
+                let clr_g = ui.painter().layout_no_wrap("Clear".to_string(), style::medium(10.0), p.text_faint);
+                let clr_w = clr_g.size().x + 8.0;
+                let clr_r = Rect::from_center_size(pos2(hdr_r.right() - clr_w * 0.5, hcy), vec2(clr_w, 16.0));
+                let clr_resp = ui.interact(clr_r, Id::new(("chat-q-clear", pane_id)), Sense::click());
+                if clr_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let clr_col = if clr_resp.hovered() { p.text } else { p.text_faint };
+                let clr_draw = ui.painter().layout_no_wrap("Clear".to_string(), style::medium(10.0), clr_col);
+                ui.painter().galley(pos2(clr_r.left() + 4.0, hcy - clr_draw.size().y * 0.5), clr_draw, clr_col);
+                if clr_resp.clicked() {
+                    clear_all = true;
+                }
+            }
+
+            // Borderless hairline-separated rows (no nested box-inside-box!)
+            let visible = queued.len().min(3);
+            for (ix, qp) in queued.iter().take(visible).enumerate() {
+                ui.painter().hline(
+                    inner.left()..=inner.right(),
+                    ui.cursor().top() + 0.5,
+                    Stroke::new(1.0, style::soft(p.border, 0.55)),
                 );
-                ui.label(
-                    RichText::new(if is_idle {
-                        "Paused after error · send or edit"
-                    } else {
-                        "Will send automatically when this turn finishes"
-                    })
-                    .font(FontId::proportional(10.5))
-                    .color(p.text_faint),
-                );
-            });
-            for (ix, qp) in queued.iter().take(3).enumerate() {
-                let (rr, _) = ui.allocate_exact_size(vec2(inner.width(), 22.0), Sense::hover());
-                ui.painter().rect_filled(rr, CornerRadius::same(6), p.hover);
-                let att_tag = if qp.attachments.is_empty() {
-                    String::new()
-                } else {
-                    format!(" [{} att]", qp.attachments.len())
-                };
-                let preview = if qp.text.is_empty() {
-                    format!("({} attachment{})", qp.attachments.len(), if qp.attachments.len() == 1 { "" } else { "s" })
-                } else {
-                    format!("{}{att_tag}", qp.text.lines().next().unwrap_or(&qp.text))
-                };
-                let mut rx = rr.right() - 4.0;
+                let (rr, row_resp) = ui.allocate_exact_size(vec2(inner.width(), 25.0), Sense::hover());
+                let rcy = rr.center().y;
+                if row_resp.hovered() {
+                    ui.painter().rect_filled(rr.shrink2(vec2(0.0, 2.0)), CornerRadius::same(6), style::soft(p.hover, 0.75));
+                }
+
+                let mut rx = rr.right() - 2.0;
                 // Remove (`×`)
-                let rm_r = Rect::from_center_size(pos2(rx - 9.0, rr.center().y), vec2(18.0, 18.0));
+                let rm_r = Rect::from_center_size(pos2(rx - 10.0, rcy), vec2(20.0, 20.0));
                 let rm = ui
                     .interact(rm_r, Id::new(("chat-q-rm", pane_id, ix)), Sense::click())
-                    .on_hover_text(t("Remove queued prompt"));
+                    .on_hover_text(t("Remove from queue"));
                 if rm.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    ui.painter().rect_filled(rm_r, CornerRadius::same(5), p.subtle);
+                    ui.painter().rect_filled(rm_r, CornerRadius::same(5), style::soft(p.err, 0.14));
                 }
                 ui.painter().text(
                     rm_r.center(),
                     Align2::CENTER_CENTER,
                     icons::X,
-                    style::icon_font(10.0),
-                    if rm.hovered() { p.text } else { p.text_faint },
+                    style::icon_font(10.5),
+                    if rm.hovered() { p.err } else { p.text_faint },
                 );
                 if rm.clicked() {
                     remove_idx = Some(ix);
                 }
-                rx -= 20.0;
+                rx -= 22.0;
 
                 // Edit back into composer (`↩`)
-                let ed_r = Rect::from_center_size(pos2(rx - 9.0, rr.center().y), vec2(18.0, 18.0));
+                let ed_r = Rect::from_center_size(pos2(rx - 10.0, rcy), vec2(20.0, 20.0));
                 let ed = ui
                     .interact(ed_r, Id::new(("chat-q-ed", pane_id, ix)), Sense::click())
                     .on_hover_text(t("Move back to composer"));
@@ -1749,19 +1857,19 @@ impl App {
                 if ed.clicked() {
                     edit_idx = Some(ix);
                 }
-                rx -= 22.0;
+                rx -= 24.0;
 
                 if is_idle && ix == 0 {
                     let sg = ui.painter().layout_no_wrap("Send".to_string(), style::medium(10.5), p.accent_text);
-                    let sw = sg.size().x + 12.0;
-                    let sr = Rect::from_center_size(pos2(rx - sw * 0.5, rr.center().y), vec2(sw, 18.0));
+                    let sw = sg.size().x + 14.0;
+                    let sr = Rect::from_center_size(pos2(rx - sw * 0.5, rcy), vec2(sw, 19.0));
                     let sresp = ui.interact(sr, Id::new(("chat-q-send", pane_id, ix)), Sense::click());
                     if sresp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
-                    ui.painter().rect_filled(sr, CornerRadius::same(5), p.accent_tint);
+                    ui.painter().rect_filled(sr, CornerRadius::same(6), p.accent_tint);
                     ui.painter().galley(
-                        pos2(sr.left() + 6.0, sr.center().y - sg.size().y * 0.5),
+                        pos2(sr.left() + 7.0, rcy - sg.size().y * 0.5),
                         sg,
                         p.accent_text,
                     );
@@ -1770,15 +1878,68 @@ impl App {
                     }
                     rx = sr.left() - 6.0;
                 }
-                let prev_room = (rx - (rr.left() + 8.0) - 6.0).max(20.0);
-                let mut pj = egui::text::LayoutJob::simple_singleline(preview, FontId::proportional(11.5), p.text_muted);
+
+                // Leading subtle arrow
+                let mut lx = rr.left() + 4.0;
+                ui.painter().text(
+                    pos2(lx + 4.0, rcy),
+                    Align2::CENTER_CENTER,
+                    icons::ARROW_RIGHT,
+                    style::icon_font(9.5),
+                    p.text_faint,
+                );
+                lx += 14.0;
+
+                // Optional compact attachment badge (`[🖼 1]` / `[📎 2]`)
+                if !qp.attachments.is_empty() {
+                    let has_img = qp.attachments.iter().any(|a| a.is_image);
+                    let badge_txt = format!("{}", qp.attachments.len());
+                    let bg_g = ui.painter().layout_no_wrap(badge_txt, style::mono(9.5), p.accent_text);
+                    let bw = 14.0 + bg_g.size().x + 7.0;
+                    if lx + bw + 24.0 < rx {
+                        let br = Rect::from_center_size(pos2(lx + bw * 0.5, rcy), vec2(bw, 16.0));
+                        ui.painter().rect_filled(br, CornerRadius::same(5), p.subtle);
+                        ui.painter().text(
+                            pos2(br.left() + 8.0, rcy),
+                            Align2::CENTER_CENTER,
+                            if has_img { icons::IMAGE } else { icons::FILE_TEXT },
+                            style::icon_font(9.5),
+                            p.accent_text,
+                        );
+                        ui.painter().galley(
+                            pos2(br.left() + 14.0, rcy - bg_g.size().y * 0.5),
+                            bg_g,
+                            p.accent_text,
+                        );
+                        lx = br.right() + 6.0;
+                    }
+                }
+
+                let preview = if qp.text.is_empty() {
+                    format!(
+                        "{} attachment{}",
+                        qp.attachments.len(),
+                        if qp.attachments.len() == 1 { "" } else { "s" }
+                    )
+                } else {
+                    qp.text.lines().next().unwrap_or(&qp.text).to_string()
+                };
+                let prev_room = (rx - lx - 6.0).max(20.0);
+                let mut pj = egui::text::LayoutJob::simple_singleline(preview, FontId::proportional(11.5), p.text);
                 pj.wrap = egui::text::TextWrapping::truncate_at_width(prev_room);
                 let pg = ui.painter().layout_job(pj);
-                ui.painter().galley(pos2(rr.left() + 8.0, rr.center().y - pg.size().y * 0.5), pg, p.text_muted);
+                let text_r = Rect::from_min_max(pos2(lx, rr.top()), pos2(rx, rr.bottom()));
+                ui.painter().galley(pos2(lx, rcy - pg.size().y * 0.5), pg, p.text);
+                if !qp.text.is_empty() {
+                    let _ = ui.interact(text_r, Id::new(("chat-q-tip", pane_id, ix)), Sense::hover())
+                        .on_hover_text(&qp.text);
+                }
             }
         });
 
-        if let Some(ix) = remove_idx
+        if clear_all && let Some(c) = self.chats.get_mut(&pane_id) {
+            c.queued_prompts.clear();
+        } else if let Some(ix) = remove_idx
             && let Some(c) = self.chats.get_mut(&pane_id)
         {
             c.queued_prompts.remove(ix);
@@ -1786,6 +1947,15 @@ impl App {
             && let Some(c) = self.chats.get_mut(&pane_id)
             && let Some(qp) = c.queued_prompts.remove(ix)
         {
+            // Preserve any existing draft in the composer by moving it to the back of the queue.
+            let prev_text = c.composer_text.trim().to_string();
+            let prev_atts = std::mem::take(&mut c.attachments);
+            if !prev_text.is_empty() || !prev_atts.is_empty() {
+                c.queued_prompts.push_back(crate::chat::QueuedPrompt {
+                    text: prev_text,
+                    attachments: prev_atts,
+                });
+            }
             c.composer_text = qp.text;
             c.attachments = qp.attachments;
             c.focus_composer = true;
@@ -1793,11 +1963,244 @@ impl App {
         } else if let Some(ix) = send_now_idx {
             let qp = self.chats.get_mut(&pane_id).and_then(|c| c.queued_prompts.remove(ix));
             if let Some(qp) = qp {
-                if let Some(c) = self.chats.get_mut(&pane_id) {
-                    c.attachments = qp.attachments;
-                }
-                self.chat_send_prompt(pane_id, qp.text);
+                self.chat_send_queued_prompt(pane_id, qp);
             }
+        }
+    }
+
+    /// Full-resolution in-Chat image attachment lightbox overlay (closes on `Esc`, backdrop click,
+    /// or `×`; optional `Open in tab` opens strictly inside the current active project).
+    pub(crate) fn chat_image_preview_modal_ui(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.chat_image_preview.clone() else {
+            if self.chat_image_preview_tex.is_some() {
+                self.chat_image_preview_tex = None;
+            }
+            return;
+        };
+
+        let mut close = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let mut open_in_tab = false;
+
+        // Lazily decode & cache the crisp full-resolution preview texture (max 2048px edge).
+        let needs_load = self
+            .chat_image_preview_tex
+            .as_ref()
+            .is_none_or(|(cached, _)| *cached != path);
+        if needs_load {
+            let loaded = std::fs::metadata(&path)
+                .ok()
+                .filter(|m| m.is_file() && m.len() <= 32 * 1024 * 1024)
+                .and_then(|_| image::open(&path).ok())
+                .map(|img| {
+                    let orig = [img.width() as usize, img.height() as usize];
+                    let scaled = if img.width() > 2048 || img.height() > 2048 {
+                        img.thumbnail(2048, 2048)
+                    } else {
+                        img
+                    };
+                    let rgba = scaled.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    let ci = egui::ColorImage::from_rgba_unmultiplied(
+                        [w as usize, h as usize],
+                        rgba.as_raw(),
+                    );
+                    let tex = ctx.load_texture(
+                        format!("chat-lightbox:{}", path.display()),
+                        ci,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    (tex, orig)
+                });
+            self.chat_image_preview_tex = Some((path.clone(), loaded));
+        }
+
+        let preview_info = self
+            .chat_image_preview_tex
+            .as_ref()
+            .and_then(|(_, opt)| opt.as_ref())
+            .map(|(tex, orig)| (tex.id(), *orig));
+
+        let screen = ctx.content_rect();
+        egui::Area::new(Id::new("chat-image-lightbox"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let p = style::pal(ui);
+                let dark = p.is_dark();
+                let (_, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    screen,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha(if dark { 186 } else { 150 }),
+                );
+
+                let max_card_w = (screen.width() * 0.86).clamp(320.0, 1240.0);
+                let max_card_h = (screen.height() * 0.84).clamp(240.0, 880.0);
+                let hdr_h = 44.0;
+                let pad = 16.0;
+                let max_img_w = (max_card_w - pad * 2.0).max(120.0);
+                let max_img_h = (max_card_h - hdr_h - pad * 2.0).max(120.0);
+
+                let (img_size, dims_label) = if let Some((_, [ow, oh])) = preview_info {
+                    let ow_f = (ow.max(1)) as f32;
+                    let oh_f = (oh.max(1)) as f32;
+                    let scale = (max_img_w / ow_f).min(max_img_h / oh_f).min(1.0);
+                    (vec2((ow_f * scale).max(120.0), (oh_f * scale).max(80.0)), Some(format!("{ow} × {oh}")))
+                } else {
+                    (vec2(380.0, 140.0), None)
+                };
+
+                let card_w = (img_size.x + pad * 2.0).clamp(340.0, max_card_w);
+                let card_h = (hdr_h + img_size.y + pad * 2.0).clamp(180.0, max_card_h);
+                let card_r = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
+                #[cfg(debug_assertions)]
+                crate::devtest::record("chat-lightbox-card", card_r);
+
+                // Click outside the lightbox card closes it immediately.
+                if bg_resp.clicked()
+                    && ui.input(|i| i.pointer.interact_pos()).is_some_and(|pos| !card_r.contains(pos))
+                {
+                    close = true;
+                }
+
+                // Consume clicks inside the card so they don't bubble to backdrop.
+                let _ = ui.interact(card_r, Id::new("chat-lightbox-card"), Sense::click());
+                ui.painter().rect_filled(card_r, CornerRadius::same(14), p.menu);
+                ui.painter().rect_stroke(card_r, CornerRadius::same(14), Stroke::new(1.0, p.border_strong), StrokeKind::Inside);
+
+                // Slim header bar
+                let hdr_r = Rect::from_min_size(card_r.min, vec2(card_r.width(), hdr_h));
+                ui.painter().hline(
+                    (card_r.left() + 1.0)..=(card_r.right() - 1.0),
+                    hdr_r.bottom(),
+                    Stroke::new(1.0, p.border),
+                );
+                let hcy = hdr_r.center().y;
+                let mut rx = hdr_r.right() - 12.0;
+
+                // Close button (`×`)
+                let x_r = Rect::from_center_size(pos2(rx - 13.0, hcy), vec2(26.0, 26.0));
+                #[cfg(debug_assertions)]
+                crate::devtest::record("chat-lightbox-close", x_r);
+                let x_resp = ui
+                    .interact(x_r, Id::new("chat-lightbox-close"), Sense::click())
+                    .on_hover_text(t("Close (Esc)"));
+                if x_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    ui.painter().rect_filled(x_r, CornerRadius::same(7), p.hover);
+                }
+                ui.painter().text(
+                    x_r.center(),
+                    Align2::CENTER_CENTER,
+                    icons::X,
+                    style::icon_font(13.0),
+                    if x_resp.hovered() { p.text } else { p.text_muted },
+                );
+                if x_resp.clicked() {
+                    close = true;
+                }
+                rx = x_r.left() - 8.0;
+
+                // Esc hint chip
+                let esc_g = ui.painter().layout_no_wrap("Esc".to_string(), style::mono(10.0), p.text_faint);
+                let esc_w = esc_g.size().x + 12.0;
+                let esc_r = Rect::from_center_size(pos2(rx - esc_w * 0.5, hcy), vec2(esc_w, 20.0));
+                ui.painter().rect_filled(esc_r, CornerRadius::same(5), p.subtle);
+                ui.painter().galley(pos2(esc_r.left() + 6.0, hcy - esc_g.size().y * 0.5), esc_g, p.text_faint);
+                rx = esc_r.left() - 8.0;
+
+                // Open in tab (current project)
+                let tab_g = ui.painter().layout_no_wrap(t("Open in tab").to_string(), style::medium(11.0), p.text_muted);
+                let tab_w = 18.0 + tab_g.size().x + 10.0;
+                let tab_r = Rect::from_center_size(pos2(rx - tab_w * 0.5, hcy), vec2(tab_w, 24.0));
+                #[cfg(debug_assertions)]
+                crate::devtest::record("chat-lightbox-tab", tab_r);
+                let tab_resp = ui.interact(tab_r, Id::new("chat-lightbox-tab"), Sense::click());
+                if tab_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                ui.painter().rect_filled(tab_r, CornerRadius::same(7), if tab_resp.hovered() { p.subtle } else { p.hover });
+                let tab_col = if tab_resp.hovered() { p.text } else { p.text_muted };
+                ui.painter().text(
+                    pos2(tab_r.left() + 11.0, hcy),
+                    Align2::CENTER_CENTER,
+                    icons::ARROW_SQUARE_OUT,
+                    style::icon_font(11.0),
+                    tab_col,
+                );
+                let tab_draw = ui.painter().layout_no_wrap(t("Open in tab").to_string(), style::medium(11.0), tab_col);
+                ui.painter().galley(pos2(tab_r.left() + 20.0, hcy - tab_draw.size().y * 0.5), tab_draw, tab_col);
+                if tab_resp.clicked() {
+                    open_in_tab = true;
+                }
+                rx = tab_r.left() - 10.0;
+
+                // Left: image icon + filename + dimensions pill
+                let mut lx = hdr_r.left() + 14.0;
+                ui.painter().text(
+                    pos2(lx + 7.0, hcy),
+                    Align2::CENTER_CENTER,
+                    icons::IMAGE,
+                    style::icon_font(14.0),
+                    p.accent_text,
+                );
+                lx += 22.0;
+
+                let dims_w = dims_label.as_ref().map_or(0.0, |d| {
+                    ui.painter().layout_no_wrap(d.clone(), style::mono(10.0), p.text_faint).size().x + 18.0
+                });
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("image")
+                    .to_string();
+                let name_room = (rx - lx - dims_w - 6.0).max(40.0);
+                let mut nj = egui::text::LayoutJob::simple_singleline(fname, style::semibold(12.5), p.text);
+                nj.wrap = egui::text::TextWrapping::truncate_at_width(name_room);
+                let ng = ui.painter().layout_job(nj);
+                let nw = ng.size().x;
+                ui.painter().galley(pos2(lx, hcy - ng.size().y * 0.5), ng, p.text);
+                lx += nw + 8.0;
+
+                if let Some(dl) = dims_label {
+                    let dg = ui.painter().layout_no_wrap(dl, style::mono(10.0), p.text_faint);
+                    let dw = dg.size().x + 10.0;
+                    if lx + dw <= rx {
+                        let dr = Rect::from_center_size(pos2(lx + dw * 0.5, hcy), vec2(dw, 18.0));
+                        ui.painter().rect_filled(dr, CornerRadius::same(5), p.subtle);
+                        ui.painter().galley(pos2(dr.left() + 5.0, hcy - dg.size().y * 0.5), dg, p.text_faint);
+                    }
+                }
+
+                // Centered image canvas
+                let body_r = Rect::from_min_max(pos2(card_r.left() + pad, hdr_r.bottom() + pad), pos2(card_r.right() - pad, card_r.bottom() - pad));
+                if let Some((tid, _)) = preview_info {
+                    let ir = Rect::from_center_size(body_r.center(), img_size);
+                    ui.painter().image(
+                        tid,
+                        ir,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    ui.painter().rect_stroke(ir, CornerRadius::same(6), Stroke::new(1.0, p.border), StrokeKind::Inside);
+                } else {
+                    ui.painter().text(
+                        body_r.center(),
+                        Align2::CENTER_CENTER,
+                        format!("Could not load image preview:\n{}", shorten_home(&path)),
+                        FontId::proportional(12.5),
+                        p.text_muted,
+                    );
+                }
+            });
+
+        if open_in_tab {
+            self.chat_image_preview = None;
+            self.chat_image_preview_tex = None;
+            self.open_file_in_active(path, None);
+        } else if close {
+            self.chat_image_preview = None;
+            self.chat_image_preview_tex = None;
         }
     }
 
@@ -3762,6 +4165,463 @@ impl ActiveAutocomplete {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuotaCardAction {
+    SwitchModel,
+    CheckQuota,
+    SwitchAccount,
+    Retry,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QuotaNotice {
+    title: &'static str,
+    body: String,
+    reset_badge: Option<String>,
+}
+
+pub(crate) fn is_image_attachment_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tiff" | "tif" | "avif"
+            )
+        })
+}
+
+pub(crate) fn is_quota_limit_text(text: &str) -> bool {
+    parse_quota_notice(text).is_some()
+}
+
+fn format_compact_duration_words(raw: &str) -> String {
+    // Turn compact provider countdowns like `5m12s` or `2h15m` into crisp `5m 12s` / `2h 15m`.
+    let mut out = String::with_capacity(raw.len() + 4);
+    let chars: Vec<char> = raw.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        out.push(ch);
+        if matches!(ch, 'd' | 'h' | 'm')
+            && idx > 0
+            && chars[idx - 1].is_ascii_digit()
+            && chars.get(idx + 1).is_some_and(|n| n.is_ascii_digit())
+        {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+fn strip_leading_notice_symbols(s: &str) -> &str {
+    let mut cur = s.trim();
+    loop {
+        let next = cur
+            .trim_start_matches(['⚠', '\u{fe0f}', '⛔', '❌', '!', '•', '·', '—', '-', ':'])
+            .trim_start();
+        if next.len() == cur.len() {
+            return cur;
+        }
+        cur = next;
+    }
+}
+
+fn parse_single_quota_notice(raw: &str) -> Option<QuotaNotice> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 420 || trimmed.lines().count() > 5 {
+        return None;
+    }
+    if trimmed.contains("```") || trimmed.starts_with('#') {
+        return None;
+    }
+    let clean = strip_leading_notice_symbols(trimmed);
+    if clean.is_empty() {
+        return None;
+    }
+    let low = clean.to_ascii_lowercase();
+    let has_quota_phrase = [
+        "quota reached",
+        "quota exceeded",
+        "quota exhausted",
+        "out of quota",
+        "insufficient_quota",
+        "insufficient quota",
+        "usage limit",
+        "rate limit reached",
+        "rate limit exceeded",
+        "rate_limit_error",
+        "rate_limit",
+        "hit your limit",
+        "token limit reached",
+        "spending limit",
+        "credit balance is too low",
+        "out of extra usage",
+        "too many requests",
+    ]
+    .iter()
+    .any(|pat| low.contains(pat));
+    if !has_quota_phrase {
+        return None;
+    }
+    let looks_like_notice = trimmed.starts_with('⚠')
+        || trimmed.starts_with('⛔')
+        || trimmed.starts_with('❌')
+        || [
+            "individual quota",
+            "quota ",
+            "rate limit",
+            "usage limit",
+            "you've hit",
+            "you have reached",
+            "you’re out of",
+            "you're out of",
+            "credit balance",
+            "http 429",
+            "429 ",
+            "api error",
+            "error:",
+            "failed:",
+        ]
+        .iter()
+        .any(|p| low.starts_with(p))
+        || [
+            "resets in ",
+            "resets at ",
+            "try again in ",
+            "retry in ",
+            "upgrade your subscription",
+            "increase your limits",
+            "rate_limit_error",
+            "insufficient_quota",
+            "too many requests",
+        ]
+        .iter()
+        .any(|p| low.contains(p));
+    if !looks_like_notice {
+        return None;
+    }
+
+    let title = if low.contains("rate limit") || low.contains("rate_limit") || low.contains("too many requests") {
+        "Rate limit reached"
+    } else if low.contains("usage limit") || low.contains("extra usage") || low.contains("spending limit") {
+        "Usage limit reached"
+    } else {
+        "Quota limit reached"
+    };
+
+    // Extract optional reset/retry countdown phrase into a dedicated pill badge and remove duplication from body.
+    let mut reset_badge: Option<String> = None;
+    let mut body = clean.to_string();
+    for (needle, display_prefix) in [
+        ("resets in ", "Resets in "),
+        ("resets at ", "Resets at "),
+        ("try again in ", "Try again in "),
+        ("retry in ", "Retry in "),
+    ] {
+        if let Some(pos) = low.find(needle) {
+            let after = &clean[pos + needle.len()..];
+            let end_rel = after
+                .find(['.', '!', '\n', ')', ';'])
+                .unwrap_or(after.len());
+            let span = after[..end_rel].trim();
+            if !span.is_empty() && span.len() <= 36 {
+                reset_badge = Some(format!("{display_prefix}{}", format_compact_duration_words(span)));
+                let mut remove_end = pos + needle.len() + end_rel;
+                while remove_end < clean.len()
+                    && clean.as_bytes()[remove_end].is_ascii_punctuation()
+                {
+                    remove_end += 1;
+                }
+                let before = clean[..pos].trim_end();
+                let tail = clean[remove_end..].trim_start();
+                body = match (before.is_empty(), tail.is_empty()) {
+                    (false, true) => before.to_string(),
+                    (true, false) => tail.to_string(),
+                    (false, false) => format!("{before} {tail}"),
+                    (true, true) => String::new(),
+                };
+            }
+            break;
+        }
+    }
+    if body.is_empty() {
+        body = clean.to_string();
+    }
+
+    Some(QuotaNotice { title, body, reset_badge })
+}
+
+fn parse_quota_notice(raw: &str) -> Option<QuotaNotice> {
+    // Handle multi-line concatenated duplicate quota notices (e.g. back-to-back retries emitted in one block)
+    // FIRST so we keep only the latest (most up-to-date countdown) notice without duplicating the body.
+    let lines: Vec<&str> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.len() >= 2 && lines.len() <= 6 {
+        let mut last: Option<QuotaNotice> = None;
+        let mut all_quota = true;
+        for line in &lines {
+            if let Some(parsed) = parse_single_quota_notice(line) {
+                last = Some(parsed);
+            } else {
+                all_quota = false;
+                break;
+            }
+        }
+        if all_quota && last.is_some() {
+            return last;
+        }
+    }
+    parse_single_quota_notice(raw)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_quota_limit_card(
+    ui: &mut Ui,
+    item_id: u64,
+    notice: &QuotaNotice,
+    model_label: &str,
+    queued_count: usize,
+    show_actions: bool,
+    can_switch_model: bool,
+    can_retry: bool,
+    is_search_hit: bool,
+    p: &style::Palette,
+    dark: bool,
+) -> (egui::Response, Option<QuotaCardAction>) {
+    let mut action: Option<QuotaCardAction> = None;
+    let card_fill = if style::is_translucent() {
+        if dark {
+            Color32::from_rgba_unmultiplied(40, 33, 24, 224)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 249, 238, 240)
+        }
+    } else if dark {
+        Color32::from_rgb(33, 29, 24)
+    } else {
+        Color32::from_rgb(254, 249, 240)
+    };
+    let card_stroke = if is_search_hit {
+        Stroke::new(1.5, p.accent)
+    } else {
+        Stroke::new(1.0, style::soft(p.warn, if dark { 0.32 } else { 0.28 }))
+    };
+    let pill_fill = style::soft(p.warn, if dark { 0.14 } else { 0.12 });
+    let pill_stroke = Stroke::new(1.0, style::soft(p.warn, if dark { 0.28 } else { 0.24 }));
+
+    let inner_resp = egui::Frame::NONE
+        .fill(card_fill)
+        .corner_radius(CornerRadius::same(12))
+        .stroke(card_stroke)
+        .inner_margin(Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+
+            // Header row: icon badge + title (+ subtle model tag) on left, countdown pill on right
+            let hdr_w = ui.available_width();
+            let (hdr_r, _) = ui.allocate_exact_size(vec2(hdr_w, 24.0), Sense::hover());
+            let hcy = hdr_r.center().y;
+            let mut lx = hdr_r.left();
+            let mut rx = hdr_r.right();
+
+            // Left 22×22 warm amber icon tile
+            let ico_r = Rect::from_center_size(pos2(lx + 11.0, hcy), vec2(22.0, 22.0));
+            ui.painter().rect_filled(ico_r, CornerRadius::same(6), pill_fill);
+            ui.painter().text(
+                ico_r.center(),
+                Align2::CENTER_CENTER,
+                icons::HOURGLASS_MEDIUM,
+                style::icon_font(12.5),
+                p.warn,
+            );
+            lx = ico_r.right() + 9.0;
+
+            // Right-aligned countdown badge (`⏱ Resets in 5m 12s`)
+            if let Some(ref badge) = notice.reset_badge {
+                let bg = ui.painter().layout_no_wrap(badge.clone(), style::mono(10.5), p.warn);
+                let bw = 18.0 + bg.size().x + 10.0;
+                if rx - bw > lx + 80.0 {
+                    let br = Rect::from_center_size(pos2(rx - bw * 0.5, hcy), vec2(bw, 22.0));
+                    ui.painter().rect_filled(br, CornerRadius::same(7), pill_fill);
+                    ui.painter().rect_stroke(br, CornerRadius::same(7), pill_stroke, StrokeKind::Inside);
+                    ui.painter().text(
+                        pos2(br.left() + 10.0, hcy),
+                        Align2::CENTER_CENTER,
+                        icons::CLOCK,
+                        style::icon_font(10.5),
+                        p.warn,
+                    );
+                    ui.painter().galley(
+                        pos2(br.left() + 19.0, hcy - bg.size().y * 0.5),
+                        bg,
+                        p.warn,
+                    );
+                    rx = br.left() - 10.0;
+                }
+            }
+
+            // Title + optional subtle model tag
+            let title_room = (rx - lx).max(60.0);
+            let mut tj = egui::text::LayoutJob::simple_singleline(
+                notice.title.to_string(),
+                style::semibold(13.0),
+                p.text,
+            );
+            tj.wrap = egui::text::TextWrapping::truncate_at_width(title_room);
+            let tg = ui.painter().layout_job(tj);
+            let tw = tg.size().x;
+            ui.painter().galley(pos2(lx, hcy - tg.size().y * 0.5), tg, p.text);
+            lx += tw + 8.0;
+
+            if !model_label.is_empty() && rx - lx > 64.0 {
+                let mut mj = egui::text::LayoutJob::simple_singleline(
+                    format!("· {model_label}"),
+                    style::mono(10.5),
+                    p.text_faint,
+                );
+                mj.wrap = egui::text::TextWrapping::truncate_at_width(rx - lx);
+                let mg = ui.painter().layout_job(mj);
+                ui.painter().galley(pos2(lx, hcy - mg.size().y * 0.5), mg, p.text_faint);
+            }
+
+            // Clean wrapped explanation text indented to align neatly with title
+            egui::Frame::NONE
+                .inner_margin(Margin { left: 31, right: 0, top: 0, bottom: 0 })
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&notice.body)
+                                .font(FontId::proportional(12.5))
+                                .color(p.text_muted),
+                        )
+                        .wrap()
+                        .selectable(true),
+                    );
+                    if show_actions && queued_count > 0 {
+                        let qmsg = if queued_count == 1 {
+                            "1 queued follow-up is paused so it won’t hit the limit again.".to_string()
+                        } else {
+                            format!("{queued_count} queued follow-ups are paused so they won’t hit the limit again.")
+                        };
+                        ui.label(RichText::new(qmsg).font(FontId::proportional(11.0)).color(p.text_faint));
+                    }
+                    if show_actions {
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            if can_switch_model
+                                && quota_action_pill(
+                                    ui,
+                                    ("chat-qact-model", item_id),
+                                    icons::SPARKLE,
+                                    t("Switch model"),
+                                    true,
+                                    p,
+                                    dark,
+                                )
+                                .clicked()
+                            {
+                                action = Some(QuotaCardAction::SwitchModel);
+                            }
+                            if quota_action_pill(
+                                ui,
+                                ("chat-qact-usage", item_id),
+                                icons::GAUGE,
+                                t("Check quota"),
+                                !can_switch_model,
+                                p,
+                                dark,
+                            )
+                            .clicked()
+                            {
+                                action = Some(QuotaCardAction::CheckQuota);
+                            }
+                            if quota_action_pill(
+                                ui,
+                                ("chat-qact-acct", item_id),
+                                icons::USER_SWITCH,
+                                t("Switch account"),
+                                false,
+                                p,
+                                dark,
+                            )
+                            .clicked()
+                            {
+                                action = Some(QuotaCardAction::SwitchAccount);
+                            }
+                            if can_retry
+                                && quota_action_pill(
+                                    ui,
+                                    ("chat-qact-retry", item_id),
+                                    icons::ARROW_COUNTER_CLOCKWISE,
+                                    t("Retry"),
+                                    false,
+                                    p,
+                                    dark,
+                                )
+                                .clicked()
+                            {
+                                action = Some(QuotaCardAction::Retry);
+                            }
+                        });
+                    }
+                });
+        });
+
+    #[cfg(debug_assertions)]
+    crate::devtest::record("chat-quota-card", inner_resp.response.rect);
+    (inner_resp.response, action)
+}
+
+fn quota_action_pill(
+    ui: &mut Ui,
+    id_salt: (&str, u64),
+    icon: &str,
+    label: &str,
+    accent: bool,
+    p: &style::Palette,
+    dark: bool,
+) -> egui::Response {
+    let fg = if accent { p.warn } else { p.text_muted };
+    let g = ui.painter().layout_no_wrap(label.to_string(), style::medium(11.0), fg);
+    let w = 22.0 + g.size().x + 10.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 25.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let fill = if accent {
+        style::soft(p.warn, if resp.hovered() { 0.24 } else if dark { 0.16 } else { 0.14 })
+    } else if resp.hovered() {
+        p.subtle
+    } else {
+        p.hover
+    };
+    let stroke = if accent {
+        Stroke::new(1.0, style::soft(p.warn, if resp.hovered() { 0.42 } else { 0.28 }))
+    } else {
+        Stroke::new(1.0, if resp.hovered() { p.border_strong } else { p.border })
+    };
+    let draw_fg = if accent {
+        p.warn
+    } else if resp.hovered() {
+        p.text
+    } else {
+        p.text_muted
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+    ui.painter().rect_stroke(rect, CornerRadius::same(7), stroke, StrokeKind::Inside);
+    ui.painter().text(
+        pos2(rect.left() + 12.0, rect.center().y),
+        Align2::CENTER_CENTER,
+        icon,
+        style::icon_font(11.0),
+        draw_fg,
+    );
+    let dg = ui.painter().layout_no_wrap(label.to_string(), style::medium(11.0), draw_fg);
+    ui.painter().galley(pos2(rect.left() + 22.0, rect.center().y - dg.size().y * 0.5), dg, draw_fg);
+    let _ = id_salt;
+    resp
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_chat_items(
     ui: &mut Ui,
@@ -3772,7 +4632,8 @@ fn render_chat_items(
     refresh_usage_out: &mut Option<u64>,
     clicked_link_out: &mut Option<String>,
     clicked_retry_out: &mut bool,
-    open_att_out: &mut Option<std::path::PathBuf>,
+    open_att_out: &mut Option<(std::path::PathBuf, bool)>,
+    quota_action_out: &mut Option<QuotaCardAction>,
 ) {
     let dark = p.is_dark();
     let items_len = chat.items.len();
@@ -3810,6 +4671,10 @@ fn render_chat_items(
                             let lead_w = if thumb.is_some() { 24.0 } else { 12.0 };
                             let cw = 6.0 + lead_w + 6.0 + g.size().x + 8.0;
                             let (cr, r) = ui.allocate_exact_size(vec2(cw, chip_h), Sense::click());
+                            #[cfg(debug_assertions)]
+                            if att.is_image {
+                                crate::devtest::record("chat-att-image-chip", cr);
+                            }
                             let _ = a_ix;
                             if r.hovered() {
                                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -3845,7 +4710,7 @@ fn render_chat_items(
                                 if r.hovered() { p.text } else { p.text_muted },
                             );
                             if r.on_hover_text(att.path.display().to_string()).clicked() {
-                                *open_att_out = Some(att.path.clone());
+                                *open_att_out = Some((att.path.clone(), att.is_image));
                             }
                         }
                     });
@@ -3916,7 +4781,7 @@ fn render_chat_items(
                 let slice = &chat.items[start..i];
                 let step_count = slice.len();
                 let mut any_running = false;
-                let mut any_error = false;
+                let mut error_count = 0usize;
                 let mut tool_count = 0usize;
                 let mut total_add = 0usize;
                 let mut total_del = 0usize;
@@ -3945,7 +4810,7 @@ fn render_chat_items(
                             if *status == ToolStatus::Running {
                                 any_running = true;
                             } else if *status == ToolStatus::Error {
-                                any_error = true;
+                                error_count += 1;
                             }
                             total_add += *lines_added;
                             total_del += *lines_removed;
@@ -3957,6 +4822,7 @@ fn render_chat_items(
                         _ => {}
                     }
                 }
+                let all_failed = tool_count > 0 && error_count == tool_count;
 
                 let live_ms: Option<u64> = if any_running {
                     let active_ms = slice.iter().rev().find_map(|it| match it {
@@ -4042,27 +4908,32 @@ fn render_chat_items(
                     chat.expanded_activities.insert(group_id);
                 }
                 let open = chat.expanded_activities.contains(&group_id);
-                let fg_base = if any_running {
-                    p.text_muted
-                } else if any_error {
-                    p.err
-                } else {
-                    p.text_faint
-                };
+                // Best-practice calm status hierarchy: intermediate non-zero tool exits (e.g. rg
+                // 0 matches, initial test failure before fixing) never paint the whole turn red.
+                // Keep the summary row serene/neutral and append a quiet muted-amber issue count.
+                let fg_base = if any_running { p.text_muted } else { p.text_faint };
+                let issue_col = style::soft(p.warn, if dark { 0.85 } else { 0.90 });
+                let issue_g = (!any_running && error_count > 0).then(|| {
+                    let word = if error_count == 1 { "issue" } else { "issues" };
+                    ui.painter().layout_no_wrap(format!("· {error_count} {word}"), style::mono(10.5), issue_col)
+                });
+                let issue_w = issue_g.as_ref().map_or(0.0, |g| g.size().x + 7.0);
                 let add_g = (total_add > 0)
                     .then(|| ui.painter().layout_no_wrap(format!("+{total_add}"), style::mono(10.5), p.ok));
                 let del_g = (total_del > 0)
                     .then(|| ui.painter().layout_no_wrap(format!("-{total_del}"), style::mono(10.5), p.err));
                 let diff_w = add_g.as_ref().map_or(0.0, |g| g.size().x + 7.0)
                     + del_g.as_ref().map_or(0.0, |g| g.size().x + 5.0);
-                let max_lbl_w = (col_w - (6.0 + 16.0 + diff_w + 18.0 + 6.0)).max(40.0);
+                let max_lbl_w = (col_w - (6.0 + 16.0 + issue_w + diff_w + 18.0 + 6.0)).max(40.0);
                 let mut lj = egui::text::LayoutJob::simple_singleline(live_label.clone(), style::medium(12.0), fg_base);
                 lj.wrap = egui::text::TextWrapping::truncate_at_width(max_lbl_w);
                 let g_lbl = ui.painter().layout_job(lj);
-                let pill_w = (6.0 + 16.0 + g_lbl.size().x + diff_w + 18.0 + 6.0).min(col_w);
+                let pill_w = (6.0 + 16.0 + g_lbl.size().x + issue_w + diff_w + 18.0 + 6.0).min(col_w);
 
                 let (row_r, _) = ui.allocate_exact_size(vec2(col_w, 24.0), Sense::hover());
                 let trig_r = Rect::from_min_size(row_r.min, vec2(pill_w, 24.0));
+                #[cfg(debug_assertions)]
+                crate::devtest::record("chat-worked-header", trig_r);
                 if group_has_search_hit {
                     ui.painter().vline(
                         row_r.left() - 4.0,
@@ -4081,7 +4952,7 @@ fn render_chat_items(
                     tp.rect_filled(trig_r, CornerRadius::same(7), p.hover);
                 }
 
-                let fg = if trig_resp.hovered() && !any_error { p.text } else { fg_base };
+                let fg = if trig_resp.hovered() { p.text } else { fg_base };
                 let cy = trig_r.center().y;
                 let mut x = trig_r.left() + 6.0;
 
@@ -4095,14 +4966,14 @@ fn render_chat_items(
                         style::soft(p.accent_text, pulse),
                     );
                 } else {
-                    let ico = if any_error {
+                    let ico = if all_failed {
                         icons::WARNING_CIRCLE
                     } else if tool_count == 0 {
                         icons::SPARKLE
                     } else {
                         icons::CHECK_CIRCLE
                     };
-                    let ico_col = if any_error { p.err } else { p.text_faint };
+                    let ico_col = if all_failed { issue_col } else { p.text_faint };
                     tp.text(
                         pos2(x + 5.0, cy),
                         Align2::CENTER_CENTER,
@@ -4119,6 +4990,13 @@ fn render_chat_items(
                 let lbl_w = g_draw.size().x;
                 tp.galley(pos2(x, cy - g_draw.size().y * 0.5), g_draw, fg);
                 x += lbl_w;
+
+                if let Some(ig) = issue_g {
+                    x += 7.0;
+                    let w = ig.size().x;
+                    tp.galley(pos2(x, cy - ig.size().y * 0.5), ig, issue_col);
+                    x += w;
+                }
 
                 if let Some(ag) = add_g {
                     x += 7.0;
@@ -4307,6 +5185,49 @@ fn render_chat_items(
                         .get(i + 1)
                         .is_none_or(|next| matches!(next, ChatItem::User { .. }));
                 let is_search_hit = active_search_id == Some(item_id);
+                let quota_notice = done.then(|| parse_quota_notice(&text)).flatten();
+
+                // Skip back-to-back superseded quota notices (e.g. loaded from older history)
+                // so only the latest countdown card appears for a given turn.
+                let superseded_quota = quota_notice.is_some()
+                    && chat.items.get(i + 1).is_some_and(|next| match next {
+                        ChatItem::Assistant { text: nt, done: true, .. } => parse_quota_notice(nt).is_some(),
+                        ChatItem::SystemNote { text: nt, is_error: true, .. } => parse_quota_notice(nt).is_some(),
+                        _ => false,
+                    });
+                if superseded_quota {
+                    i += 1;
+                    continue;
+                }
+
+                if let Some(notice) = quota_notice {
+                    let is_latest_quota = !chat.turn_state.is_busy() && i + 1 == items_len;
+                    let can_switch_model = chat.capabilities.supports_models && chat.models.len() > 1;
+                    let model_lbl = chat.current_model_label();
+                    let (card_resp, qa) = render_quota_limit_card(
+                        ui,
+                        item_id,
+                        &notice,
+                        &model_lbl,
+                        chat.queued_prompts.len(),
+                        is_latest_quota,
+                        can_switch_model,
+                        can_retry,
+                        is_search_hit,
+                        p,
+                        dark,
+                    );
+                    if let Some(a) = qa {
+                        *quota_action_out = Some(a);
+                    }
+                    if chat.search_scroll_item == Some(item_id) {
+                        chat.search_scroll_item = None;
+                        ui.scroll_to_rect(card_resp.rect, Some(Align::Center));
+                    }
+                    i += 1;
+                    continue;
+                }
+
                 let resp = ui.push_id(("chat-assistant-item", item_id), |ui| {
                     ui.vertical(|ui| {
                         render_markdown_prose(
@@ -4430,6 +5351,33 @@ fn render_chat_items(
                 let is_search_hit = active_search_id == Some(item_id);
                 let text = text.clone();
                 let is_error = *is_error;
+                if is_error && let Some(notice) = parse_quota_notice(&text) {
+                    let is_latest_quota = !chat.turn_state.is_busy() && i + 1 == items_len;
+                    let can_switch_model = chat.capabilities.supports_models && chat.models.len() > 1;
+                    let model_lbl = chat.current_model_label();
+                    let (card_resp, qa) = render_quota_limit_card(
+                        ui,
+                        item_id,
+                        &notice,
+                        &model_lbl,
+                        chat.queued_prompts.len(),
+                        is_latest_quota,
+                        can_switch_model,
+                        can_retry || chat.driver.is_none(),
+                        is_search_hit,
+                        p,
+                        dark,
+                    );
+                    if let Some(a) = qa {
+                        *quota_action_out = Some(a);
+                    }
+                    if chat.search_scroll_item == Some(item_id) {
+                        chat.search_scroll_item = None;
+                        ui.scroll_to_rect(card_resp.rect, Some(Align::Center));
+                    }
+                    i += 1;
+                    continue;
+                }
                 let dot_col = if is_error { p.err } else { p.text_faint };
                 let note_fill = if style::is_translucent() {
                     if is_error {
@@ -6477,5 +7425,43 @@ mod markdown_tests {
         assert_eq!(find_inline_italic("a *hello* b"), Some((2, 8)));
         assert_eq!(find_inline_italic("**bold** not italic"), None);
         assert_eq!(find_inline_italic("2 * 3 * 4"), None);
+    }
+
+    #[test]
+    fn parses_quota_notices_and_avoids_false_positives() {
+        let notice = parse_quota_notice(
+            "⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m12s.",
+        )
+        .expect("should detect quota notice");
+        assert_eq!(notice.title, "Quota limit reached");
+        assert_eq!(notice.reset_badge.as_deref(), Some("Resets in 5m 12s"));
+        assert_eq!(
+            notice.body,
+            "Individual quota reached. Please upgrade your subscription to increase your limits."
+        );
+
+        let dup = parse_quota_notice(
+            "⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4m59s.\n⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2m33s.",
+        )
+        .expect("should collapse duplicate quota notices");
+        assert_eq!(dup.reset_badge.as_deref(), Some("Resets in 2m 33s"));
+
+        let rate = parse_quota_notice("Rate limit reached for gpt-5. Try again in 30s.")
+            .expect("should detect rate limit");
+        assert_eq!(rate.title, "Rate limit reached");
+        assert_eq!(rate.reset_badge.as_deref(), Some("Try again in 30s"));
+
+        // Normal prose discussing quota must NOT become a quota card.
+        assert!(parse_quota_notice("I updated the quota reached card in chat_ui.rs.").is_none());
+        assert!(parse_quota_notice("## Quota limits\nHere is how quota reached errors work.").is_none());
+    }
+
+    #[test]
+    fn identifies_image_attachment_extensions() {
+        assert!(is_image_attachment_path(std::path::Path::new("/tmp/pasted-image.png")));
+        assert!(is_image_attachment_path(std::path::Path::new("/tmp/photo.JPEG")));
+        assert!(is_image_attachment_path(std::path::Path::new("/tmp/anim.webp")));
+        assert!(!is_image_attachment_path(std::path::Path::new("/tmp/notes.md")));
+        assert!(!is_image_attachment_path(std::path::Path::new("/tmp/main.rs")));
     }
 }

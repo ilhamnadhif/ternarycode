@@ -341,6 +341,9 @@ pub struct PaneSearch {
 /// Git status runs at once for at most this many projects (more wait their turn).
 const GIT_AT_ONCE: usize = 4;
 
+/// Cached full-resolution lightbox preview texture `(path, Option<(texture, [orig_w, orig_h])>)`.
+pub(crate) type ChatImagePreviewTex = (PathBuf, Option<(egui::TextureHandle, [usize; 2])>);
+
 pub struct App {
     /// The UI's context (to wake it from other threads).
     pub ctx: egui::Context,
@@ -694,6 +697,9 @@ pub struct App {
     pub chats: HashMap<PaneId, crate::chat::ChatSession>,
     /// Lazily decoded small image thumbnails for Chat attachments (bounded cache).
     pub(crate) chat_thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    /// Active in-Chat image attachment lightbox preview path (closed on `Esc` or backdrop click).
+    pub(crate) chat_image_preview: Option<PathBuf>,
+    pub(crate) chat_image_preview_tex: Option<ChatImagePreviewTex>,
     /// Active Mid-Turn Switch Confirmation when switching `Terminal -> Chat` while a terminal agent is busy.
     pub term_switch_confirm: Option<(PaneId, tc_chat::TurnState)>,
     /// Panes waiting for their terminal agent turn to finish before auto-switching to Chat mode.
@@ -1062,6 +1068,8 @@ impl App {
             cli_installing: false,
             chats: HashMap::new(),
             chat_thumbs: HashMap::new(),
+            chat_image_preview: None,
+            chat_image_preview_tex: None,
             term_switch_confirm: None,
             term_switch_queued: HashSet::new(),
             #[cfg(debug_assertions)]
@@ -1917,6 +1925,7 @@ impl App {
     /// True when any modal overlay or popover covers the workspace stage and should own Escape/keys.
     pub fn overlay_open(&self) -> bool {
         self.dialog.is_some()
+            || self.chat_image_preview.is_some()
             || self.automation_draft.is_some()
             || self.palette.is_some()
             || self.attention_open
@@ -2247,70 +2256,92 @@ impl App {
                     let mut live_done_session: Option<String> = None;
                     let mut want_turn_before: Option<(PaneId, ProjectId)> = None;
                     let mut want_turn_checkpoint: Option<(PaneId, ProjectId, AgentKind, String, Option<String>)> = None;
+                    let mut is_chat_pane = false;
                     if let Some(pane) = self.panes.get_mut(&msg.pane) {
-                        let agent = pane.last_agent;
-                        pane.on_hook(&msg, now);
-                        if turn_done || session_end {
-                            live_done_session = pane.agent_session.clone();
+                        is_chat_pane = pane.mode == tc_core::model::PaneMode::Chat;
+                        // In Pure Chat mode, structured `tc-chat` events own `tracker.status`,
+                        // `agent_session`, and turn checkpoints. Hooks still run their in-process
+                        // `PreToolUse` browser guard and `SessionStart` guide, and we still record
+                        // agent logs and clear stale profile cooldowns here without clobbering state.
+                        if is_chat_pane {
+                            if tool_progress || session_start || (turn_done && !stop_has_limit_err && pane.rate_limit.is_none()) {
+                                clear_prof_for_pane = Some(msg.pane);
+                            }
+                            if msg.event == "PreToolUse"
+                                && let Some(detail) = msg.message.as_deref().or(msg.kind.as_deref())
+                            {
+                                log_info = Some((
+                                    pane.project,
+                                    pane.active_profile.clone(),
+                                    crate::profiles::LogLevel::Tool,
+                                    format!("{} · {detail}", pane.label()),
+                                ));
+                            }
+                        } else {
+                            let agent = pane.last_agent;
+                            pane.on_hook(&msg, now);
+                            if turn_done || session_end {
+                                live_done_session = pane.agent_session.clone();
+                            }
+                            if (turn_start || (hook_signal == Some(tc_core::status::HookSignal::Working) && pane.turn_before_tree.is_none()))
+                                && !pane.turn_before_pending
+                            {
+                                pane.turn_before_pending = true;
+                                want_turn_before = Some((msg.pane, pane.project));
+                            }
+                            // A live tool invocation or fresh session start proves the current account
+                            // is not stuck on a stale cooldown (even if an older resumed transcript
+                            // still shows a previous account's error line in scrollback).
+                            if tool_progress || session_start || (turn_done && !stop_has_limit_err && pane.rate_limit.is_none()) {
+                                clear_prof_for_pane = Some(msg.pane);
+                            }
+                            if turn_done {
+                                git_refresh.push(pane.project);
+                                let cp_agent = hook_agent.or(pane.tracker.agent).or(pane.last_agent).unwrap_or(AgentKind::Custom);
+                                let cp_label: String = pane
+                                    .task
+                                    .as_deref()
+                                    .or(msg.prompt.as_deref())
+                                    .unwrap_or("")
+                                    .lines()
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim()
+                                    .chars()
+                                    .take(60)
+                                    .collect();
+                                let before = pane
+                                    .turn_before_tree
+                                    .clone()
+                                    .or_else(|| pane.checkpoints.last().map(|c| c.after_tree.clone()))
+                                    .or_else(|| pane.run_snapshot.as_ref().map(|(t, _, _)| t.clone()));
+                                want_turn_checkpoint = Some((msg.pane, pane.project, cp_agent, cp_label, before));
+                                log_info = Some((
+                                    pane.project,
+                                    pane.active_profile.clone(),
+                                    crate::profiles::LogLevel::Info,
+                                    format!("{} finished turn", pane.label()),
+                                ));
+                            } else if msg.event == "PermissionRequest" || msg.event == "Notification" {
+                                let detail = pane.tracker.message.clone().unwrap_or_else(|| msg.event.clone());
+                                log_info = Some((
+                                    pane.project,
+                                    pane.active_profile.clone(),
+                                    crate::profiles::LogLevel::Warn,
+                                    format!("{} asks: {detail}", pane.label()),
+                                ));
+                            } else if msg.event == "PreToolUse"
+                                && let Some(detail) = msg.message.as_deref().or(msg.kind.as_deref())
+                            {
+                                log_info = Some((
+                                    pane.project,
+                                    pane.active_profile.clone(),
+                                    crate::profiles::LogLevel::Tool,
+                                    format!("{} · {detail}", pane.label()),
+                                ));
+                            }
+                            resume_changed |= pane.last_agent != agent;
                         }
-                        if (turn_start || (hook_signal == Some(tc_core::status::HookSignal::Working) && pane.turn_before_tree.is_none()))
-                            && !pane.turn_before_pending
-                        {
-                            pane.turn_before_pending = true;
-                            want_turn_before = Some((msg.pane, pane.project));
-                        }
-                        // A live tool invocation or fresh session start proves the current account
-                        // is not stuck on a stale cooldown (even if an older resumed transcript
-                        // still shows a previous account's error line in scrollback).
-                        if tool_progress || session_start || (turn_done && !stop_has_limit_err && pane.rate_limit.is_none()) {
-                            clear_prof_for_pane = Some(msg.pane);
-                        }
-                        if turn_done {
-                            git_refresh.push(pane.project);
-                            let cp_agent = hook_agent.or(pane.tracker.agent).or(pane.last_agent).unwrap_or(AgentKind::Custom);
-                            let cp_label: String = pane
-                                .task
-                                .as_deref()
-                                .or(msg.prompt.as_deref())
-                                .unwrap_or("")
-                                .lines()
-                                .next()
-                                .unwrap_or("")
-                                .trim()
-                                .chars()
-                                .take(60)
-                                .collect();
-                            let before = pane
-                                .turn_before_tree
-                                .clone()
-                                .or_else(|| pane.checkpoints.last().map(|c| c.after_tree.clone()))
-                                .or_else(|| pane.run_snapshot.as_ref().map(|(t, _, _)| t.clone()));
-                            want_turn_checkpoint = Some((msg.pane, pane.project, cp_agent, cp_label, before));
-                            log_info = Some((
-                                pane.project,
-                                pane.active_profile.clone(),
-                                crate::profiles::LogLevel::Info,
-                                format!("{} finished turn", pane.label()),
-                            ));
-                        } else if msg.event == "PermissionRequest" || msg.event == "Notification" {
-                            let detail = pane.tracker.message.clone().unwrap_or_else(|| msg.event.clone());
-                            log_info = Some((
-                                pane.project,
-                                pane.active_profile.clone(),
-                                crate::profiles::LogLevel::Warn,
-                                format!("{} asks: {detail}", pane.label()),
-                            ));
-                        } else if msg.event == "PreToolUse"
-                            && let Some(detail) = msg.message.as_deref().or(msg.kind.as_deref())
-                        {
-                            log_info = Some((
-                                pane.project,
-                                pane.active_profile.clone(),
-                                crate::profiles::LogLevel::Tool,
-                                format!("{} · {detail}", pane.label()),
-                            ));
-                        }
-                        resume_changed |= pane.last_agent != agent;
                     }
                     if let Some((pane_id, proj_id)) = want_turn_before {
                         self.spawn_turn_before_snapshot(pane_id, proj_id);
@@ -2350,7 +2381,7 @@ impl App {
                         self.invalidate_project_session_cache(proj);
                         self.request_project_sessions_refresh(proj, Duration::from_secs(2));
                     }
-                    if turn_done || session_end {
+                    if !is_chat_pane && (turn_done || session_end) {
                         self.on_live_automation_turn_done(msg.pane, msg.message.clone(), live_done_session);
                     }
                     if let Some((proj, prof, lvl, text)) = log_info {
@@ -2912,17 +2943,29 @@ impl App {
     }
 
     fn open_file(&mut self, path: PathBuf, line: Option<usize>) {
-        self.open_file_inner(path, line, false);
+        self.open_file_inner(path, line, false, false);
     }
 
-    fn open_file_inner(&mut self, path: PathBuf, line: Option<usize>, preview: bool) {
-        // The open project when the file is in it (a project inside another one included).
-        let Some(project) = self
-            .active
-            .filter(|id| self.project(*id).is_some_and(|p| path.starts_with(&p.path)))
-            .or_else(|| self.projects.iter().find(|p| path.starts_with(&p.path)).map(|p| p.id))
-            .or(self.active)
-        else {
+    /// Opens `path` strictly in the currently active project tab strip (never jumping to another
+    /// project even when the file lives outside the workspace, such as a pasted Chat image).
+    pub(crate) fn open_file_in_active(&mut self, path: PathBuf, line: Option<usize>) {
+        self.open_file_inner(path, line, false, true);
+    }
+
+    fn open_file_inner(&mut self, path: PathBuf, line: Option<usize>, preview: bool, prefer_active: bool) {
+        // Pasted chat attachments / files inside TernaryCode's own data dir or system temp always
+        // open in the CURRENT active project (never jumping to a parent/unrelated workspace).
+        let is_internal_or_temp = prefer_active
+            || path.starts_with(paths::data_dir())
+            || path.starts_with(std::env::temp_dir());
+        let Some(project) = (if is_internal_or_temp {
+            self.active.or_else(|| self.projects.first().map(|p| p.id))
+        } else {
+            self.active
+                .filter(|id| self.project(*id).is_some_and(|p| path.starts_with(&p.path)))
+                .or_else(|| self.projects.iter().find(|p| path.starts_with(&p.path)).map(|p| p.id))
+                .or(self.active)
+        }) else {
             return;
         };
         self.active = Some(project);
@@ -4069,6 +4112,7 @@ impl App {
         };
         const MANAGED: &[&str] = &[
             integrate::ENV_CLAUDE_SETTINGS,
+            integrate::ENV_CLAUDE_INSTALLED_SETTINGS,
             integrate::ENV_CLAUDE_MCP,
             integrate::ENV_CODEX_HOOKS,
             integrate::ENV_CODEX_NOTIFY,
@@ -4079,6 +4123,22 @@ impl App {
         ];
         self.base_env.retain(|(k, _)| !MANAGED.contains(&k.as_str()));
         self.base_env.extend(fresh);
+        // Restart idle Chat drivers on next interaction so toggled Browser MCP / hardening
+        // takes effect immediately without losing conversation history or session IDs.
+        let idle_chats: Vec<PaneId> = self
+            .chats
+            .iter()
+            .filter(|(_, c)| c.driver.is_some() && !c.turn_state.is_busy())
+            .map(|(&id, _)| id)
+            .collect();
+        for id in idle_chats {
+            if let Some(chat) = self.chats.get_mut(&id) {
+                chat.stop_driver();
+            }
+            if self.current_pane() == Some(id) {
+                self.ensure_chat_driver(id);
+            }
+        }
     }
 
     pub fn installed(&self, agent: AgentKind) -> Option<InstallRecord> {
@@ -4892,11 +4952,11 @@ impl App {
                 self.settings_changed();
             }
             Action::OpenFile(path, line) => {
-                self.open_file_inner(path.clone(), line, false);
+                self.open_file_inner(path.clone(), line, false, false);
                 self.lsp_file_opened(ctx, &path);
             }
             Action::OpenFilePreview(path) => {
-                self.open_file_inner(path.clone(), None, true);
+                self.open_file_inner(path.clone(), None, true, false);
                 self.lsp_file_opened(ctx, &path);
             }
             Action::PinEditorFile(i) => {

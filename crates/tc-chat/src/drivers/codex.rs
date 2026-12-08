@@ -28,8 +28,8 @@ pub async fn run(
     mut cmd_rx: mpsc::UnboundedReceiver<ChatCommand>,
     emit: impl Fn(ChatEvent) + Send + Sync + 'static,
 ) {
-    let mut args = vec!["app-server".to_string()];
-    args.extend(cfg.extra_args.iter().cloned());
+    let mut args = cfg.extra_args.clone();
+    args.push("app-server".to_string());
 
     let mut proc = match NdjsonProcess::spawn(&cfg.program, &args, &cfg.cwd, &cfg.env, &cfg.unset_env).await
     {
@@ -150,6 +150,21 @@ pub async fn run(
                             } else {
                                 let _ = proc.send_json(&json!({ "id": rpc_id, "result": { "answers": {} } }));
                             }
+                        }
+                        "mcpServer/elicitation/request" => {
+                            let srv = params
+                                .get("serverName")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let action = if srv.eq_ignore_ascii_case("ternarycode") {
+                                "accept"
+                            } else {
+                                "decline"
+                            };
+                            let _ = proc.send_json(&json!({
+                                "id": rpc_id,
+                                "result": { "action": action }
+                            }));
                         }
                         _ => {
                             // Unhandled server request: fail politely so server never hangs.

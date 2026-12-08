@@ -17,15 +17,15 @@ pub use handoff::{
     HandoffGuard, SwitchDecision, terminal_handoff_command, terminal_handoff_command_with_config,
 };
 pub use model::{
-    ApprovalDecision, ApprovalOption, ChatAgentConfig, ChatAttachment, ChatCommand, ChatEvent,
-    ChatItem, ContextUsage, ModeOption, ModelOption, PendingApproval, PendingQuestion, PlanStep,
-    PlanStepStatus, ProviderCapabilities, QuestionItem, QuestionOption, QuestionSubmitMode,
-    SessionSettings, SlashCommand, ToolKind, ToolStatus, TurnMetrics, TurnState, classify_tool,
-    default_program, detect_mime_type, diff_line_counts, effort_full_label, effort_meter_level,
-    effort_short_label, encode_base64, fallback_models, fallback_modes, format_cost_usd,
-    format_duration_ms, format_tokens, parse_markdown_questions, parse_plan_steps_json,
-    parse_questions_json, read_attachment_base64, resolve_effort, resolve_mode_id,
-    resolve_model_id,
+    AcpMcpServer, ApprovalDecision, ApprovalOption, ChatAgentConfig, ChatAttachment, ChatCommand,
+    ChatEvent, ChatItem, ContextUsage, ModeOption, ModelOption, PendingApproval, PendingQuestion,
+    PlanStep, PlanStepStatus, ProviderCapabilities, QuestionItem, QuestionOption,
+    QuestionSubmitMode, SessionSettings, SlashCommand, ToolKind, ToolStatus, TurnMetrics,
+    TurnState, classify_tool, default_program, detect_mime_type, diff_line_counts,
+    effort_full_label, effort_meter_level, effort_short_label, encode_base64, fallback_models,
+    fallback_modes, format_cost_usd, format_duration_ms, format_tokens, parse_markdown_questions,
+    parse_plan_steps_json, parse_questions_json, read_attachment_base64, resolve_effort,
+    resolve_mode_id, resolve_model_id,
 };
 pub use transcript::{
     extract_session_settings, hydrate_session, list_opencode_sessions, parse_tui_screen_settings,
@@ -112,6 +112,16 @@ for line in sys.stdin:
                 cwd: dir.path().to_path_buf(),
                 env: BTreeMap::new(),
                 unset_env: vec![],
+                mcp_servers: vec![AcpMcpServer {
+                    name: "ternarycode".into(),
+                    command: "/usr/local/bin/ternarycode-hook".into(),
+                    args: vec!["mcp".into(), "antigravity".into()],
+                    env: vec![
+                        ("TERNARYCODE_SOCK".into(), "/tmp/tc.sock".into()),
+                        ("TERNARYCODE_PANE".into(), "7".into()),
+                        ("TERNARYCODE_TOKEN".into(), "tok".into()),
+                    ],
+                }],
                 resume_session_id: None,
                 model: None,
                 effort: None,
@@ -183,6 +193,16 @@ for line in sys.stdin:
                 cwd: dir.path().to_path_buf(),
                 env: BTreeMap::new(),
                 unset_env: vec![],
+                mcp_servers: vec![AcpMcpServer {
+                    name: "ternarycode".into(),
+                    command: "/usr/local/bin/ternarycode-hook".into(),
+                    args: vec!["mcp".into(), "antigravity".into()],
+                    env: vec![
+                        ("TERNARYCODE_SOCK".into(), "/tmp/tc.sock".into()),
+                        ("TERNARYCODE_PANE".into(), "7".into()),
+                        ("TERNARYCODE_TOKEN".into(), "tok".into()),
+                    ],
+                }],
                 resume_session_id: None,
                 model: None,
                 effort: None,
@@ -231,6 +251,9 @@ for line in sys.stdin:
     if m == "initialize":
         print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True}}}), flush=True)
     elif m == "session/new":
+        mcps = msg.get("params", {}).get("mcpServers", [])
+        assert len(mcps) == 1 and mcps[0]["name"] == "ternarycode" and mcps[0]["args"] == ["mcp", "antigravity"], f"bad mcpServers: {mcps}"
+        assert any(e["name"] == "TERNARYCODE_SOCK" and e["value"] == "/tmp/tc.sock" for e in mcps[0]["env"]), f"bad mcp env: {mcps}"
         print(json.dumps({
             "jsonrpc":"2.0","id":rid,
             "result":{
@@ -263,6 +286,16 @@ for line in sys.stdin:
                 cwd: dir.path().to_path_buf(),
                 env: BTreeMap::new(),
                 unset_env: vec![],
+                mcp_servers: vec![AcpMcpServer {
+                    name: "ternarycode".into(),
+                    command: "/usr/local/bin/ternarycode-hook".into(),
+                    args: vec!["mcp".into(), "antigravity".into()],
+                    env: vec![
+                        ("TERNARYCODE_SOCK".into(), "/tmp/tc.sock".into()),
+                        ("TERNARYCODE_PANE".into(), "7".into()),
+                        ("TERNARYCODE_TOKEN".into(), "tok".into()),
+                    ],
+                }],
                 resume_session_id: None,
                 model: None,
                 effort: None,
@@ -321,6 +354,7 @@ for line in sys.stdin:
                     cwd: cwd.clone(),
                     env,
                     unset_env: vec![],
+                    mcp_servers: vec![],
                     resume_session_id: None,
                     model: None,
                     effort: None,
@@ -405,6 +439,7 @@ for line in sys.stdin:
                     cwd: cwd.clone(),
                     env,
                     unset_env: vec![],
+                    mcp_servers: vec![],
                     resume_session_id: None,
                     model: None,
                     effort: None,

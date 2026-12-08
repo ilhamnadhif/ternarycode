@@ -1,5 +1,5 @@
 //! Claude Code bidirectional `stream-json` driver (`claude -p --input-format stream-json
-//! --output-format stream-json --verbose --include-partial-messages --permission-prompts host`).
+//! --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -30,8 +30,8 @@ pub async fn run(
         "stream-json".to_string(),
         "--verbose".to_string(),
         "--include-partial-messages".to_string(),
-        "--permission-prompts".to_string(),
-        "host".to_string(),
+        "--permission-prompt-tool".to_string(),
+        "stdio".to_string(),
     ];
     if let Some(sid) = cfg
         .resume_session_id

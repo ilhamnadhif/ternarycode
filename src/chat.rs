@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use serde_json::Value;
 use tc_chat::{
-    ApprovalDecision, ChatAgentConfig, ChatAttachment, ChatCommand, ChatEvent, ChatItem,
-    ContextUsage, DriverHandle, HandoffGuard, ModeOption, ModelOption, PendingApproval,
+    AcpMcpServer, ApprovalDecision, ChatAgentConfig, ChatAttachment, ChatCommand, ChatEvent,
+    ChatItem, ContextUsage, DriverHandle, HandoffGuard, ModeOption, ModelOption, PendingApproval,
     PendingQuestion, PlanStep, PlanStepStatus, ProviderCapabilities, QuestionSubmitMode,
     SessionSettings, SlashCommand, ToolStatus, TurnMetrics, TurnState, default_program,
     diff_line_counts, fallback_models, fallback_modes, parse_markdown_questions, resolve_effort,
@@ -936,8 +936,30 @@ impl App {
             .unwrap_or(AgentKind::Claude)
     }
 
-    /// Builds a [`ChatAgentConfig`] using the exact preset + multi-account profile env rules
-    /// used by Terminal launches (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `AGY_DATA_DIR`, etc.).
+    /// Ensures `pane_id` has a registered hook/MCP socket token (`TERNARYCODE_SOCK`,
+    /// `TERNARYCODE_PANE`, `TERNARYCODE_TOKEN`) even if it was opened as a Pure Chat pane without
+    /// ever spawning a Terminal PTY shell.
+    fn ensure_pane_hook_env(&mut self, pane_id: PaneId) -> Option<(String, String)> {
+        if let Some(existing) = self.panes.get(&pane_id).and_then(|p| p.hook_env.clone()) {
+            return Some(existing);
+        }
+        let pair = self.hooks.as_ref().map(|h| {
+            (
+                h.path().to_string_lossy().into_owned(),
+                h.register(pane_id),
+            )
+        })?;
+        if let Some(pane) = self.panes.get_mut(&pane_id) {
+            pane.hook_env = Some(pair.clone());
+        }
+        Some(pair)
+    }
+
+    /// Builds a [`ChatAgentConfig`] with full TUI parity: preset + multi-account profile env rules
+    /// (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `AGY_DATA_DIR`, …), per-pane TernaryCode hook/MCP auth
+    /// (`TERNARYCODE_SOCK`, `TERNARYCODE_PANE`, `TERNARYCODE_TOKEN`), and every agent's Browser MCP
+    /// and browser-hardening flags (`--mcp-config`/`--settings` for Claude, `-c` overrides for Codex,
+    /// `OPENCODE_CONFIG_CONTENT` for OpenCode, and ACP `mcpServers` for Antigravity/Gemini).
     fn build_chat_config(
         &self,
         pane_id: PaneId,
@@ -947,6 +969,9 @@ impl App {
         mode: Option<String>,
         resume_session_id: Option<String>,
     ) -> ChatAgentConfig {
+        use tc_agent::integrate;
+        use tc_core::model::Integration;
+
         let pane = self.panes.get(&pane_id);
         let cwd = pane
             .map(|p| p.cwd.clone())
@@ -959,11 +984,19 @@ impl App {
             .and_then(|id| presets.iter().find(|pr| pr.id == id && pr.agent == Some(agent)))
             .or_else(|| presets.iter().find(|pr| pr.agent == Some(agent)));
 
-        let (program, extra_args) = preset
+        let (program, mut extra_args) = preset
             .and_then(|pr| split_command_line(&pr.command))
             .unwrap_or_else(|| (default_program(agent).to_string(), Vec::new()));
 
-        let mut env: BTreeMap<String, String> = self.base_env.iter().cloned().collect();
+        // Strip interactive-shell prompt overrides while preserving all TernaryCode MCP, hook,
+        // `$BROWSER`, and integration env vars.
+        const SKIP_SHELL_ENV: &[&str] = &["ZDOTDIR", "BASH_ENV", "ENV", "XDG_DATA_DIRS", "PROMPT_COMMAND"];
+        let mut env: BTreeMap<String, String> = self
+            .base_env
+            .iter()
+            .filter(|(k, _)| !SKIP_SHELL_ENV.contains(&k.as_str()))
+            .cloned()
+            .collect();
         if let Some(ref lsp_path) = self.lsp.path_env {
             let lsp_str = lsp_path.to_string_lossy();
             let merged = match env.get("PATH") {
@@ -982,6 +1015,117 @@ impl App {
             };
             env.insert("PATH".into(), merged);
         }
+        // Always expose `TERNARYCODE_HOOK` cross-platform (macOS, Linux, Windows).
+        if self.hook_bin.bin.exists() {
+            env.insert(
+                "TERNARYCODE_HOOK".into(),
+                self.hook_bin.bin.to_string_lossy().into_owned(),
+            );
+        }
+        // Inject per-pane TernaryCode hook & MCP socket credentials so `ternarycode-hook mcp`,
+        // browser hardening `PreToolUse` guards, `SessionStart` guides, and `$BROWSER` all know
+        // this agent is running inside this exact TernaryCode pane.
+        let hook_env = pane.and_then(|p| p.hook_env.clone());
+        if let Some((ref sock, ref token)) = hook_env {
+            env.insert(tc_agent::ENV_SOCK.into(), sock.clone());
+            env.insert(tc_agent::ENV_PANE.into(), pane_id.to_string());
+            env.insert(tc_agent::ENV_TOKEN.into(), token.clone());
+        }
+
+        // Apply per-agent TernaryCode Browser MCP + hardening flags matching TUI (`launch_command_with`).
+        let base_val = |key: &str| -> Option<String> {
+            self.base_env
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+                .filter(|v| !v.is_empty())
+        };
+        let integration = if self.per_launch {
+            self.settings.integration(agent)
+        } else {
+            Integration::Off
+        };
+        match (agent, integration) {
+            (AgentKind::Claude, Integration::PerLaunch) => {
+                if !extra_args.iter().any(|a| a == "--mcp-config")
+                    && let Some(mcp) = base_val(integrate::ENV_CLAUDE_MCP)
+                {
+                    extra_args.push("--mcp-config".into());
+                    extra_args.push(mcp);
+                }
+                if !extra_args.iter().any(|a| a == "--settings")
+                    && let Some(settings) = base_val(integrate::ENV_CLAUDE_SETTINGS)
+                {
+                    extra_args.push("--settings".into());
+                    extra_args.push(settings);
+                }
+            }
+            (AgentKind::Claude, Integration::Installed) => {
+                if !extra_args.iter().any(|a| a == "--mcp-config")
+                    && let Some(mcp) = base_val(integrate::ENV_CLAUDE_MCP)
+                {
+                    extra_args.push("--mcp-config".into());
+                    extra_args.push(mcp);
+                }
+                if !extra_args.iter().any(|a| a == "--settings")
+                    && let Some(settings) = base_val(integrate::ENV_CLAUDE_INSTALLED_SETTINGS)
+                {
+                    extra_args.push("--settings".into());
+                    extra_args.push(settings);
+                }
+            }
+            (AgentKind::Codex, Integration::PerLaunch) => {
+                if self.codex_hooks
+                    && let Some(hooks) = base_val(integrate::ENV_CODEX_HOOKS)
+                {
+                    extra_args.push("-c".into());
+                    extra_args.push(hooks);
+                }
+                if let Some(mcp) = base_val(integrate::ENV_CODEX_MCP) {
+                    extra_args.push("-c".into());
+                    extra_args.push(mcp);
+                }
+                if let Some(guide) = base_val(integrate::ENV_CODEX_GUIDE) {
+                    extra_args.push("-c".into());
+                    extra_args.push(guide);
+                }
+            }
+            (AgentKind::Codex, Integration::Installed) => {
+                if let Some(guide) = base_val(integrate::ENV_CODEX_GUIDE) {
+                    extra_args.push("-c".into());
+                    extra_args.push(guide);
+                }
+            }
+            _ => {}
+        }
+
+        // Forward TernaryCode's built-in Browser MCP server directly in ACP `session/new` &
+        // `session/load` for ACP agents so Antigravity/Gemini always have live browser tools
+        // pointing at this running app's `ternarycode-hook` (OpenCode gets it via
+        // `OPENCODE_CONFIG_CONTENT` unless absent).
+        let mut mcp_servers = Vec::new();
+        let want_acp_mcp = self.settings.browser_agents
+            && self.settings.integration(agent) != Integration::Off
+            && self.hook_bin.bin.exists()
+            && match agent {
+                AgentKind::Antigravity | AgentKind::Gemini => true,
+                AgentKind::OpenCode => !env.contains_key(integrate::ENV_OPENCODE_CONFIG),
+                _ => false,
+            };
+        if want_acp_mcp && let Some((sock, token)) = hook_env {
+            mcp_servers.push(AcpMcpServer {
+                name: "ternarycode".into(),
+                command: self.hook_bin.bin.to_string_lossy().into_owned(),
+                args: vec!["mcp".into(), agent.slug().into()],
+                env: vec![
+                    (tc_agent::ENV_SOCK.into(), sock),
+                    (tc_agent::ENV_PANE.into(), pane_id.to_string()),
+                    (tc_agent::ENV_TOKEN.into(), token),
+                    (integrate::ENV_BROWSER_AGENTS.into(), "1".into()),
+                ],
+            });
+        }
+
         if let Some(pr) = preset {
             for (k, v) in &pr.env {
                 env.insert(k.clone(), v.clone());
@@ -1020,6 +1164,7 @@ impl App {
             cwd,
             env,
             unset_env,
+            mcp_servers,
             resume_session_id,
             model,
             effort,
@@ -1032,6 +1177,7 @@ impl App {
         if self.chats.get(&pane_id).is_some_and(|c| c.driver.is_some()) {
             return;
         }
+        self.ensure_pane_hook_env(pane_id);
         // For fresh Antigravity Chat panes with no synced/saved settings yet, honor `agy`'s own
         // local `settings.json` default (e.g. `Gemini 4 Hydrogen (Low)`) so UI matches TUI out of the box.
         if let Some((sid, needs_agy_defaults)) = self.chats.get(&pane_id).map(|c| {
@@ -1608,14 +1754,49 @@ impl App {
         self.send_chat_turn_now(pane_id, text.clone(), text);
     }
 
+    /// Dispatches a queued prompt without clearing whatever new draft text or attachments
+    /// the user has already started composing in the composer.
+    pub(crate) fn chat_send_queued_prompt(&mut self, pane_id: PaneId, qp: QueuedPrompt) {
+        let text = qp.text.trim().to_string();
+        if text.is_empty() && qp.attachments.is_empty() {
+            return;
+        }
+        if !text.is_empty()
+            && let Some(chat) = self.chats.get_mut(&pane_id)
+            && chat.prompt_history.last().map(String::as_str) != Some(text.as_str())
+        {
+            chat.prompt_history.push(text.clone());
+            if chat.prompt_history.len() > 80 {
+                chat.prompt_history.remove(0);
+            }
+        }
+        self.send_chat_turn_with(pane_id, text.clone(), text, Some(qp.attachments), false);
+    }
+
     fn send_chat_turn_now(&mut self, pane_id: PaneId, display_text: String, wire_text: String) {
+        self.send_chat_turn_with(pane_id, display_text, wire_text, None, true);
+    }
+
+    fn send_chat_turn_with(
+        &mut self,
+        pane_id: PaneId,
+        display_text: String,
+        wire_text: String,
+        explicit_attachments: Option<Vec<ChatAttachment>>,
+        clear_composer: bool,
+    ) {
         self.ensure_chat_driver(pane_id);
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return;
         };
-        let attachments = std::mem::take(&mut chat.attachments);
+        let attachments = match explicit_attachments {
+            Some(atts) => atts,
+            None => std::mem::take(&mut chat.attachments),
+        };
         chat.push_user_with_attachments(display_text.clone(), attachments.clone());
-        chat.composer_text.clear();
+        if clear_composer {
+            chat.composer_text.clear();
+        }
         if chat
             .pending_question
             .as_ref()
@@ -1640,10 +1821,12 @@ impl App {
         let agent = chat.agent;
         let mut want_turn_before = None;
         if let Some(pane) = self.panes.get_mut(&pane_id) {
+            let now = Instant::now();
             pane.tracker.agent = Some(agent);
             pane.tracker.status = Status::Running;
-            pane.tracker.since = Instant::now();
+            pane.tracker.since = now;
             pane.tracker.unseen = false;
+            pane.last_prompt = Some(now);
             pane.last_agent = Some(agent);
             pane.task = display_text.lines().next().map(|l| l.chars().take(120).collect());
             if pane.first_task.is_none() {
@@ -2887,17 +3070,46 @@ impl App {
                         .map(|q| q.first_prompt().to_string())
                 });
 
-                let last_assistant_line = is_turn_done
+                let last_assistant_full = is_turn_done
                     .then(|| {
-                        chat.items.iter().rev().find_map(|it| match it {
-                            ChatItem::Assistant { text, .. } if !text.trim().is_empty() => text
-                                .lines()
-                                .find(|l| !l.trim().is_empty())
-                                .map(|l| l.trim().chars().take(160).collect::<String>()),
+                        chat.items.iter().rev().take_while(|it| !matches!(it, ChatItem::User { .. })).find_map(|it| match it {
+                            ChatItem::Assistant { text, .. } if !text.trim().is_empty() => Some(text.trim().to_string()),
                             _ => None,
                         })
                     })
                     .flatten();
+                let assistant_quota_hit = last_assistant_full
+                    .as_deref()
+                    .filter(|txt| crate::ui::chat_ui::is_quota_limit_text(txt))
+                    .map(str::to_string);
+                if let Some(ref qtxt) = assistant_quota_hit {
+                    if chat.last_error.is_none() {
+                        chat.last_error = Some(qtxt.clone());
+                    }
+                    // Collapse duplicate consecutive quota notices with no user turn in between
+                    // (e.g. retries emitted back-to-back during the same quota window).
+                    if chat.items.len() >= 2 {
+                        let len = chat.items.len();
+                        let prev_is_quota = matches!(
+                            &chat.items[len - 2],
+                            ChatItem::Assistant { text, .. } if crate::ui::chat_ui::is_quota_limit_text(text)
+                        );
+                        let last_is_quota = matches!(
+                            &chat.items[len - 1],
+                            ChatItem::Assistant { text, .. } if crate::ui::chat_ui::is_quota_limit_text(text)
+                        );
+                        if prev_is_quota && last_is_quota {
+                            chat.items.remove(len - 2);
+                        }
+                    }
+                }
+                let rate_limit_candidate = rate_limit_candidate.or(assistant_quota_hit);
+
+                let last_assistant_line = last_assistant_full.and_then(|text| {
+                    text.lines()
+                        .find(|l| !l.trim().is_empty())
+                        .map(|l| l.trim().chars().take(160).collect::<String>())
+                });
 
                 let mut want_turn_checkpoint = None;
                 if let Some(p) = self.panes.get_mut(&pane) {
@@ -3007,10 +3219,7 @@ impl App {
                         .get_mut(&pane)
                         .and_then(|c| c.queued_prompts.pop_front());
                     if let Some(qp) = next {
-                        if let Some(c) = self.chats.get_mut(&pane) {
-                            c.attachments = qp.attachments;
-                        }
-                        self.chat_send_prompt(pane, qp.text);
+                        self.chat_send_queued_prompt(pane, qp);
                     }
                 }
             }

@@ -7,17 +7,28 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tc_core::agent::AgentKind;
 
+/// Stdio MCP server definition passed to ACP agents in `session/new` and `session/load`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpMcpServer {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
 /// Launch configuration for a structured chat driver process.
 #[derive(Clone, Debug)]
 pub struct ChatAgentConfig {
     pub agent: AgentKind,
     /// Executable program name or path (e.g. `"claude"`, `"codex"`, `"agy"`, `"opencode"`, `"gemini"`).
     pub program: String,
-    /// Optional extra CLI arguments (e.g. from a custom preset).
+    /// Optional extra CLI arguments (e.g. from a custom preset or TernaryCode MCP/hook flags).
     pub extra_args: Vec<String>,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
     pub unset_env: Vec<String>,
+    /// Optional stdio MCP servers forwarded to ACP `session/new` & `session/load` (e.g. TernaryCode Browser MCP).
+    pub mcp_servers: Vec<AcpMcpServer>,
     /// Existing CLI session/thread/conversation ID to resume seamlessly.
     pub resume_session_id: Option<String>,
     pub model: Option<String>,
