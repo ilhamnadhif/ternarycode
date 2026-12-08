@@ -172,7 +172,7 @@ impl App {
 
         // ----- Inbox, Overview, Automations --------------------------------------------------
         if !searching {
-            let waiting = self.attention_queue().len() + self.unreviewed_automation_alerts_count();
+            let waiting = self.attention_count() + self.unreviewed_automation_alerts_count();
             let inbox = Rect::from_min_size(pos2(inner_l, y), vec2(inner_r - inner_l, sc.nav_h));
             let r = nav_item(ui, inbox, icons::TRAY, t("Inbox"), (waiting > 0).then_some(waiting), None, self.view == View::Inbox, sc, &p);
             #[cfg(debug_assertions)]
@@ -374,18 +374,13 @@ impl App {
         ui.painter().galley(pos2(head.left() + 8.0, head.center().y - g.size().y / 2.0), g, p.text_faint);
         if !searching {
             ui.painter().text(pos2(head.left() + 8.0 + gw + 6.0, head.center().y), Align2::LEFT_CENTER, total.to_string(), style::mono(style::DATA), p.text_ghost);
-            let add = Rect::from_center_size(pos2(head.right() - 6.0 - 11.0, head.center().y), vec2(22.0, 22.0));
-            #[cfg(debug_assertions)]
-            crate::devtest::record("add-project", add);
-            let r = ui.scope_builder(egui::UiBuilder::new().max_rect(add), |ui| kit::icon_button_ex(ui, icons::PLUS, &kit::tip(t("Add Project…"), Action::AddProject), false, 22.0)).inner;
-            if r.clicked() {
-                self.actions.push(Action::AddProject);
-            }
             if total > 0 {
-                let find = add.translate(vec2(-24.0, 0.0));
-                let r = ui.scope_builder(egui::UiBuilder::new().max_rect(find), |ui| kit::icon_button_ex(ui, icons::MAGNIFYING_GLASS, t("Search Projects"), false, 22.0)).inner;
+                let add = Rect::from_center_size(pos2(head.right() - 6.0 - 11.0, head.center().y), vec2(22.0, 22.0));
+                #[cfg(debug_assertions)]
+                crate::devtest::record("add-project", add);
+                let r = ui.scope_builder(egui::UiBuilder::new().max_rect(add), |ui| kit::icon_button_ex(ui, icons::PLUS, &kit::tip(t("Add Project…"), Action::AddProject), false, 22.0)).inner;
                 if r.clicked() {
-                    ui.memory_mut(|m| m.request_focus(fid));
+                    self.actions.push(Action::AddProject);
                 }
             }
         }

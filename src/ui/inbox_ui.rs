@@ -260,7 +260,8 @@ impl App {
                 (36.0 + auto_alerts.len().min(4) as f32 * 52.0 + 10.0).min(main.height() * 0.55)
             };
             let strip = Rect::from_min_max(main.min, pos2(main.right(), main.top() + strip_h));
-            self.inbox_automation_strip(ui, strip, &auto_alerts, auto_collapsed && !items.is_empty());
+            let can_collapse = !items.is_empty();
+            self.inbox_automation_strip(ui, strip, &auto_alerts, auto_collapsed && can_collapse, can_collapse);
             main = Rect::from_min_max(pos2(main.left(), strip.bottom()), main.max);
             if !items.is_empty() {
                 ui.painter().hline(sheet.x_range(), strip.bottom() + 0.5, Stroke::new(1.0, p.border));
@@ -390,7 +391,7 @@ impl App {
         out
     }
 
-    fn inbox_automation_strip(&mut self, ui: &mut Ui, area: Rect, alerts: &[InboxAutoAlert], collapsed: bool) {
+    fn inbox_automation_strip(&mut self, ui: &mut Ui, area: Rect, alerts: &[InboxAutoAlert], collapsed: bool, can_collapse: bool) {
         let p = style::pal(ui);
         let dark = ui.visuals().dark_mode;
         let mut open_auto: Option<(String, String)> = None;
@@ -413,18 +414,20 @@ impl App {
                     let pw = kit::pill_width(ui.painter(), None, &badge);
                     let (pr, _) = ui.allocate_exact_size(vec2(pw, 16.0), Sense::hover());
                     kit::paint_pill(ui.painter(), pr.left_center(), None, &badge, p.warn, style::tint(p.warn, dark));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let toggle = kit::icon_button_ex(
-                            ui,
-                            if collapsed { icons::CARET_RIGHT } else { icons::CARET_DOWN },
-                            if collapsed { t("Expand automation findings") } else { t("Collapse automation findings") },
-                            false,
-                            20.0,
-                        );
-                        if toggle.clicked() {
-                            ui.data_mut(|d| d.insert_temp(auto_col_id, !collapsed));
-                        }
-                    });
+                    if can_collapse {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let toggle = kit::icon_button_ex(
+                                ui,
+                                if collapsed { icons::CARET_RIGHT } else { icons::CARET_DOWN },
+                                if collapsed { t("Expand automation findings") } else { t("Collapse automation findings") },
+                                false,
+                                20.0,
+                            );
+                            if toggle.clicked() {
+                                ui.data_mut(|d| d.insert_temp(auto_col_id, !collapsed));
+                            }
+                        });
+                    }
                 });
                 if collapsed {
                     return;

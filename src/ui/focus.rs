@@ -417,12 +417,19 @@ impl App {
         // ----- the stage (terminals) and the right panel (Changes, Files, History, Browser) -----
         // The page in front follows the terminal the user picks.
         self.panel_follow(pid);
-        let (stage, panel) = self.panel_split(pid, body);
+        let (mut stage, mut panel) = self.panel_split(pid, body);
+        // Resolve the right-panel divider drag BEFORE painting either side so both stage and panel
+        // (and native Browser bounds) use the exact new width on the very same frame.
+        if stage.is_some()
+            && let Some((rect, _)) = panel
+            && self.panel_resize_edge(ui, pid, rect, body)
+        {
+            let updated = self.panel_split(pid, body);
+            stage = updated.0;
+            panel = updated.1;
+        }
         if let Some((rect, tab)) = panel {
             self.right_panel(ui, pid, rect, tab);
-            if stage.is_some() {
-                self.panel_resize_edge(ui, pid, rect, body);
-            }
         }
         let Some(stage) = stage else {
             self.tab_drop(ui, &[], None, &[], active_tab);
@@ -695,11 +702,15 @@ impl App {
                 && let Some(proj) = self.project_mut(pid)
             {
                 proj.stage_split_ratio = crate::project::STAGE_SPLIT_DEFAULT;
+                ui.ctx().request_repaint();
             } else if dr.dragged()
                 && let Some(pos) = dr.interact_pointer_pos()
-                && let Some(proj) = self.project_mut(pid)
             {
-                proj.stage_split_ratio = ((pos.x - panes_area.left()) / panes_area.width().max(1.0)).clamp(0.22, 0.78);
+                self.divider_dragging = true;
+                if let Some(proj) = self.project_mut(pid) {
+                    proj.stage_split_ratio = ((pos.x - panes_area.left()) / panes_area.width().max(1.0)).clamp(0.22, 0.78);
+                }
+                ui.ctx().request_repaint();
             }
         } else {
             self.last_body = Some(panes_area);
@@ -926,12 +937,10 @@ impl App {
                 term_rect.min.y = n.bottom() + 4.0;
             }
             let foot = |h: f32| Rect::from_min_max(pos2(rect.left() + 8.0, rect.bottom() - 8.0 - h), pos2(rect.right() - 8.0, rect.bottom() - 8.0));
-            let mut chat_bottom = rect.bottom();
-            if self.panes.get(&pane_id).is_some_and(|x| x.rate_limit.is_some()) {
+            if !is_chat && self.panes.get(&pane_id).is_some_and(|x| x.rate_limit.is_some()) {
                 let n = foot(kit::NOTICE_H);
                 self.rate_limit_notice(ui, pane_id, n);
                 term_rect.max.y = n.top() - 4.0;
-                chat_bottom = n.top() - 4.0;
             } else if !is_chat && self.panes.get(&pane_id).is_some_and(|x| x.exit.is_some() && !x.alive()) {
                 let n = foot(kit::NOTICE_H);
                 self.exit_bar(ui, pane_id, n);
@@ -976,7 +985,7 @@ impl App {
                 let chat_top = if single { rect.top() } else { rect.top() + PANE_HEADER_H };
                 let chat_area = Rect::from_min_max(
                     pos2(rect.left(), chat_top),
-                    pos2(rect.right(), chat_bottom.max(chat_top)),
+                    pos2(rect.right(), rect.bottom().max(chat_top)),
                 );
                 self.chat_pane_ui(ui, pane_id, chat_area, is_focused);
                 continue;
@@ -1069,14 +1078,17 @@ impl App {
                 if let Some(tab) = self.projects.iter_mut().find(|x| x.id == pid).and_then(|x| x.tab_mut()) {
                     tab.layout.set_ratio(&d.path, 0.5);
                 }
+                ui.ctx().request_repaint();
                 self.mark_dirty();
             } else if r.dragged()
                 && let Some(pos) = r.interact_pointer_pos()
             {
+                self.divider_dragging = true;
                 let ratio = tc_term::layout::ratio_at(d, pos);
                 if let Some(tab) = self.projects.iter_mut().find(|x| x.id == pid).and_then(|x| x.tab_mut()) {
                     tab.layout.set_ratio(&d.path, ratio);
                 }
+                ui.ctx().request_repaint();
             }
             if r.drag_stopped() {
                 self.mark_dirty();
@@ -1510,25 +1522,11 @@ impl App {
             return right;
         };
         let is_chat = pane.mode == tc_core::model::PaneMode::Chat;
-        let s = pane.tracker.status;
-        let has_agent = pane.tracker.agent.is_some();
-        let since = pane.tracker.since;
-        let unseen = pane.tracker.unseen;
         let unconnected = if is_chat { None } else { self.unconnected(pane).map(|a| (pane_id, a)) };
-        let show_profile = pane
-            .tracker
-            .agent
-            .or(pane.last_agent)
-            .is_some_and(crate::profiles::supports_profile);
         let session_id = if is_chat {
             self.chats.get(&pane_id).and_then(|c| c.session_id.clone())
         } else {
             pane.agent_session.clone()
-        };
-        let active_status = match s {
-            Status::Running | Status::NeedsInput | Status::Failed(_) => true,
-            Status::Done | Status::CommandDone => unseen,
-            _ => false,
         };
 
         let sep_x = right - 6.0;
@@ -1601,33 +1599,10 @@ impl App {
             }
         }
 
-        let has_extra = show_profile || unconnected.is_some() || active_status;
-        if !has_extra || right - min_left < 84.0 {
-            if right < sep_x - 8.0 {
-                ui.painter().vline(sep_x, (cy - 7.0)..=(cy + 7.0), Stroke::new(1.0, p.border_strong));
-                return right;
-            }
-            return before_extras;
-        }
-
-        // Account profile chip (+ urgent failover switch if rate-limited and not dismissed).
-        if show_profile && right - min_left >= 92.0 {
-            let sw_left = (right - 260.0).max(min_left);
-            let switcher_area = Rect::from_min_max(pos2(sw_left, strip_row.top()), pos2(right, strip_row.bottom()));
-            let used_left = ui
-                .scope_builder(egui::UiBuilder::new().max_rect(switcher_area).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
-                    ui.set_clip_rect(switcher_area.intersect(ui.clip_rect()));
-                    self.pane_profile_switcher(ui, pane_id);
-                    ui.min_rect().left()
-                })
-                .inner;
-            if used_left < right - 1.0 {
-                right = used_left - 8.0;
-            }
-        }
-
-        // Unconnected hooks pill ("Not connected · Connect").
-        if let Some(agent) = unconnected {
+        // Unconnected hooks pill ("Not connected · Connect") for terminal agents lacking hooks.
+        if let Some(agent) = unconnected
+            && right - min_left >= 84.0
+        {
             let painter = ui.painter_at(strip_row);
             let g = painter.layout_no_wrap(t("Not connected · Connect").to_string(), style::medium(style::SMALL), p.warn);
             let gw = g.size().x;
@@ -1646,33 +1621,6 @@ impl App {
                     self.actions.push(Action::PlanInstall(agent.1));
                 }
                 right = b.left() - 8.0;
-            }
-        }
-
-        // Active status pill (with inline elapsed timer when Running / NeedsInput). Calm when Idle.
-        if active_status {
-            let painter = ui.painter_at(strip_row);
-            let base_word = match s {
-                Status::Running if !has_agent => t("Running").to_string(),
-                Status::Failed(_) => t("Failed").to_string(),
-                _ => status::text(s),
-            };
-            let word = if matches!(s, Status::Running | Status::NeedsInput) {
-                let secs = since.elapsed().as_secs();
-                let elapsed = if secs >= 3600 {
-                    format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
-                } else {
-                    format!("{}:{:02}", secs / 60, secs % 60)
-                };
-                ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
-                format!("{base_word} · {elapsed}")
-            } else {
-                base_word
-            };
-            let pw = kit::state_pill_width(&painter, s, &word);
-            if right - pw >= min_left {
-                let r = kit::paint_state_pill(&painter, pos2(right - pw, cy), s, &word, &p, dark);
-                right = r.left() - 8.0;
             }
         }
 
@@ -1708,7 +1656,6 @@ impl App {
         let tip = status::described(&pane.tracker);
         let agent = pane.tracker.agent.or_else(|| is_chat.then_some(pane.last_agent).flatten());
         let has_agent = agent.is_some();
-        let since = pane.tracker.since;
         let unconnected = if is_chat { None } else { self.unconnected(pane).map(|a| (pane_id, a)) };
         let quiet = matches!(s, Status::Idle | Status::Ended) || (s == Status::Unknown && !has_agent);
 
@@ -1743,38 +1690,8 @@ impl App {
         if zoom_btn.clicked() {
             self.actions.push(Action::ToggleZoomPane(pane_id));
         }
-        // The agent's account (Claude Code, Codex, Antigravity): a chip, and a switch when another is ready.
-        let show_profile = self
-            .panes
-            .get(&pane_id)
-            .and_then(|x| x.tracker.agent.or(x.last_agent))
-            .is_some_and(crate::profiles::supports_profile);
-        if show_profile && rect.width() > 340.0 {
-            let left = (right - 270.0).max(rect.left() + 160.0).min(right);
-            let switcher_area = Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom()));
-            let used_left = ui
-                .scope_builder(egui::UiBuilder::new().max_rect(switcher_area).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
-                    ui.set_clip_rect(switcher_area.intersect(ui.clip_rect()));
-                    self.pane_profile_switcher(ui, pane_id);
-                    ui.min_rect().left()
-                })
-                .inner;
-            right = used_left - 8.0;
-        }
         let painter = ui.painter_at(rect);
         let min_right = rect.left() + 160.0;
-        // How long it has been running, or waiting: "1:42".
-        if matches!(s, Status::Running | Status::NeedsInput) && right > min_right + 36.0 {
-            let secs = since.elapsed().as_secs();
-            let text = if secs >= 3600 { format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60) } else { format!("{}:{:02}", secs / 60, secs % 60) };
-            let g = painter.layout_no_wrap(text, style::mono(style::DATA), p.text_muted);
-            if right - g.size().x > min_right {
-                right -= g.size().x;
-                painter.galley(pos2(right, cy - g.size().y / 2.0), g, p.text_muted);
-                right -= 10.0;
-            }
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
-        }
         if let Some(agent) = unconnected {
             // An agent without the hooks: it can't say when it needs the user. Click: Connect.
             let g = painter.layout_no_wrap(t("Not connected · Connect").to_string(), style::medium(style::SMALL), p.warn);
@@ -2146,16 +2063,6 @@ impl App {
             self.dialog = Some(crate::app::Dialog::RenamePane(pane_id, current));
             ui.close();
         }
-        if kit::menu_item(ui, Some(icons::SQUARE_SPLIT_HORIZONTAL), t("Split Right"), kit::keys(&Action::SplitRight), false).clicked() {
-            self.actions.push(Action::FocusPane(pane_id));
-            self.actions.push(Action::SplitRight);
-            ui.close();
-        }
-        if kit::menu_item(ui, Some(icons::SQUARE_SPLIT_VERTICAL), t("Split Down"), kit::keys(&Action::SplitDown), false).clicked() {
-            self.actions.push(Action::FocusPane(pane_id));
-            self.actions.push(Action::SplitDown);
-            ui.close();
-        }
         let is_split = self
             .panes
             .get(&pane_id)
@@ -2163,25 +2070,20 @@ impl App {
             .and_then(|pr| pr.tab_of(pane_id).and_then(|i| pr.tabs.get(i)))
             .is_some_and(|tb| tb.layout.panes().len() > 1);
         if is_split {
-            let zoomed = self
-                .panes
-                .get(&pane_id)
-                .and_then(|x| self.project(x.project))
-                .and_then(|pr| pr.tab_of(pane_id).and_then(|i| pr.tabs.get(i)))
-                .is_some_and(|tb| tb.zoomed == Some(pane_id));
-            let (icon, label) = if zoomed {
-                (icons::ARROWS_IN_SIMPLE, t("Restore Split Panes"))
-            } else {
-                (icons::ARROWS_OUT_SIMPLE, t("Maximize Pane"))
-            };
-            if kit::menu_item(ui, Some(icon), label, None, false).clicked() {
-                self.actions.push(Action::ToggleZoomPane(pane_id));
+            if kit::menu_item(ui, Some(icons::SQUARE_SPLIT_HORIZONTAL), t("Split Right"), kit::keys(&Action::SplitRight), false).clicked() {
+                self.actions.push(Action::FocusPane(pane_id));
+                self.actions.push(Action::SplitRight);
                 ui.close();
             }
-        }
-        if kit::menu_item(ui, Some(icons::ARROWS_OUT_SIMPLE), t("Move to New Tab"), None, false).clicked() {
-            self.actions.push(Action::PaneToTab(pane_id));
-            ui.close();
+            if kit::menu_item(ui, Some(icons::SQUARE_SPLIT_VERTICAL), t("Split Down"), kit::keys(&Action::SplitDown), false).clicked() {
+                self.actions.push(Action::FocusPane(pane_id));
+                self.actions.push(Action::SplitDown);
+                ui.close();
+            }
+            if kit::menu_item(ui, Some(icons::ARROWS_OUT_SIMPLE), t("Move to New Tab"), None, false).clicked() {
+                self.actions.push(Action::PaneToTab(pane_id));
+                ui.close();
+            }
         }
         kit::menu_sep(ui);
         if let Some((agent, _)) = self.panes.get(&pane_id).and_then(|x| x.resume.clone())

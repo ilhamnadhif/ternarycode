@@ -1505,10 +1505,6 @@ impl App {
             ui.data_mut(|d| d.insert_temp(egui::Id::new(("browser-downloads-list", id)).with("ask"), true));
             ui.close();
         }
-        if kit::menu_item(ui, Some(icons::SELECTION), t("Pick element for agent"), None, false).clicked() {
-            self.toggle_element_picker(id);
-            ui.close();
-        }
         if kit::menu_item(ui, Some(icons::CODE), t("Inspect element"), None, false).clicked() {
             if let Some(v) = self.browsers.get(&id).and_then(|b| b.view.as_ref()) {
                 v.open_devtools();
@@ -1550,55 +1546,6 @@ impl App {
         }
         let server = self.project_servers(project).first().map(|(_, s)| crate::browser::split_url(&s.url).0);
         Some(WebButton::None(server))
-    }
-
-    /// The Browser button (in the top bar, beside Code): shows the project's browser or makes
-    /// one; ⌥-click, always a new one.
-    pub fn browser_button(&mut self, ui: &mut Ui) {
-        let Some(state) = self.browser_button_state() else { return };
-        let p = style::pal(ui);
-        let keys = kit::keys(&Action::ShowBrowser).unwrap_or_default();
-        let head = format!("{}   {keys}", t("Browser"));
-        let in_view_hint = if cfg!(target_os = "macos") {
-            t("Hides the Browser panel · ⌘L: type an address")
-        } else {
-            t("Hides the Browser panel · Ctrl+L: type an address")
-        };
-        let tip = match &state {
-            WebButton::None(Some(host)) => format!("{head}\n{}", tf("Opens {} beside the terminals", &[host])),
-            WebButton::None(None) => format!("{head}\n{}", t("Opens an empty page beside the terminals")),
-            WebButton::Elsewhere(label) => format!("{head}\n{}", tf("Shows the Browser panel (“{}”)", &[label])),
-            WebButton::InView => format!("{head}\n{in_view_hint}"),
-            WebButton::Agent(who, false) => format!("{}\n{}", tf("{} is using the browser", &[who]), t("Click to watch it · clicking or typing in it takes it over")),
-            WebButton::Agent(who, true) => format!("{}\n{}", tf("{} is using the browser", &[who]), t("Hides the Browser panel · the agent keeps working")),
-        };
-        let new_page_hint = if cfg!(target_os = "macos") { t("⌥-click: a new page") } else { t("Alt-click: a new page") };
-        let tip = if self.pages_here() { format!("{tip}\n{new_page_hint}") } else { tip };
-        let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-        let resp = resp.on_hover_text(tip);
-        #[cfg(debug_assertions)]
-        crate::devtest::record("browser-button", rect);
-        let painter = ui.painter();
-        let radius = CornerRadius::same(style::RADIUS);
-        let (fill, color) = match state {
-            WebButton::Agent(..) => (Some(style::tint(p.info, ui.visuals().dark_mode)), p.info),
-            WebButton::InView => (Some(p.accent_soft), p.accent_text),
-            _ if resp.hovered() => (Some(p.hover), p.text),
-            _ => (None, p.text_muted),
-        };
-        if let Some(f) = fill {
-            painter.rect_filled(rect, radius, if resp.hovered() { f.gamma_multiply(1.4) } else { f });
-        }
-        painter.text(rect.center(), Align2::CENTER_CENTER, icons::GLOBE, style::icon_font(15.0), color);
-        if matches!(state, WebButton::Agent(..)) {
-            let dot = pos2(rect.right() - 6.0, rect.top() + 6.0);
-            painter.circle_filled(dot, 3.5, p.chrome);
-            painter.circle_filled(dot, 2.5, p.info);
-        }
-        if resp.clicked() {
-            let alt = ui.input(|i| i.modifiers.alt);
-            self.actions.push(if alt && self.pages_here() { Action::NewBrowserTab } else { Action::ShowBrowser });
-        }
     }
 
     /// The Browser button and ⇧⌘B: shows the project's Browser panel, or hides it when it shows;
@@ -1967,6 +1914,9 @@ impl App {
             || self.attention_open
             || self.monitor_popover
             || egui::Popup::is_any_open(ctx);
+        let dragging_layout = self.divider_dragging
+            || ctx.input(|i| i.pointer.any_down())
+            || crate::platform::window_in_live_resize();
         let zoom = ctx.zoom_factor();
         let ppp_bits = ctx.pixels_per_point().to_bits();
         let sleep = crate::browser::sleep_after(self.settings.browser_sleep_minutes);
@@ -1976,7 +1926,9 @@ impl App {
         let popups: std::collections::HashSet<PaneId> = self.browsers.keys().copied().filter(|id| crate::browser_popup::popup_of(*id).is_some()).collect();
         // Each project's browser profile: a page built in another one is built again in it.
         let stores = self.web_stores();
-        self.reconcile_web_stores(&stores);
+        if !self.divider_dragging {
+            self.reconcile_web_stores(&stores);
+        }
         let pages = std::mem::take(&mut self.browser_pages);
         let mut wake: Option<Duration> = None;
         for b in self.browsers.values_mut() {
@@ -2053,9 +2005,25 @@ impl App {
                         if (b.placed != Some(*rect) || b.placed_ppp != ppp_bits)
                             && let Some(v) = &b.view
                         {
-                            let _ = v.set_bounds(crate::browser::bounds(*rect, zoom));
-                            b.placed = Some(*rect);
-                            b.placed_ppp = ppp_bits;
+                            // Throttle native WebView/NSWindow bounds sync during active divider or
+                            // window drags (~22 Hz max) and snap cleanly to exact bounds on release.
+                            let throttle = Duration::from_millis(45);
+                            let can_sync = !dragging_layout
+                                || b.placed.is_none()
+                                || b.placed_ppp != ppp_bits
+                                || b.placed_at.is_none_or(|t| now.duration_since(t) >= throttle);
+                            if can_sync {
+                                let _ = v.set_bounds(crate::browser::bounds(*rect, zoom));
+                                b.placed = Some(*rect);
+                                b.placed_ppp = ppp_bits;
+                                b.placed_at = Some(now);
+                            } else {
+                                let rem = b
+                                    .placed_at
+                                    .map(|t| throttle.saturating_sub(now.duration_since(t)))
+                                    .unwrap_or(throttle);
+                                wake = Some(wake.map_or(rem, |w| w.min(rem)));
+                            }
                         }
                         if !b.shown
                             && let Some(v) = &b.view
@@ -2158,7 +2126,9 @@ impl App {
                     typing_in = None;
                 }
             }
-            if let Some(v) = &b.view {
+            if !self.divider_dragging
+                && let Some(v) = &b.view
+            {
                 b.loading = crate::browser::is_loading(v);
                 if typing_in != Some(b.id)
                     && (cfg!(target_os = "macos") || b.driven())

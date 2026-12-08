@@ -87,7 +87,7 @@ pub fn paint_spinner(painter: &egui::Painter, center: egui::Pos2, size: f32, col
     // Continuous smooth rotation (~0.88 s per turn), synced to display refresh (60/120 Hz).
     let head = ((t * 1.14).fract() as f32) * std::f32::consts::TAU;
     let sweep = std::f32::consts::TAU * 0.78;
-    let steps = 36usize;
+    let steps = 18usize;
 
     // One continuous anti-aliased triangle strip with smooth per-vertex alpha tapering from an
     // invisible tail (0%) to a crisp leading edge (100%) — zero segment joints or double-blending.
@@ -99,7 +99,7 @@ pub fn paint_spinner(painter: &egui::Painter, center: egui::Pos2, size: f32, col
     let r_out_aa = r + hw + aa;
     let clear = Color32::TRANSPARENT;
 
-    let cap_steps = 8usize;
+    let cap_steps = 5usize;
     let mut mesh = egui::Mesh::default();
     mesh.vertices.reserve((steps + 1) * 4 + 1 + (cap_steps + 1) * 2);
     mesh.indices.reserve(steps * 18 + cap_steps * 9);
@@ -146,7 +146,9 @@ pub fn paint_spinner(painter: &egui::Painter, center: egui::Pos2, size: f32, col
     }
 
     painter.add(egui::Shape::mesh(mesh));
-    ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    // Throttle spinner repaints to ~20 Hz when focused, and ~4 Hz when window is unfocused.
+    let focused = ctx.input(|i| i.focused);
+    ctx.request_repaint_after(std::time::Duration::from_millis(if focused { 50 } else { 250 }));
 }
 
 pub fn source(src: Source) -> String {

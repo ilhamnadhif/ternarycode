@@ -699,6 +699,8 @@ pub struct Browser {
     /// `ctx.pixels_per_point().to_bits()` when `placed` was last applied (triggers re-sync on
     /// multi-monitor DPI transitions or UI zoom changes).
     pub(crate) placed_ppp: u32,
+    /// When `set_bounds` last ran (used to throttle native WebView reflows during divider drag).
+    pub(crate) placed_at: Option<Instant>,
     /// Laid outside the window: out of view while an agent uses it (it keeps drawing, so its
     /// screenshots and timers work).
     pub(crate) offscreen: bool,
@@ -761,6 +763,7 @@ impl Browser {
             shown: false,
             placed: None,
             placed_ppp: 0,
+            placed_at: None,
             offscreen: false,
             dimmed: false,
             zoom: 1.0,

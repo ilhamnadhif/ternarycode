@@ -343,7 +343,9 @@ impl App {
 
     /// The edge between the Center Stage and the right panel, dragged to size it (double-click
     /// resets the Browser share to 50/50 or the slim navigator width to `PANEL_RAIL_W`).
-    pub fn panel_resize_edge(&mut self, ui: &mut Ui, project: ProjectId, panel_rect: Rect, body: Rect) {
+    /// Returns `true` when the panel width changed on this frame so callers can re-split before
+    /// painting both sides (zero 1-frame drag lag).
+    pub fn panel_resize_edge(&mut self, ui: &mut Ui, project: ProjectId, panel_rect: Rect, body: Rect) -> bool {
         let p = style::pal(ui);
         let is_browser = self.panel_tab(project) == Some(PanelTab::Browser);
         let mid = panel_rect.left() - style::GAP / 2.0;
@@ -351,9 +353,9 @@ impl App {
         let r = ui.interact(grab, egui::Id::new(("panel-edge", project)), Sense::click_and_drag());
         #[cfg(debug_assertions)]
         crate::devtest::record("panel-edge", grab);
-        if r.hovered() || r.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-            ui.painter().rect_filled(Rect::from_center_size(pos2(mid, body.center().y), vec2(2.0, body.height() - 16.0)), CornerRadius::same(1), p.accent);
+        let mut changed = false;
+        if r.dragged() {
+            self.divider_dragging = true;
         }
         if r.double_clicked()
             && let Some(panel) = self.panel_mut(project)
@@ -363,21 +365,45 @@ impl App {
             } else {
                 panel.rail_width = crate::project::PANEL_RAIL_W;
             }
+            changed = true;
             self.mark_dirty();
         } else if r.dragged()
             && let Some(pos) = r.interact_pointer_pos()
             && let Some(panel) = self.panel_mut(project)
         {
             if is_browser {
-                panel.width = ((body.right() - pos.x) / body.width().max(1.0)).clamp(0.15, 0.88);
+                let next = ((body.right() - pos.x) / body.width().max(1.0)).clamp(0.15, 0.88);
+                if (panel.width - next).abs() > 1e-4 {
+                    panel.width = next;
+                    changed = true;
+                }
             } else {
                 let max_w = (body.width() - MIN_STAGE - style::GAP)
                     .clamp(crate::project::PANEL_RAIL_MIN, crate::project::PANEL_RAIL_MAX);
-                panel.rail_width = (body.right() - pos.x).clamp(crate::project::PANEL_RAIL_MIN, max_w).round();
+                let next = (body.right() - pos.x).clamp(crate::project::PANEL_RAIL_MIN, max_w).round();
+                if (panel.rail_width - next).abs() > 0.5 {
+                    panel.rail_width = next;
+                    changed = true;
+                }
             }
+        }
+        if r.hovered() || r.dragged() {
+            let draw_mid = if changed {
+                self.panel_split(project, body)
+                    .1
+                    .map_or(mid, |(pr, _)| pr.left() - style::GAP / 2.0)
+            } else {
+                mid
+            };
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            ui.painter().rect_filled(Rect::from_center_size(pos2(draw_mid, body.center().y), vec2(2.0, body.height() - 16.0)), CornerRadius::same(1), p.accent);
+        }
+        if changed {
+            ui.ctx().request_repaint();
         }
         if r.drag_stopped() {
             self.mark_dirty();
         }
+        changed
     }
 }

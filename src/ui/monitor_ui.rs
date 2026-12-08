@@ -151,8 +151,13 @@ impl App {
             self.monitor_popover = false;
             return;
         }
-        // Countdowns tick while it is open.
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        // Countdowns tick gently while open (every 15 s; 1 s only when focused and a cooldown is <60 s).
+        let now_check = Instant::now();
+        let fast_tick = ctx.input(|i| i.focused)
+            && self.profiles_rt.values().any(|rt| {
+                rt.reset_remaining_secs(now_check).is_some_and(|s| s <= 60)
+            });
+        ctx.request_repaint_after(std::time::Duration::from_secs(if fast_tick { 1 } else { 15 }));
 
         let screen = ctx.content_rect();
         let w = POPOVER_W.min(screen.width() - 24.0);
@@ -790,13 +795,20 @@ impl App {
         };
 
         let effective_budget = if budget >= 66.0 { budget } else { (avail - 80.0).max(0.0) };
-        let chosen = [CapsuleTier::Full, CapsuleTier::Primary, CapsuleTier::Compact]
-            .into_iter()
-            .filter_map(build_tier)
-            .find(|lay| lay.width <= effective_budget)
-            .or_else(|| build_tier(CapsuleTier::Compact).filter(|lay| lay.width <= avail));
-
-        let Some(layout) = chosen else {
+        let mut fallback_compact: Option<CapsuleLayout> = None;
+        let mut chosen: Option<CapsuleLayout> = None;
+        for tier in [CapsuleTier::Full, CapsuleTier::Primary, CapsuleTier::Compact] {
+            if let Some(lay) = build_tier(tier) {
+                if lay.width <= effective_budget {
+                    chosen = Some(lay);
+                    break;
+                }
+                if tier == CapsuleTier::Compact && lay.width <= avail {
+                    fallback_compact = Some(lay);
+                }
+            }
+        }
+        let Some(layout) = chosen.or(fallback_compact) else {
             return;
         };
 
@@ -915,20 +927,24 @@ impl App {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(30));
         }
 
-        let mut tip_lines = vec![format!("{} — {}", data.title, t("Accounts & usage"))];
-        for grp in &data.groups {
-            for b in &grp.buckets {
-                tip_lines.push(b.tooltip.clone());
-            }
-        }
-        if data.groups.is_empty() {
-            tip_lines.push(t("Click to view and switch accounts").to_string());
-        }
-        if resp.on_hover_text(tip_lines.join("\n")).clicked() {
+        if resp.clicked() {
             self.monitor_popover = !self.monitor_popover;
             if self.monitor_popover {
                 self.request_usage_refresh(Instant::now());
             }
+        }
+        if resp.hovered() {
+            resp.on_hover_ui(|ui| {
+                ui.label(format!("{} — {}", data.title, t("Accounts & usage")));
+                for grp in &data.groups {
+                    for b in &grp.buckets {
+                        ui.label(&b.tooltip);
+                    }
+                }
+                if data.groups.is_empty() {
+                    ui.label(t("Click to view and switch accounts"));
+                }
+            });
         }
         self.monitor_pill_rect = Some(rect);
     }

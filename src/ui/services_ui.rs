@@ -154,7 +154,7 @@ impl App {
                     if kit::icon_button_ex(ui, icons::ARROWS_CLOCKWISE, t("Reload .ternarycode.toml"), false, 24.0).clicked() {
                         asks.reload = true;
                     }
-                    if running_n > 0 {
+                    if items.len() > 1 && running_n > 0 {
                         let sb = kit::button_ex(ui, kit::Kind::Secondary, Some(icons::STOP), if slim { t("Stop") } else { t("Stop all") }, true);
                         #[cfg(debug_assertions)]
                         crate::devtest::record("services-stop-all", sb.rect);
@@ -162,7 +162,7 @@ impl App {
                             asks.stop_all = true;
                         }
                     }
-                    if trusted && running_n < items.len() {
+                    if items.len() > 1 && trusted && running_n < items.len() {
                         let sb = kit::button_ex(ui, kit::Kind::Primary, Some(icons::PLAY), if slim { t("Start") } else { t("Start all") }, true);
                         #[cfg(debug_assertions)]
                         crate::devtest::record("services-start-all", sb.rect);
@@ -418,6 +418,9 @@ impl App {
         let sel_status = rt.status;
         let selected_logs: Vec<String> = rt.logs.iter().cloned().collect();
         let running = sel_status == ServiceStatus::Running;
+        let services_rail_open = self
+            .panel_of(project)
+            .is_some_and(|panel| panel.rail == Some(crate::project::RightRail::Services));
         let mut asks = Asks::default();
 
         let log_head = Rect::from_min_size(body.min, vec2(body.width(), 40.0_f32.min(body.height())));
@@ -454,22 +457,24 @@ impl App {
                     if kit::icon_button_ex(ui, icons::COPY, t("Copy logs"), false, 24.0).clicked() {
                         asks.copy_logs = Some(sel_name.clone());
                     }
-                    if running {
-                        if kit::icon_button_ex(ui, icons::STOP, t("Stop service"), false, 24.0).clicked() {
-                            asks.stop = Some(sel_name.clone());
+                    if !services_rail_open {
+                        if running {
+                            if kit::icon_button_ex(ui, icons::STOP, t("Stop service"), false, 24.0).clicked() {
+                                asks.stop = Some(sel_name.clone());
+                            }
+                            if kit::icon_button_ex(ui, icons::ARROWS_CLOCKWISE, t("Restart service"), false, 24.0).clicked() {
+                                asks.restart = Some(sel_name.clone());
+                            }
+                        } else if trusted
+                            && kit::icon_button_ex(ui, icons::PLAY, t("Start service"), false, 24.0).clicked()
+                        {
+                            asks.start = Some(sel_name.clone());
                         }
-                        if kit::icon_button_ex(ui, icons::ARROWS_CLOCKWISE, t("Restart service"), false, 24.0).clicked() {
-                            asks.restart = Some(sel_name.clone());
-                        }
-                    } else if trusted
-                        && kit::icon_button_ex(ui, icons::PLAY, t("Start service"), false, 24.0).clicked()
-                    {
-                        asks.start = Some(sel_name.clone());
-                    }
-                    if let Some(u) = &sel_url {
-                        let ob = kit::button_ex(ui, kit::Kind::Secondary, Some(icons::GLOBE_SIMPLE), t("Open in Browser"), true);
-                        if ob.on_hover_text(u).clicked() {
-                            asks.open_url = Some(u.clone());
+                        if let Some(u) = &sel_url {
+                            let ob = kit::button_ex(ui, kit::Kind::Secondary, Some(icons::GLOBE_SIMPLE), t("Open in Browser"), true);
+                            if ob.on_hover_text(u).clicked() {
+                                asks.open_url = Some(u.clone());
+                            }
                         }
                     }
                     if !selected_logs.is_empty() {
@@ -633,7 +638,7 @@ impl App {
                     if kit::icon_button_ex(ui, icons::ARROWS_CLOCKWISE, t("Reload .ternarycode.toml"), false, 24.0).clicked() {
                         asks.reload = true;
                     }
-                    if running_n > 0 {
+                    if items.len() > 1 && running_n > 0 {
                         let sb = kit::button_ex(ui, kit::Kind::Secondary, Some(icons::STOP), t("Stop all"), true);
                         #[cfg(debug_assertions)]
                         crate::devtest::record("services-stop-all", sb.rect);
@@ -641,7 +646,7 @@ impl App {
                             asks.stop_all = true;
                         }
                     }
-                    if trusted && running_n < items.len() {
+                    if items.len() > 1 && trusted && running_n < items.len() {
                         let sb = kit::button_ex(ui, kit::Kind::Primary, Some(icons::PLAY), t("Start all"), true);
                         #[cfg(debug_assertions)]
                         crate::devtest::record("services-start-all", sb.rect);
@@ -941,17 +946,19 @@ impl App {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let max_btn = kit::icon_button_ex(
-                        ui,
-                        if list_collapsed { icons::ARROWS_IN_SIMPLE } else { icons::ARROWS_OUT_SIMPLE },
-                        if list_collapsed { t("Restore services list") } else { t("Maximize logs") },
-                        list_collapsed,
-                        22.0,
-                    );
-                    #[cfg(debug_assertions)]
-                    crate::devtest::record("services-max-logs", max_btn.rect);
-                    if max_btn.clicked() {
-                        asks.toggle_list_collapsed = true;
+                    if !list_collapsed {
+                        let max_btn = kit::icon_button_ex(
+                            ui,
+                            icons::ARROWS_OUT_SIMPLE,
+                            t("Maximize logs"),
+                            false,
+                            22.0,
+                        );
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record("services-max-logs", max_btn.rect);
+                        if max_btn.clicked() {
+                            asks.toggle_list_collapsed = true;
+                        }
                     }
                     if kit::icon_button_ex(ui, icons::TRASH, t("Clear logs"), false, 22.0).clicked() {
                         asks.clear_logs = Some(sel_name.clone());
@@ -959,7 +966,9 @@ impl App {
                     if kit::icon_button_ex(ui, icons::COPY, t("Copy logs"), false, 22.0).clicked() {
                         asks.copy_logs = Some(sel_name.clone());
                     }
-                    if let Some(u) = sel_url {
+                    if list_collapsed
+                        && let Some(u) = sel_url
+                    {
                         let ob = kit::button_ex(ui, kit::Kind::Secondary, Some(icons::GLOBE_SIMPLE), t("Open"), true);
                         if ob.on_hover_text(u).clicked() {
                             asks.open_url = Some(u.clone());

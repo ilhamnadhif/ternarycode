@@ -46,7 +46,6 @@ enum Ask {
     Copy(String),
     Fix(String),
     FixFailingCi,
-    ResolveConflicts,
 }
 
 /// A notice of the composer: blocked, nothing to commit, no remote, a failure and its way on.
@@ -131,7 +130,6 @@ impl App {
         let pr = s.pr.clone();
         let facts = s.facts.clone();
         let ci_fixing = s.ci_fixing;
-        let resolving_conflicts = s.resolving_conflicts;
         let loading = s.facts.is_none() || review_loading;
 
         let w = area.width() - PAD_X * 2.0;
@@ -263,18 +261,7 @@ impl App {
             let note = |tone, glyph, title: String, body: Option<String>| Part::Notice(Note { tone, glyph, title, body, buttons: Vec::new() });
             if let Some(b) = &plan.blocked {
                 let (title, body) = split_note(b);
-                let has_conflicts = facts.as_ref().is_some_and(|f| !f.conflicts.is_empty());
-                let buttons = if has_conflicts {
-                    let lbl = if resolving_conflicts {
-                        t("Reading…").to_string()
-                    } else {
-                        t("Resolve with Agent").to_string()
-                    };
-                    vec![(lbl, kit::Kind::Primary, None, Ask::ResolveConflicts)]
-                } else {
-                    Vec::new()
-                };
-                parts.push(Part::Notice(Note { tone: kit::Tone::Input, glyph: Some(icons::WARNING), title, body, buttons }));
+                parts.push(note(kit::Tone::Input, Some(icons::WARNING), title, body));
             } else if plan.idle() {
                 let branch = facts.as_ref().and_then(|f| f.branch.clone()).unwrap_or_default();
                 let body = match (&pr, facts.as_ref().and_then(|f| f.remote.as_ref())) {
@@ -400,9 +387,6 @@ impl App {
                                     crate::devtest::record("ship-notice", nr);
                                     if n.buttons.iter().any(|(_, _, _, a)| matches!(a, Ask::FixFailingCi)) {
                                         crate::devtest::record("ship-fix-ci", Rect::from_min_max(pos2(nr.right() - 120.0, nr.top()), nr.max));
-                                    }
-                                    if n.buttons.iter().any(|(_, _, _, a)| matches!(a, Ask::ResolveConflicts)) {
-                                        crate::devtest::record("ship-resolve-conflicts", Rect::from_min_max(pos2(nr.right() - 140.0, nr.top()), nr.max));
                                     }
                                 }
                                 let _ = nr;
@@ -898,7 +882,6 @@ impl App {
                 }
                 Ask::Fix(out) => self.ship_ask_fix(project, &out),
                 Ask::FixFailingCi => self.ship_fix_failing_ci(project, None, None),
-                Ask::ResolveConflicts => self.ship_resolve_conflicts(project),
             }
         }
         top

@@ -82,14 +82,6 @@ impl App {
 
         // The foot: how many changed (and by which agent), new file, new folder.
         let foot = Rect::from_min_max(pos2(area.left() + PAD_X, area.bottom() - 8.0 - FOOT_H), pos2(area.right() - PAD_X, area.bottom() - 8.0));
-        // New items go into the selected folder, or beside the selected file, as in VS Code.
-        let target_dir = self
-            .explorers
-            .get(&pid)
-            .and_then(|e| e.selected.clone())
-            .map(|s| if s.is_dir() { s } else { s.parent().map(Path::to_path_buf).unwrap_or_default() })
-            .filter(|d| d.starts_with(&root))
-            .unwrap_or_else(|| root.clone());
         let cy = foot.center().y;
         let buttons_w = 24.0 * 2.0 + 2.0;
         let multi_count = self.explorers.get(&pid).map_or(0, |e| e.selected_many.len());
@@ -151,12 +143,12 @@ impl App {
                 }
             }
         }
-        let buttons: [(&str, String, Action); 2] = [
-            (icons::PLUS, t("New File…").to_string(), Action::NewFileIn(target_dir.clone())),
-            (icons::FOLDER_SIMPLE_PLUS, t("New Folder…").to_string(), Action::NewFolderIn(target_dir.clone())),
+        let buttons: [(&str, String, bool); 2] = [
+            (icons::PLUS, t("New File…").to_string(), true),
+            (icons::FOLDER_SIMPLE_PLUS, t("New Folder…").to_string(), false),
         ];
         let mut x = foot.right() - buttons_w;
-        for (i, (icon, tip, action)) in buttons.into_iter().enumerate() {
+        for (i, (icon, tip, is_file)) in buttons.into_iter().enumerate() {
             let r = Rect::from_min_size(pos2(x, cy - 12.0), vec2(24.0, 24.0));
             x += 26.0;
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
@@ -165,7 +157,19 @@ impl App {
             crate::devtest::record(format!("files-button:{i}"), resp.rect);
             let _ = i;
             if resp.clicked() {
-                self.actions.push(action);
+                // Compute target folder lazily on click (avoids per-frame `s.is_dir()` stat syscalls).
+                let target_dir = self
+                    .explorers
+                    .get(&pid)
+                    .and_then(|e| e.selected.clone())
+                    .map(|s| if s.is_dir() { s } else { s.parent().map(Path::to_path_buf).unwrap_or_default() })
+                    .filter(|d| d.starts_with(&root))
+                    .unwrap_or_else(|| root.clone());
+                self.actions.push(if is_file {
+                    Action::NewFileIn(target_dir)
+                } else {
+                    Action::NewFolderIn(target_dir)
+                });
             }
         }
         if clear_multi && let Some(ex) = self.explorer_mut(pid) {

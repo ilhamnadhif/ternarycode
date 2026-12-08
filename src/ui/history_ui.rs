@@ -48,7 +48,6 @@ struct Asks {
     switch_tab: Option<HistoryTab>,
     fix_in_worktree: Option<(String, Option<String>, String)>,
     fix_pr_ci: Option<(u64, String, String)>,
-    toggle_prs: bool,
     split: Option<bool>,
     open_url: Option<String>,
     open_file: Option<std::path::PathBuf>,
@@ -764,8 +763,8 @@ impl App {
     }
 
     /// The forge card at `at`, `width` wide: GitHub or GitLab and the repository, ahead / behind,
-    /// Fetch; its pull requests and pipelines, the open ones (listed when unfolded). A remote of
-    /// another kind, or none: its name and Fetch. Returns its bottom.
+    /// Fetch; its pull requests and pipelines, and the current branch's PR badge (or sign-in CTA
+    /// on the Commits tab). A remote of another kind, or none: its name and Fetch. Returns its bottom.
     fn history_forge_card(&mut self, ui: &mut Ui, at: egui::Pos2, width: f32, asks: &mut Asks) -> f32 {
         let p = style::pal(ui);
         let Some(h) = self.history.as_ref() else { return at.y };
@@ -777,9 +776,7 @@ impl App {
         let ahead = facts.as_ref().map_or(0, |f| f.unpushed);
         let behind = facts.as_ref().map_or(0, |f| f.behind);
         let has_cli = self.ship.get(&pid).is_some_and(|s| crate::ship::cli_for(web.as_ref(), &s.gh, &s.glab).is_some());
-        let prs_open = h.prs_expanded && !h.open_prs.is_empty() && web.is_some();
-        let list_h = if prs_open { 8.0 + (h.open_prs.len() as f32 * 26.0).min(132.0) } else { 0.0 };
-        let height = if web.is_some() { 10.0 + 24.0 + 8.0 + 24.0 + list_h + 10.0 } else { 10.0 + 24.0 + 10.0 };
+        let height = if web.is_some() { 10.0 + 24.0 + 8.0 + 24.0 + 10.0 } else { 10.0 + 24.0 + 10.0 };
         let card = Rect::from_min_size(at, vec2(width, height));
         ui.painter().rect(card, CornerRadius::same(style::RADIUS_CARD), p.hover, Stroke::new(1.0, p.border), StrokeKind::Inside);
         let row1 = Rect::from_min_size(pos2(card.left() + 10.0, card.top() + 10.0), vec2(card.width() - 20.0, 24.0));
@@ -852,71 +849,21 @@ impl App {
                     asks.open_url = Some(web.actions_url());
                 }
                 child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !h.open_prs.is_empty() {
-                        let lbl = tf("{} open", &[&h.open_prs.len().to_string()]);
-                        if kit::button_full(ui, kit::Kind::Secondary, None, &lbl, true, h.prs_expanded).clicked() {
-                            asks.toggle_prs = true;
-                        }
-                    } else if h.prs_signed_out {
-                        let cli = web.forge.cli_name();
-                        let cmd = if is_gitlab && web.host != "gitlab.com" {
-                            format!("glab auth login --hostname {}", crate::ship::quote(&web.host))
-                        } else if !is_gitlab && web.host != "github.com" {
-                            format!("gh auth login --hostname {}", crate::ship::quote(&web.host))
-                        } else {
-                            format!("{cli} auth login")
-                        };
-                        if kit::button_ex(ui, kit::Kind::Secondary, Some(icons::KEY), &tf("Sign in ({})", &[cli]), true).on_hover_text(&cmd).clicked() {
-                            asks.run_in_term = Some(cmd);
-                        }
-                    } else if let Some(pr) = &branch_pr {
+                    if let Some(pr) = &branch_pr {
                         let badge = format!("{}{}", web.forge.request_prefix(), pr.number);
                         if kit::button_ex(ui, kit::Kind::Secondary, Some(icons::GIT_PULL_REQUEST), &badge, true).clicked() {
                             asks.open_url = Some(pr.url.clone());
                         }
-                    } else if !has_cli {
+                    } else if h.prs_signed_out && h.tab == HistoryTab::Commits {
+                        let cli = web.forge.cli_name();
+                        let cmd = forge_auth_login_cmd(web);
+                        if kit::button_ex(ui, kit::Kind::Secondary, Some(icons::KEY), &tf("Sign in ({})", &[cli]), true).on_hover_text(&cmd).clicked() {
+                            asks.run_in_term = Some(cmd);
+                        }
+                    } else if !has_cli && h.tab == HistoryTab::Commits {
                         ui.label(RichText::new(tf("Install {} CLI for live list", &[web.forge.cli_name()])).size(style::SMALL).color(p.text_faint));
                     }
                 });
-
-                // The open pull requests, unfolded.
-                if prs_open {
-                    let list = Rect::from_min_max(pos2(card.left() + 6.0, row2.bottom() + 8.0), pos2(card.right() - 6.0, card.bottom() - 8.0));
-                    painter.hline(card.x_range().shrink(10.0), row2.bottom() + 4.5, Stroke::new(1.0, p.border));
-                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list).layout(egui::Layout::top_down(egui::Align::Min)));
-                    child.set_clip_rect(list.intersect(child.clip_rect()));
-                    egui::ScrollArea::vertical().id_salt(("history-open-prs", pid)).auto_shrink([false, false]).show(&mut child, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        for pr in &h.open_prs {
-                            let (rr, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-                            if resp.hovered() {
-                                ui.painter().rect_filled(rr, CornerRadius::same(5), p.hover);
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            let cy = rr.center().y;
-                            let mut rx = rr.left() + 6.0;
-                            let (icon, color, fill) = match pr.checks {
-                                Checks::Passed => (icons::CHECK_CIRCLE, p.ok, true),
-                                Checks::Failed => (icons::X_CIRCLE, p.err, true),
-                                Checks::Pending => (icons::CIRCLE_NOTCH, p.info, false),
-                                Checks::None => (icons::GIT_PULL_REQUEST, if pr.state == PrState::Draft { p.text_faint } else { p.accent_text }, false),
-                            };
-                            ui.painter().text(pos2(rx + 6.0, cy), Align2::CENTER_CENTER, icon, if fill { style::icon_fill(12.0) } else { style::icon_font(12.0) }, color);
-                            rx += 18.0;
-                            let ng = ui.painter().layout_no_wrap(format!("{}{}", web.forge.request_prefix(), pr.number), style::mono(style::DATA), p.text_muted);
-                            let nw = ng.size().x;
-                            ui.painter().galley(pos2(rx, cy - ng.size().y / 2.0), ng, p.text_muted);
-                            rx += nw + 6.0;
-                            let mut tj = egui::text::LayoutJob::simple_singleline(pr.title.clone(), egui::FontId::proportional(style::SMALL), p.text);
-                            tj.wrap = egui::text::TextWrapping::truncate_at_width((rr.right() - 6.0 - rx).max(24.0));
-                            let tg = ui.painter().layout_job(tj);
-                            ui.painter().galley(pos2(rx, cy - tg.size().y / 2.0), tg, p.text);
-                            if resp.on_hover_text(format!("{} · {} ({})", pr.title, pr.branch, pr.author)).clicked() {
-                                asks.open_url = Some(pr.url.clone());
-                            }
-                        }
-                    });
-                }
             }
             None => {
                 // A local repository, or a remote of another kind: its name.
@@ -1065,26 +1012,12 @@ impl App {
                 },
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if drawer_controls {
-                        if !list_collapsed {
-                            let min_d = kit::icon_button_ex(ui, icons::CARET_DOWN, t("Minimize commit detail"), false, 22.0);
-                            #[cfg(debug_assertions)]
-                            crate::devtest::record("history-toggle-detail", min_d.rect);
-                            if min_d.clicked() {
-                                asks.toggle_detail_collapsed = true;
-                            }
-                        }
-                        let max_d = kit::icon_button_ex(
-                            ui,
-                            if list_collapsed { icons::ARROWS_IN_SIMPLE } else { icons::ARROWS_OUT_SIMPLE },
-                            if list_collapsed { t("Restore commit list") } else { t("Maximize commit detail") },
-                            list_collapsed,
-                            22.0,
-                        );
+                    if drawer_controls && !list_collapsed {
+                        let min_d = kit::icon_button_ex(ui, icons::CARET_DOWN, t("Minimize commit detail"), false, 22.0);
                         #[cfg(debug_assertions)]
-                        crate::devtest::record("history-max-detail", max_d.rect);
-                        if max_d.clicked() {
-                            asks.toggle_list_collapsed = true;
+                        crate::devtest::record("history-toggle-detail", min_d.rect);
+                        if min_d.clicked() {
+                            asks.toggle_detail_collapsed = true;
                         }
                     }
                     if let Some(f) = selected_f
@@ -1283,11 +1216,6 @@ impl App {
         {
             h.query = q;
         }
-        if a.toggle_prs
-            && let Some(h) = self.history.as_mut()
-        {
-            h.prs_expanded = !h.prs_expanded;
-        }
         if let Some(s) = a.split {
             self.review_split = s;
             if let Some(h) = self.history.as_mut() {
@@ -1458,6 +1386,7 @@ impl App {
                 );
             } else if h.prs_signed_out {
                 let cli = web.as_ref().map_or("gh", |w| w.forge.cli_name());
+                let cmd = web.as_ref().map(forge_auth_login_cmd).unwrap_or_else(|| format!("{cli} auth login"));
                 if kit::empty_state_at(
                     ui,
                     list_rect,
@@ -1468,7 +1397,7 @@ impl App {
                 )
                 .is_some_and(|r| r.clicked())
                 {
-                    asks.run_in_term = Some(format!("{cli} auth login"));
+                    asks.run_in_term = Some(cmd);
                 }
             } else if !has_cli {
                 let cli = web.as_ref().map_or("gh", |w| w.forge.cli_name());
@@ -1724,6 +1653,7 @@ impl App {
                 );
             } else if h.issues_signed_out {
                 let cli = web.as_ref().map_or("gh", |w| w.forge.cli_name());
+                let cmd = web.as_ref().map(forge_auth_login_cmd).unwrap_or_else(|| format!("{cli} auth login"));
                 if kit::empty_state_at(
                     ui,
                     list_rect,
@@ -1734,7 +1664,7 @@ impl App {
                 )
                 .is_some_and(|r| r.clicked())
                 {
-                    asks.run_in_term = Some(format!("{cli} auth login"));
+                    asks.run_in_term = Some(cmd);
                 }
             } else if !has_cli {
                 let cli = web.as_ref().map_or("gh", |w| w.forge.cli_name());
@@ -2000,6 +1930,18 @@ fn outline_pill(ui: &mut Ui, text: &str, color: Color32) -> egui::Response {
 fn place<R>(ui: &mut Ui, rect: Rect, add: impl FnOnce(&mut Ui) -> R) -> R {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
     add(&mut child)
+}
+
+fn forge_auth_login_cmd(web: &tc_git::ship::Web) -> String {
+    let is_gitlab = web.forge == Forge::GitLab;
+    let cli = web.forge.cli_name();
+    if is_gitlab && web.host != "gitlab.com" {
+        format!("glab auth login --hostname {}", crate::ship::quote(&web.host))
+    } else if !is_gitlab && web.host != "github.com" {
+        format!("gh auth login --hostname {}", crate::ship::quote(&web.host))
+    } else {
+        format!("{cli} auth login")
+    }
 }
 
 /// "45s", "9m", "2h", "3d" since a Unix time: the short age of the commit list.

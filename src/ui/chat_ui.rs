@@ -507,7 +507,7 @@ impl App {
     fn render_chat_search_bar(&mut self, ui: &mut Ui, pane_id: PaneId, feed_rect: Rect) {
         let p = style::pal(ui);
         let dark = p.is_dark();
-        let Some(matches) = self.chats.get(&pane_id).map(|c| c.search_match_ids()) else {
+        let Some(matches) = self.chats.get_mut(&pane_id).map(|c| c.cached_search_match_ids().to_vec()) else {
             return;
         };
         let bar_w = 296.0_f32.min((feed_rect.width() - 24.0).max(180.0));
@@ -648,17 +648,17 @@ impl App {
         col_w: f32,
     ) {
         let p = style::pal(ui);
-        let cwd_label = self
-            .panes
-            .get(&pane_id)
-            .map(|pn| shorten_home(&pn.cwd))
-            .unwrap_or_default();
+        let is_empty = self.chats.get(&pane_id).is_some_and(|c| c.items.is_empty());
 
-        let Some(chat) = self.chats.get_mut(&pane_id) else {
-            return;
-        };
-
-        if chat.items.is_empty() {
+        if is_empty {
+            let cwd_label = self
+                .panes
+                .get(&pane_id)
+                .map(|pn| shorten_home(&pn.cwd))
+                .unwrap_or_default();
+            let Some(chat) = self.chats.get_mut(&pane_id) else {
+                return;
+            };
             // Calm, distraction-free empty studio state centered in the feed.
             let center = feed_rect.center();
             let logo_rect = Rect::from_center_size(pos2(center.x, center.y - 26.0), vec2(26.0, 26.0));
@@ -698,27 +698,35 @@ impl App {
             return;
         }
 
-        // Pre-resolve small square thumbnails for any attached images in visible user turns.
-        let feed_img_paths: Vec<std::path::PathBuf> = self
-            .chats
-            .get(&pane_id)
-            .map(|c| {
-                c.items
-                    .iter()
-                    .flat_map(|it| match it {
-                        ChatItem::User { attachments, .. } => attachments.as_slice(),
-                        _ => &[],
-                    })
-                    .filter(|a| a.is_image)
-                    .map(|a| a.path.clone())
-                    .collect()
+        // Only gather image thumbnails when the conversation actually has attached images.
+        let has_images = self.chats.get(&pane_id).is_some_and(|c| {
+            c.items.iter().any(|it| match it {
+                ChatItem::User { attachments, .. } => attachments.iter().any(|a| a.is_image),
+                _ => false,
             })
-            .unwrap_or_default();
+        });
         let mut feed_thumbs: std::collections::HashMap<std::path::PathBuf, (egui::TextureId, [usize; 2])> =
             std::collections::HashMap::new();
-        for img_p in feed_img_paths {
-            if let Some(info) = self.chat_image_thumb(ui.ctx(), &img_p) {
-                feed_thumbs.insert(img_p, info);
+        if has_images {
+            let feed_img_paths: Vec<std::path::PathBuf> = self
+                .chats
+                .get(&pane_id)
+                .map(|c| {
+                    c.items
+                        .iter()
+                        .flat_map(|it| match it {
+                            ChatItem::User { attachments, .. } => attachments.as_slice(),
+                            _ => &[],
+                        })
+                        .filter(|a| a.is_image)
+                        .map(|a| a.path.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for img_p in feed_img_paths {
+                if let Some(info) = self.chat_image_thumb(ui.ctx(), &img_p) {
+                    feed_thumbs.insert(img_p, info);
+                }
             }
         }
 
@@ -740,7 +748,7 @@ impl App {
                 .id_salt(("chat-feed-scroll", pane_id))
                 .auto_shrink([false, false])
                 .stick_to_bottom(!chat.scrolled_up);
-            let scroll_out = scroll.show(ui, |ui| {
+            let scroll_out = scroll.show_viewport(ui, |ui, vp| {
                 ui.add_space(24.0);
                 // Pure f32 centering (never `Margin { left: side as i8 }` which clips at 127px!).
                 ui.horizontal(|ui| {
@@ -748,11 +756,15 @@ impl App {
                     ui.add_space(side_pad);
                     ui.vertical(|ui| {
                         ui.set_width(col_w);
-                        ui.spacing_mut().item_spacing.y = 16.0;
+                        ui.set_max_width(col_w);
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         render_chat_items(
                             ui,
                             chat,
                             col_w,
+                            vp.min.y,
+                            vp.max.y,
+                            stick,
                             &p,
                             &feed_thumbs,
                             &mut refresh_usage_id,
@@ -1723,7 +1735,11 @@ impl App {
             return entry.as_ref().map(|h| (h.id(), h.size()));
         }
         if self.chat_thumbs.len() >= 64 {
-            self.chat_thumbs.clear();
+            // Bounded partial eviction (drop 16 entries instead of clearing all 64 GPU textures at once).
+            let drop_keys: Vec<std::path::PathBuf> = self.chat_thumbs.keys().take(16).cloned().collect();
+            for k in drop_keys {
+                self.chat_thumbs.remove(&k);
+            }
         }
         let handle = std::fs::metadata(path)
             .ok()
@@ -4870,6 +4886,10 @@ fn parse_single_quota_notice(raw: &str) -> Option<QuotaNotice> {
 }
 
 fn parse_quota_notice(raw: &str) -> Option<QuotaNotice> {
+    // Fast byte-length rejection BEFORE splitting long assistant replies into lines.
+    if raw.len() > 2_600 {
+        return None;
+    }
     // Handle multi-line concatenated duplicate quota notices (e.g. back-to-back retries emitted in one block)
     // FIRST so we keep only the latest (most up-to-date countdown) notice without duplicating the body.
     let lines: Vec<&str> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
@@ -5141,11 +5161,123 @@ fn quota_action_pill(
     resp
 }
 
+struct FeedRow {
+    start: usize,
+    end: usize,
+    key: u64,
+    sig: u64,
+    est_h: f32,
+    has_search_target: bool,
+}
+
+fn build_feed_rows(chat: &ChatSession, col_w: f32, width_key: u32) -> Vec<FeedRow> {
+    let items_len = chat.items.len();
+    let mut rows = Vec::with_capacity(items_len);
+    let chars_per_line = (col_w / 7.8).max(16.0);
+    let mut i = 0;
+    while i < items_len {
+        let start = i;
+        let (end, key, sig, fallback_h) = match &chat.items[i] {
+            ChatItem::Thinking { id, .. } | ChatItem::ToolCall { id, .. } => {
+                let gid = *id;
+                let mut e = i;
+                let mut sig = 0x517c_c1b7_2722_0a95u64;
+                let open = chat.expanded_activities.contains(&gid);
+                if open {
+                    sig ^= 1 << 63;
+                }
+                while e < items_len
+                    && matches!(chat.items[e], ChatItem::Thinking { .. } | ChatItem::ToolCall { .. })
+                {
+                    match &chat.items[e] {
+                        ChatItem::Thinking { text, done, .. } => {
+                            sig = sig.wrapping_mul(31).wrapping_add(text.len() as u64 + u64::from(*done));
+                        }
+                        ChatItem::ToolCall { call_id, status, output, diff, .. } => {
+                            let to = chat.expanded_tools.contains(call_id);
+                            let st = match status {
+                                ToolStatus::Running => 1,
+                                ToolStatus::Done => 2,
+                                ToolStatus::Error => 3,
+                            };
+                            sig = sig
+                                .wrapping_mul(31)
+                                .wrapping_add(
+                                    output.len() as u64
+                                        + diff.as_ref().map_or(0, String::len) as u64
+                                        + st * 7
+                                        + if to { 101 } else { 0 },
+                                );
+                        }
+                        _ => {}
+                    }
+                    e += 1;
+                }
+                let h = if open {
+                    28.0 + (e - start) as f32 * 30.0
+                } else {
+                    24.0
+                };
+                (e, gid, sig, h)
+            }
+            ChatItem::User { id, text, attachments } => {
+                let sig = (text.len() as u64) ^ ((attachments.len() as u64) << 32);
+                let lines = (text.len() as f32 / (chars_per_line * 0.78).max(12.0)).ceil().max(1.0);
+                let h = 24.0 + lines * 20.0 + attachments.len() as f32 * 48.0;
+                (i + 1, *id, sig, h)
+            }
+            ChatItem::Assistant { id, text, done, .. } => {
+                let sig = (text.len() as u64) ^ (if *done { 1 << 63 } else { 0 });
+                let lines = (text.len() as f32 / chars_per_line).ceil().max(1.0);
+                let h = 36.0 + lines * 22.0;
+                (i + 1, *id, sig, h)
+            }
+            ChatItem::ResolvedTrace { id, label, detail, .. } => {
+                let sig = (label.len() as u64) ^ ((detail.len() as u64) << 16);
+                (i + 1, *id, sig, 24.0)
+            }
+            ChatItem::UsageCard { id, groups, loading, .. } => {
+                let sig = (groups.len() as u64) ^ (if *loading { 1 << 63 } else { 0 });
+                (i + 1, *id, sig, 160.0)
+            }
+            ChatItem::SystemNote { id, text, .. } => {
+                let sig = text.len() as u64;
+                let lines = (text.len() as f32 / chars_per_line).ceil().max(1.0);
+                (i + 1, *id, sig, 24.0 + lines * 18.0)
+            }
+        };
+
+        let est_h = match chat.row_heights.get(&key) {
+            Some(&(cw, csig, ch)) if cw == width_key && csig == sig => ch,
+            Some(&(cw, csig, ch)) if csig == sig && cw > 0 => {
+                (ch * (cw as f32 / width_key.max(1) as f32).clamp(0.45, 2.2)).max(20.0)
+            }
+            _ => fallback_h,
+        };
+        let has_search_target = chat.search_scroll_item.is_some_and(|target_id| {
+            chat.items[start..end].iter().any(|it| it.id() == target_id)
+        });
+        rows.push(FeedRow {
+            start,
+            end,
+            key,
+            sig,
+            est_h,
+            has_search_target,
+        });
+        i = end;
+    }
+    rows
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_chat_items(
     ui: &mut Ui,
     chat: &mut ChatSession,
     col_w: f32,
+    vp_min_y: f32,
+    vp_max_y: f32,
+    stick: bool,
     p: &style::Palette,
     thumbs: &std::collections::HashMap<std::path::PathBuf, (egui::TextureId, [usize; 2])>,
     refresh_usage_out: &mut Option<u64>,
@@ -5154,24 +5286,151 @@ fn render_chat_items(
     open_att_out: &mut Option<(std::path::PathBuf, bool)>,
     quota_action_out: &mut Option<QuotaCardAction>,
 ) {
+    const ROW_GAP: f32 = 16.0;
+    const OVERSCAN: f32 = 320.0;
     let dark = p.is_dark();
     let items_len = chat.items.len();
     let active_search_id = if chat.search_open {
-        let ids = chat.search_match_ids();
-        ids.get(chat.search_cursor.min(ids.len().saturating_sub(1))).copied()
+        let cursor = chat.search_cursor;
+        let ids = chat.cached_search_match_ids();
+        ids.get(cursor.min(ids.len().saturating_sub(1))).copied()
     } else {
         None
     };
-    let last_assistant_idx = chat
-        .items
-        .iter()
-        .rposition(|it| matches!(it, ChatItem::Assistant { done: true, .. }));
+    // Only show `Retry` on an assistant turn footer when it is actually the latest turn
+    // (no trailing error/quota note or later user prompt already renders its own `Retry`).
+    let last_assistant_idx = match chat.items.last() {
+        Some(ChatItem::Assistant { done: true, .. }) => Some(items_len - 1),
+        _ => None,
+    };
     let can_retry = !chat.turn_state.is_busy()
         && chat.items.iter().any(|it| matches!(it, ChatItem::User { .. }));
-    let mut i = 0;
 
-    while i < items_len {
-        match &chat.items[i] {
+    let width_key = col_w.round() as u32;
+    let rows = build_feed_rows(chat, col_w, width_key);
+    let rows_len = rows.len();
+    let mut y = 24.0_f32;
+    let mut skip_h = 0.0_f32;
+
+    for (row_idx, row) in rows.iter().enumerate() {
+        let gap_after = if row_idx + 1 < rows_len { ROW_GAP } else { 0.0 };
+        let visible = (y + row.est_h >= vp_min_y - OVERSCAN && y <= vp_max_y + OVERSCAN)
+            || row.has_search_target
+            || (row_idx + 1 == rows_len && (stick || !chat.scrolled_up))
+            || (cfg!(debug_assertions) && row_idx == 0);
+        y += row.est_h + gap_after;
+
+        if !visible {
+            skip_h += row.est_h + gap_after;
+            continue;
+        }
+        if skip_h > 0.0 {
+            ui.add_space(skip_h);
+            skip_h = 0.0;
+        }
+
+        let i = row.start;
+        let end = row.end;
+        let row_resp = ui.allocate_ui_with_layout(
+            vec2(col_w, 0.0),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                ui.set_width(col_w);
+                ui.set_max_width(col_w);
+                ui.spacing_mut().item_spacing.y = 8.0;
+                render_single_chat_row(
+                    ui,
+                    chat,
+                    i,
+                    end,
+                    items_len,
+                    col_w,
+                    dark,
+                    active_search_id,
+                    last_assistant_idx,
+                    can_retry,
+                    p,
+                    thumbs,
+                    refresh_usage_out,
+                    clicked_link_out,
+                    clicked_retry_out,
+                    open_att_out,
+                    quota_action_out,
+                );
+            },
+        );
+        let actual_h = row_resp.response.rect.height().max(1.0);
+        chat.row_heights.insert(row.key, (width_key, row.sig, actual_h));
+        if gap_after > 0.0 {
+            ui.add_space(gap_after);
+        }
+    }
+    if skip_h > 0.0 {
+        ui.add_space(skip_h);
+    }
+
+    // Subtle syncing indicator while loading conversation history
+    if chat.handoff_syncing {
+        ui.add_space(ROW_GAP);
+        let t = ui.input(|inp| inp.time);
+        let pulse = 0.5 + 0.5 * ((t * 4.2).sin() as f32 * 0.5 + 0.5);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 7.0;
+            let dr = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover()).0;
+            ui.painter().circle_filled(dr.center(), 3.0, style::soft(p.accent_text, pulse));
+            ui.label(
+                RichText::new("Loading conversation…")
+                    .font(style::medium(12.0))
+                    .color(p.text_muted),
+            );
+        });
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+    } else if chat.turn_state == TurnState::Running
+        && matches!(
+            chat.items.last(),
+            Some(ChatItem::User { .. } | ChatItem::ResolvedTrace { .. })
+        )
+    {
+        ui.add_space(ROW_GAP);
+        let live_ms = chat.turn_started_at.map(|t| t.elapsed().as_millis() as u64);
+        let t = ui.input(|inp| inp.time);
+        let pulse = 0.5 + 0.5 * ((t * 4.2).sin() as f32 * 0.5 + 0.5);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 7.0;
+            let dr = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover()).0;
+            ui.painter().circle_filled(dr.center(), 3.0, style::soft(p.accent_text, pulse));
+            let lbl = match live_ms {
+                Some(ms) => format!("Thinking · {}", format_duration_ms(ms)),
+                None => "Thinking…".to_string(),
+            };
+            ui.label(RichText::new(lbl).font(style::medium(12.0)).color(p.text_muted));
+        });
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_single_chat_row(
+    ui: &mut Ui,
+    chat: &mut ChatSession,
+    mut i: usize,
+    row_end: usize,
+    items_len: usize,
+    col_w: f32,
+    dark: bool,
+    active_search_id: Option<u64>,
+    last_assistant_idx: Option<usize>,
+    can_retry: bool,
+    p: &style::Palette,
+    thumbs: &std::collections::HashMap<std::path::PathBuf, (egui::TextureId, [usize; 2])>,
+    refresh_usage_out: &mut Option<u64>,
+    clicked_link_out: &mut Option<String>,
+    clicked_retry_out: &mut bool,
+    open_att_out: &mut Option<(std::path::PathBuf, bool)>,
+    quota_action_out: &mut Option<QuotaCardAction>,
+) {
+    let _ = row_end;
+    match &chat.items[i] {
             ChatItem::User { id, text, attachments } => {
                 let item_id = *id;
                 let is_search_hit = active_search_id == Some(item_id);
@@ -5359,7 +5618,7 @@ fn render_chat_items(
                                 ..Default::default()
                             },
                         );
-                        let galley = ui.painter().layout_job(job.clone());
+                        let galley = ui.painter().layout_job(job);
                         let bubble_w = (galley.size().x.ceil() + pad_x * 2.0 + 4.0).clamp(48.0, max_bubble_w);
                         let bubble_h = (galley.size().y.ceil() + pad_y * 2.0).max(36.0);
 
@@ -5379,7 +5638,7 @@ fn render_chat_items(
                         }
                         let text_r = bubble_r.shrink2(vec2(pad_x, pad_y));
                         ui.scope_builder(UiBuilder::new().max_rect(text_r), |ui| {
-                            ui.add(egui::Label::new(job).selectable(true));
+                            ui.add(egui::Label::new(std::sync::Arc::clone(&galley)).selectable(true));
                         });
                         if is_search_hit {
                             ui.painter().rect_stroke(
@@ -5395,7 +5654,6 @@ fn render_chat_items(
                         }
                     }
                 });
-                i += 1;
             }
             ChatItem::Thinking { id, .. } | ChatItem::ToolCall { id, .. } => {
                 // Group consecutive Thinking + ToolCall items into ONE rich, serene disclosure line.
@@ -5656,12 +5914,12 @@ fn render_chat_items(
                 }
 
                 if open {
-                    let group_items: Vec<ChatItem> = chat.items[start..i].to_vec();
+                    let mut toggle_tool: Option<String> = None;
                     let resp = egui::Frame::NONE
                         .inner_margin(Margin { left: 18, right: 0, top: 2, bottom: 2 })
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 6.0;
-                            for item in &group_items {
+                            for item in &chat.items[start..i] {
                                 match item {
                                     ChatItem::Thinking { text, duration_ms, .. } => {
                                         if let Some(ms) = duration_ms {
@@ -5784,11 +6042,7 @@ fn render_chat_items(
                                         let tg = ui.painter().layout_job(tj);
                                         ui.painter().galley(pos2(rr.left() + 22.0, rr.center().y - tg.size().y * 0.5), tg, p.text_muted);
                                         if r.clicked() && !opened_file_direct {
-                                            if tool_open {
-                                                chat.expanded_tools.remove(call_id);
-                                            } else {
-                                                chat.expanded_tools.insert(call_id.clone());
-                                            }
+                                            toggle_tool = Some(call_id.clone());
                                         }
                                         if tool_open && (diff.is_some() || !output.is_empty()) {
                                             render_tool_drawer(ui, call_id, diff.as_deref(), output, p, dark);
@@ -5798,6 +6052,11 @@ fn render_chat_items(
                                 }
                             }
                         });
+                    if let Some(cid) = toggle_tool
+                        && !chat.expanded_tools.remove(&cid)
+                    {
+                        chat.expanded_tools.insert(cid);
+                    }
                     let x = resp.response.rect.left() + 5.0;
                     ui.painter().vline(x, resp.response.rect.y_range(), Stroke::new(1.0, p.border));
                 }
@@ -5824,8 +6083,7 @@ fn render_chat_items(
                         _ => false,
                     });
                 if superseded_quota {
-                    i += 1;
-                    continue;
+                    return;
                 }
 
                 if let Some(notice) = quota_notice {
@@ -5852,8 +6110,7 @@ fn render_chat_items(
                         chat.search_scroll_item = None;
                         ui.scroll_to_rect(card_resp.rect, Some(Align::Center));
                     }
-                    i += 1;
-                    continue;
+                    return;
                 }
 
                 let resp = ui.push_id(("chat-assistant-item", item_id), |ui| {
@@ -5921,21 +6178,16 @@ fn render_chat_items(
                         };
                         ui.label(RichText::new(lbl).font(style::mono(10.5)).color(p.text_faint));
                     });
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
                 }
-                i += 1;
             }
             ChatItem::ResolvedTrace { ok, label, detail, .. } => {
-                let ok = *ok;
-                let label = label.clone();
-                let detail = detail.clone();
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(RichText::new("•").color(if ok { p.ok } else { p.err }));
-                    ui.label(RichText::new(&label).font(FontId::proportional(11.5)).color(p.text_faint));
-                    ui.label(RichText::new(truncate_line(&detail, 84)).font(style::mono(11.0)).color(p.text_muted));
+                    ui.label(RichText::new("•").color(if *ok { p.ok } else { p.err }));
+                    ui.label(RichText::new(label.as_str()).font(FontId::proportional(11.5)).color(p.text_faint));
+                    ui.label(RichText::new(truncate_line(detail, 84)).font(style::mono(11.0)).color(p.text_muted));
                 });
-                i += 1;
             }
             ChatItem::UsageCard {
                 id,
@@ -5948,31 +6200,21 @@ fn render_chat_items(
                 groups,
                 session_usage,
             } => {
-                let item_id = *id;
-                let agent = *agent;
-                let title = title.clone();
-                let subtitle = subtitle.clone();
-                let loading = *loading;
-                let error = error.clone();
-                let description = description.clone();
-                let groups = groups.clone();
-                let session_usage = session_usage.clone();
                 if render_usage_card(
                     ui,
-                    agent,
-                    &title,
-                    &subtitle,
-                    loading,
+                    *agent,
+                    title,
+                    subtitle,
+                    *loading,
                     error.as_deref(),
                     description.as_deref(),
-                    &groups,
+                    groups,
                     session_usage.as_ref(),
                     p,
                     dark,
                 ) {
-                    *refresh_usage_out = Some(item_id);
+                    *refresh_usage_out = Some(*id);
                 }
-                i += 1;
             }
             ChatItem::SystemNote { id, text, is_error } => {
                 let item_id = *id;
@@ -6003,8 +6245,7 @@ fn render_chat_items(
                         chat.search_scroll_item = None;
                         ui.scroll_to_rect(card_resp.rect, Some(Align::Center));
                     }
-                    i += 1;
-                    continue;
+                    return;
                 }
                 let dot_col = if is_error { p.err } else { p.text_faint };
                 let note_fill = if style::is_translucent() {
@@ -6071,47 +6312,9 @@ fn render_chat_items(
                     chat.search_scroll_item = None;
                     ui.scroll_to_rect(note_resp.response.rect, Some(Align::Center));
                 }
-                i += 1;
+                let _ = i;
             }
         }
-    }
-
-    // Subtle syncing indicator while loading conversation history
-    if chat.handoff_syncing {
-        let t = ui.input(|inp| inp.time);
-        let pulse = 0.5 + 0.5 * ((t * 4.2).sin() as f32 * 0.5 + 0.5);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 7.0;
-            let dr = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover()).0;
-            ui.painter().circle_filled(dr.center(), 3.0, style::soft(p.accent_text, pulse));
-            ui.label(
-                RichText::new("Loading conversation…")
-                    .font(style::medium(12.0))
-                    .color(p.text_muted),
-            );
-        });
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-    } else if chat.turn_state == TurnState::Running
-        && matches!(
-            chat.items.last(),
-            Some(ChatItem::User { .. } | ChatItem::ResolvedTrace { .. })
-        )
-    {
-        let live_ms = chat.turn_started_at.map(|t| t.elapsed().as_millis() as u64);
-        let t = ui.input(|inp| inp.time);
-        let pulse = 0.5 + 0.5 * ((t * 4.2).sin() as f32 * 0.5 + 0.5);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 7.0;
-            let dr = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover()).0;
-            ui.painter().circle_filled(dr.center(), 3.0, style::soft(p.accent_text, pulse));
-            let lbl = match live_ms {
-                Some(ms) => format!("Thinking · {}", format_duration_ms(ms)),
-                None => "Thinking…".to_string(),
-            };
-            ui.label(RichText::new(lbl).font(style::medium(12.0)).color(p.text_muted));
-        });
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-    }
 }
 
 /// Formats a Unix reset timestamp into a concise human countdown (`refreshes in 3h 27m`, `refreshes in 5d 10h`).
@@ -6562,7 +6765,7 @@ fn render_markdown_table(
             weights[c] = weights[c].max(cell.chars().count().clamp(6, 48) as f32);
         }
     }
-    let avail_w = ui.available_width().max(240.0);
+    let avail_w = ui.available_width().clamp(120.0, 2000.0);
     let min_col_w = 88.0_f32;
     let total_w = avail_w.max(col_count as f32 * min_col_w);
     let sum_w: f32 = weights.iter().sum::<f32>().max(1.0);
@@ -6936,25 +7139,35 @@ struct InlineLinkSpan {
     url: String,
 }
 
-/// Computes per-row bounding boxes for characters `start..end` inside a laid-out `Galley`.
-/// Uses `prefer_next_row: true` for each character's start and `prefer_next_row: false` for its end
-/// so spans starting right after a soft line wrap stay strictly on the wrapped row (never painting
-/// a phantom box at the end of the preceding row).
+/// Computes per-row bounding boxes for characters `start..end` inside a laid-out `Galley`
+/// in pure `O(rows)` time (walking `galley.rows` once instead of calling `pos_from_cursor`
+/// twice per character).
 fn inline_char_boxes(galley: &egui::Galley, start: usize, end: usize) -> Vec<Rect> {
     let mut out: Vec<Rect> = Vec::new();
-    for i in start..end {
-        let mut ca = egui::text::CCursor::new(i);
-        ca.prefer_next_row = true;
-        let a = galley.pos_from_cursor(ca);
-        let b = galley.pos_from_cursor(egui::text::CCursor::new(i + 1));
-        if (b.min.y - a.min.y).abs() >= 0.5 || b.min.x <= a.min.x {
-            continue;
+    if start >= end {
+        return out;
+    }
+    let mut row_char_start = 0usize;
+    for row in &galley.rows {
+        let count_excl = row.char_count_excluding_newline().0;
+        let count_incl = row.char_count_including_newline().0;
+        if row_char_start >= end {
+            break;
         }
-        let r = Rect::from_min_max(a.min, pos2(b.min.x, a.max.y));
-        match out.last_mut() {
-            Some(l) if (l.min.y - r.min.y).abs() < 0.5 => *l = l.union(r),
-            _ => out.push(r),
+        let row_vis_end = row_char_start + count_excl;
+        if row_vis_end > start {
+            let col_a = start.saturating_sub(row_char_start).min(count_excl);
+            let col_b = end.saturating_sub(row_char_start).min(count_excl);
+            if col_b > col_a {
+                let x0 = row.pos.x + row.x_offset(egui::text::CharIndex(col_a));
+                let x1 = row.pos.x + row.x_offset(egui::text::CharIndex(col_b));
+                if x1 > x0 {
+                    let rr = row.rect();
+                    out.push(Rect::from_min_max(pos2(x0, rr.min.y), pos2(x1, rr.max.y)));
+                }
+            }
         }
+        row_char_start += count_incl;
     }
     out
 }
@@ -6974,12 +7187,15 @@ fn render_inline_markdown_label(
     }
     let avail_w = ui.available_width().max(40.0);
     job.wrap.max_width = avail_w;
-    let galley = ui.painter().layout_job(job.clone());
+    job.halign = ui.layout().horizontal_placement();
+    let galley = ui.painter().layout_job(job);
     // Reserve a painter slot behind the selectable text label for rounded inline-code pills.
     let bg_slot = (!code_spans.is_empty()).then(|| ui.painter().add(egui::Shape::Noop));
-    let resp = ui.add(egui::Label::new(job).wrap().selectable(true));
+    let resp = ui.add(egui::Label::new(std::sync::Arc::clone(&galley)).selectable(true));
 
-    if let Some(slot) = bg_slot {
+    if let Some(slot) = bg_slot
+        && ui.is_rect_visible(resp.rect)
+    {
         let dark = p.is_dark();
         let pill_fill = if dark {
             Color32::from_rgba_unmultiplied(255, 255, 255, 16)
@@ -6989,6 +7205,7 @@ fn render_inline_markdown_label(
         let pill_stroke = Stroke::new(1.0, style::soft(p.border, if dark { 0.88 } else { 0.78 }));
         let mut shapes: Vec<egui::Shape> = Vec::with_capacity(code_spans.len() * 2);
         let origin = resp.rect.min.to_vec2();
+        let max_right = resp.rect.right() + 2.0;
         for &(cs, ce) in &code_spans {
             for raw_box in inline_char_boxes(&galley, cs, ce) {
                 let shifted = raw_box.translate(origin);
@@ -6997,7 +7214,7 @@ fn render_inline_markdown_label(
                 let bottom = (shifted.top() + size * 1.24).min(shifted.bottom() - 1.0).max(top + size);
                 let pill_r = Rect::from_min_max(
                     pos2((shifted.left() - 3.5).max(resp.rect.left() - 3.5), top),
-                    pos2(shifted.right() + 3.5, bottom),
+                    pos2((shifted.right() + 3.5).min(max_right), bottom),
                 );
                 shapes.push(egui::Shape::rect_filled(pill_r, CornerRadius::same(5), pill_fill));
                 shapes.push(egui::Shape::rect_stroke(
@@ -7034,31 +7251,73 @@ fn render_inline_markdown_label(
     }
 }
 
-/// Finds a valid single-asterisk `*italic*` span (not `**`, not bounded by whitespace).
-fn find_inline_italic(s: &str) -> Option<(usize, usize)> {
+/// Single-pass `O(L)` inline Markdown token scanner returning `(start, kind, aux1, aux2)`:
+/// - `kind == 0`: backtick `` ` ``
+/// - `kind == 1`: bold `**`
+/// - `kind == 2`: link `[label](url)` with `aux1 = close_bracket`, `aux2 = close_paren`
+/// - `kind == 3`: strikethrough `~~`
+/// - `kind == 4`: italic `*...*` with `aux1 = close_star`
+fn next_inline_token(s: &str) -> Option<(usize, u8, usize, usize)> {
     let bytes = s.as_bytes();
+    let len = bytes.len();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'*' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                i += 2;
-                continue;
-            }
-            if i + 1 < bytes.len() && !bytes[i + 1].is_ascii_whitespace() {
-                let mut j = i + 1;
-                while j < bytes.len() {
-                    if bytes[j] == b'\n' {
-                        break;
-                    }
-                    if bytes[j] == b'*' && (j + 1 >= bytes.len() || bytes[j + 1] != b'*') {
-                        if j > i + 1 && !bytes[j - 1].is_ascii_whitespace() {
-                            return Some((i, j));
+    while i < len {
+        match bytes[i] {
+            b'`' => return Some((i, 0, 0, 0)),
+            b'*' => {
+                if i + 1 < len && bytes[i + 1] == b'*' {
+                    return Some((i, 1, 0, 0));
+                }
+                if i + 1 < len && !bytes[i + 1].is_ascii_whitespace() {
+                    let mut j = i + 1;
+                    while j < len {
+                        if bytes[j] == b'\n' {
+                            break;
                         }
-                        break;
+                        if bytes[j] == b'*' && (j + 1 >= len || bytes[j + 1] != b'*') {
+                            if j > i + 1 && !bytes[j - 1].is_ascii_whitespace() {
+                                return Some((i, 4, j, 0));
+                            }
+                            break;
+                        }
+                        j += 1;
                     }
-                    j += 1;
                 }
             }
+            b'~' => {
+                if i + 1 < len && bytes[i + 1] == b'~' {
+                    return Some((i, 3, 0, 0));
+                }
+            }
+            b'[' => {
+                let mut j = i + 1;
+                while j < len {
+                    match bytes[j] {
+                        b'\n' | b'[' => break,
+                        b']' => {
+                            if j > i + 1 && j + 1 < len && bytes[j + 1] == b'(' {
+                                let url_start = j + 2;
+                                let mut k = url_start;
+                                while k < len {
+                                    match bytes[k] {
+                                        b'\n' => break,
+                                        b')' => {
+                                            if k > url_start {
+                                                return Some((i, 2, j, k));
+                                            }
+                                            break;
+                                        }
+                                        _ => k += 1,
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        _ => j += 1,
+                    }
+                }
+            }
+            _ => {}
         }
         i += 1;
     }
@@ -7134,24 +7393,8 @@ fn layout_inline_markdown(
 
     let mut rest = text;
     while !rest.is_empty() {
-        let next_bt = rest.find('`');
-        let next_bold = rest.find("**");
-        let next_strike = rest.find("~~");
-        let next_link = find_markdown_link(rest);
-        let next_italic = find_inline_italic(rest);
-        let earliest = [
-            next_bt.map(|i| (i, 0u8)),
-            next_bold.map(|i| (i, 1u8)),
-            next_link.map(|(i, _, _)| (i, 2u8)),
-            next_strike.map(|i| (i, 3u8)),
-            next_italic.map(|(i, _)| (i, 4u8)),
-        ]
-        .into_iter()
-        .flatten()
-        .min_by_key(|(i, _)| *i);
-
-        match earliest {
-            Some((b, 0)) => {
+        match next_inline_token(rest) {
+            Some((b, 0, _, _)) => {
                 if b > 0 {
                     push_seg(&mut job, &mut char_cursor, &mut pending_space, &rest[..b], 0.0, base_fmt.clone());
                 }
@@ -7178,7 +7421,7 @@ fn layout_inline_markdown(
                     rest = after;
                 }
             }
-            Some((s, 1)) => {
+            Some((s, 1, _, _)) => {
                 if s > 0 {
                     push_seg(&mut job, &mut char_cursor, &mut pending_space, &rest[..s], 0.0, base_fmt.clone());
                 }
@@ -7224,8 +7467,7 @@ fn layout_inline_markdown(
                     rest = after;
                 }
             }
-            Some((l, 2)) => {
-                let (_, label_end, close_paren) = next_link.unwrap();
+            Some((l, 2, label_end, close_paren)) => {
                 if l > 0 {
                     push_seg(&mut job, &mut char_cursor, &mut pending_space, &rest[..l], 0.0, base_fmt.clone());
                 }
@@ -7260,7 +7502,7 @@ fn layout_inline_markdown(
                 });
                 rest = &rest[close_paren + 1..];
             }
-            Some((s, 3)) => {
+            Some((s, 3, _, _)) => {
                 if s > 0 {
                     push_seg(&mut job, &mut char_cursor, &mut pending_space, &rest[..s], 0.0, base_fmt.clone());
                 }
@@ -7273,8 +7515,7 @@ fn layout_inline_markdown(
                     rest = after;
                 }
             }
-            Some((s, 4)) => {
-                let (_, end) = next_italic.unwrap();
+            Some((s, 4, end, _)) => {
                 if s > 0 {
                     push_seg(&mut job, &mut char_cursor, &mut pending_space, &rest[..s], 0.0, base_fmt.clone());
                 }
@@ -7288,30 +7529,6 @@ fn layout_inline_markdown(
         }
     }
     (job, links, code_spans)
-}
-
-/// Finds the first `[label](url)` Markdown link in `s`, returning `(open_bracket, close_bracket, close_paren)`.
-/// Anchors on `](` and searches backward for `[` so preceding `[idx]` tokens never corrupt links.
-fn find_markdown_link(s: &str) -> Option<(usize, usize, usize)> {
-    let mut offset = 0;
-    while let Some(cb_rel) = s[offset..].find("](") {
-        let close_b = offset + cb_rel;
-        if let Some(open) = s[..close_b].rfind('[') {
-            let label = &s[open + 1..close_b];
-            if !label.is_empty() && !label.contains('\n') && !label.contains(']') {
-                let url_start = close_b + 2;
-                if let Some(cp_rel) = s[url_start..].find(')') {
-                    let close_p = url_start + cp_rel;
-                    let url = &s[url_start..close_p];
-                    if !url.is_empty() && !url.contains('\n') {
-                        return Some((open, close_b, close_p));
-                    }
-                }
-            }
-        }
-        offset = close_b + 2;
-    }
-    None
 }
 
 fn fnv1a_64(s: &str) -> u64 {
@@ -7752,18 +7969,38 @@ fn render_turn_footer(
 
     let mut copied_click = false;
     let mut retry_click = false;
-    let _row = ui.horizontal(|ui| {
+    let row_w = ui.available_width().max(120.0);
+    let _row = ui.allocate_ui_with_layout(vec2(row_w, 20.0), Layout::left_to_right(Align::Center), |ui| {
+        ui.set_width(row_w);
+        ui.set_max_width(row_w);
         ui.spacing_mut().item_spacing.x = 6.0;
-        let row_avail_w = ui.available_width();
-        let right_actions_w = if show_retry { 122.0 } else { 62.0 };
-        let extras_w = effort_lbl.map_or(0.0, |e| 16.0 + e.len() as f32 * 6.2)
-            + dur_str.as_ref().map_or(0.0, |d| 28.0 + d.len() as f32 * 6.5)
-            + tok_str.as_ref().map_or(0.0, |t| 16.0 + t.len() as f32 * 6.5)
-            + cost_str.as_ref().map_or(0.0, |c| 16.0 + c.len() as f32 * 6.5);
+        let right_actions_w = if show_retry { 118.0 } else { 62.0 };
+        let mut left_budget = (row_w - right_actions_w - 14.0).max(40.0);
+        let cost_w = cost_str.as_ref().map_or(0.0, |c| 16.0 + c.len() as f32 * 6.5);
+        let tok_w = tok_str.as_ref().map_or(0.0, |t| 16.0 + t.len() as f32 * 6.5);
+        let dur_w = dur_str.as_ref().map_or(0.0, |d| 28.0 + d.len() as f32 * 6.5);
+        let eff_w = effort_lbl.map_or(0.0, |e| 16.0 + e.len() as f32 * 6.2);
+        let min_model_w = 56.0_f32;
+        let show_eff = effort_lbl.is_some() && left_budget >= min_model_w + eff_w + 18.0;
+        if show_eff {
+            left_budget -= eff_w;
+        }
+        let show_dur = dur_str.is_some() && left_budget >= min_model_w + dur_w + 18.0;
+        if show_dur {
+            left_budget -= dur_w;
+        }
+        let show_tok = tok_str.is_some() && left_budget >= min_model_w + tok_w + 18.0;
+        if show_tok {
+            left_budget -= tok_w;
+        }
+        let show_cost = cost_str.is_some() && left_budget >= min_model_w + cost_w + 18.0;
+        if show_cost {
+            left_budget -= cost_w;
+        }
         let short_model = model_lbl.strip_prefix("OpenCode/").unwrap_or(model_lbl);
-        let max_model_w = (row_avail_w - right_actions_w - extras_w - 28.0).clamp(48.0, 260.0);
+        let max_model_w = (left_budget - 18.0).clamp(36.0, 260.0);
 
-        // Left metadata cluster with detailed SDK breakdown tooltip on hover
+        // Left metadata cluster with lazy detailed SDK breakdown tooltip on hover
         let meta_resp = ui
             .horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
@@ -7784,11 +8021,11 @@ fn render_turn_footer(
                 );
                 ml_job.wrap = egui::text::TextWrapping::truncate_at_width(max_model_w);
                 ui.label(ml_job);
-                if let Some(eff) = effort_lbl {
+                if show_eff && let Some(eff) = effort_lbl {
                     ui.label(RichText::new("·").font(FontId::proportional(11.0)).color(p.text_ghost));
                     ui.label(RichText::new(eff).font(FontId::proportional(11.0)).color(p.text_faint));
                 }
-                if let Some(dur) = &dur_str {
+                if show_dur && let Some(dur) = &dur_str {
                     ui.label(RichText::new("·").font(FontId::proportional(11.0)).color(p.text_ghost));
                     ui.label(
                         RichText::new(icons::CLOCK)
@@ -7797,51 +8034,54 @@ fn render_turn_footer(
                     );
                     ui.label(RichText::new(dur).font(style::mono(10.5)).color(p.text_faint));
                 }
-                if let Some(tok) = &tok_str {
+                if show_tok && let Some(tok) = &tok_str {
                     ui.label(RichText::new("·").font(FontId::proportional(11.0)).color(p.text_ghost));
                     ui.label(RichText::new(tok).font(style::mono(10.5)).color(p.text_faint));
                 }
-                if let Some(cost) = &cost_str {
+                if show_cost && let Some(cost) = &cost_str {
                     ui.label(RichText::new("·").font(FontId::proportional(11.0)).color(p.text_ghost));
                     ui.label(RichText::new(cost).font(style::mono(10.5)).color(p.text_faint));
                 }
             })
             .response;
 
-        let mut tip = vec![format!(
-            "{} · {model_lbl}{}",
-            agent.label(),
-            effort_lbl.map(|e| format!(" ({e})")).unwrap_or_default()
-        )];
-        if let Some(dur) = &dur_str {
-            tip.push(format!("Duration: {dur}"));
+        if meta_resp.hovered() {
+            meta_resp.on_hover_ui(|ui| {
+                ui.label(format!(
+                    "{} · {model_lbl}{}",
+                    agent.label(),
+                    effort_lbl.map(|e| format!(" ({e})")).unwrap_or_default()
+                ));
+                if let Some(dur) = &dur_str {
+                    ui.label(format!("Duration: {dur}"));
+                }
+                if let Some(m) = metrics
+                    && m.has_tokens()
+                {
+                    ui.label(format!("Total tokens: {}", format_tokens(m.total_tokens)));
+                    let mut bd = Vec::new();
+                    if m.input_tokens > 0 {
+                        bd.push(format!("Input {}", format_tokens(m.input_tokens)));
+                    }
+                    if m.cached_tokens > 0 {
+                        bd.push(format!("Cached {}", format_tokens(m.cached_tokens)));
+                    }
+                    if m.output_tokens > 0 {
+                        bd.push(format!("Output {}", format_tokens(m.output_tokens)));
+                    }
+                    if m.thought_tokens > 0 {
+                        bd.push(format!("Thinking {}", format_tokens(m.thought_tokens)));
+                    }
+                    if !bd.is_empty() {
+                        ui.label(bd.join(" · "));
+                    }
+                }
+                if let Some(cost) = &cost_str {
+                    ui.label(format!("Cost: {cost}"));
+                }
+                ui.label(format!("Telemetry: {} ({protocol})", agent.label()));
+            });
         }
-        if let Some(m) = metrics
-            && m.has_tokens()
-        {
-            tip.push(format!("Total tokens: {}", format_tokens(m.total_tokens)));
-            let mut bd = Vec::new();
-            if m.input_tokens > 0 {
-                bd.push(format!("Input {}", format_tokens(m.input_tokens)));
-            }
-            if m.cached_tokens > 0 {
-                bd.push(format!("Cached {}", format_tokens(m.cached_tokens)));
-            }
-            if m.output_tokens > 0 {
-                bd.push(format!("Output {}", format_tokens(m.output_tokens)));
-            }
-            if m.thought_tokens > 0 {
-                bd.push(format!("Thinking {}", format_tokens(m.thought_tokens)));
-            }
-            if !bd.is_empty() {
-                tip.push(bd.join(" · "));
-            }
-        }
-        if let Some(cost) = &cost_str {
-            tip.push(format!("Cost: {cost}"));
-        }
-        tip.push(format!("Telemetry: {} ({protocol})", agent.label()));
-        let _ = meta_resp.on_hover_text(tip.join("\n"));
 
         // Right: subtle Copy button (+ Retry on latest finished turn)
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -7854,13 +8094,14 @@ fn render_turn_footer(
             let g_lbl = ui.painter().layout_no_wrap(lbl.to_string(), FontId::proportional(10.5), fg);
             let bw = 6.0 + 11.0 + 4.0 + g_lbl.size().x + 6.0;
             let (br, r) = ui.allocate_exact_size(vec2(bw, 20.0), Sense::click());
-            if r.hovered() {
+            let hovered = r.hovered();
+            if hovered {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 ui.painter().rect_filled(br, CornerRadius::same(5), p.hover);
             }
             let draw_fg = if just_copied {
                 p.ok
-            } else if r.hovered() {
+            } else if hovered {
                 p.text
             } else {
                 p.text_faint
@@ -7872,7 +8113,11 @@ fn render_turn_footer(
                 style::icon_font(11.0),
                 draw_fg,
             );
-            let g_draw = ui.painter().layout_no_wrap(lbl.to_string(), FontId::proportional(10.5), draw_fg);
+            let g_draw = if draw_fg == fg {
+                g_lbl
+            } else {
+                ui.painter().layout_no_wrap(lbl.to_string(), FontId::proportional(10.5), draw_fg)
+            };
             ui.painter().galley(
                 pos2(br.left() + 6.0 + 11.0 + 4.0, br.center().y - g_draw.size().y * 0.5),
                 g_draw,
@@ -7888,11 +8133,12 @@ fn render_turn_footer(
                 let (rbr, rr) = ui.allocate_exact_size(vec2(rbw, 20.0), Sense::click());
                 #[cfg(debug_assertions)]
                 crate::devtest::record("chat-btn-retry", rbr);
-                if rr.hovered() {
+                let r_hov = rr.hovered();
+                if r_hov {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     ui.painter().rect_filled(rbr, CornerRadius::same(5), p.hover);
                 }
-                let r_fg = if rr.hovered() { p.text } else { p.text_faint };
+                let r_fg = if r_hov { p.text } else { p.text_faint };
                 ui.painter().text(
                     pos2(rbr.left() + 6.0 + 5.5, rbr.center().y),
                     Align2::CENTER_CENTER,
@@ -7900,7 +8146,11 @@ fn render_turn_footer(
                     style::icon_font(11.0),
                     r_fg,
                 );
-                let rg_draw = ui.painter().layout_no_wrap("Retry".to_string(), FontId::proportional(10.5), r_fg);
+                let rg_draw = if r_hov {
+                    ui.painter().layout_no_wrap("Retry".to_string(), FontId::proportional(10.5), r_fg)
+                } else {
+                    rg_lbl
+                };
                 ui.painter().galley(
                     pos2(rbr.left() + 6.0 + 11.0 + 4.0, rbr.center().y - rg_draw.size().y * 0.5),
                     rg_draw,
@@ -8204,9 +8454,10 @@ mod markdown_tests {
     fn parses_numbered_list_and_inline_italic_safely() {
         assert_eq!(split_numbered_list_item("12. Check tests"), Some(("12", "Check tests")));
         assert_eq!(split_numbered_list_item("abc. not numbered"), None);
-        assert_eq!(find_inline_italic("a *hello* b"), Some((2, 8)));
-        assert_eq!(find_inline_italic("**bold** not italic"), None);
-        assert_eq!(find_inline_italic("2 * 3 * 4"), None);
+        assert_eq!(next_inline_token("a *hello* b"), Some((2, 4, 8, 0)));
+        assert_eq!(next_inline_token("**bold** not italic"), Some((0, 1, 0, 0)));
+        assert_eq!(next_inline_token("2 * 3 * 4"), None);
+        assert_eq!(next_inline_token("see [foo](https://a.test) end"), Some((4, 2, 8, 24)));
     }
 
     #[test]

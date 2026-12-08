@@ -2543,20 +2543,30 @@ impl App {
     }
 
     /// Canonical ID of the Antigravity profile currently holding `agy`'s live OS keyring login.
+    /// Scans `settings.profiles` directly without cloning/sorting the full profile list per frame.
     pub fn active_agy_profile_id(&self) -> Option<String> {
-        let profiles = self.effective_profiles();
+        let configured = &self.settings.profiles;
+        let has_any_supported = configured
+            .iter()
+            .any(|p| matches!(p.agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity));
+        if !has_any_supported {
+            return Some("agy1".to_string());
+        }
         if let Some(active) = self.settings.agy_active_account.as_deref()
-            && profiles
+            && configured
                 .iter()
                 .any(|p| p.agent == AgentKind::Antigravity && p.id == active)
         {
             return Some(active.to_string());
         }
-        profiles
-            .iter()
-            .find(|p| p.agent == AgentKind::Antigravity && p.enabled)
-            .or_else(|| profiles.iter().find(|p| p.agent == AgentKind::Antigravity))
-            .map(|p| p.id.clone())
+        let pick = |only_enabled: bool| -> Option<&str> {
+            configured
+                .iter()
+                .filter(|p| p.agent == AgentKind::Antigravity && (!only_enabled || p.enabled))
+                .min_by(|a, b| a.fallback_order.cmp(&b.fallback_order).then_with(|| a.id.cmp(&b.id)))
+                .map(|p| p.id.as_str())
+        };
+        pick(true).or_else(|| pick(false)).map(str::to_string)
     }
 
     /// True if `id` is the Antigravity profile currently active in `agy`'s live OS keyring.

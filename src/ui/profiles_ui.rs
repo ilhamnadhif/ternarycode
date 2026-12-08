@@ -1,6 +1,5 @@
 //! Agent accounts (profiles): Settings → Accounts (their usage, the failover policy, the
-//! accounts in failover order, the account editor), plus the account switcher in agent panes'
-//! headers and the rate-limit banner inside a paused pane.
+//! accounts in failover order, and the account editor).
 
 use std::time::{Duration, Instant};
 
@@ -8,7 +7,6 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Rect, RichText, 
 use tc_core::agent::AgentKind;
 use tc_core::model::{AgentProfile, FailoverMode};
 use tc_core::status::Status;
-use tc_core::PaneId;
 
 use super::settings::{any_hit, card, galley, gap, group_head, hit, mono_field, raised, section, text};
 use super::{agent_logo, icons, kit, status, style};
@@ -17,26 +15,6 @@ use crate::ade::ProfileDraft;
 use crate::app::App;
 use crate::i18n::{t, tf};
 use crate::profiles::{self, AuthStatus, ConnectionTest, LogLevel, ProfileState};
-
-pub fn profile_state_color(state: ProfileState, p: &style::Palette) -> Color32 {
-    match state {
-        ProfileState::Running => p.info,
-        ProfileState::Idle => p.ok,
-        ProfileState::RateLimited => p.rate_limited,
-        ProfileState::Cooldown => p.cooldown,
-        ProfileState::Error => p.err,
-    }
-}
-
-pub fn profile_state_label(state: ProfileState) -> &'static str {
-    match state {
-        ProfileState::Running => t("Running"),
-        ProfileState::Idle => t("Idle"),
-        ProfileState::RateLimited => t("Rate-Limited"),
-        ProfileState::Cooldown => t("Cooldown"),
-        ProfileState::Error => t("Error"),
-    }
-}
 
 /// An agent's avatar (16, 20 or 28 square): its logo on the active fill, or `letters` (a
 /// terminal when there are none).
@@ -268,42 +246,6 @@ pub(super) fn profile_meters(prof: &AgentProfile, rt: &profiles::ProfileRuntime,
         });
     }
     out
-}
-
-fn compact_window_summary(
-    prof: &AgentProfile,
-    rt: Option<&profiles::ProfileRuntime>,
-    now_unix: i64,
-    now: Instant,
-) -> String {
-    let Some(rt) = rt else {
-        return t("Idle").into();
-    };
-    if let Some(secs) = rt.reset_remaining_secs(now) {
-        return profiles::format_countdown(secs);
-    }
-    let mut parts = Vec::new();
-    let l5 = rt.window_5h_label();
-    if let Some(p5) = rt.quota_5h_used_pct(prof) {
-        parts.push(format!("{l5} {p5:.0}%"));
-    } else if rt.usage.window_5h.tokens.total() > 0 {
-        parts.push(format!("{l5} {}", profiles::format_tokens(rt.usage.window_5h.tokens.total())));
-    }
-    let lw = if rt.window_weekly_label() == "Weekly" { "Wk".to_string() } else { rt.window_weekly_label() };
-    if let Some(pw) = rt.quota_weekly_used_pct(prof) {
-        parts.push(format!("{lw} {pw:.0}%"));
-    } else if rt.usage.window_weekly.tokens.total() > 0 && parts.is_empty() {
-        parts.push(format!("{lw} {}", profiles::format_tokens(rt.usage.window_weekly.tokens.total())));
-    }
-    if parts.is_empty() {
-        if let Some(secs) = rt.window_5h_reset_secs(now_unix, now) {
-            profiles::format_countdown(secs)
-        } else {
-            profile_state_label(rt.state).into()
-        }
-    } else {
-        parts.join(" · ")
-    }
 }
 
 /// What the ⋯ menu of an account asked for.
@@ -653,19 +595,10 @@ impl App {
                         }
                     }
                     // The ⋯ menu.
+                    let has_inline_signin = !is_inactive_saved_agy && auth == AuthStatus::NotSignedIn;
                     egui::Popup::menu(&more_resp).align(egui::RectAlign::BOTTOM_END).width(240.0).show(|ui| {
                         kit::menu_body(ui);
                         ui.set_min_width(220.0);
-                        if is_inactive_saved_agy
-                            && ui
-                                .add_enabled_ui(!agy_busy, |ui| {
-                                    kit::menu_item(ui, Some(icons::USER_SWITCH), t("Switch to this account"), None, false)
-                                })
-                                .inner
-                                .clicked()
-                        {
-                            row_action = Some((prof.id.clone(), RowAction::AgySwitch));
-                        }
                         if is_active_agy
                             && ui
                                 .add_enabled_ui(!agy_busy, |ui| {
@@ -692,15 +625,17 @@ impl App {
                         {
                             row_action = Some((prof.id.clone(), RowAction::Test));
                         }
-                        let sign = if auth == AuthStatus::SignedIn { t("Sign in again") } else { t("Sign in") };
-                        if ui
-                            .add_enabled_ui(!(is_agy && agy_busy), |ui| {
-                                kit::menu_item(ui, Some(icons::KEY), sign, None, false)
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            row_action = Some((prof.id.clone(), RowAction::SignIn));
+                        if !has_inline_signin {
+                            let sign = if auth == AuthStatus::SignedIn { t("Sign in again") } else { t("Sign in") };
+                            if ui
+                                .add_enabled_ui(!(is_agy && agy_busy), |ui| {
+                                    kit::menu_item(ui, Some(icons::KEY), sign, None, false)
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                row_action = Some((prof.id.clone(), RowAction::SignIn));
+                            }
                         }
                         if kit::menu_item(ui, Some(icons::PENCIL_SIMPLE), t("Edit…"), None, false).clicked() {
                             row_action = Some((prof.id.clone(), RowAction::Edit));
@@ -1295,299 +1230,4 @@ fn key_field(ui: &mut Ui, id: egui::Id, key: &mut String, reveal: bool, width: f
             .vertical_align(egui::Align::Center)
             .hint_text(RichText::new("sk-…").color(p.text_faint)),
     )
-}
-
-impl App {
-    /// Compact interactive Active Profile Switcher pill rendered inside a pane's header bar
-    /// (right-to-left layout).
-    pub fn pane_profile_switcher(&mut self, ui: &mut Ui, pane_id: PaneId) {
-        let p = style::pal(ui);
-        let now = Instant::now();
-        let now_unix = profiles::now_unix_secs();
-        let profiles = self.effective_profiles();
-        let Some((active_id, agent)) = self.panes.get(&pane_id).and_then(|pane| {
-            let agent = pane.tracker.agent.or(pane.last_agent)?;
-            if !profiles::supports_profile(agent) {
-                return None;
-            }
-            let id = self.resolved_pane_profile_id(pane, agent, &profiles);
-            Some((id, Some(agent)))
-        }) else {
-            return;
-        };
-        let chip_label = active_id.as_deref().unwrap_or("default");
-        let rt = active_id.as_deref().and_then(|id| self.profiles_rt.get(id));
-        let prof_cfg = active_id.as_deref().and_then(|id| profiles.iter().find(|x| x.id == id));
-        let mut badge_tint: Option<Color32> = None;
-        let dot = if let Some((r, c)) = rt.zip(prof_cfg) {
-            let eff = r.effective_state(now);
-            if eff == ProfileState::RateLimited || r.is_quota_exhausted(c, now_unix) {
-                badge_tint = Some(p.rate_limited);
-                p.rate_limited
-            } else if self.effective_profile_auth(c, r) == AuthStatus::NotSignedIn {
-                badge_tint = Some(p.warn);
-                p.warn
-            } else if let Some(used) = r.quota_5h_used_pct(c) {
-                if used >= 90.0 {
-                    badge_tint = Some(p.rate_limited);
-                    p.rate_limited
-                } else if used >= 70.0 {
-                    badge_tint = Some(p.warn);
-                    p.warn
-                } else {
-                    profile_state_color(eff, &p)
-                }
-            } else {
-                profile_state_color(eff, &p)
-            }
-        } else {
-            p.idle
-        };
-        // Keep the pane chip sleek (`● agy1 ▾`) since full live usage rings live in the global
-        // top bar directly above; only surface urgent attention badges inline here.
-        let detail = rt.zip(prof_cfg).and_then(|(r, c)| {
-            if self.effective_profile_auth(c, r) == AuthStatus::NotSignedIn {
-                Some(t("Not signed in").to_string())
-            } else {
-                r.reset_remaining_secs(now).map(profiles::format_countdown)
-            }
-        });
-        let resp = kit::profile_chip(ui, chip_label, detail.as_deref(), dot, badge_tint, false);
-        let tip = if let Some((r, c)) = rt.zip(prof_cfg) {
-            let mut parts = vec![chip_label.to_string()];
-            if let Some(ident) = self.profile_display_identity(c, r) {
-                parts.push(ident);
-            }
-            let sum = compact_window_summary(c, Some(r), now_unix, now);
-            if !sum.is_empty() {
-                parts.push(sum);
-            }
-            parts.join(" · ")
-        } else {
-            chip_label.to_string()
-        };
-        let resp = resp.on_hover_text(tip);
-        #[cfg(debug_assertions)]
-        crate::devtest::record(format!("pane-profile:{pane_id}"), resp.rect);
-
-        let agy_busy = self.agy_vault_busy;
-        let agy_open_chats = self.open_agy_chat_count();
-        let agy_count = profiles.iter().filter(|pr| pr.agent == AgentKind::Antigravity).count();
-
-        egui::Popup::menu(&resp).align(egui::RectAlign::BOTTOM_END).show(|ui| {
-            kit::menu_body(ui);
-            ui.set_min_width(340.0);
-            const BASE_ORDER: [AgentKind; 4] = [
-                AgentKind::Claude,
-                AgentKind::Antigravity,
-                AgentKind::Codex,
-                AgentKind::OpenCode,
-            ];
-            let mut group_order: Vec<AgentKind> = Vec::with_capacity(4);
-            if let Some(a) = agent {
-                group_order.push(a);
-            }
-            for a in BASE_ORDER {
-                if !group_order.contains(&a) {
-                    group_order.push(a);
-                }
-            }
-            let mut first_group = true;
-            for group_agent in group_order {
-                let mut group_items: Vec<&AgentProfile> = profiles
-                    .iter()
-                    .filter(|p| {
-                        p.enabled
-                            && p.agent == group_agent
-                            && (p.agent != AgentKind::Antigravity
-                                || agent == Some(AgentKind::Antigravity)
-                                || self.is_agy_profile_active(&p.id))
-                    })
-                    .collect();
-                if group_items.is_empty() {
-                    continue;
-                }
-                if group_agent == AgentKind::Antigravity {
-                    group_items.sort_by_key(|p| {
-                        (!self.is_agy_profile_active(&p.id), p.fallback_order, p.id.as_str())
-                    });
-                } else {
-                    group_items.sort_by_key(|p| (p.fallback_order, p.id.as_str()));
-                }
-                if !first_group {
-                    kit::menu_sep(ui);
-                }
-                first_group = false;
-                kit::menu_header(ui, group_agent.label());
-                for prof in group_items {
-                    let prt = self.profiles_rt.get(&prof.id);
-                    let state = prt.map(|r| r.state).unwrap_or(ProfileState::Idle);
-                    let auth = prt
-                        .map(|r| self.effective_profile_auth(prof, r))
-                        .unwrap_or_else(|| self.effective_profile_auth(prof, &Default::default()));
-                    let is_agy = prof.agent == AgentKind::Antigravity;
-                    let is_inactive_agy = is_agy && !self.is_agy_profile_active(&prof.id);
-                    let is_cur = active_id.as_deref() == Some(prof.id.as_str());
-                    let right = if auth == AuthStatus::NotSignedIn {
-                        t("Not signed in").to_string()
-                    } else if is_inactive_agy {
-                        t("Switch").to_string()
-                    } else {
-                        compact_window_summary(prof, prt, now_unix, now)
-                    };
-                    let mut row_label = prof.id.clone();
-                    let default_rt = profiles::ProfileRuntime::default();
-                    let rt_ref = prt.unwrap_or(&default_rt);
-                    if let Some(ident) = self.profile_display_identity(prof, rt_ref) {
-                        row_label.push_str(&format!(" · {ident}"));
-                    }
-                    let warn_row = state == ProfileState::RateLimited || auth == AuthStatus::NotSignedIn;
-                    let row_icon = if is_cur {
-                        Some(icons::CHECK)
-                    } else if is_inactive_agy && auth != AuthStatus::NotSignedIn {
-                        Some(icons::USER_SWITCH)
-                    } else {
-                        None
-                    };
-                    let item_r = ui
-                        .add_enabled_ui(!(is_agy && agy_busy), |ui| {
-                            kit::menu_item(ui, row_icon, &row_label, Some(&right), warn_row)
-                        })
-                        .inner;
-                    #[cfg(debug_assertions)]
-                    crate::devtest::record(format!("pane-prof-opt:{}", prof.id), item_r.rect);
-                    if item_r.clicked() {
-                        if is_cur {
-                            ui.close();
-                        } else if auth == AuthStatus::NotSignedIn {
-                            self.actions.push(Action::LoginProfile(prof.id.clone()));
-                            ui.close();
-                        } else if is_inactive_agy {
-                            self.actions.push(Action::AgySwitchAccount(prof.id.clone()));
-                            ui.close();
-                        } else {
-                            self.actions.push(Action::SetPaneProfile(pane_id, prof.id.clone()));
-                            ui.close();
-                        }
-                    }
-                }
-            }
-            if agent == Some(AgentKind::Antigravity) && agy_count > 1 && agy_open_chats > 0 {
-                kit::menu_sep(ui);
-                if kit::menu_item(ui, Some(icons::ARROWS_CLOCKWISE), t("Reconnect open Antigravity chats"), None, false).clicked() {
-                    self.actions.push(Action::AgyRestartChats);
-                    ui.close();
-                }
-            }
-            kit::menu_sep(ui);
-            let mode_text = match self.settings.failover.mode {
-                FailoverMode::Auto => t("Failover: Auto-Resume"),
-                FailoverMode::Manual => t("Failover: Manual Resume"),
-            };
-            if kit::menu_item(ui, Some(icons::LIGHTNING), mode_text, None, false).clicked() {
-                self.settings.failover.mode = match self.settings.failover.mode {
-                    FailoverMode::Auto => FailoverMode::Manual,
-                    FailoverMode::Manual => FailoverMode::Auto,
-                };
-                self.settings_changed();
-                self.push_companion_now();
-                ui.close();
-            }
-            if kit::menu_item(ui, Some(icons::USER_PLUS), t("Add / Manage Accounts…"), None, false).clicked() {
-                self.actions.push(Action::OpenProfiles);
-                ui.close();
-            }
-        });
-    }
-
-    /// Inline Rate-Limit Failover & Recovery Banner rendered directly inside a paused pane.
-    pub fn rate_limit_banner(&mut self, ui: &mut Ui, pane_id: PaneId, rect: Rect) {
-        let p = style::pal(ui);
-        let now = Instant::now();
-        let Some(banner) = self.panes.get(&pane_id).and_then(|x| x.rate_limit.clone()) else {
-            return;
-        };
-        let painter = ui.painter_at(rect.expand(1.0));
-        let accent = if banner.auto_switched_to.is_some() { p.ok } else { p.rate_limited };
-        #[cfg(debug_assertions)]
-        crate::devtest::record(format!("rate-limit-banner:{pane_id}"), rect);
-        painter.rect(
-            rect,
-            CornerRadius::same(7),
-            style::soft(accent, 0.11),
-            Stroke::new(1.0, style::soft(accent, 0.36)),
-            StrokeKind::Inside,
-        );
-        let cy = rect.center().y;
-        let icon = if banner.auto_switched_to.is_some() { icons::LIGHTNING } else { icons::WARNING };
-        painter.text(pos2(rect.left() + 12.0 + 6.0, cy), Align2::CENTER_CENTER, icon, style::icon_font(13.5), accent);
-
-        let profiles = self.effective_profiles();
-        let cross = self.settings.failover.cross_provider;
-        let max_btns = if rect.width() < 420.0 { 1 } else if rect.width() < 560.0 { 2 } else { 3 };
-        let mut candidates: Vec<&AgentProfile> = profiles
-            .iter()
-            .filter(|pr| {
-                pr.enabled
-                    && pr.id != banner.from_profile
-                    && !(pr.agent == AgentKind::Antigravity && banner.agent == AgentKind::Antigravity)
-                    && (pr.agent != AgentKind::Antigravity || self.is_agy_profile_active(&pr.id))
-                    && (cross || pr.agent == banner.agent)
-                    && self.profiles_rt.get(&pr.id).is_none_or(|rt| rt.is_ready(pr, now))
-            })
-            .collect();
-        candidates.sort_by_key(|pr| (pr.agent != banner.agent, pr.fallback_order, pr.id.as_str()));
-        let fallbacks: Vec<String> = candidates.into_iter().take(max_btns).map(|pr| pr.id.clone()).collect();
-
-        let inner = Rect::from_min_max(pos2(rect.left() + 30.0, rect.top()), pos2(rect.right() - 6.0, rect.bottom()));
-        let right_edge = ui
-            .scope_builder(
-                egui::UiBuilder::new()
-                    .max_rect(inner)
-                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
-                |ui| {
-                    ui.set_clip_rect(inner.intersect(ui.clip_rect()));
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    if kit::icon_button_ex(ui, icons::X, t("Dismiss"), false, 20.0).clicked() {
-                        self.actions.push(Action::DismissRateLimit(pane_id));
-                    }
-                    if banner.auto_switched_to.is_none() {
-                        for id in fallbacks.iter().rev() {
-                            let label = tf("Resume on {}", &[id]);
-                            let b = kit::button_ex(ui, kit::Kind::Primary, Some(icons::PLAY), &label, true);
-                            #[cfg(debug_assertions)]
-                            crate::devtest::record(format!("failover-resume:{id}"), b.rect);
-                            if b.clicked() {
-                                self.actions.push(Action::ResumeWithProfile {
-                                    pane: pane_id,
-                                    profile_id: id.clone(),
-                                });
-                            }
-                        }
-                    }
-                    ui.min_rect().left()
-                },
-            )
-            .inner;
-
-        let text = if let Some(to) = &banner.auto_switched_to {
-            tf("{} hit limit → auto-resumed on {}", &[&banner.from_profile, to])
-        } else {
-            let rem_dur = banner.reset_at.saturating_duration_since(now);
-            let rem = rem_dur.as_secs() + u64::from(rem_dur.subsec_nanos() > 0);
-            if rem > 0 {
-                tf("{} hit usage limit · resets in {}", &[&banner.from_profile, &profiles::format_countdown(rem)])
-            } else {
-                tf("{} hit usage limit", &[&banner.from_profile])
-            }
-        };
-        let tx = rect.left() + 30.0;
-        let room = right_edge - 8.0 - tx;
-        if room >= 32.0 {
-            let mut job = egui::text::LayoutJob::simple_singleline(text, style::medium(12.0), p.text);
-            job.wrap = egui::text::TextWrapping::truncate_at_width(room);
-            let g = painter.layout_job(job);
-            painter.galley(pos2(tx, cy - g.size().y / 2.0), g, p.text);
-        }
-    }
 }

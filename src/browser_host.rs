@@ -323,7 +323,9 @@ impl View {
         let y = if content.isFlipped() { p.y } else { height - p.y - s.height };
         let local = NSRect::new(NSPoint::new(p.x, y), NSSize::new(s.width, s.height));
         let frame = self.app.convertRectToScreen(content.convertRect_toView(local, None));
-        self.host().setFrame_display(frame, true);
+        // `display: false` lets AppKit coalesce window redraws onto the next display link instead
+        // of forcing a synchronous main-thread flush on every divider-drag pixel.
+        self.host().setFrame_display(frame, false);
         self.note_parked(p.x < PARKED_X);
         Ok(())
     }

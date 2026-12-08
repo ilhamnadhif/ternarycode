@@ -40,6 +40,7 @@ impl App {
         let p = style::pal(ui);
         self.editor_seen = false;
         self.monitor_pill_rect = None;
+        self.divider_dragging = false;
         let spacing = ui.spacing().item_spacing;
         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
         // Windows: the title bar the app draws (the system's is off), across the window.
@@ -99,6 +100,9 @@ impl App {
                 let w = r.response.rect.width();
                 if !sync && (w - self.settings.sidebar_width).abs() > 1.0 {
                     self.settings.sidebar_width = w;
+                    if ui.ctx().input(|i| i.pointer.any_down()) {
+                        self.divider_dragging = true;
+                    }
                     self.settings_changed();
                 }
             }

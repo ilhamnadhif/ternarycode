@@ -387,7 +387,10 @@ pub struct App {
     pub(crate) saver: std::sync::Arc<paths::Saver>,
     /// The workspace as last written (to skip writing it unchanged).
     saved_workspace: Vec<u8>,
+    workspace_dirty: bool,
     settings_dirty: bool,
+    /// True during frames where any panel/split/sidebar divider is actively being dragged.
+    pub divider_dragging: bool,
     pub window_focused: bool,
     /// The ask (see `Tracker::ask`) each pane was last notified for, or seen at.
     pub(crate) notified: HashMap<PaneId, u64>,
@@ -896,7 +899,9 @@ impl App {
             save_due: None,
             saver: Default::default(),
             saved_workspace: Vec::new(),
+            workspace_dirty: false,
             settings_dirty: false,
+            divider_dragging: false,
             window_focused: true,
             notified: HashMap::new(),
             badge: 0,
@@ -1586,20 +1591,23 @@ impl App {
     }
 
     pub fn mark_dirty(&mut self) {
-        if self.save_due.is_none() {
-            self.save_due = Some(Instant::now() + Duration::from_millis(800));
-        }
+        self.workspace_dirty = true;
+        // Trailing-edge debounce so continuous drags/edits don't serialize JSON mid-gesture.
+        self.save_due = Some(Instant::now() + Duration::from_millis(800));
     }
 
     /// Saves the workspace (and settings, when changed) off the UI thread; an unchanged
     /// workspace is not written again.
     pub fn save_now(&mut self) {
         self.save_due = None;
-        if let Ok(data) = serde_json::to_vec_pretty(&self.workspace())
-            && data != self.saved_workspace
-        {
-            self.saver.queue(&self.rt, paths::workspace_file(), data.clone());
-            self.saved_workspace = data;
+        if self.workspace_dirty || self.saved_workspace.is_empty() {
+            self.workspace_dirty = false;
+            if let Ok(data) = serde_json::to_vec_pretty(&self.workspace())
+                && data != self.saved_workspace
+            {
+                self.saver.queue(&self.rt, paths::workspace_file(), data.clone());
+                self.saved_workspace = data;
+            }
         }
         if self.settings_dirty {
             self.settings_dirty = false;
@@ -1651,7 +1659,9 @@ impl App {
 
     pub fn settings_changed(&mut self) {
         self.settings_dirty = true;
-        self.mark_dirty();
+        // Decoupled from `workspace_dirty` so changing settings/window/sidebar never serializes
+        // the entire workspace JSON.
+        self.save_due = Some(Instant::now() + Duration::from_millis(800));
     }
 
     /// Refreshes a project's git summary off the UI thread. One `git status` per project runs
@@ -2136,6 +2146,11 @@ impl App {
             [one] => self.actions.push(Action::PlanInstall(*one)),
             _ => self.actions.push(Action::Integrations),
         }
+    }
+
+    /// Fast allocation-free count of panes needing attention (matches `attention_queue().len()`).
+    pub fn attention_count(&self) -> usize {
+        self.panes.values().filter(|p| p.tracker.wants_attention()).count()
     }
 
     pub fn attention_queue(&self) -> Vec<Entry> {
@@ -2764,6 +2779,9 @@ impl App {
                 }
                 AppMsg::BackdropLoaded { key, result } => {
                     self.backdrop.finish(ctx, key, result);
+                    // If the user kept adjusting the blur slider while a decode/blur was in flight,
+                    // kick off one final job for the latest requested settings now.
+                    self.sync_backdrop(ctx);
                 }
                 AppMsg::CheckpointRestored { project, root, label, result } => {
                     match result {
@@ -3305,6 +3323,8 @@ impl App {
         self.sidebar_active_until.remove(&id);
         self.grid_pick.remove(&id);
         self.agent_touched.remove(&id);
+        self.session_lists.retain(|(_, p), _| *p != project.path);
+        self.worktree_facts.remove(&project.path);
         self.watch_later.retain(|(pid, _)| *pid != id);
         if self.review.as_ref().is_some_and(|r| r.project == id) {
             self.review = None;
@@ -3356,6 +3376,7 @@ impl App {
         }
         self.jumps.forget(id);
         self.notified.remove(&id);
+        self.answer_jobs.remove(&id);
         if self.grid_focus == Some(id) {
             self.grid_focus = None;
         }
@@ -6407,7 +6428,7 @@ impl App {
         };
         let blur_px = self.settings.backdrop_blur.clamp(0.0, 36.0);
         let key = (path_str.clone(), blur_px.round() as u32);
-        if self.backdrop.requested.as_ref() == Some(&key) {
+        if self.backdrop.requested.as_ref() == Some(&key) || self.backdrop.loading {
             return;
         }
         self.backdrop.requested = Some(key.clone());
@@ -6563,6 +6584,14 @@ impl App {
         let configured = self.settings.scrollback;
         // On screen in the last frame (a Grid tile too), not only the open project's tab.
         let shown = |p: &Pane| p.shown.load(std::sync::atomic::Ordering::Relaxed) != crate::pane::Shown::Hidden as u8;
+        // Release GPU/Galley render caches for panes hidden off-screen for >30 s (or exited).
+        for pane in self.panes.values_mut() {
+            if !shown(pane)
+                && (!pane.alive() || now.duration_since(pane.last_output) > Duration::from_secs(30))
+            {
+                pane.view.release_render_caches();
+            }
+        }
         for pane in self.panes.values_mut().filter(|p| shown(p) && p.scrollback_limit < configured) {
             pane.scrollback_limit = configured;
             tc_term::core::limit_scrollback(&pane.shared, configured, cursor_style(self.settings.cursor_shape), blink);
@@ -6664,7 +6693,12 @@ impl App {
         }
         if let Some(due) = self.save_due {
             if now >= due {
-                self.save_now();
+                // Never serialize workspace/settings JSON synchronously in the middle of a drag.
+                if dragging {
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                } else {
+                    self.save_now();
+                }
             } else {
                 ctx.request_repaint_after(due - now);
             }

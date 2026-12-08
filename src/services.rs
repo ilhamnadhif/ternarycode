@@ -308,12 +308,25 @@ fn parse_service_table(fallback_name: Option<&str>, tbl: &toml::map::Map<String,
     Some(ServiceSpec { name, command, port, cwd, url, env })
 }
 
+/// Finds the enclosing git repository root by walking parent directories for `.git` without
+/// spawning a blocking `git rev-parse` subprocess on the UI thread.
+fn enclosing_git_root(dir: &Path) -> Option<PathBuf> {
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        if d.join(".git").exists() {
+            return Some(d.to_path_buf());
+        }
+        cur = d.parent();
+    }
+    None
+}
+
 /// Reads `<repo>/.ternarycode.toml` (falling back to the enclosing git repo root), bounded to 64 KB.
 pub fn read_repo_services(repo: &Path) -> Result<RepoServicesConfig, String> {
     let direct = repo.join(".ternarycode.toml");
     let candidate = if direct.is_file() {
         direct
-    } else if let Some(root) = tc_git::repo_root(repo) {
+    } else if let Some(root) = enclosing_git_root(repo) {
         let p = root.join(".ternarycode.toml");
         if p.is_file() { p } else { return Ok(RepoServicesConfig::default()) }
     } else {
@@ -652,7 +665,7 @@ impl App {
         let Some(path) = self.project(project).map(|p| p.path.clone()) else { return };
         let needs_load = force
             || self.services.get(&project).is_none_or(|ps| {
-                ps.loaded_path != path || ps.loaded_at.elapsed() >= Duration::from_secs(3)
+                ps.loaded_path != path || ps.loaded_at.elapsed() >= Duration::from_secs(15)
             });
         if !needs_load {
             return;

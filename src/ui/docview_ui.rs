@@ -193,11 +193,13 @@ fn toolbar(ui: &mut Ui, view: &mut DocView, rect: Rect, root: &std::path::Path, 
         right = r.left() - 6.0;
         ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| kit::icon_button_ex(ui, icon, tip, false, ICON_S)).inner.clicked()
     };
-    if button(ui, icons::FOLDER_OPEN, reveal_label()) {
-        *ask = Some(Ask::Reveal);
-    }
-    if button(ui, icons::ARROW_SQUARE_OUT, t("Open in default app")) {
-        *ask = Some(Ask::OpenDefault);
+    if !matches!(view.state, State::Failed(_)) {
+        if button(ui, icons::FOLDER_OPEN, reveal_label()) {
+            *ask = Some(Ask::Reveal);
+        }
+        if button(ui, icons::ARROW_SQUARE_OUT, t("Open in default app")) {
+            *ask = Some(Ask::OpenDefault);
+        }
     }
     let ready = matches!(view.state, State::Ready(_));
     let searchable = ready && !matches!(view.state, State::Ready(Content::Image));
@@ -1214,7 +1216,10 @@ fn build_layout(ui: &Ui, content: &Content, width: f32, zoom: f32, key: (u32, u3
 fn rich_body(ui: &mut Ui, view: &mut DocView, rect: Rect, p: &style::Palette) {
     let width = (((rect.width() - 10.0) / 8.0).floor() * 8.0).max(80.0);
     let key = (width.to_bits(), view.zoom.to_bits(), ui.visuals().dark_mode);
+    let dragging = ui.ctx().input(|i| i.pointer.any_down());
+    // Defer full DOCX/PPTX re-layout while actively dragging a divider; rebuild immediately on release.
     if view.layout.as_ref().is_none_or(|l| l.key != key)
+        && (!dragging || view.layout.is_none())
         && let State::Ready(content) = &view.state
     {
         view.layout = Some(build_layout(ui, content, width, view.zoom, key));

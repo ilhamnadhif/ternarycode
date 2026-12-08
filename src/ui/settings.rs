@@ -2005,9 +2005,6 @@ impl App {
                 kit::switch(ui, &mut self.settings.check_updates);
             });
         });
-        if hit(search, t("Releases"), t("MIT license · Inter (OFL) · JetBrains Mono (OFL) · Phosphor icons (MIT)")) {
-            credits(ui, &p);
-        }
     }
 
     /// The update card's button: what Install update does next.
@@ -2264,7 +2261,7 @@ impl App {
                                     let (lr, _) = ui.allocate_exact_size(vec2(lg.size().x, 26.0), Sense::hover());
                                     ui.painter().galley(pos2(lr.left(), lr.center().y - lg.size().y / 2.0), lg, p.text);
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        self.hooks_controls(ui, agent, !hooks.hooked && !hooks.off);
+                                        self.hooks_controls(ui, agent);
                                     });
                                 });
                                 text(ui, hooks_note(agent), FontId::proportional(style::SMALL), p.text_faint, 16.0, true);
@@ -2404,41 +2401,31 @@ impl App {
         }
     }
 
-    /// Per launch | Installed | Off, and Install… or Uninstall (rendered right-to-left in card header row).
-    fn hooks_controls(&mut self, ui: &mut Ui, agent: AgentKind, emphasize_install: bool) {
+    /// Per launch | Installed (or Install…) | Off, plus Uninstall once installed (rendered right-to-left).
+    fn hooks_controls(&mut self, ui: &mut Ui, agent: AgentKind) {
         let per_launch = matches!(agent, AgentKind::Claude | AgentKind::Codex);
         let installed = self.installed(agent);
         let shown = match self.settings.integration(agent) {
             Integration::PerLaunch if !per_launch => Integration::Off,
+            Integration::Installed if installed.is_none() => Integration::Off,
             m => m,
         };
         let mut modes = Vec::new();
         if per_launch {
             modes.push((Integration::PerLaunch, t("Per launch")));
         }
-        modes.push((Integration::Installed, t("Installed")));
+        modes.push((
+            Integration::Installed,
+            if installed.is_some() { t("Installed") } else { t("Install…") },
+        ));
         modes.push((Integration::Off, t("Off")));
         let options: Vec<kit::Seg> = modes.iter().map(|(_, l)| kit::Seg::new(l, "")).collect();
         let on = modes.iter().position(|(m, _)| *m == shown).unwrap_or(0);
         let mut action = None;
         let mut mode = None;
         ui.spacing_mut().item_spacing.x = 8.0;
-        if installed.is_some() {
-            if kit::button_ex(ui, kit::Kind::Ghost, None, t("Uninstall"), true).clicked() {
-                action = Some(Action::Uninstall(agent));
-            }
-        } else {
-            let kind = if emphasize_install {
-                kit::Kind::Primary
-            } else {
-                kit::Kind::Secondary
-            };
-            let r = kit::button_ex(ui, kind, None, t("Install…"), true);
-            #[cfg(debug_assertions)]
-            crate::devtest::record(format!("install:{}", agent.slug()), r.rect);
-            if r.clicked() {
-                action = Some(Action::PlanInstall(agent));
-            }
+        if installed.is_some() && kit::button_ex(ui, kit::Kind::Ghost, None, t("Uninstall"), true).clicked() {
+            action = Some(Action::Uninstall(agent));
         }
         if let Some(i) = kit::segmented(ui, &options, on) {
             let m = modes[i].0;

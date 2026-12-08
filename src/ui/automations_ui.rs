@@ -74,6 +74,10 @@ impl App {
 
     /// Top bar right-side controls when `View::Automations` is active (laid out right-to-left).
     pub(super) fn automations_toolbar(&mut self, ui: &mut Ui) {
+        if self.automations.is_empty() {
+            return;
+        }
+
         let new_btn = kit::button_ex(ui, kit::Kind::Primary, Some(icons::PLUS), t("New automation"), false);
         #[cfg(debug_assertions)]
         crate::devtest::record("auto-new", new_btn.rect);
@@ -92,10 +96,6 @@ impl App {
             } else {
                 AutomationDetailTab::Templates
             };
-        }
-
-        if self.automations.is_empty() {
-            return;
         }
 
         ui.add_space(10.0);
@@ -479,14 +479,12 @@ impl App {
         }
     }
 
-    /// Left column: grouped automation list + pinned starter templates footer.
+    /// Left column: grouped automation list.
     fn automations_list_pane(&mut self, ui: &mut Ui, rect: Rect, ordered_ids: &[String]) {
         let p = style::pal(ui);
         let dark = ui.visuals().dark_mode;
         let now = now_epoch_secs();
-        let bottom_h = 44.0;
-        let list_area = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - bottom_h));
-        let foot_area = Rect::from_min_max(pos2(rect.left(), list_area.bottom()), rect.max);
+        let list_area = rect;
 
         // Snapshot rows to avoid borrowing self while drawing.
         struct RowData {
@@ -642,7 +640,7 @@ impl App {
                             #[cfg(debug_assertions)]
                             crate::devtest::record(format!("auto-row-run:{ix}"), btn_r);
                             let is_running = row.status == AutomationStatus::Running;
-                            let show_quick = hovered || selected || is_running;
+                            let show_quick = hovered || is_running;
                             let mut quick_clicked = false;
                             if show_quick {
                                 let qb = ui.interact(btn_r, ui.id().with(("auto-qrun", &row.id)), Sense::click());
@@ -737,30 +735,6 @@ impl App {
                     });
                 });
         });
-
-        // Pinned templates footer in left column.
-        ui.painter().hline(rect.x_range(), foot_area.top() + 0.5, Stroke::new(1.0, p.border));
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(foot_area.shrink2(vec2(10.0, 6.0)))
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            |ui| {
-                let on = self.automation_tab == AutomationDetailTab::Templates;
-                let r = kit::button_full(
-                    ui,
-                    kit::Kind::Ghost,
-                    Some(icons::SPARKLE),
-                    t("Browse starter templates"),
-                    true,
-                    on,
-                );
-                #[cfg(debug_assertions)]
-                crate::devtest::record("auto-browse-templates", r.rect);
-                if r.clicked() {
-                    self.automation_tab = AutomationDetailTab::Templates;
-                }
-            },
-        );
 
         if let Some(id) = pick_id {
             if self.automation_sel.as_deref() != Some(id.as_str()) {
@@ -1089,11 +1063,10 @@ impl App {
                         let tabs = [
                             (AutomationDetailTab::Runs, t("Runs & live session")),
                             (AutomationDetailTab::Config, t("Configuration & prompt")),
-                            (AutomationDetailTab::Templates, t("Templates")),
                         ];
                         let resps = kit::tab_strip(ui, &mut self.automation_tab, &tabs);
                         #[cfg(debug_assertions)]
-                        for (resp, name) in resps.iter().zip(["auto-tab:runs", "auto-tab:config", "auto-tab:templates"]) {
+                        for (resp, name) in resps.iter().zip(["auto-tab:runs", "auto-tab:config"]) {
                             crate::devtest::record(name, resp.rect);
                         }
                         let _ = resps;
@@ -1116,11 +1089,7 @@ impl App {
                                 }
                             }
                             AutomationDetailTab::Config => {
-                                let (edit, copied) = draw_config_tab(ui, auto);
-                                if edit {
-                                    act_edit = true;
-                                }
-                                if copied {
+                                if draw_config_tab(ui, auto) {
                                     toast_msg = Some("Copied prompt.");
                                 }
                             }
@@ -1579,10 +1548,9 @@ fn draw_runs_tab(
         (act_review, act_open, act_mark, copied_log)
     }
 
-/// Configuration & prompt tab (read-only overview + Edit CTA).
-fn draw_config_tab(ui: &mut Ui, auto: &Automation) -> (bool, bool) {
+/// Configuration & prompt tab (read-only overview; Edit lives in the detail header above).
+fn draw_config_tab(ui: &mut Ui, auto: &Automation) -> bool {
         let p = style::pal(ui);
-        let mut edit_clicked = false;
         let mut copied_prompt = false;
 
         // Prompt card.
@@ -1604,18 +1572,6 @@ fn draw_config_tab(ui: &mut Ui, auto: &Automation) -> (bool, bool) {
                         .color(p.text_faint),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let eb = kit::button_ex(
-                            ui,
-                            kit::Kind::Secondary,
-                            Some(icons::PENCIL_SIMPLE),
-                            t("Edit configuration"),
-                            true,
-                        );
-                        #[cfg(debug_assertions)]
-                        crate::devtest::record("auto-config-edit", eb.rect);
-                        if eb.clicked() {
-                            edit_clicked = true;
-                        }
                         if kit::button_ex(ui, kit::Kind::Ghost, Some(icons::COPY), t("Copy"), true).clicked() {
                             ui.ctx().copy_text(auto.prompt.clone());
                             copied_prompt = true;
@@ -1719,7 +1675,7 @@ fn draw_config_tab(ui: &mut Ui, auto: &Automation) -> (bool, bool) {
                 }
             });
 
-        (edit_clicked, copied_prompt)
+        copied_prompt
 }
 
 impl App {

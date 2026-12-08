@@ -103,6 +103,19 @@ pub struct PendingChatHandoff {
     pub inline_context: String,
 }
 
+/// Caps stored unified diffs per tool call at 64 KB so huge generated lockfile diffs never bloat RAM.
+fn cap_tool_diff(df: String) -> String {
+    const MAX_DIFF_BYTES: usize = 64 * 1024;
+    if df.len() <= MAX_DIFF_BYTES {
+        return df;
+    }
+    let mut cut = MAX_DIFF_BYTES;
+    while cut > 0 && !df.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}\n… (diff truncated)", &df[..cut])
+}
+
 /// Returns true when a non-empty task plan has every step finished (Completed or Skipped).
 fn plan_all_done(steps: &[PlanStep]) -> bool {
     !steps.is_empty()
@@ -199,6 +212,11 @@ pub struct ChatSession {
     pub search_query: String,
     pub search_cursor: usize,
     pub search_scroll_item: Option<u64>,
+    /// Per-row measured height cache for viewport virtualization:
+    /// `row_key -> (width_px, state_sig, height_px)`.
+    pub row_heights: HashMap<u64, (u32, u64, f32)>,
+    /// Cached inline-search match IDs `(query, items_len, last_item_bytes, matched_ids)`.
+    pub search_cache: Option<(String, usize, usize, Vec<u64>)>,
 }
 
 impl ChatSession {
@@ -284,7 +302,30 @@ impl ChatSession {
             search_query: String::new(),
             search_cursor: 0,
             search_scroll_item: None,
+            row_heights: HashMap::new(),
+            search_cache: None,
         }
+    }
+
+    /// Cached version of [`Self::search_match_ids`] so `⌘F` doesn't lowercase every message
+    /// and 32 KB tool output twice per frame.
+    pub fn cached_search_match_ids(&mut self) -> &[u64] {
+        let last_len = self.items.last().map_or(0, |it| match it {
+            ChatItem::User { text, .. }
+            | ChatItem::Assistant { text, .. }
+            | ChatItem::Thinking { text, .. }
+            | ChatItem::SystemNote { text, .. } => text.len(),
+            ChatItem::ToolCall { output, .. } => output.len(),
+            _ => 0,
+        });
+        let hit = self.search_cache.as_ref().is_some_and(|(q, n, ll, _)| {
+            *q == self.search_query && *n == self.items.len() && *ll == last_len
+        });
+        if !hit {
+            let ids = self.search_match_ids();
+            self.search_cache = Some((self.search_query.clone(), self.items.len(), last_len, ids));
+        }
+        self.search_cache.as_ref().map_or(&[], |(_, _, _, ids)| ids.as_slice())
     }
 
     /// Returns item IDs matching `self.search_query` (case-insensitive substring across messages & tools).
@@ -497,6 +538,8 @@ impl ChatSession {
                     };
                     let max_id = merged.len() as u64 + 1;
                     self.items = merged;
+                    self.row_heights.clear();
+                    self.search_cache = None;
                     self.has_turns = true;
                     self.needs_rehydrate = false;
                     self.next_item_id = self.next_item_id.max(max_id);
@@ -633,12 +676,14 @@ impl ChatSession {
                         *ip = input_preview;
                     }
                     if let Some(df) = diff {
+                        let df = cap_tool_diff(df);
                         let (a, r) = diff_line_counts(&df);
                         *lines_added = a;
                         *lines_removed = r;
                         *d = Some(df);
                     }
                 } else {
+                    let diff = diff.map(cap_tool_diff);
                     let (lines_added, lines_removed) =
                         diff.as_deref().map(diff_line_counts).unwrap_or((0, 0));
                     self.tool_started_at
@@ -711,6 +756,7 @@ impl ChatSession {
                         };
                     }
                     if let Some(df) = diff {
+                        let df = cap_tool_diff(df);
                         let (a, r) = diff_line_counts(&df);
                         *lines_added = a;
                         *lines_removed = r;
@@ -1347,12 +1393,24 @@ impl App {
         let tx = self.app_tx.clone();
         let ctx = self.ctx.clone();
         let handle = spawn_driver(self.rt.handle(), cfg, move |event| {
+            let coalesce = matches!(
+                event,
+                ChatEvent::TextDelta(_)
+                    | ChatEvent::ThinkingDelta(_)
+                    | ChatEvent::ToolOutputDelta { .. }
+            );
             let _ = tx.send(AppMsg::Chat(ChatMsg::Event {
                 pane: pane_id,
                 generation,
                 event,
             }));
-            ctx.request_repaint();
+            // Coalesce high-frequency token/output deltas to ~40 Hz instead of triggering
+            // back-to-back immediate repaints on every chunk; keep lifecycle events instant.
+            if coalesce {
+                ctx.request_repaint_after(Duration::from_millis(24));
+            } else {
+                ctx.request_repaint();
+            }
         });
         chat.driver = Some(handle);
     }
@@ -2003,6 +2061,8 @@ impl App {
         chat.stop_driver();
         chat.session_id = None;
         chat.items.clear();
+        chat.row_heights.clear();
+        chat.search_cache = None;
         chat.attachments.clear();
         chat.composer_text.clear();
         chat.pending_approval = None;
@@ -2162,6 +2222,8 @@ impl App {
             chat.stop_driver();
             chat.session_id = Some(session_id.clone());
             chat.items.clear();
+            chat.row_heights.clear();
+            chat.search_cache = None;
             chat.attachments.clear();
             chat.plan.clear();
             chat.plan_explanation = None;
@@ -3438,70 +3500,95 @@ impl App {
 
     /// Compact plain-text transcript tail for Grid tiles, Inbox detail, Command Palette mini-sheet,
     /// and Mobile Companion streaming when a pane runs in Pure Chat mode.
+    /// Walks items in reverse and stops as soon as `max_lines` are gathered (`O(max_lines)`).
     pub(crate) fn chat_preview_lines(&self, pane_id: PaneId, max_lines: usize) -> Vec<String> {
         let Some(chat) = self.chats.get(&pane_id) else {
             return Vec::new();
         };
-        let mut lines: Vec<String> = Vec::new();
-        for item in &chat.items {
-            match item {
-                ChatItem::User { text, .. } => {
-                    for (ix, ln) in text.lines().enumerate() {
-                        let t = ln.trim();
-                        if !t.is_empty() {
-                            lines.push(if ix == 0 { format!("› {t}") } else { format!("  {t}") });
-                        }
-                    }
-                }
-                ChatItem::Assistant { text, .. } => {
-                    for ln in text.lines() {
-                        let t = ln.trim_end();
-                        if !t.is_empty() {
-                            lines.push(t.to_string());
-                        }
-                    }
-                }
-                ChatItem::ToolCall { title, target, status, .. } => {
-                    let sym = match status {
-                        tc_chat::ToolStatus::Running => "…",
-                        tc_chat::ToolStatus::Done => "✓",
-                        tc_chat::ToolStatus::Error => "✗",
-                    };
-                    let desc = if target.trim().is_empty() || target.trim() == title.trim() {
-                        title.trim().to_string()
-                    } else {
-                        format!("{} {}", title.trim(), target.trim())
-                    };
-                    lines.push(format!("[{sym} {desc}]"));
-                }
-                ChatItem::SystemNote { text, is_error, .. } => {
-                    let prefix = if *is_error { "! " } else { "· " };
-                    if let Some(first) = text.lines().next() {
-                        lines.push(format!("{prefix}{}", first.trim()));
-                    }
-                }
-                ChatItem::Thinking { .. } | ChatItem::ResolvedTrace { .. } | ChatItem::UsageCard { .. } => {}
-            }
+        if max_lines == 0 {
+            return Vec::new();
         }
+        let mut tail_suffix: Vec<String> = Vec::new();
         if let Some(app) = &chat.pending_approval {
-            lines.push(format!("? Approve: {}", app.title));
+            tail_suffix.push(format!("? Approve: {}", app.title));
             if !app.detail.trim().is_empty() {
-                lines.push(format!("  {}", app.detail.lines().next().unwrap_or("").trim()));
+                tail_suffix.push(format!("  {}", app.detail.lines().next().unwrap_or("").trim()));
             }
         } else if let Some(q) = &chat.pending_question {
             let step = chat.question_draft.active_step.min(q.questions.len().saturating_sub(1));
             if let Some(first) = q.questions.get(step).or_else(|| q.questions.first()) {
-                lines.push(format!("? {}", first.prompt));
+                tail_suffix.push(format!("? {}", first.prompt));
             }
         } else if chat.turn_state == TurnState::Running {
-            lines.push("… Working".to_string());
-        } else if lines.is_empty() {
-            lines.push(format!("{} · Ready", chat.agent.label()));
+            tail_suffix.push("… Working".to_string());
         }
-        if lines.len() > max_lines {
-            lines.drain(..lines.len() - max_lines);
+
+        let need = max_lines.saturating_sub(tail_suffix.len());
+        let mut rev_lines: Vec<String> = Vec::with_capacity(need.min(64));
+        if need > 0 {
+            for item in chat.items.iter().rev() {
+                if rev_lines.len() >= need {
+                    break;
+                }
+                match item {
+                    ChatItem::User { text, .. } => {
+                        let mut block: Vec<String> = Vec::new();
+                        for (ix, ln) in text.lines().enumerate() {
+                            let t = ln.trim();
+                            if !t.is_empty() {
+                                block.push(if ix == 0 { format!("› {t}") } else { format!("  {t}") });
+                            }
+                        }
+                        for line in block.into_iter().rev() {
+                            rev_lines.push(line);
+                            if rev_lines.len() >= need {
+                                break;
+                            }
+                        }
+                    }
+                    ChatItem::Assistant { text, .. } => {
+                        for ln in text.lines().rev() {
+                            let t = ln.trim_end();
+                            if !t.is_empty() {
+                                rev_lines.push(t.to_string());
+                                if rev_lines.len() >= need {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ChatItem::ToolCall { title, target, status, .. } => {
+                        let sym = match status {
+                            tc_chat::ToolStatus::Running => "…",
+                            tc_chat::ToolStatus::Done => "✓",
+                            tc_chat::ToolStatus::Error => "✗",
+                        };
+                        let desc = if target.trim().is_empty() || target.trim() == title.trim() {
+                            title.trim().to_string()
+                        } else {
+                            format!("{} {}", title.trim(), target.trim())
+                        };
+                        rev_lines.push(format!("[{sym} {desc}]"));
+                    }
+                    ChatItem::SystemNote { text, is_error, .. } => {
+                        let prefix = if *is_error { "! " } else { "· " };
+                        if let Some(first) = text.lines().next() {
+                            rev_lines.push(format!("{prefix}{}", first.trim()));
+                        }
+                    }
+                    ChatItem::Thinking { .. } | ChatItem::ResolvedTrace { .. } | ChatItem::UsageCard { .. } => {}
+                }
+            }
         }
-        lines
+        rev_lines.reverse();
+        rev_lines.extend(tail_suffix);
+        if rev_lines.is_empty() {
+            rev_lines.push(format!("{} · Ready", chat.agent.label()));
+        }
+        if rev_lines.len() > max_lines {
+            rev_lines.drain(..rev_lines.len() - max_lines);
+        }
+        rev_lines
     }
 
     /// Maps a Pure Chat pane's live pending approval/question & turn state into Companion's

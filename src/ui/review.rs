@@ -106,7 +106,7 @@ pub struct Review {
     pub to: Option<String>,
     pub files: Vec<FileChange>,
     pub selected: usize,
-    pub diff: Option<FileDiff>,
+    pub diff: Option<std::sync::Arc<FileDiff>>,
     /// Why the changes could not be listed.
     pub error: Option<String>,
     /// Why the selected file's diff could not be made (the list stays).
@@ -464,7 +464,7 @@ impl App {
             ReviewMsg::Diff(load, i, d) => {
                 if r.selected == i && r.diff_load == load {
                     match d {
-                        Ok(d) => r.diff = Some(d),
+                        Ok(d) => r.diff = Some(std::sync::Arc::new(d)),
                         Err(e) => r.diff_error = Some(e),
                     }
                 }
