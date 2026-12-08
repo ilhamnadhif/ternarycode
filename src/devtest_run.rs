@@ -2109,6 +2109,34 @@ Fitur apa saja yang ingin disertakan?
                     self.actions.push(Action::ChatSend { pane: pane_id, text: devtest::unescape(arg.trim()) });
                 }
             }
+            "chat-attach" => {
+                let path = std::path::PathBuf::from(arg.trim());
+                if let Some(pane_id) = self.current_pane()
+                    && let Some(c) = self.chats.get_mut(&pane_id)
+                {
+                    c.attachments.push(tc_chat::ChatAttachment::from_path(path));
+                }
+            }
+            "chat-steer" => {
+                if let Some(pane_id) = self.current_pane() {
+                    self.actions.push(Action::ChatSteer { pane: pane_id, text: devtest::unescape(arg.trim()) });
+                }
+            }
+            "chat-stop" => {
+                if let Some(pane_id) = self.current_pane() {
+                    self.actions.push(Action::ChatStop(pane_id));
+                }
+            }
+            "chat-resume-current" => {
+                if let Some(pane_id) = self.current_pane()
+                    && let Some(sid) = self.chats.get(&pane_id).and_then(|c| c.session_id.clone())
+                {
+                    if let Some(c) = self.chats.get_mut(&pane_id) {
+                        c.session_id = None;
+                    }
+                    self.chat_switch_session(pane_id, sid);
+                }
+            }
             "chat-wait-and-switch" => {
                 if let Some(pane_id) = self.current_pane() {
                     self.actions.push(Action::ConfirmWaitAndSwitch(pane_id));

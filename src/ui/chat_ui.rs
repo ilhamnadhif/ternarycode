@@ -316,7 +316,14 @@ impl App {
         if let (Some(app), Some(cr), Some((cid, _))) = (approval.as_ref(), card_rect, card_key_and_est) {
             self.render_approval_card(ui, pane_id, cr, cid, app);
         } else if let (Some(q), Some(cr), Some((cid, _))) = (question.as_ref(), card_rect, card_key_and_est) {
-            self.render_question_card(ui, pane_id, cr, cid, q);
+            let kb_nav = is_focused
+                && !self.overlay_open()
+                && self
+                    .chats
+                    .get(&pane_id)
+                    .is_some_and(|c| c.active_popover == ChatPopover::None && !c.search_open)
+                && (!composer_focused || composer_empty);
+            self.render_question_card(ui, pane_id, cr, cid, q, kb_nav, !composer_focused);
         }
         if let Some(qr) = queued_rect {
             self.render_queued_card(ui, pane_id, qr);
@@ -457,21 +464,6 @@ impl App {
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
             {
                 self.actions.push(Action::ChatDismissQuestion(pane_id));
-            } else if !composer_focused && q.questions.len() == 1 && !q.questions[0].multi_select {
-                let qi = &q.questions[0];
-                let num_keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6];
-                for (idx, key) in num_keys.into_iter().enumerate() {
-                    if idx < qi.options.len() && ui.input(|i| i.key_pressed(key)) {
-                        let mut answers = std::collections::BTreeMap::new();
-                        answers.insert(qi.id.clone(), vec![qi.options[idx].label.clone()]);
-                        self.actions.push(Action::ChatResolveQuestion {
-                            pane: pane_id,
-                            request_id: q.request_id.clone(),
-                            answers,
-                        });
-                        break;
-                    }
-                }
             }
         } else if chat.turn_state == TurnState::Running
             && (!composer_focused || composer_empty)
@@ -1272,12 +1264,25 @@ impl App {
 
                 // 1. Focused Model Trigger (strictly for THIS pane's agent — no agent switching!)
                 let model_lbl = chat.current_model_label();
+                let compact_model_lbl = model_lbl
+                    .strip_prefix("OpenCode/")
+                    .unwrap_or(&model_lbl);
+                let has_effort_btn = chat.capabilities.supports_effort && !chat.efforts.is_empty();
+                let has_mode_btn = chat.capabilities.supports_modes && !chat.modes.is_empty();
+                let can_send_est = !chat.composer_text.trim().is_empty() || !chat.attachments.is_empty();
+                let reserved_siblings = (if has_effort_btn { 64.0 } else { 0.0 })
+                    + (if has_mode_btn { 78.0 } else { 0.0 })
+                    + 36.0
+                    + (if chat.context_usage.has_data() { 64.0 } else { 0.0 })
+                    + (if is_running && can_send_est { 72.0 } else { 0.0 });
+                let max_model_w = (ui.available_width() - reserved_siblings).clamp(76.0, 230.0);
                 let am_resp = paint_model_trigger(
                     ui,
                     chat.agent,
-                    &model_lbl,
+                    compact_model_lbl,
                     active_prof_tag.as_deref(),
                     chat.active_popover == ChatPopover::AgentModel,
+                    max_model_w,
                     &p,
                 );
                 triggers.agent_model = am_resp.rect;
@@ -2322,15 +2327,18 @@ impl App {
                             option_id: allow_opt.map(|o| o.id.clone()),
                         });
                     }
-                    if let Some(sopt) = session_opt
-                        && action_pill_btn(ui, &sopt.label, ActionBtnKind::Secondary, &p).clicked()
-                    {
-                        self.actions.push(Action::ChatResolveApproval {
-                            pane: pane_id,
-                            request_id: app.request_id.clone(),
-                            decision: ApprovalDecision::AllowSession,
-                            option_id: Some(sopt.id.clone()),
-                        });
+                    if let Some(sopt) = session_opt {
+                        let sess_r = action_pill_btn(ui, &sopt.label, ActionBtnKind::Secondary, &p);
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record("chat-btn-allow-session", sess_r.rect);
+                        if sess_r.clicked() {
+                            self.actions.push(Action::ChatResolveApproval {
+                                pane: pane_id,
+                                request_id: app.request_id.clone(),
+                                decision: ApprovalDecision::AllowSession,
+                                option_id: Some(sopt.id.clone()),
+                            });
+                        }
                     }
                     let deny_r = action_pill_btn(
                         ui,
@@ -2375,6 +2383,7 @@ impl App {
 
     /// Independent sculpted floating Multi-Question Card (supports 1 or N questions, single-select
     /// radio & multi-select checkboxes, wrapped labels, `Recommended` pills, and self-measured height!).
+    #[allow(clippy::too_many_arguments)]
     fn render_question_card(
         &mut self,
         ui: &mut Ui,
@@ -2382,6 +2391,8 @@ impl App {
         rect: Rect,
         height_id: Id,
         q: &PendingQuestion,
+        kb_nav_active: bool,
+        allow_digit_and_space_keys: bool,
     ) {
         if q.questions.is_empty() {
             return;
@@ -2389,27 +2400,96 @@ impl App {
         let p = style::pal(ui);
         let dark = p.is_dark();
 
+        #[cfg(debug_assertions)]
+        crate::devtest::record("chat-question-card", rect);
         paint_floating_card_surface(ui.painter(), rect, CornerRadius::same(16), &p, dark);
 
         let total_q = q.questions.len();
-        let active_step = self
+        let (active_step, mut focused_opt, current_selections) = self
             .chats
             .get(&pane_id)
-            .map(|c| c.question_draft.active_step.min(total_q - 1))
-            .unwrap_or(0);
-        let current_selections = self
-            .chats
-            .get(&pane_id)
-            .map(|c| c.question_draft.selections.clone())
-            .unwrap_or_default();
+            .map(|c| {
+                (
+                    c.question_draft.active_step.min(total_q - 1),
+                    c.question_draft.focused_opt,
+                    c.question_draft.selections.clone(),
+                )
+            })
+            .unwrap_or((0, 0, std::collections::BTreeMap::new()));
 
         let qi = &q.questions[active_step];
+        let opt_count = qi.options.len().min(9);
+        if opt_count > 0 {
+            focused_opt = focused_opt.min(opt_count - 1);
+        } else {
+            focused_opt = 0;
+        }
         let is_single_instant = total_q == 1 && !qi.multi_select;
 
         let mut next_step_req: Option<usize> = None;
-        let mut toggle_opt: Option<(usize, String, bool)> = None; // (step, label, multi)
+        let mut toggle_opt: Option<(usize, String, bool, bool)> = None; // (step, label, multi, via_keyboard)
+        let mut hovered_opt: Option<usize> = None;
         let mut submit_now = false;
         let mut dismiss_now = false;
+
+        // Keyboard arrow navigation (`↑` / `↓` / `←` / `→` + `Enter`, plus `1–6` / `Space` when
+        // composer isn't focused). Runs BEFORE composer TextEdit so empty-composer arrows move
+        // directly through choices just like TUI menus!
+        if kb_nav_active && opt_count > 0 {
+            let mut moved_focus: Option<usize> = None;
+            let mut picked_idx: Option<usize> = None;
+            let mut step_delta: i32 = 0;
+            let mut cmd_submit = false;
+            ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
+                    moved_focus = Some((focused_opt + 1) % opt_count);
+                } else if i.consume_key(egui::Modifiers::NONE, Key::ArrowUp) {
+                    moved_focus = Some(if focused_opt == 0 { opt_count - 1 } else { focused_opt - 1 });
+                } else if total_q > 1 && i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft) {
+                    step_delta = -1;
+                } else if total_q > 1 && i.consume_key(egui::Modifiers::NONE, Key::ArrowRight) {
+                    step_delta = 1;
+                } else if i.consume_key(egui::Modifiers::COMMAND, Key::Enter) {
+                    cmd_submit = true;
+                } else if (!i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, Key::Enter))
+                    || (allow_digit_and_space_keys
+                        && qi.multi_select
+                        && i.consume_key(egui::Modifiers::NONE, Key::Space))
+                {
+                    picked_idx = Some(focused_opt);
+                } else if allow_digit_and_space_keys {
+                    let num_keys = [
+                        Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5,
+                        Key::Num6, Key::Num7, Key::Num8, Key::Num9,
+                    ];
+                    for (ix, key) in num_keys.into_iter().enumerate() {
+                        if ix < opt_count && i.consume_key(egui::Modifiers::NONE, key) {
+                            moved_focus = Some(ix);
+                            picked_idx = Some(ix);
+                            break;
+                        }
+                    }
+                }
+            });
+            if let Some(nf) = moved_focus {
+                focused_opt = nf;
+                if let Some(chat) = self.chats.get_mut(&pane_id) {
+                    chat.question_draft.focused_opt = nf;
+                }
+            }
+            if step_delta < 0 && active_step > 0 {
+                next_step_req = Some(active_step - 1);
+            } else if step_delta > 0 && active_step + 1 < total_q {
+                next_step_req = Some(active_step + 1);
+            }
+            if cmd_submit {
+                submit_now = true;
+            } else if let Some(ix) = picked_idx
+                && let Some(opt) = qi.options.get(ix)
+            {
+                toggle_opt = Some((active_step, opt.label.clone(), qi.multi_select, true));
+            }
+        }
 
         let pad_x = 16.0;
         let pad_y = 15.0;
@@ -2542,34 +2622,46 @@ impl App {
 
                 ui.add_space(10.0);
 
-                // Selectable Option Rows (wrapped auto-height so long option text never clips!)
+                // Selectable Option Rows (wrapped auto-height so long labels & descriptions never clip!)
                 let chosen_here = current_selections.get(&active_step);
                 ui.spacing_mut().item_spacing.y = 6.0;
-                for (idx, opt) in qi.options.iter().take(6).enumerate() {
+                for (idx, opt) in qi.options.iter().take(9).enumerate() {
                     let is_selected = chosen_here.is_some_and(|v| v.iter().any(|s| s == &opt.label));
+                    let is_kb_focused = kb_nav_active && idx == focused_opt;
                     let rec_w = if opt.recommended { 88.0 } else { 0.0 };
+                    let key_w = 24.0;
                     let avail_w = ui.available_width();
-                    let label_max_w = (avail_w - 38.0 - 14.0 - rec_w).max(100.0);
-                    let lbl_font = if is_selected { style::medium(12.5) } else { FontId::proportional(12.5) };
+                    let label_max_w = (avail_w - 38.0 - 14.0 - rec_w - key_w).max(100.0);
+                    let lbl_font = if is_selected || is_kb_focused { style::medium(12.5) } else { FontId::proportional(12.5) };
                     let lbl_galley = ui
                         .painter()
                         .layout(opt.label.clone(), lbl_font.clone(), p.text, label_max_w);
-                    let row_h = (lbl_galley.size().y.ceil() + 18.0).max(36.0);
+                    let desc_str = opt
+                        .description
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let desc_galley = desc_str.map(|d| {
+                        ui.painter()
+                            .layout(d.to_string(), FontId::proportional(11.0), p.text_faint, label_max_w)
+                    });
+                    let content_h = lbl_galley.size().y
+                        + desc_galley.as_ref().map_or(0.0, |dg| dg.size().y + 3.0);
+                    let row_h = (content_h.ceil() + 18.0).max(36.0);
 
                     let (row_r, resp) = ui.allocate_exact_size(vec2(avail_w, row_h), Sense::click());
                     #[cfg(debug_assertions)]
                     crate::devtest::record(format!("chat-q-opt-{idx}"), row_r);
-                    #[cfg(not(debug_assertions))]
-                    let _ = idx;
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        hovered_opt = Some(idx);
                     }
 
                     let row_rad = CornerRadius::same(10);
-                    let highlight = is_selected || resp.hovered();
+                    let highlight = is_selected || is_kb_focused || resp.hovered();
                     let row_bg = if is_selected {
                         p.accent_tint
-                    } else if resp.hovered() {
+                    } else if is_kb_focused || resp.hovered() {
                         p.subtle
                     } else {
                         Color32::from_rgba_unmultiplied(
@@ -2581,6 +2673,8 @@ impl App {
                     };
                     let row_stroke = if is_selected {
                         Stroke::new(1.0, style::soft(p.accent, if dark { 0.58 } else { 0.45 }))
+                    } else if is_kb_focused {
+                        Stroke::new(1.2, style::soft(p.accent, if dark { 0.65 } else { 0.55 }))
                     } else if resp.hovered() {
                         Stroke::new(1.0, p.border_strong)
                     } else {
@@ -2607,12 +2701,12 @@ impl App {
                             ui.painter().rect_stroke(
                                 box_r,
                                 box_rad,
-                                Stroke::new(1.3, if resp.hovered() { p.text_muted } else { p.border_heavy }),
+                                Stroke::new(1.3, if highlight { p.text_muted } else { p.border_heavy }),
                                 StrokeKind::Inside,
                             );
                         }
                     } else {
-                        let ring_col = if is_selected {
+                        let ring_col = if is_selected || is_kb_focused {
                             p.accent_text
                         } else if resp.hovered() {
                             p.text_muted
@@ -2625,15 +2719,31 @@ impl App {
                         }
                     }
 
-                    // Wrapped Option Label
+                    // Wrapped Option Label (+ optional subtle description)
                     let text_col = if highlight { p.text } else { p.text_muted };
                     let galley_draw = ui
                         .painter()
                         .layout(opt.label.clone(), lbl_font, text_col, label_max_w);
-                    let gy = row_r.center().y - galley_draw.size().y * 0.5;
+                    let gy = row_r.center().y - content_h * 0.5;
+                    let lbl_h = galley_draw.size().y;
                     ui.painter().galley(pos2(row_r.left() + 36.0, gy), galley_draw, text_col);
+                    if let Some(dg) = desc_galley {
+                        ui.painter().galley(pos2(row_r.left() + 36.0, gy + lbl_h + 3.0), dg, p.text_faint);
+                    }
 
-                    // Calm right-aligned `Recommended` pill badge
+                    // Right side: compact keycap number (`1`..`6`) + optional `Recommended` pill
+                    let mut right_x = row_r.right() - 10.0;
+                    let kr = Rect::from_center_size(pos2(right_x - 9.0, row_r.center().y), vec2(18.0, 18.0));
+                    ui.painter().rect_filled(kr, CornerRadius::same(5), if is_kb_focused { p.accent_tint } else { p.hover });
+                    ui.painter().text(
+                        kr.center(),
+                        Align2::CENTER_CENTER,
+                        format!("{}", idx + 1),
+                        style::mono(10.0),
+                        if is_kb_focused { p.accent_text } else { p.text_faint },
+                    );
+                    right_x = kr.left() - 6.0;
+
                     if opt.recommended {
                         let badge_g = ui.painter().layout_no_wrap(
                             "Recommended".to_string(),
@@ -2642,7 +2752,7 @@ impl App {
                         );
                         let bw = badge_g.size().x + 12.0;
                         let br = Rect::from_center_size(
-                            pos2(row_r.right() - 10.0 - bw * 0.5, row_r.center().y),
+                            pos2(right_x - bw * 0.5, row_r.center().y),
                             vec2(bw, 20.0),
                         );
                         ui.painter().rect_filled(br, CornerRadius::same(6), p.accent_tint);
@@ -2654,14 +2764,14 @@ impl App {
                     }
 
                     if resp.clicked() {
-                        toggle_opt = Some((active_step, opt.label.clone(), qi.multi_select));
+                        toggle_opt = Some((active_step, opt.label.clone(), qi.multi_select, false));
                     }
                 }
 
-                // Footer Controls (for multi-question OR multi-select OR dismissible reply questions)
-                let show_footer = !is_single_instant || q.submit_mode == QuestionSubmitMode::ReplyMessage;
+                // Footer Controls (keyboard hint + step progress + actions)
+                let show_footer = true;
                 if show_footer {
-                    ui.add_space(12.0);
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let answered_count = (0..total_q)
@@ -2670,8 +2780,19 @@ impl App {
 
                         if total_q > 1 {
                             ui.label(
-                                RichText::new(format!("{answered_count} of {total_q} answered"))
-                                    .font(FontId::proportional(11.5))
+                                RichText::new(format!("{answered_count} of {total_q} answered · ↑↓ Enter"))
+                                    .font(FontId::proportional(11.0))
+                                    .color(p.text_faint),
+                            );
+                        } else {
+                            let hint = if qi.multi_select {
+                                "↑↓ navigate · Enter toggle · ⌘Enter submit"
+                            } else {
+                                "↑↓ navigate · Enter select"
+                            };
+                            ui.label(
+                                RichText::new(hint)
+                                    .font(FontId::proportional(11.0))
                                     .color(p.text_faint),
                             );
                         }
@@ -2724,12 +2845,17 @@ impl App {
             ui.ctx().request_repaint();
         }
 
+        if let Some(h) = hovered_opt
+            && let Some(chat) = self.chats.get_mut(&pane_id)
+        {
+            chat.question_draft.focused_opt = h;
+        }
         // Apply option clicks & step changes
         if dismiss_now {
             self.actions.push(Action::ChatDismissQuestion(pane_id));
             return;
         }
-        if let Some((step_ix, label, multi)) = toggle_opt {
+        if let Some((step_ix, label, multi, via_kb)) = toggle_opt {
             if is_single_instant {
                 let mut answers = std::collections::BTreeMap::new();
                 answers.insert(qi.id.clone(), vec![label]);
@@ -2756,6 +2882,15 @@ impl App {
                         .find(|ix| chat.question_draft.selections.get(ix).is_none_or(Vec::is_empty))
                     {
                         chat.question_draft.active_step = next_unanswered;
+                        chat.question_draft.focused_opt = 0;
+                    } else if via_kb {
+                        // Keyboard `Enter` on the last question when all steps are answered
+                        // submits right away for zero-friction TUI-speed flow!
+                        let all_answered = (0..total_q)
+                            .all(|ix| chat.question_draft.selections.get(&ix).is_some_and(|v| !v.is_empty()));
+                        if all_answered {
+                            submit_now = true;
+                        }
                     }
                 }
             }
@@ -2764,6 +2899,7 @@ impl App {
             && let Some(chat) = self.chats.get_mut(&pane_id)
         {
             chat.question_draft.active_step = step.min(total_q - 1);
+            chat.question_draft.focused_opt = 0;
         }
         if submit_now {
             let mut answers = std::collections::BTreeMap::new();
@@ -4840,7 +4976,7 @@ fn render_chat_items(
                         .or_else(|| chat.turn_started_at.map(|t| t.elapsed().as_millis() as u64))
                         .map(|a| recorded_ms.saturating_add(a))
                 } else {
-                    has_dur.then_some(recorded_ms)
+                    (has_dur && recorded_ms >= 10).then_some(recorded_ms)
                 };
 
                 let dur_badge = live_ms.map(format_duration_ms);
@@ -5279,7 +5415,7 @@ fn render_chat_items(
                     if clicked_retry {
                         *clicked_retry_out = true;
                     }
-                } else if !done {
+                } else if !done && chat.turn_state == TurnState::Running {
                     let live_ms = chat.turn_started_at.map(|t| t.elapsed().as_millis() as u64);
                     let t = ui.input(|inp| inp.time);
                     let pulse = 0.5 + 0.5 * ((t * 4.2).sin() as f32 * 0.5 + 0.5);
@@ -6308,6 +6444,29 @@ struct InlineLinkSpan {
     url: String,
 }
 
+/// Computes per-row bounding boxes for characters `start..end` inside a laid-out `Galley`.
+/// Uses `prefer_next_row: true` for each character's start and `prefer_next_row: false` for its end
+/// so spans starting right after a soft line wrap stay strictly on the wrapped row (never painting
+/// a phantom box at the end of the preceding row).
+fn inline_char_boxes(galley: &egui::Galley, start: usize, end: usize) -> Vec<Rect> {
+    let mut out: Vec<Rect> = Vec::new();
+    for i in start..end {
+        let mut ca = egui::text::CCursor::new(i);
+        ca.prefer_next_row = true;
+        let a = galley.pos_from_cursor(ca);
+        let b = galley.pos_from_cursor(egui::text::CCursor::new(i + 1));
+        if (b.min.y - a.min.y).abs() >= 0.5 || b.min.x <= a.min.x {
+            continue;
+        }
+        let r = Rect::from_min_max(a.min, pos2(b.min.x, a.max.y));
+        match out.last_mut() {
+            Some(l) if (l.min.y - r.min.y).abs() < 0.5 => *l = l.union(r),
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
 fn render_inline_markdown_label(
     ui: &mut Ui,
     text: &str,
@@ -6316,17 +6475,54 @@ fn render_inline_markdown_label(
     p: &style::Palette,
     clicked_link_out: &mut Option<String>,
 ) {
-    let (mut job, links) = layout_inline_markdown(text, size, heading, p);
-    if links.is_empty() {
+    let (mut job, links, code_spans) = layout_inline_markdown(text, size, heading, p);
+    if links.is_empty() && code_spans.is_empty() {
         ui.add(egui::Label::new(job).wrap().selectable(true));
         return;
     }
     let avail_w = ui.available_width().max(40.0);
     job.wrap.max_width = avail_w;
     let galley = ui.painter().layout_job(job.clone());
+    // Reserve a painter slot behind the selectable text label for rounded inline-code pills.
+    let bg_slot = (!code_spans.is_empty()).then(|| ui.painter().add(egui::Shape::Noop));
     let resp = ui.add(egui::Label::new(job).wrap().selectable(true));
 
-    if resp.hovered()
+    if let Some(slot) = bg_slot {
+        let dark = p.is_dark();
+        let pill_fill = if dark {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+        } else {
+            Color32::from_rgba_unmultiplied(20, 22, 26, 13)
+        };
+        let pill_stroke = Stroke::new(1.0, style::soft(p.border, if dark { 0.88 } else { 0.78 }));
+        let mut shapes: Vec<egui::Shape> = Vec::with_capacity(code_spans.len() * 2);
+        let origin = resp.rect.min.to_vec2();
+        for &(cs, ce) in &code_spans {
+            for raw_box in inline_char_boxes(&galley, cs, ce) {
+                let shifted = raw_box.translate(origin);
+                // Hug the actual glyph box symmetrically instead of stretching down across full line_height leading.
+                let top = shifted.top() + 1.0;
+                let bottom = (shifted.top() + size * 1.24).min(shifted.bottom() - 1.0).max(top + size);
+                let pill_r = Rect::from_min_max(
+                    pos2((shifted.left() - 3.5).max(resp.rect.left() - 3.5), top),
+                    pos2(shifted.right() + 3.5, bottom),
+                );
+                shapes.push(egui::Shape::rect_filled(pill_r, CornerRadius::same(5), pill_fill));
+                shapes.push(egui::Shape::rect_stroke(
+                    pill_r,
+                    CornerRadius::same(5),
+                    pill_stroke,
+                    StrokeKind::Inside,
+                ));
+            }
+        }
+        if !shapes.is_empty() {
+            ui.painter().set(slot, egui::Shape::Vec(shapes));
+        }
+    }
+
+    if !links.is_empty()
+        && resp.hovered()
         && let Some(pointer) = ui.input(|i| i.pointer.hover_pos())
         && resp.rect.contains(pointer)
         && ui.ctx().layer_id_at(pointer) == Some(ui.layer_id())
@@ -6382,10 +6578,12 @@ fn layout_inline_markdown(
     size: f32,
     heading: bool,
     p: &style::Palette,
-) -> (egui::text::LayoutJob, Vec<InlineLinkSpan>) {
+) -> (egui::text::LayoutJob, Vec<InlineLinkSpan>, Vec<(usize, usize)>) {
     let mut job = egui::text::LayoutJob::default();
     let mut links = Vec::new();
+    let mut code_spans = Vec::new();
     let mut char_cursor = 0usize;
+    let mut pending_space = 0.0_f32;
     let lh = Some(size * 1.6);
     let base_fmt = egui::TextFormat {
         font_id: if heading { style::semibold(size) } else { FontId::proportional(size) },
@@ -6416,7 +6614,7 @@ fn layout_inline_markdown(
     let code_fmt = egui::TextFormat {
         font_id: style::mono((size - 1.5).max(11.0)),
         color: p.text,
-        background: p.hover,
+        background: Color32::TRANSPARENT,
         line_height: lh,
         ..Default::default()
     };
@@ -6427,9 +6625,17 @@ fn layout_inline_markdown(
         ..Default::default()
     };
 
-    let push_seg = |job: &mut egui::text::LayoutJob, cursor: &mut usize, s: &str, fmt: egui::TextFormat| -> (usize, usize) {
+    let push_seg = |job: &mut egui::text::LayoutJob,
+                    cursor: &mut usize,
+                    pending_sp: &mut f32,
+                    s: &str,
+                    extra_lead: f32,
+                    fmt: egui::TextFormat|
+     -> (usize, usize) {
         let start = *cursor;
-        job.append(s, 0.0, fmt);
+        let lead = (*pending_sp).max(extra_lead);
+        *pending_sp = 0.0;
+        job.append(s, lead, fmt);
         *cursor += s.chars().count();
         (start, *cursor)
     };
@@ -6455,21 +6661,34 @@ fn layout_inline_markdown(
         match earliest {
             Some((b, 0)) => {
                 if b > 0 {
-                    push_seg(&mut job, &mut char_cursor, &rest[..b], base_fmt.clone());
+                    push_seg(&mut job, &mut char_cursor, &mut pending_space, &rest[..b], 0.0, base_fmt.clone());
                 }
                 let after = &rest[b + 1..];
                 if let Some(end) = after.find('`') {
-                    push_seg(&mut job, &mut char_cursor, &after[..end], code_fmt.clone());
+                    let span = &after[..end];
+                    if !span.is_empty() {
+                        let lead = if char_cursor == 0 { 3.5 } else { 4.0 };
+                        let (cs, ce) = push_seg(
+                            &mut job,
+                            &mut char_cursor,
+                            &mut pending_space,
+                            span,
+                            lead,
+                            code_fmt.clone(),
+                        );
+                        code_spans.push((cs, ce));
+                        pending_space = 4.0;
+                    }
                     rest = &after[end + 1..];
                 } else {
                     // Unmatched backtick: emit literally and continue formatting the rest.
-                    push_seg(&mut job, &mut char_cursor, "`", base_fmt.clone());
+                    push_seg(&mut job, &mut char_cursor, &mut pending_space, "`", 0.0, base_fmt.clone());
                     rest = after;
                 }
             }
             Some((s, 1)) => {
                 if s > 0 {
-                    push_seg(&mut job, &mut char_cursor, &rest[..s], base_fmt.clone());
+                    push_seg(&mut job, &mut char_cursor, &mut pending_space, &rest[..s], 0.0, base_fmt.clone());
                 }
                 let after = &rest[s + 2..];
                 if let Some(end) = after.find("**") {
@@ -6478,32 +6697,45 @@ fn layout_inline_markdown(
                     let mut sub = inner;
                     while let Some(cb) = sub.find('`') {
                         if cb > 0 {
-                            push_seg(&mut job, &mut char_cursor, &sub[..cb], bold_fmt.clone());
+                            push_seg(&mut job, &mut char_cursor, &mut pending_space, &sub[..cb], 0.0, bold_fmt.clone());
                         }
                         let c_after = &sub[cb + 1..];
                         if let Some(ce) = c_after.find('`') {
-                            let mut bold_code = code_fmt.clone();
-                            bold_code.font_id = style::mono_semibold((size - 1.5).max(11.0));
-                            push_seg(&mut job, &mut char_cursor, &c_after[..ce], bold_code);
+                            let span = &c_after[..ce];
+                            if !span.is_empty() {
+                                let mut bold_code = code_fmt.clone();
+                                bold_code.font_id = style::mono_semibold((size - 1.5).max(11.0));
+                                let lead = if char_cursor == 0 { 3.5 } else { 4.0 };
+                                let (cs, ce_i) = push_seg(
+                                    &mut job,
+                                    &mut char_cursor,
+                                    &mut pending_space,
+                                    span,
+                                    lead,
+                                    bold_code,
+                                );
+                                code_spans.push((cs, ce_i));
+                                pending_space = 4.0;
+                            }
                             sub = &c_after[ce + 1..];
                         } else {
-                            push_seg(&mut job, &mut char_cursor, "`", bold_fmt.clone());
+                            push_seg(&mut job, &mut char_cursor, &mut pending_space, "`", 0.0, bold_fmt.clone());
                             sub = c_after;
                         }
                     }
                     if !sub.is_empty() {
-                        push_seg(&mut job, &mut char_cursor, sub, bold_fmt.clone());
+                        push_seg(&mut job, &mut char_cursor, &mut pending_space, sub, 0.0, bold_fmt.clone());
                     }
                     rest = &after[end + 2..];
                 } else {
-                    push_seg(&mut job, &mut char_cursor, "**", base_fmt.clone());
+                    push_seg(&mut job, &mut char_cursor, &mut pending_space, "**", 0.0, base_fmt.clone());
                     rest = after;
                 }
             }
             Some((l, 2)) => {
                 let (_, label_end, close_paren) = next_link.unwrap();
                 if l > 0 {
-                    push_seg(&mut job, &mut char_cursor, &rest[..l], base_fmt.clone());
+                    push_seg(&mut job, &mut char_cursor, &mut pending_space, &rest[..l], 0.0, base_fmt.clone());
                 }
                 let raw_label = &rest[l + 1..label_end];
                 let url = &rest[label_end + 2..close_paren];
@@ -6514,9 +6746,20 @@ fn layout_inline_markdown(
                 {
                     let mut link_code = code_fmt.clone();
                     link_code.color = p.accent_text;
-                    push_seg(&mut job, &mut char_cursor, inner_code, link_code)
+                    let lead = if char_cursor == 0 { 3.5 } else { 4.0 };
+                    let range = push_seg(
+                        &mut job,
+                        &mut char_cursor,
+                        &mut pending_space,
+                        inner_code,
+                        lead,
+                        link_code,
+                    );
+                    code_spans.push(range);
+                    pending_space = 4.0;
+                    range
                 } else {
-                    push_seg(&mut job, &mut char_cursor, raw_label, link_fmt.clone())
+                    push_seg(&mut job, &mut char_cursor, &mut pending_space, raw_label, 0.0, link_fmt.clone())
                 };
                 links.push(InlineLinkSpan {
                     char_start: cs,
@@ -6527,32 +6770,32 @@ fn layout_inline_markdown(
             }
             Some((s, 3)) => {
                 if s > 0 {
-                    push_seg(&mut job, &mut char_cursor, &rest[..s], base_fmt.clone());
+                    push_seg(&mut job, &mut char_cursor, &mut pending_space, &rest[..s], 0.0, base_fmt.clone());
                 }
                 let after = &rest[s + 2..];
                 if let Some(end) = after.find("~~") {
-                    push_seg(&mut job, &mut char_cursor, &after[..end], strike_fmt.clone());
+                    push_seg(&mut job, &mut char_cursor, &mut pending_space, &after[..end], 0.0, strike_fmt.clone());
                     rest = &after[end + 2..];
                 } else {
-                    push_seg(&mut job, &mut char_cursor, "~~", base_fmt.clone());
+                    push_seg(&mut job, &mut char_cursor, &mut pending_space, "~~", 0.0, base_fmt.clone());
                     rest = after;
                 }
             }
             Some((s, 4)) => {
                 let (_, end) = next_italic.unwrap();
                 if s > 0 {
-                    push_seg(&mut job, &mut char_cursor, &rest[..s], base_fmt.clone());
+                    push_seg(&mut job, &mut char_cursor, &mut pending_space, &rest[..s], 0.0, base_fmt.clone());
                 }
-                push_seg(&mut job, &mut char_cursor, &rest[s + 1..end], italic_fmt.clone());
+                push_seg(&mut job, &mut char_cursor, &mut pending_space, &rest[s + 1..end], 0.0, italic_fmt.clone());
                 rest = &rest[end + 1..];
             }
             _ => {
-                push_seg(&mut job, &mut char_cursor, rest, base_fmt.clone());
+                push_seg(&mut job, &mut char_cursor, &mut pending_space, rest, 0.0, base_fmt.clone());
                 break;
             }
         }
     }
-    (job, links)
+    (job, links, code_spans)
 }
 
 /// Finds the first `[label](url)` Markdown link in `s`, returning `(open_bracket, close_bracket, close_paren)`.
@@ -6653,12 +6896,17 @@ fn paint_model_trigger(
     model_label: &str,
     profile_tag: Option<&str>,
     open: bool,
+    max_width: f32,
     p: &style::Palette,
 ) -> egui::Response {
     let fg = if open { p.text } else { p.text_muted };
-    let g_lbl = ui.painter().layout_no_wrap(truncate_line(model_label, 24), style::medium(12.0), fg);
     let g_prof = profile_tag.map(|t| ui.painter().layout_no_wrap(format!("· {t}"), style::mono(10.5), p.text_faint));
-    let w = 8.0 + 13.0 + 6.0 + g_lbl.size().x + g_prof.as_ref().map_or(0.0, |g| 5.0 + g.size().x) + 5.0 + 10.0 + 7.0;
+    let chrome_w = 8.0 + 13.0 + 6.0 + g_prof.as_ref().map_or(0.0, |g| 5.0 + g.size().x) + 5.0 + 10.0 + 7.0;
+    let max_lbl_w = (max_width - chrome_w).max(36.0);
+    let mut lbl_job = egui::text::LayoutJob::simple_singleline(model_label.to_string(), style::medium(12.0), fg);
+    lbl_job.wrap = egui::text::TextWrapping::truncate_at_width(max_lbl_w);
+    let g_lbl = ui.painter().layout_job(lbl_job);
+    let w = (chrome_w + g_lbl.size().x).min(max_width);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -6982,6 +7230,14 @@ fn render_turn_footer(
     let mut retry_click = false;
     let _row = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
+        let row_avail_w = ui.available_width();
+        let right_actions_w = if show_retry { 122.0 } else { 62.0 };
+        let extras_w = effort_lbl.map_or(0.0, |e| 16.0 + e.len() as f32 * 6.2)
+            + dur_str.as_ref().map_or(0.0, |d| 28.0 + d.len() as f32 * 6.5)
+            + tok_str.as_ref().map_or(0.0, |t| 16.0 + t.len() as f32 * 6.5)
+            + cost_str.as_ref().map_or(0.0, |c| 16.0 + c.len() as f32 * 6.5);
+        let short_model = model_lbl.strip_prefix("OpenCode/").unwrap_or(model_lbl);
+        let max_model_w = (row_avail_w - right_actions_w - extras_w - 28.0).clamp(48.0, 260.0);
 
         // Left metadata cluster with detailed SDK breakdown tooltip on hover
         let meta_resp = ui
@@ -6997,11 +7253,13 @@ fn render_turn_footer(
                         p.text_faint,
                     );
                 }
-                ui.label(
-                    RichText::new(model_lbl)
-                        .font(style::medium(11.0))
-                        .color(p.text_muted),
+                let mut ml_job = egui::text::LayoutJob::simple_singleline(
+                    short_model.to_string(),
+                    style::medium(11.0),
+                    p.text_muted,
                 );
+                ml_job.wrap = egui::text::TextWrapping::truncate_at_width(max_model_w);
+                ui.label(ml_job);
                 if let Some(eff) = effort_lbl {
                     ui.label(RichText::new("·").font(FontId::proportional(11.0)).color(p.text_ghost));
                     ui.label(RichText::new(eff).font(FontId::proportional(11.0)).color(p.text_faint));

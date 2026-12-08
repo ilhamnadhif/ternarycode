@@ -333,7 +333,10 @@ fn parse_claude_records(records: &[Value]) -> Vec<ChatItem> {
             "user" => {
                 if let Some(s) = content.as_str() {
                     let t = s.trim();
-                    if !t.is_empty() && !t.starts_with("<local-command") {
+                    if !t.is_empty()
+                        && !t.starts_with("<local-command")
+                        && !t.starts_with("<command-name>")
+                    {
                         out.push(ChatItem::User { id: next(), text: t.to_string(), attachments: Vec::new() });
                     }
                 } else if let Some(arr) = content.as_array() {
@@ -396,6 +399,9 @@ fn parse_claude_records(records: &[Value]) -> Vec<ChatItem> {
                             }
                             "tool_use" => {
                                 let name = b.get("name").and_then(Value::as_str).unwrap_or("Tool");
+                                if matches!(name, "AskUserQuestion" | "TodoWrite") {
+                                    continue;
+                                }
                                 let cid = b.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                                 let inp = b.get("input");
                                 let target = summarize_tool_target(name, inp);

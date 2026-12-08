@@ -105,11 +105,16 @@ pub async fn run(
 
     let mut ready_sent = false;
     let mut session_id = cfg.resume_session_id.clone();
+    let mut current_model_id: Option<String> = cli_model.clone();
+    let mut live_msg_model: Option<String> = None;
+    let mut interrupt_requested = false;
     let mut streamed_text_in_turn = false;
     let mut streamed_thinking_in_turn = false;
     let mut seen_tools: HashSet<String> = HashSet::new();
+    let mut suppressed_tools: HashSet<String> = HashSet::new();
     let mut block_tools: HashMap<u64, (String, String, String)> = HashMap::new();
     let mut pending_question_inputs: HashMap<String, Value> = HashMap::new();
+    let mut pending_approval_meta: HashMap<String, (String, Option<Value>)> = HashMap::new();
     let mut live_msg_input: u64 = 0;
     let mut live_msg_output: u64 = 0;
 
@@ -145,6 +150,14 @@ pub async fn run(
                     "control_response" => {
                         let resp = v.get("response");
                         let rid = resp.and_then(|r| r.get("request_id")).and_then(Value::as_str).unwrap_or("");
+                        let resp_sub = resp.and_then(|r| r.get("subtype")).and_then(Value::as_str).unwrap_or("");
+                        if resp_sub == "error" {
+                            let err_msg = resp
+                                .and_then(|r| r.get("error"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("Claude control request failed");
+                            emit(ChatEvent::Error(err_msg.to_string()));
+                        }
                         if rid == init_req_id && !ready_sent {
                             ready_sent = true;
                             let inner = resp.and_then(|r| r.get("response"));
@@ -157,6 +170,7 @@ pub async fn run(
                             let current_model = desired_model
                                 .clone()
                                 .or_else(|| models.first().map(|m| m.id.clone()));
+                            current_model_id = current_model.clone();
                             let efforts = models
                                 .iter()
                                 .find(|m| Some(m.id.as_str()) == current_model.as_deref())
@@ -201,7 +215,10 @@ pub async fn run(
                                 let _ = proc.send_json(&json!({
                                     "type": "control_request",
                                     "request_id": rid,
-                                    "request": { "subtype": "set_effort", "effort": de }
+                                    "request": {
+                                        "subtype": "apply_flag_settings",
+                                        "settings": { "effortLevel": de }
+                                    }
                                 }));
                             }
                             if let Some(ref dmd) = desired_mode
@@ -246,29 +263,45 @@ pub async fn run(
                             }
                             let detail = summarize_tool_target(tool_name, Some(&input));
                             let title = format!("Allow {tool_name}");
+                            let suggestions = req
+                                .get("permission_suggestions")
+                                .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                                .cloned();
+                            let has_suggestions = suggestions.is_some();
+                            pending_approval_meta.insert(rid.clone(), (tool_name.to_string(), suggestions));
+                            let mut options = vec![ApprovalOption {
+                                id: "allow".into(),
+                                label: "Allow".into(),
+                                decision: ApprovalDecision::AllowOnce,
+                            }];
+                            if has_suggestions {
+                                options.push(ApprovalOption {
+                                    id: "allow_session".into(),
+                                    label: "Always in session".into(),
+                                    decision: ApprovalDecision::AllowSession,
+                                });
+                            }
+                            options.push(ApprovalOption {
+                                id: "deny".into(),
+                                label: "Deny".into(),
+                                decision: ApprovalDecision::Deny,
+                            });
                             emit(ChatEvent::ApprovalRequested(PendingApproval {
                                 request_id: rid,
                                 title,
                                 detail,
                                 cwd: Some(cfg.cwd.display().to_string()),
-                                options: vec![
-                                    ApprovalOption {
-                                        id: "allow".into(),
-                                        label: "Allow".into(),
-                                        decision: ApprovalDecision::AllowOnce,
-                                    },
-                                    ApprovalOption {
-                                        id: "allow_session".into(),
-                                        label: "Always in session".into(),
-                                        decision: ApprovalDecision::AllowSession,
-                                    },
-                                    ApprovalOption {
-                                        id: "deny".into(),
-                                        label: "Deny".into(),
-                                        decision: ApprovalDecision::Deny,
-                                    },
-                                ],
+                                options,
                                 raw_input: input,
+                            }));
+                        } else if !rid.is_empty() {
+                            let _ = proc.send_json(&json!({
+                                "type": "control_response",
+                                "response": {
+                                    "subtype": "error",
+                                    "request_id": rid,
+                                    "error": format!("Unsupported control request: {sub}")
+                                }
                             }));
                         }
                     }
@@ -276,6 +309,18 @@ pub async fn run(
                         if let Some(ev) = v.get("event") {
                             match ev.get("type").and_then(Value::as_str).unwrap_or("") {
                                 "message_start" => {
+                                    // Reset per-message streaming flags so follow-up assistant messages
+                                    // after a tool call still fall back cleanly if not streamed via deltas.
+                                    streamed_text_in_turn = false;
+                                    streamed_thinking_in_turn = false;
+                                    if let Some(m) = ev
+                                        .get("message")
+                                        .and_then(|msg| msg.get("model"))
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        live_msg_model = Some(m.to_string());
+                                    }
                                     if let Some(u) = ev.get("message").and_then(|m| m.get("usage")) {
                                         let inp = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0)
                                             + u.get("cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0)
@@ -311,7 +356,11 @@ pub async fn run(
                                         let cid = cb.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                                         let name = cb.get("name").and_then(Value::as_str).unwrap_or("Tool").to_string();
                                         block_tools.insert(idx, (cid.clone(), name.clone(), String::new()));
-                                        if !cid.is_empty() && seen_tools.insert(cid.clone()) {
+                                        if matches!(name.as_str(), "AskUserQuestion" | "TodoWrite") {
+                                            if !cid.is_empty() {
+                                                suppressed_tools.insert(cid);
+                                            }
+                                        } else if !cid.is_empty() && seen_tools.insert(cid.clone()) {
                                             emit(ChatEvent::ToolStarted {
                                                 call_id: cid,
                                                 kind: classify_tool(&name),
@@ -370,16 +419,24 @@ pub async fn run(
                                                 });
                                             }
                                         }
-                                        let target = summarize_tool_target(&name, Some(&parsed));
-                                        let diff = synthesize_edit_diff(Some(&parsed));
-                                        emit(ChatEvent::ToolStarted {
-                                            call_id: cid,
-                                            kind: classify_tool(&name),
-                                            title: name,
-                                            target,
-                                            input_preview: serde_json::to_string_pretty(&parsed).ok(),
-                                            diff,
-                                        });
+                                        if matches!(name.as_str(), "AskUserQuestion" | "TodoWrite")
+                                            || suppressed_tools.contains(&cid)
+                                        {
+                                            if !cid.is_empty() {
+                                                suppressed_tools.insert(cid);
+                                            }
+                                        } else {
+                                            let target = summarize_tool_target(&name, Some(&parsed));
+                                            let diff = synthesize_edit_diff(Some(&parsed));
+                                            emit(ChatEvent::ToolStarted {
+                                                call_id: cid,
+                                                kind: classify_tool(&name),
+                                                title: name,
+                                                target,
+                                                input_preview: serde_json::to_string_pretty(&parsed).ok(),
+                                                diff,
+                                            });
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -419,9 +476,15 @@ pub async fn run(
                                                 });
                                             }
                                         }
-                                        let target = summarize_tool_target(&name, inp);
-                                        let diff = synthesize_edit_diff(inp);
-                                        if !cid.is_empty() {
+                                        if matches!(name.as_str(), "AskUserQuestion" | "TodoWrite")
+                                            || suppressed_tools.contains(&cid)
+                                        {
+                                            if !cid.is_empty() {
+                                                suppressed_tools.insert(cid);
+                                            }
+                                        } else if !cid.is_empty() {
+                                            let target = summarize_tool_target(&name, inp);
+                                            let diff = synthesize_edit_diff(inp);
                                             seen_tools.insert(cid.clone());
                                             emit(ChatEvent::ToolStarted {
                                                 call_id: cid,
@@ -443,6 +506,9 @@ pub async fn run(
                             for b in arr {
                                 if b.get("type").and_then(Value::as_str) == Some("tool_result") {
                                     let cid = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("").to_string();
+                                    if !cid.is_empty() && suppressed_tools.contains(&cid) {
+                                        continue;
+                                    }
                                     let is_err = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                                     let output = extract_text_content(b.get("content"));
                                     emit(ChatEvent::ToolCompleted {
@@ -457,7 +523,8 @@ pub async fn run(
                     }
                     "result" => {
                         let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                        let err = if is_err {
+                        let was_interrupted = std::mem::take(&mut interrupt_requested);
+                        let raw_err = if is_err {
                             v.get("result")
                                 .and_then(Value::as_str)
                                 .filter(|s| !s.trim().is_empty())
@@ -477,6 +544,17 @@ pub async fn run(
                         } else {
                             None
                         };
+                        // Suppress Claude's internal abort diagnostic (`[ede_diagnostic] ...`) when
+                        // the user intentionally stopped an active turn.
+                        let err = match raw_err {
+                            Some(ref msg)
+                                if was_interrupted
+                                    || msg.trim_start().starts_with("[ede_diagnostic]") =>
+                            {
+                                None
+                            }
+                            other => other,
+                        };
                         let duration_ms = v.get("duration_ms").and_then(Value::as_u64);
                         let cost_usd = v.get("total_cost_usd").and_then(Value::as_f64);
                         let u = v.get("usage");
@@ -490,8 +568,10 @@ pub async fn run(
                             .get("modelUsage")
                             .and_then(Value::as_object)
                             .and_then(|obj| {
-                                obj.values()
-                                    .find_map(|m| m.get("contextWindow").and_then(Value::as_u64))
+                                select_claude_context_window(
+                                    obj,
+                                    live_msg_model.as_deref().or(current_model_id.as_deref()),
+                                )
                             })
                             .unwrap_or(0);
                         let used_now = live_msg_input.saturating_add(live_msg_output);
@@ -521,9 +601,11 @@ pub async fn run(
                         };
                         streamed_text_in_turn = false;
                         streamed_thinking_in_turn = false;
+                        live_msg_model = None;
                         live_msg_input = 0;
                         live_msg_output = 0;
                         seen_tools.clear();
+                        suppressed_tools.clear();
                         block_tools.clear();
                         emit(ChatEvent::TurnCompleted { error: err, usage });
                     }
@@ -536,9 +618,12 @@ pub async fn run(
                 };
                 match cmd {
                     ChatCommand::SendPrompt { text, attachments, .. } => {
+                        interrupt_requested = false;
                         streamed_text_in_turn = false;
                         streamed_thinking_in_turn = false;
+                        live_msg_model = None;
                         seen_tools.clear();
+                        suppressed_tools.clear();
                         block_tools.clear();
                         emit(ChatEvent::TurnStarted { turn_id: None });
                         let content = build_claude_user_content(&text, &attachments);
@@ -548,9 +633,12 @@ pub async fn run(
                         }));
                     }
                     ChatCommand::Compact => {
+                        interrupt_requested = false;
                         streamed_text_in_turn = false;
                         streamed_thinking_in_turn = false;
+                        live_msg_model = None;
                         seen_tools.clear();
+                        suppressed_tools.clear();
                         block_tools.clear();
                         emit(ChatEvent::TurnStarted { turn_id: None });
                         let _ = proc.send_json(&json!({
@@ -559,6 +647,7 @@ pub async fn run(
                         }));
                     }
                     ChatCommand::Interrupt => {
+                        interrupt_requested = true;
                         let rid = format!("tc_int_{req_seq}");
                         req_seq += 1;
                         let _ = proc.send_json(&json!({
@@ -568,11 +657,27 @@ pub async fn run(
                         }));
                     }
                     ChatCommand::RespondApproval { request_id, decision, raw_input, .. } => {
+                        let meta = pending_approval_meta.remove(&request_id);
+                        let suggestions = meta.as_ref().and_then(|(_, s)| s.clone());
                         let response = match decision {
-                            ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession => json!({
+                            ApprovalDecision::AllowOnce => json!({
                                 "behavior": "allow",
                                 "updatedInput": raw_input
                             }),
+                            ApprovalDecision::AllowSession => {
+                                if let Some(perms) = suggestions.clone() {
+                                    json!({
+                                        "behavior": "allow",
+                                        "updatedInput": raw_input,
+                                        "updatedPermissions": perms
+                                    })
+                                } else {
+                                    json!({
+                                        "behavior": "allow",
+                                        "updatedInput": raw_input
+                                    })
+                                }
+                            }
                             ApprovalDecision::Deny => json!({
                                 "behavior": "deny",
                                 "message": "Denied by user"
@@ -586,6 +691,40 @@ pub async fn run(
                                 "response": response
                             }
                         }));
+                        // Keep the UI mode pill in sync when the user approves plan transitions.
+                        if decision != ApprovalDecision::Deny
+                            && let Some((tool_name, _)) = meta
+                        {
+                            let next_mode = if tool_name == "ExitPlanMode" {
+                                let from_sug = suggestions
+                                    .as_ref()
+                                    .and_then(Value::as_array)
+                                    .and_then(|arr| {
+                                        arr.iter().find_map(|s| {
+                                            (s.get("type").and_then(Value::as_str) == Some("setMode"))
+                                                .then(|| s.get("mode").and_then(Value::as_str))
+                                                .flatten()
+                                                .map(str::to_string)
+                                        })
+                                    });
+                                Some(from_sug.unwrap_or_else(|| "default".to_string()))
+                            } else if tool_name == "EnterPlanMode" {
+                                Some("plan".to_string())
+                            } else {
+                                None
+                            };
+                            if let Some(mode) = next_mode {
+                                cfg.mode = Some(mode.clone());
+                                emit(ChatEvent::ConfigUpdated {
+                                    models: None,
+                                    current_model: None,
+                                    efforts: None,
+                                    current_effort: None,
+                                    modes: None,
+                                    current_mode: Some(mode),
+                                });
+                            }
+                        }
                     }
                     ChatCommand::RespondQuestion { request_id, answers } => {
                         let mut updated = pending_question_inputs
@@ -612,6 +751,7 @@ pub async fn run(
                     }
                     ChatCommand::SetModel(model) => {
                         cfg.model = Some(model.clone());
+                        current_model_id = Some(model.clone());
                         let rid = format!("tc_mdl_{req_seq}");
                         req_seq += 1;
                         let _ = proc.send_json(&json!({
@@ -637,7 +777,10 @@ pub async fn run(
                         let _ = proc.send_json(&json!({
                             "type": "control_request",
                             "request_id": rid,
-                            "request": { "subtype": "set_effort", "effort": effort }
+                            "request": {
+                                "subtype": "apply_flag_settings",
+                                "settings": { "effortLevel": effort }
+                            }
                         }));
                     }
                     ChatCommand::Steer { .. } => {}
@@ -653,6 +796,38 @@ pub async fn run(
     let _ = proc.child.start_kill();
     let code = proc.child.wait().await.ok().and_then(|s| s.code());
     emit(ChatEvent::Exited { code, stderr_tail });
+}
+
+fn select_claude_context_window(
+    model_usage: &serde_json::Map<String, Value>,
+    preferred_model: Option<&str>,
+) -> Option<u64> {
+    if let Some(pref) = preferred_model.map(|s| s.to_ascii_lowercase())
+        && let Some(win) = model_usage
+            .iter()
+            .find(|(k, _)| {
+                let kl = k.to_ascii_lowercase();
+                kl == pref || kl.contains(&pref) || pref.contains(&kl)
+            })
+            .and_then(|(_, m)| m.get("contextWindow").and_then(Value::as_u64))
+            .filter(|&w| w > 0)
+    {
+        return Some(win);
+    }
+    // Otherwise pick the entry with the highest token activity (the main conversation model,
+    // never a tiny auxiliary Haiku subagent call), falling back to the largest context window.
+    model_usage
+        .values()
+        .filter_map(|m| {
+            let win = m.get("contextWindow").and_then(Value::as_u64).filter(|&w| w > 0)?;
+            let traffic = m.get("inputTokens").and_then(Value::as_u64).unwrap_or(0)
+                .saturating_add(m.get("cacheReadInputTokens").and_then(Value::as_u64).unwrap_or(0))
+                .saturating_add(m.get("cacheCreationInputTokens").and_then(Value::as_u64).unwrap_or(0))
+                .saturating_add(m.get("outputTokens").and_then(Value::as_u64).unwrap_or(0));
+            Some((traffic, win))
+        })
+        .max()
+        .map(|(_, win)| win)
 }
 
 fn parse_claude_models(inner: Option<&Value>) -> Vec<ModelOption> {
@@ -787,4 +962,51 @@ fn build_claude_user_content(text: &str, attachments: &[ChatAttachment]) -> Valu
     }
     blocks.push(json!({ "type": "text", "text": final_text }));
     Value::Array(blocks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_context_window_prefers_active_model_over_haiku_subagent() {
+        let map = json!({
+            "claude-haiku-4-5-20251001": {
+                "inputTokens": 400,
+                "outputTokens": 50,
+                "contextWindow": 200_000
+            },
+            "claude-opus-4-6[1m]": {
+                "inputTokens": 12000,
+                "cacheReadInputTokens": 45000,
+                "outputTokens": 1200,
+                "contextWindow": 1_000_000
+            }
+        });
+        let obj = map.as_object().unwrap();
+        assert_eq!(select_claude_context_window(obj, Some("claude-opus-4-6")), Some(1_000_000));
+        // Even with generic "default" alias, highest-traffic model wins over auxiliary Haiku!
+        assert_eq!(select_claude_context_window(obj, Some("default")), Some(1_000_000));
+    }
+
+    #[test]
+    fn parse_ask_user_question_sets_rpc_mode() {
+        let inp = json!({
+            "questions": [{
+                "question": "Which stack?",
+                "header": "Stack",
+                "options": [
+                    { "label": "Rust", "description": "Fast & safe" },
+                    { "label": "Python", "description": "Rapid prototyping" }
+                ],
+                "multiSelect": false
+            }]
+        });
+        let pq = parse_ask_user_question("req_42", &inp).expect("parsed");
+        assert_eq!(pq.request_id, "req_42");
+        assert_eq!(pq.submit_mode, crate::model::QuestionSubmitMode::Rpc);
+        assert_eq!(pq.questions.len(), 1);
+        assert_eq!(pq.questions[0].options.len(), 2);
+        assert_eq!(pq.questions[0].options[0].description.as_deref(), Some("Fast & safe"));
+    }
 }

@@ -485,6 +485,26 @@ pub fn profile_env(profile: &AgentProfile, home: &Path, data_dir: &Path) -> BTre
                 env.insert("TC_PROFILE_DIR".into(), dir_s);
             }
         }
+    } else {
+        // Default profile: preserve any app-level provider config dir env var so spawned agents
+        // and `resolved_config_dir` / `session_roots` always read and write the exact same path.
+        let preserve = |env: &mut BTreeMap<String, String>, key: &str| {
+            if let Ok(val) = std::env::var(key)
+                && !val.trim().is_empty()
+            {
+                env.insert(key.into(), val);
+            }
+        };
+        match profile.agent {
+            AgentKind::Claude => preserve(&mut env, "CLAUDE_CONFIG_DIR"),
+            AgentKind::Codex => preserve(&mut env, "CODEX_HOME"),
+            AgentKind::Antigravity => preserve(&mut env, "AGY_DATA_DIR"),
+            AgentKind::Gemini => {
+                preserve(&mut env, "GEMINI_CLI_HOME");
+                preserve(&mut env, "GEMINI_CONFIG_DIR");
+            }
+            _ => {}
+        }
     }
     if let Some(key) = profile.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
         match profile.agent {

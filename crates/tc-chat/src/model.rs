@@ -799,6 +799,10 @@ pub enum ChatEvent {
     },
     ApprovalRequested(PendingApproval),
     QuestionRequested(PendingQuestion),
+    /// Server externally resolved/cancelled a pending approval or question request (e.g. Codex `serverRequest/resolved`).
+    ServerRequestResolved {
+        request_id: String,
+    },
     UsageUpdated(ContextUsage),
     TurnCompleted {
         error: Option<String>,
@@ -1051,6 +1055,7 @@ pub fn parse_questions_json(
         let Some(prompt) = q
             .get("question")
             .or_else(|| q.get("prompt"))
+            .or_else(|| q.get("title"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1342,5 +1347,27 @@ Fitur apa saja yang ingin disertakan?
         let agy_modes = fallback_modes(AgentKind::Antigravity);
         assert_eq!(resolve_mode_id(&agy_modes, "Accept edits").as_deref(), Some("accept-edits"));
         assert_eq!(resolve_mode_id(&agy_modes, "plan").as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn parses_codex_async_user_input_questions_with_title_field() {
+        let raw = json!([
+            {
+                "title": "Jenis kalkulator yang ingin dibuat?",
+                "options": ["Kalkulator dasar", "Kalkulator ilmiah", "Kalkulator keuangan"]
+            },
+            {
+                "title": "Platform yang dituju?",
+                "options": ["Web", "Mobile (Android/iOS)", "Desktop"]
+            }
+        ]);
+        let parsed = parse_questions_json("call_123", QuestionSubmitMode::ReplyMessage, &raw)
+            .expect("should parse AsyncUserInputQuestion array");
+        assert_eq!(parsed.submit_mode, QuestionSubmitMode::ReplyMessage);
+        assert_eq!(parsed.questions.len(), 2);
+        assert_eq!(parsed.questions[0].prompt, "Jenis kalkulator yang ingin dibuat?");
+        assert_eq!(parsed.questions[0].options.len(), 3);
+        assert_eq!(parsed.questions[1].prompt, "Platform yang dituju?");
+        assert_eq!(parsed.questions[1].options[0].label, "Web");
     }
 }

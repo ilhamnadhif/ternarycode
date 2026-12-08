@@ -217,7 +217,7 @@ pub fn terminal_handoff_command_with_config(
                 out.push_str(e);
             }
             if let Some(md) = clean_mode
-                && matches!(md, "on-request" | "never")
+                && matches!(md, "on-request" | "untrusted" | "never")
                 && !has_flag(&out, "-a")
                 && !has_flag(&out, "--ask-for-approval")
             {

@@ -88,6 +88,8 @@ pub enum ChatMsg {
 #[derive(Clone, Debug, Default)]
 pub struct QuestionDraft {
     pub active_step: usize,
+    /// Highlighted option index for keyboard arrow (`↑` / `↓` + `Enter`) navigation.
+    pub focused_opt: usize,
     /// Selected option labels keyed by question index (`0..questions.len()`).
     pub selections: BTreeMap<usize, Vec<String>>,
 }
@@ -445,8 +447,19 @@ impl ChatSession {
                 self.push_trace(true, "Compacted context".into(), detail);
             }
             ChatEvent::HistoryReplayed(items) => {
-                if (self.items.is_empty() || self.needs_rehydrate) && !items.is_empty() {
-                    let merged = merge_hydrated_items(&self.items, items);
+                let existing_has_rich = self.items.iter().any(|it| {
+                    matches!(it, ChatItem::Thinking { .. } | ChatItem::ToolCall { .. })
+                });
+                let replay_has_rich = items.iter().any(|it| {
+                    matches!(it, ChatItem::Thinking { .. } | ChatItem::ToolCall { .. })
+                });
+                let upgrade_rich = !existing_has_rich && replay_has_rich && self.turn_state == TurnState::Idle;
+                if (self.items.is_empty() || self.needs_rehydrate || upgrade_rich) && !items.is_empty() {
+                    let merged = if upgrade_rich {
+                        items
+                    } else {
+                        merge_hydrated_items(&self.items, items)
+                    };
                     let max_id = merged.len() as u64 + 1;
                     self.items = merged;
                     self.has_turns = true;
@@ -471,6 +484,9 @@ impl ChatSession {
                 }
                 if let Some(ef) = efforts {
                     self.capabilities.supports_effort = !ef.is_empty();
+                    if ef.is_empty() {
+                        self.effort = None;
+                    }
                     self.efforts = ef;
                 }
                 if let Some(e) = current_effort {
@@ -550,6 +566,8 @@ impl ChatSession {
                         .take()
                         .or(self.turn_started_at)
                         .map(|t| t.elapsed().as_millis() as u64);
+                } else if let Some(ChatItem::Assistant { done, .. }) = self.items.last_mut() {
+                    *done = true;
                 }
                 if let Some(ChatItem::ToolCall {
                     target: t,
@@ -661,15 +679,51 @@ impl ChatSession {
                 }
             }
             ChatEvent::ApprovalRequested(req) => {
+                for it in self.items.iter_mut().rev().take(6) {
+                    match it {
+                        ChatItem::Assistant { done, .. } | ChatItem::Thinking { done, .. } => *done = true,
+                        ChatItem::User { .. } => break,
+                        _ => {}
+                    }
+                }
                 self.pending_approval = Some(req);
                 self.turn_state = TurnState::WaitingApproval;
                 self.scroll_to_bottom = true;
             }
             ChatEvent::QuestionRequested(q) => {
+                for it in self.items.iter_mut().rev().take(6) {
+                    match it {
+                        ChatItem::Assistant { done, .. } | ChatItem::Thinking { done, .. } => *done = true,
+                        ChatItem::User { .. } => break,
+                        _ => {}
+                    }
+                }
                 self.pending_question = Some(q);
                 self.question_draft = QuestionDraft::default();
                 self.turn_state = TurnState::WaitingQuestion;
                 self.scroll_to_bottom = true;
+            }
+            ChatEvent::ServerRequestResolved { request_id } => {
+                let cleared_app = self
+                    .pending_approval
+                    .as_ref()
+                    .is_some_and(|a| a.request_id == request_id);
+                if cleared_app {
+                    self.pending_approval = None;
+                }
+                let cleared_q = self
+                    .pending_question
+                    .as_ref()
+                    .is_some_and(|q| q.request_id == request_id);
+                if cleared_q {
+                    self.pending_question = None;
+                    self.question_draft = QuestionDraft::default();
+                }
+                if (cleared_app && self.turn_state == TurnState::WaitingApproval)
+                    || (cleared_q && self.turn_state == TurnState::WaitingQuestion)
+                {
+                    self.turn_state = TurnState::Running;
+                }
             }
             ChatEvent::UsageUpdated(u) => {
                 if u.used_tokens > 0 {
@@ -1216,6 +1270,19 @@ impl App {
         }) else {
             return;
         };
+        if agent == AgentKind::Antigravity
+            && !cfg!(test)
+            && std::env::var_os("TERNARYCODE_DATA_DIR").is_none()
+            && self.settings.browser_agents
+            && self.settings.integrations.get(AgentKind::Antigravity.slug())
+                != Some(&tc_core::model::Integration::Off)
+            && self.hook_bin.bin.exists()
+            && let Some(hooks_path) = Self::agent_config_path(AgentKind::Antigravity)
+            && let Ok(record) = tc_agent::integrate::sync_antigravity_plugin(&self.hook_bin, &hooks_path)
+        {
+            let _ = tc_core::persist::save_json(&Self::install_record_path(AgentKind::Antigravity), &record);
+            self.invalidate_installed_cache(Some(AgentKind::Antigravity));
+        }
         let cfg = self.build_chat_config(pane_id, agent, model, effort, mode, sid);
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return;
@@ -1751,6 +1818,14 @@ impl App {
             }
         }
 
+        // Never launch a concurrent turn while the driver is blocked on a pending approval card —
+        // queue the prompt cleanly so it sends automatically once the user resolves the approval.
+        if self.chats.get(&pane_id).is_some_and(|c| c.pending_approval.is_some()) {
+            self.chat_queue_prompt(pane_id, text);
+            self.toast(t("Prompt queued — respond to the pending approval first").into());
+            return;
+        }
+
         self.send_chat_turn_now(pane_id, text.clone(), text);
     }
 
@@ -2090,15 +2165,13 @@ impl App {
         chat.push_user("/compact".into());
         let mut started_turn = false;
         if let Some(driver) = &chat.driver {
+            chat.turn_state = TurnState::Running;
+            chat.turn_started_at = Some(Instant::now());
+            driver.send(ChatCommand::Compact);
             if chat.agent == AgentKind::Codex {
-                driver.send(ChatCommand::Compact);
                 chat.push_system("Requested context compaction from Codex.".into(), false);
-            } else {
-                chat.turn_state = TurnState::Running;
-                chat.turn_started_at = Some(Instant::now());
-                driver.send(ChatCommand::Compact);
-                started_turn = true;
             }
+            started_turn = true;
         }
         if started_turn && let Some(pane) = self.panes.get_mut(&pane_id) {
             pane.tracker.status = Status::Running;
@@ -2700,6 +2773,7 @@ impl App {
     pub(crate) fn chat_select_model(&mut self, pane_id: PaneId, model: String) {
         if let Some(chat) = self.chats.get_mut(&pane_id) {
             chat.model = Some(model.clone());
+            let mut synced_effort: Option<String> = None;
             if let Some(opt) = chat.models.iter().find(|m| m.id == model) {
                 chat.efforts = opt.efforts.clone();
                 chat.capabilities.supports_effort = !opt.efforts.is_empty();
@@ -2710,16 +2784,21 @@ impl App {
                     .as_deref()
                     .is_none_or(|e| !chat.efforts.iter().any(|x| x.eq_ignore_ascii_case(e)))
                 {
-                    chat.effort = chat
+                    let next_eff = chat
                         .efforts
                         .iter()
                         .find(|e| e.eq_ignore_ascii_case("high"))
                         .cloned()
                         .or_else(|| chat.efforts.first().cloned());
+                    chat.effort = next_eff.clone();
+                    synced_effort = next_eff;
                 }
             }
             if let Some(driver) = &chat.driver {
                 driver.send(ChatCommand::SetModel(model));
+                if let Some(eff) = synced_effort {
+                    driver.send(ChatCommand::SetEffort(eff));
+                }
             }
             chat.active_popover = ChatPopover::None;
         }
@@ -3478,6 +3557,7 @@ pub(crate) fn is_local_chat_command(text: &str) -> bool {
     matches!(
         cmd.as_str(),
         "/usage"
+            | "/quota"
             | "/plan"
             | "/status"
             | "/copy"

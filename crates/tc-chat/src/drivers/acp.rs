@@ -97,6 +97,7 @@ pub async fn run(
     let mut active_config_req: Option<i64> = None;
     let mut pending_config_queue: VecDeque<QueuedAcpConfig> = VecDeque::new();
     let mut pending_perm_reqs: HashMap<String, Value> = HashMap::new();
+    let mut suppressed_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut queued_prompt: Option<(String, Vec<ChatAttachment>)> = None;
     let mut replay_items: Vec<ChatItem> = Vec::new();
     let mut replay_next_id: u64 = 1;
@@ -219,6 +220,25 @@ pub async fn run(
                                     &mut active_config_req,
                                     &mut pending_config_queue,
                                 );
+                                // Never orphan a queued prompt when a config update fails!
+                                if active_config_req.is_none()
+                                    && prompt_req_id.is_none()
+                                    && let Some((prompt, attachments)) = queued_prompt.take()
+                                {
+                                    let pid = next_id();
+                                    prompt_req_id = Some(pid);
+                                    emit(ChatEvent::TurnStarted { turn_id: None });
+                                    let blocks = build_acp_prompt_blocks(&prompt, &attachments, supports_images);
+                                    let _ = proc.send_json(&json!({
+                                        "jsonrpc": "2.0",
+                                        "id": pid,
+                                        "method": "session/prompt",
+                                        "params": {
+                                            "sessionId": s,
+                                            "prompt": blocks
+                                        }
+                                    }));
+                                }
                             }
                         }
                         let msg = err
@@ -243,6 +263,25 @@ pub async fn run(
                         if id_num == prompt_req_id {
                             prompt_req_id = None;
                             emit(ChatEvent::TurnCompleted { error: Some(msg), usage: None });
+                            if active_config_req.is_none()
+                                && pending_config_queue.is_empty()
+                                && let Some(ref s) = session_id
+                                && let Some((prompt, attachments)) = queued_prompt.take()
+                            {
+                                let pid = next_id();
+                                prompt_req_id = Some(pid);
+                                emit(ChatEvent::TurnStarted { turn_id: None });
+                                let blocks = build_acp_prompt_blocks(&prompt, &attachments, supports_images);
+                                let _ = proc.send_json(&json!({
+                                    "jsonrpc": "2.0",
+                                    "id": pid,
+                                    "method": "session/prompt",
+                                    "params": {
+                                        "sessionId": s,
+                                        "prompt": blocks
+                                    }
+                                }));
+                            }
                         } else {
                             emit(ChatEvent::Error(msg));
                         }
@@ -427,9 +466,7 @@ pub async fn run(
                                 if updated.model_config_id.is_some() {
                                     model_config_id = updated.model_config_id;
                                 }
-                                if updated.effort_config_id.is_some() {
-                                    effort_config_id = updated.effort_config_id;
-                                }
+                                effort_config_id = updated.effort_config_id;
                                 if updated.mode_config_id.is_some() {
                                     mode_config_id = updated.mode_config_id;
                                 }
@@ -442,7 +479,8 @@ pub async fn run(
                                     current_mode: updated.current_mode,
                                 });
                             }
-                            if let Some(ref s) = session_id
+                            if prompt_req_id.is_none()
+                                && let Some(ref s) = session_id
                                 && let Some((prompt, attachments)) = queued_prompt.take()
                             {
                                 let pid = next_id();
@@ -464,6 +502,25 @@ pub async fn run(
                         prompt_req_id = None;
                         let usage = parse_acp_prompt_usage(result);
                         emit(ChatEvent::TurnCompleted { error: None, usage });
+                        if active_config_req.is_none()
+                            && pending_config_queue.is_empty()
+                            && let Some(ref s) = session_id
+                            && let Some((prompt, attachments)) = queued_prompt.take()
+                        {
+                            let pid = next_id();
+                            prompt_req_id = Some(pid);
+                            emit(ChatEvent::TurnStarted { turn_id: None });
+                            let blocks = build_acp_prompt_blocks(&prompt, &attachments, supports_images);
+                            let _ = proc.send_json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": pid,
+                                "method": "session/prompt",
+                                "params": {
+                                    "sessionId": s,
+                                    "prompt": blocks
+                                }
+                            }));
+                        }
                     }
                     continue;
                 }
@@ -478,10 +535,28 @@ pub async fn run(
                             active_config_req.is_some() || !pending_config_queue.is_empty();
                         if session_req_was_load && session_req_id.is_some() {
                             if !accumulate_acp_replay(update, &mut replay_items, &mut replay_next_id) {
-                                handle_acp_update(cfg.agent, update, suppress_cfg, &emit);
+                                handle_acp_update(
+                                    cfg.agent,
+                                    update,
+                                    suppress_cfg,
+                                    &mut suppressed_call_ids,
+                                    &mut model_config_id,
+                                    &mut effort_config_id,
+                                    &mut mode_config_id,
+                                    &emit,
+                                );
                             }
                         } else {
-                            handle_acp_update(cfg.agent, update, suppress_cfg, &emit);
+                            handle_acp_update(
+                                cfg.agent,
+                                update,
+                                suppress_cfg,
+                                &mut suppressed_call_ids,
+                                &mut model_config_id,
+                                &mut effort_config_id,
+                                &mut mode_config_id,
+                                &emit,
+                            );
                         }
                     }
                 }
@@ -495,6 +570,7 @@ pub async fn run(
                         if let Some(sid) = session_id.as_deref()
                             && active_config_req.is_none()
                             && pending_config_queue.is_empty()
+                            && prompt_req_id.is_none()
                         {
                             let pid = next_id();
                             prompt_req_id = Some(pid);
@@ -515,18 +591,25 @@ pub async fn run(
                     }
                     ChatCommand::Compact => {
                         if let Some(sid) = session_id.as_deref() {
-                            let pid = next_id();
-                            prompt_req_id = Some(pid);
-                            emit(ChatEvent::TurnStarted { turn_id: None });
-                            let _ = proc.send_json(&json!({
-                                "jsonrpc": "2.0",
-                                "id": pid,
-                                "method": "session/prompt",
-                                "params": {
-                                    "sessionId": sid,
-                                    "prompt": [{ "type": "text", "text": "/compact" }]
-                                }
-                            }));
+                            if active_config_req.is_none()
+                                && pending_config_queue.is_empty()
+                                && prompt_req_id.is_none()
+                            {
+                                let pid = next_id();
+                                prompt_req_id = Some(pid);
+                                emit(ChatEvent::TurnStarted { turn_id: None });
+                                let _ = proc.send_json(&json!({
+                                    "jsonrpc": "2.0",
+                                    "id": pid,
+                                    "method": "session/prompt",
+                                    "params": {
+                                        "sessionId": sid,
+                                        "prompt": [{ "type": "text", "text": "/compact" }]
+                                    }
+                                }));
+                            } else {
+                                queued_prompt = Some(("/compact".into(), Vec::new()));
+                            }
                         } else {
                             emit(ChatEvent::TurnCompleted {
                                 error: Some("No active conversation to compact yet.".into()),
@@ -752,7 +835,7 @@ fn parse_acp_session_config(agent: AgentKind, result: &Value, use_fallbacks: boo
                         }
                     }
                 }
-                "thought_level" | "reasoning_effort" | "effort" => {
+                "thought_level" | "reasoning_effort" | "effort" | "variant" => {
                     effort_config_id = Some(id.to_string());
                     current_effort = cur;
                     if let Some(arr) = items {
@@ -863,6 +946,7 @@ fn is_ternarycode_browser_mcp_permission(raw_title: &str, tc: Option<&Value>, ra
         let stripped = s.strip_prefix("run ").unwrap_or(s).trim();
         stripped.starts_with("mcp_ternarycode_browser_")
             || stripped.starts_with("mcp__ternarycode__browser_")
+            || stripped.starts_with("ternarycode_browser_")
             || stripped.starts_with("ternarycode:browser_")
             || stripped.starts_with("ternarycode/browser_")
     };
@@ -911,10 +995,15 @@ fn parse_acp_permission_options(v: Option<&Value>) -> Vec<ApprovalOption> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_acp_update(
     agent: AgentKind,
     update: &Value,
     suppress_config_updates: bool,
+    suppressed_call_ids: &mut std::collections::HashSet<String>,
+    model_config_id: &mut Option<String>,
+    effort_config_id: &mut Option<String>,
+    mode_config_id: &mut Option<String>,
     emit: &impl Fn(ChatEvent),
 ) {
     let kind = update
@@ -1054,16 +1143,22 @@ fn handle_acp_update(
                     q_val,
                 )
             {
+                if !cid.is_empty() {
+                    suppressed_call_ids.insert(cid);
+                }
                 emit(ChatEvent::QuestionRequested(pq));
                 return;
             }
-            // Detect structured `update_steps` tool calls and surface them as the live Plan checklist.
+            // Detect structured `update_steps` / `todowrite` tool calls and surface them as the live Plan checklist.
             let raw_name = update.get("name").and_then(Value::as_str).unwrap_or(&title);
-            if raw_name == "update_steps"
-                && let Some(steps_val) = raw_in.and_then(|v| v.get("steps"))
+            if (raw_name == "update_steps" || raw_name.eq_ignore_ascii_case("todowrite"))
+                && let Some(steps_val) = raw_in.and_then(|v| v.get("steps").or_else(|| v.get("todos")))
             {
                 let steps = parse_plan_steps_json(steps_val);
                 if !steps.is_empty() {
+                    if !cid.is_empty() {
+                        suppressed_call_ids.insert(cid);
+                    }
                     emit(ChatEvent::PlanUpdated { explanation: None, steps });
                     return;
                 }
@@ -1080,25 +1175,74 @@ fn handle_acp_update(
             });
         }
         "tool_call_update" => {
+            let cid = update.get("toolCallId").and_then(Value::as_str).unwrap_or("").to_string();
             let name = update.get("name").and_then(Value::as_str).unwrap_or("");
-            if name == "ask_question" || name == "update_steps" {
+            // Skip any follow-up updates (such as `status: completed` repeating `rawInput.questions`)
+            // for tool calls already surfaced as a Question Card or Plan Checklist on `tool_call`.
+            if !cid.is_empty() && suppressed_call_ids.contains(&cid) {
                 return;
             }
-            let cid = update.get("toolCallId").and_then(Value::as_str).unwrap_or("").to_string();
             let status_str = update.get("status").and_then(Value::as_str).unwrap_or("");
+            let is_terminal = matches!(status_str, "completed" | "failed" | "cancelled" | "canceled");
             let raw_in = update.get("rawInput").or_else(|| update.get("args"));
+            if !is_terminal
+                && let Some(q_val) = raw_in.and_then(|v| v.get("questions"))
+                && let Some(pq) = crate::model::parse_questions_json(
+                    if cid.is_empty() { "acp_question" } else { &cid },
+                    crate::model::QuestionSubmitMode::ReplyMessage,
+                    q_val,
+                )
+            {
+                if !cid.is_empty() {
+                    suppressed_call_ids.insert(cid);
+                }
+                emit(ChatEvent::QuestionRequested(pq));
+                return;
+            }
+            if (name == "update_steps" || name.eq_ignore_ascii_case("todowrite"))
+                && let Some(steps_val) = raw_in.and_then(|v| v.get("steps").or_else(|| v.get("todos")))
+            {
+                let steps = parse_plan_steps_json(steps_val);
+                if !steps.is_empty() {
+                    if !cid.is_empty() {
+                        suppressed_call_ids.insert(cid);
+                    }
+                    emit(ChatEvent::PlanUpdated { explanation: None, steps });
+                    return;
+                }
+            }
+            if name == "ask_question" || name == "update_steps" || name.eq_ignore_ascii_case("todowrite") {
+                return;
+            }
             let output = extract_acp_tool_output(update);
             let diff = extract_acp_diff(update).or_else(|| synthesize_edit_diff(raw_in));
             match status_str {
-                "completed" | "failed" => {
+                "completed" | "failed" | "cancelled" | "canceled" => {
                     emit(ChatEvent::ToolCompleted {
                         call_id: cid,
                         output,
                         diff,
-                        status: if status_str == "failed" { ToolStatus::Error } else { ToolStatus::Done },
+                        status: if status_str == "completed" { ToolStatus::Done } else { ToolStatus::Error },
                     });
                 }
                 _ => {
+                    if let Some(df) = diff {
+                        let title = update
+                            .get("title")
+                            .or_else(|| update.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("Edit")
+                            .to_string();
+                        let target = summarize_tool_target(&title, raw_in);
+                        emit(ChatEvent::ToolStarted {
+                            call_id: cid.clone(),
+                            kind: crate::model::ToolKind::Edit,
+                            title,
+                            target,
+                            input_preview: None,
+                            diff: Some(df),
+                        });
+                    }
                     if let Some(delta) = output
                         && !delta.is_empty()
                     {
@@ -1123,10 +1267,24 @@ fn handle_acp_update(
         }
         "config_option_update" if !suppress_config_updates => {
             let parsed = parse_acp_session_config(agent, update, false);
+            let has_cfg = update.get("configOptions").is_some();
+            if has_cfg {
+                if parsed.model_config_id.is_some() {
+                    *model_config_id = parsed.model_config_id;
+                }
+                *effort_config_id = parsed.effort_config_id;
+                if parsed.mode_config_id.is_some() {
+                    *mode_config_id = parsed.mode_config_id;
+                }
+            }
             emit(ChatEvent::ConfigUpdated {
                 models: (!parsed.models.is_empty()).then_some(parsed.models),
                 current_model: parsed.current_model,
-                efforts: (!parsed.efforts.is_empty()).then_some(parsed.efforts),
+                efforts: if has_cfg || !parsed.efforts.is_empty() {
+                    Some(parsed.efforts)
+                } else {
+                    None
+                },
                 current_effort: parsed.current_effort,
                 modes: (!parsed.modes.is_empty()).then_some(parsed.modes),
                 current_mode: parsed.current_mode,
@@ -1213,12 +1371,20 @@ fn accumulate_acp_replay(
                 .and_then(Value::as_str)
                 .unwrap_or("Tool")
                 .to_string();
+            let raw_name = update.get("name").and_then(Value::as_str).unwrap_or(&title);
+            let raw_in = update.get("rawInput").or_else(|| update.get("args"));
+            if raw_name == "ask_question"
+                || raw_name == "update_steps"
+                || raw_name.eq_ignore_ascii_case("todowrite")
+                || raw_in.and_then(|v| v.get("questions")).is_some()
+            {
+                return true;
+            }
             let tk = update
                 .get("kind")
                 .or_else(|| update.get("name"))
                 .and_then(Value::as_str)
                 .unwrap_or(&title);
-            let raw_in = update.get("rawInput").or_else(|| update.get("args"));
             let target = summarize_tool_target(&title, raw_in);
             let diff = extract_acp_diff(update).or_else(|| synthesize_edit_diff(raw_in));
             let (lines_added, lines_removed) =
@@ -1258,7 +1424,7 @@ fn accumulate_acp_replay(
                     *lines_removed = r;
                     *diff = Some(d);
                 }
-                if status_str == "failed" {
+                if matches!(status_str, "failed" | "cancelled" | "canceled") {
                     *status = ToolStatus::Error;
                 }
             }
@@ -1300,12 +1466,31 @@ fn extract_acp_diff(update: &Value) -> Option<String> {
         if c.get("type").and_then(Value::as_str) == Some("diff") {
             let old = c.get("oldText").and_then(Value::as_str).unwrap_or("");
             let new = c.get("newText").and_then(Value::as_str).unwrap_or("");
-            for l in old.lines().take(50) {
+            let old_lines: Vec<&str> = old.lines().collect();
+            let new_lines: Vec<&str> = new.lines().collect();
+            let mut prefix = 0usize;
+            while prefix < old_lines.len()
+                && prefix < new_lines.len()
+                && old_lines[prefix] == new_lines[prefix]
+            {
+                prefix += 1;
+            }
+            let mut suffix = 0usize;
+            while suffix + prefix < old_lines.len()
+                && suffix + prefix < new_lines.len()
+                && old_lines[old_lines.len() - 1 - suffix]
+                    == new_lines[new_lines.len() - 1 - suffix]
+            {
+                suffix += 1;
+            }
+            let old_slice = &old_lines[prefix..old_lines.len().saturating_sub(suffix)];
+            let new_slice = &new_lines[prefix..new_lines.len().saturating_sub(suffix)];
+            for l in old_slice.iter().take(50) {
                 diff.push('-');
                 diff.push_str(l);
                 diff.push('\n');
             }
-            for l in new.lines().take(50) {
+            for l in new_slice.iter().take(50) {
                 diff.push('+');
                 diff.push_str(l);
                 diff.push('\n');
@@ -1395,4 +1580,35 @@ fn build_acp_prompt_blocks(text: &str, attachments: &[ChatAttachment], supports_
     };
     blocks.push(json!({ "type": "text", "text": final_text }));
     blocks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_acp_diff_trims_unchanged_prefix_and_suffix() {
+        let update = json!({
+            "content": [{
+                "type": "diff",
+                "oldText": "line 1\nline 2\nold line 3\nline 4\nline 5",
+                "newText": "line 1\nline 2\nnew line 3\nline 4\nline 5"
+            }]
+        });
+        let diff = extract_acp_diff(&update).expect("diff");
+        assert_eq!(diff, "-old line 3\n+new line 3\n");
+    }
+
+    #[test]
+    fn recognizes_opencode_ternarycode_browser_mcp_permission() {
+        let tc = json!({
+            "title": "ternarycode_browser_navigate",
+            "rawInput": { "url": "http://127.0.0.1:8080" }
+        });
+        assert!(is_ternarycode_browser_mcp_permission(
+            "ternarycode_browser_navigate",
+            Some(&tc),
+            tc.get("rawInput").unwrap(),
+        ));
+    }
 }
