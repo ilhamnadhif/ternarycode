@@ -4969,7 +4969,7 @@ dependencies = [
 
 [[package]]
 name = "ternarycode"
-version = "0.3.51"
+version = "0.3.52"
 dependencies = [
  "block2 0.6.2",
  "chrono",
