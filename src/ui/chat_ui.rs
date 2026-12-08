@@ -3855,7 +3855,7 @@ impl App {
             // Clean Model-only Popover for this pane's agent (NO agent-switcher rail!)
             ChatPopover::AgentModel => {
                 let pop_w = 304.0;
-                let (agent, proto, models, current_model, show_search) = {
+                let (agent, proto, models, current_model, show_search, sdk_syncing) = {
                     let Some(c) = self.chats.get(&pane_id) else { return };
                     (
                         c.agent,
@@ -3863,8 +3863,12 @@ impl App {
                         c.models.clone(),
                         c.model.clone(),
                         c.models.len() > 8,
+                        c.sdk_syncing,
                     )
                 };
+                let agy_busy = agent == AgentKind::Antigravity && self.agy_vault_busy;
+                let header_status = if agy_busy || sdk_syncing { "Syncing…" } else { proto };
+                let header_col = if agy_busy || sdk_syncing { p.accent } else { p.text_faint };
                 let profiles = self.effective_profiles();
                 let active_prof = self
                     .panes
@@ -3899,7 +3903,7 @@ impl App {
                                 ui.label(RichText::new(agent.label()).font(style::medium(12.0)).color(p.text));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.add_space(4.0);
-                                    ui.label(RichText::new(proto).font(style::mono(10.0)).color(p.text_faint));
+                                    ui.label(RichText::new(header_status).font(style::mono(10.0)).color(header_col));
                                 });
                             });
                             ui.add_space(6.0);
@@ -3991,15 +3995,17 @@ impl App {
                                 }
                             };
 
-                            if filtered.len() > 10 {
-                                ScrollArea::vertical()
-                                    .id_salt(("chat-models-scroll", pane_id))
-                                    .min_scrolled_height(284.0)
-                                    .max_height(284.0)
-                                    .show(ui, |ui| render_model_rows(ui));
-                            } else {
-                                render_model_rows(ui);
-                            }
+                            ui.add_enabled_ui(!agy_busy, |ui| {
+                                if filtered.len() > 10 {
+                                    ScrollArea::vertical()
+                                        .id_salt(("chat-models-scroll", pane_id))
+                                        .min_scrolled_height(284.0)
+                                        .max_height(284.0)
+                                        .show(ui, |ui| render_model_rows(ui));
+                                } else {
+                                    render_model_rows(ui);
+                                }
+                            });
 
                             // Account Profile switcher tucked quietly in popover footer
                             if agent_profiles.len() > 1 {
@@ -4011,7 +4017,6 @@ impl App {
                                     ui.add_space(4.0);
                                     ui.label(RichText::new("Account").font(FontId::proportional(11.0)).color(p.text_faint));
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let agy_busy = agent == AgentKind::Antigravity && self.agy_vault_busy;
                                         ui.add_enabled_ui(!agy_busy, |ui| {
                                             for (idx, prof) in agent_profiles.iter().enumerate().rev() {
                                                 let is_cur = active_prof.as_deref() == Some(prof.id.as_str())
@@ -4030,9 +4035,11 @@ impl App {
                                                             self.actions.push(Action::AgySwitchAccount(prof.id.clone()));
                                                         } else {
                                                             self.actions.push(Action::LoginProfile(prof.id.clone()));
+                                                            close_pop = true;
                                                         }
                                                     } else {
                                                         self.actions.push(Action::SetPaneProfile(pane_id, prof.id.clone()));
+                                                        close_pop = true;
                                                     }
                                                 }
                                             }

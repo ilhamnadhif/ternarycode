@@ -186,6 +186,11 @@ pub struct ChatSession {
     /// keyring account while streaming); executes right when the active turn completes, keeping
     /// `session_id` and `items` intact.
     pub pending_driver_reconnect: bool,
+    /// Account profile ID that spawned the currently running `driver` (prevents attributing
+    /// an outgoing account's live SDK catalog to the newly active account mid-switch).
+    pub driver_profile_id: Option<String>,
+    /// True while a driver handshake / account SDK catalog sync is in flight.
+    pub sdk_syncing: bool,
     /// Cross-provider conversation context ready to be injected on the next prompt after switching
     /// a Chat pane from one agent provider to another (e.g. `Codex -> Antigravity`).
     pub pending_handoff: Option<PendingChatHandoff>,
@@ -289,6 +294,8 @@ impl ChatSession {
             driver: None,
             driver_ready: false,
             pending_driver_reconnect: false,
+            driver_profile_id: None,
+            sdk_syncing: false,
             pending_handoff: None,
             has_turns: false,
             from_terminal_agent: false,
@@ -376,6 +383,8 @@ impl ChatSession {
             d.shutdown();
         }
         self.driver_ready = false;
+        self.driver_profile_id = None;
+        self.sdk_syncing = false;
     }
 
     /// Applies `(model, effort, mode)` captured from a live Terminal TUI or on-disk session
@@ -454,9 +463,10 @@ impl ChatSession {
                 self.model = Some(p);
             }
         }
-        if !catalog.efforts.is_empty() {
-            self.efforts = catalog.efforts.clone();
-            self.capabilities.supports_effort = true;
+        self.efforts = catalog.efforts.clone();
+        self.capabilities.supports_effort = !self.efforts.is_empty();
+        if self.efforts.is_empty() {
+            self.effort = None;
         }
         if !catalog.modes.is_empty() {
             self.modes = catalog.modes.clone();
@@ -483,6 +493,8 @@ impl ChatSession {
             .first()
             .map(|m| m.efforts.clone())
             .unwrap_or_default();
+        self.capabilities.supports_effort = !self.efforts.is_empty();
+        self.sdk_syncing = true;
         self.reconcile_model_and_effort(None);
     }
 
@@ -552,6 +564,7 @@ impl ChatSession {
                 capabilities,
             } => {
                 self.driver_ready = true;
+                self.sdk_syncing = false;
                 self.last_error = None;
                 if let Some(sid) = session_id {
                     self.session_id = Some(sid);
@@ -1087,6 +1100,7 @@ impl ChatSession {
                 self.scroll_to_bottom = true;
             }
             ChatEvent::Error(msg) => {
+                self.sdk_syncing = false;
                 let duplicate_last = self.items.last().is_some_and(|it| {
                     matches!(it, ChatItem::SystemNote { text, is_error: true, .. } if text.trim() == msg.trim())
                 });
@@ -1102,6 +1116,8 @@ impl ChatSession {
             ChatEvent::Exited { code, stderr_tail } => {
                 self.driver = None;
                 self.driver_ready = false;
+                self.driver_profile_id = None;
+                self.sdk_syncing = false;
                 let was_busy = self.turn_state.is_busy() || self.turn_state == TurnState::Connecting;
                 self.turn_state = TurnState::Idle;
                 self.turn_started_at = None;
@@ -1443,36 +1459,39 @@ impl App {
             return;
         }
         self.ensure_pane_hook_env(pane_id);
-        if let Some((agent, should_seed)) = self.chats.get(&pane_id).map(|c| {
+        let resolved_prof_id = self.chats.get(&pane_id).and_then(|c| {
+            let agent = c.agent;
+            if agent == AgentKind::Antigravity {
+                self.active_agy_profile_id()
+            } else {
+                let profiles = self.effective_profiles();
+                self.panes
+                    .get(&pane_id)
+                    .and_then(|pn| self.resolved_pane_profile_id(pn, agent, &profiles))
+            }
+        });
+        if let Some((agent, needs_seed)) = self.chats.get(&pane_id).map(|c| {
             (
                 c.agent,
-                set_connecting && !c.models.iter().any(|m| !m.id.eq_ignore_ascii_case("default")),
+                !c.models.iter().any(|m| !m.id.eq_ignore_ascii_case("default")),
             )
-        }) && should_seed
+        }) && needs_seed
+            && let Some(ref pid) = resolved_prof_id
         {
-            let profiles = self.effective_profiles();
-            let prof_id = self
-                .panes
-                .get(&pane_id)
-                .and_then(|pn| self.resolved_pane_profile_id(pn, agent, &profiles))
-                .or_else(|| (agent == AgentKind::Antigravity).then(|| self.active_agy_profile_id()).flatten());
-            if let Some(pid) = prof_id {
-                let key = Self::profile_sdk_cache_key(agent, &pid);
-                if let Some(catalog) = self.profile_sdk_cache.get(&key).cloned()
-                    && let Some(chat) = self.chats.get_mut(&pane_id)
-                {
-                    chat.apply_profile_sdk_catalog(&catalog);
-                }
-            }
+            self.sync_chat_pane_sdk_for_profile(pane_id, agent, pid);
         }
-        // For fresh Antigravity Chat panes with no synced/saved settings yet, honor `agy`'s own
-        // local `settings.json` default (e.g. `Gemini 4 Hydrogen (Low)`) so UI matches TUI out of the box.
-        if let Some((sid, needs_agy_defaults)) = self.chats.get(&pane_id).map(|c| {
-            (
-                c.session_id.clone(),
-                set_connecting && c.agent == AgentKind::Antigravity && c.model.is_none() && c.effort.is_none(),
-            )
-        }) && needs_agy_defaults
+        // For single-account Antigravity setups with no synced/saved settings yet, honor `agy`'s
+        // local `settings.json` default. In multi-account setups, never bleed an outgoing account's
+        // global `~/.gemini/settings.json` model into another account.
+        let allow_global_agy_defaults = self.settings.agy_saved_profiles.len() <= 1 && self.agy_switched_at.is_none();
+        if allow_global_agy_defaults
+            && let Some((sid, needs_agy_defaults)) = self.chats.get(&pane_id).map(|c| {
+                (
+                    c.session_id.clone(),
+                    set_connecting && c.agent == AgentKind::Antigravity && c.model.is_none() && c.effort.is_none(),
+                )
+            })
+            && needs_agy_defaults
         {
             let (cwd, profile_id) = self
                 .panes
@@ -1526,6 +1545,8 @@ impl App {
             chat.turn_state = TurnState::Connecting;
         }
         chat.driver_ready = false;
+        chat.driver_profile_id = resolved_prof_id;
+        chat.sdk_syncing = true;
 
         let tx = self.app_tx.clone();
         let ctx = self.ctx.clone();
@@ -4397,5 +4418,66 @@ mod handoff_merge_tests {
         });
         assert!(chat.modes.iter().any(|m| m.id == "bypass"));
         assert!(!is_bypass_mode(AgentKind::Antigravity, chat.mode.as_deref()));
+    }
+
+    #[test]
+    fn account_switch_catalog_clears_stale_efforts_and_sync_flags() {
+        let mut chat = ChatSession::new(AgentKind::Antigravity, None, None);
+        chat.sdk_syncing = true;
+        chat.driver_profile_id = Some("agy1".into());
+        let rich = crate::ade::ProfileSdkCatalog {
+            models: vec![ModelOption {
+                id: "gemini-4-neon".into(),
+                label: "Gemini 4 Neon".into(),
+                tag: None,
+                efforts: vec!["high".into(), "xhigh".into()],
+            }],
+            efforts: vec!["high".into(), "xhigh".into()],
+            modes: fallback_modes(AgentKind::Antigravity),
+            default_model: Some("gemini-4-neon".into()),
+        };
+        chat.apply_profile_sdk_catalog(&rich);
+        assert_eq!(chat.effort.as_deref(), Some("high"));
+
+        // Switching to a catalog with no efforts must clear stale `effort` immediately.
+        let minimal = crate::ade::ProfileSdkCatalog {
+            models: vec![ModelOption {
+                id: "gemini-4-hydrogen".into(),
+                label: "Gemini 4 Hydrogen".into(),
+                tag: None,
+                efforts: vec![],
+            }],
+            efforts: vec![],
+            modes: fallback_modes(AgentKind::Antigravity),
+            default_model: Some("gemini-4-hydrogen".into()),
+        };
+        chat.apply_profile_sdk_catalog(&minimal);
+        assert!(chat.efforts.is_empty());
+        assert!(chat.effort.is_none());
+        assert!(!chat.capabilities.supports_effort);
+
+        // Uncached switch drops previous models and flags syncing until live Ready arrives.
+        chat.sdk_syncing = false;
+        chat.reset_models_for_uncached_account_switch();
+        assert!(chat.sdk_syncing);
+        assert_eq!(chat.models[0].id, "default");
+
+        chat.apply_event(ChatEvent::Ready {
+            session_id: Some("conv-9".into()),
+            models: minimal.models.clone(),
+            current_model: Some("gemini-4-hydrogen".into()),
+            efforts: Vec::new(),
+            current_effort: None,
+            modes: minimal.modes.clone(),
+            current_mode: Some("auto".into()),
+            capabilities: ProviderCapabilities::default_for(AgentKind::Antigravity),
+        });
+        assert!(!chat.sdk_syncing);
+        assert!(chat.driver_ready);
+
+        chat.sdk_syncing = true;
+        chat.stop_driver();
+        assert!(!chat.sdk_syncing);
+        assert!(chat.driver_profile_id.is_none());
     }
 }

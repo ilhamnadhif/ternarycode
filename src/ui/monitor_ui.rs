@@ -412,11 +412,19 @@ impl App {
                                                 .max(rt.usage.window_5h.turns);
                                             let meta_right: Option<(String, Color32, Option<String>)> =
                                                 if is_active_agy && agy_count > 1 {
-                                                    Some((
-                                                        t("Active").to_string(),
-                                                        p.ok,
-                                                        Some(t("Currently active in Antigravity OS keyring").to_string()),
-                                                    ))
+                                                    if self.agy_quota_refreshing {
+                                                        Some((
+                                                            t("Syncing…").to_string(),
+                                                            p.accent,
+                                                            Some(t("Fetching live Antigravity quota…").to_string()),
+                                                        ))
+                                                    } else {
+                                                        Some((
+                                                            t("Active").to_string(),
+                                                            p.ok,
+                                                            Some(t("Currently active in Antigravity OS keyring").to_string()),
+                                                        ))
+                                                    }
                                                 } else if is_inactive_saved_agy {
                                                     if let Some(ts) = rt.usage.quota_fetched_at_unix.filter(|&t| t > 0) {
                                                         let age = now_unix.saturating_sub(ts).max(0) as u64;
@@ -931,6 +939,11 @@ impl App {
             self.monitor_popover = !self.monitor_popover;
             if self.monitor_popover {
                 self.request_usage_refresh(Instant::now());
+                if !crate::ade::has_fresh_agy_quota_cache(std::time::Duration::from_secs(12))
+                    && !self.agy_quota_refreshing
+                {
+                    self.refresh_agy_usage_now(ui.ctx());
+                }
             }
         }
         if resp.hovered() {

@@ -84,8 +84,20 @@ pub enum AppMsg {
     ProfileTest(String, Result<String, String>),
     /// Background manual Antigravity OS keyring vault operation finished.
     AgyVault(crate::agy_vault::AgyVaultOutcome),
+    /// Non-blocking log probe detected a completed Antigravity interactive OAuth sign-in.
+    AgyLoginEmailDetected {
+        profile_id: String,
+    },
     /// Multi-window (5h + weekly + 24h) token usage & server quota telemetry parsed from a profile batch.
     ProfileUsages(u64, Vec<(String, tc_agent::sessions::ProfileUsageReport)>),
+    /// Dedicated non-blocking live Antigravity quota refresh (`agy usage --json`) for the active account.
+    AgyQuotaUpdated {
+        scan_gen: u64,
+        cache_gen: u64,
+        profile_id: String,
+        email: Option<String>,
+        snapshot: Result<tc_agent::sessions::AgyQuotaSnapshot, String>,
+    },
     /// Aggregated historical sessions for a project across all configured profiles.
     ProjectSessions(ProjectId, Vec<crate::profiles::ProjectSessionItem>),
     /// What the agent calls the conversation in a pane (that pane, the conversation's id).
@@ -653,7 +665,13 @@ pub struct App {
     pub usage_scan_running: bool,
     pub usage_scan_gen: u64,
     pub usage_scan_pending: bool,
+    pub agy_quota_scan_gen: u64,
+    pub agy_quota_refreshing: bool,
+    pub pending_agy_pane_handoff: Option<(PaneId, String)>,
     pub agy_switched_at: Option<std::time::SystemTime>,
+    pub agy_login_pending: Option<crate::ade::AgyLoginPending>,
+    pub agy_login_probe_at: Option<Instant>,
+    pub agy_unauthenticated: HashSet<String>,
     /// Cached deduplicated token totals `(24h_in, 24h_out, win_5h, win_weekly)` updated off-frame.
     pub cached_usage_totals: (u64, u64, u64, u64),
     /// Structured chronological event log (hooks, tools, rate limits, failovers) for the Logs drawer.
@@ -1049,7 +1067,13 @@ impl App {
             usage_scan_running: false,
             usage_scan_gen: 1,
             usage_scan_pending: false,
+            agy_quota_scan_gen: 1,
+            agy_quota_refreshing: false,
+            pending_agy_pane_handoff: None,
             agy_switched_at: None,
+            agy_login_pending: None,
+            agy_login_probe_at: None,
+            agy_unauthenticated: HashSet::new(),
             cached_usage_totals: (0, 0, 0, 0),
             agent_logs: std::collections::VecDeque::with_capacity(64),
             drawer_tab: tc_core::model::DrawerTab::Terminals,
@@ -2237,6 +2261,7 @@ impl App {
             match msg {
                 UiMsg::Pane(id, generation, event) => {
                     // An earlier shell of the pane is not its terminal's any more.
+                    let mut finish_agy_login: Option<String> = None;
                     if let Some(pane) = self.panes.get_mut(&id).filter(|p| p.generation == generation) {
                         let was_program = !matches!(pane.tracker.fg, tc_core::status::Foreground::Shell);
                         let exited = matches!(event, tc_term::pty::SessionEvent::Exited(_));
@@ -2256,6 +2281,28 @@ impl App {
                         if exited && pane.ended_by_user(now) {
                             ended.push(id);
                         }
+                        if let Some(pending) = self.agy_login_pending.as_mut()
+                            && pending.pane_id == Some((id, generation))
+                        {
+                            if !matches!(
+                                pane.tracker.fg,
+                                tc_core::status::Foreground::Shell | tc_core::status::Foreground::Gone
+                            ) {
+                                pending.saw_program = true;
+                            }
+                            let returned_to_shell = (was_program || pending.saw_program)
+                                && matches!(
+                                    pane.tracker.fg,
+                                    tc_core::status::Foreground::Shell | tc_core::status::Foreground::Gone
+                                );
+                            if !pending.finalizing && (returned_to_shell || exited) {
+                                pending.finalizing = true;
+                                finish_agy_login = Some(pending.profile_id.clone());
+                            }
+                        }
+                    }
+                    if let Some(profile_id) = finish_agy_login {
+                        self.finalize_agy_profile_login(ctx, &profile_id, true);
                     }
                 }
                 UiMsg::Call(call, reply) => self.browser_call(call, reply),
@@ -2546,8 +2593,15 @@ impl App {
                         }
                     }
                 }
-                AppMsg::ProfileTest(id, res) => {
-                    if self.effective_profiles().iter().any(|p| p.id == id) {
+                AppMsg::ProfileTest(id, mut res) => {
+                    if let Some(prof) = self.profile_by_id(&id) {
+                        if prof.agent == AgentKind::Antigravity
+                            && res.is_ok()
+                            && (self.agy_unauthenticated.contains(&id)
+                                || (!self.is_agy_profile_active(&id) && !self.is_agy_profile_saved(&id)))
+                        {
+                            res = Err("`agy` found, but this account is not signed in — click Sign in".into());
+                        }
                         let rt = self.profiles_rt.entry(id).or_default();
                         rt.connection = Some(match res {
                             Ok(msg) => crate::profiles::ConnectionTest::Ok(msg),
@@ -2561,6 +2615,15 @@ impl App {
                 AppMsg::AgyVault(outcome) => {
                     self.handle_agy_vault_outcome(ctx, outcome);
                     companion_dirty = true;
+                }
+                AppMsg::AgyLoginEmailDetected { profile_id } => {
+                    if let Some(pending) = self.agy_login_pending.as_mut()
+                        && pending.profile_id == profile_id
+                        && !pending.finalizing
+                    {
+                        pending.finalizing = true;
+                        self.finalize_agy_profile_login(ctx, &profile_id, false);
+                    }
                 }
                 AppMsg::ProfileUsages(scan_gen, reports) => {
                     self.usage_scan_running = false;
@@ -2579,67 +2642,59 @@ impl App {
                             {
                                 continue;
                             }
+                            let is_saved_agy = self.is_agy_profile_saved(&id);
+                            let unauth_pending = self
+                                .agy_login_pending
+                                .as_ref()
+                                .is_some_and(|p| p.profile_id == id)
+                                || self.agy_unauthenticated.contains(&id);
                             let rt = self.profiles_rt.entry(id.clone()).or_default();
                             if prof_agent == AgentKind::Antigravity {
-                                if report.account_email.is_none() {
-                                    report.account_email = rt.usage.account_email.clone();
-                                }
-                                if report.plan_type.is_none() {
-                                    report.plan_type = rt.usage.plan_type.clone();
-                                }
-                                if report.quota_groups.is_empty() && !rt.usage.quota_groups.is_empty() {
-                                    report.quota_groups = rt.usage.quota_groups.clone();
-                                    report.window_5h.used_percent = rt.usage.window_5h.used_percent;
-                                    report.window_5h.resets_at_unix = rt.usage.window_5h.resets_at_unix;
-                                    report.window_weekly.used_percent = rt.usage.window_weekly.used_percent;
-                                    report.window_weekly.resets_at_unix = rt.usage.window_weekly.resets_at_unix;
-                                    report.quota_fetched_at_unix = rt.usage.quota_fetched_at_unix;
+                                if unauth_pending && !is_saved_agy {
+                                    // Do not let leftover `~/.gemini/antigravity-cli/settings.json`
+                                    // or pre-login files falsely flip a clearing/logging-in profile to Ready!
+                                    report.signed_in = Some(false);
+                                    report.account_email = None;
+                                    report.plan_type = None;
+                                    report.quota_groups.clear();
+                                    report.window_5h.used_percent = None;
+                                    report.window_5h.resets_at_unix = None;
+                                    report.window_weekly.used_percent = None;
+                                    report.window_weekly.resets_at_unix = None;
+                                    report.quota_fetched_at_unix = None;
+                                } else {
+                                    if report.account_email.is_none() {
+                                        report.account_email = rt.usage.account_email.clone();
+                                    }
+                                    if report.plan_type.is_none() {
+                                        report.plan_type = rt.usage.plan_type.clone();
+                                    }
+                                    let existing_newer = rt
+                                        .usage
+                                        .quota_fetched_at_unix
+                                        .zip(report.quota_fetched_at_unix)
+                                        .is_some_and(|(cur_ts, rep_ts)| cur_ts > rep_ts);
+                                    if (report.quota_groups.is_empty() || existing_newer)
+                                        && !rt.usage.quota_groups.is_empty()
+                                    {
+                                        report.quota_groups = rt.usage.quota_groups.clone();
+                                        report.window_5h.used_percent = rt.usage.window_5h.used_percent;
+                                        report.window_5h.resets_at_unix = rt.usage.window_5h.resets_at_unix;
+                                        report.window_weekly.used_percent = rt.usage.window_weekly.used_percent;
+                                        report.window_weekly.resets_at_unix = rt.usage.window_weekly.resets_at_unix;
+                                        report.quota_fetched_at_unix = rt.usage.quota_fetched_at_unix;
+                                    }
                                 }
                             }
-                            let new_email = report.account_email.clone();
-                            let new_plan = report.plan_type.clone();
-                            let was_limited = matches!(
-                                rt.state,
-                                crate::profiles::ProfileState::RateLimited
-                                    | crate::profiles::ProfileState::Cooldown
-                            );
-                            let email_changed = match (
-                                rt.usage.account_email.as_deref(),
-                                report.account_email.as_deref(),
-                            ) {
-                                (Some(old), Some(new)) => !old.eq_ignore_ascii_case(new),
-                                (None, Some(_)) => rt.usage_updated.is_some(),
-                                _ => false,
-                            };
-                            let auth_changed = rt.usage.signed_in == Some(false)
-                                && report.signed_in == Some(true);
-                            let fresh_quota_ok = report.quota_fetched_at_unix.is_some_and(|t| {
-                                rt.rate_limited_at_unix.is_some_and(|lim| t > lim)
-                            }) && report.window_5h.used_percent.is_some_and(|u| u < 99.0)
-                                && report.window_weekly.used_percent.is_none_or(|u| u < 99.0);
-                            rt.tokens_in = report.recent_24h.input;
-                            rt.tokens_out = report.recent_24h.output;
-                            rt.usage = report;
-                            rt.usage_updated = Some(now);
+                            let meta = self.apply_profile_usage_report(&id, report, now);
+                            if meta.meta_changed {
+                                cached_meta_changed = true;
+                            }
+                            if meta.clear_limit {
+                                auto_clear_limits.push(id.clone());
+                            }
                             if prof_agent == AgentKind::Antigravity {
-                                agy_snapshots_to_save.push(id.clone());
-                            }
-                            if let Some(slot) = self.settings.profiles.iter_mut().find(|p| p.id == id) {
-                                if let Some(email) = new_email
-                                    && slot.cached_email.as_deref() != Some(email.as_str())
-                                {
-                                    slot.cached_email = Some(email);
-                                    cached_meta_changed = true;
-                                }
-                                if let Some(plan) = new_plan
-                                    && slot.cached_plan.as_deref() != Some(plan.as_str())
-                                {
-                                    slot.cached_plan = Some(plan);
-                                    cached_meta_changed = true;
-                                }
-                            }
-                            if was_limited && (email_changed || auth_changed || fresh_quota_ok) {
-                                auto_clear_limits.push(id);
+                                agy_snapshots_to_save.push(id);
                             }
                         }
                     }
@@ -2660,6 +2715,65 @@ impl App {
                         ctx.request_repaint();
                     }
                     companion_dirty = true;
+                }
+                AppMsg::AgyQuotaUpdated {
+                    scan_gen,
+                    cache_gen,
+                    profile_id,
+                    email,
+                    snapshot,
+                } => {
+                    if scan_gen == self.agy_quota_scan_gen {
+                        self.agy_quota_refreshing = false;
+                    }
+                    let cur_cache_gen = crate::ade::agy_quota_cache_gen();
+                    let active_agy = self.active_agy_profile_id();
+                    if scan_gen == self.agy_quota_scan_gen
+                        && cache_gen == cur_cache_gen
+                        && active_agy.as_deref() == Some(profile_id.as_str())
+                        && let Ok(snap) = snapshot
+                    {
+                        crate::ade::update_agy_quota_cache(snap.clone());
+                        let mut report = self
+                            .profiles_rt
+                            .get(&profile_id)
+                            .map(|rt| rt.usage.clone())
+                            .unwrap_or_default();
+                        report.signed_in = Some(true);
+                        if let Some(em) = email {
+                            report.account_email = Some(em);
+                        }
+                        tc_agent::sessions::apply_agy_quota(&mut report, &snap);
+                        let meta = self.apply_profile_usage_report(&profile_id, report, now);
+                        self.save_agy_quota_snapshot(&profile_id);
+                        if meta.meta_changed {
+                            self.settings_changed();
+                        }
+                        if meta.clear_limit {
+                            self.clear_profile_rate_limit(&profile_id, now);
+                        }
+                        self.recompute_usage_totals();
+                        self.reconcile_agy_catalog_with_quota(&profile_id);
+                        // Refresh any open Antigravity Chat pane that is still on placeholder `[Default]`,
+                        // syncing, or holding stale disallowed models from an older poisoned cache.
+                        let stale_or_unseeded_agy_panes: Vec<PaneId> = self
+                            .chats
+                            .iter()
+                            .filter(|(_, c)| {
+                                if c.agent != AgentKind::Antigravity {
+                                    return false;
+                                }
+                                let only_default = !c.models.iter().any(|m| !m.id.eq_ignore_ascii_case("default"));
+                                let has_disallowed = crate::ade::catalog_has_disallowed_models(&c.models, &snap.groups);
+                                only_default || c.sdk_syncing || has_disallowed
+                            })
+                            .map(|(&pid, _)| pid)
+                            .collect();
+                        for pid in stale_or_unseeded_agy_panes {
+                            self.sync_chat_pane_sdk_for_profile(pid, AgentKind::Antigravity, &profile_id);
+                        }
+                        companion_dirty = true;
+                    }
                 }
                 AppMsg::ProjectSessions(pid, list) => {
                     self.sessions_running.remove(&pid);
@@ -2825,6 +2939,7 @@ impl App {
         // Foreground checks that are due; wake up for the next one.
         let mut next_due: Option<Instant> = None;
         let mut sessions_refresh: Vec<ProjectId> = Vec::new();
+        let mut finish_agy_login: Option<String> = None;
         for pane in self.panes.values_mut() {
             let was_program = !matches!(pane.tracker.fg, tc_core::status::Foreground::Shell);
             let agent = pane.last_agent;
@@ -2838,6 +2953,24 @@ impl App {
                 sessions_refresh.push(pane.project);
                 self.save_due.get_or_insert(now + Duration::from_millis(800));
             }
+            if let Some(pending) = self.agy_login_pending.as_mut()
+                && pending.pane_id == Some((pane.id, pane.generation))
+            {
+                if !matches!(
+                    pane.tracker.fg,
+                    tc_core::status::Foreground::Shell | tc_core::status::Foreground::Gone
+                ) {
+                    pending.saw_program = true;
+                    if pane.fg_due.is_none() {
+                        pane.schedule_fg_check(now + Duration::from_millis(400));
+                    }
+                } else if !pending.finalizing && (was_program || pending.saw_program) {
+                    pending.finalizing = true;
+                    finish_agy_login = Some(pending.profile_id.clone());
+                } else if !pending.finalizing && !pane.has_pending_command() && pane.fg_due.is_none() {
+                    pane.schedule_fg_check(now + Duration::from_millis(300));
+                }
+            }
             if let Some(d) = pane.fg_due {
                 next_due = Some(next_due.map_or(d, |n| n.min(d)));
             }
@@ -2850,6 +2983,9 @@ impl App {
             if let Some(d) = pane.tracker.deadline() {
                 next_due = Some(next_due.map_or(d, |n| n.min(d)));
             }
+        }
+        if let Some(profile_id) = finish_agy_login {
+            self.finalize_agy_profile_login(ctx, &profile_id, true);
         }
         for pid in sessions_refresh {
             self.invalidate_project_session_cache(pid);
@@ -3352,6 +3488,18 @@ impl App {
     pub(crate) fn drop_pane(&mut self, id: PaneId) {
         if let Some(mut chat) = self.chats.remove(&id) {
             chat.stop_driver();
+        }
+        let finish_agy_login = self
+            .agy_login_pending
+            .as_mut()
+            .filter(|p| p.pane_id.is_some_and(|(pid, _)| pid == id) && !p.finalizing)
+            .map(|p| {
+                p.finalizing = true;
+                p.profile_id.clone()
+            });
+        if let Some(prof_id) = finish_agy_login {
+            let ctx = self.ctx.clone();
+            self.finalize_agy_profile_login(&ctx, &prof_id, false);
         }
         if self.term_switch_confirm.is_some_and(|(pid, _)| pid == id) {
             self.term_switch_confirm = None;
@@ -5733,9 +5881,18 @@ impl App {
                     return;
                 };
                 if prof.agent == AgentKind::Antigravity && !self.is_agy_profile_active(&prof.id) {
+                    let pane_is_agy = self
+                        .panes
+                        .get(&pane)
+                        .and_then(|p| p.tracker.agent.or(p.last_agent))
+                        == Some(AgentKind::Antigravity);
+                    if !pane_is_agy {
+                        self.pending_agy_pane_handoff = Some((pane, prof.id.clone()));
+                    }
                     if self.is_agy_profile_saved(&prof.id) {
                         self.agy_switch_account(prof.id);
                     } else {
+                        self.pending_agy_pane_handoff = None;
                         self.agy_login_profile(&prof.id);
                     }
                     return;

@@ -1640,7 +1640,12 @@ pub fn antigravity_auth_email_since(root: &Path, min_mtime: Option<SystemTime>) 
         for p in entries.flatten().map(|e| e.path()) {
             if p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("cli-") && n.ends_with(".log"))
+                .is_some_and(|n| {
+                    (n.starts_with("cli-")
+                        || n.starts_with("acp-login-")
+                        || n.starts_with("acp-server-"))
+                        && n.ends_with(".log")
+                })
             {
                 let m = modified(&p);
                 if min_mtime.is_none_or(|min| m >= min) {
@@ -3240,6 +3245,19 @@ mod tests {
         );
         let agy_rep_switched = profile_usage(AgentKind::Antigravity, &agy_root);
         assert_eq!(agy_rep_switched.account_email.as_deref(), Some("fresh@example.com"));
+
+        // `agy acp --login` writes `applyAuthResult` to `log/acp-login-*.log`; verify `antigravity_auth_email_since` reads it cleanly!
+        let cutoff = SystemTime::now() - Duration::from_secs(10);
+        age(&agy_root.join("cli.log"), 300);
+        age(&agy_root.join("log/cli-20261125-150000.log"), 300);
+        write(
+            &agy_root.join("log/acp-login-20261209_004358-66205.log"),
+            "I1209 00:44:06.508 72 server_oauth.go:221] applyAuthResult: email=newprofile@example.com, authMethod=consumer, quotaProject=\n",
+        );
+        assert_eq!(
+            antigravity_auth_email_since(&agy_root, Some(cutoff)).as_deref(),
+            Some("newprofile@example.com")
+        );
     }
 
     #[test]
@@ -3264,6 +3282,62 @@ mod tests {
         assert!((uw - 27.70).abs() < 0.1, "got {uw}");
         assert!(report.window_5h.resets_at_unix.is_some());
         assert!(report.window_weekly.resets_at_unix.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_agy_usage_live_runs_mock_cli_and_replaces_stale_pro_groups_on_switch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock-agy");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  if [ "$MOCK_AGY_ACCOUNT" = "agy5" ]; then
+    printf '%s\n' '{"conversation_id":"","status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Hydrogen","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.99,"reset_time":"2099-12-15T10:00:00Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.985,"reset_time":"2099-12-15T10:00:00Z"}]}]}}}'
+  else
+    printf '%s\n' '{"conversation_id":"","status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.70,"reset_time":"2099-12-15T10:00:00Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.90,"reset_time":"2099-12-15T10:00:00Z"}]},{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5, Claude Sonnet 5.5","buckets":[{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.50,"reset_time":"2099-12-15T10:00:00Z"}]}]}}}'
+  fi
+  exit 0
+fi
+exit 2
+"#,
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+
+        let prog = script.to_string_lossy().into_owned();
+        let mut report = ProfileUsageReport::default();
+
+        let snap_pro = fetch_agy_usage_live(
+            &prog,
+            &[("MOCK_AGY_ACCOUNT".into(), "agy1".into())],
+            &[],
+        )
+        .expect("pro usage subprocess");
+        apply_agy_quota(&mut report, &snap_pro);
+        assert_eq!(report.quota_groups.len(), 2);
+        assert!(report.quota_groups.iter().any(|g| g.name == "Claude and GPT models"));
+
+        // Switching to Hydrogen-only `agy5` must completely replace Pro quota groups and update windows.
+        let snap_free = fetch_agy_usage_live(
+            &prog,
+            &[("MOCK_AGY_ACCOUNT".into(), "agy5".into())],
+            &[],
+        )
+        .expect("hydrogen-only usage subprocess");
+        apply_agy_quota(&mut report, &snap_free);
+        assert_eq!(report.quota_groups.len(), 1);
+        assert_eq!(report.quota_groups[0].name, "Gemini Models");
+        let desc = report.quota_groups[0].description.as_deref().unwrap_or("");
+        assert!(desc.contains("Gemini 4 Hydrogen"));
+        assert!(!desc.contains("Neon"));
+        let u5 = report.window_5h.used_percent.expect("updated 5h %");
+        assert!((u5 - 1.5).abs() < 0.1, "expected 1.5% used on agy5, got {u5}");
     }
 
     #[test]

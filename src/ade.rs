@@ -15,6 +15,22 @@ static AGY_QUOTA_CACHE_GEN: AtomicU64 = AtomicU64::new(1);
 static AGY_QUOTA_CACHE: OnceLock<Mutex<Option<(u64, Instant, tc_agent::sessions::AgyQuotaSnapshot)>>> =
     OnceLock::new();
 
+/// Current Antigravity quota cache generation (bumped on every account switch / forced refresh).
+pub(crate) fn agy_quota_cache_gen() -> u64 {
+    AGY_QUOTA_CACHE_GEN.load(Ordering::SeqCst)
+}
+
+/// True when an active in-memory `agy usage --json` cache entry exists within `max_age`.
+pub(crate) fn has_fresh_agy_quota_cache(max_age: Duration) -> bool {
+    let cache_gen = AGY_QUOTA_CACHE_GEN.load(Ordering::SeqCst);
+    AGY_QUOTA_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|(g_gen, at, _)| *g_gen == cache_gen && at.elapsed() < max_age))
+        .unwrap_or(false)
+}
+
 /// Stores a fresh `agy usage --json` snapshot so background scans immediately reuse it.
 pub(crate) fn update_agy_quota_cache(snap: tc_agent::sessions::AgyQuotaSnapshot) {
     let cache_gen = AGY_QUOTA_CACHE_GEN.load(Ordering::SeqCst);
@@ -55,6 +71,18 @@ use crate::profiles::{
     RateLimitBanner, RateLimitHit,
 };
 
+
+/// Tracks an interactive `agy acp --login` flow started for `profile_id` so TernaryCode keeps
+/// the profile clearly in `Not signed in` state during browser OAuth, auto-saves the token to OS
+/// keyring vault upon completion, refreshes live email/quota immediately, and reconnects open Chats.
+#[derive(Clone, Debug)]
+pub struct AgyLoginPending {
+    pub profile_id: String,
+    pub pane_id: Option<(PaneId, u64)>,
+    pub started_at: std::time::SystemTime,
+    pub saw_program: bool,
+    pub finalizing: bool,
+}
 
 /// Editable form draft in the Profiles & Accounts management view.
 #[derive(Clone, Debug)]
@@ -518,10 +546,10 @@ impl App {
         let mut detected: Vec<(PaneId, RateLimitHit)> = Vec::new();
         let mut trust_detected: Vec<(PaneId, &'static str)> = Vec::new();
         let mut agy_plan: Option<String> = None;
-        let need_agy_plan = profiles
-            .iter()
-            .find(|p| p.agent == AgentKind::Antigravity)
-            .is_some_and(|p| self.profiles_rt.get(&p.id).is_none_or(|rt| rt.effective_plan().is_none()));
+        let active_agy_id = self.active_agy_profile_id();
+        let need_agy_plan = active_agy_id
+            .as_deref()
+            .is_some_and(|id| self.profiles_rt.get(id).is_none_or(|rt| rt.effective_plan().is_none()));
         for pane in self.panes.values_mut() {
             let in_any_agent = pane.alive()
                 && (pane.tracker.agent.is_some() || pane.preset.is_some())
@@ -666,6 +694,18 @@ impl App {
         } else {
             Duration::from_secs(60)
         };
+        if let Some(pending) = self.agy_login_pending.as_ref()
+            && !pending.finalizing
+        {
+            let should_probe = self
+                .agy_login_probe_at
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(600));
+            if should_probe {
+                self.agy_login_probe_at = Some(now);
+                self.probe_agy_login_log(ctx);
+            }
+            wake_at(Duration::from_millis(600));
+        }
         if !self.usage_scan_running && self.usage_scan_at.is_none_or(|t| now.duration_since(t) >= usage_interval) {
             self.usage_scan_at = Some(now);
             self.usage_scan_running = true;
@@ -676,24 +716,19 @@ impl App {
             let home = paths::home_dir();
             let data = paths::data_dir().to_path_buf();
             let tx = self.app_tx.clone();
-            let ctx = ctx.clone();
-            let presets = self.settings.presets();
-            let agy_program = presets
-                .iter()
-                .find(|pr| pr.agent == Some(AgentKind::Antigravity))
-                .and_then(|pr| tc_chat::split_command_line(&pr.command))
-                .map(|(prog, _)| prog)
-                .unwrap_or_else(|| "agy".to_string());
-            let base_env: Vec<(String, String)> = self.base_env.clone();
-            let lsp_path = self.lsp.path_env.clone();
             struct UsageScanTarget {
                 id: String,
                 agent: AgentKind,
                 root: std::path::PathBuf,
-                env: Vec<(String, String)>,
-                unset: Vec<String>,
             }
             let active_agy_id = self.active_agy_profile_id();
+            let trigger_agy_live = active_agy_id.is_some()
+                && self.agy_login_pending.is_none()
+                && !self.agy_quota_refreshing
+                && !has_fresh_agy_quota_cache(Duration::from_secs(45));
+            if trigger_agy_live {
+                self.refresh_agy_usage_now(ctx);
+            }
             let scan_list: Vec<UsageScanTarget> = profiles
                 .iter()
                 // Only scan the currently active Antigravity profile against the live OS keyring;
@@ -702,59 +737,20 @@ impl App {
                     p.agent != AgentKind::Antigravity
                         || active_agy_id.as_deref() == Some(p.id.as_str())
                 })
-                .map(|p| {
-                    let mut penv = base_env.clone();
-                    let mut punset: Vec<String> = Vec::new();
-                    if p.agent == AgentKind::Antigravity {
-                        let extra = profiles::profile_env(p, &home, &data);
-                        for k in profiles::profile_unset_env(p) {
-                            if !extra.contains_key(k) {
-                                penv.retain(|(ek, _)| ek != k);
-                                punset.push(k.to_string());
-                            }
-                        }
-                        for (k, v) in extra {
-                            penv.retain(|(ek, _)| ek != &k);
-                            penv.push((k, v));
-                        }
-                    }
-                    UsageScanTarget {
-                        id: p.id.clone(),
-                        agent: p.agent,
-                        root: profiles::resolved_config_dir(p, &home, &data),
-                        env: penv,
-                        unset: punset,
-                    }
+                .map(|p| UsageScanTarget {
+                    id: p.id.clone(),
+                    agent: p.agent,
+                    root: profiles::resolved_config_dir(p, &home, &data),
                 })
                 .collect();
+            let ctx_bg = ctx.clone();
             self.rt.spawn_blocking(move || {
-                // Ensure `agy usage --json` sees the user's login-shell PATH even when TernaryCode
-                // was launched from Finder/Dock before `lsp.path_env` settled.
-                let has_agy = scan_list.iter().any(|it| it.agent == AgentKind::Antigravity);
-                let agy_path: Option<String> = if has_agy {
-                    let caller = lsp_path
-                        .as_deref()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .or_else(|| {
-                            Some(tc_lsp::servers::user_path().to_string_lossy().into_owned())
-                        });
-                    Some(tc_chat::merge_user_path(caller.as_deref()))
-                } else {
-                    None
-                };
                 // Deduplicate identical `(agent, canonical_root)` folders inside the background thread.
                 let mut cache: std::collections::HashMap<(AgentKind, std::path::PathBuf), tc_agent::sessions::ProfileUsageReport> =
                     std::collections::HashMap::new();
                 let mut results = Vec::with_capacity(scan_list.len());
                 for item in scan_list {
-                    let UsageScanTarget { id, agent, root, mut env, unset: punset } = item;
-                    if agent == AgentKind::Antigravity
-                        && let Some(ref p) = agy_path
-                    {
-                        env.retain(|(k, _)| !k.eq_ignore_ascii_case("PATH"));
-                        env.push(("PATH".into(), p.clone()));
-                    }
-                    let penv = env;
+                    let UsageScanTarget { id, agent, root } = item;
                     let key = (agent, paths::canonical(&root));
                     let usage = cache
                         .entry(key)
@@ -766,36 +762,14 @@ impl App {
                                 if let Some(since) = agy_switched_at {
                                     rep.account_email = tc_agent::sessions::antigravity_auth_email_since(&root, Some(since));
                                 }
+                                // Reuse the fast in-memory live quota cache here without blocking
+                                // Claude/Codex scans behind a 2–10s `agy usage --json` subprocess.
                                 let lock = AGY_QUOTA_CACHE.get_or_init(|| Mutex::new(None));
                                 let cached = lock.lock().ok().and_then(|g| g.clone());
-                                let fresh_snap = match cached {
-                                    Some((cgen, at, snap))
-                                        if cgen == agy_cache_gen && at.elapsed() < Duration::from_secs(45) =>
-                                    {
-                                        Some(snap)
-                                    }
-                                    prev => match tc_agent::sessions::fetch_agy_usage_live(&agy_program, &penv, &punset) {
-                                        Ok(snap) => {
-                                            if AGY_QUOTA_CACHE_GEN.load(Ordering::SeqCst) == agy_cache_gen
-                                                && let Ok(mut g) = lock.lock()
-                                            {
-                                                *g = Some((agy_cache_gen, Instant::now(), snap.clone()));
-                                            }
-                                            // Re-read Antigravity auth log now that `agy usage` just refreshed it
-                                            // under the newly switched OS keyring account.
-                                            if let Some(fresh_email) = tc_agent::sessions::antigravity_auth_email_since(&root, agy_switched_at) {
-                                                rep.account_email = Some(fresh_email);
-                                            }
-                                            Some(snap)
-                                        }
-                                        Err(_) => prev
-                                            .filter(|(cgen, at, _)| {
-                                                *cgen == agy_cache_gen && at.elapsed() < Duration::from_secs(600)
-                                            })
-                                            .map(|(_, _, s)| s),
-                                    },
-                                };
-                                if let Some(snap) = fresh_snap {
+                                if let Some((cgen, at, snap)) = cached
+                                    && cgen == agy_cache_gen
+                                    && at.elapsed() < Duration::from_secs(600)
+                                {
                                     tc_agent::sessions::apply_agy_quota(&mut rep, &snap);
                                 }
                             }
@@ -805,7 +779,7 @@ impl App {
                     results.push((id, usage));
                 }
                 let _ = tx.send(AppMsg::ProfileUsages(scan_gen, results));
-                ctx.request_repaint();
+                ctx_bg.request_repaint();
             });
         }
 
@@ -1664,6 +1638,10 @@ impl App {
         self.run_agent_preset_with_profile(ctx, preset, Launch::New, Some(0), profile.map(|p| p.id));
     }
 
+    fn can_open_login_terminal(&self) -> bool {
+        self.active.is_some() || !self.projects.is_empty()
+    }
+
     /// Runs an interactive login session inside a terminal pane with `profile_id`'s isolated auth
     /// directory (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`), or via OS keyring backup+clear for Antigravity.
     pub fn login_profile(&mut self, ctx: &egui::Context, profile_id: &str) {
@@ -1675,10 +1653,14 @@ impl App {
         self.open_login_terminal(ctx, &profile);
     }
 
-    fn open_login_terminal(&mut self, ctx: &egui::Context, profile: &AgentProfile) {
+    fn open_login_terminal(&mut self, ctx: &egui::Context, profile: &AgentProfile) -> Option<PaneId> {
         if self.active.is_none() {
-            self.toast(t("Add a project first.").into());
-            return;
+            if let Some(first_id) = self.projects.first().map(|p| p.id) {
+                self.active = Some(first_id);
+            } else {
+                self.toast(t("Add a project first.").into());
+                return None;
+            }
         }
         self.dialog = None;
         self.monitor_popover = false;
@@ -1695,7 +1677,9 @@ impl App {
                 p.type_command(cmd);
             }
             self.focus_pane(pane);
+            return Some(pane);
         }
+        None
     }
 
     /// Triggers an async connection & auth health check for `profile_id`.
@@ -1884,16 +1868,137 @@ impl App {
     }
 
     /// Forces an immediate real-time usage rescan (invalidating any in-flight scan generation and
-    /// queuing an immediate follow-up if one is already running so account switches stay realtime).
+    /// launching live Antigravity quota refresh in parallel without blocking on other agents).
     pub fn force_usage_refresh_now(&mut self, ctx: &egui::Context, invalidate_agy: bool) {
         self.usage_scan_gen = self.usage_scan_gen.wrapping_add(1);
-        if invalidate_agy {
-            invalidate_agy_quota_cache();
-        }
         self.usage_scan_at = None;
         if self.usage_scan_running {
             self.usage_scan_pending = true;
         }
+        if invalidate_agy {
+            self.refresh_agy_usage_now(ctx);
+        }
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn apply_profile_usage_report(
+        &mut self,
+        id: &str,
+        report: tc_agent::sessions::ProfileUsageReport,
+        now: Instant,
+    ) -> ProfileUsageApplyResult {
+        let new_email = report.account_email.clone();
+        let new_plan = report.plan_type.clone();
+        let rt = self.profiles_rt.entry(id.to_string()).or_default();
+        let was_limited = matches!(
+            rt.state,
+            ProfileState::RateLimited | ProfileState::Cooldown
+        );
+        let email_changed = match (
+            rt.usage.account_email.as_deref(),
+            report.account_email.as_deref(),
+        ) {
+            (Some(old), Some(new)) => !old.eq_ignore_ascii_case(new),
+            (None, Some(_)) => rt.usage_updated.is_some(),
+            _ => false,
+        };
+        let auth_changed = rt.usage.signed_in == Some(false)
+            && report.signed_in == Some(true);
+        let fresh_quota_ok = report.quota_fetched_at_unix.is_some_and(|t| {
+            rt.rate_limited_at_unix.is_some_and(|lim| t > lim)
+        }) && report.window_5h.used_percent.is_some_and(|u| u < 99.0)
+            && report.window_weekly.used_percent.is_none_or(|u| u < 99.0);
+        rt.tokens_in = report.recent_24h.input;
+        rt.tokens_out = report.recent_24h.output;
+        rt.usage = report;
+        rt.usage_updated = Some(now);
+        let mut meta_changed = false;
+        if let Some(slot) = self.settings.profiles.iter_mut().find(|p| p.id == id) {
+            if let Some(email) = new_email
+                && slot.cached_email.as_deref() != Some(email.as_str())
+            {
+                slot.cached_email = Some(email);
+                meta_changed = true;
+            }
+            if let Some(plan) = new_plan
+                && slot.cached_plan.as_deref() != Some(plan.as_str())
+            {
+                slot.cached_plan = Some(plan);
+                meta_changed = true;
+            }
+        }
+        ProfileUsageApplyResult {
+            meta_changed,
+            clear_limit: was_limited && (email_changed || auth_changed || fresh_quota_ok),
+        }
+    }
+
+    /// Launches a dedicated non-blocking `agy usage --json` fetch for the currently active
+    /// Antigravity account immediately so switching accounts updates quota without waiting on any
+    /// older scan or Claude/Codex file walks.
+    pub fn refresh_agy_usage_now(&mut self, ctx: &egui::Context) {
+        let Some(profile_id) = self.active_agy_profile_id() else {
+            return;
+        };
+        let Some(prof) = self.profile_by_id(&profile_id) else {
+            return;
+        };
+        invalidate_agy_quota_cache();
+        self.agy_quota_scan_gen = self.agy_quota_scan_gen.wrapping_add(1);
+        let scan_gen = self.agy_quota_scan_gen;
+        let cache_gen = agy_quota_cache_gen();
+        self.agy_quota_refreshing = true;
+
+        let home = paths::home_dir();
+        let data = paths::data_dir().to_path_buf();
+        let root = profiles::resolved_config_dir(&prof, &home, &data);
+        let agy_switched_at = self.agy_switched_at;
+        let agy_program = self
+            .settings
+            .presets()
+            .into_iter()
+            .find(|pr| pr.agent == Some(AgentKind::Antigravity))
+            .and_then(|pr| tc_chat::split_command_line(&pr.command))
+            .map(|(prog, _)| prog)
+            .unwrap_or_else(|| "agy".to_string());
+
+        let mut penv = self.base_env.clone();
+        let mut punset: Vec<String> = Vec::new();
+        let extra = profiles::profile_env(&prof, &home, &data);
+        for k in profiles::profile_unset_env(&prof) {
+            if !extra.contains_key(k) {
+                penv.retain(|(ek, _)| ek != k);
+                punset.push(k.to_string());
+            }
+        }
+        for (k, v) in extra {
+            penv.retain(|(ek, _)| ek != &k);
+            penv.push((k, v));
+        }
+        let caller = self
+            .lsp
+            .path_env
+            .as_deref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| Some(tc_lsp::servers::user_path().to_string_lossy().into_owned()));
+        let merged_path = tc_chat::merge_user_path(caller.as_deref());
+        penv.retain(|(k, _)| !k.eq_ignore_ascii_case("PATH"));
+        penv.push(("PATH".into(), merged_path));
+
+        let tx = self.app_tx.clone();
+        let ctx_bg = ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let snapshot = tc_agent::sessions::fetch_agy_usage_live(&agy_program, &penv, &punset);
+            let email = tc_agent::sessions::antigravity_auth_email_since(&root, agy_switched_at);
+            let _ = tx.send(AppMsg::AgyQuotaUpdated {
+                scan_gen,
+                cache_gen,
+                profile_id,
+                email,
+                snapshot,
+            });
+            ctx_bg.request_repaint();
+        });
         ctx.request_repaint();
     }
 
@@ -2878,6 +2983,10 @@ impl App {
             self.toast(crate::i18n::t("An Antigravity keyring operation is already in progress.").into());
             return;
         }
+        if !self.can_open_login_terminal() {
+            self.toast(t("Add a project first.").into());
+            return;
+        }
         let target = target_id.to_string();
         let current_active = self.active_agy_profile_id();
         if let Some(cur) = current_active.as_deref() {
@@ -2904,12 +3013,81 @@ impl App {
         });
     }
 
+    fn probe_agy_login_log(&self, ctx: &egui::Context) {
+        let Some(pending) = self.agy_login_pending.as_ref() else {
+            return;
+        };
+        let Some(prof) = self.profile_by_id(&pending.profile_id) else {
+            return;
+        };
+        let root = profiles::resolved_config_dir(&prof, &paths::home_dir(), paths::data_dir());
+        let profile_id = pending.profile_id.clone();
+        let started_at = pending.started_at;
+        let tx = self.app_tx.clone();
+        let ctx_bg = ctx.clone();
+        self.rt.spawn_blocking(move || {
+            if tc_agent::sessions::antigravity_auth_email_since(&root, Some(started_at)).is_some() {
+                let _ = tx.send(AppMsg::AgyLoginEmailDetected { profile_id });
+                ctx_bg.request_repaint();
+            }
+        });
+    }
+
+    /// Checks OS keyring after interactive `agy acp --login` completes (or when its pane closes/logs)
+    /// and automatically saves the credential to vault, refreshes quota, and reconnects Chats.
+    pub fn finalize_agy_profile_login(
+        &mut self,
+        ctx: &egui::Context,
+        profile_id: &str,
+        warn_incomplete: bool,
+    ) {
+        if self.agy_vault_busy {
+            if let Some(p) = self.agy_login_pending.as_mut()
+                && p.profile_id == profile_id
+            {
+                p.finalizing = false;
+            }
+            return;
+        }
+        let target = profile_id.to_string();
+        self.agy_vault_busy = true;
+        let tx = self.app_tx.clone();
+        let ctx_bg = ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let store = crate::agy_vault::default_store();
+            let outcome = match crate::agy_vault::save_live_login_if_present(store.as_ref(), &target) {
+                Ok(true) => crate::agy_vault::AgyVaultOutcome::LoginCompleted { id: target },
+                Ok(false) => {
+                    if warn_incomplete {
+                        crate::agy_vault::AgyVaultOutcome::LoginIncomplete { id: target }
+                    } else {
+                        // Log flushed moments before Keychain write; allow subsequent probe/exit retry.
+                        crate::agy_vault::AgyVaultOutcome::LoginProbeNotReady { id: target }
+                    }
+                }
+                Err(err) => crate::agy_vault::AgyVaultOutcome::Failed(err),
+            };
+            let _ = tx.send(AppMsg::AgyVault(outcome));
+            ctx_bg.request_repaint();
+        });
+    }
+
     /// Removes a deleted Antigravity profile's saved snapshot from TernaryCode's OS keyring vault
     /// without touching the currently active live `agy` login.
     pub fn agy_delete_vault_entry(&mut self, id: String) {
         self.settings.agy_saved_profiles.retain(|s| s != &id);
+        self.agy_unauthenticated.remove(&id);
+        if self
+            .agy_login_pending
+            .as_ref()
+            .is_some_and(|p| p.profile_id == id)
+        {
+            self.agy_login_pending = None;
+        }
         if self.settings.agy_active_account.as_deref() == Some(id.as_str()) {
             self.settings.agy_active_account = None;
+            self.agy_switched_at = None;
+            invalidate_agy_quota_cache();
         }
         Self::delete_agy_quota_snapshot(&id);
         self.delete_profile_sdk_cache(AgentKind::Antigravity, &id);
@@ -2933,6 +3111,14 @@ impl App {
         }
         if self.settings.agy_active_account.as_deref() == Some(old_id.as_str()) {
             self.settings.agy_active_account = Some(new_id.clone());
+        }
+        if self.agy_unauthenticated.remove(&old_id) {
+            self.agy_unauthenticated.insert(new_id.clone());
+        }
+        if let Some(p) = self.agy_login_pending.as_mut()
+            && p.profile_id == old_id
+        {
+            p.profile_id = new_id.clone();
         }
         for s in &mut self.settings.agy_saved_profiles {
             if *s == old_id {
@@ -2975,14 +3161,17 @@ impl App {
         let mut reconnected = 0usize;
         let mut deferred_busy = 0usize;
         for (pane_id, busy) in agy_panes {
+            // Always update visible models/efforts/modes IMMEDIATELY (0 ms) — even on busy panes
+            // whose child process reconnect must wait until the active turn finishes.
+            self.sync_chat_pane_sdk_for_profile(pane_id, AgentKind::Antigravity, target_profile_id);
             if busy {
                 if let Some(chat) = self.chats.get_mut(&pane_id) {
                     chat.pending_driver_reconnect = true;
+                    chat.sdk_syncing = true;
                 }
                 deferred_busy += 1;
                 continue;
             }
-            self.sync_chat_pane_sdk_for_profile(pane_id, AgentKind::Antigravity, target_profile_id);
             if let Some(chat) = self.chats.get_mut(&pane_id) {
                 chat.pending_driver_reconnect = false;
                 chat.stop_driver();
@@ -3028,6 +3217,8 @@ impl App {
                 if !self.settings.agy_saved_profiles.iter().any(|s| s == &id) {
                     self.settings.agy_saved_profiles.push(id.clone());
                 }
+                self.agy_unauthenticated.remove(&id);
+                self.agy_login_pending = None;
                 self.settings.agy_active_account = Some(id.clone());
                 self.settings_changed();
                 self.force_usage_refresh_now(ctx, true);
@@ -3047,6 +3238,8 @@ impl App {
                 if !self.settings.agy_saved_profiles.iter().any(|s| s == &id) {
                     self.settings.agy_saved_profiles.push(id.clone());
                 }
+                self.agy_unauthenticated.remove(&id);
+                self.agy_login_pending = None;
                 self.settings.agy_active_account = Some(id.clone());
                 self.settings_changed();
                 // Update open Antigravity panes' profile tags to match the newly active account.
@@ -3062,6 +3255,17 @@ impl App {
                 let now = Instant::now();
                 self.clear_profile_rate_limit(&id, now);
                 let (reconnected, deferred_busy) = self.reconnect_agy_chats_seamlessly(&id);
+                if let Some((handoff_pane, handoff_id)) = self.pending_agy_pane_handoff.take()
+                    && handoff_id == id
+                {
+                    let is_busy = self
+                        .chats
+                        .get(&handoff_pane)
+                        .is_some_and(|c| c.turn_state.is_busy());
+                    if !is_busy {
+                        self.switch_pane_profile_and_resume(ctx, handoff_pane, &handoff_id, false);
+                    }
+                }
                 let msg = if deferred_busy > 0 {
                     format!(
                         "Switched Antigravity to {id} ({deferred_busy} busy turn(s) will sync when done)."
@@ -3082,7 +3286,15 @@ impl App {
                 {
                     self.settings.agy_saved_profiles.push(bid.clone());
                 }
+                let started_at = std::time::SystemTime::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(std::time::SystemTime::now);
+                self.agy_unauthenticated.insert(target_id.clone());
                 self.settings.agy_active_account = Some(target_id.clone());
+                if let Some(slot) = self.settings.profiles.iter_mut().find(|p| p.id == target_id) {
+                    slot.cached_email = None;
+                    slot.cached_plan = None;
+                }
                 self.settings_changed();
                 invalidate_agy_quota_cache();
                 for pane in self.panes.values_mut() {
@@ -3098,19 +3310,35 @@ impl App {
                         chat.stop_driver();
                     }
                 }
-                self.agy_switched_at = Some(SystemTime::now());
+                self.agy_switched_at = Some(started_at);
+                self.usage_scan_gen = self.usage_scan_gen.wrapping_add(1);
+                self.agy_quota_scan_gen = self.agy_quota_scan_gen.wrapping_add(1);
+                self.agy_quota_refreshing = false;
+                self.pending_agy_pane_handoff = None;
                 self.delete_profile_sdk_cache(AgentKind::Antigravity, &target_id);
                 if let Some(rt) = self.profiles_rt.get_mut(&target_id) {
                     rt.usage.quota_groups.clear();
                     rt.usage.window_5h.used_percent = None;
+                    rt.usage.window_5h.resets_at_unix = None;
                     rt.usage.window_weekly.used_percent = None;
+                    rt.usage.window_weekly.resets_at_unix = None;
+                    rt.usage.quota_fetched_at_unix = None;
                     rt.live_plan_type = None;
                     rt.usage.account_email = None;
                     rt.usage.signed_in = Some(false);
                 }
-                if let Some(prof) = self.profile_by_id(&target_id) {
-                    self.open_login_terminal(ctx, &prof);
-                }
+                let pane_id = self
+                    .profile_by_id(&target_id)
+                    .and_then(|prof| self.open_login_terminal(ctx, &prof))
+                    .and_then(|pid| self.panes.get(&pid).map(|p| (pid, p.generation)));
+                self.agy_login_pending = Some(AgyLoginPending {
+                    profile_id: target_id.clone(),
+                    pane_id,
+                    started_at,
+                    saw_program: false,
+                    finalizing: false,
+                });
+                self.agy_login_probe_at = None;
                 let msg = match backed_up_id {
                     Some(prev) => format!(
                         "Saved {prev} to OS keyring vault. Complete sign-in for {target_id} in the new tab."
@@ -3119,9 +3347,46 @@ impl App {
                 };
                 self.toast_ok(msg);
             }
+            crate::agy_vault::AgyVaultOutcome::LoginCompleted { id } => {
+                if !self.settings.agy_saved_profiles.iter().any(|s| s == &id) {
+                    self.settings.agy_saved_profiles.push(id.clone());
+                }
+                self.agy_unauthenticated.remove(&id);
+                self.agy_login_pending = None;
+                self.settings.agy_active_account = Some(id.clone());
+                self.settings_changed();
+                if let Some(rt) = self.profiles_rt.get_mut(&id) {
+                    rt.usage.signed_in = Some(true);
+                }
+                self.force_usage_refresh_now(ctx, true);
+                let _ = self.reconnect_agy_chats_seamlessly(&id);
+                self.toast_ok(format!("Signed in to {id} and saved to OS keyring vault."));
+            }
+            crate::agy_vault::AgyVaultOutcome::LoginIncomplete { id } => {
+                self.agy_unauthenticated.insert(id.clone());
+                if let Some(p) = self.agy_login_pending.as_ref()
+                    && p.profile_id == id
+                {
+                    self.agy_login_pending = None;
+                }
+                if let Some(rt) = self.profiles_rt.get_mut(&id) {
+                    rt.usage.signed_in = Some(false);
+                }
+                self.toast(format!("Sign-in for {id} did not finish. Click Sign in to try again."));
+            }
+            crate::agy_vault::AgyVaultOutcome::LoginProbeNotReady { id } => {
+                if let Some(p) = self.agy_login_pending.as_mut()
+                    && p.profile_id == id
+                {
+                    p.finalizing = false;
+                }
+            }
             crate::agy_vault::AgyVaultOutcome::Deleted { .. }
             | crate::agy_vault::AgyVaultOutcome::Renamed { .. } => {}
             crate::agy_vault::AgyVaultOutcome::Failed(err) => {
+                if let Some(p) = self.agy_login_pending.as_mut() {
+                    p.finalizing = false;
+                }
                 self.toast_err(err);
             }
         }
@@ -3183,13 +3448,27 @@ impl App {
     }
 
     pub(crate) fn record_chat_pane_sdk_catalog(&mut self, pane_id: PaneId) {
-        let Some((agent, models, efforts, modes, model)) = self.chats.get(&pane_id).map(|c| {
+        let Some((
+            agent,
+            models,
+            efforts,
+            modes,
+            model,
+            driver_ready,
+            pending_reconnect,
+            sdk_syncing,
+            driver_profile_id,
+        )) = self.chats.get(&pane_id).map(|c| {
             (
                 c.agent,
                 c.models.clone(),
                 c.efforts.clone(),
                 c.modes.clone(),
                 c.model.clone(),
+                c.driver_ready,
+                c.pending_driver_reconnect,
+                c.sdk_syncing,
+                c.driver_profile_id.clone(),
             )
         }) else {
             return;
@@ -3207,6 +3486,16 @@ impl App {
         let Some(prof_id) = prof_id else {
             return;
         };
+        // Never overwrite the newly active account's cache with an outgoing or unready driver's catalog.
+        if !should_record_sdk_catalog(
+            driver_ready,
+            pending_reconnect,
+            sdk_syncing,
+            driver_profile_id.as_deref(),
+            &prof_id,
+        ) {
+            return;
+        }
         let key = Self::profile_sdk_cache_key(agent, &prof_id);
         let selected_valid = model
             .as_deref()
@@ -3230,11 +3519,71 @@ impl App {
             modes,
             default_model: selected_valid,
         };
-        if self.profile_sdk_cache.get(&key) == Some(&next) {
-            return;
+        if self.profile_sdk_cache.get(&key) != Some(&next) {
+            self.profile_sdk_cache.insert(key, next.clone());
+            self.save_profile_sdk_cache_disk();
         }
-        self.profile_sdk_cache.insert(key, next);
-        self.save_profile_sdk_cache_disk();
+        // Keep any other open Chat pane bound to the same `(agent, prof_id)` that is still
+        // showing placeholders or awaiting driver completion in sync immediately.
+        let sibling_panes: Vec<PaneId> = self
+            .chats
+            .iter()
+            .filter_map(|(&other_id, c)| {
+                if other_id == pane_id
+                    || c.agent != agent
+                    || c.driver_ready
+                    || (!c.sdk_syncing && c.models.iter().any(|m| !m.id.eq_ignore_ascii_case("default")))
+                {
+                    return None;
+                }
+                let resolved = if agent == AgentKind::Antigravity {
+                    self.active_agy_profile_id()
+                } else {
+                    self.panes
+                        .get(&other_id)
+                        .and_then(|pn| self.resolved_pane_profile_id(pn, agent, &profiles))
+                };
+                (resolved.as_deref() == Some(prof_id.as_str())).then_some(other_id)
+            })
+            .collect();
+        for other_id in sibling_panes {
+            if let Some(other) = self.chats.get_mut(&other_id) {
+                other.apply_profile_sdk_catalog(&next);
+            }
+        }
+    }
+
+    /// Derives an Antigravity account's model catalog from its live/cached quota groups and any
+    /// known Antigravity `ProfileSdkCatalog` entries when the target account hasn't opened Chat yet.
+    pub(crate) fn synthesize_agy_catalog_from_quota(&self, profile_id: &str) -> Option<ProfileSdkCatalog> {
+        let rt = self.profiles_rt.get(profile_id)?;
+        synthesize_agy_catalog_from_groups(&rt.usage.quota_groups, &self.profile_sdk_cache)
+    }
+
+    /// Reconciles `profile_sdk_cache["antigravity:{profile_id}"]` against `profile_id`'s
+    /// latest `quota_groups` so a previously-poisoned or downgraded tier cache self-heals cleanly.
+    pub(crate) fn reconcile_agy_catalog_with_quota(&mut self, profile_id: &str) -> bool {
+        let Some(groups) = self.profiles_rt.get(profile_id).map(|rt| rt.usage.quota_groups.clone()) else {
+            return false;
+        };
+        if groups.is_empty() {
+            return false;
+        }
+        let key = Self::profile_sdk_cache_key(AgentKind::Antigravity, profile_id);
+        let next = if let Some(existing) = self.profile_sdk_cache.get(&key) {
+            prune_catalog_models_by_groups(existing, &groups)
+        } else {
+            synthesize_agy_catalog_from_groups(&groups, &self.profile_sdk_cache)
+        };
+        let Some(next) = next else {
+            return false;
+        };
+        if self.profile_sdk_cache.get(&key) != Some(&next) {
+            self.profile_sdk_cache.insert(key, next);
+            self.save_profile_sdk_cache_disk();
+            return true;
+        }
+        false
     }
 
     pub(crate) fn sync_chat_pane_sdk_for_profile(
@@ -3244,7 +3593,24 @@ impl App {
         profile_id: &str,
     ) {
         let key = Self::profile_sdk_cache_key(agent, profile_id);
-        let cached = self.profile_sdk_cache.get(&key).cloned();
+        let cached = self
+            .profile_sdk_cache
+            .get(&key)
+            .cloned()
+            .map(|cat| {
+                if agent == AgentKind::Antigravity
+                    && let Some(groups) = self.profiles_rt.get(profile_id).map(|rt| &rt.usage.quota_groups)
+                    && let Some(pruned) = prune_catalog_models_by_groups(&cat, groups)
+                {
+                    return pruned;
+                }
+                cat
+            })
+            .or_else(|| {
+                (agent == AgentKind::Antigravity)
+                    .then(|| self.synthesize_agy_catalog_from_quota(profile_id))
+                    .flatten()
+            });
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return;
         };
@@ -3304,6 +3670,149 @@ fn status_slug(s: Status) -> &'static str {
 /// Helper to check whether `View` is one of the ADE management views (Profiles / Monitor / Pairing).
 pub fn is_management_view(v: View) -> bool {
     matches!(v, View::Profiles | View::Monitor | View::Pairing)
+}
+
+pub(crate) struct ProfileUsageApplyResult {
+    pub meta_changed: bool,
+    pub clear_limit: bool,
+}
+
+fn should_record_sdk_catalog(
+    driver_ready: bool,
+    pending_reconnect: bool,
+    sdk_syncing: bool,
+    driver_profile_id: Option<&str>,
+    active_profile_id: &str,
+) -> bool {
+    driver_ready
+        && !pending_reconnect
+        && !sdk_syncing
+        && driver_profile_id == Some(active_profile_id)
+}
+
+pub(crate) fn catalog_has_disallowed_models(
+    models: &[tc_chat::ModelOption],
+    groups: &[tc_agent::sessions::QuotaGroup],
+) -> bool {
+    let allowed_names = extract_allowed_model_names(groups);
+    if allowed_names.is_empty() {
+        return false;
+    }
+    models
+        .iter()
+        .filter(|m| !m.id.eq_ignore_ascii_case("default"))
+        .any(|m| !quota_allows_model(&allowed_names, m))
+}
+
+fn extract_allowed_model_names(groups: &[tc_agent::sessions::QuotaGroup]) -> Vec<String> {
+    let mut allowed_names: Vec<String> = Vec::new();
+    for g in groups {
+        let Some(desc) = g.description.as_deref() else {
+            continue;
+        };
+        let list_part = desc.split_once(':').map(|(_, rhs)| rhs).unwrap_or(desc);
+        for raw in list_part.split(',') {
+            let norm = raw.trim().to_ascii_lowercase();
+            if !norm.is_empty() && !allowed_names.contains(&norm) {
+                allowed_names.push(norm);
+            }
+        }
+    }
+    allowed_names
+}
+
+fn quota_allows_model(allowed_names: &[String], m: &tc_chat::ModelOption) -> bool {
+    let lbl = m.label.trim().to_ascii_lowercase();
+    let id = m.id.trim().to_ascii_lowercase();
+    if allowed_names.iter().any(|a| *a == lbl || *a == id) {
+        return true;
+    }
+    // `agy usage --json` reports base Gemini/3P models (`Gemini 4 Neon`, ...) and omits
+    // `Orchestrator (<tier>)` labels, so match Orchestrator entries against their tier name.
+    if let Some(tier) = lbl
+        .strip_prefix("orchestrator (")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        return allowed_names
+            .iter()
+            .any(|a| a == tier || a.ends_with(&format!(" {tier}")));
+    }
+    false
+}
+
+fn prune_catalog_models_by_groups(
+    catalog: &ProfileSdkCatalog,
+    groups: &[tc_agent::sessions::QuotaGroup],
+) -> Option<ProfileSdkCatalog> {
+    let allowed_names = extract_allowed_model_names(groups);
+    if allowed_names.is_empty() {
+        return None;
+    }
+    let matched: Vec<tc_chat::ModelOption> = catalog
+        .models
+        .iter()
+        .filter(|m| quota_allows_model(&allowed_names, m))
+        .cloned()
+        .collect();
+    if matched.is_empty() {
+        return None;
+    }
+    let default_model = catalog
+        .default_model
+        .as_deref()
+        .and_then(|d| tc_chat::resolve_model_id(&matched, d))
+        .or_else(|| matched.first().map(|m| m.id.clone()));
+    Some(ProfileSdkCatalog {
+        models: matched,
+        efforts: catalog.efforts.clone(),
+        modes: catalog.modes.clone(),
+        default_model,
+    })
+}
+
+fn synthesize_agy_catalog_from_groups(
+    groups: &[tc_agent::sessions::QuotaGroup],
+    cache: &std::collections::HashMap<String, ProfileSdkCatalog>,
+) -> Option<ProfileSdkCatalog> {
+    let allowed_names = extract_allowed_model_names(groups);
+    if allowed_names.is_empty() {
+        return None;
+    }
+    let mut known_models: Vec<tc_chat::ModelOption> = Vec::new();
+    let mut known_efforts: Vec<String> = Vec::new();
+    let mut known_modes: Vec<tc_chat::ModeOption> = Vec::new();
+    for (k, cat) in cache {
+        if !k.starts_with("antigravity:") {
+            continue;
+        }
+        for m in &cat.models {
+            if !known_models.iter().any(|x| x.id == m.id) {
+                known_models.push(m.clone());
+            }
+        }
+        if known_efforts.is_empty() && !cat.efforts.is_empty() {
+            known_efforts = cat.efforts.clone();
+        }
+        if known_modes.is_empty() && !cat.modes.is_empty() {
+            known_modes = cat.modes.clone();
+        }
+    }
+    let matched: Vec<tc_chat::ModelOption> = known_models
+        .into_iter()
+        .filter(|m| quota_allows_model(&allowed_names, m))
+        .collect();
+    if matched.is_empty() {
+        return None;
+    }
+    let default_model = matched.first().map(|m| m.id.clone());
+    Some(ProfileSdkCatalog {
+        models: matched,
+        efforts: known_efforts,
+        modes: known_modes,
+        default_model,
+    })
 }
 
 #[cfg(test)]
@@ -3371,5 +3880,109 @@ mod status_slug_tests {
         let unset = profiles::profile_unset_env(&prof);
         assert!(unset.contains(&"CLAUDE_CODE_OAUTH_TOKEN"));
         assert!(unset.contains(&"ANTHROPIC_API_KEY"));
+    }
+
+    #[test]
+    fn synthesize_agy_catalog_filters_models_strictly_by_account_quota_groups() {
+        let mut cache = std::collections::HashMap::new();
+        cache.insert(
+            "antigravity:agy1".into(),
+            ProfileSdkCatalog {
+                models: vec![
+                    tc_chat::ModelOption {
+                        id: "gemini-4-neon".into(),
+                        label: "Gemini 4 Neon".into(),
+                        tag: None,
+                        efforts: vec!["low".into(), "high".into()],
+                    },
+                    tc_chat::ModelOption {
+                        id: "gemini-4-hydrogen".into(),
+                        label: "Gemini 4 Hydrogen".into(),
+                        tag: None,
+                        efforts: vec!["low".into(), "high".into()],
+                    },
+                    tc_chat::ModelOption {
+                        id: "claude-opus-5-5".into(),
+                        label: "Claude Opus 5.5".into(),
+                        tag: None,
+                        efforts: vec![],
+                    },
+                ],
+                efforts: vec!["low".into(), "high".into()],
+                modes: tc_chat::fallback_modes(AgentKind::Antigravity),
+                default_model: Some("gemini-4-neon".into()),
+            },
+        );
+        let free_groups = vec![tc_agent::sessions::QuotaGroup {
+            name: "Gemini Models".into(),
+            description: Some("Models within this group: Gemini 4 Hydrogen".into()),
+            buckets: vec![],
+        }];
+        let synthesized = synthesize_agy_catalog_from_groups(&free_groups, &cache).unwrap();
+        assert_eq!(synthesized.models.len(), 1);
+        assert_eq!(synthesized.models[0].id, "gemini-4-hydrogen");
+        assert_eq!(synthesized.default_model.as_deref(), Some("gemini-4-hydrogen"));
+    }
+
+    #[test]
+    fn sdk_catalog_record_guard_blocks_stale_and_cross_account_writes() {
+        assert!(should_record_sdk_catalog(true, false, false, Some("agy5"), "agy5"));
+        assert!(!should_record_sdk_catalog(true, false, false, Some("agy1"), "agy5"));
+        assert!(!should_record_sdk_catalog(true, true, false, Some("agy5"), "agy5"));
+        assert!(!should_record_sdk_catalog(true, false, true, Some("agy5"), "agy5"));
+        assert!(!should_record_sdk_catalog(false, false, false, Some("agy5"), "agy5"));
+        assert!(!should_record_sdk_catalog(true, false, false, None, "agy5"));
+    }
+
+    #[test]
+    fn poisoned_agy_cache_prunes_stale_pro_and_orchestrator_models_while_preserving_pro() {
+        let mk_model = |id: &str, label: &str| tc_chat::ModelOption {
+            id: id.into(),
+            label: label.into(),
+            tag: None,
+            efforts: vec![],
+        };
+        let pro_catalog = ProfileSdkCatalog {
+            models: vec![
+                mk_model("gemini-4-neon", "Gemini 4 Neon"),
+                mk_model("gemini-4-carbon", "Gemini 4 Carbon"),
+                mk_model("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+                mk_model("orchestrator-neon", "Orchestrator (Neon)"),
+                mk_model("claude-opus-5-5", "Claude Opus 5.5"),
+            ],
+            efforts: vec!["low".into(), "high".into(), "xhigh".into()],
+            modes: tc_chat::fallback_modes(AgentKind::Antigravity),
+            default_model: Some("gemini-4-neon".into()),
+        };
+
+        let free_groups = vec![tc_agent::sessions::QuotaGroup {
+            name: "Gemini Models".into(),
+            description: Some("Models within this group: Gemini 4 Hydrogen".into()),
+            buckets: vec![],
+        }];
+        let pruned_free = prune_catalog_models_by_groups(&pro_catalog, &free_groups).unwrap();
+        let free_ids: Vec<&str> = pruned_free.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(free_ids, vec!["gemini-4-hydrogen"]);
+        assert_eq!(pruned_free.default_model.as_deref(), Some("gemini-4-hydrogen"));
+
+        // On Pro, Orchestrator (Neon) stays allowed when Gemini 4 Neon is present.
+        let pro_groups = vec![
+            tc_agent::sessions::QuotaGroup {
+                name: "Gemini Models".into(),
+                description: Some("Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen".into()),
+                buckets: vec![],
+            },
+            tc_agent::sessions::QuotaGroup {
+                name: "Claude and GPT models".into(),
+                description: Some("Models within this group: Claude Opus 5.5".into()),
+                buckets: vec![],
+            },
+        ];
+        let pruned_pro = prune_catalog_models_by_groups(&pro_catalog, &pro_groups).unwrap();
+        let pro_ids: Vec<&str> = pruned_pro.models.iter().map(|m| m.id.as_str()).collect();
+        assert!(pro_ids.contains(&"gemini-4-neon"));
+        assert!(pro_ids.contains(&"orchestrator-neon"));
+        assert!(pro_ids.contains(&"claude-opus-5-5"));
+        assert_eq!(pruned_pro.default_model.as_deref(), Some("gemini-4-neon"));
     }
 }

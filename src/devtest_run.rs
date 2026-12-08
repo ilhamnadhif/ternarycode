@@ -246,6 +246,24 @@ impl App {
                 Some(ok).filter(|ok| *ok)
             }
             "wait-chat-modal" => Some(self.chat_switch_modal_pane().is_some()).filter(|ok| *ok),
+            "wait-agy-synced" => {
+                let want_active = arg.trim();
+                let active_ok = if want_active.is_empty() {
+                    true
+                } else {
+                    self.active_agy_profile_id().as_deref() == Some(want_active)
+                };
+                let chat_ok = self.current_pane().and_then(|id| self.chats.get(&id)).is_none_or(|c| {
+                    c.agent != AgentKind::Antigravity
+                        || (c.driver_ready && !c.sdk_syncing && !c.pending_driver_reconnect)
+                });
+                let ok = active_ok
+                    && !self.agy_vault_busy
+                    && !self.agy_quota_refreshing
+                    && self.agy_login_pending.is_none()
+                    && chat_ok;
+                Some(ok).filter(|ok| *ok)
+            }
             "wait-pane-mode" => {
                 let cur = self.current_pane().map(|id| match self.pane_mode(id) {
                     tc_core::model::PaneMode::Chat => "chat",
@@ -882,6 +900,9 @@ impl App {
                     "drawer-logs" => Some(Action::SetDrawerTab(tc_core::model::DrawerTab::Logs)),
                     "drawer-problems" => Some(Action::SetDrawerTab(tc_core::model::DrawerTab::Problems)),
                     "profiles" => Some(Action::OpenProfiles),
+                    "agy-switch" => Some(Action::AgySwitchAccount(rest.trim().to_string())),
+                    "agy-login" => Some(Action::LoginProfile(rest.trim().to_string())),
+                    "test-profile" => Some(Action::TestProfile(rest.trim().to_string())),
                     "monitor" => Some(Action::OpenMonitor),
                     "pairing" => Some(Action::OpenPhonePairing),
                     "toggle-companion" => Some(Action::ToggleCompanionServer),
@@ -974,7 +995,7 @@ impl App {
             | "wait-review" | "wait-snapshot" | "wait-tree" | "wait-git" | "wait-open" | "wait-tabs" | "wait-pages" | "wait-page" | "wait-page-count" | "wait-panel" | "wait-popups" | "wait-popup" | "wait-popup-title" | "wait-dialog" | "wait-download" | "wait-page-find" | "wait-inspector" | "wait-find" | "wait-caret"
             | "wait-active" | "wait-diag" | "wait-completion" | "wait-hover" | "wait-signature" | "wait-rename" | "wait-locations"
             | "wait-lsp" | "wait-doc" | "wait-toast" | "wait-shown" | "wait-hidden" | "wait-project" | "wait-page-focus" | "wait-web" | "wait-store" | "wait-doomed"
-            | "wait-chat-ready" | "wait-chat-state" | "wait-chat-modal" | "wait-pane-mode" => {
+            | "wait-chat-ready" | "wait-chat-state" | "wait-chat-modal" | "wait-pane-mode" | "wait-agy-synced" => {
                 WAIT.with(|w| {
                     *w.borrow_mut() = Some(Wait {
                         step: step.clone(),
@@ -2062,6 +2083,82 @@ Fitur apa saja yang ingin disertakan?
                 self.devtest.check(
                     ok,
                     &format!("expect-chat-settings want={arg:?} got={got:?}"),
+                );
+            }
+            "expect-chat-models" => {
+                let chat = self.current_pane().and_then(|id| self.chats.get(&id));
+                let got_models: Vec<String> = chat
+                    .map(|c| c.models.iter().map(|m| m.id.clone()).collect())
+                    .unwrap_or_default();
+                let got_efforts: Vec<String> = chat.map(|c| c.efforts.clone()).unwrap_or_default();
+                let mut ok = chat.is_some();
+                for token in arg.split_whitespace() {
+                    if let Some(forbidden) = token.strip_prefix('!') {
+                        if got_models.iter().any(|m| m.eq_ignore_ascii_case(forbidden)) {
+                            ok = false;
+                        }
+                    } else if let Some(val) = token.strip_prefix("efforts=") {
+                        if (val == "none" && !got_efforts.is_empty())
+                            || (val == "any" && got_efforts.is_empty())
+                        {
+                            ok = false;
+                        }
+                    } else if !got_models.iter().any(|m| m.eq_ignore_ascii_case(token)) {
+                        ok = false;
+                    }
+                }
+                self.devtest.check(
+                    ok,
+                    &format!("expect-chat-models want={arg:?} got={got_models:?} efforts={got_efforts:?}"),
+                );
+            }
+            "expect-agy-profile" => {
+                let mut ok = true;
+                let mut id = arg.trim().to_string();
+                let mut specs: Vec<&str> = Vec::new();
+                if let Some((head, tail)) = arg.trim().split_once(' ') {
+                    id = head.trim().to_string();
+                    specs = tail.split_whitespace().collect();
+                }
+                let prof = self.profile_by_id(&id);
+                let rt = self.profiles_rt.get(&id);
+                let auth = prof.as_ref().map(|pr| {
+                    rt.map(|r| self.effective_profile_auth(pr, r))
+                        .unwrap_or_else(|| self.effective_profile_auth(pr, &Default::default()))
+                });
+                let saved = self.is_agy_profile_saved(&id);
+                let active = self.is_agy_profile_active(&id);
+                let email = rt.and_then(|r| r.usage.account_email.clone());
+                let groups_n = rt.map(|r| r.usage.quota_groups.len()).unwrap_or(0);
+                let conn = rt.and_then(|r| match &r.connection {
+                    Some(crate::profiles::ConnectionTest::Ok(m)) => Some(format!("ok:{m}")),
+                    Some(crate::profiles::ConnectionTest::Err(e)) => Some(format!("err:{e}")),
+                    _ => None,
+                });
+                if prof.is_none() {
+                    ok = false;
+                }
+                for tok in specs {
+                    let matched = match tok.split_once('=') {
+                        Some(("saved", v)) => saved == (v == "true"),
+                        Some(("active", v)) => active == (v == "true"),
+                        Some(("auth", "signed_in")) => auth == Some(crate::profiles::AuthStatus::SignedIn),
+                        Some(("auth", "not_signed_in")) => auth == Some(crate::profiles::AuthStatus::NotSignedIn),
+                        Some(("email", v)) => email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(v)),
+                        Some(("groups", v)) => groups_n.to_string() == v,
+                        Some(("conn", "ok")) => conn.as_deref().is_some_and(|c| c.starts_with("ok:")),
+                        Some(("conn", "err")) => conn.as_deref().is_some_and(|c| c.starts_with("err:")),
+                        _ => true,
+                    };
+                    if !matched {
+                        ok = false;
+                    }
+                }
+                self.devtest.check(
+                    ok,
+                    &format!(
+                        "expect-agy-profile {arg:?} (saved={saved}, active={active}, auth={auth:?}, email={email:?}, groups={groups_n}, conn={conn:?})"
+                    ),
                 );
             }
             // Live real-CLI chat orchestration helpers

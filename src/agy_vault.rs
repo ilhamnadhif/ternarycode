@@ -42,6 +42,15 @@ pub enum AgyVaultOutcome {
         target_id: String,
         backed_up_id: Option<String>,
     },
+    LoginCompleted {
+        id: String,
+    },
+    LoginIncomplete {
+        id: String,
+    },
+    LoginProbeNotReady {
+        id: String,
+    },
     Deleted {
         id: String,
     },
@@ -57,6 +66,19 @@ pub trait KeyringStore: Send + Sync {
     fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String>;
     fn write(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), String>;
     fn delete(&self, service: &str, account: &str) -> Result<(), String>;
+    /// Deletes stale plaintext fallback token files written by `agy` (e.g.
+    /// `~/.gemini/antigravity-cli/antigravity-oauth-token`) so a slow/empty OS keyring never
+    /// falls back to another account's leftover file credential.
+    fn clear_cli_fallback_tokens(&self) {}
+}
+
+fn clear_cli_fallback_tokens_at(home: &std::path::Path) {
+    for rel in [
+        ".gemini/antigravity-cli/antigravity-oauth-token",
+        ".gemini/antigravity/antigravity-oauth-token",
+    ] {
+        let _ = std::fs::remove_file(home.join(rel));
+    }
 }
 
 /// Returns the active keyring store (honors debug-only `TERNARYCODE_DEV_KEYRING_DIR` so
@@ -128,6 +150,7 @@ pub fn switch_to_account(
     }
 
     store.write(AGY_SERVICE, AGY_ACCOUNT, &target_bytes)?;
+    store.clear_cli_fallback_tokens();
     Ok(backed_up_id)
 }
 
@@ -160,7 +183,40 @@ pub fn prepare_login_for_profile(
     for &(svc, acct) in AGY_LIVE_CLEANUP_SLOTS {
         store.delete(svc, acct)?;
     }
+    store.clear_cli_fallback_tokens();
     Ok(backed_up_id)
+}
+
+/// Checks if an interactive `agy acp --login` session succeeded and wrote a non-empty live token
+/// into OS keyring; when found, saves it into `VAULT_SERVICE / target_id` (and ensures primary
+/// `(AGY_SERVICE, AGY_ACCOUNT)` is populated) and returns `Ok(true)`. Returns `Ok(false)` when
+/// the live OS keyring is still empty (e.g. login canceled or still waiting).
+pub fn save_live_login_if_present(
+    store: &dyn KeyringStore,
+    target_id: &str,
+) -> Result<bool, String> {
+    if target_id.trim().is_empty() {
+        return Err("Account slot ID cannot be empty.".into());
+    }
+    let primary = store.read(AGY_SERVICE, AGY_ACCOUNT)?.filter(|b| !b.is_empty());
+    let live = if let Some(bytes) = primary {
+        bytes
+    } else {
+        let mut found = None;
+        for &(svc, acct) in &AGY_LIVE_CLEANUP_SLOTS[1..] {
+            if let Some(bytes) = store.read(svc, acct)?.filter(|b| !b.is_empty()) {
+                found = Some(bytes);
+                break;
+            }
+        }
+        let Some(bytes) = found else {
+            return Ok(false);
+        };
+        store.write(AGY_SERVICE, AGY_ACCOUNT, &bytes)?;
+        bytes
+    };
+    store.write(VAULT_SERVICE, target_id, &live)?;
+    Ok(true)
 }
 
 /// Moves a saved vault snapshot from `old_id` to `new_id` when a profile is renamed.
@@ -191,6 +247,25 @@ pub fn delete_saved_account(store: &dyn KeyringStore, slot_id: &str) -> Result<(
 // =============================================================================================
 
 struct OsKeyringStore;
+struct PlatformKeyring;
+
+impl KeyringStore for OsKeyringStore {
+    fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+        PlatformKeyring.read(service, account)
+    }
+
+    fn write(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), String> {
+        PlatformKeyring.write(service, account, secret)
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+        PlatformKeyring.delete(service, account)
+    }
+
+    fn clear_cli_fallback_tokens(&self) {
+        clear_cli_fallback_tokens_at(&crate::paths::home_dir());
+    }
+}
 
 #[cfg(target_os = "macos")]
 mod macos_keychain {
@@ -326,7 +401,7 @@ mod macos_keychain {
         }
     }
 
-    impl KeyringStore for super::OsKeyringStore {
+    impl KeyringStore for super::PlatformKeyring {
         fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
             let svc = cf_string(service)?;
             let acct = cf_string(account)?;
@@ -440,7 +515,7 @@ mod windows_cred {
         format!("{service}:{account}")
     }
 
-    impl KeyringStore for super::OsKeyringStore {
+    impl KeyringStore for super::PlatformKeyring {
         fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
             let target = wide_nul(&target_name(service, account));
             let mut cred_ptr: *mut CREDENTIALW = ptr::null_mut();
@@ -534,7 +609,7 @@ mod linux_secret_tool {
         }
     }
 
-    impl KeyringStore for super::OsKeyringStore {
+    impl KeyringStore for super::PlatformKeyring {
         fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
             // `go-keyring` uses `service` + `username`; fall back to `account` if stored that way.
             if let Some(bytes) = lookup_attr(service, "username", account)? {
@@ -592,7 +667,7 @@ mod linux_secret_tool {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-impl KeyringStore for OsKeyringStore {
+impl KeyringStore for PlatformKeyring {
     fn read(&self, _service: &str, _account: &str) -> Result<Option<Vec<u8>>, String> {
         Err("OS keyring switching is not supported on this platform.".into())
     }
@@ -647,6 +722,12 @@ impl KeyringStore for DevFileStore {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("Dev keyring delete failed: {e}")),
+        }
+    }
+
+    fn clear_cli_fallback_tokens(&self) {
+        if let Some(h) = std::env::var_os("TERNARYCODE_AGENT_HOME").filter(|v| !v.is_empty()) {
+            clear_cli_fallback_tokens_at(std::path::Path::new(&h));
         }
     }
 }
@@ -804,6 +885,68 @@ mod tests {
         assert_eq!(
             store.0.read(AGY_SERVICE, AGY_ACCOUNT).unwrap().as_deref(),
             Some(b"agy2-unsaved-live".as_slice())
+        );
+    }
+
+    #[test]
+    fn switch_and_prepare_login_clear_cli_fallback_tokens_only_after_success() {
+        struct HomeFallbackStore {
+            mem: MemoryStore,
+            home: std::path::PathBuf,
+        }
+        impl KeyringStore for HomeFallbackStore {
+            fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+                self.mem.read(service, account)
+            }
+            fn write(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), String> {
+                self.mem.write(service, account, secret)
+            }
+            fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+                self.mem.delete(service, account)
+            }
+            fn clear_cli_fallback_tokens(&self) {
+                super::clear_cli_fallback_tokens_at(&self.home);
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cli_tok = tmp.path().join(".gemini/antigravity-cli/antigravity-oauth-token");
+        let alt_tok = tmp.path().join(".gemini/antigravity/antigravity-oauth-token");
+        std::fs::create_dir_all(cli_tok.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(alt_tok.parent().unwrap()).unwrap();
+        std::fs::write(&cli_tok, b"stale-pro-fallback").unwrap();
+        std::fs::write(&alt_tok, b"stale-alt-fallback").unwrap();
+
+        let store = HomeFallbackStore {
+            mem: MemoryStore::default(),
+            home: tmp.path().to_path_buf(),
+        };
+        store.write(AGY_SERVICE, AGY_ACCOUNT, b"agy1-live").unwrap();
+        store.write(VAULT_SERVICE, "agy5", b"agy5-saved").unwrap();
+
+        // Missing target must fail BEFORE touching fallback token files.
+        assert!(switch_to_account(&store, "missing", Some("agy1")).is_err());
+        assert!(cli_tok.exists());
+
+        // Switching to `agy5` removes any leftover outgoing account file fallback tokens.
+        switch_to_account(&store, "agy5", Some("agy1")).unwrap();
+        assert!(!cli_tok.exists());
+        assert!(!alt_tok.exists());
+
+        // Fresh login preparation also clears any recreated file fallback token.
+        std::fs::write(&cli_tok, b"agy5-fallback").unwrap();
+        prepare_login_for_profile(&store, Some("agy5"), "agy6").unwrap();
+        assert!(!cli_tok.exists());
+
+        // Before completing OAuth in browser, keyring is still empty -> returns false.
+        assert!(!save_live_login_if_present(&store, "agy6").unwrap());
+
+        // Once `agy acp --login` writes a credential, `save_live_login_if_present` auto-saves it to vault!
+        store.write(AGY_SERVICE, AGY_ACCOUNT, b"agy6-fresh-oauth").unwrap();
+        assert!(save_live_login_if_present(&store, "agy6").unwrap());
+        assert_eq!(
+            store.read(VAULT_SERVICE, "agy6").unwrap().as_deref(),
+            Some(b"agy6-fresh-oauth".as_slice())
         );
     }
 }

@@ -690,7 +690,7 @@ pub fn default_command(agent: AgentKind) -> &'static str {
         AgentKind::Codex => "codex",
         AgentKind::Gemini => "gemini",
         AgentKind::OpenCode => "opencode",
-        AgentKind::Antigravity => "agy acp --login",
+        AgentKind::Antigravity => "agy",
         AgentKind::Custom => "claude",
     }
 }
@@ -1284,6 +1284,8 @@ mod tests {
         assert_eq!(detect_agy_plan("m.user@gmail.com (Google AI Pro)\nGemini 4").as_deref(), Some("AI Pro"));
         assert_eq!(detect_agy_plan("m.user@gmail.com (Google AI Ultra)").as_deref(), Some("AI Ultra"));
         assert_eq!(detect_agy_plan("no email (Google AI Pro)"), None);
+        assert_eq!(default_command(AgentKind::Antigravity), "agy");
+        assert_eq!(login_command(AgentKind::Antigravity), "agy acp --login");
     }
 
     #[test]

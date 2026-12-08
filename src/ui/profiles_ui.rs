@@ -502,12 +502,18 @@ impl App {
                         }
                         right = br.left() - 10.0;
                     } else if auth == AuthStatus::NotSignedIn {
-                        let bw = kit::button_width(ui, Some(icons::KEY), t("Sign in"), None, true);
+                        let is_signing_in_agy = is_agy
+                            && self
+                                .agy_login_pending
+                                .as_ref()
+                                .is_some_and(|pending| pending.profile_id == prof.id);
+                        let label = if is_signing_in_agy { t("Signing in…") } else { t("Sign in") };
+                        let bw = kit::button_width(ui, Some(icons::KEY), label, None, true);
                         let br = Rect::from_min_size(pos2(right - bw, cy - 11.0), vec2(bw, 22.0));
                         let b = ui
                             .scope_builder(egui::UiBuilder::new().max_rect(br), |ui| {
                                 ui.add_enabled_ui(!(is_agy && agy_busy), |ui| {
-                                    kit::button_ex(ui, kit::Kind::Ghost, Some(icons::KEY), t("Sign in"), true)
+                                    kit::button_ex(ui, kit::Kind::Ghost, Some(icons::KEY), label, true)
                                 })
                                 .inner
                             })
@@ -883,10 +889,14 @@ impl App {
             .profiles
             .iter()
             .any(|x| x.id == id && x.agent == AgentKind::Antigravity);
+        let was_active_agy = was_agy && self.is_agy_profile_active(id);
         self.settings.profiles.retain(|x| x.id != id);
         self.profiles_rt.remove(id);
         if was_agy {
             self.agy_delete_vault_entry(id.to_string());
+            if was_active_agy {
+                self.force_usage_refresh_now(&self.ctx.clone(), true);
+            }
         }
         for pane in self.panes.values_mut() {
             if pane.active_profile.as_deref() == Some(id) {
@@ -946,7 +956,11 @@ impl App {
         let ok = !id_empty && !id_dup;
         let body_h = (ctx.content_rect().height() - 190.0).clamp(260.0, 560.0);
 
-        let modal = egui::Modal::new(egui::Id::new("profile-editor-modal"))
+        let modal_id = egui::Id::new("profile-editor-modal");
+        if !egui::Popup::is_any_open(ctx) {
+            ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, modal_id));
+        }
+        let modal = egui::Modal::new(modal_id)
             .frame(super::dialogs::frame(ctx))
             .backdrop_color(super::dialogs::scrim(dark))
             .show(ctx, |ui| {
@@ -1080,6 +1094,20 @@ impl App {
                 }
             } else {
                 let new_prof = draft.into_profile(next_order);
+                if new_prof.agent == AgentKind::Antigravity {
+                    let had_agy = self.settings.profiles.iter().any(|x| x.agent == AgentKind::Antigravity);
+                    if self.settings.agy_active_account.is_none()
+                        && had_agy
+                        && let Some(cur_active) = self.active_agy_profile_id()
+                    {
+                        self.settings.agy_active_account = Some(cur_active);
+                    }
+                    if had_agy {
+                        self.agy_unauthenticated.insert(new_prof.id.clone());
+                        let rt = self.profiles_rt.entry(new_prof.id.clone()).or_default();
+                        rt.usage.signed_in = Some(false);
+                    }
+                }
                 self.settings.profiles.push(new_prof);
             }
             self.settings_changed();

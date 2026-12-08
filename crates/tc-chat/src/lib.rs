@@ -1402,4 +1402,166 @@ for line in sys.stdin:
         .await;
         handle.shutdown();
     }
+
+    #[tokio::test]
+    async fn acp_driver_account_switch_drops_pro_models_and_resumes_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot_file = dir.path().join("active_account.txt");
+        std::fs::write(&slot_file, "agy1").unwrap();
+
+        let slot_json = serde_json::to_string(&slot_file.to_string_lossy().as_ref()).unwrap();
+
+        let script = write_mock_script(
+            dir.path(),
+            "fake-agy-switch",
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, pathlib, sys
+
+slot = pathlib.Path({slot_json}).read_text().strip()
+
+def models_for_slot():
+    if slot == "agy1":
+        return [
+            {{"modelId": "gemini-4-neon", "name": "Gemini 4 Neon"}},
+            {{"modelId": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}},
+            {{"modelId": "claude-opus-5-5", "name": "Claude Opus 5.5"}},
+        ], [
+            {{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}},
+            {{"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}},
+            {{"value": "claude-opus-5-5", "name": "Claude Opus 5.5"}},
+        ], ["low", "medium", "high", "xhigh"], "gemini-4-neon"
+    return [
+        {{"modelId": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}},
+    ], [
+        {{"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}},
+    ], ["low", "high"], "gemini-4-hydrogen"
+
+avail, cfg_models, efforts, cur_model = models_for_slot()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params", {{}})
+    if method == "initialize":
+        print(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}},
+        }}), flush=True)
+    elif method in ("session/new", "session/load"):
+        sid = params.get("sessionId") or "conv-agy-1"
+        print(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {{
+                "sessionId": sid,
+                "models": {{"availableModels": avail, "currentModelId": cur_model}},
+                "configOptions": [
+                    {{"id": "model", "category": "model", "type": "select", "currentValue": cur_model, "options": cfg_models}},
+                    {{"id": "thought_level", "category": "thought_level", "type": "select", "currentValue": "high", "options": [{{"value": e, "name": e}} for e in efforts]}},
+                ],
+            }},
+        }}), flush=True)
+    elif method == "session/set_config_option":
+        if params.get("configId") == "model" and slot == "agy5":
+            assert params.get("value") == "gemini-4-hydrogen", f"pro model leaked into agy5: {{params}}"
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{}}}}), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{"sessionId": "conv-agy-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": f"ok:{{slot}}:{{cur_model}}"}}}}}},
+        }}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}}), flush=True)
+"#,
+            ),
+        );
+
+        // Phase 1: Account `agy1` (Pro: Neon, Hydrogen, Claude Opus)
+        let ev1: Arc<Mutex<Vec<ChatEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev1_c = Arc::clone(&ev1);
+        let h1 = spawn_driver(
+            &tokio::runtime::Handle::current(),
+            ChatAgentConfig {
+                agent: AgentKind::Antigravity,
+                program: script.clone(),
+                extra_args: vec![],
+                cwd: dir.path().to_path_buf(),
+                env: BTreeMap::new(),
+                unset_env: vec![],
+                mcp_servers: vec![],
+                resume_session_id: None,
+                model: None,
+                effort: None,
+                mode: None,
+                bypass_permissions: false,
+            },
+            move |e| ev1_c.lock().unwrap().push(e),
+        );
+        wait_for(&ev1, |evs| evs.iter().any(|e| matches!(e, ChatEvent::Ready { .. }))).await;
+        {
+            let snap = ev1.lock().unwrap();
+            let ready = snap.iter().find_map(|e| match e {
+                ChatEvent::Ready { models, current_model, efforts, .. } => Some((models, current_model, efforts)),
+                _ => None,
+            }).unwrap();
+            assert_eq!(ready.0.len(), 3);
+            assert_eq!(ready.1.as_deref(), Some("gemini-4-neon"));
+            assert_eq!(ready.2.len(), 4);
+        }
+        h1.shutdown();
+
+        // Phase 2: Switch active account to `agy5` (Hydrogen only) while resuming same session,
+        // even if caller still passed previous `gemini-4-neon` / `xhigh` config!
+        std::fs::write(&slot_file, "agy5").unwrap();
+        let ev2: Arc<Mutex<Vec<ChatEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev2_c = Arc::clone(&ev2);
+        let h2 = spawn_driver(
+            &tokio::runtime::Handle::current(),
+            ChatAgentConfig {
+                agent: AgentKind::Antigravity,
+                program: script,
+                extra_args: vec![],
+                cwd: dir.path().to_path_buf(),
+                env: BTreeMap::new(),
+                unset_env: vec![],
+                mcp_servers: vec![],
+                resume_session_id: Some("conv-agy-1".into()),
+                model: Some("gemini-4-neon".into()),
+                effort: Some("xhigh".into()),
+                mode: None,
+                bypass_permissions: false,
+            },
+            move |e| ev2_c.lock().unwrap().push(e),
+        );
+        wait_for(&ev2, |evs| evs.iter().any(|e| matches!(e, ChatEvent::Ready { .. }))).await;
+        {
+            let snap = ev2.lock().unwrap();
+            let ready = snap.iter().find_map(|e| match e {
+                ChatEvent::Ready { models, current_model, efforts, .. } => Some((models, current_model, efforts)),
+                _ => None,
+            }).unwrap();
+            assert_eq!(ready.0.len(), 1, "agy5 must drop Neon & Claude models immediately");
+            assert_eq!(ready.0[0].id, "gemini-4-hydrogen");
+            assert_eq!(ready.1.as_deref(), Some("gemini-4-hydrogen"));
+            assert_eq!(ready.2, &vec!["low".to_string(), "high".to_string()]);
+        }
+        h2.send(ChatCommand::SendPrompt {
+            text: "hi on agy5".into(),
+            attachments: vec![],
+            model: None,
+            effort: None,
+            mode: None,
+        });
+        wait_for(&ev2, |evs| evs.iter().any(|e| matches!(e, ChatEvent::TurnCompleted { error: None, .. }))).await;
+        assert!(
+            ev2.lock().unwrap().iter().any(|e| matches!(e, ChatEvent::TextDelta(t) if t == "ok:agy5:gemini-4-hydrogen"))
+        );
+        h2.shutdown();
+    }
 }

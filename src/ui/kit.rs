@@ -1453,7 +1453,13 @@ pub fn select(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, curr
         ui.painter().text(egui::pos2(rect.right() - 9.0, rect.center().y), Align2::RIGHT_CENTER, super::icons::CARET_UP_DOWN, style::icon_font(12.0), p.text_faint);
     }
     let mut picked = None;
+    let popup_layer = egui::LayerId::new(egui::Order::Foreground, id);
+    if egui::Popup::is_id_open(ui.ctx(), id) {
+        ui.ctx().move_to_top(popup_layer);
+    }
     egui::Popup::menu(&resp).id(id).width(w).show(|ui| {
+        // Keep dropdown menus above parent modals even when a cached modal reopens and raises its layer.
+        ui.ctx().move_to_top(ui.layer_id());
         menu_body(ui);
         for (i, o) in options.iter().enumerate() {
             let on = *o == current;
