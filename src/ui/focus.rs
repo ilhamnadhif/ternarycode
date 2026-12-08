@@ -122,17 +122,32 @@ impl App {
         }
         if self.view == View::Grid {
             self.grid_toolbar(ui);
+            ui.add_space(6.0);
+            self.update_status_item(ui);
             return;
         }
         if self.view == View::Inbox {
             self.inbox_toolbar(ui);
+            ui.add_space(8.0);
+            self.top_bar_usage_capsule(ui);
+            ui.add_space(6.0);
+            self.update_status_item(ui);
             return;
         }
         if self.view == View::Automations {
             self.automations_toolbar(ui);
+            ui.add_space(8.0);
+            self.top_bar_usage_capsule(ui);
+            ui.add_space(6.0);
+            self.update_status_item(ui);
             return;
         }
-        let Some(pid) = self.active else { return };
+        let Some(pid) = self.active else {
+            self.top_bar_usage_capsule(ui);
+            ui.add_space(6.0);
+            self.update_status_item(ui);
+            return;
+        };
         let compact = ui.available_width() < 760.0;
         // The panel's five toggles, in an inset group (the open one tinted).
         let open = self.panel_tab(pid);
@@ -200,6 +215,10 @@ impl App {
         if run.on_hover_text(kit::tip(t("Start an agent in a new pane"), Action::PickPreset)).clicked() {
             self.actions.push(Action::PickPreset);
         }
+        ui.add_space(8.0);
+        self.top_bar_usage_capsule(ui);
+        ui.add_space(6.0);
+        self.update_status_item(ui);
     }
 
     pub fn focus_view(&mut self, ui: &mut Ui) {
@@ -2235,6 +2254,8 @@ impl App {
         if run.on_hover_text(kit::tip(t("Start an agent in a new pane"), Action::PickPreset)).clicked() {
             self.actions.push(Action::PickPreset);
         }
+        ui.add_space(8.0);
+        self.top_bar_usage_capsule(ui);
         ui.add_space(10.0);
 
         // Tiles in view: "2 × 2" (Automatic is two by two too), a menu of the others.
@@ -2754,11 +2775,14 @@ pub fn term_rect(pane: Rect, single: bool) -> Rect {
     )
 }
 
-/// The area the sheets take below the top bar: the window's edge kept at the right, and at the
-/// left when the sidebar is hidden.
+/// The area the sheets take below the top bar: the window's edge kept at the right and bottom,
+/// and at the left when the sidebar is hidden.
 pub fn sheets_area(body: Rect, sidebar_hidden: bool) -> Rect {
     let left = if sidebar_hidden { style::EDGE } else { 0.0 };
-    Rect::from_min_max(pos2(body.left() + left, body.top()), pos2(body.right() - style::EDGE, body.bottom()))
+    Rect::from_min_max(
+        pos2(body.left() + left, body.top()),
+        pos2(body.right() - style::EDGE, (body.bottom() - style::EDGE).max(body.top())),
+    )
 }
 
 /// How a sheet stands out: plainly, or as the pane with the keyboard among several.

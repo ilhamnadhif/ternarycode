@@ -208,7 +208,7 @@ impl App {
                 (
                     !c.queued_prompts.is_empty(),
                     c.queued_prompts.len(),
-                    !c.plan.is_empty(),
+                    !c.plan.is_empty() && !c.plan_dismissed,
                     c.plan_collapsed,
                     c.plan.len(),
                     c.question_draft.active_step,
@@ -283,7 +283,8 @@ impl App {
 
         // C. Live Plan / Task Checklist card (collapses to 1-line pill when approval/question is open)
         let plan_rect = if has_plan {
-            let compact_only = plan_collapsed || card_rect.is_some();
+            let forced_by_card = card_rect.is_some();
+            let compact_only = plan_collapsed || forced_by_card;
             let ph = if compact_only {
                 34.0
             } else {
@@ -296,7 +297,7 @@ impl App {
                     pos2(col_right, stack_top - card_gap),
                 );
                 stack_top = r.top();
-                Some((r, compact_only))
+                Some((r, forced_by_card))
             } else {
                 None
             }
@@ -1865,20 +1866,52 @@ impl App {
         }
 
         let mut toggle_collapse = false;
+        let mut close_plan = false;
         let inner = rect.shrink2(vec2(12.0, 6.0));
         ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
             ui.spacing_mut().item_spacing.y = 4.0;
 
-            // Header row (click to expand/collapse)
-            let (hr, hresp) = ui.allocate_exact_size(vec2(inner.width(), 22.0), Sense::click());
-            if hresp.hovered() && !force_compact {
+            // Header row: left/middle toggles collapse/expand, far-right `×` closes the plan card.
+            let (hr, _) = ui.allocate_exact_size(vec2(inner.width(), 22.0), Sense::hover());
+            let cy = hr.center().y;
+
+            let close_r = Rect::from_center_size(pos2(hr.right() - 10.0, cy), vec2(20.0, 20.0));
+            let close_resp = ui
+                .interact(close_r, Id::new(("chat-plan-close", pane_id)), Sense::click())
+                .on_hover_text("Close plan");
+            if close_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                ui.painter().rect_filled(close_r, CornerRadius::same(5), p.hover);
+            }
+            ui.painter().text(
+                close_r.center(),
+                Align2::CENTER_CENTER,
+                icons::X,
+                style::icon_font(11.0),
+                if close_resp.hovered() { p.text } else { p.text_faint },
+            );
+            if close_resp.clicked() {
+                close_plan = true;
+            }
+
+            let toggle_r = Rect::from_min_max(hr.min, pos2((close_r.left() - 2.0).max(hr.left()), hr.max.y));
+            let toggle_resp = ui.interact(
+                toggle_r,
+                Id::new(("chat-plan-toggle", pane_id)),
+                if force_compact { Sense::hover() } else { Sense::click() },
+            );
+            let toggle_hovered = toggle_resp.hovered();
+            if toggle_hovered && !force_compact {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            if hresp.clicked() && !force_compact {
+            if toggle_resp.clicked() && !force_compact {
                 toggle_collapse = true;
             }
-            let cy = hr.center().y;
+            if !force_compact {
+                toggle_resp.on_hover_text(if collapsed { "Expand plan" } else { "Collapse plan" });
+            }
+
             let mut x = hr.left();
             if in_prog.is_some() {
                 let tm = ui.input(|i| i.time);
@@ -1910,15 +1943,15 @@ impl App {
                     .map(|e| truncate_line(e, 58))
                     .unwrap_or_else(|| "Task plan".to_string())
             };
-            // Right side first: mini progress bar + `done/total` counter + caret so left title clips cleanly.
-            let mut rx = hr.right();
+            // Right side (left of close `×`): expand/collapse caret + `done/total` counter + mini bar.
+            let mut rx = close_r.left() - 4.0;
             if !force_compact {
                 ui.painter().text(
                     pos2(rx - 6.0, cy),
                     Align2::CENTER_CENTER,
                     if collapsed { icons::CARET_UP } else { icons::CARET_DOWN },
                     style::icon_font(10.5),
-                    p.text_faint,
+                    if toggle_hovered { p.text_muted } else { p.text_faint },
                 );
                 rx -= 18.0;
             }
@@ -2033,7 +2066,14 @@ impl App {
         });
 
         let _ = dark;
-        if toggle_collapse && let Some(c) = self.chats.get_mut(&pane_id) {
+        if close_plan && let Some(c) = self.chats.get_mut(&pane_id) {
+            c.plan_dismissed = true;
+            c.plan_collapsed = false;
+            if done_n == total {
+                c.plan.clear();
+                c.plan_explanation = None;
+            }
+        } else if toggle_collapse && let Some(c) = self.chats.get_mut(&pane_id) {
             c.plan_collapsed = !c.plan_collapsed;
         }
     }

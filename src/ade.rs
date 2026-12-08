@@ -7,22 +7,27 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-static AGY_QUOTA_CACHE: OnceLock<Mutex<Option<(Instant, tc_agent::sessions::AgyQuotaSnapshot)>>> =
+static AGY_QUOTA_CACHE_GEN: AtomicU64 = AtomicU64::new(1);
+static AGY_QUOTA_CACHE: OnceLock<Mutex<Option<(u64, Instant, tc_agent::sessions::AgyQuotaSnapshot)>>> =
     OnceLock::new();
 
 /// Stores a fresh `agy usage --json` snapshot so background scans immediately reuse it.
 pub(crate) fn update_agy_quota_cache(snap: tc_agent::sessions::AgyQuotaSnapshot) {
+    let cache_gen = AGY_QUOTA_CACHE_GEN.load(Ordering::SeqCst);
     let lock = AGY_QUOTA_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(mut g) = lock.lock() {
-        *g = Some((Instant::now(), snap));
+        *g = Some((cache_gen, Instant::now(), snap));
     }
 }
 
-/// Clears the `agy usage` TTL cache so the next scan fetches live quota immediately.
+/// Clears the `agy usage` TTL cache and bumps its generation so any in-flight scan started before
+/// an account switch can NEVER poison the newly switched account's cache.
 pub(crate) fn invalidate_agy_quota_cache() {
+    AGY_QUOTA_CACHE_GEN.fetch_add(1, Ordering::SeqCst);
     let lock = AGY_QUOTA_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(mut g) = lock.lock() {
         *g = None;
@@ -666,6 +671,10 @@ impl App {
         if !self.usage_scan_running && self.usage_scan_at.is_none_or(|t| now.duration_since(t) >= usage_interval) {
             self.usage_scan_at = Some(now);
             self.usage_scan_running = true;
+            self.usage_scan_pending = false;
+            let scan_gen = self.usage_scan_gen;
+            let agy_cache_gen = AGY_QUOTA_CACHE_GEN.load(Ordering::SeqCst);
+            let agy_switched_at = self.agy_switched_at;
             let home = paths::home_dir();
             let data = paths::data_dir().to_path_buf();
             let tx = self.app_tx.clone();
@@ -754,25 +763,38 @@ impl App {
                         .or_insert_with(|| {
                             let mut rep = tc_agent::sessions::profile_usage(agent, &root);
                             if agent == AgentKind::Antigravity && rep.signed_in != Some(false) {
+                                // After a manual keyring switch, only accept cli.log email written
+                                // AFTER the switch so the outgoing account's log never bleeds in.
+                                if let Some(since) = agy_switched_at {
+                                    rep.account_email = tc_agent::sessions::antigravity_auth_email_since(&root, Some(since));
+                                }
                                 let lock = AGY_QUOTA_CACHE.get_or_init(|| Mutex::new(None));
                                 let cached = lock.lock().ok().and_then(|g| g.clone());
                                 let fresh_snap = match cached {
-                                    Some((at, snap)) if at.elapsed() < Duration::from_secs(45) => Some(snap),
+                                    Some((cgen, at, snap))
+                                        if cgen == agy_cache_gen && at.elapsed() < Duration::from_secs(45) =>
+                                    {
+                                        Some(snap)
+                                    }
                                     prev => match tc_agent::sessions::fetch_agy_usage_live(&agy_program, &penv, &punset) {
                                         Ok(snap) => {
-                                            if let Ok(mut g) = lock.lock() {
-                                                *g = Some((Instant::now(), snap.clone()));
+                                            if AGY_QUOTA_CACHE_GEN.load(Ordering::SeqCst) == agy_cache_gen
+                                                && let Ok(mut g) = lock.lock()
+                                            {
+                                                *g = Some((agy_cache_gen, Instant::now(), snap.clone()));
                                             }
                                             // Re-read Antigravity auth log now that `agy usage` just refreshed it
                                             // under the newly switched OS keyring account.
-                                            if let Some(fresh_email) = tc_agent::sessions::antigravity_auth_email(&root) {
+                                            if let Some(fresh_email) = tc_agent::sessions::antigravity_auth_email_since(&root, agy_switched_at) {
                                                 rep.account_email = Some(fresh_email);
                                             }
                                             Some(snap)
                                         }
                                         Err(_) => prev
-                                            .filter(|(at, _)| at.elapsed() < Duration::from_secs(600))
-                                            .map(|(_, s)| s),
+                                            .filter(|(cgen, at, _)| {
+                                                *cgen == agy_cache_gen && at.elapsed() < Duration::from_secs(600)
+                                            })
+                                            .map(|(_, _, s)| s),
                                     },
                                 };
                                 if let Some(snap) = fresh_snap {
@@ -784,7 +806,7 @@ impl App {
                         .clone();
                     results.push((id, usage));
                 }
-                let _ = tx.send(AppMsg::ProfileUsages(results));
+                let _ = tx.send(AppMsg::ProfileUsages(scan_gen, results));
                 ctx.request_repaint();
             });
         }
@@ -1407,6 +1429,7 @@ impl App {
                 msg.clone(),
             );
             self.toast_ok(msg);
+            self.force_usage_refresh_now(ctx, target.agent == AgentKind::Antigravity);
             self.mark_dirty();
             self.push_companion_now();
             return;
@@ -1499,6 +1522,7 @@ impl App {
             self.ensure_terminals_visible();
             self.focus_pane(pane_id);
         }
+        self.force_usage_refresh_now(ctx, target.agent == AgentKind::Antigravity);
         self.push_companion_now();
     }
 
@@ -1852,6 +1876,20 @@ impl App {
         if self.usage_scan_at.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2)) {
             self.usage_scan_at = None;
         }
+    }
+
+    /// Forces an immediate real-time usage rescan (invalidating any in-flight scan generation and
+    /// queuing an immediate follow-up if one is already running so account switches stay realtime).
+    pub fn force_usage_refresh_now(&mut self, ctx: &egui::Context, invalidate_agy: bool) {
+        self.usage_scan_gen = self.usage_scan_gen.wrapping_add(1);
+        if invalidate_agy {
+            invalidate_agy_quota_cache();
+        }
+        self.usage_scan_at = None;
+        if self.usage_scan_running {
+            self.usage_scan_pending = true;
+        }
+        ctx.request_repaint();
     }
 
     pub fn push_companion_now(&mut self) {
@@ -2974,8 +3012,7 @@ impl App {
                 }
                 self.settings.agy_active_account = Some(id.clone());
                 self.settings_changed();
-                invalidate_agy_quota_cache();
-                self.usage_scan_at = None;
+                self.force_usage_refresh_now(ctx, true);
                 let msg = if is_update {
                     format!("Refreshed OS keyring snapshot for {id}.")
                 } else {
@@ -3002,8 +3039,8 @@ impl App {
                         pane.active_profile = Some(id.clone());
                     }
                 }
-                invalidate_agy_quota_cache();
-                self.usage_scan_at = None;
+                self.agy_switched_at = Some(SystemTime::now());
+                self.force_usage_refresh_now(ctx, true);
                 let now = Instant::now();
                 self.clear_profile_rate_limit(&id, now);
                 let (reconnected, deferred_busy) = self.reconnect_agy_chats_seamlessly();
@@ -3042,8 +3079,8 @@ impl App {
                         pane.active_profile = Some(target_id.clone());
                     }
                 }
-                invalidate_agy_quota_cache();
-                self.usage_scan_at = None;
+                self.agy_switched_at = Some(SystemTime::now());
+                self.force_usage_refresh_now(ctx, true);
                 if let Some(rt) = self.profiles_rt.get_mut(&target_id) {
                     rt.usage.quota_groups.clear();
                     rt.usage.window_5h.used_percent = None;

@@ -103,6 +103,14 @@ pub struct PendingChatHandoff {
     pub inline_context: String,
 }
 
+/// Returns true when a non-empty task plan has every step finished (Completed or Skipped).
+fn plan_all_done(steps: &[PlanStep]) -> bool {
+    !steps.is_empty()
+        && steps
+            .iter()
+            .all(|s| matches!(s.status, PlanStepStatus::Completed | PlanStepStatus::Skipped))
+}
+
 /// Per-pane live Chat session state (only allocated when a pane uses Chat mode).
 pub struct ChatSession {
     pub agent: AgentKind,
@@ -120,6 +128,7 @@ pub struct ChatSession {
     pub plan: Vec<PlanStep>,
     pub plan_explanation: Option<String>,
     pub plan_collapsed: bool,
+    pub plan_dismissed: bool,
     /// Prompts queued while a turn is running (sent automatically when turn completes cleanly).
     pub queued_prompts: VecDeque<QueuedPrompt>,
     /// Recent past sessions for this `(agent, cwd)` loaded for the in-Chat Session Switcher.
@@ -222,6 +231,7 @@ impl ChatSession {
             plan: Vec::new(),
             plan_explanation: None,
             plan_collapsed: false,
+            plan_dismissed: false,
             queued_prompts: VecDeque::new(),
             recent_sessions: Vec::new(),
             sessions_loading: false,
@@ -453,11 +463,18 @@ impl ChatSession {
                 self.commands = cmds;
             }
             ChatEvent::PlanUpdated { explanation, steps } => {
-                let has_active = steps.iter().any(|s| s.status == PlanStepStatus::InProgress);
-                self.plan = steps;
-                self.plan_explanation = explanation;
-                if has_active {
+                if plan_all_done(&steps) && self.turn_state == TurnState::Idle {
+                    self.plan.clear();
+                    self.plan_explanation = None;
                     self.plan_collapsed = false;
+                    self.plan_dismissed = false;
+                } else {
+                    let has_active = steps.iter().any(|s| s.status == PlanStepStatus::InProgress);
+                    self.plan = steps;
+                    self.plan_explanation = explanation;
+                    if has_active && !self.plan_dismissed {
+                        self.plan_collapsed = false;
+                    }
                 }
             }
             ChatEvent::Compacted { summary } => {
@@ -525,6 +542,12 @@ impl ChatSession {
                 self.thinking_started_at = None;
                 self.tool_started_at.clear();
                 self.last_error = None;
+                self.plan_dismissed = false;
+                if plan_all_done(&self.plan) {
+                    self.plan.clear();
+                    self.plan_explanation = None;
+                    self.plan_collapsed = false;
+                }
                 self.scroll_to_bottom = true;
             }
             ChatEvent::ThinkingDelta(delta) => {
@@ -895,6 +918,14 @@ impl ChatSession {
                     self.turn_state = TurnState::Idle;
                     self.pending_question = None;
                     self.question_draft = QuestionDraft::default();
+                }
+
+                // Auto-close the task plan checklist once all steps finished cleanly.
+                if error.is_none() && plan_all_done(&self.plan) {
+                    self.plan.clear();
+                    self.plan_explanation = None;
+                    self.plan_collapsed = false;
+                    self.plan_dismissed = false;
                 }
 
                 if let Some(err) = error {
@@ -1984,6 +2015,7 @@ impl App {
         chat.plan.clear();
         chat.plan_explanation = None;
         chat.plan_collapsed = false;
+        chat.plan_dismissed = false;
         chat.queued_prompts.clear();
         chat.last_error = None;
         chat.has_turns = false;
@@ -2134,6 +2166,7 @@ impl App {
             chat.plan.clear();
             chat.plan_explanation = None;
             chat.plan_collapsed = false;
+            chat.plan_dismissed = false;
             chat.queued_prompts.clear();
             chat.pending_approval = None;
             chat.pending_question = None;
@@ -3924,5 +3957,51 @@ mod handoff_merge_tests {
         assert!(md.contains("**User:**\nCheck git pull error"));
         assert!(md.contains("Ran `git pull` (failed)"));
         assert!(md.contains("Found hardcoded workspaceWrite in codex.rs."));
+    }
+
+    #[test]
+    fn plan_auto_closes_when_completed_and_respects_manual_dismiss() {
+        let mut chat = ChatSession::new(AgentKind::Antigravity, None, None);
+        chat.apply_event(ChatEvent::TurnStarted { turn_id: None });
+        chat.apply_event(ChatEvent::PlanUpdated {
+            explanation: Some("Implement UI".into()),
+            steps: vec![
+                PlanStep { label: "Step 1".into(), status: PlanStepStatus::Completed },
+                PlanStep { label: "Step 2".into(), status: PlanStepStatus::InProgress },
+            ],
+        });
+        assert_eq!(chat.plan.len(), 2);
+        assert!(!chat.plan_collapsed);
+
+        // User collapses & expands freely
+        chat.plan_collapsed = true;
+        assert!(chat.plan_collapsed);
+        chat.plan_collapsed = false;
+        assert!(!chat.plan_collapsed);
+
+        // All steps finish while running -> visible briefly until TurnCompleted, then auto-closed
+        chat.apply_event(ChatEvent::PlanUpdated {
+            explanation: Some("Implement UI".into()),
+            steps: vec![
+                PlanStep { label: "Step 1".into(), status: PlanStepStatus::Completed },
+                PlanStep { label: "Step 2".into(), status: PlanStepStatus::Completed },
+            ],
+        });
+        assert_eq!(chat.plan.len(), 2);
+        chat.apply_event(ChatEvent::TurnCompleted { error: None, usage: None });
+        assert!(chat.plan.is_empty(), "completed plan must auto-close on TurnCompleted");
+
+        // All-done PlanUpdated while already Idle auto-closes immediately
+        chat.apply_event(ChatEvent::PlanUpdated {
+            explanation: None,
+            steps: vec![PlanStep { label: "Done".into(), status: PlanStepStatus::Completed }],
+        });
+        assert!(chat.plan.is_empty());
+
+        // Dismissed plan stays dismissed within turn, then resets on next TurnStarted
+        chat.apply_event(ChatEvent::TurnStarted { turn_id: None });
+        chat.plan_dismissed = true;
+        chat.apply_event(ChatEvent::TurnStarted { turn_id: None });
+        assert!(!chat.plan_dismissed);
     }
 }

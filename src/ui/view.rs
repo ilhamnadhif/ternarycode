@@ -1,11 +1,9 @@
-//! The window: status bar, sidebar, the central view, and what floats over them.
+//! The window: sidebar, the central view, and what floats over them.
 
 use eframe::egui::{self, Ui};
 
 use super::style;
 use crate::app::App;
-
-pub const STATUS_H: f32 = 26.0;
 
 /// Empty space that moves the window (macOS, where the title bar is hidden and the content runs
 /// under it); a double click zooms, like a title bar. Add it before the widgets on top of it.
@@ -105,18 +103,7 @@ impl App {
                 }
             }
         }
-        // The status bar, under the main column (the sidebar runs the window's height).
-        if !self.zen_mode {
-            egui::Panel::bottom("status-bar")
-                .show_separator_line(false)
-                .frame(egui::Frame::NONE.fill(p.chrome).inner_margin(egui::Margin { left: 4, right: 12, top: 0, bottom: 0 }))
-                .exact_size(STATUS_H)
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = spacing;
-                    self.status_bar(ui)
-                });
-        }
-        // The window's base: the sheets (panes, panels, tiles) are drawn on it.
+        // The window's base: the sheets (panes, panels, tiles) run flush to the bottom edge.
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(p.chrome))
             .show(ui, |ui| {

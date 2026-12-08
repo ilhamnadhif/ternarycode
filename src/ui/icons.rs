@@ -37,26 +37,6 @@ enum VectorFileIcon {
     DefaultDoc,
 }
 
-/// Optional tiny Material-style badge painted at the bottom-right corner of semantic folders.
-#[derive(Clone, Copy)]
-enum FolderEmblem {
-    None,
-    Code,
-    Image,
-    Font,
-    Crate,
-    Docs,
-    Test,
-    Script,
-    Web,
-    Design,
-    Build,
-    Git,
-    Config,
-    Cloud,
-    Db,
-}
-
 /// How one file entry's icon is painted.
 enum FileVisual {
     /// Custom vector artwork in Material Icon Theme style.
@@ -79,73 +59,15 @@ const fn tone(dark: bool, d: u32, l: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-/// Resolves VS Code Material Icon Theme semantic folder color + optional mini emblem.
-fn folder_style(name: &str, dark: bool) -> (Color32, FolderEmblem) {
+/// Resolves a single cohesive monochrome folder color (recessed slightly for build/ignored dirs)
+/// so the colorful Material file icons stand out cleanly without visual rainbow clutter.
+fn folder_color(name: &str, dark: bool) -> Color32 {
     let low = name.to_ascii_lowercase();
     match low.as_str() {
-        "src" | "source" | "sources" | "core" | "cmd" | "internal" => {
-            (tone(dark, 0x4CAF50, 0x2E7D32), FolderEmblem::Code)
-        }
-        "assets" | "static" | "media" | "res" | "resources" => {
-            (tone(dark, 0xFFCA28, 0xD49B00), FolderEmblem::Image)
-        }
-        "img" | "imgs" | "image" | "images" | "icons" | "icon" | "svg" | "graphics" | "screenshots" => {
-            (tone(dark, 0x26A69A, 0x00897B), FolderEmblem::Image)
-        }
-        "fonts" | "font" | "typography" => {
-            (tone(dark, 0xEF5350, 0xD32F2F), FolderEmblem::Font)
-        }
-        "crates" | "packages" | "pkg" | "libs" | "lib" | "modules" | "plugins" => {
-            (tone(dark, 0xFF7043, 0xD84315), FolderEmblem::Crate)
-        }
-        "docs" | "doc" | "documentation" | "guides" | "wiki" => {
-            (tone(dark, 0x42A5F5, 0x1976D2), FolderEmblem::Docs)
-        }
-        "tests" | "test" | "__tests__" | "spec" | "specs" | "e2e" | "fixtures" | "benches" => {
-            (tone(dark, 0x00BFA5, 0x00897B), FolderEmblem::Test)
-        }
-        "scripts" | "bin" | "tools" | "hack" | "cli" => {
-            (tone(dark, 0x29B6F6, 0x0288D1), FolderEmblem::Script)
-        }
-        "site" | "web" | "www" | "public" | "pages" | "app" | "apps" | "frontend" | "client" => {
-            (tone(dark, 0x26C6DA, 0x0097A7), FolderEmblem::Web)
-        }
-        "design" | "ui" | "components" | "views" | "layouts" | "styles" | "css" | "themes" => {
-            (tone(dark, 0xAB47BC, 0x7B1FA2), FolderEmblem::Design)
-        }
-        "packaging" | "deploy" | "infra" | "docker" | "k8s" | "helm" | "terraform" | "ops" | "cloud" => {
-            (tone(dark, 0x2196F3, 0x1565C0), FolderEmblem::Cloud)
-        }
-        "relay" | "server" | "api" | "backend" | "services" | "handlers" | "routes" => {
-            (tone(dark, 0xFFA726, 0xE65100), FolderEmblem::Cloud)
-        }
-        "dist" | "build" | "out" | "target" | ".next" | ".nuxt" | ".output" | "release" | "coverage" | ".cache" => {
-            (tone(dark, 0xC98643, 0xA86924), FolderEmblem::Build)
-        }
-        ".github" | ".gitlab" | ".circleci" | ".husky" => {
-            (tone(dark, 0x607D8B, 0x455A64), FolderEmblem::Git)
-        }
-        ".git" => (tone(dark, 0xF05032, 0xD84315), FolderEmblem::Git),
-        ".cargo" | ".rustup" => (tone(dark, 0xE66A3E, 0xC64B21), FolderEmblem::Crate),
-        ".claude" | ".anthropic" => (tone(dark, 0xD97757, 0xBF5A3A), FolderEmblem::Config),
-        ".codex" | ".openai" => (tone(dark, 0x4DB6AC, 0x00897B), FolderEmblem::Config),
-        ".vscode" | ".idea" | ".cursor" | ".config" | "config" | "configs" | "settings" => {
-            (tone(dark, 0x5C6BC0, 0x3949AB), FolderEmblem::Config)
-        }
-        "node_modules" | "vendor" => (tone(dark, 0x8BC34A, 0x689F38), FolderEmblem::Crate),
-        "db" | "database" | "migrations" | "prisma" | "sql" => {
-            (tone(dark, 0xFFB300, 0xE68A00), FolderEmblem::Db)
-        }
-        "hooks" | "utils" | "helpers" | "common" | "shared" | "types" | "models" => {
-            (tone(dark, 0x5C85D6, 0x3F62B5), FolderEmblem::None)
-        }
-        _ => (tone(dark, 0x90A4AE, 0x6E808A), FolderEmblem::None),
+        "dist" | "build" | "out" | "target" | "node_modules" | ".git" | ".next" | ".nuxt"
+        | ".output" | ".cache" | "vendor" | "coverage" => tone(dark, 0x5A6270, 0x9198A4),
+        _ => tone(dark, 0x7E899B, 0x6D788A),
     }
-}
-
-/// Resolves the Material Icon Theme color for a folder name.
-fn folder_color(name: &str, dark: bool) -> Color32 {
-    folder_style(name, dark).0
 }
 
 /// Resolves the Material Icon Theme visual for a file name (filename rules first, then extension).
@@ -270,14 +192,12 @@ fn resolve_file_visual(name: &str, is_link: bool, p: &Palette) -> FileVisual {
     }
 }
 
-/// Paints a VS Code Material Icon Theme–style filled folder (closed or open) with optional
-/// semantic bottom-right mini badge emblem.
+/// Paints a clean single-color Material folder silhouette (closed or open) centered at `center`.
 fn paint_material_folder(
     painter: &egui::Painter,
     center: Pos2,
     size: f32,
     color: Color32,
-    emblem: FolderEmblem,
     open: bool,
     dark: bool,
 ) {
@@ -296,9 +216,8 @@ fn paint_material_folder(
     painter.rect_filled(r, CornerRadius::same(2), back_col);
 
     if open {
-        // Slightly raised inner sheet accent + slanted bright Material front flap.
         let sheet = Rect::from_min_max(pos2(r.left() + 2.0, r.top() + 1.0), pos2(r.right() - 2.0, r.top() + h * 0.42));
-        painter.rect_filled(sheet, CornerRadius::same(1), style::soft(Color32::WHITE, if dark { 0.22 } else { 0.55 }));
+        painter.rect_filled(sheet, CornerRadius::same(1), style::soft(Color32::WHITE, if dark { 0.18 } else { 0.48 }));
         let front_col = style::over(color, Color32::WHITE, if dark { 0.10 } else { 0.06 });
         let pts = vec![
             pos2(r.left() + 0.8, r.top() + h * 0.30),
@@ -310,7 +229,7 @@ fn paint_material_folder(
         painter.hline(
             (r.left() + 1.2)..=(r.right() - 1.2),
             r.top() + h * 0.30 + 0.4,
-            Stroke::new(0.75, style::soft(Color32::WHITE, if dark { 0.22 } else { 0.32 })),
+            Stroke::new(0.75, style::soft(Color32::WHITE, if dark { 0.20 } else { 0.30 })),
         );
     } else {
         let shadow_bot = style::over(color, Color32::BLACK, if dark { 0.22 } else { 0.12 });
@@ -322,89 +241,8 @@ fn paint_material_folder(
         painter.hline(
             (r.left() + 1.0)..=(r.right() - 1.0),
             r.top() + 0.8,
-            Stroke::new(0.75, style::soft(Color32::WHITE, if dark { 0.16 } else { 0.26 })),
+            Stroke::new(0.75, style::soft(Color32::WHITE, if dark { 0.14 } else { 0.24 })),
         );
-    }
-
-    // Crisp Material bottom-right micro-emblem (differentiates src/docs/tests/img/crates/.github at a glance).
-    if !matches!(emblem, FolderEmblem::None) {
-        let bc = pos2(r.right() - 2.2, r.bottom() - 1.6);
-        let badge_bg = if dark {
-            Color32::from_rgb(0x16, 0x18, 0x1D)
-        } else {
-            Color32::from_rgb(0xF8, 0xF9, 0xFA)
-        };
-        let accent = style::over(color, Color32::WHITE, if dark { 0.42 } else { 0.0 });
-        let ink = if dark { accent } else { style::over(color, Color32::BLACK, 0.22) };
-        painter.circle_filled(bc, 3.3, badge_bg);
-        match emblem {
-            FolderEmblem::Code => {
-                painter.line_segment([pos2(bc.x - 1.6, bc.y), pos2(bc.x - 0.5, bc.y - 1.2)], Stroke::new(0.9, ink));
-                painter.line_segment([pos2(bc.x - 1.6, bc.y), pos2(bc.x - 0.5, bc.y + 1.2)], Stroke::new(0.9, ink));
-                painter.line_segment([pos2(bc.x + 1.6, bc.y), pos2(bc.x + 0.5, bc.y - 1.2)], Stroke::new(0.9, ink));
-                painter.line_segment([pos2(bc.x + 1.6, bc.y), pos2(bc.x + 0.5, bc.y + 1.2)], Stroke::new(0.9, ink));
-            }
-            FolderEmblem::Image => {
-                let pts = vec![pos2(bc.x - 1.8, bc.y + 1.2), pos2(bc.x - 0.3, bc.y - 1.2), pos2(bc.x + 1.8, bc.y + 1.2)];
-                painter.add(egui::Shape::convex_polygon(pts, ink, Stroke::NONE));
-            }
-            FolderEmblem::Font => {
-                painter.text(bc + vec2(0.0, 0.2), Align2::CENTER_CENTER, "A", style::semibold(5.8), ink);
-            }
-            FolderEmblem::Crate => {
-                painter.rect_filled(Rect::from_center_size(bc, vec2(3.4, 3.4)), CornerRadius::same(1), ink);
-                painter.hline((bc.x - 1.7)..=(bc.x + 1.7), bc.y, Stroke::new(0.7, badge_bg));
-            }
-            FolderEmblem::Docs => {
-                painter.hline((bc.x - 1.5)..=(bc.x + 1.5), bc.y - 1.0, Stroke::new(0.9, ink));
-                painter.hline((bc.x - 1.5)..=(bc.x + 1.5), bc.y + 0.1, Stroke::new(0.9, ink));
-                painter.hline((bc.x - 1.5)..=(bc.x + 0.6), bc.y + 1.2, Stroke::new(0.9, ink));
-            }
-            FolderEmblem::Test => {
-                painter.line_segment([pos2(bc.x - 1.5, bc.y + 0.1), pos2(bc.x - 0.3, bc.y + 1.3)], Stroke::new(1.0, ink));
-                painter.line_segment([pos2(bc.x - 0.3, bc.y + 1.3), pos2(bc.x + 1.6, bc.y - 1.2)], Stroke::new(1.0, ink));
-            }
-            FolderEmblem::Script => {
-                painter.line_segment([pos2(bc.x - 1.4, bc.y - 1.0), pos2(bc.x, bc.y)], Stroke::new(0.95, ink));
-                painter.line_segment([pos2(bc.x - 1.4, bc.y + 1.0), pos2(bc.x, bc.y)], Stroke::new(0.95, ink));
-                painter.hline((bc.x + 0.3)..=(bc.x + 1.6), bc.y + 1.1, Stroke::new(0.9, ink));
-            }
-            FolderEmblem::Web => {
-                painter.circle_stroke(bc, 1.8, Stroke::new(0.85, ink));
-                painter.hline((bc.x - 1.6)..=(bc.x + 1.6), bc.y, Stroke::new(0.7, ink));
-            }
-            FolderEmblem::Design => {
-                let pts = vec![
-                    pos2(bc.x, bc.y - 1.9),
-                    pos2(bc.x + 1.9, bc.y),
-                    pos2(bc.x, bc.y + 1.9),
-                    pos2(bc.x - 1.9, bc.y),
-                ];
-                painter.add(egui::Shape::convex_polygon(pts, ink, Stroke::NONE));
-            }
-            FolderEmblem::Build => {
-                painter.circle_stroke(bc, 1.5, Stroke::new(1.1, ink));
-            }
-            FolderEmblem::Git => {
-                painter.circle_filled(pos2(bc.x - 1.0, bc.y - 0.8), 0.9, ink);
-                painter.circle_filled(pos2(bc.x + 1.1, bc.y + 0.8), 0.9, ink);
-                painter.line_segment([pos2(bc.x - 1.0, bc.y - 0.8), pos2(bc.x + 1.1, bc.y + 0.8)], Stroke::new(0.8, ink));
-            }
-            FolderEmblem::Config => {
-                painter.circle_stroke(bc, 1.4, Stroke::new(1.0, ink));
-                painter.circle_filled(bc, 0.6, ink);
-            }
-            FolderEmblem::Cloud => {
-                painter.circle_filled(pos2(bc.x - 0.8, bc.y + 0.3), 1.2, ink);
-                painter.circle_filled(pos2(bc.x + 0.8, bc.y + 0.3), 1.1, ink);
-                painter.circle_filled(pos2(bc.x, bc.y - 0.5), 1.2, ink);
-            }
-            FolderEmblem::Db => {
-                painter.rect_filled(Rect::from_center_size(pos2(bc.x, bc.y - 1.0), vec2(3.2, 1.0)), CornerRadius::same(1), ink);
-                painter.rect_filled(Rect::from_center_size(pos2(bc.x, bc.y + 0.9), vec2(3.2, 1.0)), CornerRadius::same(1), ink);
-            }
-            FolderEmblem::None => {}
-        }
     }
 }
 
@@ -699,8 +537,8 @@ pub fn paint_entry_icon(
     let dark = is_dark(p);
     let fade = |c: Color32| if dimmed { style::soft(c, 0.50) } else { c };
     if is_dir {
-        let (col, emblem) = folder_style(name, dark);
-        paint_material_folder(painter, center, size, fade(col), emblem, open, dark);
+        let col = fade(folder_color(name, dark));
+        paint_material_folder(painter, center, size, col, open, dark);
         return;
     }
     match resolve_file_visual(name, is_link, p) {
@@ -781,10 +619,9 @@ mod tests {
     fn refined_file_and_folder_icons_differentiate_types() {
         let dark = style::palette(true);
         let light = style::palette(false);
-        // Material Icon Theme folders differentiate semantic directories cleanly.
-        assert_ne!(folder_color("src", true), folder_color("docs", true));
+        // Normal folders share one calm monochrome tone; build/ignored dirs are recessed.
+        assert_eq!(folder_color("src", true), folder_color("docs", true));
         assert_ne!(folder_color("src", true), folder_color("target", true));
-        assert_ne!(folder_color("assets", true), folder_color("tests", true));
         assert_ne!(file_icon("main.rs", false, false, &dark).1, file_icon("app.ts", false, false, &dark).1);
         assert_eq!(file_icon(".gitignore", false, false, &dark).0, GIT_BRANCH);
         assert_eq!(file_icon("Cargo.lock", false, false, &dark).0, LOCK_SIMPLE);

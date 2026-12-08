@@ -1620,10 +1620,20 @@ pub fn is_signed_in(agent: AgentKind, root: &Path) -> Option<bool> {
 /// (`cli.log` or `log/cli-*.log`, sorted newest mtime first so switching Google accounts
 /// in a newer session is detected immediately even if an older `cli.log` still exists).
 pub fn antigravity_auth_email(root: &Path) -> Option<String> {
+    antigravity_auth_email_since(root, None)
+}
+
+/// Reads the most recent Antigravity `applyAuthResult: email=...` from CLI logs, optionally
+/// filtering strictly to log files modified at or after `min_mtime` (preventing pre-switch logs
+/// from overwriting a newly switched account's email).
+pub fn antigravity_auth_email_since(root: &Path, min_mtime: Option<SystemTime>) -> Option<String> {
     let mut logs: Vec<(SystemTime, PathBuf)> = Vec::new();
     let root_log = root.join("cli.log");
     if root_log.is_file() {
-        logs.push((modified(&root_log), root_log));
+        let m = modified(&root_log);
+        if min_mtime.is_none_or(|min| m >= min) {
+            logs.push((m, root_log));
+        }
     }
     let log_dir = root.join("log");
     if let Ok(entries) = fs::read_dir(&log_dir) {
@@ -1632,7 +1642,10 @@ pub fn antigravity_auth_email(root: &Path) -> Option<String> {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with("cli-") && n.ends_with(".log"))
             {
-                logs.push((modified(&p), p));
+                let m = modified(&p);
+                if min_mtime.is_none_or(|min| m >= min) {
+                    logs.push((m, p));
+                }
             }
         }
     }

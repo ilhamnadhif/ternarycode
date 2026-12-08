@@ -85,7 +85,7 @@ pub enum AppMsg {
     /// Background manual Antigravity OS keyring vault operation finished.
     AgyVault(crate::agy_vault::AgyVaultOutcome),
     /// Multi-window (5h + weekly + 24h) token usage & server quota telemetry parsed from a profile batch.
-    ProfileUsages(Vec<(String, tc_agent::sessions::ProfileUsageReport)>),
+    ProfileUsages(u64, Vec<(String, tc_agent::sessions::ProfileUsageReport)>),
     /// Aggregated historical sessions for a project across all configured profiles.
     ProjectSessions(ProjectId, Vec<crate::profiles::ProjectSessionItem>),
     /// What the agent calls the conversation in a pane (that pane, the conversation's id).
@@ -441,9 +441,6 @@ pub struct App {
     /// Where the Run Agent dialog last put an agent (0 new tab, 1 split right, 2 split down).
     pub last_agent_place: usize,
     pub updater: crate::ui::update_ui::Updater,
-    pub mem_bytes: (Option<u64>, Option<Instant>),
-    /// Memory the browser panes' pages take (WebKit's processes), read with `mem_bytes`.
-    pub browser_bytes: Option<u64>,
     pub first_frame: bool,
     /// Terminal tab being dragged (index in the active project).
     pub tab_drag: Option<usize>,
@@ -649,6 +646,9 @@ pub struct App {
     pub sessions_running: HashSet<ProjectId>,
     pub usage_scan_at: Option<Instant>,
     pub usage_scan_running: bool,
+    pub usage_scan_gen: u64,
+    pub usage_scan_pending: bool,
+    pub agy_switched_at: Option<std::time::SystemTime>,
     /// Cached deduplicated token totals `(24h_in, 24h_out, win_5h, win_weekly)` updated off-frame.
     pub cached_usage_totals: (u64, u64, u64, u64),
     /// Structured chronological event log (hooks, tools, rate limits, failovers) for the Logs drawer.
@@ -927,8 +927,6 @@ impl App {
             problems_project: false,
             last_agent_place: 0,
             updater: Default::default(),
-            mem_bytes: (None, None),
-            browser_bytes: None,
             first_frame: true,
             tab_drag: None,
             tab_drag_home: None,
@@ -1041,6 +1039,9 @@ impl App {
             sessions_running: HashSet::new(),
             usage_scan_at: None,
             usage_scan_running: false,
+            usage_scan_gen: 1,
+            usage_scan_pending: false,
+            agy_switched_at: None,
             cached_usage_totals: (0, 0, 0, 0),
             agent_logs: std::collections::VecDeque::with_capacity(64),
             drawer_tab: tc_core::model::DrawerTab::Terminals,
@@ -1160,7 +1161,7 @@ impl App {
             };
             egui::Rect::from_min_max(
                 egui::pos2(left, ui::focus::HEADER_H),
-                egui::pos2(w.max(left + 200.0), (h - ui::view::STATUS_H).max(ui::focus::HEADER_H + 100.0)),
+                egui::pos2(w.max(left + 200.0), (h - ui::style::EDGE).max(ui::focus::HEADER_H + 100.0)),
             )
         });
         let (rects, _) = layout.arrange(body);
@@ -2546,17 +2547,42 @@ impl App {
                     self.handle_agy_vault_outcome(ctx, outcome);
                     companion_dirty = true;
                 }
-                AppMsg::ProfileUsages(reports) => {
+                AppMsg::ProfileUsages(scan_gen, reports) => {
                     self.usage_scan_running = false;
+                    let stale_scan = scan_gen != self.usage_scan_gen;
+                    let active_agy = self.active_agy_profile_id();
                     let valid = self.effective_profiles();
                     let mut auto_clear_limits: Vec<String> = Vec::new();
                     let mut cached_meta_changed = false;
                     let mut agy_snapshots_to_save: Vec<String> = Vec::new();
-                    for (id, report) in reports {
+                    for (id, mut report) in reports {
                         if let Some(prof_agent) = valid.iter().find(|p| p.id == id).map(|p| p.agent) {
+                            // Never let an in-flight pre-switch scan overwrite the newly active
+                            // Antigravity account's quota, email, or persisted snapshot.
+                            if prof_agent == AgentKind::Antigravity
+                                && (stale_scan || active_agy.as_deref() != Some(id.as_str()))
+                            {
+                                continue;
+                            }
+                            let rt = self.profiles_rt.entry(id.clone()).or_default();
+                            if prof_agent == AgentKind::Antigravity {
+                                if report.account_email.is_none() {
+                                    report.account_email = rt.usage.account_email.clone();
+                                }
+                                if report.plan_type.is_none() {
+                                    report.plan_type = rt.usage.plan_type.clone();
+                                }
+                                if report.quota_groups.is_empty() && !rt.usage.quota_groups.is_empty() {
+                                    report.quota_groups = rt.usage.quota_groups.clone();
+                                    report.window_5h.used_percent = rt.usage.window_5h.used_percent;
+                                    report.window_5h.resets_at_unix = rt.usage.window_5h.resets_at_unix;
+                                    report.window_weekly.used_percent = rt.usage.window_weekly.used_percent;
+                                    report.window_weekly.resets_at_unix = rt.usage.window_weekly.resets_at_unix;
+                                    report.quota_fetched_at_unix = rt.usage.quota_fetched_at_unix;
+                                }
+                            }
                             let new_email = report.account_email.clone();
                             let new_plan = report.plan_type.clone();
-                            let rt = self.profiles_rt.entry(id.clone()).or_default();
                             let was_limited = matches!(
                                 rt.state,
                                 crate::profiles::ProfileState::RateLimited
@@ -2613,6 +2639,11 @@ impl App {
                     }
                     self.recompute_usage_totals();
                     self.refresh_non_agy_usage_cards();
+                    if self.usage_scan_pending || stale_scan {
+                        self.usage_scan_pending = false;
+                        self.usage_scan_at = None;
+                        ctx.request_repaint();
+                    }
                     companion_dirty = true;
                 }
                 AppMsg::ProjectSessions(pid, list) => {

@@ -1,9 +1,10 @@
-//! The usage of the agents' accounts at a glance: the "Accounts & usage" popover the sidebar's
-//! usage meter opens. Manage opens Settings → Accounts.
+//! The usage of the agents' accounts at a glance: the global top-bar usage capsule (beside
+//! `Run agent`) and the "Accounts & usage" dropdown popover it opens. Manage opens
+//! Settings → Accounts.
 
 use std::time::Instant;
 
-use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use tc_core::agent::AgentKind;
 use tc_core::model::FailoverMode;
 
@@ -65,7 +66,7 @@ fn paint_popover_meter(
         let radius = CornerRadius::same(3);
         painter.rect_filled(bar, radius, p.subtle);
         let frac = (pct / 100.0).clamp(0.0, 1.0);
-        if frac > 0.0 {
+        if pct.round() > 0.0 && frac > 0.0 {
             let fw = (bar.width() * frac).max(bar_h);
             painter.rect_filled(
                 Rect::from_min_size(bar.min, vec2(fw, bar_h)),
@@ -162,7 +163,7 @@ impl App {
         let below = anchor.bottom() + 6.0;
         let y = if below + h <= screen.bottom() - 12.0 || anchor.top() - 6.0 - h < 12.0 { below } else { anchor.top() - 6.0 - h };
         let y = y.clamp(screen.top() + 12.0, (screen.bottom() - h - 12.0).max(screen.top() + 12.0));
-        let max_scroll_h = (screen.height() - 140.0).clamp(160.0, 540.0);
+        let max_scroll_h = (screen.bottom() - y - 110.0).clamp(160.0, 540.0);
         let now = Instant::now();
         let now_unix = profiles::now_unix_secs();
         let profiles = self.effective_profiles();
@@ -205,8 +206,7 @@ impl App {
                                 }
                                 let rf = kit::icon_button_ex(ui, icons::ARROWS_CLOCKWISE, t("Refresh usage"), false, 24.0);
                                 if rf.clicked() {
-                                    crate::ade::invalidate_agy_quota_cache();
-                                    self.usage_scan_at = None;
+                                    self.force_usage_refresh_now(ui.ctx(), true);
                                 }
                             });
                         });
@@ -661,4 +661,662 @@ impl App {
             self.monitor_popover = false;
         }
     }
+
+    /// Global top-bar usage capsule placed immediately to the left of `Run agent`: shows the
+    /// active account's live quota rings (provider-aware, responsive across Wide / Medium /
+    /// Compact widths) and opens the "Accounts & usage" dropdown popover on click.
+    pub fn top_bar_usage_capsule(&mut self, ui: &mut Ui) {
+        let Some(data) = self.top_bar_usage_data() else {
+            return;
+        };
+        let p = style::pal(ui);
+        let dark = ui.visuals().dark_mode;
+        let avail = ui.available_width();
+        // Reserve generous space on the left for the project switcher, branch chip & window drag.
+        let budget = (avail - 240.0).max(0.0);
+        if budget < 66.0 && avail < 140.0 {
+            return;
+        }
+
+        let painter = ui.painter();
+        let id_font = style::mono_semibold(11.5);
+        let grp_font = style::semibold(10.0);
+        let wl_font = FontId::proportional(10.0);
+        let val_font = style::mono_semibold(11.0);
+
+        let av_sz = 14.0_f32;
+        let ring_r = 5.2_f32;
+        let ring_d = ring_r * 2.0 + 2.0; // outer diameter including stroke
+        let pad_l = 8.0_f32;
+        let pad_r = 8.0_f32;
+        let caret_w = 10.0_f32;
+
+        // Pre-build render items for each tier so we can pick the richest tier that fits cleanly.
+        let build_tier = |tier: CapsuleTier| -> Option<CapsuleLayout> {
+            let mut items: Vec<CapsuleItem> = Vec::new();
+            let mut w = pad_l + av_sz;
+
+            if tier != CapsuleTier::Compact {
+                let g = painter.layout_no_wrap(data.account_id.clone(), id_font.clone(), p.text);
+                w += 5.0 + g.size().x;
+                items.push(CapsuleItem::Account(g));
+            }
+
+            match tier {
+                CapsuleTier::Full | CapsuleTier::Primary => {
+                    if !data.groups.is_empty() {
+                        // In Primary tier, pick the group with highest peak pressure (defaulting to first).
+                        let selected_indices: Vec<usize> = if tier == CapsuleTier::Full {
+                            (0..data.groups.len()).collect()
+                        } else {
+                            let best_idx = data
+                                .groups
+                                .iter()
+                                .enumerate()
+                                .max_by(|(_, a), (_, b)| {
+                                    let pa = a.peak_pct();
+                                    let pb = b.peak_pct();
+                                    pa.partial_cmp(&pb).unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .map(|(i, _)| i)
+                                .unwrap_or(0);
+                            vec![best_idx]
+                        };
+
+                        for (pos, g_idx) in selected_indices.into_iter().enumerate() {
+                            let grp = &data.groups[g_idx];
+                            items.push(CapsuleItem::Sep);
+                            w += 13.0; // 6 + 1 + 6
+
+                            if let Some(ref tag) = grp.short_tag {
+                                let tg = painter.layout_no_wrap(tag.clone(), grp_font.clone(), p.text_faint);
+                                w += tg.size().x + 5.0;
+                                items.push(CapsuleItem::GroupTag(tg));
+                            }
+
+                            let compress_zero = pos > 0
+                                && grp.buckets.len() > 1
+                                && grp.buckets.iter().all(|b| b.pct.is_some_and(|v| v.round() <= 0.0));
+                            if compress_zero {
+                                let vg = painter.layout_no_wrap("0%".to_string(), val_font.clone(), p.text_faint);
+                                w += ring_d + 3.0 + vg.size().x;
+                                items.push(CapsuleItem::Metric {
+                                    pct: Some(0.0),
+                                    wl: None,
+                                    val: vg,
+                                    val_col: p.text_faint,
+                                });
+                            } else {
+                                for (b_ix, b) in grp.buckets.iter().enumerate() {
+                                    if b_ix > 0 {
+                                        w += 7.0;
+                                    }
+                                    let (val_str, val_col) = format_capsule_value(b, data.limited, &p);
+                                    let wl_g = painter.layout_no_wrap(b.label.clone(), wl_font.clone(), p.text_faint);
+                                    let val_g = painter.layout_no_wrap(val_str, val_font.clone(), val_col);
+                                    w += ring_d + 3.0 + wl_g.size().x + 3.0 + val_g.size().x;
+                                    items.push(CapsuleItem::Metric {
+                                        pct: b.pct,
+                                        wl: Some(wl_g),
+                                        val: val_g,
+                                        val_col,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                CapsuleTier::Compact => {
+                    if let Some(peak_b) = data.peak_bucket() {
+                        let (val_str, val_col) = format_capsule_value(peak_b, data.limited, &p);
+                        let val_g = painter.layout_no_wrap(val_str, val_font.clone(), val_col);
+                        w += 6.0 + ring_d + 4.0 + val_g.size().x;
+                        items.push(CapsuleItem::Metric {
+                            pct: peak_b.pct,
+                            wl: None,
+                            val: val_g,
+                            val_col,
+                        });
+                    } else {
+                        let g = painter.layout_no_wrap(data.account_id.clone(), id_font.clone(), p.text);
+                        w += 5.0 + g.size().x;
+                        items.push(CapsuleItem::Account(g));
+                    }
+                }
+            }
+
+            w += 5.0 + caret_w + pad_r;
+            Some(CapsuleLayout { width: w.ceil(), items })
+        };
+
+        let effective_budget = if budget >= 66.0 { budget } else { (avail - 80.0).max(0.0) };
+        let chosen = [CapsuleTier::Full, CapsuleTier::Primary, CapsuleTier::Compact]
+            .into_iter()
+            .filter_map(build_tier)
+            .find(|lay| lay.width <= effective_budget)
+            .or_else(|| build_tier(CapsuleTier::Compact).filter(|lay| lay.width <= avail));
+
+        let Some(layout) = chosen else {
+            return;
+        };
+
+        let h = style::CONTROL_H;
+        let (rect, resp) = ui.allocate_exact_size(vec2(layout.width, h), Sense::click());
+        #[cfg(debug_assertions)]
+        crate::devtest::record("usage-meter", rect);
+
+        let open = self.monitor_popover;
+        let crit = data.limited || data.peak_pct >= 95.0;
+        let warn = !crit && data.peak_pct >= 80.0;
+        let (fill, stroke_col) = if open {
+            (p.subtle, style::soft(p.accent, if dark { 0.72 } else { 0.58 }))
+        } else if crit {
+            (
+                style::soft(p.rate_limited, if resp.hovered() { 0.16 } else { 0.10 }),
+                style::soft(p.rate_limited, if resp.hovered() { 0.60 } else { 0.42 }),
+            )
+        } else if warn {
+            (
+                style::soft(p.warn, if resp.hovered() { 0.15 } else { 0.08 }),
+                style::soft(p.warn, if resp.hovered() { 0.55 } else { 0.36 }),
+            )
+        } else if resp.hovered() {
+            (p.subtle, p.border_strong)
+        } else {
+            (p.hover, p.border)
+        };
+
+        let rad = CornerRadius::same(style::RADIUS_ROW);
+        let painter = ui.painter();
+        painter.rect_filled(rect, rad, fill);
+        painter.rect_stroke(rect, rad, Stroke::new(1.0, stroke_col), StrokeKind::Inside);
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        let cy = rect.center().y;
+        let mut x = rect.left() + pad_l;
+        if let Some(agent) = data.agent {
+            kit::paint_agent_avatar(
+                painter,
+                Rect::from_center_size(pos2(x + av_sz * 0.5, cy), vec2(av_sz, av_sz)),
+                Some(agent),
+                &p,
+            );
+        } else {
+            painter.text(
+                pos2(x + av_sz * 0.5, cy),
+                Align2::CENTER_CENTER,
+                icons::USER_CIRCLE,
+                style::icon_font(13.0),
+                p.text_muted,
+            );
+        }
+        x += av_sz;
+
+        let mut prev_was_metric = false;
+        for item in layout.items {
+            match item {
+                CapsuleItem::Account(g) => {
+                    x += 5.0;
+                    let gw = g.size().x;
+                    painter.galley(pos2(x, cy - g.size().y * 0.5), g, p.text);
+                    x += gw;
+                    prev_was_metric = false;
+                }
+                CapsuleItem::Sep => {
+                    x += 6.0;
+                    painter.vline(x, (cy - 6.5)..=(cy + 6.5), Stroke::new(1.0, p.border_strong));
+                    x += 7.0;
+                    prev_was_metric = false;
+                }
+                CapsuleItem::GroupTag(g) => {
+                    let gw = g.size().x;
+                    painter.galley(pos2(x, cy - g.size().y * 0.5), g, p.text_faint);
+                    x += gw + 5.0;
+                    prev_was_metric = false;
+                }
+                CapsuleItem::Metric { pct, wl, val, val_col } => {
+                    if prev_was_metric {
+                        x += 7.0;
+                    } else if wl.is_none() && x == rect.left() + pad_l + av_sz {
+                        // Compact tier directly after avatar
+                        x += 6.0;
+                    }
+                    let ring_c = pos2(x + ring_d * 0.5, cy);
+                    paint_usage_ring(painter, ring_c, ring_r, 1.9, pct, data.limited, &p);
+                    x += ring_d;
+                    if let Some(wg) = wl {
+                        x += 3.0;
+                        let ww = wg.size().x;
+                        painter.galley(pos2(x, cy - wg.size().y * 0.5), wg, p.text_faint);
+                        x += ww + 3.0;
+                    } else {
+                        x += 4.0;
+                    }
+                    let vw = val.size().x;
+                    painter.galley(pos2(x, cy - val.size().y * 0.5), val, val_col);
+                    x += vw;
+                    prev_was_metric = true;
+                }
+            }
+        }
+
+        // Trailing caret on the right edge
+        painter.text(
+            pos2(rect.right() - pad_r - caret_w * 0.4, cy),
+            Align2::CENTER_CENTER,
+            icons::CARET_DOWN,
+            style::icon_font(9.5),
+            if resp.hovered() || open { p.text_muted } else { p.text_faint },
+        );
+
+        if data.any_reset {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(30));
+        }
+
+        let mut tip_lines = vec![format!("{} — {}", data.title, t("Accounts & usage"))];
+        for grp in &data.groups {
+            for b in &grp.buckets {
+                tip_lines.push(b.tooltip.clone());
+            }
+        }
+        if data.groups.is_empty() {
+            tip_lines.push(t("Click to view and switch accounts").to_string());
+        }
+        if resp.on_hover_text(tip_lines.join("\n")).clicked() {
+            self.monitor_popover = !self.monitor_popover;
+            if self.monitor_popover {
+                self.request_usage_refresh(Instant::now());
+            }
+        }
+        self.monitor_pill_rect = Some(rect);
+    }
+
+    /// Selects the account & live quota windows shown in the global top-bar usage capsule:
+    /// prefers the focused agent pane's account, else the active/highest-used signed-in account,
+    /// else a clean "Accounts" fallback so the Accounts & usage popover is always one click away.
+    fn top_bar_usage_data(&self) -> Option<TopBarUsageData> {
+        let profiles = self.effective_profiles();
+        if profiles.is_empty() {
+            return None;
+        }
+        let pick_id = self.current_pane().and_then(|id| {
+            let pane = self.panes.get(&id)?;
+            if let Some(agent) = pane.tracker.agent.or(pane.last_agent) {
+                self.resolved_pane_profile_id(pane, agent, &profiles)
+            } else {
+                pane.active_profile.clone()
+            }
+        });
+        let now = Instant::now();
+        let now_unix = profiles::now_unix_secs();
+
+        let mut best: Option<(&tc_core::model::AgentProfile, &crate::profiles::ProfileRuntime, bool, bool, bool, f32)> = None;
+        for pr in profiles.iter().filter(|pr| pr.enabled) {
+            if pr.agent == AgentKind::Antigravity && !self.is_agy_profile_active(&pr.id) {
+                continue;
+            }
+            let Some(rt) = self.profiles_rt.get(&pr.id) else {
+                continue;
+            };
+            let signed_in = self.effective_profile_auth(pr, rt) != AuthStatus::NotSignedIn;
+            let p5 = rt.quota_5h_used_pct(pr);
+            let pw = rt.quota_weekly_used_pct(pr);
+            let has_quota = p5.is_some() || pw.is_some() || !rt.usage.quota_groups.is_empty();
+            let eff = rt.effective_state(now);
+            let running = matches!(
+                eff,
+                crate::profiles::ProfileState::Running | crate::profiles::ProfileState::RateLimited
+            ) || rt.is_quota_exhausted(pr, now_unix);
+            let group_peak = rt
+                .usage
+                .quota_groups
+                .iter()
+                .flat_map(|g| g.buckets.iter())
+                .map(|b| {
+                    let expired = b.resets_at_unix.is_some_and(|ts| ts <= now_unix);
+                    if expired { 0.0 } else { ((1.0 - b.remaining_fraction) * 100.0).clamp(0.0, 100.0) }
+                })
+                .fold(0.0_f32, f32::max);
+            let score = p5.unwrap_or(0.0).max(pw.unwrap_or(0.0)).max(group_peak);
+
+            if pick_id.as_deref() == Some(pr.id.as_str()) {
+                best = Some((pr, rt, running, signed_in, has_quota, score));
+                break;
+            }
+            if !signed_in {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((_, _, b_run, b_signed, b_quota, b_score)) => {
+                    (running, signed_in, has_quota, score) > (b_run, b_signed, b_quota, b_score)
+                }
+            };
+            if better {
+                best = Some((pr, rt, running, signed_in, has_quota, score));
+            }
+        }
+
+        let Some((pr, rt, _, _, _, _)) = best else {
+            return Some(TopBarUsageData {
+                agent: None,
+                account_id: t("Accounts").to_string(),
+                title: t("Accounts").to_string(),
+                groups: Vec::new(),
+                limited: false,
+                peak_pct: 0.0,
+                any_reset: false,
+            });
+        };
+
+        let limited = matches!(
+            rt.effective_state(now),
+            crate::profiles::ProfileState::RateLimited | crate::profiles::ProfileState::Cooldown
+        ) || rt.is_quota_exhausted(pr, now_unix);
+
+        let mut groups: Vec<TopUsageGroup> = Vec::new();
+        let mut any_reset = false;
+        if !rt.usage.quota_groups.is_empty() {
+            for grp in &rt.usage.quota_groups {
+                let mut buckets = Vec::new();
+                for b in &grp.buckets {
+                    let expired = b.resets_at_unix.is_some_and(|ts| ts <= now_unix);
+                    let used_pct = if expired {
+                        0.0
+                    } else {
+                        ((1.0 - b.remaining_fraction) * 100.0).clamp(0.0, 100.0)
+                    };
+                    let rem_pct = if expired {
+                        100
+                    } else {
+                        (b.remaining_fraction * 100.0).round() as u32
+                    };
+                    let reset = (!expired)
+                        .then_some(b.resets_at_unix)
+                        .flatten()
+                        .and_then(|ts| {
+                            let rem = ts.saturating_sub(now_unix);
+                            (rem > 0).then(|| profiles::format_countdown(rem as u64))
+                        });
+                    if reset.is_some() {
+                        any_reset = true;
+                    }
+                    let mut tip = format!("{}: {} · {}% used ({rem_pct}% left)", grp.name, b.name, used_pct.round() as u32);
+                    if let Some(ref rs) = reset {
+                        tip.push_str(&format!(" · resets in {rs}"));
+                    }
+                    buckets.push(TopUsageBucket {
+                        label: short_window_tag(&b.window),
+                        pct: Some(used_pct),
+                        fallback_metric: String::new(),
+                        tooltip: tip,
+                    });
+                }
+                if !buckets.is_empty() {
+                    groups.push(TopUsageGroup {
+                        short_tag: Some(short_group_tag(&grp.name)),
+                        buckets,
+                    });
+                }
+            }
+        } else {
+            let p5 = rt.quota_5h_used_pct(pr);
+            let pw = rt.quota_weekly_used_pct(pr);
+            let mut buckets = Vec::new();
+            let r5 = rt.window_5h_reset_secs(now_unix, now).map(profiles::format_countdown);
+            let rw = rt.window_weekly_reset_secs(now_unix).map(profiles::format_countdown);
+            let l5 = rt.window_5h_label();
+            let lw = rt.window_weekly_label();
+            if let Some(v5) = p5 {
+                if r5.is_some() {
+                    any_reset = true;
+                }
+                let mut tip = format!("{l5} window: {}% used", v5.round() as u32);
+                if let Some(ref rs) = r5 {
+                    tip.push_str(&format!(" · resets in {rs}"));
+                }
+                buckets.push(TopUsageBucket {
+                    label: short_window_tag(&l5),
+                    pct: Some(v5),
+                    fallback_metric: String::new(),
+                    tooltip: tip,
+                });
+            }
+            if let Some(vw) = pw {
+                if rw.is_some() {
+                    any_reset = true;
+                }
+                let mut tip = format!("{lw} window: {}% used", vw.round() as u32);
+                if let Some(ref rs) = rw {
+                    tip.push_str(&format!(" · resets in {rs}"));
+                }
+                buckets.push(TopUsageBucket {
+                    label: short_window_tag(&lw),
+                    pct: Some(vw),
+                    fallback_metric: String::new(),
+                    tooltip: tip,
+                });
+            }
+            if buckets.is_empty() {
+                let t5 = rt.usage.window_5h.tokens.total();
+                let tw = rt.usage.window_weekly.tokens.total();
+                let m5 = if t5 > 0 {
+                    profiles::format_tokens(t5)
+                } else {
+                    format!("{}t", rt.usage.window_5h.turns)
+                };
+                let mw = if tw > 0 {
+                    profiles::format_tokens(tw)
+                } else {
+                    format!("{}t", rt.usage.window_weekly.turns)
+                };
+                if t5 > 0 || rt.usage.window_5h.turns > 0 {
+                    buckets.push(TopUsageBucket {
+                        label: short_window_tag(&l5),
+                        pct: None,
+                        fallback_metric: m5.clone(),
+                        tooltip: format!("5h local usage: {m5}"),
+                    });
+                }
+                if tw > 0 || rt.usage.window_weekly.turns > 0 {
+                    buckets.push(TopUsageBucket {
+                        label: short_window_tag(&lw),
+                        pct: None,
+                        fallback_metric: mw.clone(),
+                        tooltip: format!("Weekly local usage: {mw}"),
+                    });
+                }
+            }
+            if !buckets.is_empty() {
+                groups.push(TopUsageGroup { short_tag: None, buckets });
+            }
+        }
+
+        let peak_pct = groups
+            .iter()
+            .flat_map(|g| g.buckets.iter())
+            .filter_map(|b| b.pct)
+            .fold(0.0_f32, f32::max);
+        let short_name = pr.agent.label().split_whitespace().next().unwrap_or(pr.agent.label());
+        Some(TopBarUsageData {
+            agent: Some(pr.agent),
+            account_id: pr.id.clone(),
+            title: format!("{short_name} · {}", pr.id),
+            groups,
+            limited,
+            peak_pct,
+            any_reset,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CapsuleTier {
+    Full,
+    Primary,
+    Compact,
+}
+
+enum CapsuleItem {
+    Account(std::sync::Arc<egui::Galley>),
+    Sep,
+    GroupTag(std::sync::Arc<egui::Galley>),
+    Metric {
+        pct: Option<f32>,
+        wl: Option<std::sync::Arc<egui::Galley>>,
+        val: std::sync::Arc<egui::Galley>,
+        val_col: Color32,
+    },
+}
+
+struct CapsuleLayout {
+    width: f32,
+    items: Vec<CapsuleItem>,
+}
+
+struct TopUsageBucket {
+    label: String,
+    pct: Option<f32>,
+    fallback_metric: String,
+    tooltip: String,
+}
+
+struct TopUsageGroup {
+    short_tag: Option<String>,
+    buckets: Vec<TopUsageBucket>,
+}
+
+impl TopUsageGroup {
+    fn peak_pct(&self) -> f32 {
+        self.buckets.iter().filter_map(|b| b.pct).fold(0.0_f32, f32::max)
+    }
+}
+
+struct TopBarUsageData {
+    agent: Option<AgentKind>,
+    account_id: String,
+    title: String,
+    groups: Vec<TopUsageGroup>,
+    limited: bool,
+    peak_pct: f32,
+    any_reset: bool,
+}
+
+impl TopBarUsageData {
+    fn peak_bucket(&self) -> Option<&TopUsageBucket> {
+        self.groups
+            .iter()
+            .flat_map(|g| g.buckets.iter())
+            .max_by(|a, b| {
+                a.pct
+                    .unwrap_or(-1.0)
+                    .partial_cmp(&b.pct.unwrap_or(-1.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    }
+}
+
+fn short_window_tag(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    if low == "5h" || low.starts_with("5-") || low.contains("5 hour") {
+        "5h".to_string()
+    } else if low == "daily" || low == "24h" || (low.contains("day") && !low.contains("7") && !low.contains("30")) {
+        "Daily".to_string()
+    } else if low == "weekly" || low == "wk" || low.contains("week") || low.contains("7-day") || low.contains("7d") {
+        "Wk".to_string()
+    } else if low.contains("30") || low.contains("month") {
+        "30d".to_string()
+    } else {
+        raw.split_whitespace().next().unwrap_or(raw).to_string()
+    }
+}
+
+fn short_group_tag(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("gemini models") || trimmed.eq_ignore_ascii_case("gemini") {
+        "Gem".to_string()
+    } else if trimmed.eq_ignore_ascii_case("claude and gpt models") || trimmed.eq_ignore_ascii_case("claude & gpt") {
+        "C/G".to_string()
+    } else {
+        let base = trimmed
+            .strip_suffix(" models")
+            .or_else(|| trimmed.strip_suffix(" Models"))
+            .unwrap_or(trimmed);
+        base.chars().take(6).collect()
+    }
+}
+
+fn capsule_gauge_color(pct: f32, limited: bool, p: &style::Palette) -> Color32 {
+    if limited || pct >= 95.0 {
+        p.rate_limited
+    } else if pct >= 80.0 {
+        p.warn
+    } else {
+        p.accent
+    }
+}
+
+fn format_capsule_value(b: &TopUsageBucket, limited: bool, p: &style::Palette) -> (String, Color32) {
+    if let Some(pct) = b.pct {
+        let rounded = pct.round() as u32;
+        let col = if limited || pct >= 95.0 {
+            p.rate_limited
+        } else if pct >= 80.0 {
+            p.warn
+        } else if rounded > 0 {
+            p.text
+        } else {
+            p.text_faint
+        };
+        (format!("{rounded}%"), col)
+    } else {
+        (b.fallback_metric.clone(), p.text_muted)
+    }
+}
+
+/// Anti-aliased circular progress ring starting at 12 o'clock with smooth rounded caps (never draws
+/// a phantom dot at `0%`).
+fn paint_usage_ring(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    stroke_w: f32,
+    pct: Option<f32>,
+    limited: bool,
+    p: &style::Palette,
+) {
+    let dark = p.is_dark();
+    let track_col = if dark {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 30)
+    } else {
+        Color32::from_rgba_unmultiplied(24, 26, 32, 30)
+    };
+    painter.circle_stroke(center, radius, Stroke::new(stroke_w, track_col));
+    let Some(pct) = pct else { return };
+    if pct.round() <= 0.0 {
+        return;
+    }
+    let ratio = (pct / 100.0).clamp(0.0, 1.0);
+    if ratio <= 0.005 {
+        return;
+    }
+    let col = capsule_gauge_color(pct, limited, p);
+    let segs = ((ratio * 28.0).ceil() as usize).max(4);
+    let start = -std::f32::consts::FRAC_PI_2;
+    let pts: Vec<egui::Pos2> = (0..=segs)
+        .map(|k| {
+            let a = start + ratio * std::f32::consts::TAU * (k as f32 / segs as f32);
+            pos2(center.x + a.cos() * radius, center.y + a.sin() * radius)
+        })
+        .collect();
+    let cap_r = stroke_w * 0.48;
+    if let Some(&first) = pts.first() {
+        painter.circle_filled(first, cap_r, col);
+    }
+    if let Some(&last) = pts.last() {
+        painter.circle_filled(last, cap_r, col);
+    }
+    painter.add(egui::Shape::line(pts, Stroke::new(stroke_w, col)));
 }

@@ -1343,17 +1343,13 @@ impl App {
         } else {
             p.idle
         };
+        // Keep the pane chip sleek (`● agy1 ▾`) since full live usage rings live in the global
+        // top bar directly above; only surface urgent attention badges inline here.
         let detail = rt.zip(prof_cfg).and_then(|(r, c)| {
             if self.effective_profile_auth(c, r) == AuthStatus::NotSignedIn {
                 Some(t("Not signed in").to_string())
-            } else if let Some(secs) = r.reset_remaining_secs(now) {
-                Some(profiles::format_countdown(secs))
-            } else if let Some(used) = r.quota_5h_used_pct(c) {
-                Some(format!("{used:.0}%"))
-            } else if r.usage.window_5h.tokens.total() > 0 {
-                Some(profiles::format_tokens(r.usage.window_5h.tokens.total()))
             } else {
-                None
+                r.reset_remaining_secs(now).map(profiles::format_countdown)
             }
         });
         let resp = kit::profile_chip(ui, chip_label, detail.as_deref(), dot, badge_tint, false);
