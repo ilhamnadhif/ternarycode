@@ -310,7 +310,7 @@ pub fn live_agy_needs_macos_acl_migration() -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        return macos_keychain::item_needs_apple_tool_migration(AGY_SERVICE, AGY_ACCOUNT);
+        macos_keychain::item_needs_apple_tool_migration(AGY_SERVICE, AGY_ACCOUNT)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -423,7 +423,8 @@ fn hex_decode_bytes(s: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    let (chunks, _) = bytes.as_chunks::<2>();
+    for pair in chunks {
         let pair_str = std::str::from_utf8(pair).ok()?;
         out.push(u8::from_str_radix(pair_str, 16).ok()?);
     }
@@ -1543,6 +1544,21 @@ mod tests {
 
         let cdhash_only = b"<?xml version=\"1.0\"?><plist><dict><key>Partitions</key><array><string>cdhash:710f09b6</string></array></dict></plist>";
         assert!(!partition_desc_contains_apple_tool(&hex_encode_lower(cdhash_only)));
+    }
+
+    #[test]
+    fn recognizes_security_duplicate_or_owner_errors() {
+        assert!(is_security_duplicate_or_owner_err(Some(45), b""));
+        assert!(is_security_duplicate_or_owner_err(Some(100), b""));
+        assert!(is_security_duplicate_or_owner_err(
+            Some(1),
+            b"security: SecKeychainItemCreateFromContent (<NULL>): The specified item already exists in the keychain. (-25299)"
+        ));
+        assert!(is_security_duplicate_or_owner_err(
+            Some(1),
+            b"Invalid attempt to change the owner of this item (-25244)"
+        ));
+        assert!(!is_security_duplicate_or_owner_err(Some(36), b"User canceled"));
     }
 
     #[cfg(target_os = "macos")]

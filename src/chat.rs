@@ -3449,15 +3449,14 @@ impl App {
                         }
                     }
                     Err(err) => {
-                        if let Some(chat) = self.chats.get_mut(&pane) {
-                            if let Some(ChatItem::UsageCard { loading, error, .. }) = chat
+                        if let Some(chat) = self.chats.get_mut(&pane)
+                            && let Some(ChatItem::UsageCard { loading, error, .. }) = chat
                                 .items
                                 .iter_mut()
                                 .find(|it| matches!(it, ChatItem::UsageCard { id, .. } if *id == item_id))
-                            {
-                                *loading = false;
-                                *error = Some(err);
-                            }
+                        {
+                            *loading = false;
+                            *error = Some(err);
                         }
                     }
                 }
