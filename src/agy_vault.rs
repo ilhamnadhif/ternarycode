@@ -6,8 +6,10 @@
 //!   `account: "<slot_id>"`) so secrets never touch plaintext JSON on disk.
 //! - Before switching from Account A to Account B, automatically refreshes Account A's saved
 //!   snapshot from the live `agy` entry so rotated OAuth refresh tokens stay up to date.
-//! - On macOS, updates the live `agy` entry in place via `SecItemUpdate` (preserving `agy`'s
-//!   existing Keychain ACL) before falling back to `SecItemAdd`.
+//! - On macOS, writes Keychain entries via `SecItemAdd` with an explicit `SecAccessRef`
+//!   trusting both TernaryCode and `/usr/bin/security` (after clearing any stale ACL entry via
+//!   `/usr/bin/security delete-generic-password`), and reads via `/usr/bin/security` so `agy`
+//!   (`go-keyring`) and rebuilt/ad-hoc-signed TernaryCode builds share access without re-prompting.
 //! - Never deletes or overwrites the live `agy` credential unless the target exists and is valid.
 
 /// Live Antigravity CLI OS keyring service name (`agy` / `go-keyring`).
@@ -58,6 +60,12 @@ pub enum AgyVaultOutcome {
         old_id: String,
         new_id: String,
     },
+    Repaired {
+        id: String,
+    },
+    RepairNotNeeded {
+        id: String,
+    },
     Failed(String),
 }
 
@@ -94,6 +102,43 @@ pub fn default_store() -> Box<dyn KeyringStore> {
     Box::new(OsKeyringStore)
 }
 
+/// Returns true when `bytes` looks like a real Antigravity CLI credential payload
+/// (`go-keyring-base64:...` or a JSON object) rather than corrupted or placeholder bytes.
+fn looks_like_agy_credential(bytes: &[u8]) -> bool {
+    let trimmed = bytes.trim_ascii();
+    trimmed.starts_with(b"go-keyring-base64:")
+        || (trimmed.starts_with(b"{") && trimmed.ends_with(b"}"))
+}
+
+/// True when `live` does not look like a real credential while `VAULT_SERVICE / slot_id`
+/// already holds a valid credential snapshot that must not be overwritten.
+fn should_skip_corrupt_backup(
+    store: &dyn KeyringStore,
+    slot_id: &str,
+    live: &[u8],
+) -> Result<bool, String> {
+    if looks_like_agy_credential(live) {
+        return Ok(false);
+    }
+    Ok(store
+        .read(VAULT_SERVICE, slot_id)?
+        .is_some_and(|prev| looks_like_agy_credential(&prev)))
+}
+
+/// Backs up `live` into `VAULT_SERVICE / slot_id` unless doing so would clobber a valid
+/// saved snapshot with corrupted live bytes.
+fn backup_live_to_slot(
+    store: &dyn KeyringStore,
+    slot_id: &str,
+    live: &[u8],
+) -> Result<Option<String>, String> {
+    if should_skip_corrupt_backup(store, slot_id, live)? {
+        return Ok(None);
+    }
+    store.write(VAULT_SERVICE, slot_id, live)?;
+    Ok(Some(slot_id.to_string()))
+}
+
 /// Snapshots the currently signed-in `agy` OS keyring credential into `VAULT_SERVICE / slot_id`.
 pub fn save_current_account(store: &dyn KeyringStore, slot_id: &str) -> Result<(), String> {
     if slot_id.trim().is_empty() {
@@ -107,6 +152,12 @@ pub fn save_current_account(store: &dyn KeyringStore, slot_id: &str) -> Result<(
     };
     if live.is_empty() {
         return Err("Active Antigravity credential in OS keyring is empty.".into());
+    }
+    if should_skip_corrupt_backup(store, slot_id, &live)? {
+        return Err(
+            "Active Antigravity credential in OS keyring appears corrupted; keeping existing saved snapshot."
+                .into(),
+        );
     }
     store.write(VAULT_SERVICE, slot_id, &live)
 }
@@ -139,14 +190,14 @@ pub fn switch_to_account(
     // Preserve any refreshed OAuth token on the outgoing active account before overwriting.
     // If reading or backing up the live entry fails (e.g. user denied Keychain access), abort
     // BEFORE modifying the live keyring so the outgoing login is never lost.
+    // Never overwrite a valid saved vault snapshot with corrupted live bytes.
     let mut backed_up_id = None;
     if let Some(cur_id) = current_active_id
         && cur_id != target_id
         && let Some(live) = store.read(AGY_SERVICE, AGY_ACCOUNT)?
         && !live.is_empty()
     {
-        store.write(VAULT_SERVICE, cur_id, &live)?;
-        backed_up_id = Some(cur_id.to_string());
+        backed_up_id = backup_live_to_slot(store, cur_id, &live)?;
     }
 
     store.write(AGY_SERVICE, AGY_ACCOUNT, &target_bytes)?;
@@ -163,22 +214,22 @@ pub fn prepare_login_for_profile(
     active_id: Option<&str>,
     target_id: &str,
 ) -> Result<Option<String>, String> {
-    let mut live_bytes = store.read(AGY_SERVICE, AGY_ACCOUNT)?.filter(|b| !b.is_empty());
-    if live_bytes.is_none() {
-        for &(svc, acct) in &AGY_LIVE_CLEANUP_SLOTS[1..] {
-            if let Some(bytes) = store.read(svc, acct)?.filter(|b| !b.is_empty()) {
-                live_bytes = Some(bytes);
-                break;
-            }
-        }
-    }
     let mut backed_up_id = None;
-    if let Some(bytes) = live_bytes
-        && let Some(cur_id) = active_id
+    if let Some(cur_id) = active_id
         && cur_id != target_id
     {
-        store.write(VAULT_SERVICE, cur_id, &bytes)?;
-        backed_up_id = Some(cur_id.to_string());
+        let mut live_bytes = store.read(AGY_SERVICE, AGY_ACCOUNT)?.filter(|b| !b.is_empty());
+        if live_bytes.is_none() {
+            for &(svc, acct) in &AGY_LIVE_CLEANUP_SLOTS[1..] {
+                if let Some(bytes) = store.read(svc, acct)?.filter(|b| !b.is_empty()) {
+                    live_bytes = Some(bytes);
+                    break;
+                }
+            }
+        }
+        if let Some(bytes) = live_bytes {
+            backed_up_id = backup_live_to_slot(store, cur_id, &bytes)?;
+        }
     }
     for &(svc, acct) in AGY_LIVE_CLEANUP_SLOTS {
         store.delete(svc, acct)?;
@@ -242,6 +293,32 @@ pub fn delete_saved_account(store: &dyn KeyringStore, slot_id: &str) -> Result<(
     store.delete(VAULT_SERVICE, slot_id)
 }
 
+/// Restores `(AGY_SERVICE, AGY_ACCOUNT)` from `VAULT_SERVICE / active_id` when the live `agy`
+/// entry is missing or corrupted while a valid saved snapshot exists for `active_id`.
+pub fn repair_live_from_vault_if_invalid(
+    store: &dyn KeyringStore,
+    active_id: &str,
+) -> Result<bool, String> {
+    if active_id.trim().is_empty() {
+        return Ok(false);
+    }
+    if let Some(live) = store.read(AGY_SERVICE, AGY_ACCOUNT)?
+        && !live.is_empty()
+        && looks_like_agy_credential(&live)
+    {
+        return Ok(false);
+    }
+    let Some(saved) = store.read(VAULT_SERVICE, active_id)? else {
+        return Ok(false);
+    };
+    if saved.is_empty() || !looks_like_agy_credential(&saved) {
+        return Ok(false);
+    }
+    store.write(AGY_SERVICE, AGY_ACCOUNT, &saved)?;
+    store.clear_cli_fallback_tokens();
+    Ok(true)
+}
+
 // =============================================================================================
 // Native OS keyring implementations
 // =============================================================================================
@@ -267,34 +344,79 @@ impl KeyringStore for OsKeyringStore {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn parse_security_generic_password_stderr(stderr: &[u8]) -> Result<Vec<u8>, String> {
+    let mut found = None;
+    for raw_line in stderr.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if let Some(rest) = line.strip_prefix(b"password: ") {
+            found = Some(rest);
+            break;
+        }
+    }
+    let Some(rest) = found else {
+        return Err("macOS Keychain read returned unexpected output.".into());
+    };
+    if rest.is_empty() {
+        return Ok(Vec::new());
+    }
+    if rest.starts_with(b"\"") && rest.ends_with(b"\"") && rest.len() >= 2 {
+        return Ok(rest[1..rest.len() - 1].to_vec());
+    }
+    if let Some(hex_and_tail) = rest.strip_prefix(b"0x") {
+        let hex_end = hex_and_tail
+            .iter()
+            .position(|b| !b.is_ascii_hexdigit())
+            .unwrap_or(hex_and_tail.len());
+        let hex = &hex_and_tail[..hex_end];
+        if hex.is_empty() || !hex.len().is_multiple_of(2) {
+            return Err("macOS Keychain read returned malformed hex data.".into());
+        }
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        let (chunks, _) = hex.as_chunks::<2>();
+        for pair in chunks {
+            let s = std::str::from_utf8(pair)
+                .map_err(|_| "macOS Keychain read returned non-UTF-8 hex data.".to_string())?;
+            let byte = u8::from_str_radix(s, 16)
+                .map_err(|_| "macOS Keychain read returned invalid hex byte.".to_string())?;
+            out.push(byte);
+        }
+        return Ok(out);
+    }
+    Err("macOS Keychain read returned an unsupported password format.".into())
+}
+
 #[cfg(target_os = "macos")]
 mod macos_keychain {
-    use std::ffi::c_void;
+    use std::ffi::{c_char, c_void};
+    use std::process::{Command, Stdio};
     use std::ptr;
 
-    use super::KeyringStore;
+    use super::{KeyringStore, parse_security_generic_password_stderr};
 
     type CFTypeRef = *const c_void;
     type CFAllocatorRef = *const c_void;
     type CFStringRef = *const c_void;
     type CFDataRef = *const c_void;
+    type CFArrayRef = *const c_void;
     type CFDictionaryRef = *const c_void;
     type CFIndex = isize;
     type OSStatus = i32;
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const ERR_SEC_SUCCESS: OSStatus = 0;
-    const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
+    const ERR_SEC_DUPLICATE_ITEM: OSStatus = -25299;
     const ERR_SEC_USER_CANCELED: OSStatus = -128;
     const ERR_SEC_AUTH_FAILED: OSStatus = -25293;
     const ERR_SEC_INTERACTION_NOT_ALLOWED: OSStatus = -25308;
+    const SECURITY_BIN: &str = "/usr/bin/security";
 
     #[repr(C)]
     struct OpaqueCallback(u8);
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
-        static kCFBooleanTrue: CFTypeRef;
+        static kCFTypeArrayCallBacks: OpaqueCallback;
         static kCFTypeDictionaryKeyCallBacks: OpaqueCallback;
         static kCFTypeDictionaryValueCallBacks: OpaqueCallback;
 
@@ -307,8 +429,12 @@ mod macos_keychain {
             is_external_representation: u8,
         ) -> CFStringRef;
         fn CFDataCreate(alloc: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
-        fn CFDataGetLength(the_data: CFDataRef) -> CFIndex;
-        fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
+        fn CFArrayCreate(
+            alloc: CFAllocatorRef,
+            values: *const *const c_void,
+            num_values: CFIndex,
+            call_backs: *const c_void,
+        ) -> CFArrayRef;
         fn CFDictionaryCreate(
             alloc: CFAllocatorRef,
             keys: *const *const c_void,
@@ -325,15 +451,19 @@ mod macos_keychain {
         static kSecClassGenericPassword: CFStringRef;
         static kSecAttrService: CFStringRef;
         static kSecAttrAccount: CFStringRef;
+        static kSecAttrAccess: CFStringRef;
         static kSecValueData: CFStringRef;
-        static kSecReturnData: CFStringRef;
-        static kSecMatchLimit: CFStringRef;
-        static kSecMatchLimitOne: CFStringRef;
 
-        fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecTrustedApplicationCreateFromPath(
+            path: *const c_char,
+            app: *mut CFTypeRef,
+        ) -> OSStatus;
+        fn SecAccessCreate(
+            descriptor: CFStringRef,
+            trustedlist: CFArrayRef,
+            access_ref: *mut CFTypeRef,
+        ) -> OSStatus;
         fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
-        fn SecItemUpdate(query: CFDictionaryRef, attributes_to_update: CFDictionaryRef) -> OSStatus;
-        fn SecItemDelete(query: CFDictionaryRef) -> OSStatus;
     }
 
     struct CfOwned(CFTypeRef);
@@ -401,73 +531,132 @@ mod macos_keychain {
         }
     }
 
+    fn is_security_not_found(code: Option<i32>, stderr: &[u8]) -> bool {
+        if code == Some(44) {
+            return true;
+        }
+        let msg = String::from_utf8_lossy(stderr);
+        msg.contains("could not be found") || msg.contains("-25300")
+    }
+
+    fn format_security_cli_status(op: &str, code: Option<i32>, stderr: &[u8]) -> String {
+        let msg = String::from_utf8_lossy(stderr);
+        if matches!(code, Some(128 | 51))
+            || msg.contains("-128")
+            || msg.contains("-25293")
+            || msg.contains("User canceled")
+            || msg.contains("passphrase")
+        {
+            return "macOS Keychain access was denied. Click 'Always Allow' when prompted so TernaryCode can switch Antigravity accounts.".into();
+        }
+        if code == Some(36)
+            || msg.contains("-25308")
+            || msg.contains("interaction is not allowed")
+            || msg.contains("Interaction not allowed")
+        {
+            return "macOS Keychain is locked. Unlock your login keychain and try again.".into();
+        }
+        match code {
+            Some(c) => format!("macOS Keychain {op} failed (exit {c})."),
+            None => format!("macOS Keychain {op} failed."),
+        }
+    }
+
+    /// Builds a `SecAccessRef` trusting both the current TernaryCode binary and Apple's
+    /// `/usr/bin/security` CLI (used by `agy` / `go-keyring` and by TernaryCode across
+    /// ad-hoc rebuilds whose own CDHash changes).
+    fn build_shared_access(descriptor: &str) -> Result<CfOwned, String> {
+        let desc = cf_string(descriptor)?;
+        let mut trusted: Vec<CfOwned> = Vec::with_capacity(2);
+
+        let mut app_self: CFTypeRef = ptr::null();
+        let self_st = unsafe { SecTrustedApplicationCreateFromPath(ptr::null(), &mut app_self) };
+        if self_st == ERR_SEC_SUCCESS && !app_self.is_null() {
+            trusted.push(CfOwned(app_self));
+        }
+
+        let mut app_sec: CFTypeRef = ptr::null();
+        let sec_st = unsafe {
+            SecTrustedApplicationCreateFromPath(c"/usr/bin/security".as_ptr(), &mut app_sec)
+        };
+        if sec_st != ERR_SEC_SUCCESS || app_sec.is_null() {
+            return Err(format_status("trust /usr/bin/security", sec_st));
+        }
+        trusted.push(CfOwned(app_sec));
+
+        let ptrs: Vec<CFTypeRef> = trusted.iter().map(|t| t.0).collect();
+        let array_ptr = unsafe {
+            CFArrayCreate(
+                ptr::null(),
+                ptrs.as_ptr(),
+                ptrs.len() as CFIndex,
+                &raw const kCFTypeArrayCallBacks as *const c_void,
+            )
+        };
+        if array_ptr.is_null() {
+            return Err("Failed to allocate CoreFoundation trusted app array.".into());
+        }
+        let array = CfOwned(array_ptr);
+
+        let mut access: CFTypeRef = ptr::null();
+        let acc_st = unsafe { SecAccessCreate(desc.0, array.0, &mut access) };
+        if acc_st != ERR_SEC_SUCCESS || access.is_null() {
+            return Err(format_status("create access", acc_st));
+        }
+        Ok(CfOwned(access))
+    }
+
+    fn add_with_shared_access(
+        service: &str,
+        account: &str,
+        secret: &[u8],
+    ) -> Result<OSStatus, String> {
+        let svc = cf_string(service)?;
+        let acct = cf_string(account)?;
+        let data = cf_data(secret)?;
+        let access = build_shared_access(service)?;
+        let add_attrs = unsafe {
+            cf_dict(&[
+                (kSecClass, kSecClassGenericPassword),
+                (kSecAttrService, svc.0),
+                (kSecAttrAccount, acct.0),
+                (kSecValueData, data.0),
+                (kSecAttrAccess, access.0),
+            ])?
+        };
+        Ok(unsafe { SecItemAdd(add_attrs.0, ptr::null_mut()) })
+    }
+
     impl KeyringStore for super::PlatformKeyring {
         fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
-            let svc = cf_string(service)?;
-            let acct = cf_string(account)?;
-            let query = unsafe {
-                cf_dict(&[
-                    (kSecClass, kSecClassGenericPassword),
-                    (kSecAttrService, svc.0),
-                    (kSecAttrAccount, acct.0),
-                    (kSecReturnData, kCFBooleanTrue),
-                    (kSecMatchLimit, kSecMatchLimitOne),
-                ])?
-            };
-            let mut result: CFTypeRef = ptr::null();
-            let status = unsafe { SecItemCopyMatching(query.0, &mut result) };
-            if status == ERR_SEC_ITEM_NOT_FOUND {
+            let out = Command::new(SECURITY_BIN)
+                .args(["find-generic-password", "-s", service, "-a", account, "-g"])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("Failed to run `{SECURITY_BIN}`: {e}"))?;
+            if out.status.success() {
+                return parse_security_generic_password_stderr(&out.stderr).map(Some);
+            }
+            if is_security_not_found(out.status.code(), &out.stderr) {
                 return Ok(None);
             }
-            if status != ERR_SEC_SUCCESS {
-                return Err(format_status("read", status));
-            }
-            let owned = CfOwned(result);
-            if owned.0.is_null() {
-                return Ok(None);
-            }
-            let len = unsafe { CFDataGetLength(owned.0) };
-            if len <= 0 {
-                return Ok(Some(Vec::new()));
-            }
-            let ptr = unsafe { CFDataGetBytePtr(owned.0) };
-            if ptr.is_null() {
-                return Ok(Some(Vec::new()));
-            }
-            let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-            Ok(Some(slice.to_vec()))
+            Err(format_security_cli_status(
+                "read",
+                out.status.code(),
+                &out.stderr,
+            ))
         }
 
         fn write(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), String> {
-            let svc = cf_string(service)?;
-            let acct = cf_string(account)?;
-            let data = cf_data(secret)?;
-            // Try SecItemUpdate first to preserve existing Keychain ACLs (so `agy` keeps access
-            // without re-prompting when we update `gemini` / `antigravity` in place).
-            let query = unsafe {
-                cf_dict(&[
-                    (kSecClass, kSecClassGenericPassword),
-                    (kSecAttrService, svc.0),
-                    (kSecAttrAccount, acct.0),
-                ])?
-            };
-            let update_attrs = unsafe { cf_dict(&[(kSecValueData, data.0)])? };
-            let status = unsafe { SecItemUpdate(query.0, update_attrs.0) };
-            if status == ERR_SEC_SUCCESS {
-                return Ok(());
+            // Delete via `/usr/bin/security` first so stale ACLs (missing `/usr/bin/security`
+            // from older `SecItemAdd` calls, or missing current `TernaryCode`) are replaced cleanly
+            // without `errSecInvalidOwnerEdit` (-25244) and without passing secrets on argv.
+            self.delete(service, account)?;
+            let mut add_status = add_with_shared_access(service, account, secret)?;
+            if add_status == ERR_SEC_DUPLICATE_ITEM {
+                self.delete(service, account)?;
+                add_status = add_with_shared_access(service, account, secret)?;
             }
-            if status != ERR_SEC_ITEM_NOT_FOUND {
-                return Err(format_status("update", status));
-            }
-            let add_attrs = unsafe {
-                cf_dict(&[
-                    (kSecClass, kSecClassGenericPassword),
-                    (kSecAttrService, svc.0),
-                    (kSecAttrAccount, acct.0),
-                    (kSecValueData, data.0),
-                ])?
-            };
-            let add_status = unsafe { SecItemAdd(add_attrs.0, ptr::null_mut()) };
             if add_status == ERR_SEC_SUCCESS {
                 Ok(())
             } else {
@@ -476,20 +665,19 @@ mod macos_keychain {
         }
 
         fn delete(&self, service: &str, account: &str) -> Result<(), String> {
-            let svc = cf_string(service)?;
-            let acct = cf_string(account)?;
-            let query = unsafe {
-                cf_dict(&[
-                    (kSecClass, kSecClassGenericPassword),
-                    (kSecAttrService, svc.0),
-                    (kSecAttrAccount, acct.0),
-                ])?
-            };
-            let status = unsafe { SecItemDelete(query.0) };
-            if status == ERR_SEC_SUCCESS || status == ERR_SEC_ITEM_NOT_FOUND {
+            let out = Command::new(SECURITY_BIN)
+                .args(["delete-generic-password", "-s", service, "-a", account])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("Failed to run `{SECURITY_BIN}`: {e}"))?;
+            if out.status.success() || is_security_not_found(out.status.code(), &out.stderr) {
                 Ok(())
             } else {
-                Err(format_status("delete", status))
+                Err(format_security_cli_status(
+                    "delete",
+                    out.status.code(),
+                    &out.stderr,
+                ))
             }
         }
     }
@@ -947,6 +1135,90 @@ mod tests {
         assert_eq!(
             store.read(VAULT_SERVICE, "agy6").unwrap().as_deref(),
             Some(b"agy6-fresh-oauth".as_slice())
+        );
+    }
+
+    #[test]
+    fn parse_security_generic_password_handles_ascii_quotes_hex_and_empty() {
+        assert_eq!(
+            parse_security_generic_password_stderr(b"password: \n").unwrap(),
+            b""
+        );
+        assert_eq!(
+            parse_security_generic_password_stderr(
+                b"password: \"go-keyring-base64:eyJhIjoiYiJ9\"\n"
+            )
+            .unwrap(),
+            b"go-keyring-base64:eyJhIjoiYiJ9"
+        );
+        assert_eq!(
+            parse_security_generic_password_stderr(b"password: \"0x12  \"a\"\"\n").unwrap(),
+            b"0x12  \"a\""
+        );
+        assert_eq!(
+            parse_security_generic_password_stderr(
+                b"password: 0x610A62  \"a\\012b\"\n"
+            )
+            .unwrap(),
+            b"a\nb"
+        );
+        assert_eq!(
+            parse_security_generic_password_stderr(b"password: 0x000AFF \n").unwrap(),
+            b"\x00\x0a\xff"
+        );
+        assert!(parse_security_generic_password_stderr(b"no password line\n").is_err());
+    }
+
+    #[test]
+    fn switch_and_save_do_not_clobber_valid_vault_with_corrupted_live_entry() {
+        let store = MemoryStore::default();
+        let agy5_valid = b"go-keyring-base64:eyJhY2Nlc3NfdG9rZW4iOiJhZ3k1In0=";
+        let agy1_valid = b"{\"access_token\":\"agy1\"}";
+        store.write(VAULT_SERVICE, "agy5", agy5_valid).unwrap();
+        store.write(VAULT_SERVICE, "agy1", agy1_valid).unwrap();
+        store.write(AGY_SERVICE, AGY_ACCOUNT, b"corrupted-value").unwrap();
+
+        let err = save_current_account(&store, "agy5").unwrap_err();
+        assert!(err.contains("corrupted"));
+        assert_eq!(
+            store.read(VAULT_SERVICE, "agy5").unwrap().as_deref(),
+            Some(agy5_valid.as_slice())
+        );
+
+        let backed = switch_to_account(&store, "agy1", Some("agy5")).unwrap();
+        assert_eq!(backed, None);
+        assert_eq!(
+            store.read(VAULT_SERVICE, "agy5").unwrap().as_deref(),
+            Some(agy5_valid.as_slice())
+        );
+        assert_eq!(
+            store.read(AGY_SERVICE, AGY_ACCOUNT).unwrap().as_deref(),
+            Some(agy1_valid.as_slice())
+        );
+    }
+
+    #[test]
+    fn repair_live_from_vault_restores_missing_or_corrupted_live_entry() {
+        let store = MemoryStore::default();
+        let agy5_valid = b"go-keyring-base64:eyJhY2Nlc3NfdG9rZW4iOiJhZ3k1In0=";
+        store.write(VAULT_SERVICE, "agy5", agy5_valid).unwrap();
+
+        // Missing live entry -> restores from vault.
+        assert!(repair_live_from_vault_if_invalid(&store, "agy5").unwrap());
+        assert_eq!(
+            store.read(AGY_SERVICE, AGY_ACCOUNT).unwrap().as_deref(),
+            Some(agy5_valid.as_slice())
+        );
+
+        // Valid live entry -> leaves untouched and returns false.
+        assert!(!repair_live_from_vault_if_invalid(&store, "agy5").unwrap());
+
+        // Corrupted live entry -> restores from vault.
+        store.write(AGY_SERVICE, AGY_ACCOUNT, b"corrupted").unwrap();
+        assert!(repair_live_from_vault_if_invalid(&store, "agy5").unwrap());
+        assert_eq!(
+            store.read(AGY_SERVICE, AGY_ACCOUNT).unwrap().as_deref(),
+            Some(agy5_valid.as_slice())
         );
     }
 }

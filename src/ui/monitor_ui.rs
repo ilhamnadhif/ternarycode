@@ -941,7 +941,13 @@ impl App {
                 self.request_usage_refresh(Instant::now());
                 if !crate::ade::has_fresh_agy_quota_cache(std::time::Duration::from_secs(12))
                     && !self.agy_quota_refreshing
+                    && self
+                        .active_agy_profile_id()
+                        .as_deref()
+                        .is_none_or(|id| !self.agy_unauthenticated.contains(id))
                 {
+                    self.agy_quota_retry_at = None;
+                    self.agy_quota_fail_streak = 0;
                     self.refresh_agy_usage_now(ui.ctx());
                 }
             }

@@ -722,9 +722,14 @@ impl App {
                 root: std::path::PathBuf,
             }
             let active_agy_id = self.active_agy_profile_id();
+            let agy_unauth = active_agy_id
+                .as_deref()
+                .is_some_and(|id| self.agy_unauthenticated.contains(id));
             let trigger_agy_live = active_agy_id.is_some()
+                && !agy_unauth
                 && self.agy_login_pending.is_none()
                 && !self.agy_quota_refreshing
+                && self.agy_quota_retry_at.is_none_or(|t| now >= t)
                 && !has_fresh_agy_quota_cache(Duration::from_secs(45));
             if trigger_agy_live {
                 self.refresh_agy_usage_now(ctx);
@@ -1876,6 +1881,8 @@ impl App {
             self.usage_scan_pending = true;
         }
         if invalidate_agy {
+            self.agy_quota_retry_at = None;
+            self.agy_quota_fail_streak = 0;
             self.refresh_agy_usage_now(ctx);
         }
         ctx.request_repaint();
@@ -1948,6 +1955,7 @@ impl App {
         let scan_gen = self.agy_quota_scan_gen;
         let cache_gen = agy_quota_cache_gen();
         self.agy_quota_refreshing = true;
+        self.agy_quota_retry_at = None;
 
         let home = paths::home_dir();
         let data = paths::data_dir().to_path_buf();
@@ -3140,6 +3148,40 @@ impl App {
         });
     }
 
+    /// Restores the active Antigravity profile's live OS keyring slot from TernaryCode's vault if
+    /// `gemini / antigravity` is missing or corrupted (attempted at most once per active profile).
+    pub fn agy_repair_active_from_vault(&mut self) {
+        if self.agy_vault_busy || self.agy_login_pending.is_some() {
+            return;
+        }
+        let Some(active_id) = self.active_agy_profile_id() else {
+            return;
+        };
+        if !self.is_agy_profile_saved(&active_id)
+            || self.agy_unauthenticated.contains(&active_id)
+            || self.agy_repair_attempted_for.as_deref() == Some(active_id.as_str())
+        {
+            return;
+        }
+        self.agy_repair_attempted_for = Some(active_id.clone());
+        self.agy_vault_busy = true;
+        let tx = self.app_tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let store = crate::agy_vault::default_store();
+            let outcome = match crate::agy_vault::repair_live_from_vault_if_invalid(
+                store.as_ref(),
+                &active_id,
+            ) {
+                Ok(true) => crate::agy_vault::AgyVaultOutcome::Repaired { id: active_id },
+                Ok(false) => crate::agy_vault::AgyVaultOutcome::RepairNotNeeded { id: active_id },
+                Err(err) => crate::agy_vault::AgyVaultOutcome::Failed(err),
+            };
+            let _ = tx.send(AppMsg::AgyVault(outcome));
+            ctx.request_repaint();
+        });
+    }
+
     /// Silently reconnects open Antigravity Chat drivers under the active OS keyring account while
     /// updating SDK model catalogs in place immediately and keeping `TurnState::Idle` (no session
     /// restart UI). Busy panes finish their active turn cleanly and reconnect right after `TurnCompleted`.
@@ -3219,6 +3261,7 @@ impl App {
                 }
                 self.agy_unauthenticated.remove(&id);
                 self.agy_login_pending = None;
+                self.agy_repair_attempted_for = None;
                 self.settings.agy_active_account = Some(id.clone());
                 self.settings_changed();
                 self.force_usage_refresh_now(ctx, true);
@@ -3240,6 +3283,7 @@ impl App {
                 }
                 self.agy_unauthenticated.remove(&id);
                 self.agy_login_pending = None;
+                self.agy_repair_attempted_for = None;
                 self.settings.agy_active_account = Some(id.clone());
                 self.settings_changed();
                 // Update open Antigravity panes' profile tags to match the newly active account.
@@ -3290,6 +3334,7 @@ impl App {
                     .checked_sub(Duration::from_secs(1))
                     .unwrap_or_else(std::time::SystemTime::now);
                 self.agy_unauthenticated.insert(target_id.clone());
+                self.agy_repair_attempted_for = None;
                 self.settings.agy_active_account = Some(target_id.clone());
                 if let Some(slot) = self.settings.profiles.iter_mut().find(|p| p.id == target_id) {
                     slot.cached_email = None;
@@ -3314,6 +3359,8 @@ impl App {
                 self.usage_scan_gen = self.usage_scan_gen.wrapping_add(1);
                 self.agy_quota_scan_gen = self.agy_quota_scan_gen.wrapping_add(1);
                 self.agy_quota_refreshing = false;
+                self.agy_quota_retry_at = None;
+                self.agy_quota_fail_streak = 0;
                 self.pending_agy_pane_handoff = None;
                 self.delete_profile_sdk_cache(AgentKind::Antigravity, &target_id);
                 if let Some(rt) = self.profiles_rt.get_mut(&target_id) {
@@ -3353,6 +3400,7 @@ impl App {
                 }
                 self.agy_unauthenticated.remove(&id);
                 self.agy_login_pending = None;
+                self.agy_repair_attempted_for = None;
                 self.settings.agy_active_account = Some(id.clone());
                 self.settings_changed();
                 if let Some(rt) = self.profiles_rt.get_mut(&id) {
@@ -3381,8 +3429,15 @@ impl App {
                     p.finalizing = false;
                 }
             }
+            crate::agy_vault::AgyVaultOutcome::Repaired { id } => {
+                self.agy_unauthenticated.remove(&id);
+                self.force_usage_refresh_now(ctx, true);
+                let _ = self.reconnect_agy_chats_seamlessly(&id);
+                self.toast_ok(format!("Restored {id} credential into OS keyring."));
+            }
             crate::agy_vault::AgyVaultOutcome::Deleted { .. }
-            | crate::agy_vault::AgyVaultOutcome::Renamed { .. } => {}
+            | crate::agy_vault::AgyVaultOutcome::Renamed { .. }
+            | crate::agy_vault::AgyVaultOutcome::RepairNotNeeded { .. } => {}
             crate::agy_vault::AgyVaultOutcome::Failed(err) => {
                 if let Some(p) = self.agy_login_pending.as_mut() {
                     p.finalizing = false;

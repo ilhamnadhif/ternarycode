@@ -667,6 +667,9 @@ pub struct App {
     pub usage_scan_pending: bool,
     pub agy_quota_scan_gen: u64,
     pub agy_quota_refreshing: bool,
+    pub agy_quota_retry_at: Option<Instant>,
+    pub agy_quota_fail_streak: u8,
+    pub agy_repair_attempted_for: Option<String>,
     pub pending_agy_pane_handoff: Option<(PaneId, String)>,
     pub agy_switched_at: Option<std::time::SystemTime>,
     pub agy_login_pending: Option<crate::ade::AgyLoginPending>,
@@ -1069,6 +1072,9 @@ impl App {
             usage_scan_pending: false,
             agy_quota_scan_gen: 1,
             agy_quota_refreshing: false,
+            agy_quota_retry_at: None,
+            agy_quota_fail_streak: 0,
+            agy_repair_attempted_for: None,
             pending_agy_pane_handoff: None,
             agy_switched_at: None,
             agy_login_pending: None,
@@ -2731,48 +2737,70 @@ impl App {
                     if scan_gen == self.agy_quota_scan_gen
                         && cache_gen == cur_cache_gen
                         && active_agy.as_deref() == Some(profile_id.as_str())
-                        && let Ok(snap) = snapshot
                     {
-                        crate::ade::update_agy_quota_cache(snap.clone());
-                        let mut report = self
-                            .profiles_rt
-                            .get(&profile_id)
-                            .map(|rt| rt.usage.clone())
-                            .unwrap_or_default();
-                        report.signed_in = Some(true);
-                        if let Some(em) = email {
-                            report.account_email = Some(em);
-                        }
-                        tc_agent::sessions::apply_agy_quota(&mut report, &snap);
-                        let meta = self.apply_profile_usage_report(&profile_id, report, now);
-                        self.save_agy_quota_snapshot(&profile_id);
-                        if meta.meta_changed {
-                            self.settings_changed();
-                        }
-                        if meta.clear_limit {
-                            self.clear_profile_rate_limit(&profile_id, now);
-                        }
-                        self.recompute_usage_totals();
-                        self.reconcile_agy_catalog_with_quota(&profile_id);
-                        // Refresh any open Antigravity Chat pane that is still on placeholder `[Default]`,
-                        // syncing, or holding stale disallowed models from an older poisoned cache.
-                        let stale_or_unseeded_agy_panes: Vec<PaneId> = self
-                            .chats
-                            .iter()
-                            .filter(|(_, c)| {
-                                if c.agent != AgentKind::Antigravity {
-                                    return false;
+                        match snapshot {
+                            Ok(snap) => {
+                                self.agy_quota_fail_streak = 0;
+                                self.agy_quota_retry_at = None;
+                                crate::ade::update_agy_quota_cache(snap.clone());
+                                let mut report = self
+                                    .profiles_rt
+                                    .get(&profile_id)
+                                    .map(|rt| rt.usage.clone())
+                                    .unwrap_or_default();
+                                report.signed_in = Some(true);
+                                if let Some(em) = email {
+                                    report.account_email = Some(em);
                                 }
-                                let only_default = !c.models.iter().any(|m| !m.id.eq_ignore_ascii_case("default"));
-                                let has_disallowed = crate::ade::catalog_has_disallowed_models(&c.models, &snap.groups);
-                                only_default || c.sdk_syncing || has_disallowed
-                            })
-                            .map(|(&pid, _)| pid)
-                            .collect();
-                        for pid in stale_or_unseeded_agy_panes {
-                            self.sync_chat_pane_sdk_for_profile(pid, AgentKind::Antigravity, &profile_id);
+                                tc_agent::sessions::apply_agy_quota(&mut report, &snap);
+                                let meta = self.apply_profile_usage_report(&profile_id, report, now);
+                                self.save_agy_quota_snapshot(&profile_id);
+                                if meta.meta_changed {
+                                    self.settings_changed();
+                                }
+                                if meta.clear_limit {
+                                    self.clear_profile_rate_limit(&profile_id, now);
+                                }
+                                self.recompute_usage_totals();
+                                self.reconcile_agy_catalog_with_quota(&profile_id);
+                                // Refresh any open Antigravity Chat pane that is still on placeholder `[Default]`,
+                                // syncing, or holding stale disallowed models from an older poisoned cache.
+                                let stale_or_unseeded_agy_panes: Vec<PaneId> = self
+                                    .chats
+                                    .iter()
+                                    .filter(|(_, c)| {
+                                        if c.agent != AgentKind::Antigravity {
+                                            return false;
+                                        }
+                                        let only_default = !c.models.iter().any(|m| !m.id.eq_ignore_ascii_case("default"));
+                                        let has_disallowed = crate::ade::catalog_has_disallowed_models(&c.models, &snap.groups);
+                                        only_default || c.sdk_syncing || has_disallowed
+                                    })
+                                    .map(|(&pid, _)| pid)
+                                    .collect();
+                                for pid in stale_or_unseeded_agy_panes {
+                                    self.sync_chat_pane_sdk_for_profile(pid, AgentKind::Antigravity, &profile_id);
+                                }
+                                companion_dirty = true;
+                            }
+                            Err(err) => {
+                                self.agy_quota_fail_streak = self.agy_quota_fail_streak.saturating_add(1);
+                                let backoff_secs = match self.agy_quota_fail_streak {
+                                    1 => 60,
+                                    2 => 180,
+                                    _ => 300,
+                                };
+                                self.agy_quota_retry_at = Some(now + Duration::from_secs(backoff_secs));
+                                let lower = err.to_ascii_lowercase();
+                                if lower.contains("please sign in")
+                                    || lower.contains("authentication required")
+                                    || lower.contains("not logged into antigravity")
+                                    || lower.contains("invalid character")
+                                {
+                                    self.agy_repair_active_from_vault();
+                                }
+                            }
                         }
-                        companion_dirty = true;
                     }
                 }
                 AppMsg::ProjectSessions(pid, list) => {

@@ -1626,36 +1626,49 @@ pub fn antigravity_auth_email(root: &Path) -> Option<String> {
 /// Reads the most recent Antigravity `applyAuthResult: email=...` from CLI logs, optionally
 /// filtering strictly to log files modified at or after `min_mtime` (preventing pre-switch logs
 /// from overwriting a newly switched account's email).
+fn created(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|m| m.created()).ok()
+}
+
+/// Scans Antigravity CLI/ACP logs newer than `min_mtime` for the most recent
+/// `applyAuthResult: email=...` entry, skipping long-lived `acp-server-*` logs
+/// created before `min_mtime` so pre-switch sessions do not bleed old emails.
 pub fn antigravity_auth_email_since(root: &Path, min_mtime: Option<SystemTime>) -> Option<String> {
-    let mut logs: Vec<(SystemTime, PathBuf)> = Vec::new();
+    let mut logs: Vec<(u8, SystemTime, PathBuf)> = Vec::new();
     let root_log = root.join("cli.log");
     if root_log.is_file() {
         let m = modified(&root_log);
         if min_mtime.is_none_or(|min| m >= min) {
-            logs.push((m, root_log));
+            logs.push((1, m, root_log));
         }
     }
     let log_dir = root.join("log");
     if let Ok(entries) = fs::read_dir(&log_dir) {
         for p in entries.flatten().map(|e| e.path()) {
-            if p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| {
-                    (n.starts_with("cli-")
-                        || n.starts_with("acp-login-")
-                        || n.starts_with("acp-server-"))
-                        && n.ends_with(".log")
-                })
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let is_per_run = name.starts_with("cli-") || name.starts_with("acp-login-");
+            let is_acp_server = name.starts_with("acp-server-");
+            if !(is_per_run || is_acp_server) || !name.ends_with(".log") {
+                continue;
+            }
+            if is_acp_server
+                && let Some(min) = min_mtime
+                && let Some(c) = created(&p)
+                && c < min
             {
-                let m = modified(&p);
-                if min_mtime.is_none_or(|min| m >= min) {
-                    logs.push((m, p));
-                }
+                continue;
+            }
+            let m = modified(&p);
+            if min_mtime.is_none_or(|min| m >= min) {
+                let tier = if is_per_run { 0 } else { 2 };
+                logs.push((tier, m, p));
             }
         }
     }
-    logs.sort_by_key(|x| std::cmp::Reverse(x.0));
-    for (_, path) in logs.into_iter().take(6) {
+    logs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, path) in logs.into_iter().take(32) {
         let (head, tail) = edges(&path, 64 * 1024, 64 * 1024);
         for line in tail.iter().rev().chain(head.iter().rev()) {
             if let Some(pos) = line.find("applyAuthResult: email=") {
@@ -3655,5 +3668,55 @@ mod title_tests {
         );
         assert_eq!(title(AgentKind::Gemini, &project, &roots, sid).as_deref(), Some("refactor router middleware"));
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn antigravity_auth_email_ignores_pre_switch_acp_server_and_scans_past_six_logs() {
+        let root = tmp("agy-auth-filter");
+        let log_dir = root.join("log");
+        fs::create_dir_all(&log_dir).unwrap();
+
+        let srv_log = log_dir.join("acp-server-20261209_001000-111.log");
+        fs::write(&srv_log, "applyAuthResult: email=stale@example.com\n").unwrap();
+        let base_t = fs::metadata(&srv_log)
+            .and_then(|m| m.created())
+            .unwrap_or_else(|_| SystemTime::now());
+        let cutoff = base_t + std::time::Duration::from_secs(5);
+        File::options()
+            .write(true)
+            .open(&srv_log)
+            .unwrap()
+            .set_modified(base_t + std::time::Duration::from_secs(10))
+            .unwrap();
+
+        if fs::metadata(&srv_log).and_then(|m| m.created()).is_ok() {
+            assert_eq!(antigravity_auth_email_since(&root, Some(cutoff)), None);
+        }
+
+        let login_log = log_dir.join("acp-login-20261209_001500-99.log");
+        fs::write(&login_log, "applyAuthResult: email=fresh@example.com\n").unwrap();
+        File::options()
+            .write(true)
+            .open(&login_log)
+            .unwrap()
+            .set_modified(base_t + std::time::Duration::from_secs(15))
+            .unwrap();
+
+        for i in 0..8 {
+            let noise = log_dir.join(format!("cli-20261209_00200{i}-200.log"));
+            fs::write(&noise, "Error: Please sign in\n").unwrap();
+            File::options()
+                .write(true)
+                .open(&noise)
+                .unwrap()
+                .set_modified(base_t + std::time::Duration::from_secs(20))
+                .unwrap();
+        }
+
+        assert_eq!(
+            antigravity_auth_email_since(&root, Some(cutoff)).as_deref(),
+            Some("fresh@example.com")
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

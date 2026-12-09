@@ -895,7 +895,22 @@ impl App {
         if was_agy {
             self.agy_delete_vault_entry(id.to_string());
             if was_active_agy {
-                self.force_usage_refresh_now(&self.ctx.clone(), true);
+                if let Some(next_saved) = self
+                    .settings
+                    .profiles
+                    .iter()
+                    .find(|p| p.agent == AgentKind::Antigravity && self.is_agy_profile_saved(&p.id))
+                    .map(|p| p.id.clone())
+                {
+                    self.agy_switch_account(next_saved);
+                } else {
+                    // Live keyring still holds the deleted account's token; mark switch time so
+                    // old logs cannot bleed onto any remaining unsaved profile.
+                    self.agy_switched_at = Some(std::time::SystemTime::now());
+                    if !self.settings.profiles.iter().any(|p| p.agent == AgentKind::Antigravity) {
+                        self.force_usage_refresh_now(&self.ctx.clone(), true);
+                    }
+                }
             }
         }
         for pane in self.panes.values_mut() {

@@ -89,6 +89,7 @@ pub async fn run(
         }
     }));
 
+    let mut init_state = AcpInitState::Pending;
     let mut session_id: Option<String> = None;
     let mut session_req_id: Option<i64> = None;
     let mut session_req_was_load = false;
@@ -274,6 +275,17 @@ pub async fn run(
                             }));
                             continue;
                         }
+                        if handle_acp_handshake_error(
+                            id_num,
+                            init_id,
+                            &mut init_state,
+                            &mut session_req_id,
+                            &mut queued_prompt,
+                            &msg,
+                            &mut |ev| emit(ev),
+                        ) {
+                            continue;
+                        }
                         if id_num == prompt_req_id {
                             prompt_req_id = None;
                             emit(ChatEvent::TurnCompleted { error: Some(msg), usage: None });
@@ -304,6 +316,7 @@ pub async fn run(
 
                     let result = v.get("result").unwrap_or(&Value::Null);
                     if id_num == Some(init_id) {
+                        init_state = AcpInitState::Ready;
                         let ac = result.get("agentCapabilities");
                         can_load_session = ac.and_then(|c| c.get("loadSession").or_else(|| c.get("load_session"))).and_then(Value::as_bool).unwrap_or(false)
                             || ac.and_then(|c| c.get("sessionCapabilities")).and_then(|s| s.get("resume").or_else(|| s.get("load"))).is_some();
@@ -637,6 +650,32 @@ pub async fn run(
                                     "prompt": blocks
                                 }
                             }));
+                        } else if session_id.is_none() && session_req_id.is_none() {
+                            match init_state {
+                                AcpInitState::Ready => {
+                                    // Previous session/new failed; retry creating a session and queue this turn.
+                                    session_req_was_load = false;
+                                    replay_items.clear();
+                                    let nid = next_id();
+                                    session_req_id = Some(nid);
+                                    queued_prompt = Some((text, attachments));
+                                    let _ = proc.send_json(&json!({
+                                        "jsonrpc": "2.0",
+                                        "id": nid,
+                                        "method": "session/new",
+                                        "params": { "cwd": cwd_str, "mcpServers": mcp_servers_json }
+                                    }));
+                                }
+                                AcpInitState::Pending => {
+                                    queued_prompt = Some((text, attachments));
+                                }
+                                AcpInitState::Failed => {
+                                    emit(ChatEvent::TurnCompleted {
+                                        error: Some("ACP driver failed to initialize session".to_string()),
+                                        usage: None,
+                                    });
+                                }
+                            }
                         } else {
                             queued_prompt = Some((text, attachments));
                         }
@@ -1706,6 +1745,41 @@ fn build_acp_prompt_blocks(text: &str, attachments: &[ChatAttachment], supports_
     blocks
 }
 
+/// Lifecycle state of the ACP `initialize` handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcpInitState {
+    Pending,
+    Ready,
+    Failed,
+}
+
+/// Clears a failed `initialize` or `session/new` request and drains any queued turn so UI callers
+/// do not stay stuck in `Running`/`Connecting`. Returns `true` when `id_num` matched a handshake request.
+fn handle_acp_handshake_error(
+    id_num: Option<i64>,
+    init_id: i64,
+    init_state: &mut AcpInitState,
+    session_req_id: &mut Option<i64>,
+    queued_prompt: &mut Option<(String, Vec<ChatAttachment>)>,
+    msg: &str,
+    emit: &mut impl FnMut(ChatEvent),
+) -> bool {
+    let is_init_err = id_num == Some(init_id);
+    let is_session_err = id_num.is_some() && id_num == *session_req_id;
+    if !is_init_err && !is_session_err {
+        return false;
+    }
+    if is_init_err {
+        *init_state = AcpInitState::Failed;
+    }
+    *session_req_id = None;
+    if queued_prompt.take().is_some() {
+        emit(ChatEvent::TurnCompleted { error: Some(msg.to_string()), usage: None });
+    }
+    emit(ChatEvent::Error(msg.to_string()));
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1734,5 +1808,51 @@ mod tests {
             Some(&tc),
             tc.get("rawInput").unwrap(),
         ));
+    }
+
+    #[test]
+    fn handshake_error_clears_session_req_and_drains_queued_prompt() {
+        let mut init_state = AcpInitState::Ready;
+        let mut session_req_id = Some(7);
+        let mut queued = Some(("hello".to_string(), Vec::new()));
+        let mut events = Vec::new();
+
+        let handled = handle_acp_handshake_error(
+            Some(7),
+            1,
+            &mut init_state,
+            &mut session_req_id,
+            &mut queued,
+            "Authentication required",
+            &mut |ev| events.push(ev),
+        );
+
+        assert!(handled);
+        assert_eq!(init_state, AcpInitState::Ready);
+        assert_eq!(session_req_id, None);
+        assert!(queued.is_none());
+        assert!(matches!(
+            events.as_slice(),
+            [
+                ChatEvent::TurnCompleted { error: Some(e1), usage: None },
+                ChatEvent::Error(e2),
+            ] if e1 == "Authentication required" && e2 == "Authentication required"
+        ));
+
+        let mut init_pending = AcpInitState::Pending;
+        let mut no_session = None;
+        let mut no_prompt = None;
+        events.clear();
+        assert!(handle_acp_handshake_error(
+            Some(1),
+            1,
+            &mut init_pending,
+            &mut no_session,
+            &mut no_prompt,
+            "init failed",
+            &mut |ev| events.push(ev),
+        ));
+        assert_eq!(init_pending, AcpInitState::Failed);
+        assert!(matches!(events.as_slice(), [ChatEvent::Error(e)] if e == "init failed"));
     }
 }

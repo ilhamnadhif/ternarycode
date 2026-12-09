@@ -1111,6 +1111,14 @@ impl ChatSession {
                 if self.turn_state == TurnState::Connecting {
                     self.turn_state = TurnState::Idle;
                 }
+                if !self.driver_ready && self.driver.is_some() {
+                    // Handshake failure (e.g. ACP `session/new` auth error): drop the broken process
+                    // and reset turn state so a retry or auto-repair can spawn a clean driver.
+                    self.stop_driver();
+                    self.turn_state = TurnState::Idle;
+                    self.turn_started_at = None;
+                    self.thinking_started_at = None;
+                }
                 self.scroll_to_bottom = true;
             }
             ChatEvent::Exited { code, stderr_tail } => {
@@ -3620,10 +3628,18 @@ impl App {
                 if let Some((pid, proj_id, cp_agent, cp_label, before)) = want_turn_checkpoint {
                     self.spawn_turn_checkpoint(pid, proj_id, cp_agent, cp_label, before);
                 }
-                if let Some(err_text) = rate_limit_candidate
-                    && let Some(hit) = crate::profiles::detect_rate_limit(&err_text)
-                {
-                    self.handle_rate_limit(ctx, pane, hit);
+                if let Some(err_text) = rate_limit_candidate {
+                    if agent == AgentKind::Antigravity {
+                        let lower = err_text.to_ascii_lowercase();
+                        if lower.contains("authentication required")
+                            || lower.contains("not logged into antigravity")
+                        {
+                            self.agy_repair_active_from_vault();
+                        }
+                    }
+                    if let Some(hit) = crate::profiles::detect_rate_limit(&err_text) {
+                        self.handle_rate_limit(ctx, pane, hit);
+                    }
                 }
 
                 if let Some(target) = post_switch
