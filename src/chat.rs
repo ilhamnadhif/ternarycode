@@ -178,6 +178,7 @@ pub struct ChatSession {
     pub expanded_activities: HashSet<u64>,
     pub expanded_tools: HashSet<String>,
     pub scroll_to_bottom: bool,
+    pub scroll_snap_frames: u8,
     pub last_error: Option<String>,
     pub driver_gen: u64,
     pub driver: Option<DriverHandle>,
@@ -289,6 +290,7 @@ impl ChatSession {
             expanded_activities: HashSet::new(),
             expanded_tools: HashSet::new(),
             scroll_to_bottom: false,
+            scroll_snap_frames: 0,
             last_error: None,
             driver_gen: 0,
             driver: None,
@@ -521,6 +523,15 @@ impl ChatSession {
             .unwrap_or_else(|| "Default".into())
     }
 
+    /// Requests jumping back to the latest message at the bottom of the feed
+    /// (used for explicit user actions like sending a prompt, clicking "Jump to latest",
+    /// or initial session hydration).
+    pub fn jump_to_bottom(&mut self) {
+        self.scrolled_up = false;
+        self.scroll_to_bottom = true;
+        self.scroll_snap_frames = 2;
+    }
+
     pub fn push_user(&mut self, text: String) {
         self.push_user_with_attachments(text, Vec::new());
     }
@@ -529,19 +540,17 @@ impl ChatSession {
         self.has_turns = true;
         let id = self.alloc_id();
         self.items.push(ChatItem::User { id, text, attachments });
-        self.scroll_to_bottom = true;
+        self.jump_to_bottom();
     }
 
     pub fn push_trace(&mut self, ok: bool, label: String, detail: String) {
         let id = self.alloc_id();
         self.items.push(ChatItem::ResolvedTrace { id, ok, label, detail });
-        self.scroll_to_bottom = true;
     }
 
     pub fn push_system(&mut self, text: String, is_error: bool) {
         let id = self.alloc_id();
         self.items.push(ChatItem::SystemNote { id, text, is_error });
-        self.scroll_to_bottom = true;
     }
 
     fn clear_plan(&mut self) {
@@ -642,6 +651,7 @@ impl ChatSession {
                 });
                 let upgrade_rich = !existing_has_rich && replay_has_rich && self.turn_state == TurnState::Idle;
                 if (self.items.is_empty() || self.needs_rehydrate || upgrade_rich) && !items.is_empty() {
+                    let was_empty = self.items.is_empty();
                     let merged = if upgrade_rich {
                         items
                     } else {
@@ -654,7 +664,9 @@ impl ChatSession {
                     self.has_turns = true;
                     self.needs_rehydrate = false;
                     self.next_item_id = self.next_item_id.max(max_id);
-                    self.scroll_to_bottom = true;
+                    if was_empty || !self.scrolled_up {
+                        self.jump_to_bottom();
+                    }
                 }
             }
             ChatEvent::ConfigUpdated {
@@ -706,7 +718,6 @@ impl ChatSession {
                     self.plan_explanation = None;
                     self.plan_collapsed = false;
                 }
-                self.scroll_to_bottom = true;
             }
             ChatEvent::ThinkingDelta(delta) => {
                 if let Some(ChatItem::Thinking { text, done: false, .. }) = self.items.last_mut() {
@@ -724,7 +735,6 @@ impl ChatSession {
                         duration_ms: None,
                     });
                 }
-                self.scroll_to_bottom = true;
             }
             ChatEvent::TextDelta(delta) => {
                 // Close any still-streaming thinking block cleanly with its exact duration.
@@ -749,7 +759,6 @@ impl ChatSession {
                         metrics: None,
                     });
                 }
-                self.scroll_to_bottom = true;
             }
             ChatEvent::ToolStarted {
                 call_id,
@@ -820,7 +829,6 @@ impl ChatSession {
                         duration_ms: None,
                     });
                 }
-                self.scroll_to_bottom = true;
             }
             ChatEvent::ToolOutputDelta { call_id, delta } => {
                 if let Some(ChatItem::ToolCall { output, .. }) = self
@@ -893,7 +901,6 @@ impl ChatSession {
                 }
                 self.pending_approval = Some(req);
                 self.turn_state = TurnState::WaitingApproval;
-                self.scroll_to_bottom = true;
             }
             ChatEvent::QuestionRequested(q) => {
                 for it in self.items.iter_mut().rev().take(6) {
@@ -906,7 +913,6 @@ impl ChatSession {
                 self.pending_question = Some(q);
                 self.question_draft = QuestionDraft::default();
                 self.turn_state = TurnState::WaitingQuestion;
-                self.scroll_to_bottom = true;
             }
             ChatEvent::ServerRequestResolved { request_id } => {
                 let cleared_app = self
@@ -1097,7 +1103,6 @@ impl ChatSession {
                     self.last_error = Some(err.clone());
                     self.push_system(err, true);
                 }
-                self.scroll_to_bottom = true;
             }
             ChatEvent::Error(msg) => {
                 self.sdk_syncing = false;
@@ -1119,7 +1124,6 @@ impl ChatSession {
                     self.turn_started_at = None;
                     self.thinking_started_at = None;
                 }
-                self.scroll_to_bottom = true;
             }
             ChatEvent::Exited { code, stderr_tail } => {
                 self.driver = None;
@@ -1542,6 +1546,18 @@ impl App {
         {
             let _ = tc_core::persist::save_json(&Self::install_record_path(AgentKind::Antigravity), &record);
             self.invalidate_installed_cache(Some(AgentKind::Antigravity));
+        }
+        if agent == AgentKind::Antigravity {
+            let ctx_bg = self.ctx.clone();
+            if self.agy_vault_busy || self.agy_ensure_live_acl_shared(&ctx_bg) {
+                if let Some(chat) = self.chats.get_mut(&pane_id) {
+                    chat.pending_driver_reconnect = true;
+                    if set_connecting {
+                        chat.turn_state = TurnState::Connecting;
+                    }
+                }
+                return;
+            }
         }
         let cfg = self.build_chat_config(pane_id, agent, model, effort, mode, sid);
         let Some(chat) = self.chats.get_mut(&pane_id) else {
@@ -2613,7 +2629,7 @@ impl App {
             done: true,
             metrics: None,
         });
-        chat.scroll_to_bottom = true;
+        chat.jump_to_bottom();
     }
 
     /// Copies the latest assistant response directly to the OS clipboard (`/copy`).
@@ -2771,7 +2787,7 @@ impl App {
             done: true,
             metrics: None,
         });
-        chat.scroll_to_bottom = true;
+        chat.jump_to_bottom();
     }
 
     /// Opens native OS file picker (non-blocking) to attach images or files to the composer.
@@ -2883,7 +2899,7 @@ impl App {
                 groups: Vec::new(),
                 session_usage: su.clone(),
             });
-            chat.scroll_to_bottom = true;
+            chat.jump_to_bottom();
             (chat.agent, id, su)
         }) else {
             return;
@@ -3315,7 +3331,7 @@ impl App {
                     chat.has_turns = true;
                     chat.needs_rehydrate = false;
                     chat.next_item_id = chat.next_item_id.max(max_id);
-                    chat.scroll_to_bottom = true;
+                    chat.jump_to_bottom();
                 }
             }
             ChatMsg::HandoffReady {
@@ -3361,7 +3377,7 @@ impl App {
                         chat.has_turns = true;
                         chat.needs_rehydrate = false;
                         chat.next_item_id = chat.next_item_id.max(max_id);
-                        chat.scroll_to_bottom = true;
+                        chat.jump_to_bottom();
                     }
                     true
                 };
@@ -3430,7 +3446,6 @@ impl App {
                                 *groups = snap.groups;
                                 *session_usage = su;
                             }
-                            chat.scroll_to_bottom = true;
                         }
                     }
                     Err(err) => {
@@ -3443,7 +3458,6 @@ impl App {
                                 *loading = false;
                                 *error = Some(err);
                             }
-                            chat.scroll_to_bottom = true;
                         }
                     }
                 }
@@ -4495,5 +4509,44 @@ mod handoff_merge_tests {
         chat.stop_driver();
         assert!(!chat.sdk_syncing);
         assert!(chat.driver_profile_id.is_none());
+    }
+
+    #[test]
+    fn streaming_events_preserve_scrolled_up_position_until_explicit_jump() {
+        let mut chat = ChatSession::new(AgentKind::Antigravity, None, None);
+        chat.push_user("Explain this".into());
+        assert!(!chat.scrolled_up);
+        assert!(chat.scroll_to_bottom);
+        chat.scroll_to_bottom = false;
+
+        // Simulate user scrolling up while the turn streams.
+        chat.scrolled_up = true;
+
+        chat.apply_event(ChatEvent::TurnStarted { turn_id: None });
+        chat.apply_event(ChatEvent::ThinkingDelta("thinking...".into()));
+        chat.apply_event(ChatEvent::TextDelta("streaming line 1\n".into()));
+        chat.apply_event(ChatEvent::TextDelta("streaming line 2\n".into()));
+        chat.apply_event(ChatEvent::ToolStarted {
+            call_id: "c1".into(),
+            kind: tc_chat::ToolKind::Read,
+            title: "Read".into(),
+            target: "src/main.rs".into(),
+            input_preview: None,
+            diff: None,
+        });
+        chat.apply_event(ChatEvent::TurnCompleted {
+            error: Some("err".into()),
+            usage: None,
+        });
+        chat.apply_event(ChatEvent::Error("another err".into()));
+
+        assert!(chat.scrolled_up, "streaming updates must not clear scrolled_up");
+        assert!(!chat.scroll_to_bottom, "streaming updates must not force-scroll back to bottom");
+
+        // Sending a new prompt or clicking jump-to-bottom explicitly resumes following bottom.
+        chat.jump_to_bottom();
+        assert!(!chat.scrolled_up);
+        assert!(chat.scroll_to_bottom);
+        assert!(chat.scroll_snap_frames > 0);
     }
 }

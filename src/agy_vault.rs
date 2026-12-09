@@ -6,10 +6,11 @@
 //!   `account: "<slot_id>"`) so secrets never touch plaintext JSON on disk.
 //! - Before switching from Account A to Account B, automatically refreshes Account A's saved
 //!   snapshot from the live `agy` entry so rotated OAuth refresh tokens stay up to date.
-//! - On macOS, writes Keychain entries via `SecItemAdd` with an explicit `SecAccessRef`
-//!   trusting both TernaryCode and `/usr/bin/security` (after clearing any stale ACL entry via
-//!   `/usr/bin/security delete-generic-password`), and reads via `/usr/bin/security` so `agy`
-//!   (`go-keyring`) and rebuilt/ad-hoc-signed TernaryCode builds share access without re-prompting.
+//! - On macOS, reads, writes, and deletes Keychain entries via Apple's `/usr/bin/security` CLI
+//!   (piping `add-generic-password` over stdin via `security -i` so secrets stay off `argv`
+//!   whenever within its 4 KB line buffer), so items receive `PartitionID = ["apple-tool:"]`
+//!   and share seamless silent access with `agy` (`go-keyring`) across rebuilt/ad-hoc-signed
+//!   TernaryCode builds; automatically migrates legacy `SecItemAdd` entries lacking `apple-tool:`.
 //! - Never deletes or overwrites the live `agy` credential unless the target exists and is valid.
 
 /// Live Antigravity CLI OS keyring service name (`agy` / `go-keyring`).
@@ -65,6 +66,9 @@ pub enum AgyVaultOutcome {
     },
     RepairNotNeeded {
         id: String,
+    },
+    LiveAclMigrated {
+        migrated: bool,
     },
     Failed(String),
 }
@@ -293,6 +297,47 @@ pub fn delete_saved_account(store: &dyn KeyringStore, slot_id: &str) -> Result<(
     store.delete(VAULT_SERVICE, slot_id)
 }
 
+/// Returns `true` when the live macOS `gemini / antigravity` Keychain item exists with a
+/// `PartitionID` ACL that lacks `apple-tool:` (e.g. written by legacy `SecItemAdd`), which
+/// would otherwise cause `/usr/bin/security` and `agy` to prompt for the keychain password.
+pub fn live_agy_needs_macos_acl_migration() -> bool {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("TERNARYCODE_DEV_KEYRING_DIR")
+        .filter(|v| !v.is_empty())
+        .is_some()
+    {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return macos_keychain::item_needs_apple_tool_migration(AGY_SERVICE, AGY_ACCOUNT);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Migrates a legacy macOS live `gemini / antigravity` Keychain entry lacking `apple-tool:` in
+/// a single serialized read/write pass before multiple `agy` child processes fan out.
+pub fn migrate_live_agy_acl(store: &dyn KeyringStore) -> Result<bool, String> {
+    if !live_agy_needs_macos_acl_migration() {
+        return Ok(false);
+    }
+    let Some(bytes) = store.read(AGY_SERVICE, AGY_ACCOUNT)? else {
+        return Ok(false);
+    };
+    if bytes.is_empty() {
+        return Ok(false);
+    }
+    // `PlatformKeyring::read` already rewrites the entry if it still lacks `apple-tool:`
+    // (e.g. user clicked `Allow` instead of `Always Allow`). Ensure it is rewritten if needed.
+    if live_agy_needs_macos_acl_migration() {
+        store.write(AGY_SERVICE, AGY_ACCOUNT, &bytes)?;
+    }
+    Ok(true)
+}
+
 /// Restores `(AGY_SERVICE, AGY_ACCOUNT)` from `VAULT_SERVICE / active_id` when the live `agy`
 /// entry is missing or corrupted while a valid saved snapshot exists for `active_id`.
 pub fn repair_live_from_vault_if_invalid(
@@ -319,6 +364,19 @@ pub fn repair_live_from_vault_if_invalid(
     Ok(true)
 }
 
+/// Repairs `(AGY_SERVICE, AGY_ACCOUNT)` from vault if invalid, or migrates a legacy macOS ACL
+/// lacking `apple-tool:` so subsequent `agy` runs succeed without Keychain password prompts.
+pub fn repair_live_or_migrate_acl(
+    store: &dyn KeyringStore,
+    active_id: &str,
+) -> Result<bool, String> {
+    let needed_migration = live_agy_needs_macos_acl_migration();
+    if repair_live_from_vault_if_invalid(store, active_id)? {
+        return Ok(true);
+    }
+    Ok(needed_migration && !live_agy_needs_macos_acl_migration())
+}
+
 // =============================================================================================
 // Native OS keyring implementations
 // =============================================================================================
@@ -342,6 +400,101 @@ impl KeyringStore for OsKeyringStore {
     fn clear_cli_fallback_tokens(&self) {
         clear_cli_fallback_tokens_at(&crate::paths::home_dir());
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+const SECURITY_INTERACTIVE_MAX_CMD_BYTES: usize = 4000;
+
+#[cfg(any(target_os = "macos", test))]
+fn hex_encode_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn hex_decode_bytes(s: &str) -> Option<Vec<u8>> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) || !bytes.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let pair_str = std::str::from_utf8(pair).ok()?;
+        out.push(u8::from_str_radix(pair_str, 16).ok()?);
+    }
+    Some(out)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn partition_desc_contains_apple_tool(desc: &str) -> bool {
+    if desc.contains("apple-tool:") {
+        return true;
+    }
+    hex_decode_bytes(desc.trim())
+        .and_then(|raw| String::from_utf8(raw).ok())
+        .is_some_and(|xml| xml.contains("apple-tool:"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn escape_security_interactive_arg(s: &str) -> Option<String> {
+    if s.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '"') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    Some(out)
+}
+
+/// Builds a single-line `/usr/bin/security -i` `add-generic-password` command when the payload
+/// fits within `security -i`'s 4 KB stdin line buffer, keeping secrets off `argv`.
+/// Prefers `-X "<hex>"` for arbitrary bytes, falling back to `-w "<escaped>"` for long
+/// printable ASCII payloads (e.g. `go-keyring-base64:...` up to ~3.9 KB). Returns `None` when
+/// the command would exceed the line buffer or arguments contain control newlines/NULs.
+#[cfg(any(target_os = "macos", test))]
+fn build_security_interactive_add_command(
+    service: &str,
+    account: &str,
+    secret: &[u8],
+) -> Option<String> {
+    let svc = escape_security_interactive_arg(service)?;
+    let acct = escape_security_interactive_arg(account)?;
+    let hex = hex_encode_lower(secret);
+    let hex_cmd = format!("add-generic-password -U -s \"{svc}\" -a \"{acct}\" -X \"{hex}\"\n");
+    if hex_cmd.len() <= SECURITY_INTERACTIVE_MAX_CMD_BYTES {
+        return Some(hex_cmd);
+    }
+    if !secret.is_empty() && secret.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
+        let raw = std::str::from_utf8(secret).ok()?;
+        let sec_esc = escape_security_interactive_arg(raw)?;
+        let raw_cmd =
+            format!("add-generic-password -U -s \"{svc}\" -a \"{acct}\" -w \"{sec_esc}\"\n");
+        if raw_cmd.len() <= SECURITY_INTERACTIVE_MAX_CMD_BYTES {
+            return Some(raw_cmd);
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_security_duplicate_or_owner_err(code: Option<i32>, stderr: &[u8]) -> bool {
+    if matches!(code, Some(45 | 100)) {
+        return true;
+    }
+    let msg = String::from_utf8_lossy(stderr);
+    msg.contains("-25299")
+        || msg.contains("-25244")
+        || msg.contains("already exists")
+        || msg.contains("Invalid attempt to change the owner")
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -388,39 +541,49 @@ fn parse_security_generic_password_stderr(stderr: &[u8]) -> Result<Vec<u8>, Stri
 
 #[cfg(target_os = "macos")]
 mod macos_keychain {
-    use std::ffi::{c_char, c_void};
-    use std::process::{Command, Stdio};
+    use std::ffi::c_void;
+    use std::io::Write;
+    use std::process::{Command, Output, Stdio};
     use std::ptr;
 
-    use super::{KeyringStore, parse_security_generic_password_stderr};
+    use super::{
+        KeyringStore, build_security_interactive_add_command, hex_encode_lower,
+        is_security_duplicate_or_owner_err, parse_security_generic_password_stderr,
+        partition_desc_contains_apple_tool,
+    };
 
     type CFTypeRef = *const c_void;
     type CFAllocatorRef = *const c_void;
     type CFStringRef = *const c_void;
-    type CFDataRef = *const c_void;
     type CFArrayRef = *const c_void;
     type CFDictionaryRef = *const c_void;
     type CFIndex = isize;
+    type CFTypeID = usize;
     type OSStatus = i32;
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const ERR_SEC_SUCCESS: OSStatus = 0;
-    const ERR_SEC_DUPLICATE_ITEM: OSStatus = -25299;
-    const ERR_SEC_USER_CANCELED: OSStatus = -128;
-    const ERR_SEC_AUTH_FAILED: OSStatus = -25293;
-    const ERR_SEC_INTERACTION_NOT_ALLOWED: OSStatus = -25308;
     const SECURITY_BIN: &str = "/usr/bin/security";
+
+    #[repr(C)]
+    struct CFRange {
+        location: CFIndex,
+        length: CFIndex,
+    }
 
     #[repr(C)]
     struct OpaqueCallback(u8);
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
-        static kCFTypeArrayCallBacks: OpaqueCallback;
+        static kCFBooleanTrue: CFTypeRef;
         static kCFTypeDictionaryKeyCallBacks: OpaqueCallback;
         static kCFTypeDictionaryValueCallBacks: OpaqueCallback;
 
         fn CFRelease(cf: CFTypeRef);
+        fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+        fn CFStringGetTypeID() -> CFTypeID;
+        fn CFArrayGetTypeID() -> CFTypeID;
         fn CFStringCreateWithBytes(
             alloc: CFAllocatorRef,
             bytes: *const u8,
@@ -428,13 +591,19 @@ mod macos_keychain {
             encoding: u32,
             is_external_representation: u8,
         ) -> CFStringRef;
-        fn CFDataCreate(alloc: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
-        fn CFArrayCreate(
-            alloc: CFAllocatorRef,
-            values: *const *const c_void,
-            num_values: CFIndex,
-            call_backs: *const c_void,
-        ) -> CFArrayRef;
+        fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
+        fn CFStringGetBytes(
+            the_string: CFStringRef,
+            range: CFRange,
+            encoding: u32,
+            loss_byte: u8,
+            is_external_representation: u8,
+            buffer: *mut u8,
+            max_buf_len: CFIndex,
+            used_buf_len: *mut CFIndex,
+        ) -> CFIndex;
+        fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
+        fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> *const c_void;
         fn CFDictionaryCreate(
             alloc: CFAllocatorRef,
             keys: *const *const c_void,
@@ -451,19 +620,20 @@ mod macos_keychain {
         static kSecClassGenericPassword: CFStringRef;
         static kSecAttrService: CFStringRef;
         static kSecAttrAccount: CFStringRef;
-        static kSecAttrAccess: CFStringRef;
-        static kSecValueData: CFStringRef;
+        static kSecReturnRef: CFStringRef;
+        static kSecUseAuthenticationUI: CFStringRef;
+        static kSecUseAuthenticationUIFail: CFStringRef;
 
-        fn SecTrustedApplicationCreateFromPath(
-            path: *const c_char,
-            app: *mut CFTypeRef,
+        fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecKeychainItemCopyAccess(item_ref: CFTypeRef, access: *mut CFTypeRef) -> OSStatus;
+        fn SecAccessCopyACLList(access_ref: CFTypeRef, acl_list: *mut CFArrayRef) -> OSStatus;
+        fn SecACLCopyAuthorizations(acl: CFTypeRef) -> CFArrayRef;
+        fn SecACLCopyContents(
+            acl: CFTypeRef,
+            application_list: *mut CFArrayRef,
+            description: *mut CFStringRef,
+            prompt_selector: *mut u16,
         ) -> OSStatus;
-        fn SecAccessCreate(
-            descriptor: CFStringRef,
-            trustedlist: CFArrayRef,
-            access_ref: *mut CFTypeRef,
-        ) -> OSStatus;
-        fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
     }
 
     struct CfOwned(CFTypeRef);
@@ -492,12 +662,56 @@ mod macos_keychain {
         Ok(CfOwned(ptr))
     }
 
-    fn cf_data(bytes: &[u8]) -> Result<CfOwned, String> {
-        let ptr = unsafe { CFDataCreate(ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex) };
-        if ptr.is_null() {
-            return Err("Failed to allocate CoreFoundation data.".into());
+    fn read_cf_string(ptr: CFStringRef) -> Option<String> {
+        if ptr.is_null() || unsafe { CFGetTypeID(ptr) != CFStringGetTypeID() } {
+            return None;
         }
-        Ok(CfOwned(ptr))
+        let len = unsafe { CFStringGetLength(ptr) };
+        if len <= 0 {
+            return Some(String::new());
+        }
+        let range = CFRange {
+            location: 0,
+            length: len,
+        };
+        let mut needed: CFIndex = 0;
+        unsafe {
+            CFStringGetBytes(
+                ptr,
+                range,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+                0,
+                ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+        }
+        if needed <= 0 {
+            return Some(String::new());
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let mut used: CFIndex = 0;
+        let copied = unsafe {
+            CFStringGetBytes(
+                ptr,
+                CFRange {
+                    location: 0,
+                    length: len,
+                },
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+                0,
+                buf.as_mut_ptr(),
+                buf.len() as CFIndex,
+                &mut used,
+            )
+        };
+        if copied != len || used < 0 {
+            return None;
+        }
+        buf.truncate(used as usize);
+        String::from_utf8(buf).ok()
     }
 
     fn cf_dict(pairs: &[(CFTypeRef, CFTypeRef)]) -> Result<CfOwned, String> {
@@ -517,18 +731,6 @@ mod macos_keychain {
             return Err("Failed to allocate CoreFoundation dictionary.".into());
         }
         Ok(CfOwned(dict))
-    }
-
-    fn format_status(op: &str, status: OSStatus) -> String {
-        match status {
-            ERR_SEC_USER_CANCELED | ERR_SEC_AUTH_FAILED => {
-                "macOS Keychain access was denied. Click 'Always Allow' when prompted so TernaryCode can switch Antigravity accounts.".into()
-            }
-            ERR_SEC_INTERACTION_NOT_ALLOWED => {
-                "macOS Keychain is locked. Unlock your login keychain and try again.".into()
-            }
-            code => format!("macOS Keychain {op} failed (OSStatus {code})."),
-        }
     }
 
     fn is_security_not_found(code: Option<i32>, stderr: &[u8]) -> bool {
@@ -562,69 +764,128 @@ mod macos_keychain {
         }
     }
 
-    /// Builds a `SecAccessRef` trusting both the current TernaryCode binary and Apple's
-    /// `/usr/bin/security` CLI (used by `agy` / `go-keyring` and by TernaryCode across
-    /// ad-hoc rebuilds whose own CDHash changes).
-    fn build_shared_access(descriptor: &str) -> Result<CfOwned, String> {
-        let desc = cf_string(descriptor)?;
-        let mut trusted: Vec<CfOwned> = Vec::with_capacity(2);
-
-        let mut app_self: CFTypeRef = ptr::null();
-        let self_st = unsafe { SecTrustedApplicationCreateFromPath(ptr::null(), &mut app_self) };
-        if self_st == ERR_SEC_SUCCESS && !app_self.is_null() {
-            trusted.push(CfOwned(app_self));
-        }
-
-        let mut app_sec: CFTypeRef = ptr::null();
-        let sec_st = unsafe {
-            SecTrustedApplicationCreateFromPath(c"/usr/bin/security".as_ptr(), &mut app_sec)
+    /// Inspects the existing Keychain item's `ACLAuthorizationPartitionID` without decrypting
+    /// secret bytes and with `kSecUseAuthenticationUIFail` (never triggering a UI prompt).
+    /// Returns `true` when an existing item has a `PartitionID` ACL that omits `apple-tool:`.
+    pub(super) fn item_needs_apple_tool_migration(service: &str, account: &str) -> bool {
+        let Ok(svc) = cf_string(service) else {
+            return false;
         };
-        if sec_st != ERR_SEC_SUCCESS || app_sec.is_null() {
-            return Err(format_status("trust /usr/bin/security", sec_st));
-        }
-        trusted.push(CfOwned(app_sec));
-
-        let ptrs: Vec<CFTypeRef> = trusted.iter().map(|t| t.0).collect();
-        let array_ptr = unsafe {
-            CFArrayCreate(
-                ptr::null(),
-                ptrs.as_ptr(),
-                ptrs.len() as CFIndex,
-                &raw const kCFTypeArrayCallBacks as *const c_void,
-            )
+        let Ok(acct) = cf_string(account) else {
+            return false;
         };
-        if array_ptr.is_null() {
-            return Err("Failed to allocate CoreFoundation trusted app array.".into());
-        }
-        let array = CfOwned(array_ptr);
-
-        let mut access: CFTypeRef = ptr::null();
-        let acc_st = unsafe { SecAccessCreate(desc.0, array.0, &mut access) };
-        if acc_st != ERR_SEC_SUCCESS || access.is_null() {
-            return Err(format_status("create access", acc_st));
-        }
-        Ok(CfOwned(access))
-    }
-
-    fn add_with_shared_access(
-        service: &str,
-        account: &str,
-        secret: &[u8],
-    ) -> Result<OSStatus, String> {
-        let svc = cf_string(service)?;
-        let acct = cf_string(account)?;
-        let data = cf_data(secret)?;
-        let access = build_shared_access(service)?;
-        let add_attrs = unsafe {
+        let Ok(query) = (unsafe {
             cf_dict(&[
                 (kSecClass, kSecClassGenericPassword),
                 (kSecAttrService, svc.0),
                 (kSecAttrAccount, acct.0),
-                (kSecValueData, data.0),
-                (kSecAttrAccess, access.0),
-            ])?
+                (kSecUseAuthenticationUI, kSecUseAuthenticationUIFail),
+                (kSecReturnRef, kCFBooleanTrue),
+            ])
+        }) else {
+            return false;
         };
-        Ok(unsafe { SecItemAdd(add_attrs.0, ptr::null_mut()) })
+
+        let mut item_raw: CFTypeRef = ptr::null();
+        let st = unsafe { SecItemCopyMatching(query.0, &mut item_raw) };
+        if st != ERR_SEC_SUCCESS || item_raw.is_null() {
+            return false;
+        }
+        let item = CfOwned(item_raw);
+
+        let mut access_raw: CFTypeRef = ptr::null();
+        let acc_st = unsafe { SecKeychainItemCopyAccess(item.0, &mut access_raw) };
+        if acc_st != ERR_SEC_SUCCESS || access_raw.is_null() {
+            return false;
+        }
+        let access = CfOwned(access_raw);
+
+        let mut acls_raw: CFArrayRef = ptr::null();
+        let acls_st = unsafe { SecAccessCopyACLList(access.0, &mut acls_raw) };
+        if acls_st != ERR_SEC_SUCCESS || acls_raw.is_null() {
+            return false;
+        }
+        let acls = CfOwned(acls_raw);
+        if unsafe { CFGetTypeID(acls.0) != CFArrayGetTypeID() } {
+            return false;
+        }
+
+        let mut saw_partition_acl = false;
+        let mut has_apple_tool = false;
+        let count = unsafe { CFArrayGetCount(acls.0) };
+        for i in 0..count {
+            let acl = unsafe { CFArrayGetValueAtIndex(acls.0, i) };
+            if acl.is_null() {
+                continue;
+            }
+            let auths_raw = unsafe { SecACLCopyAuthorizations(acl) };
+            if auths_raw.is_null() {
+                continue;
+            }
+            let auths = CfOwned(auths_raw);
+            if unsafe { CFGetTypeID(auths.0) != CFArrayGetTypeID() } {
+                continue;
+            }
+            let mut is_partition_acl = false;
+            let auth_count = unsafe { CFArrayGetCount(auths.0) };
+            for j in 0..auth_count {
+                let tag = unsafe { CFArrayGetValueAtIndex(auths.0, j) };
+                if let Some(s) = read_cf_string(tag)
+                    && s.contains("PartitionID")
+                {
+                    is_partition_acl = true;
+                    break;
+                }
+            }
+            if !is_partition_acl {
+                continue;
+            }
+            saw_partition_acl = true;
+            let mut apps_raw: CFArrayRef = ptr::null();
+            let mut desc_raw: CFStringRef = ptr::null();
+            let mut sel: u16 = 0;
+            let cst = unsafe { SecACLCopyContents(acl, &mut apps_raw, &mut desc_raw, &mut sel) };
+            let _apps = CfOwned(apps_raw);
+            let desc = CfOwned(desc_raw);
+            if cst == ERR_SEC_SUCCESS
+                && let Some(desc_str) = read_cf_string(desc.0)
+                && partition_desc_contains_apple_tool(&desc_str)
+            {
+                has_apple_tool = true;
+                break;
+            }
+        }
+        saw_partition_acl && !has_apple_tool
+    }
+
+    fn run_security_add(service: &str, account: &str, secret: &[u8]) -> Result<Output, String> {
+        if let Some(cmd) = build_security_interactive_add_command(service, account, secret) {
+            let mut child = Command::new(SECURITY_BIN)
+                .arg("-i")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("Failed to run `{SECURITY_BIN}`: {e}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(cmd.as_bytes())
+                    .map_err(|e| format!("Failed to write Keychain command to `{SECURITY_BIN}`: {e}"))?;
+            }
+            return child
+                .wait_with_output()
+                .map_err(|e| format!("Failed waiting for `{SECURITY_BIN}`: {e}"));
+        }
+
+        // Only reached for oversized secrets (> ~3.9 KB) exceeding `security -i`'s 4 KB stdin buffer.
+        let hex = hex_encode_lower(secret);
+        Command::new(SECURITY_BIN)
+            .args(["add-generic-password", "-U", "-s", service, "-a", account, "-X", &hex])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("Failed to run `{SECURITY_BIN}`: {e}"))
     }
 
     impl KeyringStore for super::PlatformKeyring {
@@ -635,7 +896,14 @@ mod macos_keychain {
                 .output()
                 .map_err(|e| format!("Failed to run `{SECURITY_BIN}`: {e}"))?;
             if out.status.success() {
-                return parse_security_generic_password_stderr(&out.stderr).map(Some);
+                let bytes = parse_security_generic_password_stderr(&out.stderr)?;
+                // If this entry was created by legacy `SecItemAdd` without `apple-tool:` and the
+                // user only clicked `Allow` (not `Always Allow`), rewrite it via `/usr/bin/security`
+                // now so it receives `PartitionID = ["apple-tool:"]` and stops prompting.
+                if item_needs_apple_tool_migration(service, account) {
+                    let _ = self.write(service, account, &bytes);
+                }
+                return Ok(Some(bytes));
             }
             if is_security_not_found(out.status.code(), &out.stderr) {
                 return Ok(None);
@@ -648,19 +916,26 @@ mod macos_keychain {
         }
 
         fn write(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), String> {
-            // Delete via `/usr/bin/security` first so stale ACLs (missing `/usr/bin/security`
-            // from older `SecItemAdd` calls, or missing current `TernaryCode`) are replaced cleanly
-            // without `errSecInvalidOwnerEdit` (-25244) and without passing secrets on argv.
-            self.delete(service, account)?;
-            let mut add_status = add_with_shared_access(service, account, secret)?;
-            if add_status == ERR_SEC_DUPLICATE_ITEM {
+            // Legacy `SecItemAdd` entries lacking `apple-tool:` cause `/usr/bin/security -U` to
+            // fail with `errSecDuplicateItem` (45) or `errSecInvalidOwnerEdit` (100); remove first.
+            if item_needs_apple_tool_migration(service, account) {
                 self.delete(service, account)?;
-                add_status = add_with_shared_access(service, account, secret)?;
             }
-            if add_status == ERR_SEC_SUCCESS {
+            let mut out = run_security_add(service, account, secret)?;
+            if !out.status.success()
+                && is_security_duplicate_or_owner_err(out.status.code(), &out.stderr)
+            {
+                self.delete(service, account)?;
+                out = run_security_add(service, account, secret)?;
+            }
+            if out.status.success() {
                 Ok(())
             } else {
-                Err(format_status("save", add_status))
+                Err(format_security_cli_status(
+                    "save",
+                    out.status.code(),
+                    &out.stderr,
+                ))
             }
         }
 
@@ -1220,5 +1495,89 @@ mod tests {
             store.read(AGY_SERVICE, AGY_ACCOUNT).unwrap().as_deref(),
             Some(agy5_valid.as_slice())
         );
+    }
+
+    #[test]
+    fn security_interactive_add_command_encodes_safely_and_respects_line_limit() {
+        let cmd = build_security_interactive_add_command(
+            "com.ternarycode.agy-accounts",
+            "agy\"1 \\test",
+            b"go-keyring-base64:abc",
+        )
+        .unwrap();
+        assert_eq!(
+            cmd,
+            "add-generic-password -U -s \"com.ternarycode.agy-accounts\" -a \"agy\\\"1 \\\\test\" -X \"676f2d6b657972696e672d6261736536343a616263\"\n"
+        );
+
+        // Secrets around 2.5 KB exceed hex line limit so `-w` ASCII mode keeps them off argv.
+        let med = format!("go-keyring-base64:{}", "A".repeat(2500));
+        let med_cmd =
+            build_security_interactive_add_command("gemini", "antigravity", med.as_bytes()).unwrap();
+        assert!(med_cmd.len() <= SECURITY_INTERACTIVE_MAX_CMD_BYTES);
+        assert!(med_cmd.contains(" -w \"go-keyring-base64:"));
+
+        // Control characters in long secrets or oversized secrets >4 KB fall back cleanly to None.
+        let bin_long = vec![0x0au8; 2500];
+        assert_eq!(
+            build_security_interactive_add_command("gemini", "antigravity", &bin_long),
+            None
+        );
+        let huge = vec![b'A'; 4500];
+        assert_eq!(
+            build_security_interactive_add_command("gemini", "antigravity", &huge),
+            None
+        );
+        assert_eq!(
+            build_security_interactive_add_command("bad\nsvc", "acct", b"x"),
+            None
+        );
+    }
+
+    #[test]
+    fn partition_desc_detects_apple_tool_in_hex_plist_and_raw_text() {
+        let plist = b"<?xml version=\"1.0\"?><plist><dict><key>Partitions</key><array><string>apple-tool:</string></array></dict></plist>";
+        let hex = hex_encode_lower(plist);
+        assert!(partition_desc_contains_apple_tool(&hex));
+        assert!(partition_desc_contains_apple_tool("apple-tool:"));
+
+        let cdhash_only = b"<?xml version=\"1.0\"?><plist><dict><key>Partitions</key><array><string>cdhash:710f09b6</string></array></dict></plist>";
+        assert!(!partition_desc_contains_apple_tool(&hex_encode_lower(cdhash_only)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "touches real macOS login keychain"]
+    fn macos_keychain_roundtrip_smoke_shares_apple_tool_partition() {
+        let store = OsKeyringStore;
+        let svc = "dev.ternarycode.unit-smoke";
+        let cases: &[(&str, Vec<u8>)] = &[
+            ("small", b"go-keyring-base64:eyJ0ZXN0IjoxfQ==".to_vec()),
+            ("med_ascii", format!("go-keyring-base64:{}", "A".repeat(2500)).into_bytes()),
+            ("large_5k", format!("go-keyring-base64:{}", "B".repeat(5000)).into_bytes()),
+            ("binary_nl", b"{\"a\":1}\n\x00\xff".to_vec()),
+        ];
+        for (acct, payload) in cases {
+            store.delete(svc, acct).unwrap();
+            store.write(svc, acct, payload).unwrap();
+            assert!(
+                !macos_keychain::item_needs_apple_tool_migration(svc, acct),
+                "written entry for {acct} must include apple-tool: partition"
+            );
+            assert_eq!(store.read(svc, acct).unwrap().as_deref(), Some(payload.as_slice()));
+
+            // Simulate `agy` (`go-keyring`) updating via `/usr/bin/security add-generic-password -U`.
+            let up = std::process::Command::new("/usr/bin/security")
+                .args(["add-generic-password", "-U", "-s", svc, "-a", acct, "-w", "updated-by-agy"])
+                .status()
+                .unwrap();
+            assert!(up.success(), "security -U update failed for {acct}: {up}");
+            assert_eq!(
+                store.read(svc, acct).unwrap().as_deref(),
+                Some(b"updated-by-agy".as_slice())
+            );
+            store.delete(svc, acct).unwrap();
+            assert_eq!(store.read(svc, acct).unwrap(), None);
+        }
     }
 }

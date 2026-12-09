@@ -497,7 +497,12 @@ impl App {
                             .inner;
                         #[cfg(debug_assertions)]
                         crate::devtest::record(format!("agy-switch:{}", prof.id), b.rect);
-                        if b.on_hover_text(tf("Switch live Antigravity OS keyring login to {}", &[&prof.id])).clicked() {
+                        let tip = if agy_busy {
+                            t("Keyring operation in progress…").to_string()
+                        } else {
+                            tf("Switch live Antigravity OS keyring login to {}", &[&prof.id])
+                        };
+                        if b.on_hover_text(tip).clicked() {
                             row_action = Some((prof.id.clone(), RowAction::AgySwitch));
                         }
                         right = br.left() - 10.0;
@@ -520,7 +525,11 @@ impl App {
                             .inner;
                         #[cfg(debug_assertions)]
                         crate::devtest::record(format!("profile-signin:{}", prof.id), b.rect);
-                        let tip = if is_agy && agy_count > 1 {
+                        let tip = if is_agy && agy_busy {
+                            t("Keyring operation in progress…").to_string()
+                        } else if is_signing_in_agy {
+                            t("Complete sign-in in your browser window (click to retry)").to_string()
+                        } else if is_agy && agy_count > 1 {
                             tf("Back up active Antigravity account to vault and sign in to {}", &[&prof.id])
                         } else {
                             tf("Sign in to {}", &[&prof.id])

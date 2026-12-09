@@ -367,44 +367,105 @@ impl App {
             &mut triggers,
         );
 
-        // 5. Floating "Jump to bottom" circular pill when user scrolled up in a long conversation
-        let show_jump = self
+        // 5. Floating "Jump to bottom" control when user scrolled up (compact circle when idle,
+        //    informative "Streaming…" capsule while a turn is actively running).
+        let jump_state = self
             .chats
             .get(&pane_id)
-            .is_some_and(|c| c.scrolled_up && !c.items.is_empty())
-            && active_ac.is_none();
-        if show_jump {
+            .filter(|c| c.scrolled_up && !c.items.is_empty())
+            .map(|c| c.turn_state.is_busy());
+        if let Some(is_streaming) = jump_state
+            && active_ac.is_none()
+        {
             let jump_c = pos2(composer_rect.center().x, bottom_dock_top - 22.0);
-            let jump_r = Rect::from_center_size(jump_c, vec2(30.0, 30.0));
-            let jr = ui.interact(jump_r, Id::new(("chat-jump-bottom", pane_id)), Sense::click());
-            #[cfg(debug_assertions)]
-            crate::devtest::record("chat-jump-bottom", jump_r);
-            if jr.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            ui.painter().circle_filled(
-                pos2(jump_c.x, jump_c.y + 1.5),
-                15.0,
-                Color32::from_black_alpha(if dark { 70 } else { 18 }),
-            );
-            ui.painter().circle_filled(
-                jump_c,
-                14.5,
-                if jr.hovered() { p.subtle } else { dock_surface_fill(&p) },
-            );
-            ui.painter().circle_stroke(jump_c, 14.5, Stroke::new(1.0, p.border_strong));
-            ui.painter().text(
-                jump_c,
-                Align2::CENTER_CENTER,
-                icons::ARROW_DOWN,
-                style::icon_font(13.0),
-                if jr.hovered() { p.text } else { p.text_muted },
-            );
-            if jr.on_hover_text(t("Jump to latest")).clicked()
-                && let Some(c) = self.chats.get_mut(&pane_id)
-            {
-                c.scroll_to_bottom = true;
-                c.scrolled_up = false;
+            if is_streaming {
+                let lbl = t("Streaming…");
+                let g = ui
+                    .painter()
+                    .layout_no_wrap(lbl.to_string(), style::medium(style::SMALL), p.text);
+                let pill_w = (10.0 + 13.0 + 6.0 + g.size().x + 8.0 + 6.0 + 10.0)
+                    .min((composer_rect.width() - 24.0).max(32.0));
+                let jump_r = Rect::from_center_size(jump_c, vec2(pill_w, 30.0));
+                let jr = ui.interact(jump_r, Id::new(("chat-jump-bottom", pane_id)), Sense::click());
+                #[cfg(debug_assertions)]
+                crate::devtest::record("chat-jump-bottom", jump_r);
+                if jr.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let radius = CornerRadius::same(15);
+                ui.painter().rect_filled(
+                    jump_r.translate(vec2(0.0, 2.0)),
+                    radius,
+                    Color32::from_black_alpha(if dark { 76 } else { 20 }),
+                );
+                ui.painter().rect_filled(
+                    jump_r,
+                    radius,
+                    if jr.hovered() { p.subtle } else { dock_surface_fill(&p) },
+                );
+                ui.painter().rect_stroke(
+                    jump_r,
+                    radius,
+                    Stroke::new(1.25, p.accent),
+                    StrokeKind::Inside,
+                );
+                let cy = jump_r.center().y;
+                ui.painter().text(
+                    pos2(jump_r.left() + 16.5, cy),
+                    Align2::CENTER_CENTER,
+                    icons::ARROW_DOWN,
+                    style::icon_font(12.5),
+                    p.text,
+                );
+                let gw = g.size().x;
+                let gx = jump_r.left() + 10.0 + 13.0 + 6.0;
+                if gx + gw <= jump_r.right() - 16.0 {
+                    ui.painter().galley(pos2(gx, cy - g.size().y * 0.5), g, p.text);
+                }
+                let pulse = 0.55 + 0.45 * ((ui.input(|i| i.time) * 4.2).sin() as f32 * 0.5 + 0.5);
+                ui.painter().circle_filled(
+                    pos2(jump_r.right() - 13.0, cy),
+                    2.8,
+                    style::soft(p.accent_text, pulse),
+                );
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+                if jr.on_hover_text(t("Jump to latest (streaming…)")).clicked()
+                    && let Some(c) = self.chats.get_mut(&pane_id)
+                {
+                    c.jump_to_bottom();
+                }
+            } else {
+                let jump_r = Rect::from_center_size(jump_c, vec2(32.0, 32.0));
+                let jr = ui.interact(jump_r, Id::new(("chat-jump-bottom", pane_id)), Sense::click());
+                #[cfg(debug_assertions)]
+                crate::devtest::record("chat-jump-bottom", jump_r);
+                if jr.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                ui.painter().circle_filled(
+                    pos2(jump_c.x, jump_c.y + 1.5),
+                    16.0,
+                    Color32::from_black_alpha(if dark { 76 } else { 20 }),
+                );
+                ui.painter().circle_filled(
+                    jump_c,
+                    15.5,
+                    if jr.hovered() { p.subtle } else { dock_surface_fill(&p) },
+                );
+                let stroke_col = if jr.hovered() { p.text_muted } else { p.border_strong };
+                ui.painter().circle_stroke(jump_c, 15.5, Stroke::new(1.0, stroke_col));
+                ui.painter().text(
+                    jump_c,
+                    Align2::CENTER_CENTER,
+                    icons::ARROW_DOWN,
+                    style::icon_font(13.5),
+                    if jr.hovered() { p.text } else { p.text_muted },
+                );
+                if jr.on_hover_text(t("Jump to latest")).clicked()
+                    && let Some(c) = self.chats.get_mut(&pane_id)
+                {
+                    c.jump_to_bottom();
+                }
             }
         }
 
@@ -720,16 +781,44 @@ impl App {
             }
         }
 
+        let (has_profile_support, has_multi_profiles, fallback_prof_id) = self
+            .chats
+            .get(&pane_id)
+            .map(|c| {
+                let agent = c.agent;
+                let supported = crate::profiles::supports_profile(agent);
+                let profs = self.effective_profiles();
+                let multi = supported && profs.iter().filter(|pr| pr.agent == agent && pr.enabled).count() > 1;
+                let prof_id = self
+                    .panes
+                    .get(&pane_id)
+                    .and_then(|pn| self.resolved_pane_profile_id(pn, agent, &profs))
+                    .or_else(|| {
+                        profs
+                            .iter()
+                            .find(|pr| pr.agent == agent && pr.enabled)
+                            .map(|pr| pr.id.clone())
+                    });
+                (supported, multi, prof_id)
+            })
+            .unwrap_or((false, false, None));
+
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return;
         };
-        let stick = chat.scroll_to_bottom;
+        let user_scrolling_up = ui.rect_contains_pointer(feed_rect)
+            && ui.input(|i| i.smooth_scroll_delta.y > 0.5);
+        if user_scrolling_up {
+            chat.scrolled_up = true;
+            chat.scroll_to_bottom = false;
+            chat.scroll_snap_frames = 0;
+        }
+        let stick = chat.scroll_to_bottom && !chat.scrolled_up;
         chat.scroll_to_bottom = false;
-        let mut refresh_usage_id: Option<u64> = None;
-        let mut clicked_link: Option<String> = None;
-        let mut clicked_retry = false;
-        let mut open_att_path: Option<(std::path::PathBuf, bool)> = None;
-        let mut quota_action: Option<QuotaCardAction> = None;
+        if stick {
+            chat.scroll_snap_frames = chat.scroll_snap_frames.max(2);
+        }
+        let mut feed_actions = FeedActions::default();
 
         ui.scope_builder(UiBuilder::new().max_rect(feed_rect), |ui| {
             ui.set_clip_rect(feed_rect.intersect(ui.clip_rect()));
@@ -737,6 +826,7 @@ impl App {
             let scroll = ScrollArea::vertical()
                 .id_salt(("chat-feed-scroll", pane_id))
                 .auto_shrink([false, false])
+                .animated(!stick)
                 .stick_to_bottom(!chat.scrolled_up);
             let scroll_out = scroll.show_viewport(ui, |ui, vp| {
                 ui.add_space(24.0);
@@ -755,33 +845,60 @@ impl App {
                             vp.min.y,
                             vp.max.y,
                             stick,
+                            has_profile_support,
+                            has_multi_profiles,
                             &p,
                             &feed_thumbs,
-                            &mut refresh_usage_id,
-                            &mut clicked_link,
-                            &mut clicked_retry,
-                            &mut open_att_path,
-                            &mut quota_action,
+                            &mut feed_actions,
                         );
                     });
                 });
                 ui.add_space(28.0);
                 if stick {
                     let (bot, _) = ui.allocate_exact_size(vec2(1.0, 1.0), Sense::hover());
-                    ui.scroll_to_rect(bot, Some(Align::BOTTOM));
+                    ui.scroll_to_rect_animation(
+                        bot,
+                        Some(Align::BOTTOM),
+                        egui::style::ScrollAnimation::none(),
+                    );
                 }
             });
             let max_scroll = (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
-            chat.scrolled_up = !stick && max_scroll - scroll_out.state.offset.y > 72.0;
+            let dist_from_bottom = (max_scroll - scroll_out.state.offset.y).max(0.0);
+            let pointer_dragging =
+                ui.input(|i| i.pointer.primary_down()) && ui.rect_contains_pointer(feed_rect);
+
+            if max_scroll <= 0.0 {
+                chat.scrolled_up = false;
+                chat.scroll_snap_frames = 0;
+            } else if user_scrolling_up {
+                chat.scrolled_up = true;
+                chat.scroll_snap_frames = 0;
+            } else if stick {
+                chat.scrolled_up = false;
+            } else if chat.scroll_snap_frames > 0 && !pointer_dragging {
+                chat.scroll_snap_frames -= 1;
+                chat.scrolled_up = false;
+                if dist_from_bottom > 4.0 {
+                    chat.scroll_to_bottom = true;
+                } else {
+                    chat.scroll_snap_frames = 0;
+                }
+            } else {
+                chat.scrolled_up = dist_from_bottom > 16.0;
+                if !chat.scrolled_up && !pointer_dragging && dist_from_bottom > 0.5 {
+                    chat.scroll_to_bottom = true;
+                }
+            }
         });
 
-        if let Some(item_id) = refresh_usage_id {
+        if let Some(item_id) = feed_actions.refresh_usage {
             self.actions.push(Action::ChatRefreshUsage { pane: pane_id, item_id });
         }
-        if clicked_retry {
+        if feed_actions.clicked_retry {
             self.actions.push(Action::ChatRetry(pane_id));
         }
-        if let Some(qa) = quota_action {
+        if let Some(qa) = feed_actions.quota_action {
             match qa {
                 QuotaCardAction::SwitchModel => {
                     if let Some(c) = self.chats.get_mut(&pane_id) {
@@ -800,7 +917,26 @@ impl App {
                 }
             }
         }
-        if let Some((ap, is_img)) = open_att_path {
+        if let Some(sa) = feed_actions.system_note_action {
+            match sa {
+                SystemNoteAction::SignIn => {
+                    if let Some(id) = fallback_prof_id {
+                        self.actions.push(Action::LoginProfile(id));
+                    } else {
+                        self.monitor_popover = true;
+                    }
+                }
+                SystemNoteAction::SwitchAccount => {
+                    self.monitor_popover = true;
+                }
+            }
+        }
+        if let Some((reuse_text, reuse_atts)) = feed_actions.reuse_prompt
+            && let Some(c) = self.chats.get_mut(&pane_id)
+        {
+            load_prompt_into_composer(c, reuse_text, reuse_atts);
+        }
+        if let Some((ap, is_img)) = feed_actions.open_att {
             if is_img || is_image_attachment_path(&ap) {
                 self.chat_image_preview = Some(ap);
                 ui.ctx().memory_mut(|m| {
@@ -812,7 +948,7 @@ impl App {
                 self.open_file_in_active(ap, None);
             }
         }
-        if let Some(url) = clicked_link {
+        if let Some(url) = feed_actions.clicked_link {
             let cwd = self
                 .panes
                 .get(&pane_id)
@@ -1125,8 +1261,6 @@ impl App {
                     let vis = ui.visuals_mut();
                     vis.extreme_bg_color = Color32::TRANSPARENT;
                     vis.override_text_color = Some(p.text);
-                    vis.selection.bg_fill = p.accent_tint;
-                    vis.selection.stroke = Stroke::NONE;
                     vis.text_cursor.stroke = Stroke::new(1.8, p.text);
                 }
 
@@ -1298,14 +1432,24 @@ impl App {
             self.actions.push(Action::ChatQueuePrompt { pane: pane_id, text: txt });
         }
 
-        // Composer bottom control strip
-        let active_prof_tag = self.panes.get(&pane_id).and_then(|pn| {
-            let agent = self.chats.get(&pane_id).map(|c| c.agent)?;
-            let profs = self.effective_profiles();
-            let pid = self.resolved_pane_profile_id(pn, agent, &profs)?;
-            let first = profs.iter().find(|pr| pr.agent == agent && pr.enabled)?;
-            (first.id != pid).then_some(pid)
-        });
+        // Composer bottom control strip: resolve pane account tag + informative hover tooltip
+        let (active_prof_tag, prof_tip_info) = self
+            .panes
+            .get(&pane_id)
+            .and_then(|pn| {
+                let agent = self.chats.get(&pane_id).map(|c| c.agent)?;
+                let profs = self.effective_profiles();
+                let pid = self.resolved_pane_profile_id(pn, agent, &profs)?;
+                let first = profs.iter().find(|pr| pr.agent == agent && pr.enabled)?;
+                let tag = (first.id != pid).then(|| pid.clone());
+                let prof = profs.iter().find(|pr| pr.id == pid)?;
+                let rt = self.profiles_rt.get(&pid);
+                let ident = rt.and_then(|r| self.profile_display_identity(prof, r));
+                let plan = rt.and_then(|r| self.profile_display_plan(prof, r));
+                let detail = rt.and_then(|r| self.profile_status_detail(r, std::time::Instant::now()));
+                Some((tag, Some((pid, ident, plan, detail))))
+            })
+            .unwrap_or((None, None));
 
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return active_ac;
@@ -1322,6 +1466,16 @@ impl App {
 
         let model_lbl = chat.current_model_label();
         let compact_model_lbl = model_lbl.strip_prefix("OpenCode/").unwrap_or(&model_lbl);
+        let model_tip = match &prof_tip_info {
+            Some((pid, ident, plan, detail)) => format_model_trigger_tooltip(
+                compact_model_lbl,
+                Some(pid.as_str()),
+                ident.as_deref(),
+                plan.as_deref(),
+                detail.as_deref(),
+            ),
+            None => compact_model_lbl.to_string(),
+        };
         let has_effort_btn = chat.capabilities.supports_effort && !chat.efforts.is_empty();
         let has_mode_btn = chat.capabilities.supports_modes && !chat.modes.is_empty();
         let can_send = !chat.composer_text.trim().is_empty() || !chat.attachments.is_empty();
@@ -1398,7 +1552,7 @@ impl App {
                     triggers.agent_model = am_resp.rect;
                     #[cfg(debug_assertions)]
                     crate::devtest::record("chat-trigger-model", am_resp.rect);
-                    if am_resp.on_hover_text(compact_model_lbl).clicked() {
+                    if am_resp.on_hover_text(&model_tip).clicked() {
                         click_model = true;
                     }
 
@@ -1556,7 +1710,7 @@ impl App {
                     triggers.agent_model = am_resp.rect;
                     #[cfg(debug_assertions)]
                     crate::devtest::record("chat-trigger-model", am_resp.rect);
-                    if am_resp.clicked() {
+                    if am_resp.on_hover_text(&model_tip).clicked() {
                         click_model = true;
                     }
 
@@ -2300,19 +2454,7 @@ impl App {
             && let Some(c) = self.chats.get_mut(&pane_id)
             && let Some(qp) = c.queued_prompts.remove(ix)
         {
-            // Preserve any existing draft in the composer by moving it to the back of the queue.
-            let prev_text = c.composer_text.trim().to_string();
-            let prev_atts = std::mem::take(&mut c.attachments);
-            if !prev_text.is_empty() || !prev_atts.is_empty() {
-                c.queued_prompts.push_back(crate::chat::QueuedPrompt {
-                    text: prev_text,
-                    attachments: prev_atts,
-                });
-            }
-            c.composer_text = qp.text;
-            c.attachments = qp.attachments;
-            c.focus_composer = true;
-            c.cursor_to_end = true;
+            load_prompt_into_composer(c, qp.text, qp.attachments);
         } else if let Some(ix) = send_now_idx {
             let qp = self.chats.get_mut(&pane_id).and_then(|c| c.queued_prompts.remove(ix));
             if let Some(qp) = qp {
@@ -4679,6 +4821,109 @@ enum QuotaCardAction {
     Retry,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SystemNoteAction {
+    SignIn,
+    SwitchAccount,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ErrorNoteActions {
+    sign_in: bool,
+    switch_account: bool,
+    retry: bool,
+}
+
+/// Classifies non-quota `SystemNote` errors into non-redundant recovery actions.
+fn classify_error_note_actions(
+    text: &str,
+    has_profile_support: bool,
+    has_multi_profiles: bool,
+    can_retry_base: bool,
+) -> ErrorNoteActions {
+    let lower = text.to_ascii_lowercase();
+    let is_auth_err = [
+        "authentication required",
+        "not signed in",
+        "please sign in",
+        "not logged in",
+        "login required",
+        "re-authenticate",
+        "reauthenticate",
+        "unauthorized",
+        "401",
+        "invalid api key",
+        "missing api key",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    if is_auth_err {
+        return ErrorNoteActions {
+            sign_in: has_profile_support,
+            switch_account: has_multi_profiles,
+            retry: can_retry_base,
+        };
+    }
+    let is_rate_err = [
+        "rate limit",
+        "rate-limit",
+        "usage limit",
+        "quota",
+        "too many requests",
+        "429",
+        "overloaded",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    if is_rate_err {
+        return ErrorNoteActions {
+            sign_in: false,
+            switch_account: has_multi_profiles,
+            retry: can_retry_base,
+        };
+    }
+    ErrorNoteActions {
+        sign_in: false,
+        switch_account: false,
+        retry: can_retry_base,
+    }
+}
+
+#[derive(Default)]
+struct FeedActions {
+    refresh_usage: Option<u64>,
+    clicked_link: Option<String>,
+    clicked_retry: bool,
+    open_att: Option<(std::path::PathBuf, bool)>,
+    quota_action: Option<QuotaCardAction>,
+    system_note_action: Option<SystemNoteAction>,
+    reuse_prompt: Option<(String, Vec<ChatAttachment>)>,
+}
+
+/// Loads `text` and `attachments` into `chat`'s composer while preserving any distinct non-empty
+/// existing draft at the back of `queued_prompts`.
+fn load_prompt_into_composer(
+    chat: &mut ChatSession,
+    text: String,
+    attachments: Vec<ChatAttachment>,
+) {
+    let prev_text = chat.composer_text.trim().to_string();
+    let prev_atts = std::mem::take(&mut chat.attachments);
+    let same_draft = prev_text == text.trim()
+        && prev_atts.len() == attachments.len()
+        && prev_atts.iter().zip(&attachments).all(|(a, b)| a.path == b.path);
+    if (!prev_text.is_empty() || !prev_atts.is_empty()) && !same_draft {
+        chat.queued_prompts.push_back(crate::chat::QueuedPrompt {
+            text: prev_text,
+            attachments: prev_atts,
+        });
+    }
+    chat.composer_text = text;
+    chat.attachments = attachments;
+    chat.focus_composer = true;
+    chat.cursor_to_end = true;
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct QuotaNotice {
     title: &'static str,
@@ -5249,13 +5494,11 @@ fn render_chat_items(
     vp_min_y: f32,
     vp_max_y: f32,
     stick: bool,
+    has_profile_support: bool,
+    has_multi_profiles: bool,
     p: &style::Palette,
     thumbs: &std::collections::HashMap<std::path::PathBuf, (egui::TextureId, [usize; 2])>,
-    refresh_usage_out: &mut Option<u64>,
-    clicked_link_out: &mut Option<String>,
-    clicked_retry_out: &mut bool,
-    open_att_out: &mut Option<(std::path::PathBuf, bool)>,
-    quota_action_out: &mut Option<QuotaCardAction>,
+    actions_out: &mut FeedActions,
 ) {
     const ROW_GAP: f32 = 16.0;
     const OVERSCAN: f32 = 320.0;
@@ -5320,13 +5563,11 @@ fn render_chat_items(
                     active_search_id,
                     last_assistant_idx,
                     can_retry,
+                    has_profile_support,
+                    has_multi_profiles,
                     p,
                     thumbs,
-                    refresh_usage_out,
-                    clicked_link_out,
-                    clicked_retry_out,
-                    open_att_out,
-                    quota_action_out,
+                    actions_out,
                 );
             },
         );
@@ -5356,27 +5597,42 @@ fn render_chat_items(
             );
         });
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
-    } else if chat.turn_state == TurnState::Running
-        && matches!(
+    } else {
+        let trailing_activity_shows_live = matches!(
             chat.items.last(),
-            Some(ChatItem::User { .. } | ChatItem::ResolvedTrace { .. })
-        )
-    {
-        ui.add_space(ROW_GAP);
-        let live_ms = chat.turn_started_at.map(|t| t.elapsed().as_millis() as u64);
-        let t = ui.input(|inp| inp.time);
-        let pulse = 0.5 + 0.5 * ((t * 4.2).sin() as f32 * 0.5 + 0.5);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 7.0;
-            let dr = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover()).0;
-            ui.painter().circle_filled(dr.center(), 3.0, style::soft(p.accent_text, pulse));
-            let lbl = match live_ms {
-                Some(ms) => format!("Thinking · {}", format_duration_ms(ms)),
-                None => "Thinking…".to_string(),
-            };
-            ui.label(RichText::new(lbl).font(style::medium(12.0)).color(p.text_muted));
-        });
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+            Some(
+                ChatItem::Thinking { .. }
+                    | ChatItem::ToolCall { .. }
+                    | ChatItem::Assistant { done: false, .. }
+            )
+        );
+        let show_footer_running = chat.turn_state == TurnState::Running
+            || (chat.turn_state == TurnState::Connecting
+                && matches!(chat.items.last(), Some(ChatItem::User { .. })));
+        if show_footer_running && !trailing_activity_shows_live {
+            ui.add_space(ROW_GAP);
+            let live_ms = chat.turn_started_at.map(|t| t.elapsed().as_millis() as u64);
+            let t = ui.input(|inp| inp.time);
+            let pulse = 0.5 + 0.5 * ((t * 4.2).sin() as f32 * 0.5 + 0.5);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                let dr = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover()).0;
+                ui.painter().circle_filled(dr.center(), 3.0, style::soft(p.accent_text, pulse));
+                let verb = if chat.turn_state == TurnState::Connecting {
+                    "Connecting"
+                } else if matches!(chat.items.last(), Some(ChatItem::Assistant { .. })) {
+                    "Working"
+                } else {
+                    "Thinking"
+                };
+                let lbl = match live_ms {
+                    Some(ms) => format!("{verb} · {}", format_duration_ms(ms)),
+                    None => format!("{verb}…"),
+                };
+                ui.label(RichText::new(lbl).font(style::medium(12.0)).color(p.text_muted));
+            });
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+        }
     }
 }
 
@@ -5392,13 +5648,11 @@ fn render_single_chat_row(
     active_search_id: Option<u64>,
     last_assistant_idx: Option<usize>,
     can_retry: bool,
+    has_profile_support: bool,
+    has_multi_profiles: bool,
     p: &style::Palette,
     thumbs: &std::collections::HashMap<std::path::PathBuf, (egui::TextureId, [usize; 2])>,
-    refresh_usage_out: &mut Option<u64>,
-    clicked_link_out: &mut Option<String>,
-    clicked_retry_out: &mut bool,
-    open_att_out: &mut Option<(std::path::PathBuf, bool)>,
-    quota_action_out: &mut Option<QuotaCardAction>,
+    actions_out: &mut FeedActions,
 ) {
     let _ = row_end;
     match &chat.items[i] {
@@ -5489,7 +5743,7 @@ fn render_single_chat_row(
                                         StrokeKind::Inside,
                                     );
                                     if r.clicked() {
-                                        *open_att_out = Some((att.path.clone(), true));
+                                        actions_out.open_att = Some((att.path.clone(), true));
                                     }
                                 }
                             }
@@ -5566,7 +5820,7 @@ fn render_single_chat_row(
                                         if r.hovered() { p.text } else { p.text_muted },
                                     );
                                     if r.clicked() {
-                                        *open_att_out = Some((att.path.clone(), att.is_image));
+                                        actions_out.open_att = Some((att.path.clone(), att.is_image));
                                     }
                                 }
                             }
@@ -5611,6 +5865,62 @@ fn render_single_chat_row(
                         ui.scope_builder(UiBuilder::new().max_rect(text_r), |ui| {
                             ui.add(egui::Label::new(std::sync::Arc::clone(&galley)).selectable(true));
                         });
+                        let just_copied = chat
+                            .copied_item
+                            .is_some_and(|(cid, at)| cid == item_id && at.elapsed().as_secs_f32() < 1.6);
+                        if just_copied {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                        }
+                        let left_room = bubble_r.left() - row_r.left();
+                        if left_room >= 58.0
+                            && (just_copied || (ui.ui_contains_pointer() && ui.rect_contains_pointer(row_r)))
+                        {
+                            let ay = (bubble_r.top() + 18.0).min(bubble_r.center().y);
+                            let copy_r = Rect::from_center_size(pos2(bubble_r.left() - 18.0, ay), vec2(24.0, 24.0));
+                            let copy_resp = ui
+                                .interact(copy_r, Id::new(("chat-user-copy", item_id)), Sense::click())
+                                .on_hover_text(if just_copied { t("Copied") } else { t("Copy") });
+                            if copy_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                ui.painter().rect_filled(copy_r, CornerRadius::same(6), p.hover);
+                            }
+                            ui.painter().text(
+                                copy_r.center(),
+                                Align2::CENTER_CENTER,
+                                if just_copied { icons::CHECK } else { icons::COPY },
+                                style::icon_font(12.5),
+                                if just_copied {
+                                    p.ok
+                                } else if copy_resp.hovered() {
+                                    p.text
+                                } else {
+                                    p.text_faint
+                                },
+                            );
+                            if copy_resp.clicked() {
+                                ui.ctx().copy_text(text.clone());
+                                chat.copied_item = Some((item_id, std::time::Instant::now()));
+                            }
+
+                            let reuse_r = Rect::from_center_size(pos2(copy_r.left() - 16.0, ay), vec2(24.0, 24.0));
+                            let reuse_resp = ui
+                                .interact(reuse_r, Id::new(("chat-user-reuse", item_id)), Sense::click())
+                                .on_hover_text(t("Reuse in composer"));
+                            if reuse_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                ui.painter().rect_filled(reuse_r, CornerRadius::same(6), p.hover);
+                            }
+                            ui.painter().text(
+                                reuse_r.center(),
+                                Align2::CENTER_CENTER,
+                                icons::ARROW_U_UP_LEFT,
+                                style::icon_font(12.0),
+                                if reuse_resp.hovered() { p.text } else { p.text_faint },
+                            );
+                            if reuse_resp.clicked() {
+                                actions_out.reuse_prompt = Some((text.clone(), attachments.clone()));
+                            }
+                        }
                         if is_search_hit {
                             ui.painter().rect_stroke(
                                 bubble_r.expand(1.5),
@@ -5679,6 +5989,9 @@ fn render_single_chat_row(
                         _ => {}
                     }
                 }
+                let is_turn_active_tail = i == items_len && chat.turn_state == TurnState::Running;
+                let any_item_running = any_running;
+                let any_running = any_item_running || is_turn_active_tail;
                 let all_failed = tool_count > 0 && error_count == tool_count;
 
                 let live_ms: Option<u64> = if any_running {
@@ -5693,63 +6006,26 @@ fn render_single_chat_row(
                             .map(|t| t.elapsed().as_millis() as u64),
                         _ => None,
                     });
-                    active_ms
-                        .or_else(|| chat.turn_started_at.map(|t| t.elapsed().as_millis() as u64))
-                        .map(|a| recorded_ms.saturating_add(a))
+                    match active_ms {
+                        Some(a) => Some(recorded_ms.saturating_add(a)),
+                        None => chat
+                            .turn_started_at
+                            .map(|t| (t.elapsed().as_millis() as u64).max(recorded_ms))
+                            .or_else(|| has_dur.then_some(recorded_ms)),
+                    }
                 } else {
                     (has_dur && recorded_ms >= 10).then_some(recorded_ms)
                 };
 
                 let dur_badge = live_ms.map(format_duration_ms);
-                let live_label = if any_running {
-                    let active_desc = slice
-                        .iter()
-                        .rev()
-                        .find_map(|it| match it {
-                            ChatItem::ToolCall { title, target, status: ToolStatus::Running, .. } => {
-                                let t = title.trim();
-                                let g = target.trim();
-                                let s = if g.is_empty() || g == t {
-                                    t.to_string()
-                                } else {
-                                    format!("{t} {g}")
-                                };
-                                Some(truncate_line(&s, 48))
-                            }
-                            ChatItem::Thinking { done: false, .. } => Some("Thinking".into()),
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| "Working".into());
-                    match &dur_badge {
-                        Some(d) => format!("{active_desc} · {d}"),
-                        None => format!("{active_desc}…"),
-                    }
-                } else if tool_count == 0 {
-                    match &dur_badge {
-                        Some(d) => format!("Thought for {d}"),
-                        None => "Thought".into(),
-                    }
-                } else if step_count == 1
-                    && let ChatItem::ToolCall { title, target, .. } = &slice[0]
-                {
-                    let t = title.trim();
-                    let g = target.trim();
-                    let summary = if g.is_empty() || g == t {
-                        truncate_line(t, 42)
-                    } else {
-                        truncate_line(&format!("{t} {g}"), 42)
-                    };
-                    match &dur_badge {
-                        Some(d) => format!("Worked {d} · {summary}"),
-                        None => format!("Worked · {summary}"),
-                    }
-                } else {
-                    let word = if step_count == 1 { "step" } else { "steps" };
-                    match &dur_badge {
-                        Some(d) => format!("Worked {d} · {step_count} {word}"),
-                        None => format!("Worked · {step_count} {word}"),
-                    }
-                };
+                let live_label = format_activity_group_label(
+                    any_running,
+                    any_item_running,
+                    slice,
+                    step_count,
+                    tool_count,
+                    dur_badge.as_deref(),
+                );
 
                 if any_running {
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
@@ -6003,7 +6279,7 @@ fn render_single_chat_row(
                                             );
                                             if or.clicked() {
                                                 opened_file_direct = true;
-                                                *clicked_link_out = Some(target.trim().to_string());
+                                                actions_out.clicked_link = Some(target.trim().to_string());
                                             }
                                             rx = open_r.left() - 6.0;
                                         }
@@ -6075,7 +6351,7 @@ fn render_single_chat_row(
                         dark,
                     );
                     if let Some(a) = qa {
-                        *quota_action_out = Some(a);
+                        actions_out.quota_action = Some(a);
                     }
                     if chat.search_scroll_item == Some(item_id) {
                         chat.search_scroll_item = None;
@@ -6092,7 +6368,7 @@ fn render_single_chat_row(
                             &text,
                             p,
                             &mut chat.copied_code_key,
-                            clicked_link_out,
+                            &mut actions_out.clicked_link,
                         );
                     })
                 });
@@ -6133,7 +6409,7 @@ fn render_single_chat_row(
                         chat.copied_item = Some((item_id, std::time::Instant::now()));
                     }
                     if clicked_retry {
-                        *clicked_retry_out = true;
+                        actions_out.clicked_retry = true;
                     }
                 } else if !done && chat.turn_state == TurnState::Running {
                     let live_ms = chat.turn_started_at.map(|t| t.elapsed().as_millis() as u64);
@@ -6184,7 +6460,7 @@ fn render_single_chat_row(
                     p,
                     dark,
                 ) {
-                    *refresh_usage_out = Some(*id);
+                    actions_out.refresh_usage = Some(*id);
                 }
             }
             ChatItem::SystemNote { id, text, is_error } => {
@@ -6210,7 +6486,7 @@ fn render_single_chat_row(
                         dark,
                     );
                     if let Some(a) = qa {
-                        *quota_action_out = Some(a);
+                        actions_out.quota_action = Some(a);
                     }
                     if chat.search_scroll_item == Some(item_id) {
                         chat.search_scroll_item = None;
@@ -6243,37 +6519,84 @@ fn render_single_chat_row(
                 } else {
                     Stroke::new(1.0, p.border)
                 };
-                let show_retry = is_error
-                    && !chat.turn_state.is_busy()
-                    && (can_retry || chat.driver.is_none())
-                    && i + 1 == items_len;
+                let err_actions = if is_error && !chat.turn_state.is_busy() && i + 1 == items_len {
+                    classify_error_note_actions(
+                        &text,
+                        has_profile_support,
+                        has_multi_profiles,
+                        can_retry || chat.driver.is_none(),
+                    )
+                } else {
+                    ErrorNoteActions::default()
+                };
+                let action_count = usize::from(err_actions.sign_in)
+                    + usize::from(err_actions.switch_account)
+                    + usize::from(err_actions.retry);
+                let inline_single_action = action_count == 1
+                    && !text.contains('\n')
+                    && text.len() < 64
+                    && ui.available_width() >= 300.0;
                 let note_resp = egui::Frame::NONE
                     .fill(note_fill)
                     .corner_radius(CornerRadius::same(10))
                     .stroke(note_stroke)
                     .inner_margin(Margin::symmetric(13, 9))
                     .show(ui, |ui| {
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let d = ui.allocate_exact_size(vec2(6.0, 16.0), Sense::hover()).0;
-                            ui.painter().circle_filled(d.center(), 2.8, dot_col);
-                            let retry_reserve = if show_retry { 66.0 } else { 0.0 };
-                            let lbl_w = (ui.available_width() - retry_reserve).max(60.0);
-                            ui.allocate_ui(vec2(lbl_w, 0.0), |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&text)
-                                            .font(FontId::proportional(12.0))
-                                            .color(if is_error { p.text } else { p.text_muted }),
-                                    )
-                                    .wrap()
-                                    .selectable(true),
-                                );
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let d = ui.allocate_exact_size(vec2(6.0, 16.0), Sense::hover()).0;
+                                ui.painter().circle_filled(d.center(), 2.8, dot_col);
+                                let reserve = if inline_single_action { 84.0 } else { 0.0 };
+                                let lbl_w = (ui.available_width() - reserve).max(60.0);
+                                ui.allocate_ui(vec2(lbl_w, 0.0), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&text)
+                                                .font(FontId::proportional(12.0))
+                                                .color(if is_error { p.text } else { p.text_muted }),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                });
+                                if inline_single_action {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if err_actions.sign_in {
+                                            if quiet_pill_btn(ui, t("Sign in"), p.accent_text, p.accent_tint).clicked() {
+                                                actions_out.system_note_action = Some(SystemNoteAction::SignIn);
+                                            }
+                                        } else if err_actions.switch_account {
+                                            if quiet_pill_btn(ui, t("Switch account"), p.text, p.subtle).clicked() {
+                                                actions_out.system_note_action = Some(SystemNoteAction::SwitchAccount);
+                                            }
+                                        } else if err_actions.retry
+                                            && quiet_pill_btn(ui, t("Retry"), p.text, p.subtle).clicked()
+                                        {
+                                            actions_out.clicked_retry = true;
+                                        }
+                                    });
+                                }
                             });
-                            if show_retry {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if quiet_pill_btn(ui, "Retry", p.text, p.subtle).clicked() {
-                                        *clicked_retry_out = true;
+                            if action_count > 0 && !inline_single_action {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                    ui.add_space(14.0);
+                                    if err_actions.sign_in
+                                        && quiet_pill_btn(ui, t("Sign in"), p.accent_text, p.accent_tint).clicked()
+                                    {
+                                        actions_out.system_note_action = Some(SystemNoteAction::SignIn);
+                                    }
+                                    if err_actions.switch_account
+                                        && quiet_pill_btn(ui, t("Switch account"), p.text, p.subtle).clicked()
+                                    {
+                                        actions_out.system_note_action = Some(SystemNoteAction::SwitchAccount);
+                                    }
+                                    if err_actions.retry
+                                        && quiet_pill_btn(ui, t("Retry"), p.text, p.subtle).clicked()
+                                    {
+                                        actions_out.clicked_retry = true;
                                     }
                                 });
                             }
@@ -7581,6 +7904,34 @@ fn paint_rounded_image(
     painter.add(egui::epaint::RectShape::filled(rect, radius, Color32::WHITE).with_texture(tid, uv));
 }
 
+fn format_model_trigger_tooltip(
+    model: &str,
+    profile_id: Option<&str>,
+    identity: Option<&str>,
+    plan: Option<&str>,
+    status_detail: Option<&str>,
+) -> String {
+    let mut parts = vec![model.to_string()];
+    if let Some(pid) = profile_id {
+        let mut meta = Vec::new();
+        if let Some(id) = identity.filter(|s| !s.trim().is_empty()) {
+            meta.push(id.trim());
+        }
+        if let Some(pl) = plan.filter(|s| !s.trim().is_empty()) {
+            meta.push(pl.trim());
+        }
+        if meta.is_empty() {
+            parts.push(pid.to_string());
+        } else {
+            parts.push(format!("{pid} ({})", meta.join(" · ")));
+        }
+    }
+    if let Some(st) = status_detail.filter(|s| !s.trim().is_empty()) {
+        parts.push(st.trim().to_string());
+    }
+    parts.join(" · ")
+}
+
 fn paint_model_trigger(
     ui: &mut Ui,
     agent: AgentKind,
@@ -8393,6 +8744,82 @@ fn shorten_home(path: &std::path::Path) -> String {
     }
 }
 
+fn format_activity_group_label(
+    any_running: bool,
+    any_item_running: bool,
+    slice: &[ChatItem],
+    step_count: usize,
+    tool_count: usize,
+    dur_badge: Option<&str>,
+) -> String {
+    if any_running {
+        if any_item_running {
+            let active_desc = slice
+                .iter()
+                .rev()
+                .find_map(|it| match it {
+                    ChatItem::ToolCall { title, target, status: ToolStatus::Running, .. } => {
+                        let t = title.trim();
+                        let g = target.trim();
+                        let s = if g.is_empty() || g == t {
+                            t.to_string()
+                        } else {
+                            format!("{t} {g}")
+                        };
+                        Some(truncate_line(&s, 48))
+                    }
+                    ChatItem::Thinking { done: false, .. } => Some("Thinking".into()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "Working".into());
+            return match dur_badge {
+                Some(d) => format!("{active_desc} · {d}"),
+                None => format!("{active_desc}…"),
+            };
+        }
+        // Between steps while the turn is still running (previous tool/thinking finished, waiting on
+        // the model's next step): keep present-tense "Working" rather than past-tense "Worked".
+        let word = if step_count == 1 { "step" } else { "steps" };
+        if step_count > 1 {
+            return match dur_badge {
+                Some(d) => format!("Working · {d} · {step_count} {word}"),
+                None => format!("Working… · {step_count} {word}"),
+            };
+        }
+        return match dur_badge {
+            Some(d) => format!("Working · {d}"),
+            None => "Working…".into(),
+        };
+    }
+
+    if tool_count == 0 {
+        return match dur_badge {
+            Some(d) => format!("Thought for {d}"),
+            None => "Thought".into(),
+        };
+    }
+    if step_count == 1
+        && let ChatItem::ToolCall { title, target, .. } = &slice[0]
+    {
+        let t = title.trim();
+        let g = target.trim();
+        let summary = if g.is_empty() || g == t {
+            truncate_line(t, 42)
+        } else {
+            truncate_line(&format!("{t} {g}"), 42)
+        };
+        return match dur_badge {
+            Some(d) => format!("Worked {d} · {summary}"),
+            None => format!("Worked · {summary}"),
+        };
+    }
+    let word = if step_count == 1 { "step" } else { "steps" };
+    match dur_badge {
+        Some(d) => format!("Worked {d} · {step_count} {word}"),
+        None => format!("Worked · {step_count} {word}"),
+    }
+}
+
 fn truncate_line(s: &str, max_chars: usize) -> String {
     let first = s.lines().next().unwrap_or(s);
     if first.chars().count() <= max_chars {
@@ -8467,5 +8894,95 @@ mod markdown_tests {
         assert!(is_image_attachment_path(std::path::Path::new("/tmp/anim.webp")));
         assert!(!is_image_attachment_path(std::path::Path::new("/tmp/notes.md")));
         assert!(!is_image_attachment_path(std::path::Path::new("/tmp/main.rs")));
+    }
+
+    #[test]
+    fn activity_group_label_shows_working_between_steps_while_turn_running() {
+        let done_tool = ChatItem::ToolCall {
+            id: 1,
+            call_id: "c1".into(),
+            kind: tc_chat::ToolKind::Read,
+            title: "Read".into(),
+            target: "src/main.rs".into(),
+            input_preview: None,
+            output: String::new(),
+            diff: None,
+            status: ToolStatus::Done,
+            lines_added: 0,
+            lines_removed: 0,
+            duration_ms: Some(1200),
+        };
+        let done_think = ChatItem::Thinking {
+            id: 2,
+            text: "plan".into(),
+            done: true,
+            duration_ms: Some(4000),
+        };
+        let slice = [done_think, done_tool];
+
+        // While turn is still running after 2 finished steps, must NOT say "Worked".
+        assert_eq!(
+            format_activity_group_label(true, false, &slice, 2, 1, Some("5.2s")),
+            "Working · 5.2s · 2 steps"
+        );
+        // Once the turn finishes, switches cleanly to past tense "Worked".
+        assert_eq!(
+            format_activity_group_label(false, false, &slice, 2, 1, Some("5.2s")),
+            "Worked 5.2s · 2 steps"
+        );
+    }
+
+    #[test]
+    fn classifies_non_quota_error_note_recovery_actions() {
+        assert_eq!(
+            classify_error_note_actions("Authentication required", true, true, true),
+            ErrorNoteActions {
+                sign_in: true,
+                switch_account: true,
+                retry: true,
+            }
+        );
+        assert_eq!(
+            classify_error_note_actions("Please sign in again", true, false, false),
+            ErrorNoteActions {
+                sign_in: true,
+                switch_account: false,
+                retry: false,
+            }
+        );
+        assert_eq!(
+            classify_error_note_actions("HTTP 429 Too Many Requests", true, true, true),
+            ErrorNoteActions {
+                sign_in: false,
+                switch_account: true,
+                retry: true,
+            }
+        );
+        assert_eq!(
+            classify_error_note_actions("Stream disconnected unexpectedly", true, true, true),
+            ErrorNoteActions {
+                sign_in: false,
+                switch_account: false,
+                retry: true,
+            }
+        );
+    }
+
+    #[test]
+    fn formats_model_trigger_tooltip_cleanly() {
+        assert_eq!(
+            format_model_trigger_tooltip(
+                "Gemini 4 Hydrogen",
+                Some("agy5"),
+                Some("user@example.com"),
+                Some("ULTRA"),
+                Some("Resets in 4m"),
+            ),
+            "Gemini 4 Hydrogen · agy5 (user@example.com · ULTRA) · Resets in 4m"
+        );
+        assert_eq!(
+            format_model_trigger_tooltip("Sonnet 4", None, None, None, None),
+            "Sonnet 4"
+        );
     }
 }

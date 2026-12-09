@@ -82,6 +82,35 @@ pub struct AgyLoginPending {
     pub started_at: std::time::SystemTime,
     pub saw_program: bool,
     pub finalizing: bool,
+    pub exit_finalize_started: bool,
+    pub probe_attempts: u8,
+    pub probe_stopped: bool,
+}
+
+impl AgyLoginPending {
+    pub(crate) fn probe_backoff(&self) -> Duration {
+        match self.probe_attempts {
+            0 => Duration::from_millis(600),
+            1 => Duration::from_millis(1000),
+            _ => Duration::from_millis(2000),
+        }
+    }
+
+    pub(crate) fn on_probe_not_ready(&mut self) {
+        self.finalizing = false;
+        self.probe_attempts = self.probe_attempts.saturating_add(1);
+        if self.probe_attempts >= 6 {
+            self.probe_stopped = true;
+        }
+    }
+
+    /// Returns `true` when terminal exit already finalized and pending state should clear;
+    /// otherwise stops background log probing so Keychain failures never loop.
+    pub(crate) fn on_vault_failed(&mut self) -> bool {
+        self.finalizing = false;
+        self.probe_stopped = true;
+        self.exit_finalize_started
+    }
 }
 
 /// Editable form draft in the Profiles & Accounts management view.
@@ -696,15 +725,17 @@ impl App {
         };
         if let Some(pending) = self.agy_login_pending.as_ref()
             && !pending.finalizing
+            && !pending.probe_stopped
         {
+            let backoff = pending.probe_backoff();
             let should_probe = self
                 .agy_login_probe_at
-                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(600));
+                .is_none_or(|t| now.duration_since(t) >= backoff);
             if should_probe {
                 self.agy_login_probe_at = Some(now);
                 self.probe_agy_login_log(ctx);
             }
-            wake_at(Duration::from_millis(600));
+            wake_at(backoff);
         }
         if !self.usage_scan_running && self.usage_scan_at.is_none_or(|t| now.duration_since(t) >= usage_interval) {
             self.usage_scan_at = Some(now);
@@ -727,6 +758,7 @@ impl App {
                 .is_some_and(|id| self.agy_unauthenticated.contains(id));
             let trigger_agy_live = active_agy_id.is_some()
                 && !agy_unauth
+                && !self.agy_vault_busy
                 && self.agy_login_pending.is_none()
                 && !self.agy_quota_refreshing
                 && self.agy_quota_retry_at.is_none_or(|t| now >= t)
@@ -1950,6 +1982,9 @@ impl App {
         let Some(prof) = self.profile_by_id(&profile_id) else {
             return;
         };
+        if self.agy_vault_busy || self.agy_ensure_live_acl_shared(ctx) {
+            return;
+        }
         invalidate_agy_quota_cache();
         self.agy_quota_scan_gen = self.agy_quota_scan_gen.wrapping_add(1);
         let scan_gen = self.agy_quota_scan_gen;
@@ -3054,6 +3089,7 @@ impl App {
                 && p.profile_id == profile_id
             {
                 p.finalizing = false;
+                p.exit_finalize_started = false;
             }
             return;
         }
@@ -3148,6 +3184,64 @@ impl App {
         });
     }
 
+    /// Migrates a legacy macOS `gemini / antigravity` Keychain entry lacking `apple-tool:` in a
+    /// single serialized step before multiple `agy` child processes fan out and hit Keychain prompts.
+    /// Returns `true` when Antigravity child launches must defer until migration finishes.
+    pub fn agy_ensure_live_acl_shared(&mut self, ctx: &egui::Context) -> bool {
+        if self.agy_login_pending.is_some() || self.agy_live_acl_migration_attempted {
+            return false;
+        }
+        if !crate::agy_vault::live_agy_needs_macos_acl_migration() {
+            self.agy_live_acl_migration_attempted = true;
+            return false;
+        }
+        if self.agy_vault_busy {
+            return true;
+        }
+        self.agy_live_acl_migration_attempted = true;
+        self.agy_vault_busy = true;
+        let tx = self.app_tx.clone();
+        let ctx_bg = ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let store = crate::agy_vault::default_store();
+            let outcome = match crate::agy_vault::migrate_live_agy_acl(store.as_ref()) {
+                Ok(migrated) => crate::agy_vault::AgyVaultOutcome::LiveAclMigrated { migrated },
+                Err(err) => crate::agy_vault::AgyVaultOutcome::Failed(err),
+            };
+            let _ = tx.send(AppMsg::AgyVault(outcome));
+            ctx_bg.request_repaint();
+        });
+        true
+    }
+
+    /// Starts any Antigravity chat drivers whose spawn was deferred while a vault operation or
+    /// one-time macOS Keychain ACL migration was in flight.
+    fn resume_deferred_agy_chats(&mut self) {
+        if self.agy_vault_busy || self.agy_login_pending.is_some() {
+            return;
+        }
+        let deferred: Vec<(PaneId, bool)> = self
+            .chats
+            .iter()
+            .filter(|(_, c)| {
+                c.agent == AgentKind::Antigravity
+                    && c.driver.is_none()
+                    && c.pending_driver_reconnect
+            })
+            .map(|(&pid, c)| (pid, c.turn_state == tc_chat::TurnState::Connecting))
+            .collect();
+        for (pane_id, set_connecting) in deferred {
+            if let Some(chat) = self.chats.get_mut(&pane_id) {
+                chat.pending_driver_reconnect = false;
+            }
+            if set_connecting {
+                self.ensure_chat_driver(pane_id);
+            } else {
+                self.ensure_chat_driver_silent(pane_id);
+            }
+        }
+    }
+
     /// Restores the active Antigravity profile's live OS keyring slot from TernaryCode's vault if
     /// `gemini / antigravity` is missing or corrupted (attempted at most once per active profile).
     pub fn agy_repair_active_from_vault(&mut self) {
@@ -3169,7 +3263,7 @@ impl App {
         let ctx = self.ctx.clone();
         self.rt.spawn_blocking(move || {
             let store = crate::agy_vault::default_store();
-            let outcome = match crate::agy_vault::repair_live_from_vault_if_invalid(
+            let outcome = match crate::agy_vault::repair_live_or_migrate_acl(
                 store.as_ref(),
                 &active_id,
             ) {
@@ -3262,6 +3356,7 @@ impl App {
                 self.agy_unauthenticated.remove(&id);
                 self.agy_login_pending = None;
                 self.agy_repair_attempted_for = None;
+                self.agy_live_acl_migration_attempted = false;
                 self.settings.agy_active_account = Some(id.clone());
                 self.settings_changed();
                 self.force_usage_refresh_now(ctx, true);
@@ -3284,6 +3379,7 @@ impl App {
                 self.agy_unauthenticated.remove(&id);
                 self.agy_login_pending = None;
                 self.agy_repair_attempted_for = None;
+                self.agy_live_acl_migration_attempted = false;
                 self.settings.agy_active_account = Some(id.clone());
                 self.settings_changed();
                 // Update open Antigravity panes' profile tags to match the newly active account.
@@ -3335,6 +3431,7 @@ impl App {
                     .unwrap_or_else(std::time::SystemTime::now);
                 self.agy_unauthenticated.insert(target_id.clone());
                 self.agy_repair_attempted_for = None;
+                self.agy_live_acl_migration_attempted = false;
                 self.settings.agy_active_account = Some(target_id.clone());
                 if let Some(slot) = self.settings.profiles.iter_mut().find(|p| p.id == target_id) {
                     slot.cached_email = None;
@@ -3384,6 +3481,9 @@ impl App {
                     started_at,
                     saw_program: false,
                     finalizing: false,
+                    exit_finalize_started: false,
+                    probe_attempts: 0,
+                    probe_stopped: false,
                 });
                 self.agy_login_probe_at = None;
                 let msg = match backed_up_id {
@@ -3401,6 +3501,7 @@ impl App {
                 self.agy_unauthenticated.remove(&id);
                 self.agy_login_pending = None;
                 self.agy_repair_attempted_for = None;
+                self.agy_live_acl_migration_attempted = false;
                 self.settings.agy_active_account = Some(id.clone());
                 self.settings_changed();
                 if let Some(rt) = self.profiles_rt.get_mut(&id) {
@@ -3426,22 +3527,34 @@ impl App {
                 if let Some(p) = self.agy_login_pending.as_mut()
                     && p.profile_id == id
                 {
-                    p.finalizing = false;
+                    p.on_probe_not_ready();
                 }
             }
             crate::agy_vault::AgyVaultOutcome::Repaired { id } => {
                 self.agy_unauthenticated.remove(&id);
+                self.agy_live_acl_migration_attempted = false;
                 self.force_usage_refresh_now(ctx, true);
                 let _ = self.reconnect_agy_chats_seamlessly(&id);
                 self.toast_ok(format!("Restored {id} credential into OS keyring."));
             }
+            crate::agy_vault::AgyVaultOutcome::LiveAclMigrated { migrated } => {
+                self.resume_deferred_agy_chats();
+                if migrated || !has_fresh_agy_quota_cache(Duration::from_secs(45)) {
+                    self.force_usage_refresh_now(ctx, true);
+                }
+            }
             crate::agy_vault::AgyVaultOutcome::Deleted { .. }
             | crate::agy_vault::AgyVaultOutcome::Renamed { .. }
-            | crate::agy_vault::AgyVaultOutcome::RepairNotNeeded { .. } => {}
+            | crate::agy_vault::AgyVaultOutcome::RepairNotNeeded { .. } => {
+                self.resume_deferred_agy_chats();
+            }
             crate::agy_vault::AgyVaultOutcome::Failed(err) => {
-                if let Some(p) = self.agy_login_pending.as_mut() {
-                    p.finalizing = false;
+                if let Some(p) = self.agy_login_pending.as_mut()
+                    && p.on_vault_failed()
+                {
+                    self.agy_login_pending = None;
                 }
+                self.resume_deferred_agy_chats();
                 self.toast_err(err);
             }
         }
@@ -4039,5 +4152,48 @@ mod status_slug_tests {
         assert!(pro_ids.contains(&"orchestrator-neon"));
         assert!(pro_ids.contains(&"claude-opus-5-5"));
         assert_eq!(pruned_pro.default_model.as_deref(), Some("gemini-4-neon"));
+    }
+
+    #[test]
+    fn agy_login_pending_stops_probing_on_failure_and_caps_not_ready_retries() {
+        let mut p = AgyLoginPending {
+            profile_id: "agy5".into(),
+            pane_id: None,
+            started_at: std::time::SystemTime::now(),
+            saw_program: true,
+            finalizing: true,
+            exit_finalize_started: false,
+            probe_attempts: 0,
+            probe_stopped: false,
+        };
+        assert_eq!(p.probe_backoff(), Duration::from_millis(600));
+        for _ in 0..5 {
+            p.on_probe_not_ready();
+            assert!(!p.finalizing);
+            assert!(!p.probe_stopped);
+        }
+        assert_eq!(p.probe_backoff(), Duration::from_millis(2000));
+        p.on_probe_not_ready();
+        assert!(p.probe_stopped, "6th consecutive LoginProbeNotReady must stop background probe loop");
+
+        // Vault error while terminal is still open stops background probing without clearing exit finalize.
+        let mut open_err = AgyLoginPending {
+            profile_id: "agy5".into(),
+            pane_id: None,
+            started_at: std::time::SystemTime::now(),
+            saw_program: false,
+            finalizing: true,
+            exit_finalize_started: false,
+            probe_attempts: 0,
+            probe_stopped: false,
+        };
+        assert!(!open_err.on_vault_failed());
+        assert!(!open_err.finalizing);
+        assert!(open_err.probe_stopped);
+
+        // Vault error after terminal exited signals clearing pending state completely.
+        open_err.exit_finalize_started = true;
+        open_err.finalizing = true;
+        assert!(open_err.on_vault_failed());
     }
 }

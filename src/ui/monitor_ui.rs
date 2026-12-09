@@ -340,23 +340,41 @@ impl App {
                                                         .inner
                                                     })
                                                     .inner;
-                                                if b.on_hover_text(tf("Switch live Antigravity OS keyring login to {}", &[&prof.id])).clicked() {
+                                                let tip = if agy_busy {
+                                                    t("Keyring operation in progress…").to_string()
+                                                } else {
+                                                    tf("Switch live Antigravity OS keyring login to {}", &[&prof.id])
+                                                };
+                                                if b.on_hover_text(tip).clicked() {
                                                     self.actions.push(Action::AgySwitchAccount(prof.id.clone()));
                                                     self.monitor_popover = false;
                                                 }
                                             } else if auth == AuthStatus::NotSignedIn {
-                                                let bw = kit::button_width(ui, None, t("Sign in"), None, true);
+                                                let is_signing_in_agy = is_agy
+                                                    && self
+                                                        .agy_login_pending
+                                                        .as_ref()
+                                                        .is_some_and(|pending| pending.profile_id == prof.id);
+                                                let label = if is_signing_in_agy { t("Signing in…") } else { t("Sign in") };
+                                                let bw = kit::button_width(ui, None, label, None, true);
                                                 let br = Rect::from_min_size(pos2(pill.left() - 6.0 - bw, cy - 11.0), vec2(bw, 22.0));
                                                 right_limit = br.left() - 6.0;
                                                 let b = ui
                                                     .scope_builder(egui::UiBuilder::new().max_rect(br), |ui| {
                                                         ui.add_enabled_ui(!(is_agy && agy_busy), |ui| {
-                                                            kit::button_ex(ui, kit::Kind::Ghost, None, t("Sign in"), true)
+                                                            kit::button_ex(ui, kit::Kind::Ghost, None, label, true)
                                                         })
                                                         .inner
                                                     })
                                                     .inner;
-                                                if b.on_hover_text(tf("Sign in to {}", &[&prof.id])).clicked() {
+                                                let tip = if is_agy && agy_busy {
+                                                    t("Keyring operation in progress…").to_string()
+                                                } else if is_signing_in_agy {
+                                                    t("Complete sign-in in your browser window (click to retry)").to_string()
+                                                } else {
+                                                    tf("Sign in to {}", &[&prof.id])
+                                                };
+                                                if b.on_hover_text(tip).clicked() {
                                                     self.actions.push(Action::LoginProfile(prof.id.clone()));
                                                     self.monitor_popover = false;
                                                 }
@@ -412,7 +430,13 @@ impl App {
                                                 .max(rt.usage.window_5h.turns);
                                             let meta_right: Option<(String, Color32, Option<String>)> =
                                                 if is_active_agy && agy_count > 1 {
-                                                    if self.agy_quota_refreshing {
+                                                    if agy_busy {
+                                                        Some((
+                                                            t("Switching…").to_string(),
+                                                            p.info,
+                                                            Some(t("Updating Antigravity OS keyring snapshot…").to_string()),
+                                                        ))
+                                                    } else if self.agy_quota_refreshing {
                                                         Some((
                                                             t("Syncing…").to_string(),
                                                             p.accent,
@@ -486,7 +510,7 @@ impl App {
                                                     ui.painter().galley(pos2(ir_right, icy - mg.size().y / 2.0), mg, mcol);
                                                     if is_active_agy && agy_count > 1 {
                                                         ir_right -= 8.0;
-                                                        ui.painter().circle_filled(pos2(ir_right + 3.0, icy), 2.5, p.ok);
+                                                        ui.painter().circle_filled(pos2(ir_right + 3.0, icy), 2.5, mcol);
                                                     }
                                                     ir_right -= 8.0;
                                                 }

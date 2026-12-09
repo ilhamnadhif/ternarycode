@@ -841,10 +841,9 @@ pub fn apply(ctx: &egui::Context, mode: ThemeMode) {
             v.error_fg_color = p.err;
             v.override_text_color = None;
             v.weak_text_color = Some(p.text_muted);
-            v.selection.bg_fill = soft(p.accent, if dark { 0.35 } else { 0.18 });
-            // The text color of selected rows and items, and egui's ring around a focused text
-            // field.
-            v.selection.stroke = Stroke::new(1.0, p.accent_text);
+            v.selection.bg_fill = soft(p.accent, if dark { 0.38 } else { 0.22 });
+            // High-contrast selected text glyphs (also used for focused default TextEdit ring).
+            v.selection.stroke = Stroke::new(1.0, p.text);
             v.window_corner_radius = CornerRadius::same(RADIUS_DIALOG);
             v.menu_corner_radius = CornerRadius::same(10);
             v.window_stroke = Stroke::new(1.0, p.border_strong);

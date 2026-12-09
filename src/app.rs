@@ -670,6 +670,7 @@ pub struct App {
     pub agy_quota_retry_at: Option<Instant>,
     pub agy_quota_fail_streak: u8,
     pub agy_repair_attempted_for: Option<String>,
+    pub agy_live_acl_migration_attempted: bool,
     pub pending_agy_pane_handoff: Option<(PaneId, String)>,
     pub agy_switched_at: Option<std::time::SystemTime>,
     pub agy_login_pending: Option<crate::ade::AgyLoginPending>,
@@ -1075,6 +1076,7 @@ impl App {
             agy_quota_retry_at: None,
             agy_quota_fail_streak: 0,
             agy_repair_attempted_for: None,
+            agy_live_acl_migration_attempted: false,
             pending_agy_pane_handoff: None,
             agy_switched_at: None,
             agy_login_pending: None,
@@ -2301,8 +2303,12 @@ impl App {
                                     pane.tracker.fg,
                                     tc_core::status::Foreground::Shell | tc_core::status::Foreground::Gone
                                 );
-                            if !pending.finalizing && (returned_to_shell || exited) {
+                            if !pending.finalizing
+                                && !pending.exit_finalize_started
+                                && (returned_to_shell || exited)
+                            {
                                 pending.finalizing = true;
+                                pending.exit_finalize_started = true;
                                 finish_agy_login = Some(pending.profile_id.clone());
                             }
                         }
@@ -2992,10 +2998,18 @@ impl App {
                     if pane.fg_due.is_none() {
                         pane.schedule_fg_check(now + Duration::from_millis(400));
                     }
-                } else if !pending.finalizing && (was_program || pending.saw_program) {
+                } else if !pending.finalizing
+                    && !pending.exit_finalize_started
+                    && (was_program || pending.saw_program)
+                {
                     pending.finalizing = true;
+                    pending.exit_finalize_started = true;
                     finish_agy_login = Some(pending.profile_id.clone());
-                } else if !pending.finalizing && !pane.has_pending_command() && pane.fg_due.is_none() {
+                } else if !pending.finalizing
+                    && !pending.exit_finalize_started
+                    && !pane.has_pending_command()
+                    && pane.fg_due.is_none()
+                {
                     pane.schedule_fg_check(now + Duration::from_millis(300));
                 }
             }
@@ -3520,9 +3534,14 @@ impl App {
         let finish_agy_login = self
             .agy_login_pending
             .as_mut()
-            .filter(|p| p.pane_id.is_some_and(|(pid, _)| pid == id) && !p.finalizing)
+            .filter(|p| {
+                p.pane_id.is_some_and(|(pid, _)| pid == id)
+                    && !p.finalizing
+                    && !p.exit_finalize_started
+            })
             .map(|p| {
                 p.finalizing = true;
+                p.exit_finalize_started = true;
                 p.profile_id.clone()
             });
         if let Some(prof_id) = finish_agy_login {
