@@ -1293,8 +1293,8 @@ pub fn build_view(
         .ok()?;
     let view = View::new(view)?;
     let wk = web_view_of(&view);
-    crate::browser_dialog::install(&wk);
     crate::browser_dialog::register(&wk, sink);
+    crate::browser_dialog::install(&wk);
     Some(view)
 }
 

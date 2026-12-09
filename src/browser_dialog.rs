@@ -18,7 +18,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::sel;
 use objc2_foundation::{NSArray, NSString, NSURL};
-use objc2_web_kit::{WKFrameInfo, WKWebView};
+use objc2_web_kit::{
+    WKFrameInfo, WKNavigationAction, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
+};
 
 use crate::browser::{Dialog, DialogKind, Event, Sink};
 
@@ -45,8 +47,18 @@ thread_local! {
 
 /// wry's own file chooser (the Finder's open panel), for choosers no agent answers.
 static WRY_OPEN_PANEL: std::sync::OnceLock<Imp> = std::sync::OnceLock::new();
+/// wry's own `createWebViewWithConfiguration:forNavigationAction:windowFeatures:` fallback.
+static WRY_CREATE_WEB_VIEW: std::sync::OnceLock<Imp> = std::sync::OnceLock::new();
 
 type OpenPanel = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut WKWebView, *mut AnyObject, *mut WKFrameInfo, *mut Block<dyn Fn(*const NSArray<NSURL>)>);
+type CreateWebView = unsafe extern "C-unwind" fn(
+    *mut AnyObject,
+    Sel,
+    *mut WKWebView,
+    *mut WKWebViewConfiguration,
+    *mut WKNavigationAction,
+    *mut WKWindowFeatures,
+) -> *mut WKWebView;
 
 /// The next file chooser of `web` takes these files (an agent's upload).
 pub fn upload_next(web: &WKWebView, files: Vec<std::path::PathBuf>) {
@@ -89,6 +101,52 @@ unsafe extern "C-unwind" fn open_panel(this: *mut AnyObject, cmd: Sel, web: *mut
     {
         done.call((std::ptr::null(),));
     }
+}
+
+/// Safe `WKUIDelegate` override for `createWebViewWithConfiguration:forNavigationAction:windowFeatures:`
+/// so `wry`'s unguarded `.unwrap()`s (nil `request.URL()`, nil `webview.window()`, or offscreen
+/// `window.screen()` during async `SOAuthorizationCoordinator::tryAuthorize`) never abort the app.
+unsafe extern "C-unwind" fn create_web_view(
+    this: *mut AnyObject,
+    cmd: Sel,
+    web: *mut WKWebView,
+    config: *mut WKWebViewConfiguration,
+    action: *mut WKNavigationAction,
+    features: *mut WKWindowFeatures,
+) -> *mut WKWebView {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> *mut WKWebView {
+        // SAFETY: WebKit hands live Objective-C objects (or null) on the main thread for this call.
+        let (Some(w), Some(cfg), Some(act), Some(feat)) =
+            (unsafe { (web.as_ref(), config.as_ref(), action.as_ref(), features.as_ref()) })
+        else {
+            return std::ptr::null_mut();
+        };
+        if let Some(sink) = PAGES.with_borrow(|p| p.get(&key(w)).cloned()) {
+            return match crate::browser_popup::handle_new_window(w, cfg, act, feat, &sink) {
+                Some(popup) => Retained::autorelease_return(popup),
+                None => std::ptr::null_mut(),
+            };
+        }
+        // Only delegate unregistered views to wry when every field wry unwraps is non-nil.
+        let safe_for_wry = unsafe {
+            act.request()
+                .URL()
+                .and_then(|u| u.absoluteString())
+                .is_some()
+                && w.window().and_then(|win| win.screen()).is_some()
+        };
+        if safe_for_wry && let Some(imp) = WRY_CREATE_WEB_VIEW.get() {
+            // SAFETY: wry's original method for this selector with validated non-nil inputs.
+            unsafe {
+                std::mem::transmute::<Imp, CreateWebView>(*imp)(
+                    this, cmd, web, config, action, features,
+                )
+            }
+        } else {
+            std::ptr::null_mut()
+        }
+    }));
+    res.unwrap_or(std::ptr::null_mut())
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -135,6 +193,19 @@ pub fn install(web: &WKWebView) {
                 && let Some(old) = objc2::ffi::method_setImplementation(m, std::mem::transmute::<OpenPanel, Imp>(open_panel))
             {
                 let _ = WRY_OPEN_PANEL.set(old);
+            }
+            // Safe new-window handler: avoids wry's `.unwrap()` aborts on nil URLs / hidden windows.
+            let cw = objc2::ffi::class_getInstanceMethod(
+                class,
+                sel!(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:),
+            );
+            if !cw.is_null()
+                && let Some(old) = objc2::ffi::method_setImplementation(
+                    cw,
+                    std::mem::transmute::<CreateWebView, Imp>(create_web_view),
+                )
+            {
+                let _ = WRY_CREATE_WEB_VIEW.set(old);
             }
         }
     }

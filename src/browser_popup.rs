@@ -439,24 +439,54 @@ fn sheet(web: &WKWebView, kind: crate::browser::DialogKind, message: &NSString, 
     alert.beginSheetModalForWindow_completionHandler(&window, Some(&block));
 }
 
-/// A pop-up's own new window: another pop-up when it is one (and the user's), else a page in the
-/// panel of the page that opened the first.
-fn new_window_of_popup(web: &WKWebView, config: &WKWebViewConfiguration, action: &WKNavigationAction, features: &WKWindowFeatures) -> Option<Retained<WKWebView>> {
-    let (_, sink) = find(web)?;
+/// Converts an optional WebKit navigation URL into a non-empty fallback URL for `Event::OpenHere`.
+fn non_empty_url(url: Option<&str>) -> Option<&str> {
+    url.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Shared safe handler for WebKit's `webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:`
+/// (replaces `wry`'s unguarded `.unwrap()` path on panel views and serves popup delegates alike).
+pub(crate) fn handle_new_window(
+    web: &WKWebView,
+    config: &WKWebViewConfiguration,
+    action: &WKNavigationAction,
+    features: &WKWindowFeatures,
+    sink: &Sink,
+) -> Option<Retained<WKWebView>> {
     // SAFETY: plain getters of the objects WebKit hands, on the main thread.
     let (size, sized, url) = unsafe {
-        let size = features.width().zip(features.height()).map(|(w, h)| (w.doubleValue(), h.doubleValue()));
+        let size = features
+            .width()
+            .zip(features.height())
+            .map(|(w, h)| (w.doubleValue(), h.doubleValue()));
         let sized = size.is_some() || features.x().is_some() || features.y().is_some();
-        let url = action.request().URL().and_then(|u| u.absoluteString()).map(|s| s.to_string()).unwrap_or_default();
+        let url = action
+            .request()
+            .URL()
+            .and_then(|u| u.absoluteString())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
         (size, sized, url)
     };
-    if let Some(popup) = request(web, &url, config, sized, size, &sink) {
+    if let Some(popup) = request(web, &url, config, sized, size, sink) {
         return popup;
     }
-    if !url.is_empty() {
-        sink.push(Event::OpenHere(url));
+    if let Some(target) = non_empty_url(Some(&url)) {
+        sink.push(Event::OpenHere(target.to_string()));
     }
     None
+}
+
+/// A pop-up's own new window: another pop-up when it is one (and the user's), else a page in the
+/// panel of the page that opened the first.
+fn new_window_of_popup(
+    web: &WKWebView,
+    config: &WKWebViewConfiguration,
+    action: &WKNavigationAction,
+    features: &WKWindowFeatures,
+) -> Option<Retained<WKWebView>> {
+    let (_, sink) = find(web)?;
+    handle_new_window(web, config, action, features, &sink)
 }
 
 define_class!(
@@ -470,7 +500,10 @@ define_class!(
     unsafe impl WKUIDelegate for PopupDelegate {
         #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
         fn create_web_view(&self, web: &WKWebView, config: &WKWebViewConfiguration, action: &WKNavigationAction, features: &WKWindowFeatures) -> Option<Retained<WKWebView>> {
-            new_window_of_popup(web, config, action, features)
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                new_window_of_popup(web, config, action, features)
+            }))
+            .unwrap_or(None)
         }
 
         // The page's dialogs: a sheet on the pop-up's window.
@@ -569,5 +602,16 @@ mod tests {
         assert_eq!(title_for("http://localhost:5173/auth"), "localhost");
         assert_eq!(title_for("about:blank"), "about:blank");
         assert_eq!(title_for(""), "");
+    }
+
+    #[test]
+    fn skips_empty_urls_in_new_window_fallback() {
+        assert_eq!(non_empty_url(None), None);
+        assert_eq!(non_empty_url(Some("")), None);
+        assert_eq!(non_empty_url(Some("   ")), None);
+        assert_eq!(
+            non_empty_url(Some(" https://example.com/auth ")),
+            Some("https://example.com/auth")
+        );
     }
 }
