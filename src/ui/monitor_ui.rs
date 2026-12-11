@@ -172,7 +172,7 @@ impl App {
         let now = Instant::now();
         let now_unix = profiles::now_unix_secs();
         let profiles = self.effective_profiles();
-        let cur_agent_pane = self.current_pane().filter(|pid| self.panes.get(pid).is_some_and(|x| x.is_live() && x.tracker.agent.is_some_and(profiles::supports_profile)));
+        let cur_agent_pane = self.current_pane().filter(|pid| self.panes.get(pid).is_some_and(|x| x.alive() && x.tracker.agent.is_some_and(profiles::supports_profile)));
         let cur_pane_agent = cur_agent_pane.and_then(|pid| self.panes.get(&pid)?.tracker.agent);
         let cur_pane_profile = cur_agent_pane.and_then(|pid| {
             let pane = self.panes.get(&pid)?;

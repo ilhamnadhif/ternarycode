@@ -266,13 +266,7 @@ impl App {
                 let agent = self
                     .panes
                     .get(&tab.focused)
-                    .and_then(|pane| {
-                        if pane.mode == tc_core::model::PaneMode::Chat {
-                            self.chats.get(&tab.focused).map(|c| c.agent).or(pane.last_agent)
-                        } else {
-                            pane.tracker.agent
-                        }
-                    })
+                    .and_then(|pane| pane.tracker.agent)
                     .filter(|a| super::agent_logo::has(*a));
                 (i, label, waiting, doing, tab.focused, progress, web, agent)
             })
@@ -927,40 +921,36 @@ impl App {
                 }
                 header.bottom() + 4.0
             };
-            let is_chat = self.pane_mode(pane_id) == tc_core::model::PaneMode::Chat;
             // Notices: a session to resume under the header; at the foot an agent's question,
             // a usage limit, a failed command or an ended shell.
             let inset = |h: f32, top: f32| Rect::from_min_size(pos2(rect.left() + 8.0, top), vec2((rect.width() - 16.0).max(40.0), h));
-            if !is_chat && self.panes.get(&pane_id).is_some_and(|x| x.resume.is_some() && x.rate_limit.is_none()) {
+            if self.panes.get(&pane_id).is_some_and(|x| x.resume.is_some() && x.rate_limit.is_none()) {
                 let n = inset(kit::NOTICE_H, notice_top);
                 self.resume_banner(ui, pane_id, n, false);
                 term_rect.min.y = n.bottom() + 4.0;
             }
             let foot = |h: f32| Rect::from_min_max(pos2(rect.left() + 8.0, rect.bottom() - 8.0 - h), pos2(rect.right() - 8.0, rect.bottom() - 8.0));
-            if !is_chat && self.panes.get(&pane_id).is_some_and(|x| x.rate_limit.is_some()) {
+            if self.panes.get(&pane_id).is_some_and(|x| x.rate_limit.is_some()) {
                 let n = foot(kit::NOTICE_H);
                 self.rate_limit_notice(ui, pane_id, n);
                 term_rect.max.y = n.top() - 4.0;
-            } else if !is_chat && self.panes.get(&pane_id).is_some_and(|x| x.exit.is_some() && !x.alive()) {
+            } else if self.panes.get(&pane_id).is_some_and(|x| x.exit.is_some() && !x.alive()) {
                 let n = foot(kit::NOTICE_H);
                 self.exit_bar(ui, pane_id, n);
                 term_rect.max.y = n.top() - 4.0;
-            } else if !is_chat
-                && self.panes.get(&pane_id).is_some_and(|x| x.tracker.status == Status::NeedsInput && x.tracker.agent.is_some())
+            } else if self.panes.get(&pane_id).is_some_and(|x| x.tracker.status == Status::NeedsInput && x.tracker.agent.is_some())
                 && term_rect.height() > 140.0
             {
                 let n = foot(kit::NOTICE_H);
                 self.approval_bar(ui, pane_id, n);
                 term_rect.max.y = n.top() - 4.0;
-            } else if !is_chat
-                && self.panes.get(&pane_id).is_some_and(|x| matches!(x.tracker.status, Status::Failed(_)) && x.tracker.unseen && x.alive())
+            } else if self.panes.get(&pane_id).is_some_and(|x| matches!(x.tracker.status, Status::Failed(_)) && x.tracker.unseen && x.alive())
                 && term_rect.height() > 140.0
             {
                 let n = foot(kit::NOTICE_H);
                 self.failed_notice(ui, pane_id, n);
                 term_rect.max.y = n.top() - 4.0;
-            } else if !is_chat
-                && self.panes.get(&pane_id).is_some_and(crate::pane::Pane::turn_finished)
+            } else if self.panes.get(&pane_id).is_some_and(crate::pane::Pane::turn_finished)
                 && term_rect.height() > 140.0
             {
                 let n = foot(kit::NOTICE_H);
@@ -972,24 +962,6 @@ impl App {
             #[cfg(debug_assertions)]
             crate::devtest::record(format!("pane:{pane_id}"), term_rect);
             self.pane_rects.insert(pane_id, term_rect);
-            if is_chat {
-                if self.focus_request == Some(pane_id) {
-                    self.focus_request = None;
-                    if self.browser_focus.is_some() {
-                        self.keyboard_to_app();
-                    }
-                    if let Some(chat) = self.chats.get_mut(&pane_id) {
-                        chat.focus_composer = true;
-                    }
-                }
-                let chat_top = if single { rect.top() } else { rect.top() + PANE_HEADER_H };
-                let chat_area = Rect::from_min_max(
-                    pos2(rect.left(), chat_top),
-                    pos2(rect.right(), rect.bottom().max(chat_top)),
-                );
-                self.chat_pane_ui(ui, pane_id, chat_area, is_focused);
-                continue;
-            }
             self.term_rects.push((pane_id, term_rect.intersect(ui.clip_rect())));
             let request = self.focus_request == Some(pane_id);
             // The terminal is to take the keyboard: the page the user typed in lets go of it.
@@ -1521,79 +1493,35 @@ impl App {
         let Some(pane) = self.panes.get(&pane_id) else {
             return right;
         };
-        let is_chat = pane.mode == tc_core::model::PaneMode::Chat;
-        let unconnected = if is_chat { None } else { self.unconnected(pane).map(|a| (pane_id, a)) };
-        let session_id = if is_chat {
-            self.chats.get(&pane_id).and_then(|c| c.session_id.clone())
-        } else {
-            pane.agent_session.clone()
-        };
+        let unconnected = self.unconnected(pane).map(|a| (pane_id, a));
+        let session_id = pane.agent_session.clone();
 
         let sep_x = right - 6.0;
         let before_extras = right;
         right = sep_x - 7.0;
 
-        // Whisper-quiet borderless session pill:
-        // - In Chat mode: opens the in-Chat Session Switcher (`+ New`, copy ID, switch past sessions).
-        // - In Terminal mode: click copies the session ID.
-        if (is_chat || session_id.is_some())
+        // Whisper-quiet borderless session pill: a click copies the session's id.
+        if let Some(sid) = session_id
             && right - min_left >= 104.0
         {
-            let short: String = session_id
-                .as_deref()
-                .map(|s| s.chars().take(10).collect())
-                .unwrap_or_else(|| "Sessions".to_string());
+            let short: String = sid.chars().take(10).collect();
             let g = ui.painter().layout_no_wrap(short, style::mono(10.5), p.text_faint);
-            let caret_extra = if is_chat { 14.0 } else { 0.0 };
-            let gw = g.size().x + 12.0 + caret_extra;
+            let gw = g.size().x + 12.0;
             if right - gw >= min_left {
                 let sr = Rect::from_min_max(pos2(right - gw, cy - 10.5), pos2(right, cy + 10.5));
-                let pop_open = is_chat
-                    && self
-                        .chats
-                        .get(&pane_id)
-                        .is_some_and(|c| c.active_popover == crate::chat::ChatPopover::Sessions);
-                if is_chat
-                    && let Some(c) = self.chats.get_mut(&pane_id)
-                {
-                    c.session_anchor_rect = Some(sr);
-                }
-                #[cfg(debug_assertions)]
-                if is_chat {
-                    crate::devtest::record("chat-btn-sessions", sr);
-                }
-                let tip = match (&session_id, is_chat) {
-                    (Some(sid), true) => format!("Session {sid} · click to switch sessions or start new"),
-                    (None, true) => "Switch past sessions or start a new conversation".to_string(),
-                    (Some(sid), false) => format!("Session {sid} · click to copy"),
-                    (None, false) => String::new(),
-                };
                 let r = ui
                     .interact(sr, egui::Id::new(("session-micro", pane_id)), Sense::click())
-                    .on_hover_text(tip);
-                if r.hovered() || pop_open {
+                    .on_hover_text(format!("Session {sid} · click to copy"));
+                if r.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    ui.painter().rect_filled(sr, CornerRadius::same(6), if pop_open { p.subtle } else { p.hover });
+                    ui.painter().rect_filled(sr, CornerRadius::same(6), p.hover);
                 }
-                let fg = if pop_open || r.hovered() { p.text_muted } else { p.text_faint };
+                let fg = if r.hovered() { p.text_muted } else { p.text_faint };
                 let g_draw = ui.painter().layout_no_wrap(g.text().to_string(), style::mono(10.5), fg);
                 ui.painter().galley(pos2(sr.left() + 6.0, cy - g_draw.size().y * 0.5), g_draw, fg);
-                if is_chat {
-                    ui.painter().text(
-                        pos2(sr.right() - 8.0, cy),
-                        Align2::CENTER_CENTER,
-                        icons::CARET_DOWN,
-                        style::icon_font(9.5),
-                        fg,
-                    );
-                }
                 if r.clicked() {
-                    if is_chat {
-                        self.actions.push(Action::ChatOpenSessions(pane_id));
-                    } else if let Some(sid) = session_id {
-                        ui.ctx().copy_text(sid.clone());
-                        self.toast(format!("Copied session {sid}"));
-                    }
+                    ui.ctx().copy_text(sid.clone());
+                    self.toast(format!("Copied session {sid}"));
                 }
                 right = sr.left() - 8.0;
             }
@@ -1645,18 +1573,17 @@ impl App {
         let Some(pane) = self.panes.get(&pane_id) else {
             return;
         };
-        let is_chat = pane.mode == tc_core::model::PaneMode::Chat;
         let root = self.project(pane.project).map(|x| x.path.clone()).unwrap_or_default();
         let s = pane.tracker.status;
         let cy = rect.center().y;
-        let label = if is_chat { self.leaf_label(pane_id) } else { pane.name() };
+        let label = pane.name();
         let place = pane.place(&root);
         let message = pane.tracker.message.clone().filter(|_| s == Status::NeedsInput).map(|m| m.replacen(": ", " · ", 1));
         let doing = pane.program_title.clone();
         let tip = status::described(&pane.tracker);
-        let agent = pane.tracker.agent.or_else(|| is_chat.then_some(pane.last_agent).flatten());
+        let agent = pane.tracker.agent;
         let has_agent = agent.is_some();
-        let unconnected = if is_chat { None } else { self.unconnected(pane).map(|a| (pane_id, a)) };
+        let unconnected = self.unconnected(pane).map(|a| (pane_id, a));
         let quiet = matches!(s, Status::Idle | Status::Ended) || (s == Status::Unknown && !has_agent);
 
         // From the right: the menu, maximize/restore split pane, the account, how long, where it runs.
@@ -2092,10 +2019,7 @@ impl App {
             self.actions.push(Action::Resume(pane_id));
             ui.close();
         }
-        let is_chat_pane = self.pane_mode(pane_id) == tc_core::model::PaneMode::Chat;
-        if !is_chat_pane
-            && kit::menu_item(ui, Some(icons::BROOM), t("Clear Scrollback"), kit::keys(&Action::ClearScrollback), false).clicked()
-        {
+        if kit::menu_item(ui, Some(icons::BROOM), t("Clear Scrollback"), kit::keys(&Action::ClearScrollback), false).clicked() {
             self.actions.push(Action::FocusPane(pane_id));
             self.actions.push(Action::ClearScrollback);
             ui.close();

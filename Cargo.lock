@@ -4850,18 +4850,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tc-chat"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "tc-agent",
- "tc-core",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "tc-core"
 version = "0.1.0"
 dependencies = [
@@ -4995,7 +4983,6 @@ dependencies = [
  "sha2 0.11.1",
  "syntect",
  "tc-agent",
- "tc-chat",
  "tc-core",
  "tc-doc",
  "tc-git",

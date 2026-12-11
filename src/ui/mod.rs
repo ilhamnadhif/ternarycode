@@ -3,8 +3,6 @@
 pub mod agent_logo;
 pub mod automations_ui;
 pub mod caption;
-pub mod chat_autocomplete;
-pub mod chat_ui;
 pub mod dialogs;
 pub mod docview_ui;
 pub mod editor_ui;

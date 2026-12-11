@@ -636,8 +636,7 @@ impl App {
         let agent = pane.tracker.agent.or(pane.last_agent);
         let who = agent.map_or_else(|| pane.label(), |a| a.label().to_string());
         let task = pane.task.clone().or(tab_title).unwrap_or_else(|| pane.label());
-        let alive = pane.is_live();
-        let is_chat = pane.mode == tc_core::model::PaneMode::Chat;
+        let alive = pane.alive();
         let says = says(pane, item, &who, stats, &task);
 
         let inner = Rect::from_min_max(area.min + vec2(24.0, 20.0), area.max - vec2(24.0, 20.0));
@@ -742,7 +741,7 @@ impl App {
                     button(ui, kit::Kind::Ghost, Some(icons::ARROW_SQUARE_OUT), t("Open pane"), "O", Do::Open, "inbox-open");
                 } else {
                     let label = if item.kind == InboxKind::Ask {
-                        if is_chat { t("Answer in chat") } else { t("Answer in terminal") }
+                        t("Answer in terminal")
                     } else {
                         t("Open pane")
                     };
@@ -788,26 +787,7 @@ impl App {
         // On the inset sheet's colour, not the terminal's own background.
         let scheme = tc_term::scheme::Scheme { background: p.inset, ..base.scheme.clone() };
         let term_style = widget::TermStyle { font_size: size, cell: widget::cell_size(ui.ctx(), size), scheme: &scheme, ..base };
-        if is_chat {
-            let rect = tail.shrink2(vec2(10.0, 8.0));
-            let max_lines = (rect.height() / 16.0).floor().max(1.0) as usize;
-            let lines = self.chat_preview_lines(item.pane, max_lines);
-            let tp = ui.painter_at(rect.intersect(ui.clip_rect()));
-            for (i, line) in lines.iter().enumerate() {
-                let col = if line.starts_with("› ") {
-                    p.text
-                } else if line.starts_with("? ") || line.starts_with("! ") {
-                    p.warn
-                } else {
-                    p.text_muted
-                };
-                let mut job = egui::text::LayoutJob::simple_singleline(line.clone(), style::mono(style::DATA), col);
-                job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width().max(40.0));
-                let g = tp.layout_job(job);
-                tp.galley(pos2(rect.left(), rect.top() + i as f32 * 16.0), g, col);
-            }
-            self.shown_now.insert(item.pane, crate::pane::Shown::Preview);
-        } else if let Some(pane) = self.panes.get_mut(&item.pane) {
+        if let Some(pane) = self.panes.get_mut(&item.pane) {
             let rect = tail.shrink2(vec2(4.0, 1.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                 ui.set_clip_rect(rect.intersect(ui.clip_rect()));
@@ -866,41 +846,13 @@ impl App {
         match what {
             // As the pane's own notice does: Enter, or Esc, in its terminal.
             Do::Approve => {
-                if self.pane_mode(item.pane) == tc_core::model::PaneMode::Chat {
-                    if let Some(app) = self.chats.get(&item.pane).and_then(|c| c.pending_approval.clone()) {
-                        let opt_id = app
-                            .options
-                            .iter()
-                            .find(|o| o.decision == tc_chat::ApprovalDecision::AllowOnce)
-                            .map(|o| o.id.clone());
-                        self.actions.push(Action::ChatResolveApproval {
-                            pane: item.pane,
-                            request_id: app.request_id,
-                            decision: tc_chat::ApprovalDecision::AllowOnce,
-                            option_id: opt_id,
-                        });
-                    }
-                } else if let Some(pane) = self.panes.get_mut(&item.pane) {
+                if let Some(pane) = self.panes.get_mut(&item.pane) {
                     pane.entered(Instant::now());
                     pane.input(b"\r".to_vec());
                 }
             }
             Do::Reject => {
-                if self.pane_mode(item.pane) == tc_core::model::PaneMode::Chat {
-                    if let Some(app) = self.chats.get(&item.pane).and_then(|c| c.pending_approval.clone()) {
-                        let opt_id = app
-                            .options
-                            .iter()
-                            .find(|o| o.decision == tc_chat::ApprovalDecision::Deny)
-                            .map(|o| o.id.clone());
-                        self.actions.push(Action::ChatResolveApproval {
-                            pane: item.pane,
-                            request_id: app.request_id,
-                            decision: tc_chat::ApprovalDecision::Deny,
-                            option_id: opt_id,
-                        });
-                    }
-                } else if let Some(pane) = self.panes.get_mut(&item.pane) {
+                if let Some(pane) = self.panes.get_mut(&item.pane) {
                     pane.input(vec![0x1b]);
                 }
                 self.actions.push(Action::MarkSeen(item.pane));

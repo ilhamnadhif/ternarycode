@@ -442,10 +442,7 @@ impl App {
                 let mut it = Item::new(Lead::Agent(preset.agent), preset.name.clone(), Action::RunPreset(preset.id.clone()));
                 it.detail = preset.command.clone();
                 it.mono_detail = true;
-                it.right = Right::Word(match preset.agent {
-                    Some(a) if a != AgentKind::Custom => t("Chat UI").to_string(),
-                    other => self.hooks_note(other.unwrap_or(AgentKind::Custom)),
-                });
+                it.right = Right::Word(self.hooks_note(preset.agent.unwrap_or(AgentKind::Custom)));
                 it.group = tf("Run agent in {}", &[&project]);
                 items.push(it);
             }
@@ -686,7 +683,6 @@ impl App {
         // The lines: Mono Small, 14 apart, under the header.
         let lines: Vec<String> = match (file, pane) {
             (Some(f), _) => file_head(f).as_ref().clone(),
-            (None, Some(x)) if x.mode == tc_core::model::PaneMode::Chat => self.chat_preview_lines(x.id, 12),
             (None, Some(x)) => tc_term::core::tail_text(&x.shared, 12),
             _ => Vec::new(),
         };

@@ -173,6 +173,33 @@ pub fn command_program(command: &str) -> Option<&str> {
     command.split_whitespace().next()
 }
 
+/// A preset's command as its program and its arguments, single and double quotes keeping a
+/// word with spaces together (`"/opt/my tools/agy" --flag`). None for an empty command.
+pub fn split_command_line(command: &str) -> Option<(String, Vec<String>)> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for c in command.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    parts.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    let mut it = parts.into_iter();
+    let program = it.next()?;
+    Some((program, it.collect()))
+}
+
 /// The file name in a path, also a Windows one, without `.exe`.
 fn basename(s: &str) -> &str {
     let name = s.rsplit(['/', '\\']).next().unwrap_or(s);
@@ -268,6 +295,17 @@ mod tests {
 
     fn v(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn splits_command_lines_with_quotes() {
+        let (p, args) = split_command_line(r#"claude --model "claude-opus-4-6" --verbose"#).unwrap();
+        assert_eq!(p, "claude");
+        assert_eq!(args, vec!["--model", "claude-opus-4-6", "--verbose"]);
+        let (p, args) = split_command_line(r#""/opt/my tools/agy" --flag"#).unwrap();
+        assert_eq!(p, "/opt/my tools/agy");
+        assert_eq!(args, vec!["--flag"]);
+        assert!(split_command_line("   ").is_none());
     }
 
     #[test]

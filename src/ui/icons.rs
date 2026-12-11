@@ -1,7 +1,7 @@
 //! Icons: the bundled Phosphor glyphs (`icon_codes.rs`, used inside ordinary text such as
 //! `format!("{} Refresh", icons::ARROWS_CLOCKWISE)`) and VS Code Material Icon Theme–inspired
-//! custom vector file & color-coded folder icons painted crisply in the file tree, editor tabs,
-//! autocomplete pickers, and chat attachments.
+//! custom vector file & color-coded folder icons painted crisply in the file tree and editor
+//! tabs.
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Stroke, pos2, vec2};
 

@@ -255,7 +255,6 @@ enum RowAction {
     SignIn,
     AgySwitch,
     AgySave,
-    AgyRestartChats,
     Edit,
     Delete,
 }
@@ -416,7 +415,6 @@ impl App {
         }
         let can_drag = profiles.len() > 1 && search.trim().is_empty();
         let agy_count = profiles.iter().filter(|pr| pr.agent == AgentKind::Antigravity).count();
-        let open_agy_chats = self.open_agy_chat_count();
         let agy_busy = self.agy_vault_busy;
         let mut row_rects: Vec<Rect> = Vec::with_capacity(profiles.len());
 
@@ -623,12 +621,6 @@ impl App {
                                 .clicked()
                         {
                             row_action = Some((prof.id.clone(), RowAction::AgySave));
-                        }
-                        if is_active_agy
-                            && open_agy_chats > 0
-                            && kit::menu_item(ui, Some(icons::ARROWS_CLOCKWISE), t("Reconnect open Antigravity chats"), None, false).clicked()
-                        {
-                            row_action = Some((prof.id.clone(), RowAction::AgyRestartChats));
                         }
                         if matches!(rt.state, ProfileState::RateLimited | ProfileState::Cooldown)
                             && kit::menu_item(ui, Some(icons::ARROW_COUNTER_CLOCKWISE), t("Clear cooldown"), None, false).clicked()
@@ -844,7 +836,6 @@ impl App {
                 RowAction::SignIn => self.actions.push(Action::LoginProfile(id)),
                 RowAction::AgySwitch => self.actions.push(Action::AgySwitchAccount(id)),
                 RowAction::AgySave => self.actions.push(Action::AgySaveAccount(id)),
-                RowAction::AgyRestartChats => self.actions.push(Action::AgyRestartChats),
                 RowAction::Edit => {
                     if let Some(prof) = profiles.iter().find(|x| x.id == id) {
                         self.profile_draft = Some(ProfileDraft::from_profile(prof));
@@ -1184,7 +1175,7 @@ impl App {
         let mut sessions: Vec<_> = self
             .panes
             .values()
-            .filter(|x| x.is_live() && (x.tracker.agent.is_some() || x.active_profile.is_some()))
+            .filter(|x| x.alive() && (x.tracker.agent.is_some() || x.active_profile.is_some()))
             .map(|x| {
                 let task = x.task.clone().or_else(|| x.tracker.message.clone());
                 (x.id, self.project_label(x.project), x.label(), x.active_profile.clone(), x.tracker.status, status::age(x.tracker.since), task)

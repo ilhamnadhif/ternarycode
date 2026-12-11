@@ -36,7 +36,6 @@ pub use browser_linux as browser_input;
 #[cfg(target_os = "linux")]
 pub use browser_linux as browser_popup;
 pub mod cli;
-pub mod chat;
 pub mod companion;
 pub mod companion_relay;
 #[cfg(debug_assertions)]

@@ -344,9 +344,6 @@ pub struct ProjectSave {
     /// Global one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_profile: Option<String>,
-    /// Last view mode chosen for agent tabs in this project (`terminal` or `chat`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_pane_mode: Option<PaneMode>,
 }
 
 /// What a project's commit button does (its ▾ menu), and whether its pull requests start as
@@ -461,41 +458,33 @@ pub struct PaneSave {
     /// Active multi-account profile id bound to this pane (e.g. `claude1`, `chatgpt2`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
-    /// Presentation mode for an agent pane (`terminal` PTY vs structured `chat` UI).
-    #[serde(default, skip_serializing_if = "PaneMode::is_terminal")]
-    pub mode: PaneMode,
-    /// Lightweight metadata for a hybrid Chat pane (transcript lives in CLI session files on disk).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Written by the versions that could show an agent as a chat (0.3.46 to 0.3.59), only
+    /// read now: whether the pane showed as one (`chat`), and what that chat was saved with
+    /// (see [`PaneSave::chat_session`]).
+    #[serde(default, skip_serializing)]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing)]
     pub chat: Option<ChatPaneSave>,
 }
 
-/// Whether an agent pane currently presents its native PTY terminal or structured Chat UI.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PaneMode {
-    #[default]
-    Terminal,
-    Chat,
-}
-
-impl PaneMode {
-    pub fn is_terminal(&self) -> bool {
-        matches!(self, PaneMode::Terminal)
+impl PaneSave {
+    /// The agent and the conversation (the agent's id for it) of a pane an earlier version
+    /// saved while it showed as a chat: its terminal offers to resume that conversation.
+    pub fn chat_session(&self) -> Option<(AgentKind, &str)> {
+        if self.mode.as_deref() != Some("chat") {
+            return None;
+        }
+        let chat = self.chat.as_ref()?;
+        Some((chat.agent.or(self.agent)?, chat.session_id.as_deref()?))
     }
 }
 
-/// Minimal persisted state for a hybrid Chat pane so workspace saves stay tiny and fast.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// What a pane shown as a chat was saved with: its agent and the agent's id for the
+/// conversation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct ChatPaneSave {
     pub agent: Option<AgentKind>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
 }
 
@@ -1458,6 +1447,34 @@ mod tests {
         s.custom_accent = Some("not-a-hex".into());
         assert!(s.sanitize());
         assert!(s.custom_accent.is_none());
+    }
+
+    /// A workspace saved while agents showed as chats (0.3.46 to 0.3.59) still reads: the
+    /// conversation of such a pane is kept for its terminal to resume, and none of it is
+    /// written back.
+    #[test]
+    fn panes_saved_as_chats_read_and_are_written_as_terminals() {
+        let p: ProjectSave = serde_json::from_str(
+            r#"{"id": 1, "name": "api", "path": "/tmp/api", "last_pane_mode": "chat", "panes": [
+                {"id": 10, "agent": "claude", "preset": "claude", "mode": "chat",
+                 "chat": {"agent": "claude", "model": "opus", "effort": "high", "mode": "plan", "session_id": "0b1c-2d"}},
+                {"id": 11, "mode": "terminal"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(p.panes.len(), 2);
+        assert_eq!(p.panes[0].chat_session(), Some((AgentKind::Claude, "0b1c-2d")));
+        assert_eq!(p.panes[1].chat_session(), None);
+        // A pane switched back to its terminal kept its chat's facts: that conversation is not
+        // the terminal's any more.
+        let back: PaneSave = serde_json::from_str(r#"{"id": 12, "agent": "codex", "mode": "terminal", "chat": {"agent": "claude", "session_id": "0b1c-2d"}}"#).unwrap();
+        assert_eq!(back.chat_session(), None);
+        // The chat's agent, else the pane's; without a conversation there is nothing to resume.
+        let own: PaneSave = serde_json::from_str(r#"{"id": 13, "agent": "codex", "mode": "chat", "chat": {"session_id": "s1"}}"#).unwrap();
+        assert_eq!(own.chat_session(), Some((AgentKind::Codex, "s1")));
+        let fresh: PaneSave = serde_json::from_str(r#"{"id": 14, "agent": "codex", "mode": "chat", "chat": {"agent": "codex"}}"#).unwrap();
+        assert_eq!(fresh.chat_session(), None);
+        let out = serde_json::to_string(&p).unwrap();
+        assert!(!out.contains("chat") && !out.contains("mode"), "{out}");
     }
 
     #[test]

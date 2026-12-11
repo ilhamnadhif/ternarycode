@@ -366,7 +366,6 @@ impl App {
     }
 
     pub fn lsp_path_found(&mut self, ctx: &egui::Context, path: OsString) {
-        tc_chat::seed_user_path(path.clone());
         self.lsp.path_env = Some(path);
         // Servers missing on the system PATH may be on the user's.
         let missing: Vec<ServerKey> = self

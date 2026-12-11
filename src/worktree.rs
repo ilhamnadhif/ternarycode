@@ -588,58 +588,33 @@ impl App {
         // The trusted setup command (if any), then the agent (optionally with an initial prompt).
         if let Some(preset) = self.presets().into_iter().find(|p| p.id == made.preset) {
             let profile = preset.agent.and_then(|a| self.preferred_profile_for(a, Some(id)));
+            let base_cmd = match (&made.initial_prompt, preset.agent) {
+                (Some(prompt), Some(agent_kind)) if !prompt.trim().is_empty() => {
+                    let prompt_dir = crate::paths::data_dir().join("worktree-prompts");
+                    let _ = std::fs::create_dir_all(&prompt_dir);
+                    let prompt_file = prompt_dir.join(format!("wt-{id}.txt"));
+                    let powershell = cfg!(windows);
+                    let fish = crate::automations::is_fish_shell();
+                    crate::automations::write_prompt_files(&prompt_file, prompt, powershell);
+                    let expr = crate::automations::prompt_shell_expr(&prompt_file, powershell, fish);
+                    crate::automations::build_live_base_command(
+                        agent_kind,
+                        &preset.command,
+                        &expr,
+                        prompt,
+                        crate::automations::SessionArg::Fresh,
+                        self.skips_permissions(agent_kind),
+                    )
+                }
+                _ => preset.command.clone(),
+            };
+            let agent = self.launch_command_for_profile(&preset, &base_cmd, profile.as_ref());
             let run = setup.run.trim();
-            if run.is_empty() && let Some(agent_kind) = preset.agent.filter(|a| *a != tc_core::agent::AgentKind::Custom) {
-                if let Some(p) = self.panes.get_mut(&pane) {
-                    if p.alive() {
-                        p.drop_shell_for_respawn();
-                    }
-                    p.mode = tc_core::model::PaneMode::Chat;
-                    p.preset = Some(preset.id.clone());
-                    p.active_profile = profile.as_ref().map(|pr| pr.id.clone());
-                    p.last_agent = Some(agent_kind);
-                    p.tracker.agent = Some(agent_kind);
-                }
-                if let Some(proj) = self.project_mut(id) {
-                    proj.last_pane_mode = Some(tc_core::model::PaneMode::Chat);
-                }
-                let mut session = crate::chat::ChatSession::new(agent_kind, None, None);
-                if session.mode.is_none() {
-                    session.mode = self.default_chat_mode_for(agent_kind);
-                }
-                self.chats.insert(pane, session);
-                self.ensure_chat_driver(pane);
-                if let Some(prompt) = made.initial_prompt.as_deref().filter(|s| !s.trim().is_empty()) {
-                    self.chat_send_prompt(pane, prompt.to_string());
-                }
-            } else {
-                let base_cmd = match (&made.initial_prompt, preset.agent) {
-                    (Some(prompt), Some(agent_kind)) if !prompt.trim().is_empty() => {
-                        let prompt_dir = crate::paths::data_dir().join("worktree-prompts");
-                        let _ = std::fs::create_dir_all(&prompt_dir);
-                        let prompt_file = prompt_dir.join(format!("wt-{id}.txt"));
-                        let powershell = cfg!(windows);
-                        let fish = crate::automations::is_fish_shell();
-                        crate::automations::write_prompt_files(&prompt_file, prompt, powershell);
-                        let expr = crate::automations::prompt_shell_expr(&prompt_file, powershell, fish);
-                        crate::automations::build_live_base_command(
-                            agent_kind,
-                            &preset.command,
-                            &expr,
-                            prompt,
-                            crate::automations::SessionArg::Fresh,
-                            self.skips_permissions(agent_kind),
-                        )
-                    }
-                    _ => preset.command.clone(),
-                };
-                let agent = self.launch_command_for_profile(&preset, &base_cmd, profile.as_ref());
-                let line = if run.is_empty() { agent } else { crate::ship::chain(&[run.to_string(), agent]) };
-                if let Some(p) = self.panes.get_mut(&pane) {
-                    p.preset = Some(preset.id.clone());
-                    p.active_profile = profile.map(|pr| pr.id);
-                    p.type_command(line);
-                }
+            let line = if run.is_empty() { agent } else { crate::ship::chain(&[run.to_string(), agent]) };
+            if let Some(p) = self.panes.get_mut(&pane) {
+                p.preset = Some(preset.id.clone());
+                p.active_profile = profile.map(|pr| pr.id);
+                p.type_command(line);
             }
         }
         let text = if copied.is_empty() {

@@ -1551,7 +1551,7 @@ impl App {
                                 kit::paint_kbd_text(painter, pos2(right - kw, cy), &key, &p);
                                 right -= kw + 12.0;
                             }
-                            if preset.agent == Some(AgentKind::Custom) && no_hooks.get(i).copied().unwrap_or(false) {
+                            if no_hooks.get(i).copied().unwrap_or(false) {
                                 let g = painter.layout_no_wrap(t("no hooks").to_string(), FontId::proportional(style::SMALL), p.warn);
                                 right -= g.size().x;
                                 painter.galley(pos2(right, cy - g.size().y / 2.0), g, p.warn);
@@ -1767,17 +1767,13 @@ impl App {
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             let name = chosen.as_ref().map(|x| x.name.clone()).unwrap_or_default();
-                            let (status, text, note_text) = if kind != AgentKind::Custom {
-                                (
-                                    Some(tc_core::status::Status::Done),
-                                    t("Chat UI · Native").to_string(),
-                                    tf("Status, approvals, and usage come directly from {}.", &[&name]),
-                                )
-                            } else if hooked {
+                            let (status, text, note_text) = if hooked {
                                 let label = tf("Hooks · {}", &[hooks.trim_start_matches("hooks · ")]);
                                 (Some(tc_core::status::Status::Done), label, tf("Needs input, Done and Failed come from {} itself.", &[&name]))
-                            } else {
+                            } else if kind == AgentKind::Custom {
                                 (None, t("Custom").to_string(), t("The status comes from the terminal.").to_string())
+                            } else {
+                                (Some(tc_core::status::Status::Unknown), t("No hooks · shows “Active”").to_string(), t("Settings → Agents connects it.").to_string())
                             };
                             match status {
                                 Some(s) => {

@@ -57,18 +57,7 @@ impl App {
     /// What a pane is called (a tab, a tile): a terminal's label, or a browser's page.
     pub fn leaf_label(&self, id: PaneId) -> String {
         match (self.panes.get(&id), self.browsers.get(&id)) {
-            (Some(p), _) => {
-                if p.mode == tc_core::model::PaneMode::Chat
-                    && p.title.is_none()
-                    && let Some(c) = self.chats.get(&id)
-                {
-                    return p
-                        .conversation_name()
-                        .unwrap_or_else(|| c.agent.label())
-                        .to_string();
-                }
-                p.name()
-            }
+            (Some(p), _) => p.name(),
             (None, Some(b)) => b.label(),
             _ => String::new(),
         }
@@ -872,10 +861,7 @@ impl App {
     fn picker_target_pane(&self, id: PaneId) -> Option<PaneId> {
         let b = self.browsers.get(&id)?;
         if let Some(owner) = b.owner
-            && self
-                .panes
-                .get(&owner)
-                .is_some_and(|p| p.alive() || p.mode == tc_core::model::PaneMode::Chat)
+            && self.panes.get(&owner).is_some_and(crate::pane::Pane::alive)
         {
             return Some(owner);
         }

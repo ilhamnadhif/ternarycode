@@ -14,6 +14,9 @@ cargo build -p tc-lsp --bin tc-fake-lsp >/dev/null 2>&1 || { echo "fake language
 FAKE_LSP="$ROOT/target/debug/tc-fake-lsp"
 LSP="$FAKE_LSP"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/tc-e2e.XXXXXX")
+# The accounts' keyring is a folder here, never the system's (a scenario that signs in or switches
+# an Antigravity account would otherwise change the developer's own login).
+export TERNARYCODE_DEV_KEYRING_DIR="$WORK/keyring"
 BIN="$ROOT/target/debug/ternarycode"
 ONLY="${1:-}"
 PASS=0; FAIL=0
