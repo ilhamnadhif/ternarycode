@@ -69,30 +69,6 @@ impl ScheduleKind {
             _ => "Sun",
         }
     }
-
-    pub fn cron_string(&self) -> String {
-        match self {
-            Self::Interval { every_minutes } => {
-                let m = (*every_minutes).max(1);
-                if m < 60 {
-                    format!("*/{m} * * * *")
-                } else if m % 60 == 0 {
-                    format!("0 */{} * * *", (m / 60).max(1))
-                } else {
-                    format!("every {m}m")
-                }
-            }
-            Self::Daily { hour, minute } => format!("{minute} {hour} * * *"),
-            Self::Weekdays { hour, minute } => format!("{minute} {hour} * * 1-5"),
-            Self::Weekly { weekday, hour, minute } => {
-                let dow = (weekday % 7 + 1) % 7; // 0=Mon -> 1, ..., 6=Sun -> 0
-                format!("{minute} {hour} * * {dow}")
-            }
-            Self::Cron { expr } => expr.trim().to_string(),
-            Self::Once { at_epoch_secs } => format_local_hm(*at_epoch_secs),
-        }
-    }
-
     pub fn short_label(&self) -> String {
         match self {
             Self::Interval { every_minutes } => {
@@ -389,15 +365,6 @@ pub enum ExecutionMode {
     Background,
 }
 
-impl ExecutionMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::LiveSession => "Live session",
-            Self::Background => "Background",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionMode {
@@ -478,18 +445,6 @@ pub enum RunStatus {
     Clean,
     Failed,
     Cancelled,
-}
-
-impl RunStatus {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Running => "Running",
-            Self::NeedsReview => "Needs review",
-            Self::Clean => "Clean",
-            Self::Failed => "Failed",
-            Self::Cancelled => "Cancelled",
-        }
-    }
 }
 
 /// One historical or active execution of an automation.
@@ -656,21 +611,6 @@ impl Automation {
     pub fn next_run_number(&self) -> u32 {
         self.runs.iter().map(|r| r.run_number).max().unwrap_or(0) + 1
     }
-
-    pub fn agent_label(&self) -> &'static str {
-        automation_agent_label(self.agent)
-    }
-
-    pub fn account_label(&self) -> String {
-        if self.agent == AgentKind::Custom {
-            return "Shell".into();
-        }
-        match &self.profile_id {
-            Some(id) if !id.is_empty() => id.clone(),
-            _ if profiles::supports_profile(self.agent) => "Auto-failover".into(),
-            _ => "Default".into(),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -725,28 +665,6 @@ pub enum CadenceKind {
     Weekly,
     Cron,
     Once,
-}
-
-impl CadenceKind {
-    pub const ALL: [Self; 6] = [
-        Self::Interval,
-        Self::Daily,
-        Self::Weekdays,
-        Self::Weekly,
-        Self::Cron,
-        Self::Once,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Interval => "Interval",
-            Self::Daily => "Daily",
-            Self::Weekdays => "Weekdays",
-            Self::Weekly => "Weekly",
-            Self::Cron => "Custom cron",
-            Self::Once => "One-shot",
-        }
-    }
 }
 
 pub const STARTER_TEMPLATES: &[AutomationTemplate] = &[
@@ -882,13 +800,6 @@ impl AutomationDraft {
         self.prompt = tpl.prompt.into();
         self.nl_mode = false;
     }
-
-    pub fn from_template(tpl: &AutomationTemplate, project_path: PathBuf, project_name: String) -> Self {
-        let mut d = Self::new_for(project_path, project_name);
-        d.apply_template(tpl);
-        d
-    }
-
     pub fn from_automation(a: &Automation) -> Self {
         let (cadence_kind, time_text, weekday) = match &a.schedule {
             ScheduleKind::Interval { every_minutes } => (CadenceKind::Interval, every_minutes.to_string(), 0),
@@ -1187,16 +1098,6 @@ pub fn format_countdown(next_epoch: i64, now_epoch: i64) -> String {
         format!("in {}h {}m", diff / 3600, (diff % 3600) / 60)
     } else {
         format!("in {}d", diff / 86400)
-    }
-}
-
-pub fn format_duration(secs: u64) -> String {
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        format!("{}m {:02}s", secs / 60, secs % 60)
-    } else {
-        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
     }
 }
 

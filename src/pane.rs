@@ -400,8 +400,6 @@ pub struct Pane {
     pub dismissed_limit_patterns: Vec<&'static str>,
     /// Suppresses rate-limit re-scanning immediately after failover until new output replaces old text.
     pub limit_ignore_until: Option<Instant>,
-    /// Quick composer draft text for sending follow-up instructions directly to an agent pane.
-    pub composer_text: String,
 }
 
 impl Pane {
@@ -492,7 +490,6 @@ impl Pane {
             dismissed_limit_sigs: Vec::new(),
             dismissed_limit_patterns: Vec::new(),
             limit_ignore_until: None,
-            composer_text: String::new(),
         };
         if start {
             pane.start_shell(spawn);

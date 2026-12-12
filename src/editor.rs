@@ -208,11 +208,6 @@ impl Find {
     }
 }
 
-/// Every occurrence of `query` in `text`, ignoring ASCII case, in order.
-pub fn find_all(text: &str, query: &str) -> Vec<Match> {
-    find_all_case(text, query, false)
-}
-
 /// Every occurrence of `query` in `text` (in case too when `case`), in order.
 pub fn find_all_case(text: &str, query: &str, case: bool) -> Vec<Match> {
     let mut out = Vec::new();
@@ -1292,7 +1287,7 @@ mod tests {
     #[test]
     fn find_ignores_case_and_steps_around_the_caret() {
         let text = "fn Main() {}\nlet main = 1; // é main\n";
-        let m = find_all(text, "MAIN");
+        let m = find_all_case(text, "MAIN", false);
         assert_eq!(m.len(), 3);
         assert_eq!(m[0], Match { line: 0, col: (3, 7), chars: (3, 7) });
         assert_eq!(m[1].line, 1);
@@ -1307,7 +1302,7 @@ mod tests {
         assert_eq!(f.step(true, 0).map(|m| m.col.0), Some(19));
         assert_eq!(f.step(true, 0).map(|m| m.col.0), Some(3));
         assert_eq!(f.step(false, 0).map(|m| m.col.0), Some(19));
-        assert!(find_all("abc", "").is_empty());
+        assert!(find_all_case("abc", "", false).is_empty());
         let g = Find { query: ":42".into(), ..Default::default() };
         assert_eq!(g.goto_line(), Some(41));
     }

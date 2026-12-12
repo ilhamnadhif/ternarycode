@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 
 use tc_core::model::{ProjectSave, SavedDir, SavedLayout, TabSave, WorktreeSave, WorktreeSetup};
 use tc_core::{PaneId, ProjectId};
-use eframe::egui::Rect;
 use tc_term::layout::{Layout, SplitDir};
 
 pub struct Tab {
@@ -146,67 +145,12 @@ pub struct Panel {
 
 /// The share of the area the Browser panel takes by default, and its bounds.
 pub const PANEL_SHARE: f32 = 0.5;
-/// The least width a Browser panel gets (a page narrower than this is a phone's).
-pub const PANEL_MIN: f32 = 440.0;
 /// Default and bounds (px) for the slim right navigator rail (`Files` / `Changes` / `History` / `Services`).
 pub const PANEL_RAIL_W: f32 = 280.0;
 pub const PANEL_RAIL_MIN: f32 = 200.0;
 pub const PANEL_RAIL_MAX: f32 = 560.0;
 /// Default left-terminal ratio when Split-beside-Terminal is active in the Center Stage.
 pub const STAGE_SPLIT_DEFAULT: f32 = 0.46;
-
-/// Where Focus lays out a tab's panes and its project's panel.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PanelPlace {
-    /// Where the panes go.
-    pub panes: Rect,
-    /// Where the panel goes (none: not shown).
-    pub panel: Option<Rect>,
-    /// The panes show stacked (one above the other) while the panel is open.
-    pub stacked: bool,
-    /// The panel floats over the panes (no room beside them).
-    pub float: bool,
-    /// The panel fills the area (the panes are not shown).
-    pub max: bool,
-}
-
-impl PanelPlace {
-    pub fn without(body: Rect) -> Self {
-        Self { panes: body, panel: None, stacked: false, float: false, max: false }
-    }
-}
-
-/// Places a panel in `body` beside `layout`'s panes. `room(rects)`: the panes laid out so each
-/// gets what a terminal needs. Side by side when they have it; else stacked (when they are
-/// side by side and the user did not keep them so) if that gives it; else, the user's choice,
-/// side by side squeezed; else the panel floats over them.
-pub fn place_panel(body: Rect, panel: &Panel, layout: &Layout, room: impl Fn(&[(PaneId, Rect)]) -> bool) -> PanelPlace {
-    let none = PanelPlace::without(body);
-    if panel.shown().is_none() || body.width() < 1.0 {
-        return none;
-    }
-    if panel.max {
-        return PanelPlace { panel: Some(body), max: true, ..none };
-    }
-    let w = (body.width() * panel.share()).round().max(PANEL_MIN).min(body.width());
-    let x = body.right() - w;
-    let right = Rect::from_min_max(eframe::egui::pos2(x, body.top()), body.max);
-    // The sheets beside it end a gap before it.
-    let rest = Rect::from_min_max(body.min, eframe::egui::pos2(x - crate::ui::style::GAP, body.bottom()));
-    let beside = PanelPlace { panes: rest, panel: Some(right), ..none };
-    if rest.width() >= 1.0 {
-        if room(&layout.arrange(rest).0) {
-            return beside;
-        }
-        if layout.has_columns() && !panel.side_by_side && room(&layout.stacked().arrange(rest).0) {
-            return PanelPlace { stacked: true, ..beside };
-        }
-        if panel.side_by_side && rest.width() >= PANEL_MIN / 2.0 {
-            return beside;
-        }
-    }
-    PanelPlace { panel: Some(right), float: true, ..none }
-}
 
 impl Panel {
     /// The share of the area the Browser panel takes.
@@ -310,26 +254,6 @@ impl Kind {
         Self::Folder
     }
 
-    /// Two letters for the project's tile ("Rs", "Ts"); none for a plain folder (its name's
-    /// initials are used).
-    pub fn letters(self) -> Option<&'static str> {
-        Some(match self {
-            Self::Folder => return None,
-            Self::Rust => "Rs",
-            Self::Go => "Go",
-            Self::TypeScript => "Ts",
-            Self::JavaScript => "Js",
-            Self::React => "Re",
-            Self::Flutter => "Fl",
-            Self::Dart => "Dt",
-            Self::Python => "Py",
-            Self::Swift => "Sw",
-            Self::Java => "Jv",
-            Self::Cpp => "C+",
-            Self::Web => "Wb",
-        })
-    }
-
     /// Its name, for the tooltip.
     pub fn label(self) -> &'static str {
         match self {
@@ -418,53 +342,9 @@ pub const COLORS: [(u8, u8, u8); 8] = [
     (0xa1, 0xa1, 0xaa),
 ];
 
-/// The same hues in the light theme (darker, to read on white).
-pub const COLORS_LIGHT: [(u8, u8, u8); 8] = [
-    (0x1f, 0x5f, 0xbf),
-    (0x6d, 0x3f, 0xd6),
-    (0x16, 0x79, 0x4b),
-    (0x9a, 0x64, 0x00),
-    (0xc0, 0x2b, 0x5a),
-    (0x0e, 0x74, 0x90),
-    (0xb4, 0x56, 0x1b),
-    (0x5e, 0x5e, 0x66),
-];
-
-/// A project hue as the theme shows it (`color` is a `COLORS` value, or any colour).
-pub fn hue_for_theme(color: eframe::egui::Color32, dark: bool) -> eframe::egui::Color32 {
-    if dark {
-        return color;
-    }
-    match COLORS.iter().position(|&(r, g, b)| (r, g, b) == (color.r(), color.g(), color.b())) {
-        Some(i) => {
-            let (r, g, b) = COLORS_LIGHT[i];
-            eframe::egui::Color32::from_rgb(r, g, b)
-        }
-        None => color,
-    }
-}
-
 /// A project's letter: the first letter or digit of its name, upper case ("docs-site" → "D").
 pub fn initial(name: &str) -> String {
     name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".to_string())
-}
-
-/// Two letters from a name: the first letters of its first two words, else its first two
-/// letters, the first upper case ("docs-site" → "Ds", "infra" → "In", "x" → "X").
-pub fn initials(name: &str) -> String {
-    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let mut out: Vec<char> = match words.as_slice() {
-        [a, b, ..] => a.chars().take(1).chain(b.chars().take(1)).collect(),
-        [a] => a.chars().take(2).collect(),
-        [] => vec!['?'],
-    };
-    if let Some(c) = out.first_mut() {
-        *c = c.to_uppercase().next().unwrap_or(*c);
-    }
-    for c in out.iter_mut().skip(1) {
-        *c = c.to_lowercase().next().unwrap_or(*c);
-    }
-    out.into_iter().collect()
 }
 
 impl Project {
@@ -864,17 +744,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tiles_get_two_letters() {
-        assert_eq!(initials("docs-site"), "Ds");
-        assert_eq!(initials("infra"), "In");
-        assert_eq!(initials("x"), "X");
-        assert_eq!(initials("my_great app"), "Mg");
-        assert_eq!(initials("--"), "?");
-        assert_eq!(Kind::Rust.letters(), Some("Rs"));
-        assert_eq!(Kind::Folder.letters(), None);
-    }
-
-    #[test]
     fn pages_in_tabs_move_out_of_them() {
         let tab = |layout: SavedLayout, focused: PaneId| TabSave { layout, focused, title: None };
         let split = |a: PaneId, b: PaneId| SavedLayout::Split { dir: SavedDir::Horizontal, ratio: 0.5, a: Box::new(SavedLayout::Pane(a)), b: Box::new(SavedLayout::Pane(b)) };
@@ -915,46 +784,6 @@ mod tests {
         assert!((Panel::default().share() - PANEL_SHARE).abs() < f32::EPSILON);
         assert!((Panel { width: 0.95, ..Panel::default() }.share() - 0.88).abs() < f32::EPSILON);
         assert!((Panel { width: 0.05, ..Panel::default() }.share() - 0.15).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn a_panel_is_placed_without_squeezing_the_terminals() {
-        use eframe::egui::{pos2, vec2};
-        let body = Rect::from_min_size(pos2(0.0, 0.0), vec2(1040.0, 700.0));
-        let shown = Panel { pages: vec![9], front: Some(9), open: true, ..Panel::default() };
-        // A terminal needs 470 wide and 300 high here.
-        let room = |rects: &[(PaneId, Rect)]| rects.iter().all(|(_, r)| r.width() >= 470.0 && r.height() >= 300.0);
-        let one = Layout::Pane(1);
-        let mut two = Layout::Pane(1);
-        two.split(1, 2, SplitDir::Horizontal);
-        let mut four = two.clone();
-        four.split(1, 3, SplitDir::Vertical);
-        four.split(2, 4, SplitDir::Vertical);
-
-        // Hidden, or no page: the panes have it all.
-        assert_eq!(place_panel(body, &Panel::default(), &one, room), PanelPlace::without(body));
-        // One terminal: beside it, half the area (at least 440).
-        let p = place_panel(body, &shown, &one, room);
-        assert_eq!(p.panel.map(|r| r.width()), Some(520.0));
-        assert!(!p.stacked && !p.float && p.panes.right() < p.panel.unwrap().left());
-        // Two side by side: they don't fit beside it, stacked they do.
-        let p = place_panel(body, &shown, &two, room);
-        assert!(p.stacked && !p.float);
-        // Kept side by side by the user: squeezed, as asked.
-        let kept = Panel { side_by_side: true, ..shown.clone() };
-        let p = place_panel(body, &kept, &two, room);
-        assert!(!p.stacked && !p.float && p.panel.is_some());
-        // Four (2 × 2): stacked they would be too low; the panel floats over them.
-        let p = place_panel(body, &shown, &four, room);
-        assert!(p.float && p.panes == body);
-        // Too narrow for anything beside it: it floats, at its least width.
-        let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(700.0, 700.0));
-        let p = place_panel(narrow, &shown, &one, room);
-        assert!(p.float);
-        assert_eq!(p.panel.map(|r| r.width()), Some(PANEL_MIN));
-        // Filling the window.
-        let p = place_panel(body, &Panel { max: true, ..shown.clone() }, &two, room);
-        assert!(p.max && p.panel == Some(body));
     }
 
     #[test]

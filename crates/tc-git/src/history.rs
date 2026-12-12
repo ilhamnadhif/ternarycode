@@ -225,50 +225,6 @@ fn parse_log_nul(raw: &str, unpushed: &HashSet<String>) -> Vec<CommitEntry> {
     out
 }
 
-/// Parses records formatted with `%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1f%b%x1e`
-/// (or NUL-delimited tuples if `\0` is present).
-pub fn parse_log(raw: &str, unpushed: &HashSet<String>) -> Vec<CommitEntry> {
-    if raw.contains('\0') {
-        return parse_log_nul(raw, unpushed);
-    }
-    let mut out = Vec::new();
-    for rec in raw.split('\x1e') {
-        let rec = rec.trim_start_matches(['\r', '\n']);
-        if rec.is_empty() {
-            continue;
-        }
-        let mut fields = rec.splitn(9, '\x1f');
-        let Some(hash) = fields.next().map(str::trim).filter(|s| valid_oid(s)) else { continue };
-        let short = fields.next().unwrap_or("").trim().to_string();
-        let parents: Vec<String> = fields
-            .next()
-            .unwrap_or("")
-            .split_whitespace()
-            .map(String::from)
-            .collect();
-        let author = fields.next().unwrap_or("").trim().to_string();
-        let email = fields.next().unwrap_or("").trim().to_string();
-        let time = fields.next().unwrap_or("0").trim().parse::<i64>().unwrap_or(0);
-        let refs = split_refs(fields.next().unwrap_or(""));
-        let subject = fields.next().unwrap_or("").trim().to_string();
-        let body = fields.next().unwrap_or("").trim().to_string();
-        let is_unpushed = unpushed.contains(hash);
-        out.push(CommitEntry {
-            hash: hash.to_string(),
-            short,
-            parents,
-            author,
-            email,
-            time,
-            subject,
-            body,
-            refs,
-            unpushed: is_unpushed,
-        });
-    }
-    out
-}
-
 /// Resolves `(from_tree, to_tree)` for inspecting a single commit `hash`.
 /// Uses the first parent's tree (`hash^1^{tree}`), falling back to the empty tree for root commits.
 pub fn commit_trees(root: &Path, hash: &str) -> Result<(String, String), String> {
@@ -320,24 +276,6 @@ pub fn fetch(root: &Path, remote: &str, path: Option<&OsStr>) -> Result<(), Push
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_formatted_log_records_and_refs() {
-        let raw = "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111\x1faaaa111\x1fbbbb222\x1fJane Dev\x1fjane@example.com\x1f1700000100\x1fHEAD -> main, origin/main, tag: v1.0.0\x1fAdd history view\x1fLine one\nLine two\x1e\
-                   bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222\x1fbbbb222\x1f\x1fJane Dev\x1fjane@example.com\x1f1700000000\x1f\x1fInitial commit\x1f\x1e";
-        let mut unpushed = HashSet::new();
-        unpushed.insert("aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111".to_string());
-        let rows = parse_log(raw, &unpushed);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].short, "aaaa111");
-        assert_eq!(rows[0].parents, vec!["bbbb222"]);
-        assert_eq!(rows[0].refs, vec!["HEAD -> main", "origin/main", "tag: v1.0.0"]);
-        assert_eq!(rows[0].subject, "Add history view");
-        assert_eq!(rows[0].body, "Line one\nLine two");
-        assert!(rows[0].unpushed);
-        assert!(rows[1].parents.is_empty());
-        assert!(!rows[1].unpushed);
-    }
 
     #[test]
     fn reads_log_and_root_commit_files_from_real_repo() {

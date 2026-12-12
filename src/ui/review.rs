@@ -118,9 +118,6 @@ pub struct Review {
     diff_load: u64,
     /// Kept false (Changes always lives inside the docked Code stage; never duplicates as a modal overlay).
     pub expanded: bool,
-    /// Opened from an agent's finished run (its Review button, the waiting list): shows what
-    /// that run changed, when it changed something.
-    pub from_agent: bool,
     /// How many files each base has, shown beside its name.
     pub counts: Vec<(Base, usize)>,
     /// Opened for the agent's run, which changed nothing: the changes since the last commit are
@@ -286,7 +283,6 @@ impl App {
             diff_error: None,
             want: None,
             expanded: false,
-            from_agent,
             counts: Vec::new(),
             fell_back: false,
             new_dirs: Vec::new(),
@@ -2367,8 +2363,6 @@ fn paint_folder_row(painter: &egui::Painter, rect: Rect, name: &str, count: usiz
     painter.text(pos2(x + nw + 8.0, cy), Align2::LEFT_CENTER, count.to_string(), style::mono(style::DATA), p.text_faint);
 }
 
-/// The five boxes' width, and the boxes, for others (the Merge dialog).
-pub const SHARE_W: f32 = BARS_W;
 pub fn paint_share(painter: &egui::Painter, left_center: egui::Pos2, a: u32, d: u32, p: &style::Palette) {
     paint_bars(painter, left_center, a, d, p);
 }

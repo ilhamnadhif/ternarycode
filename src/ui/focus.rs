@@ -21,8 +21,6 @@ pub const HEADER_H: f32 = super::sidebar::TOP_H;
 pub const PANE_HEADER_H: f32 = 32.0;
 /// The strip of tabs at the top of the stage.
 pub const TAB_STRIP_H: f32 = 40.0;
-/// The secondary drawer's tab bar (`Terminals | Agent Logs | Problems`, dock controls).
-pub const DRAWER_BAR_H: f32 = 32.0;
 /// How far either side of a divider (or the Code editor's edge) a drag takes it.
 pub(crate) const DIVIDER_GRAB: f32 = 5.0;
 /// Space between a sheet's edge and where the terminal's own padding starts (16 px to the text

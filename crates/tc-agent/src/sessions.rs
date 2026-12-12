@@ -2865,12 +2865,6 @@ fn resolve_agy_executable(program: &str, path_env: &str) -> PathBuf {
     p.to_path_buf()
 }
 
-/// Aggregates real token usage reported in recent session files (last 24 hours) under `root` for
-/// `agent`.
-pub fn recent_usage(agent: AgentKind, root: &Path) -> TokenUsage {
-    profile_usage(agent, root).recent_24h
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3000,7 +2994,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_session_between_roots_and_recent_usage() {
+    fn copy_session_between_roots_and_usage() {
         let dir = tempfile::tempdir().unwrap();
         let from = dir.path().join("claude1");
         let to = dir.path().join("claude2");
@@ -3014,7 +3008,7 @@ mod tests {
                 "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":800,\"output_tokens\":250}}}\n",
             ),
         );
-        let usage = recent_usage(AgentKind::Claude, &from);
+        let usage = profile_usage(AgentKind::Claude, &from).recent_24h;
         assert_eq!(usage.input, 2000);
         assert_eq!(usage.cache_read, 300);
         assert_eq!(usage.output, 700);
@@ -3032,7 +3026,7 @@ mod tests {
         assert!(copy_session_between_roots(AgentKind::Claude, proj, &to, &from, sid));
         assert!(fs::read_to_string(&src).unwrap().contains("\"output_tokens\":120"));
         // Deduplicating by message.id keeps the FINAL/max output tokens (120, not 10!).
-        let dedup = recent_usage(AgentKind::Claude, &from);
+        let dedup = profile_usage(AgentKind::Claude, &from).recent_24h;
         assert_eq!((dedup.input, dedup.output), (500, 120));
 
         // Leading dash (CLI flag injection) and path traversal must be rejected.

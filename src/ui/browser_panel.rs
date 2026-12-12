@@ -13,13 +13,12 @@ use super::{icons, kit, style};
 use crate::actions::Action;
 use crate::app::App;
 use crate::i18n::{t, tf};
-use crate::project::{Panel, PanelPlace};
+use crate::project::Panel;
 
 /// The strip of page tabs at the top of the panel.
 pub const TABS_H: f32 = 40.0;
-/// The least a terminal gets beside the panel (else they show stacked, or it floats).
+/// The least width a terminal gets beside the panel (else its panes show stacked).
 pub const MIN_COLS: usize = 60;
-pub const MIN_ROWS: usize = 12;
 /// A tile shows its project's panel from this width of its body on.
 const TILE_PANEL_MIN_W: f32 = 560.0;
 const TILE_PANEL_MIN_H: f32 = 200.0;
@@ -242,23 +241,6 @@ impl App {
         }
     }
 
-    /// Where Focus lays out `layout` (a tab of `project`) and the project's panel in `body` (the
-    /// area beside the sidebar, the Code drawer taken out).
-    pub fn focus_place(&self, project: ProjectId, layout: &tc_term::layout::Layout, body: Rect, cell: egui::Vec2) -> PanelPlace {
-        let unplaced = PanelPlace::without(body);
-        if self.drawer_shown(project) {
-            return unplaced;
-        }
-        let Some(panel) = self.panel_of(project) else { return unplaced };
-        crate::project::place_panel(body, panel, layout, |rects| {
-            let single = rects.len() == 1;
-            rects.iter().all(|(_, r)| {
-                let g = tc_term::widget::grid_for(super::focus::term_rect(*r, single), cell);
-                g.cols >= MIN_COLS && g.rows >= MIN_ROWS
-            })
-        })
-    }
-
     /// The Browser panel from its strip of page tabs down, in `rect` (no sheet, no separate title
     /// header): the tabs and New Page (leaving `reserve` points free on the right for Expand and
     /// Close), then the page in front with its toolbar, its notices, its frame and its console.
@@ -290,40 +272,6 @@ impl App {
             && let Some(panel) = self.panel_mut(project)
         {
             panel.max = false;
-        }
-    }
-
-    /// The edge between the terminals and the panel, dragged to size it (after the panes, so
-    /// that a terminal beside it does not take the strip along it).
-    pub fn panel_edge(&mut self, ui: &mut Ui, project: ProjectId, x: f32, full: Rect, float: bool) {
-        let p = style::pal(ui);
-        // Beside the terminals the edge is the gap before the panel; floating over them, its
-        // own left side.
-        let mid = if float { x } else { x - style::GAP / 2.0 };
-        let grab = Rect::from_min_max(pos2(mid - super::focus::DIVIDER_GRAB, full.top()), pos2(mid + super::focus::DIVIDER_GRAB, full.bottom()));
-        let r = ui.interact(grab, egui::Id::new(("panel-edge", project)), Sense::click_and_drag());
-        #[cfg(debug_assertions)]
-        crate::devtest::record("panel-edge", grab);
-        if r.hovered() || r.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-        }
-        if r.double_clicked()
-            && let Some(panel) = self.panel_mut(project)
-        {
-            panel.width = crate::project::PANEL_SHARE;
-            self.mark_dirty();
-        } else if r.dragged()
-            && let Some(pos) = r.interact_pointer_pos()
-            && let Some(panel) = self.panel_mut(project)
-        {
-            panel.width = ((full.right() - pos.x) / full.width().max(1.0)).clamp(0.15, 0.88);
-        }
-        if r.drag_stopped() {
-            self.mark_dirty();
-        }
-        // The gap before the panel is the edge: the accent shows on it while it is grabbed.
-        if r.hovered() || r.dragged() {
-            ui.painter().rect_filled(Rect::from_center_size(pos2(mid, full.center().y), vec2(2.0, full.height() - 16.0)), CornerRadius::same(1), p.accent);
         }
     }
 

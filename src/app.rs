@@ -1185,46 +1185,6 @@ impl App {
         tc_term::widget::grid_for(ui::focus::term_rect(rect, single), cell)
     }
 
-    /// Where the editor panel starts in the Focus view's `body`, when the project shows it.
-    pub fn editor_split(&self, project: ProjectId, body: egui::Rect) -> Option<f32> {
-        let e = self.editors.get(&project).filter(|e| e.visible)?;
-        let ratio = if e.width > 0.0 { e.width } else { 0.64 }.clamp(0.40, 0.85);
-        Some((body.left() + body.width() * ratio).round())
-    }
-
-    /// Computes the primary Code Editor rect and the secondary Drawer rect inside `body`
-    /// according to the current dock mode (`Bottom` or `Right`), collapse state, and Zen Mode.
-    pub fn workspace_split(&self, project: ProjectId, body: egui::Rect) -> (Option<egui::Rect>, Option<egui::Rect>) {
-        use tc_core::model::DrawerDock;
-        let review_here = self.review.as_ref().is_some_and(|r| r.project == project && !r.expanded);
-        let history_here = self.history.as_ref().is_some_and(|h| h.project == project);
-        let editor_on = self.zen_mode || review_here || history_here || self.editors.get(&project).is_some_and(|e| e.visible);
-        let drawer_on = !self.zen_mode && (self.settings.drawer_open || !editor_on);
-        if editor_on && self.drawer_maximized && drawer_on {
-            return (None, Some(body));
-        }
-        match (editor_on, drawer_on) {
-            (true, false) => (Some(body), None),
-            (false, _) => (None, Some(body)),
-            (true, true) => match self.settings.drawer_dock {
-                DrawerDock::Bottom => {
-                    let frac = self.settings.drawer_size.clamp(0.18, 0.70);
-                    let split_y = (body.bottom() - body.height() * frac).round();
-                    let top = egui::Rect::from_min_max(body.min, egui::pos2(body.right(), (split_y - ui::style::GAP / 2.0).max(body.top() + 80.0)));
-                    let bot = egui::Rect::from_min_max(egui::pos2(body.left(), (split_y + ui::style::GAP / 2.0).min(body.bottom() - 80.0)), body.max);
-                    (Some(top), Some(bot))
-                }
-                DrawerDock::Right => {
-                    let ratio = self.editors.get(&project).map(|e| if e.width > 0.0 { e.width } else { 0.64 }).unwrap_or(0.64).clamp(0.40, 0.85);
-                    let split_x = (body.left() + body.width() * ratio).round();
-                    let left = egui::Rect::from_min_max(body.min, egui::pos2((split_x - ui::style::GAP / 2.0).max(body.left() + 120.0), body.bottom()));
-                    let right = egui::Rect::from_min_max(egui::pos2((split_x + ui::style::GAP / 2.0).min(body.right() - 120.0), body.top()), body.max);
-                    (Some(left), Some(right))
-                }
-            },
-        }
-    }
-
     /// Gives panes of a project the grid they have in the Focus view (that of its tab in view,
     /// or of all its tabs): after panes were closed, split or moved elsewhere (Ctrl+D in a Grid
     /// tile), and for the panes a Grid tile shows (restored with a size guessed from the saved
@@ -2072,21 +2032,6 @@ impl App {
             "Not connected: {}.\nTernaryCode can't tell when they need you: they were started without its hooks. Connect installs the hooks (you see the change first); then restart those agents.",
             &[&names.join(", ")],
         )
-    }
-
-    /// Connect for agents that are not: the Install dialog when they are all one agent, else
-    /// the integrations page.
-    pub fn connect_agents(&mut self, agents: &[(PaneId, AgentKind)]) {
-        let mut kinds: Vec<AgentKind> = Vec::new();
-        for (_, a) in agents {
-            if !kinds.contains(a) {
-                kinds.push(*a);
-            }
-        }
-        match kinds.as_slice() {
-            [one] => self.actions.push(Action::PlanInstall(*one)),
-            _ => self.actions.push(Action::Integrations),
-        }
     }
 
     /// Fast allocation-free count of panes needing attention (matches `attention_queue().len()`).

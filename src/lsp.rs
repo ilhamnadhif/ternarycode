@@ -1441,21 +1441,6 @@ impl App {
         items
     }
 
-    /// A server's place in a file (its column in the encoding it chose) as a column of
-    /// characters, from the text in the editor (else on disk).
-    pub(crate) fn lsp_char_column(&self, path: &Path, at: lt::Position, enc: Encoding) -> usize {
-        let disk;
-        let text = match open_text(&self.editors, path) {
-            Some((t, _)) => t,
-            None => {
-                disk = std::fs::read_to_string(path).unwrap_or_default();
-                disk.as_str()
-            }
-        };
-        let ix = LineIndex::new(text);
-        ix.char_index(text, at, enc).saturating_sub(ix.line_start(at.line as usize))
-    }
-
     /// Locations as list items: the line's text as the label, the file and line as detail.
     fn loc_items(&self, locs: &[(PathBuf, lt::Range)], enc: Encoding) -> Vec<LocItem> {
         let mut texts: HashMap<PathBuf, (String, LineIndex)> = HashMap::new();

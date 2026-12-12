@@ -39,13 +39,6 @@ impl Forge {
         }
     }
 
-    pub fn request_short(self) -> &'static str {
-        match self {
-            Forge::GitHub => "PR",
-            Forge::GitLab => "MR",
-        }
-    }
-
     pub fn request_prefix(self) -> &'static str {
         match self {
             Forge::GitHub => "#",
@@ -82,14 +75,6 @@ impl Web {
         if self.host == "gitlab.com" { self.repo.clone() } else { self.url() }
     }
 
-    /// The repository identifier formatted for this forge's CLI (`gh` or `glab`).
-    pub fn cli_repo(&self) -> String {
-        match self.forge {
-            Forge::GitHub => self.gh_repo(),
-            Forge::GitLab => self.glab_repo(),
-        }
-    }
-
     /// Web page for viewing one commit on GitHub or GitLab.
     pub fn commit_url(&self, hash: &str) -> String {
         match self.forge {
@@ -98,27 +83,11 @@ impl Web {
         }
     }
 
-    /// Web page for browsing a branch on GitHub or GitLab.
-    pub fn branch_url(&self, branch: &str) -> String {
-        match self.forge {
-            Forge::GitHub => format!("{}/tree/{}", self.url(), encode(branch, true)),
-            Forge::GitLab => format!("{}/-/tree/{}", self.url(), encode(branch, true)),
-        }
-    }
-
     /// Web page listing Pull Requests (GitHub) or Merge Requests (GitLab).
     pub fn prs_url(&self) -> String {
         match self.forge {
             Forge::GitHub => format!("{}/pulls", self.url()),
             Forge::GitLab => format!("{}/-/merge_requests", self.url()),
-        }
-    }
-
-    /// Web page listing Issues on GitHub or GitLab.
-    pub fn issues_url(&self) -> String {
-        match self.forge {
-            Forge::GitHub => format!("{}/issues", self.url()),
-            Forge::GitLab => format!("{}/-/issues", self.url()),
         }
     }
 

@@ -656,8 +656,6 @@ pub struct Browser {
     pub dialog: Option<Dialog>,
     /// What the page downloaded, the newest last.
     pub downloads: Vec<Download>,
-    /// The list of downloads is open.
-    pub downloads_open: bool,
     /// The find bar (⌘F), when open.
     pub find: Option<PageFind>,
     /// Interactive element picker state (`Pick & Send to Agent`).
@@ -741,7 +739,6 @@ impl Browser {
             console_open: false,
             dialog: None,
             downloads: Vec::new(),
-            downloads_open: false,
             find: None,
             picker: None,
             find_result: Arc::default(),

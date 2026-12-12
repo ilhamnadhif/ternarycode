@@ -56,14 +56,6 @@ pub enum Failure {
     Output(String),
 }
 
-impl Failure {
-    pub fn output(&self) -> &str {
-        match self {
-            Failure::Rejected(s) | Failure::Credentials(s) | Failure::SignedOut(s) | Failure::Output(s) => s,
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Step {
     pub kind: StepKind,

@@ -325,12 +325,6 @@ pub fn supports_multi_profile(agent: AgentKind) -> bool {
     matches!(agent, AgentKind::Claude | AgentKind::Codex)
 }
 
-/// Whether `agent` allows registering multiple account rows in Settings → Accounts & Usage
-/// (folder-isolated for Claude/Codex, or OS-keyring manual switching for Antigravity).
-pub fn supports_multiple_accounts(agent: AgentKind) -> bool {
-    matches!(agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity)
-}
-
 /// Built-in default starter profiles when the user has not customized `settings.profiles` yet.
 /// Each default profile uses the provider's standard auth folder so existing logins work instantly.
 pub fn default_profiles() -> Vec<AgentProfile> {
@@ -1475,7 +1469,6 @@ Enter to confirm · Esc to cancel";
 
     #[test]
     fn antigravity_never_auto_failovers_to_another_antigravity_profile() {
-        assert!(supports_multiple_accounts(AgentKind::Antigravity));
         assert!(!supports_multi_profile(AgentKind::Antigravity));
         let now = Instant::now();
         let profiles = vec![

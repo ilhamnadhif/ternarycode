@@ -1659,21 +1659,6 @@ impl App {
         }
     }
 
-    /// Memory the pages take: their WebKit processes (each counted once).
-    pub fn browsers_resident_bytes(&self) -> Option<u64> {
-        #[cfg(target_os = "macos")]
-        {
-            let pids: std::collections::BTreeSet<i32> = self.browsers.values().filter_map(|b| b.view.as_ref()).filter_map(crate::browser::web_pid).collect();
-            if pids.is_empty() {
-                return None;
-            }
-            Some(pids.into_iter().filter_map(tc_agent::proc::resident_bytes).sum())
-        }
-        // The system's web view shares its processes (WebView2, WebKitGTK's helper).
-        #[cfg(not(target_os = "macos"))]
-        None
-    }
-
     /// ⌘C, ⌘V, ⌘A while a page has the keyboard: sent to the page. Returns whether one has it.
     pub fn page_has_keys(&self, command: &str) -> bool {
         if self.overlay_open() {

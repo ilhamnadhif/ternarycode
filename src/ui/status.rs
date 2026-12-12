@@ -186,14 +186,6 @@ pub fn short_age(at: std::time::Instant) -> String {
     }
 }
 
-/// The colour of a pane's dot in a project's row (its status; quiet panes faint).
-pub fn dot_color(s: Status, p: &Palette) -> Color32 {
-    match s {
-        Status::Running | Status::NeedsInput | Status::Failed(_) | Status::Done | Status::CommandDone => color(s, p),
-        _ => super::style::soft(p.text_faint, 0.55),
-    }
-}
-
 /// "3 s", "5 min", "2 h" since `at`.
 pub fn age(at: std::time::Instant) -> String {
     let s = at.elapsed().as_secs();

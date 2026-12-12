@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align2, CornerRadius, Rect, Sense, Stroke, Ui, pos2, vec2};
 use tc_core::ProjectId;
 use tc_core::status::{Foreground, Status, Tracker};
-use tc_core::{PaneId, model::{GridFilter, View}};
+use tc_core::{PaneId, model::GridFilter};
 use tc_term::widget;
 
 use super::{icons, kit, status, style};
@@ -1016,16 +1016,6 @@ impl App {
         {
             self.grid_focus = None;
         }
-    }
-
-    /// Status bar note in the Grid: which project the keyboard types into.
-    pub fn keyboard_target(&self) -> Option<String> {
-        if self.view != View::Grid {
-            return None;
-        }
-        let pane = self.grid_focus.and_then(|id| self.panes.get(&id))?;
-        self.project(pane.project)?;
-        Some(tf("Typing into {}", &[&format!("{} · {}", self.project_label(pane.project), pane.label())]))
     }
 }
 

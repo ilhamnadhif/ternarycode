@@ -570,32 +570,3 @@ fn command_box(ui: &mut Ui, rect: egui::Rect, cmd: &str, framed: bool) -> bool {
     ui.scope_builder(egui::UiBuilder::new().max_rect(b), |ui| kit::icon_button_ex(ui, icons::COPY, crate::i18n::t("Copy"), false, 24.0)).inner.clicked()
 }
 
-/// The shortcuts worth learning first, in the order of the work: what waits, then agents, the
-/// Grid, everything else, the code, the review.
-pub fn shortcuts_card(ui: &mut Ui) {
-    use super::kit;
-    use crate::actions::Action;
-    use crate::i18n::t;
-    let p = style::pal(ui);
-    let rows = [
-        (Action::NextAttention, t("Jump to the agent that waits for you")),
-        (Action::PickPreset, t("Run an agent")),
-        (Action::ToggleGrid, t("See every project at once")),
-        (Action::Palette, t("Command palette")),
-        (Action::ToggleEditor, t("Show code beside the terminal")),
-        (Action::Review, t("Review what the agent changed")),
-    ];
-    let card_w = ui.available_width().clamp(280.0, 620.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(card_w, 12.0 + rows.len() as f32 * 34.0), egui::Sense::hover());
-    let painter = ui.painter();
-    painter.rect(rect, egui::CornerRadius::same(9), p.surface, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
-    for (i, (action, what)) in rows.iter().enumerate() {
-        let y = rect.top() + 6.0 + i as f32 * 34.0;
-        if i > 0 {
-            painter.hline((rect.left() + 16.0)..=(rect.right() - 16.0), y + 0.5, egui::Stroke::new(1.0, p.border));
-        }
-        let cy = y + 17.0;
-        kit::paint_kbd_text(painter, egui::pos2(rect.left() + 16.0, cy), kit::keys(action).unwrap_or_default(), &p);
-        painter.text(egui::pos2(rect.left() + 16.0 + 52.0 + 14.0, cy), egui::Align2::LEFT_CENTER, *what, egui::FontId::proportional(13.0), p.text_muted);
-    }
-}

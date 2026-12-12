@@ -1332,25 +1332,6 @@ pub fn attention_short(pane: &crate::pane::Pane) -> String {
     }
 }
 
-/// The status bar's sentence about a waiting pane: who, then what, and the command it is about
-/// (set in the data font): ("Claude Code", "wants to run", Some("flutter test")).
-pub fn attention_sentence(pane: &crate::pane::Pane) -> (String, String, Option<String>) {
-    let who = pane.label();
-    let s = pane.tracker.status;
-    match (s, pane.tracker.message.as_deref()) {
-        (Status::NeedsInput, Some(m)) => match m.split_once(": ") {
-            Some(("Bash", cmd)) => (who, t("wants to run").to_string(), Some(cmd.to_string())),
-            Some((tool, what)) => (who, crate::i18n::tf("asks to use {}:", &[tool]), Some(what.to_string())),
-            None => (who, m.to_string(), None),
-        },
-        (Status::NeedsInput, None) => (who, t("needs input").to_string(), None),
-        (Status::Done, _) => (who, t("finished its turn").to_string(), None),
-        (Status::Failed(code), _) => (who, crate::i18n::tf("exited with code {}", &[&code.to_string()]), None),
-        (Status::CommandDone, _) => (who, t("finished").to_string(), None),
-        _ => (who, status::text(s).to_lowercase(), None),
-    }
-}
-
 pub fn attention_what(pane: &crate::pane::Pane) -> String {
     let s = pane.tracker.status;
     match s {
@@ -1375,48 +1356,6 @@ pub struct ProjectRow {
     /// How many worktrees are listed under it.
     pub worktrees: usize,
 }
-
-/// What leads a row's status: the status's glyph, the agent at work's logo, or an icon.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum RowMark {
-    Status(Status),
-    Agent(tc_core::agent::AgentKind),
-    Icon(&'static str),
-}
-
-impl RowMark {
-    /// How wide [`RowMark::paint_pill`] draws `text`.
-    pub fn pill_width(painter: &egui::Painter, text: &str) -> f32 {
-        painter.layout_no_wrap(text.to_string(), style::medium(11.5), egui::Color32::PLACEHOLDER).size().x + 11.0 + 5.0 + 14.0
-    }
-
-    /// The mark and `text` as a pill on the colour's tint (the palette's rows); returns its
-    /// rectangle.
-    pub fn paint_pill(self, painter: &egui::Painter, left_center: egui::Pos2, text: &str, color: egui::Color32, p: &style::Palette, dark: bool) -> Rect {
-        let w = Self::pill_width(painter, text);
-        let rect = Rect::from_min_size(pos2(left_center.x, left_center.y - kit::PILL_H / 2.0), vec2(w, kit::PILL_H));
-        let quiet = color == p.idle || color == p.text_faint;
-        painter.rect_filled(rect, CornerRadius::same(10), if quiet { p.hover } else { style::tint(color, dark) });
-        self.paint(painter, pos2(rect.left() + 7.0 + 5.5, rect.center().y), color, p);
-        let g = painter.layout_no_wrap(text.to_string(), style::medium(11.5), color);
-        painter.galley(pos2(rect.left() + 7.0 + 11.0 + 5.0, rect.center().y - g.size().y / 2.0), g, color);
-        rect
-    }
-
-    /// Paints the mark centred at `center` (11 across).
-    pub fn paint(self, painter: &egui::Painter, center: egui::Pos2, color: egui::Color32, p: &style::Palette) {
-        match self {
-            RowMark::Status(s) => status::paint_glyph(painter, center, s, p, 11.0),
-            RowMark::Agent(a) => {
-                super::agent_logo::paint(painter, Rect::from_center_size(center, vec2(11.0, 11.0)), a, p.text, false);
-            }
-            RowMark::Icon(i) => {
-                painter.text(center, Align2::CENTER_CENTER, i, style::icon_font(11.0), color);
-            }
-        }
-    }
-}
-
 
 /// "2m", "14m", "1h", "3d".
 fn short_age(secs: u64) -> String {
@@ -2010,13 +1949,6 @@ pub fn branch_text(g: &crate::project::GitInfo) -> String {
     } else {
         g.branch.clone()
     }
-}
-
-/// A small upper-case section title at the left of `rect`.
-pub fn section_title(ui: &Ui, rect: Rect, text: &str) {
-    let p = style::pal(ui);
-    let g = kit::section_galley(ui.painter(), text, p.text_faint);
-    ui.painter().galley(pos2(rect.left() + 14.0, rect.center().y - g.size().y / 2.0), g, p.text_faint);
 }
 
 #[cfg(test)]

@@ -96,13 +96,6 @@ impl Intent {
     }
 }
 
-/// The tile an icon sits in at the head of a dialog: 34, rounded 9, tinted by what the dialog
-/// is for (`color`: the accent, amber, red or green).
-pub fn paint_dialog_icon(ui: &mut Ui, icon: &str, color: Color32) -> egui::Response {
-    let p = style::pal(ui);
-    icon_tile(ui, icon, Intent::of(color, &p))
-}
-
 fn icon_tile(ui: &mut Ui, icon: &str, intent: Intent) -> egui::Response {
     let p = style::pal(ui);
     let (fill, ink) = intent.colors(&p, ui.visuals().dark_mode);

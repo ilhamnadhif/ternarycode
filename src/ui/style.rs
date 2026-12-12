@@ -178,21 +178,6 @@ impl Palette {
     pub fn faint_row(&self) -> Color32 {
         self.hover
     }
-
-    /// The same colours, quieter: a row shown only for what is under it (a project in the
-    /// search's results for one of its worktrees).
-    pub fn dimmed(&self) -> Palette {
-        let mut d = *self;
-        for c in [&mut d.text, &mut d.text_muted, &mut d.text_faint, &mut d.ok, &mut d.warn, &mut d.err, &mut d.info, &mut d.accent_text] {
-            *c = c.gamma_multiply(0.55);
-        }
-        d
-    }
-
-    /// The tint of a status colour behind its own text: a pill, a waiting row, a tile's foot.
-    pub fn tinted(&self, c: Color32, dark: bool) -> Color32 {
-        tint(c, dark)
-    }
 }
 
 /// Active theme customization packed into a single lock-free `AtomicU64` so every `style::pal(ui)`
@@ -642,11 +627,6 @@ pub fn preview_palette(ui_theme: UiTheme, accent: AccentColor, custom: Option<[u
     p
 }
 
-/// Names in the file tree: a little softer than body text, so changed files stand out.
-pub fn tree_text(p: &Palette) -> Color32 {
-    soft(p.text, 0.84)
-}
-
 pub fn palette(dark: bool) -> Palette {
     let cfg = theme_config();
     let mut p = preview_palette(cfg.ui_theme, cfg.accent, cfg.custom_accent, dark);
@@ -748,12 +728,6 @@ pub fn semibold(size: f32) -> FontId {
 /// addresses, shortcuts). Its figures line up, where Inter's (without `tnum`) don't.
 pub fn mono(size: f32) -> FontId {
     static FAMILY: std::sync::LazyLock<FontFamily> = std::sync::LazyLock::new(|| FontFamily::Name(fonts::MONO.into()));
-    FontId::new(size, FAMILY.clone())
-}
-
-/// JetBrains Mono Medium: key caps.
-pub fn mono_medium(size: f32) -> FontId {
-    static FAMILY: std::sync::LazyLock<FontFamily> = std::sync::LazyLock::new(|| FontFamily::Name(fonts::MONO_MEDIUM.into()));
     FontId::new(size, FAMILY.clone())
 }
 
@@ -915,15 +889,6 @@ pub fn apply(ctx: &egui::Context, mode: ThemeMode) {
 
 /// Height of a form control (text field, button, menu).
 pub const CONTROL_H: f32 = 28.0;
-
-/// How wide `text` is in the body font.
-pub fn text_width(ui: &Ui, text: &str) -> f32 {
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    ui.painter()
-        .layout_no_wrap(text.to_string(), font, Color32::WHITE)
-        .size()
-        .x
-}
 
 #[cfg(test)]
 mod tests {

@@ -1,12 +1,11 @@
-//! Toasts and key-hint strips.
+//! Toasts.
 
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align2, CornerRadius, Rect, Sense, Stroke, Ui, pos2, vec2};
+use eframe::egui::{self, Align2, CornerRadius, Rect, Sense, Stroke, pos2, vec2};
 
 use super::{icons, kit, style};
 use crate::app::{App, ToastKind};
-use crate::i18n::t;
 
 /// Width of a toast.
 const TOAST_W: f32 = 380.0;
@@ -113,44 +112,5 @@ impl App {
         } else if let Some(i) = closed {
             self.toasts.remove(i);
         }
-    }
-}
-
-/// Key hints in a row ("↑ ↓ choose   ↵ open"), and one at the right (Esc).
-/// How wide `paint_key_hints` draws `hints` (without the one at the right).
-pub fn key_hints_width(ui: &Ui, hints: &[(&[&str], &str)]) -> f32 {
-    let p = style::pal(ui);
-    let painter = ui.painter();
-    let mut w = 0.0;
-    for (keys, what) in hints {
-        for k in *keys {
-            w += kit::kbd_width(painter, k) + 4.0;
-        }
-        w += painter.layout_no_wrap(what.to_string(), egui::FontId::proportional(11.5), p.text_faint).size().x + 14.0;
-    }
-    (w - 14.0).max(0.0)
-}
-
-pub fn paint_key_hints(ui: &Ui, rect: Rect, hints: &[(&[&str], &str)], right: Option<&str>) {
-    let p = style::pal(ui);
-    let painter = ui.painter();
-    let cy = rect.center().y;
-    let mut x = rect.left();
-    for (keys, what) in hints {
-        for k in *keys {
-            x += kit::paint_kbd_text(painter, pos2(x, cy), k, &p) + 4.0;
-        }
-        let g = painter.layout_no_wrap(what.to_string(), egui::FontId::proportional(11.5), p.text_faint);
-        let w = g.size().x;
-        painter.galley(pos2(x, cy - g.size().y / 2.0), g, p.text_faint);
-        x += w + 14.0;
-    }
-    if let Some(k) = right {
-        // "esc close" at the right.
-        let g = painter.layout_no_wrap(t("close").to_string(), egui::FontId::proportional(11.5), p.text_faint);
-        let gw = g.size().x;
-        painter.galley(pos2(rect.right() - gw, cy - g.size().y / 2.0), g, p.text_faint);
-        let w = kit::kbd_width(painter, k);
-        kit::paint_kbd_text(painter, pos2(rect.right() - gw - 5.0 - w, cy), k, &p);
     }
 }

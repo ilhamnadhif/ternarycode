@@ -53,7 +53,7 @@ pub(crate) fn invalidate_agy_quota_cache() {
 use eframe::egui;
 use tc_agent::integrate;
 use tc_core::agent::{AgentKind, Preset};
-use tc_core::model::{AgentProfile, DrawerDock, FailoverMode, Integration, View};
+use tc_core::model::{AgentProfile, FailoverMode, Integration, View};
 use tc_core::status::Status;
 use tc_core::{PaneId, ProjectId};
 
@@ -988,34 +988,6 @@ impl App {
             let _ = tx.send(AppMsg::ProjectSessions(project_id, items));
             ctx.request_repaint();
         });
-    }
-
-    /// Count of sessions (live agent panes + cached disk sessions) for a collapsed project row.
-    pub fn project_sessions_count(&self, proj: &crate::project::Project) -> usize {
-        let panes = proj.panes();
-        let mut live_count = 0usize;
-        for &pane_id in &panes {
-            if let Some(pane) = self.panes.get(&pane_id)
-                && pane.alive()
-                && pane.tracker.agent.is_some()
-            {
-                live_count += 1;
-            }
-        }
-        let disk_count = self.project_sessions.get(&proj.id).map_or(0, |disk| {
-            disk.iter()
-                .filter(|item| {
-                    !panes.iter().any(|pid| {
-                        self.panes.get(pid).is_some_and(|p| {
-                            p.alive()
-                                && p.tracker.agent == Some(item.agent)
-                                && p.agent_session.as_deref() == Some(item.id.as_str())
-                        })
-                    })
-                })
-                .count()
-        });
-        live_count + disk_count
     }
 
     /// Merged live panes + historical disk sessions for `project_id`, newest / live first.
@@ -2332,41 +2304,6 @@ impl App {
         (self.cached_usage_totals.2, self.cached_usage_totals.3)
     }
 
-    /// Picks the best next healthy pre-registered account to one-click switch to from `pane_id`
-    /// (prefers signed-in accounts of the same provider first, e.g. `chatgpt1` -> `chatgpt2`).
-    pub fn next_switch_profile(&self, pane_id: PaneId) -> Option<AgentProfile> {
-        let now = Instant::now();
-        let pane = self.panes.get(&pane_id)?;
-        let agent = pane.tracker.agent.or(pane.last_agent)?;
-        if !profiles::supports_profile(agent) {
-            return None;
-        }
-        let profiles = self.effective_profiles();
-        let active_id = self.resolved_pane_profile_id(pane, agent, &profiles)?;
-        let active_agy = self.active_agy_profile_id();
-        let mut candidates: Vec<&AgentProfile> = profiles
-            .iter()
-            .filter(|p| p.enabled && p.id != active_id)
-            // Antigravity switching is strictly manual (never auto-offer agy -> agy failover,
-            // and never auto-failover onto an inactive Antigravity vault profile).
-            .filter(|p| !(p.agent == AgentKind::Antigravity && agent == AgentKind::Antigravity))
-            .filter(|p| {
-                p.agent != AgentKind::Antigravity
-                    || active_agy.as_deref() == Some(p.id.as_str())
-            })
-            .filter(|p| self.settings.failover.cross_provider || p.agent == agent)
-            .filter(|p| self.profiles_rt.get(&p.id).is_none_or(|rt| rt.is_ready(p, now)))
-            .collect();
-        candidates.sort_by_key(|p| {
-            let rt = self.profiles_rt.get(&p.id);
-            let used_5h = rt.and_then(|r| r.quota_5h_used_pct(p)).unwrap_or(0.0);
-            let used_wk = rt.and_then(|r| r.quota_weekly_used_pct(p)).unwrap_or(0.0);
-            let peak = used_5h.max(used_wk).round() as u32;
-            (p.agent != agent, peak >= 95, p.fallback_order, p.id.as_str())
-        });
-        candidates.into_iter().next().cloned()
-    }
-
     /// Convenience summary metrics for the top-bar Usage & Status telemetry pill.
     pub fn telemetry_summary(&self) -> (usize, usize, usize, u64) {
         let now = Instant::now();
@@ -2400,11 +2337,6 @@ impl App {
         let tokens = if win_5h > 0 { win_5h } else { tin.saturating_add(tout) };
         (running.max(active_panes), limited, errors, tokens)
     }
-
-    pub fn is_dock_right(&self) -> bool {
-        self.settings.drawer_dock == DrawerDock::Right
-    }
-
     /// Canonical ID of the Antigravity profile currently holding `agy`'s live OS keyring login.
     /// Scans `settings.profiles` directly without cloning/sorting the full profile list per frame.
     pub fn active_agy_profile_id(&self) -> Option<String> {

@@ -154,17 +154,11 @@ pub fn button_keys(ui: &mut Ui, kind: Kind, icon: Option<&str>, text: &str, keys
     button_impl(ui, kind, icon, text, keys.filter(|k| !k.is_empty()), if small { Size::Small } else { Size::Normal }, false)
 }
 
-/// A large button (34 high): the one action of an empty screen.
-pub fn button_large(ui: &mut Ui, kind: Kind, icon: Option<&str>, text: &str, keys: Option<&str>) -> Response {
-    button_impl(ui, kind, icon, text, keys.filter(|k| !k.is_empty()), Size::Large, false)
-}
-
-/// A button's three sizes: 24, 28 and 34 high.
+/// A button's two sizes: 24 and 28 high.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Size {
     Small,
     Normal,
-    Large,
 }
 
 impl Size {
@@ -172,38 +166,31 @@ impl Size {
         match self {
             Size::Small => 24.0,
             Size::Normal => style::CONTROL_H,
-            Size::Large => 34.0,
         }
     }
     fn pad(self) -> f32 {
         match self {
             Size::Small => 8.0,
             Size::Normal => 12.0,
-            Size::Large => 16.0,
         }
     }
     fn font(self) -> f32 {
         match self {
             Size::Small => 12.0,
             Size::Normal => 13.0,
-            Size::Large => 13.5,
         }
     }
     fn icon(self) -> f32 {
         match self {
             Size::Small => 13.0,
             Size::Normal => 14.0,
-            Size::Large => 15.0,
         }
     }
     fn gap(self) -> f32 {
         6.0
     }
     fn radius(self) -> u8 {
-        match self {
-            Size::Small | Size::Normal => 6,
-            Size::Large => 8,
-        }
+        6
     }
 }
 
@@ -398,25 +385,8 @@ fn button_impl(
     resp
 }
 
-pub fn primary(ui: &mut Ui, text: &str) -> Response {
-    button_ex(ui, Kind::Primary, None, text, false)
-}
-
-pub fn primary_icon(ui: &mut Ui, icon: &str, text: &str) -> Response {
-    button_ex(ui, Kind::Primary, Some(icon), text, false)
-}
-
 pub fn secondary(ui: &mut Ui, icon: Option<&str>, text: &str) -> Response {
     button_ex(ui, Kind::Secondary, icon, text, false)
-}
-
-pub fn ghost(ui: &mut Ui, icon: Option<&str>, text: &str) -> Response {
-    button_ex(ui, Kind::Ghost, icon, text, true)
-}
-
-/// A square, frameless icon button with a tooltip (also its accessible name).
-pub fn icon_button(ui: &mut Ui, icon: &str, tooltip: &str) -> Response {
-    icon_button_ex(ui, icon, tooltip, false, 28.0)
 }
 
 /// Paints a geometrically centred crisp close `×` at `center` (avoids font baseline / bearing
@@ -425,11 +395,6 @@ pub fn paint_close_x(painter: &egui::Painter, center: egui::Pos2, half: f32, col
     let stroke = Stroke::new(1.25, color);
     painter.line_segment([egui::pos2(center.x - half, center.y - half), egui::pos2(center.x + half, center.y + half)], stroke);
     painter.line_segment([egui::pos2(center.x + half, center.y - half), egui::pos2(center.x - half, center.y + half)], stroke);
-}
-
-/// An icon button showing an on/off state (sidebar toggle, split, ...).
-pub fn icon_toggle(ui: &mut Ui, icon: &str, tooltip: &str, on: bool) -> Response {
-    icon_button_ex(ui, icon, tooltip, on, 28.0)
 }
 
 pub fn icon_button_ex(ui: &mut Ui, icon: &str, tooltip: &str, on: bool, side: f32) -> Response {
@@ -494,22 +459,20 @@ pub const SEGMENTED_H: f32 = 28.0;
 const SEGMENT_PAD: f32 = 10.0;
 const SEGMENT_GAP: f32 = 2.0;
 
-/// One option of a segmented control: an optional icon, its word, an optional count after it
-/// (in its own colour) and a tooltip.
+/// One option of a segmented control: an optional icon, its word and a tooltip.
 #[derive(Clone)]
 pub struct Seg<'a> {
     pub icon: Option<&'a str>,
     /// An agent's logo before the word (in place of an icon).
     pub agent: Option<tc_core::agent::AgentKind>,
     pub text: &'a str,
-    pub count: Option<(String, Color32)>,
     pub tip: &'a str,
     pub enabled: bool,
 }
 
 impl<'a> Seg<'a> {
     pub fn new(text: &'a str, tip: &'a str) -> Self {
-        Self { icon: None, agent: None, text, count: None, tip, enabled: true }
+        Self { icon: None, agent: None, text, tip, enabled: true }
     }
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
@@ -525,17 +488,13 @@ impl<'a> Seg<'a> {
         self.icon = Some(icon);
         self
     }
-    pub fn count(mut self, n: impl ToString, color: Color32) -> Self {
-        self.count = Some((n.to_string(), color));
-        self
-    }
 }
 
 fn segment_font() -> egui::FontId {
     style::medium(12.0)
 }
 
-/// Width of a segment's content (icon, word, count).
+/// Width of a segment's content (icon, word).
 fn segment_content(ui: &Ui, s: &Seg) -> f32 {
     let w = |t: &str, f: FontId| ui.painter().layout_no_wrap(t.to_string(), f, Color32::PLACEHOLDER).size().x;
     let mut x = w(s.text, segment_font());
@@ -543,9 +502,6 @@ fn segment_content(ui: &Ui, s: &Seg) -> f32 {
         x += 12.0 + 6.0;
     } else if let Some(i) = s.icon {
         x += w(i, style::icon_font(13.0)) + 5.0;
-    }
-    if let Some((n, _)) = &s.count {
-        x += w(n, style::mono(10.5)) + 6.0;
     }
     x
 }
@@ -642,15 +598,7 @@ fn paint_segmented(
             x += g.size().x + 5.0;
         }
         let g = seg_painter.layout_no_wrap(s.text.to_string(), font.clone(), color);
-        let w = g.size().x;
         seg_painter.galley(egui::pos2(x, cy - g.size().y / 2.0), g, color);
-        x += w + 6.0;
-        if let Some((n, c)) = &s.count {
-            // A count in its own colour (amber for waiting), else quiet: ghost, faint when on.
-            let c = if *c == p.text_faint { if selected { p.text_faint } else { p.text_ghost } } else { *c };
-            let g = seg_painter.layout_no_wrap(n.clone(), style::mono(10.5), c);
-            seg_painter.galley(egui::pos2(x, cy - g.size().y / 2.0), g, c);
-        }
         if resp.clicked() && !selected {
             out = Some(i);
         }
@@ -853,35 +801,6 @@ pub fn icon(ui: &mut Ui, icon: &str, size: f32, color: Color32) -> Response {
     )
 }
 
-/// A bordered card.
-pub fn card(ui: &Ui) -> egui::Frame {
-    let p = style::pal(ui);
-    egui::Frame::new()
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(style::RADIUS_CARD))
-        .inner_margin(egui::Margin::same(14))
-}
-
-/// An icon in a soft circle of `color` (dialog headers, empty states).
-pub fn icon_badge(ui: &mut Ui, icon: &str, color: Color32, diameter: f32) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::hover());
-    let dark = ui.visuals().dark_mode;
-    ui.painter().circle_filled(
-        rect.center(),
-        diameter / 2.0,
-        style::soft(color, if dark { 0.18 } else { 0.12 }),
-    );
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        icon,
-        style::icon_font((diameter * 0.48).round()),
-        color,
-    );
-    resp
-}
-
 /// Widest an empty state's sentence runs.
 const EMPTY_TEXT_W: f32 = 340.0;
 /// Room between an empty state's parts (tile, title, sentence, action).
@@ -1025,12 +944,6 @@ pub fn pill(ui: &mut Ui, icon: Option<&str>, text: &str, fg: Color32, bg: Color3
     resp
 }
 
-/// A status pill: the status colour on its soft tint.
-pub fn status_pill(ui: &mut Ui, icon: &str, text: &str, color: Color32) -> Response {
-    let bg = style::tint(color, ui.visuals().dark_mode);
-    pill(ui, Some(icon), text, color, bg)
-}
-
 /// How wide [`paint_state_pill`] draws.
 /// An agent's mark in a 16 px square (its logo, or a terminal glyph when it has none or none
 /// runs): beside a pane's name, in the Inbox and in tiles.
@@ -1082,23 +995,6 @@ pub fn paint_state_pill(painter: &egui::Painter, left_center: egui::Pos2, s: tc_
     let g = painter.layout_no_wrap(text.to_string(), style::medium(12.0), fg);
     painter.galley(egui::pos2(x, rect.center().y - g.size().y / 2.0), g, fg);
     rect
-}
-
-/// A count in a filled capsule (16 high), its right edge at `right_center`; returns its
-/// rectangle.
-pub fn paint_badge(painter: &egui::Painter, right_center: egui::Pos2, text: &str, fill: Color32, fg: Color32, height: f32) -> Rect {
-    let g = painter.layout_no_wrap(text.to_string(), style::mono_semibold(if height < 16.0 { 9.5 } else { 10.0 }), fg);
-    let w = (g.size().x + 8.0).max(height);
-    let rect = Rect::from_min_size(egui::pos2(right_center.x - w, right_center.y - height / 2.0), vec2(w, height));
-    painter.rect_filled(rect, CornerRadius::same((height / 2.0) as u8), fill);
-    painter.galley(rect.center() - g.size() / 2.0, g, fg);
-    rect
-}
-
-/// The text colour on a status-filled badge: dark on amber and green in the dark theme, white
-/// otherwise.
-pub fn badge_text(fill: Color32, p: &style::Palette, dark: bool) -> Color32 {
-    if dark && (fill == p.warn || fill == p.ok) { Color32::from_rgb(0x11, 0x11, 0x11) } else { Color32::WHITE }
 }
 
 /// A section's title ("Projects"), in sentence case; returns the galley to place.
@@ -1300,35 +1196,6 @@ pub fn paint_project_tile(painter: &egui::Painter, rect: Rect, _letters: &str, _
     paint_project_folder(painter, rect, FolderTone::Active, dark);
 }
 
-/// A chip in the top bar (branch, changes, server): an icon, text, a hover fill. `mono` sets
-/// the text in the data font. Returns the response.
-pub fn chip(ui: &mut Ui, icon: Option<&str>, text: &str, mono: bool, trailing: Option<&str>) -> Response {
-    let p = style::pal(ui);
-    let font = if mono { style::mono(11.5) } else { egui::FontId::proportional(12.0) };
-    let g = ui.painter().layout_no_wrap(text.to_string(), font, p.text_muted);
-    let iw = icon.map_or(0.0, |_| 13.0 + 6.0);
-    let tw = trailing.map_or(0.0, |_| 6.0 + 11.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(8.0 + iw + g.size().x + tw + 8.0, 26.0), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        if resp.hovered() {
-            painter.rect_filled(rect, CornerRadius::same(RADIUS), p.hover);
-        }
-        let mut x = rect.left() + 8.0;
-        if let Some(i) = icon {
-            painter.text(egui::pos2(x + 6.5, rect.center().y), Align2::CENTER_CENTER, i, style::icon_font(13.0), p.text_faint);
-            x += 13.0 + 6.0;
-        }
-        let c = if resp.hovered() { p.text } else { p.text_muted };
-        let gw = g.size().x;
-        painter.galley(egui::pos2(x, rect.center().y - g.size().y / 2.0), g, c);
-        if let Some(t) = trailing {
-            painter.text(egui::pos2(x + gw + 6.0 + 5.5, rect.center().y), Align2::CENTER_CENTER, t, style::icon_font(11.0), p.text_ghost);
-        }
-    }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
 /// A vertical hairline between groups of the top bar (16 high).
 pub fn vsep(ui: &mut Ui) {
     let p = style::pal(ui);
@@ -1368,37 +1235,6 @@ pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
         }
     }
     resp
-}
-
-/// A number with − and + on either side (28 high). Returns −1 or +1 when one is clicked.
-pub fn stepper(ui: &mut Ui, text: &str) -> i32 {
-    let p = style::pal(ui);
-    let g = ui.painter().layout_no_wrap(text.to_string(), style::mono(12.0), p.text);
-    let w = 26.0 * 2.0 + g.size().x + 18.0 + 2.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, style::CONTROL_H), Sense::hover());
-    let mut out = 0;
-    if ui.is_rect_visible(rect) || resp.hovered() {
-        let painter = ui.painter().clone();
-        let fill = if ui.visuals().dark_mode { p.inset } else { p.surface };
-        painter.rect(rect, CornerRadius::same(RADIUS), fill, Stroke::new(1.0, p.border_strong), StrokeKind::Inside);
-        let minus = Rect::from_min_size(rect.min + vec2(1.0, 1.0), vec2(26.0, rect.height() - 2.0));
-        let plus = Rect::from_min_size(egui::pos2(rect.right() - 27.0, rect.top() + 1.0), vec2(26.0, rect.height() - 2.0));
-        for (r, glyph, step, salt) in [(minus, super::icons::MINUS, -1, "minus"), (plus, super::icons::PLUS, 1, "plus")] {
-            let b = ui.interact(r, resp.id.with(salt), Sense::click());
-            if b.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                painter.rect_filled(r, CornerRadius::same(RADIUS - 1), p.hover);
-            }
-            painter.text(r.center(), Align2::CENTER_CENTER, glyph, style::icon_font(12.0), if b.hovered() { p.text } else { p.text_faint });
-            if b.clicked() {
-                out = step;
-            }
-        }
-        painter.vline(minus.right(), rect.y_range().shrink(1.0), Stroke::new(1.0, p.border));
-        painter.vline(plus.left(), rect.y_range().shrink(1.0), Stroke::new(1.0, p.border));
-        painter.galley(rect.center() - g.size() / 2.0, g, p.text);
-    }
-    out
 }
 
 /// The Slate stepper (30 high, a hairline box): − as a small icon button, the value in the data
@@ -1593,22 +1429,6 @@ pub fn submenu_item(ui: &mut Ui, icon: Option<&str>, label: &str) -> Response {
 // ADE Design System Primitives (Linear / Zed / Raycast / Warp restraint)
 // ---------------------------------------------------------------------------------------------
 
-/// Compact semantic status badge (`Running`, `Rate-Limited`, `Cooldown`, `Idle`, `Error`).
-pub fn status_badge(ui: &mut Ui, label: &str, color: Color32, mono: bool) -> Response {
-    let dark = ui.visuals().dark_mode;
-    let font = if mono { style::mono_medium(10.5) } else { style::medium(11.0) };
-    let g = ui.painter().layout_no_wrap(label.to_string(), font, color);
-    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 18.0, 20.0), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let bg = style::tint(color, dark);
-        let stroke = Stroke::new(1.0, style::soft(color, if dark { 0.32 } else { 0.28 }));
-        ui.painter().rect(rect, CornerRadius::same(5), bg, stroke, StrokeKind::Inside);
-        ui.painter().circle_filled(egui::pos2(rect.left() + 7.5, rect.center().y), 2.5, color);
-        ui.painter().galley(egui::pos2(rect.left() + 13.0, rect.center().y - g.size().y / 2.0), g, color);
-    }
-    resp
-}
-
 /// Crisp, optically centered vector checkmark (replaces fuzzy/off-center font glyph in checkboxes).
 pub fn paint_check_mark(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
     let p1 = egui::pos2(center.x - size * 0.31, center.y + size * 0.03);
@@ -1637,51 +1457,6 @@ pub fn paint_checkbox(painter: &egui::Painter, rect: Rect, checked: bool, hovere
         let border = if hovered { p.text_faint } else { p.border_heavy };
         painter.rect(rect, radius, fill, Stroke::new(1.0, border), StrokeKind::Inside);
     }
-}
-
-/// Hairline quota / usage progress meter (`pct` in `0.0..=100.0`).
-pub fn paint_quota_bar(painter: &egui::Painter, rect: Rect, pct: f32, color: Color32, p: &style::Palette) {
-    let clamped = (pct / 100.0).clamp(0.0, 1.0);
-    let r = CornerRadius::same((rect.height() / 2.0).round() as u8);
-    painter.rect_filled(rect, r, p.subtle);
-    if clamped > 0.0 {
-        let fill = Rect::from_min_size(rect.min, vec2((rect.width() * clamped).max(3.0), rect.height()));
-        painter.rect_filled(fill, r, color);
-    }
-}
-
-/// Tab button inside the secondary drawer header (`Terminals`, `Agent Logs`, `Problems`).
-pub fn drawer_tab(ui: &mut Ui, icon: &str, label: &str, count: Option<(usize, Color32)>, active: bool) -> Response {
-    let p = style::pal(ui);
-    let text_c = if active { p.text } else { p.text_muted };
-    let label_g = ui.painter().layout_no_wrap(label.to_string(), style::medium(12.0), text_c);
-    let badge_g = count.filter(|(n, _)| *n > 0).map(|(n, c)| (ui.painter().layout_no_wrap(n.to_string(), style::mono(10.0), c), c));
-    let bw = badge_g.as_ref().map_or(0.0, |(g, _)| 6.0 + g.size().x + 8.0);
-    let w = 8.0 + 13.0 + 6.0 + label_g.size().x + bw + 8.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
-    if ui.is_rect_visible(rect) {
-        if active {
-            ui.painter().rect(rect, CornerRadius::same(6), p.surface, Stroke::new(1.0, p.border_strong), StrokeKind::Inside);
-        } else if resp.hovered() {
-            ui.painter().rect_filled(rect, CornerRadius::same(6), p.hover);
-        }
-        let cy = rect.center().y;
-        let mut x = rect.left() + 8.0;
-        ui.painter().text(egui::pos2(x + 6.5, cy), Align2::CENTER_CENTER, icon, style::icon_font(12.5), if active { p.text } else { p.text_faint });
-        x += 13.0 + 6.0;
-        let lw = label_g.size().x;
-        ui.painter().galley(egui::pos2(x, cy - label_g.size().y / 2.0), label_g, if active || resp.hovered() { p.text } else { p.text_muted });
-        if let Some((bg, bc)) = badge_g {
-            x += lw + 6.0;
-            let pill = Rect::from_center_size(egui::pos2(x + (bg.size().x + 8.0) / 2.0, cy), vec2(bg.size().x + 8.0, 16.0));
-            ui.painter().rect_filled(pill, CornerRadius::same(4), style::tint(bc, ui.visuals().dark_mode));
-            ui.painter().galley(egui::pos2(pill.center().x - bg.size().x / 2.0, cy - bg.size().y / 2.0), bg, bc);
-        }
-    }
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
 }
 
 // ---------------------------------------------------------------------------------------------
