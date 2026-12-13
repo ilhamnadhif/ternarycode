@@ -66,7 +66,7 @@ printf 'png' > "$WORK/drop me.png"
 run smoke 40 "sleep 1200;; action add-project $P1;; sleep 1500;; keys echo hello-tc\\r;; wait-screen hello-tc;; wait-status idle;; expect-project alpha;; hook-latency claude PermissionRequest needs-input;; hook-latency claude Stop idle|done;; quit"
 
 # Actual PTYs, authenticated socket, MCP and shell fallback; never start a paid CLI.
-if [ -z "$ONLY" ] || [[ "team team-restart team-manual team-devin team-manage team-picker team-hookless team-discovery" == *"$ONLY"* ]]; then
+if [ -z "$ONLY" ] || [[ "team team-restart team-manual team-devin team-manage team-picker team-hookless team-discovery team-questions team-providers" == *"$ONLY"* ]]; then
     TEAM="$WORK/team"
     mkdir -p "$TEAM/bin" "$WORK/data-team" "$WORK/data-team-restart"
     cp "$ROOT/scripts/e2e-team.py" "$TEAM/bin/claude"
@@ -94,6 +94,16 @@ if [ -z "$ONLY" ] || [[ "team team-restart team-manual team-devin team-manage te
  {"id":"gemini","name":"Gemini","agent":"gemini","command":"$TEAM/bin/gemini"}],"failover":{"mode":"manual"}}
 JSON
     cp "$WORK/data-team-manage/settings.json" "$WORK/data-team-picker/settings.json"
+    mkdir -p "$WORK/data-team-providers" "$TEAM/lib/node_modules/demo-agent"
+    printf '{"worker_full_access":true,"presets":[{"id":"studio","name":"Studio CLI","agent":"custom","command":"%s/bin/studio-cli","env":{"TEST_PRESET":"private-test-value"}}]}\n' "$TEAM" > "$WORK/data-team-providers/settings.json"
+    cp "$TEAM/bin/claude" "$TEAM/bin/studio-cli"
+    cp "$TEAM/bin/claude" "$TEAM/lib/node_modules/demo-agent/demo-agent"
+    ln -s ../lib/node_modules/demo-agent/demo-agent "$TEAM/bin/demo-agent"
+    printf '{"description":"Example coding agent","bin":{"demo-agent":"demo-agent"}}\n' > "$TEAM/lib/node_modules/demo-agent/package.json"
+    TC_TEST_PROVIDERS=1 TERNARYCODE_AGENT_HOME="$TEAM" TERNARYCODE_DEV_WAIT=25 run team-providers 65 "sleep 1000;; action add-project $P1;; sleep 1400;; keys python3 $ROOT/scripts/e2e-team.py providers $TEAM/bin\\r;; wait-screen MISSING-OK;; wait-screen CATALOG-OK;; wait-screen DYNAMIC-OK;; wait-tabs 0:2 1:3 2:4 3:5;; expect-shown session-pane:5;; quit"
+    mkdir -p "$WORK/data-team-questions"
+    cp "$WORK/data-team-manage/settings.json" "$WORK/data-team-questions/settings.json"
+    TC_TEST_QUESTIONS=1 TERNARYCODE_AGENT_HOME="$TEAM" TERNARYCODE_DEV_WAIT=20 run team-questions 65 "sleep 1000;; action add-project $P1;; sleep 1300;; keys python3 $ROOT/scripts/e2e-team.py questions\\r;; wait-tabs 0:2 1:3 2:4;; wait-screen MESSAGES-OK;; wait-screen NATIVE-OK;; dump-pane 2;; wait-screen QUESTIONS-OK;; quit"
     TC_TEST_MANAGE=1 TERNARYCODE_AGENT_HOME="$TEAM" TERNARYCODE_DEV_WAIT=20 run team-manage 75 "sleep 1000;; action add-project $P1;; sleep 1500;; keys python3 $ROOT/scripts/e2e-team.py manage\\r;; wait-screen READY-devin;; dump-pane 2;; wait-tabs 0:2 1:3 2:4;; click session-pane:2;; wait-screen MANAGE-OK;; expect-shown session-pane:3;; expect-hidden session-pane:9;; quit"
     TC_TEST_MANAGE=1 TERNARYCODE_AGENT_HOME="$TEAM" run team-picker 50 "sleep 1000;; action add-project $P1;; sleep 1400;; action pick;; wait-shown agent:devin;; click agent:codex;; sleep 300;; click run-model;; wait-shown run-model:gpt-luna;; expect-hidden run-model:hidden;; click run-model:gpt-luna;; wait-shown select:run-effort;; click agent:devin;; wait-hidden select:run-effort;; sleep 300;; click run-model;; wait-shown run-model:swe-2-1-high;; click run-model-filter;; keys swe 2.1 high;; sleep 400;; expect-hidden run-model:swe-2-1-xhigh;; shot e2e-model-picker;; click run-model:swe-2-1-high;; sleep 300;; click dialog-ok;; wait-screen READY-devin;; quit"
     mkdir -p "$WORK/data-team-discovery" "$WORK/data-team-hookless" "$TEAM/no-hooks"

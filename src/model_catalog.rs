@@ -103,6 +103,16 @@ pub struct Catalog {
     pub models: Vec<Model>,
     pub source: &'static str,
     provider: AgentKind,
+    pub external: Option<External>,
+}
+
+pub struct External {
+    pub exe: std::path::PathBuf,
+    pub no_update: bool,
+    pub yolo: bool,
+    pub trust: bool,
+    pub prompt_flag: Option<&'static str>,
+    pub version: Option<String>,
 }
 
 impl Catalog {
@@ -226,7 +236,29 @@ impl Catalog {
         if models.is_empty() && matches!(provider, AgentKind::Antigravity | AgentKind::OpenCode) && !raw.trim().is_empty() {
             return None;
         }
-        Some(Self { provider, models, source })
+        Some(Self { provider, models, source, external: None })
+    }
+
+    fn external_models(raw: &str, command_code: bool) -> Vec<Model> {
+        let mut models = Vec::new();
+        if let Ok(doc) = serde_json::from_str::<Value>(raw) {
+            for row in doc.as_array().or_else(|| doc["models"].as_array()).into_iter().flatten() {
+                if hidden(row) || row["headless_only"] == true { continue; }
+                let Some(id) = row.as_str().or_else(|| row["id"].as_str()).filter(|s| valid_id(s)) else { continue };
+                models.push(Model::new(id, row["name"].as_str()));
+            }
+            return models;
+        }
+        for line in raw.lines().map(str::trim) {
+            if line.starts_with("Pass the full id") || line.contains("(headless only)") { break; }
+            let Some(id) = line.split_whitespace().next().filter(|s| valid_id(s)) else { continue };
+            if !id.contains(['/', '-', '.']) || id.contains("://") || line.contains("headless only") { continue; }
+            if !command_code && line != id && !line[id.len()..].starts_with("  ") && !line[id.len()..].starts_with('\t') { continue; }
+            let mut m = Model::new(id, None);
+            if command_code && let Some((_, short)) = id.rsplit_once('/') { m.aliases.push(short.into()); }
+            models.push(m);
+        }
+        models
     }
 
     // These two CLIs have an interactive /model picker, not a non-interactive catalog.
@@ -248,7 +280,7 @@ impl Catalog {
             if claude && !id.contains("haiku") { m.efforts = CLAUDE_LEVELS.iter().map(|s| s.to_string()).collect(); }
             m
         }).collect();
-        Self { models, provider, source: t("Local settings and CLI aliases; check /model for account access") }
+        Self { models, provider, external: None, source: t("Local settings and CLI aliases; check /model for account access") }
     }
 }
 
@@ -413,15 +445,38 @@ impl App {
 }
 
 impl Target {
+    pub(crate) fn external(preset: Preset) -> Self {
+        Self { preset, profile: None, switched_at: None }
+    }
+
+    pub(crate) fn config_roots(&self) -> tc_agent::sessions::Roots {
+        let profile = self.profile.as_ref();
+        let mut roots = profiles::session_roots(profile, &paths::home_dir(), paths::data_dir());
+        let isolated = profile.is_some_and(|p| !p.use_default_auth || profiles::has_custom_config_dir(p));
+        let value = |key: &str| {
+            let val = profile.and_then(|p| p.extra_env.get(key))
+                .or_else(|| (!isolated && (profile.is_none() || std::env::var_os(key).is_none())).then(|| self.preset.env.get(key)).flatten())?;
+            let path = std::path::PathBuf::from(val);
+            path.is_absolute().then_some(path)
+        };
+        if let Some(dir) = value("CLAUDE_CONFIG_DIR") { roots.claude = dir; }
+        if let Some(dir) = value("CODEX_HOME") { roots.codex = dir; }
+        if let Some(dir) = value("AGY_DATA_DIR") { roots.antigravity = dir; }
+        if let Some(dir) = value("GEMINI_CONFIG_DIR").or_else(|| value("GEMINI_CLI_HOME").map(|p| p.join(".gemini"))) {
+            roots.gemini = dir;
+        }
+        roots
+    }
+
     async fn read(self, path: Option<OsString>) -> Result<Catalog, String> {
         let agent = self.preset.agent.ok_or("Missing provider")?;
         let (program, _) = split_command_line(&self.preset.command).ok_or("Empty preset")?;
         let home = paths::home_dir();
-        let roots = profiles::session_roots(self.profile.as_ref(), &home, paths::data_dir());
+        let roots = self.config_roots();
         // Never run a user-supplied shell string, wrapper or task as a catalog probe.
         let base = program.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
         let name = base.strip_suffix(".exe").or_else(|| base.strip_suffix(".cmd")).or_else(|| base.strip_suffix(".bat")).unwrap_or(&base);
-        if name != profiles::default_command(agent) && !(agent == AgentKind::Devin && name == "devin-cli") {
+        if agent != AgentKind::Custom && name != profiles::default_command(agent) && !(agent == AgentKind::Devin && name == "devin-cli") {
             return Err(t("Model discovery needs a direct CLI preset, not a shell wrapper.").into());
         }
         let path = match path {
@@ -435,6 +490,9 @@ impl Target {
             return Err("No fixture for this CLI.".into());
         }
         let empty = || tf("{} listed no selectable models. Check the account or use the preset default.", &[agent.label()]);
+        if agent == AgentKind::Custom {
+            return self.discover_external(exe, &path).await;
+        }
         let args: &[&str] = match agent {
             AgentKind::Claude | AgentKind::Gemini => {
                 let dir = if agent == AgentKind::Claude { roots.claude } else { roots.gemini };
@@ -464,13 +522,49 @@ impl Target {
         }
         cmd.env("NO_COLOR", "1");
         let error = || tf("Cannot read models from {}. Check the CLI version and sign-in, then retry.", &[agent.label()]);
-        let mut child = tokio::process::Command::from(cmd).kill_on_drop(true).spawn().map_err(|_| error())?;
-        let mut raw = String::new();
-        const MAX: u64 = 8 * 1024 * 1024;
-        child.stdout.take().ok_or_else(error)?.take(MAX + 1).read_to_string(&mut raw).await.map_err(|_| error())?;
-        if raw.len() as u64 > MAX || !child.wait().await.is_ok_and(|status| status.success()) { return Err(error()); }
+        let raw = probe(cmd).await.ok_or_else(error)?;
         if raw.trim().is_empty() { return Err(empty()); }
         let catalog = Catalog::parse(agent, &raw).ok_or_else(error)?;
         (!catalog.models.is_empty()).then_some(catalog).ok_or_else(empty)
     }
+
+    async fn discover_external(&self, exe: std::path::PathBuf, path: &OsString) -> Result<Catalog, String> {
+        let command = |args: &[&str]| {
+            let mut cmd = platform::command(&exe);
+            cmd.args(args).current_dir(paths::home_dir()).stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped());
+            cmd.env("PATH", path).envs(&self.preset.env).env("NO_COLOR", "1");
+            cmd
+        };
+        let help = probe(command(&["--help"])).await.ok_or("CLI installed but --help failed. Check the CLI version and runtime.")?;
+        let has = |flag: &str| help.split(|c: char| c.is_whitespace() || ",=<[]()".contains(c)).any(|s| s == flag);
+        let command_code = help.lines().take(5).any(|s| s.starts_with("Command Code"));
+        if self.provider_id() == crate::worker_providers::COMMAND_CODE && !command_code {
+            return Err("The executable did not identify itself as Command Code.".into());
+        }
+        let (list, source) = if has("--list-models") { ("--list-models", "--list-models") }
+            else if help.lines().any(|l| l.trim_start().starts_with("models ")) { ("models", "models") }
+            else { return Err("CLI installed but no supported model listing command was advertised.".into()); };
+        if !has("--model") { return Err("CLI installed but does not advertise --model.".into()); }
+        let prompt_flag = if has("--prompt-interactive") { Some("--prompt-interactive") }
+            else if command_code || ["[prompt]", "[message]", "[query]"].iter().any(|s| help.contains(s)) { Some("") }
+            else { None };
+        let no_update = has("--no-auto-update");
+        let args = if no_update { vec!["--no-auto-update", list] } else { vec![list] };
+        let raw = probe(command(&args)).await.ok_or("CLI installed but model discovery failed. Check its login and configuration.")?;
+        let models = Catalog::external_models(&raw, command_code);
+        if models.is_empty() { return Err("CLI installed but no interactive model IDs were found.".into()); }
+        let version = help.lines().take(3).flat_map(str::split_whitespace).find(|s| s.contains('.')
+            && s.len() <= 32 && s.trim_start_matches('v').bytes().all(|b| b.is_ascii_digit() || b == b'.')).map(str::to_string);
+        let external = External { exe, no_update, yolo: has("--yolo"), trust: command_code && has("--trust"), prompt_flag, version };
+        Ok(Catalog { provider: AgentKind::Custom, source, models, external: Some(external) })
+    }
+}
+
+async fn probe(cmd: std::process::Command) -> Option<String> {
+    const MAX: u64 = 8 * 1024 * 1024;
+    let mut child = tokio::process::Command::from(cmd).kill_on_drop(true).spawn().ok()?;
+    let mut raw = String::new();
+    child.stdout.take()?.take(MAX + 1).read_to_string(&mut raw).await.ok()?;
+    if raw.len() as u64 > MAX || !child.wait().await.ok()?.success() { return None; }
+    Some(raw)
 }

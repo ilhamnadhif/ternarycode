@@ -19,7 +19,15 @@ const AFTER_KEY: Duration = Duration::from_millis(110);
 /// The longest a whole answer may take.
 const MAX_ANSWER: Duration = Duration::from_secs(25);
 
+pub(crate) struct WorkerGuard {
+    pub parent: PaneId,
+    pub generations: (u64, u64),
+    pub group: i32,
+    pub input_seq: u64,
+}
+
 pub struct AnswerJob {
+    pub(crate) worker: Option<WorkerGuard>,
     prompt_id: String,
     form_id: String,
     steps: VecDeque<Step>,
@@ -86,6 +94,7 @@ impl App {
         self.answer_jobs.insert(
             pane,
             AnswerJob {
+                worker: None,
                 prompt_id: prompt.id,
                 form_id: prompt.form_id,
                 steps: steps.into(),
@@ -145,6 +154,14 @@ impl App {
             return Next::Failed("the pane closed".into());
         }
         let prompt = self.pane_prompt(pane);
+        if let Some(guard) = &job.worker
+            && (self.team.link(pane).is_none_or(|l| l.parent != guard.parent || self.panes[&pane].agent_foreground_group(l.provider) != Some(guard.group))
+                || self.panes.get(&guard.parent).is_none_or(|p| !p.alive() || p.generation != guard.generations.0)
+                || self.panes[&pane].generation != guard.generations.1 || self.panes[&pane].input_seq != guard.input_seq
+                || prompt.as_ref().is_some_and(|p| p.kind != agent_prompt::PromptKind::Question || p.id != job.prompt_id))
+        {
+            return Next::Failed("the worker or question changed".into());
+        }
         // A step that needs the question, while it is not read: wait a moment for it.
         let needs_prompt = matches!(step, Step::Goto(_)) || (job.in_prompt && matches!(step, Step::Keys(_) | Step::Type(_)));
         if needs_prompt && prompt.is_none() {
@@ -165,6 +182,9 @@ impl App {
         let input = |app: &mut App, bytes: &[u8]| {
             if let Some(p) = app.panes.get_mut(&pane) {
                 p.input(bytes.to_vec());
+                if let Some(guard) = app.answer_jobs.get_mut(&pane).and_then(|j| j.worker.as_mut()) {
+                    guard.input_seq = p.input_seq;
+                }
             }
         };
         let job_prompt_id = job.prompt_id.clone();

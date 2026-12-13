@@ -340,7 +340,8 @@ pub fn model_command(agent: AgentKind, command: &str, model: Option<&str>, effor
 
 /// Apply only to the worker's base command, before adding a prompt or hook arguments.
 /// A preset can already have a different approval mode; CLIs reject duplicate modes.
-pub fn worker_full_access(agent: AgentKind, command: &str) -> String {
+pub fn worker_options(agent: AgentKind, command: &str, full_access: bool) -> String {
+    if !full_access && agent != AgentKind::Codex { return command.to_string(); }
     let flag = match agent {
         AgentKind::OpenCode => "--auto",
         _ => match crate::sessions::skip_permissions_flag(agent) {
@@ -351,8 +352,12 @@ pub fn worker_full_access(agent: AgentKind, command: &str) -> String {
     let command = command.trim();
     if command.is_empty() { return String::new(); }
     let (prefix, args) = command.split_at(program_end(command));
-    let mut parts = vec![prefix, flag];
-    if agent == AgentKind::Gemini { parts.push("--skip-trust"); }
+    let mut parts = vec![prefix];
+    if full_access {
+        parts.push(flag);
+        if agent == AgentKind::Gemini { parts.push("--skip-trust"); }
+    }
+    if agent == AgentKind::Codex { parts.push("-c check_for_update_on_startup=false"); }
     let mut rest = args.trim_start();
     while !rest.is_empty() {
         let end = first_shell_word_end(rest);
@@ -363,18 +368,20 @@ pub fn worker_full_access(agent: AgentKind, command: &str) -> String {
         let opt = option.split('=').next().unwrap_or(option);
         let next = &rest[..first_shell_word_end(rest)];
         let takes_value = match agent {
+            AgentKind::Codex if matches!(opt, "-c" | "--config") || opt.starts_with("-ccheck_for_update_on_startup") => {
+                let value = if opt.starts_with("-ccheck") { &word[2..] } else { word.split_once('=').map_or(next, |(_, v)| v) };
+                let key = unquote_shell_word(value).split('=').next().unwrap_or("").trim();
+                key == "check_for_update_on_startup" || full_access && matches!(key, "approval_policy" | "sandbox_mode")
+            }
+            _ if !full_access => false,
             AgentKind::Devin | AgentKind::Claude => opt == "--permission-mode",
             AgentKind::Gemini => opt == "--approval-mode",
-            AgentKind::Codex if matches!(opt, "-c" | "--config") => {
-                let value = word.split_once('=').map_or(next, |(_, v)| v);
-                matches!(unquote_shell_word(value).split('=').next().map(str::trim), Some("approval_policy" | "sandbox_mode"))
-            }
             AgentKind::Codex => matches!(opt, "-s" | "--sandbox" | "-a" | "--ask-for-approval"),
             _ => false,
         };
         if takes_value {
             if opt == option && !next.starts_with('-') { rest = rest[next.len()..].trim_start(); }
-        } else if opt != flag && !matches!((agent, opt),
+        } else if !full_access || opt != flag && !matches!((agent, opt),
             (AgentKind::Codex, "--full-auto" | "--approve-for-me")
             | (AgentKind::Gemini, "-y" | "--skip-trust")
             | (AgentKind::Devin | AgentKind::Antigravity, "--sandbox"))
@@ -2519,15 +2526,18 @@ mod tests {
         for (agent, cmd, expected) in [
             (AgentKind::Devin, "devin --permission-mode normal --model swe-2-1 -- '--permission-mode normal'", "devin --permission-mode=dangerous --model swe-2-1 -- '--permission-mode normal'"),
             (AgentKind::Claude, "claude --permission-mode=default --resume a", "claude --dangerously-skip-permissions --resume a"),
-            (AgentKind::Codex, "codex -s workspace-write -a on-request -c 'approval_policy=\"never\"' -c model_reasoning_effort=high", "codex --dangerously-bypass-approvals-and-sandbox -c model_reasoning_effort=high"),
+            (AgentKind::Codex, "codex -s workspace-write -a on-request -c 'approval_policy=\"never\"' -c model_reasoning_effort=high", "codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false -c model_reasoning_effort=high"),
             (AgentKind::Gemini, "npx -y gemini --approval-mode plan -y", "npx -y gemini --yolo --skip-trust"),
             (AgentKind::Devin, r#"env HOME="/my path" "/bin/devin cli" --permission-mode=smart"#, r#"env HOME="/my path" "/bin/devin cli" --permission-mode=dangerous"#),
             (AgentKind::Antigravity, "agy --sandbox --model example-high", "agy --dangerously-skip-permissions --model example-high"),
             (AgentKind::OpenCode, "opencode --auto --session x", "opencode --auto --session x"),
         ] {
-            assert_eq!(worker_full_access(agent, cmd), expected);
-            assert_eq!(worker_full_access(agent, expected), expected);
+            assert_eq!(worker_options(agent, cmd, true), expected);
+            assert_eq!(worker_options(agent, expected, true), expected);
         }
+        let cmd = "codex -a on-request -c 'check_for_update_on_startup=true' --config=check_for_update_on_startup=true resume abc -- 'check_for_update_on_startup=true'";
+        assert_eq!(worker_options(AgentKind::Codex, cmd, false),
+            "codex -c check_for_update_on_startup=false -a on-request resume abc -- 'check_for_update_on_startup=true'");
     }
 
     #[test]

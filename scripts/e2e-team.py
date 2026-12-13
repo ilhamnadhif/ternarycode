@@ -68,13 +68,72 @@ def wait_worker(child, predicate):
     raise AssertionError(row)
 
 
-if os.environ.get("TC_TEST_MANAGE") and cli != "e2e-team.py":
+if os.environ.get("TC_TEST_PROVIDERS") and cli != "e2e-team.py":
+    if cli == "command-code":
+        if sys.argv[1:] == ["--help"]:
+            print("Command Code v1.96.1\ncmd [prompt] [options]\n--list-models --no-auto-update --trust --yolo --model <model>")
+            sys.exit(0)
+        if sys.argv[1:] == ["--no-auto-update", "--list-models"]:
+            print("Available models\n\nOpen Source\n\nmoon/Kimi-2.5   A description\nbad;id   Invalid\nclaude-sonnet-5    Language\n\nDecision models (headless only)\ntypesafe/jev  Decision")
+            sys.exit(0)
+        assert sys.argv[1:-1] == ["--no-auto-update","--yolo","--trust","--model","moon/Kimi-2.5"], sys.argv
+        assert sys.argv[-1] == os.environ["TC_WORKER_TASK"] and "$HOME" in sys.argv[-1]
+    elif cli in ("studio-cli", "demo-agent"):
+        if cli == "studio-cli":
+            assert os.environ["TEST_PRESET"] == "private-test-value"
+        if sys.argv[1:] == ["--help"]:
+            print("Studio v2.5.3\n--model <id> --prompt-interactive <task>\n  models   List models")
+            sys.exit(0)
+        if sys.argv[1:] == ["models"]:
+            print('{"models":[{"id":"acme/blue"},{"id":"internal","hidden":true},{"id":"unsafe;echo"}]}')
+            sys.exit(0)
+        assert sys.argv[1:-1] == ["--model","acme/blue","--prompt-interactive"], sys.argv
+        assert sys.argv[-1] == os.environ["TC_WORKER_TASK"]
+    else:
+        raise AssertionError(sys.argv)
+    call("agent_report", {"state":"done","message":"running " + cli})
+    time.sleep(60)
+elif os.environ.get("TC_TEST_QUESTIONS") and cli == "claude":
+    pane = int(os.environ["TERNARYCODE_PANE"])
+    subprocess.check_call([hook, "claude", "SessionStart", "{}"])
+    call("agent_ask", {"question": "bad\x1b"}, reject=True)
+    call("agent_answer", {"id": 3, "question_id": "unknown", "answer": "test"}, reject=True)
+    q = "Format for %s? API_KEY=not-a-real-secret" % pane
+    if pane == 3:
+        result = mcp("agent_ask", {"question": q})
+    else:
+        pending = call("agent_ask", {"question": q, "wait_seconds": 0})
+        assert pending["pending"]
+        call("agent_ask", {"question": "duplicate"}, reject=True)
+        time.sleep(.8)
+        result = call("agent_ask", {"question_id": pending["question_id"]})
+    assert result["answer"] == "format-%s" % pane
+    call("agent_ask", {"question_id": result["question_id"]}, reject=True)
+    call("agent_report", {"state": "working", "message": "answered"})
+    if pane == 3:
+        tty.setraw(0)
+        print("\x1b[2J\x1b[H\x1b[?2004h" + "-" * 46 + "\r\n\u2190  \u2610 Color  \u2610 Toppings  \u2714 Submit  \u2192\r\n\r\nWhich color do you like?\r\n\r\n  1. Red\r\n\u276f 2. Green\r\n  3. Blue\r\n  4. Type something.\r\n\r\nEnter to select \u00b7 Tab/Arrow keys to navigate \u00b7 Esc to cancel", end="", flush=True)
+        subprocess.check_call([hook, "claude", "PreToolUse", '{"tool_name":"AskUserQuestion"}'])
+        assert os.read(0, 1) == b"\r"
+        print("\x1b[2J\x1b[H", end="", flush=True)
+        call("agent_report", {"state": "done", "message": "green"})
+    else:
+        call("agent_ask", {"question": "Closing?"})
+    time.sleep(60)
+elif os.environ.get("TC_TEST_MANAGE") and cli != "e2e-team.py":
     provider = "antigravity" if cli == "agy" else cli
     flag = {"devin": "--permission-mode=dangerous", "agy": "--dangerously-skip-permissions",
             "codex": "--dangerously-bypass-approvals-and-sandbox", "opencode": "--auto",
             "gemini": "--yolo", "claude": "--dangerously-skip-permissions"}[cli]
     # The Run Agent picker opens pane 2 directly, never as a delegated worker.
     assert sys.argv.count(flag) == int(os.environ["TERNARYCODE_PANE"] != "2"), sys.argv
+    worker = os.environ["TERNARYCODE_PANE"] != "2"
+    if cli == "codex":
+        assert sys.argv.count("check_for_update_on_startup=false") == int(worker)
+    if cli in ("agy", "claude", "opencode"):
+        name, value = {"agy": ("AGY_CLI_DISABLE_AUTO_UPDATE", "true"), "claude": ("DISABLE_AUTOUPDATER", "1"),
+                       "opencode": ("OPENCODE_DISABLE_AUTOUPDATE", "true")}[cli]
+        assert os.environ.get(name) == value
     if cli == "gemini":
         assert sys.argv.count("--skip-trust") == 1
     assert "TC_WORKER_TASK" not in os.environ and "--prompt-interactive" not in sys.argv and "--" not in sys.argv, sys.argv
@@ -137,6 +196,7 @@ elif cli == "devin":
     time.sleep(90)
 elif cli == "claude":
     pane = int(os.environ["TERNARYCODE_PANE"])
+    assert os.environ.get("DISABLE_AUTOUPDATER") == "1"
     assert sys.argv.count("--dangerously-skip-permissions") == 1
     assert "--settings" in sys.argv and "--mcp-config" in sys.argv
     if "--resume" in sys.argv:
@@ -163,6 +223,68 @@ elif cli == "claude":
     else:
         sys.exit(7)
     time.sleep(90)
+elif sys.argv[1] == "providers":
+    folder = Path(sys.argv[2])
+    info = mcp("agent_providers", {})
+    assert "private-test-value" not in str(info) and "TEST_PRESET" not in str(info)
+    by_id = {r["provider"]:r for r in info["providers"]}
+    assert not by_id["command-code"]["installed"] and by_id["studio"]["installed"], by_id
+    assert by_id["studio"]["preset_environment"] and by_id["codex"]["worker_updates"] == "disabled"
+    assert by_id["antigravity"]["login_scope"] == "shared device login"
+    assert "not installed" in call("agent_models", {"provider":"command code"}, reject=True)
+    task = {"provider":"command-code","tasks":[{"title":"Test","prompt":"Keep '$HOME' literal"}]}
+    assert "not installed" in call("agent_spawn", task, reject=True)
+    for bad in ("../claude", "custom", "x;echo", "/bin/sh", "foo $(id)"):
+        call("agent_spawn", dict(task, provider=bad), reject=True)
+    (folder/"unrelated").symlink_to("claude")
+    assert "not a recognized" in call("agent_models", {"provider":"unrelated"}, reject=True)
+    print("MISSING-OK", flush=True)
+    (folder/"command-code").symlink_to("claude")
+    info = mcp("agent_models", {"provider":"Command Code"})
+    assert info["environment"]["capabilities"]["version"] == "v1.96.1", info
+    assert [r["id"] for r in info["models"]] == ["moon/Kimi-2.5","claude-sonnet-5"], info
+    call("agent_spawn", dict(task, model="typesafe/jev"), reject=True)
+    call("agent_spawn", dict(task, model="other", profile="claude1"), reject=True)
+    assert not call("agent_status")["workers"]
+    print("CATALOG-OK", flush=True)
+    for i, provider, model, program in ((3,"commandcode","kimi-2.5","command-code"),(4,"Studio CLI","acme/blue","studio-cli"),(5,"demo-agent","acme/blue","demo-agent")):
+        info = mcp("agent_models", {"provider":provider})
+        assert "internal" not in str(info) and "private-test-value" not in str(info)
+        r = mcp("agent_spawn", dict(task, provider=provider, model=model))
+        assert r["created"] == [i] and r["workers"][-1]["provider"] == info["provider"], r
+        wait_worker(i, lambda row: row["report"] == "running " + program)
+    print("DYNAMIC-OK", flush=True)
+elif sys.argv[1] == "questions":
+    call("agent_ask", {"question": "not a child"}, reject=True)
+    result = call("agent_spawn", {"provider":"claude","tasks":[{"title":"First","prompt":"hello"},{"title":"Second","prompt":"hello"}]})
+    assert result["created"] == [3, 4]
+    for _ in range(14):
+        result = call("agent_status", {"after":result["cursor"],"wait_seconds":1})
+        if all(w["question"] for w in result["workers"]):
+            break
+    assert len(result["workers"]) == 2
+    for w in result["workers"]:
+        assert w["state"] == "asking_parent" and "not-a-real-secret" not in w["question"]["text"], w
+        assert not w["can_send"] and w["question"]["text"].startswith("Format for %s?" % w["id"])
+        a = {"id":w["id"], "answer":"format-%s" % w["id"], "question_id":w["question"]["question_id"]}
+        call("agent_answer", dict(a, id=7-w["id"]), reject=True)
+        call("agent_send", {"id":w["id"],"prompt":"wrong channel"}, reject=True)
+        assert mcp("agent_answer", a)["answered"] == w["id"]
+        call("agent_answer", a, reject=True)
+    print("MESSAGES-OK", flush=True)
+    w = wait_worker(3, lambda r: r["question"] and r["question"]["source"] == "terminal")
+    assert w["question"]["options"][1]["label"] == "Green", w
+    a = {"id":3,"question_id":w["question"]["question_id"],"option":1}
+    call("agent_answer", dict(a, option=99), reject=True)
+    assert call("agent_answer", a)["answer_started"] == 3
+    wait_worker(3, lambda r: r["report"] == "green")
+    call("agent_answer", a, reject=True)
+    print("NATIVE-OK", flush=True)
+    w = wait_worker(4, lambda r: r["question"] and r["question"]["text"] == "Closing?")
+    call("agent_close", {"id":4}, reject=True)
+    call("agent_close", {"id":4,"confirm_interrupt":True})
+    call("agent_answer", {"id":4,"answer":"closed","question_id":w["question"]["question_id"]}, reject=True)
+    print("QUESTIONS-OK", flush=True)
 elif sys.argv[1] == "parent":
     call("agent_report", {"state": "done", "message": "no parent"}, reject=True)
     batch = {"provider": "claude", "model": "sonnet", "effort": "high",

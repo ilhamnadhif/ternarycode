@@ -69,4 +69,5 @@ pub mod ui;
 pub mod update;
 pub mod watch;
 pub mod web_profiles;
+mod worker_providers;
 pub mod worktree;

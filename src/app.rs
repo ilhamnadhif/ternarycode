@@ -3860,10 +3860,11 @@ impl App {
                 tc_agent::sessions::resume_command(agent, &program, id)
             })
             .unwrap_or(command);
-        let command = if worker.is_some() && self.settings.worker_full_access {
-            integrate::worker_full_access(agent, &command)
+        let command = if worker.is_some() {
+            integrate::worker_options(agent, &command, self.settings.worker_full_access)
         } else { command };
         let typed = self.launch_command_for_profile_ex(&preset, &command, profile.as_ref(), worker.is_none());
+        let typed = if worker.is_some() { crate::orchestration::quiet_worker(agent, typed) } else { typed };
         if let Some(p) = self.panes.get_mut(&pane) {
             p.resume = None;
             p.active_profile = profile.map(|x| x.id);
@@ -6225,6 +6226,7 @@ impl App {
         self.update_attention();
         self.ade_tick(ctx);
         self.finish_model_calls(ctx);
+        self.sync_worker_questions();
         self.team.tick(ctx, &mut self.panes);
         self.answer_jobs_tick(ctx);
         self.automations_tick(ctx);

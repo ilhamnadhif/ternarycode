@@ -82,6 +82,8 @@ TernaryCode updates itself (the `.deb`, `.rpm`, and portable `.zip` through a ne
 
 ### Parallel terminal sessions
 
+Check `agent_providers` for installed CLIs, profile scope and worker settings. Use `agent_models` to inspect Command Code or a compatible external agent before launch. Workers can ask for clarification with `agent_ask`; the parent sees questions in `agent_status` and replies with `agent_answer` without switching tabs.
+
 Ask your main agent: **“Use TernaryCode `agent_spawn` to make three videos in three Claude Code sessions, Sonnet with high effort. Give each its own output folder. Watch for limits and report the results.”** Each child is a real terminal under its parent in the sidebar. Click to open it, or right-click to go back to its parent or close it. They share the working directory, not separate worktrees.
 
 Use **Run agent → Model** or `agent_models` to find the provider's model IDs. Omit the prompt in `agent_spawn` to open a blank session. The parent can monitor with `agent_status`, send follow-ups with `agent_send`, show a terminal with `agent_focus` and close it with `agent_close`. Children return results with `agent_report`. The hierarchy survives restart; TernaryCode offers to resume a worker when its exact conversation ID is known. [Tool examples, supported CLIs and limits](docs/terminal-agents.md).

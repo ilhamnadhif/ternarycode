@@ -264,6 +264,7 @@ pub struct Pane {
     pub cwd: PathBuf,
     /// The preset that started the agent in this pane (for resume and restore).
     pub preset: Option<String>,
+    pub(crate) worker_exe: Option<PathBuf>,
     /// Typed into the shell once it waits at its prompt (`type_pending`).
     pending_command: Option<String>,
     /// Monotonic counter incremented on every shell `CommandFinished` mark (OSC 133;D).
@@ -430,6 +431,7 @@ impl Pane {
             seen_title: None,
             cwd,
             preset: None,
+            worker_exe: None,
             pending_command: None,
             cmd_done_seq: 0,
             typed_cmd_seq: 0,
@@ -1197,10 +1199,21 @@ impl Pane {
     /// permission menu may have appeared while the parent was deciding to send.
     pub(crate) fn agent_input_group(&self, agent: AgentKind) -> Option<i32> {
         use tc_term::alacritty_terminal::term::TermMode;
-        let session = self.session.as_ref()?;
         if self.input_draft || !self.shared.term.lock().mode().contains(TermMode::BRACKETED_PASTE) {
             return None;
         }
+        let pgid = self.agent_foreground_group(agent)?;
+        let (screen, cols) = self.screen_and_cols();
+        if crate::agent_prompt::parse(Some(agent), &screen, cols).is_some()
+            || crate::agent_prompt::activity(Some(agent), &screen).working
+        {
+            return None;
+        }
+        Some(pgid)
+    }
+
+    pub(crate) fn agent_foreground_group(&self, agent: AgentKind) -> Option<i32> {
+        let session = self.session.as_ref()?;
         let pgid = session.pty.foreground_pgid()?;
         if Some(pgid) != self.last_pgid || Some(pgid) == self.shell_pgid || pgid == session.pty.pid() as i32
             || self.shared.prompt.lock().at_prompt || self.cmd_done_seq != self.typed_cmd_seq
@@ -1209,12 +1222,6 @@ impl Pane {
                 Foreground::Program { agent: None, .. } => self.tracker.hooks_active && self.tracker.agent == Some(agent),
                 _ => false,
             }
-        {
-            return None;
-        }
-        let (screen, cols) = self.screen_and_cols();
-        if crate::agent_prompt::parse(Some(agent), &screen, cols).is_some()
-            || crate::agent_prompt::activity(Some(agent), &screen).working
         {
             return None;
         }
@@ -1275,7 +1282,12 @@ impl Pane {
             match tc_agent::proc::info(pgid) {
                 Some(info) => {
                     self.fg_retries = 0;
-                    let agent = recognize(&info.argv, info.exe.as_deref());
+                    let agent = recognize(&info.argv, info.exe.as_deref()).or_else(|| {
+                        let program = self.worker_exe.as_ref()?;
+                        // A shebang launcher runs as "node /absolute/path/to/agent".
+                        info.argv.iter().take(2).chain(info.exe.iter()).any(|s| std::path::Path::new(s) == program)
+                            .then_some(AgentKind::Custom)
+                    });
                     if agent.is_some() {
                         parsed_resume = resume_session_from_argv(&info.argv);
                         if parsed_resume.is_some() || is_resume_argv(&info.argv) {

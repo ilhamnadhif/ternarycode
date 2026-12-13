@@ -787,7 +787,9 @@ impl App {
                                     ui.label(&s.title);
                                     if let Some(link) = self.team.link(*pane) {
                                         let account = self.panes.get(pane).and_then(|p| p.active_profile.as_deref());
-                                        ui.label(account.map_or_else(|| link.provider.label().into(), |a| format!("{} / {a}", link.provider.label())));
+                                        let provider = self.panes.get(pane).filter(|_| link.provider == tc_core::agent::AgentKind::Custom)
+                                            .and_then(|p| p.preset.as_deref()).unwrap_or(link.provider.label());
+                                        ui.label(account.map_or_else(|| provider.into(), |a| format!("{provider} / {a}")));
                                         let model = link.model.as_deref().unwrap_or(t("Preset default"));
                                         let requested = link.effort.as_deref().map_or_else(|| model.to_string(), |e| format!("{model} / {e}"));
                                         ui.label(tf("Requested: {}", &[&requested]));
@@ -942,7 +944,7 @@ impl App {
             || pane.is_some_and(|p| p.rate_limit.as_ref().is_some_and(|b| b.auto_switched_to.is_none()));
         if let Some(state) = state {
             status = match state {
-                "blocked" | "needs_input" | "rate_limited" => Some(Status::NeedsInput),
+                "blocked" | "needs_input" | "rate_limited" | "asking_parent" => Some(Status::NeedsInput),
                 "failed" => Some(Status::Failed(1)),
                 "done" => Some(Status::Done),
                 "working" | "starting" => Some(Status::Running),
@@ -953,6 +955,7 @@ impl App {
         let n = self.team.children(pane_id).count();
         let meta = match (server, pane) {
             _ if limited => t("Limit").into(),
+            _ if state == Some("asking_parent") => t("Asking parent").into(),
             _ if self.team.model_mismatch(pane_id) => {
                 status = Some(Status::NeedsInput);
                 t("Model mismatch").into()
