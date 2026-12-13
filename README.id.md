@@ -91,7 +91,7 @@ Cari ID model lewat **Run agent → Model** atau `agent_models`. Untuk membuka s
 ![Changes di samping terminal: file yang diubah run ini, diff per hunk, dan pesan commit yang ditulis dari tugas agent](docs/screenshots/changes.png)
 
 - **Sidebar**: Search (`⌘K` mencari apa saja), Inbox, Overview, lalu project Anda dengan urutan yang Anda pilih (`⌥⌘↑` / `⌥⌘↓`, `⌘1`–`⌘9`). Project terpilih menampilkan sesi dan worktree-nya; akun yang dipakai tampil di bawah sebagai satu meter.
-- **Pane** dengan header yang jujur: agent, statusnya, apa yang dikerjakan atau ditanyakan, timer, dan akun (bisa diganti dari situ). Notice di dalam pane untuk pertanyaan, batas pemakaian, sesi yang bisa dilanjutkan, dan shell yang berakhir.
+- **Pane** menampilkan agent, status, timer, dan akun. Pertanyaan dan hasil agent muncul di sidebar dan Inbox tanpa mengubah ukuran terminal. Batas pemakaian, error, dan tombol melanjutkan sesi tetap di pane.
 - **Panel kanan**: **Changes** (run ini, branch, commit terakhir), **Files** (tree dan editor dengan language server), **History** (commit, pull request, fetch), **Browser**. `⇧⌘E` memenuhi jendela; `⌥⌘Z` (Zen) hanya menampilkan terminal.
 - **Command palette** (`⌘K`): project, sesi (live dan yang bisa dilanjutkan), file, output setiap pane, dan semua perintah.
 
@@ -114,7 +114,7 @@ Cari ID model lewat **Run agent → Model** atau `agent_models`. Untuk membuka s
 ![Halaman login project di panel Browser, di samping Claude Code yang minta izin menjalankan tes](docs/screenshots/browser.png)
 
 - Web view native yang dikendalikan agent lewat tool MCP (navigasi, klik, ketik, baca, screenshot) sementara Anda menonton; ambil alih kapan saja.
-- PDF, Word, PowerPoint, Excel, CSV (sebagai tabel), dan gambar terbuka di panel Files, di samping agent yang membuatnya.
+- Panel Files menampilkan PDF, Word, PowerPoint, Excel, OpenDocument, RTF, tabel, dan gambar. Pratinjau Office lama dan OpenDocument berfokus pada teks. ZIP menampilkan daftar isi, sedangkan iWork menggunakan pratinjau bawaan jika tersedia. Gunakan aplikasi default untuk tampilan asli.
 
 ### Ponsel
 
@@ -136,7 +136,7 @@ Di Windows dan Linux, `⌘` adalah `Ctrl+Shift` (`⌥` tetap `Alt`), jadi `Ctrl+
 | `⌘T` · `⌘W` | `Ctrl+Shift+T` · `Ctrl+Shift+W` | tab baru · tutup pane |
 | `⌘D` · `⇧⌘D` | `Ctrl+Shift+D` · `Ctrl+Shift+E` | belah kanan · bawah |
 | `⌘F` · `⇧⌘F` | `Ctrl+Shift+F` · `Ctrl+Shift+G` | cari · di semua pane |
-| `⌘B` · `⌥⌘B` · `⌥⌘Z` | `Ctrl+Shift+B` · `Ctrl+Alt+B` · `Ctrl+Alt+Z` | sidebar · sidebar sempit · Zen |
+| `⌘B` · `⌥⌘Z` | `Ctrl+Shift+B` · `Ctrl+Alt+Z` | sidebar · Zen |
 | `⌘1`–`⌘9` · `⌥⌘↑` `⌥⌘↓` | `Ctrl+Shift+1`–`9` · `Ctrl+Alt+↑` `↓` | project 1–9 · pindahkan project |
 
 ## Kalau ada masalah

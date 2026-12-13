@@ -230,7 +230,7 @@ impl DocView {
         view
     }
 
-    /// Creates a static info view for a binary / unsupported file (e.g. `.bin`, `.zip`, `.mp4`,
+    /// Creates a static info view for a binary / unsupported file (e.g. `.bin`, `.mp4`,
     /// `.exe`) so clicking it in the file tree opens a clear explanation with Open / Reveal actions.
     pub fn unsupported_binary(path: PathBuf, _ctx: &egui::Context) -> Self {
         let (tx, rx) = mpsc::channel();
@@ -296,13 +296,18 @@ impl DocView {
             }
             _ => {
                 let (tx, path, c) = (self.tx.clone(), self.path.clone(), ctx.clone());
+                let current = self.generation.clone();
                 self.state = State::Loading;
-                let _ = std::thread::Builder::new().name("ternarycode-doc".into()).spawn(move || {
+                if let Err(e) = std::thread::Builder::new().name("ternarycode-doc".into()).spawn(move || {
+                    if generation != current.load(Ordering::Relaxed) { return; }
                     let doc = std::panic::catch_unwind(|| tc_doc::load(&path))
                         .unwrap_or_else(|_| Err(crate::i18n::t("The file could not be read.").to_string()));
-                    let _ = tx.send(Msg::Loaded(generation, doc));
-                    c.request_repaint();
-                });
+                    if generation == current.load(Ordering::Relaxed) && tx.send(Msg::Loaded(generation, doc)).is_ok() {
+                        c.request_repaint();
+                    }
+                }) {
+                    self.state = State::Failed(e.to_string());
+                }
             }
         }
     }

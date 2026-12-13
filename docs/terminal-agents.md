@@ -1,5 +1,7 @@
 # Terminal agents
 
+**Settings > Agents > Full access for child sessions** controls all six providers for new and resumed TernaryCode workers, including account handoffs. When enabled, workers request unattended tool execution from the CLI and can navigate sites without the per-site dialog. They can run commands and modify files without review; Codex also runs without its sandbox. Enable this only for trusted projects. This is a local choice, off by default, not a permission an agent can grant itself. It does not change main terminals, provider configuration, browser feature switches, explicit provider denials, login or workspace trust requirements. Restart a running worker to change its CLI mode.
+
 Start a main CLI in a TernaryCode project. Ask it to use **TernaryCode** tools, not its private subagents. The CLI decides which tools to call. You can also run the following directly from that terminal:
 
 ```sh

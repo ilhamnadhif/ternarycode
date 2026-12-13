@@ -716,8 +716,8 @@ impl App {
                                                     job.append("\n", 0.0, egui::TextFormat::simple(mono.clone(), p.text));
                                                 }
                                                 let line = clip_ide_text(line, 2_000);
-                                                for (c, piece) in crate::editor::line_colors(line.as_ref(), &syntax, dark, p.text) {
-                                                    job.append(&piece, 0.0, egui::TextFormat::simple(mono.clone(), c));
+                                                for (c, piece) in crate::editor::line_colors(line.as_ref(), &syntax, dark, p.text).iter() {
+                                                    job.append(piece, 0.0, egui::TextFormat::simple(mono.clone(), *c));
                                                 }
                                             }
                                             job.wrap.max_width = 372.0 - 24.0;
@@ -1012,4 +1012,3 @@ mod tests {
         assert_eq!(word_in("a + b", 2), None);
     }
 }
-

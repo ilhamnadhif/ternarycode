@@ -2551,12 +2551,12 @@ fn file_icon(name: &str, p: &style::Palette) -> (&'static str, Color32) {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
         "csv" | "tsv" => (icons::FILE_CSV, p.ok),
-        "xls" | "xlsx" | "ods" => (icons::FILE_XLS, p.ok),
+        "xls" | "xlsx" | "xlsm" | "xlsb" | "ods" | "numbers" => (icons::FILE_XLS, p.ok),
         "pdf" => (icons::FILE_PDF, p.err),
         "zip" | "gz" | "tgz" | "tar" | "7z" | "rar" | "dmg" => (icons::FILE_ZIP, p.text_faint),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" => (icons::FILE_IMAGE, p.accent_text),
-        "doc" | "docx" | "pages" => (icons::FILE_DOC, p.accent_text),
-        "ppt" | "pptx" | "key" => (icons::FILE_PPT, p.rate_limited),
+        "doc" | "docx" | "odt" | "rtf" | "pages" => (icons::FILE_DOC, p.accent_text),
+        "ppt" | "pptx" | "pps" | "odp" | "key" => (icons::FILE_PPT, p.rate_limited),
         "txt" | "md" | "log" => (icons::FILE_TEXT, p.text_faint),
         _ => (icons::FILE, p.text_faint),
     }

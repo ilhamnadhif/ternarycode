@@ -103,7 +103,7 @@ fn page_rows(page: SettingsPage) -> &'static [&'static str] {
                 &["Scrollback per pane", "Scrollback memory for all panes", "Copy on select", "Programs may copy to the clipboard", "Shell integration"]
             }
         }
-        SettingsPage::Agents | SettingsPage::Integrations => &["Command", "Resume", "Environment", "Status signals", "Browser tools", "Add preset", "Hook program"],
+        SettingsPage::Agents | SettingsPage::Integrations => &["Full access for child sessions", "Command", "Resume", "Environment", "Status signals", "Browser tools", "Add preset", "Hook program"],
         SettingsPage::Accounts => &["Agents running", "Healthy accounts", "Rate-limited", "When an account hits its limit", "Switch", "Fall back to another provider", "Retry a limited account after", "Accounts, in failover order", "Add account", "Active sessions", "Recent events"],
         SettingsPage::Browser => &["Open web pages in TernaryCode", "When an agent opens a page", "Put pages to sleep after", "Pages in Grid tiles", "Profiles", "Global profile", "New profile", "Logins & cookies", "Agents can use the browser", "Ask before agents open a site", "Sites agents may open without asking", "Agents may run JavaScript in pages", "Sites added for a project"],
         SettingsPage::Editor => &["Language features", "Start servers only when needed", "Completion while typing", "Format on save", "Found on this computer"],
@@ -2053,6 +2053,12 @@ impl App {
     fn agents_page(&mut self, ui: &mut Ui, search: &str) {
         let p = style::pal(ui);
         let dark = ui.visuals().dark_mode;
+        let access = (t("Full access for child sessions"), t("New and resumed workers can run commands, change files and visit sites without asking. Codex also skips its sandbox. Only use in trusted projects."));
+        section(ui, search, Some(t("Orchestration")), None, &[access], |c| {
+            c.row(access.0, access.1, |ui| {
+                let _ = kit::switch(ui, &mut self.settings.worker_full_access);
+            });
+        });
         let mut presets = self.settings.presets();
         let mut changed = false;
         let mut remove = None;

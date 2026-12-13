@@ -93,7 +93,7 @@ Use **Run agent → Model** or `agent_models` to find the provider's model IDs. 
 ![Changes beside the terminals: the files this run touched, a hunk diff, and a commit message written from the agent's task](docs/screenshots/changes.png)
 
 - **Sidebar**: Search (`⌘K` searches everything), Inbox, Overview, then your projects in the order you choose (`⌥⌘↑` / `⌥⌘↓`, `⌘1`–`⌘9`). The selected project opens its sessions and worktrees; the account in use sits at the foot as one meter.
-- **Panes** with a header that tells the truth: the agent, its status, what it is doing or asking, a timer, and the account (switch it from there). Notices in the pane for questions, usage limits, sessions to resume, and shells that ended.
+- **Panes** show the agent, status, timer and account. Questions and completions appear in the sidebar and Inbox without resizing the terminal. Usage limits, errors and resume controls stay in the pane.
 - **The right panel**: **Changes** (this run, the branch, the last commit), **Files** (tree and editor with language servers), **History** (commits, pull requests, fetch), **Browser**. `⇧⌘E` fills the window; `⌥⌘Z` (Zen) shows only the terminals.
 - **Command palette** (`⌘K`): projects, sessions (live and resumable), files, output of every pane, and every command.
 
@@ -117,7 +117,7 @@ Use **Run agent → Model** or `agent_models` to find the provider's model IDs. 
 
 - A native web view your agents drive through MCP tools (navigate, click, type, read, screenshot) while you watch; take over any time.
 - **Browser profiles** keep logins apart: a client's Google and GitHub in one, yours in another. Projects follow the Global profile unless they pick their own (the profile chip in the browser's toolbar, or the project's menu); a worktree uses its project's, and agents' pages and sign-in pop-ups use the project's too. Settings → Browser → Profiles (macOS 14 or later, Windows, Linux).
-- PDF, Word, PowerPoint, Excel, CSV (as a table) and images open in the Files panel beside the agent that wrote them.
+- Preview PDF, Word, PowerPoint, Excel, OpenDocument, RTF, delimited tables and images in Files. Legacy Office and OpenDocument previews focus on text, ZIP archives list their contents, and iWork files use their embedded preview when available. Open in the default app for full fidelity.
 
 ### Phone
 
@@ -139,7 +139,7 @@ On Windows and Linux, `⌘` is `Ctrl+Shift` (`⌥` stays `Alt`), so `Ctrl+C` sti
 | `⌘T` · `⌘W` | `Ctrl+Shift+T` · `Ctrl+Shift+W` | new tab · close pane |
 | `⌘D` · `⇧⌘D` | `Ctrl+Shift+D` · `Ctrl+Shift+E` | split right · down |
 | `⌘F` · `⇧⌘F` | `Ctrl+Shift+F` · `Ctrl+Shift+G` | find · in every pane |
-| `⌘B` · `⌥⌘B` · `⌥⌘Z` | `Ctrl+Shift+B` · `Ctrl+Alt+B` · `Ctrl+Alt+Z` | sidebar · narrow sidebar · Zen |
+| `⌘B` · `⌥⌘Z` | `Ctrl+Shift+B` · `Ctrl+Alt+Z` | sidebar · Zen |
 | `⌘1`–`⌘9` · `⌥⌘↑` `⌥⌘↓` | `Ctrl+Shift+1`–`9` · `Ctrl+Alt+↑` `↓` | project 1–9 · move project |
 
 ## Troubleshooting

@@ -738,6 +738,9 @@ pub struct Settings {
     /// Agents (by slug) Run Agent starts without their permission prompts (Claude Code's
     /// `--dangerously-skip-permissions`, …), as last chosen there.
     pub skip_permissions: Vec<String>,
+    /// Local consent for unattended child CLIs. Never supplied by the parent via MCP.
+    #[serde(default)]
+    pub worker_full_access: bool,
     /// Shell integration (OSC 133) injected into zsh, bash and fish.
     pub shell_integration: bool,
     /// Look for a new version on GitHub at launch and every few hours.
@@ -754,9 +757,6 @@ pub struct Settings {
     #[serde(default = "default_sidebar_font_size")]
     pub sidebar_font_size: f32,
     pub sidebar_hidden: bool,
-    /// The sidebar as a narrow column of project tiles (⌥⌘B).
-    #[serde(default)]
-    pub sidebar_compact: bool,
     /// Height of the Files section of the sidebar.
     pub files_height: f32,
     /// Width (px) of the file-tree column inside the Files / Code Editor panel.
@@ -1051,6 +1051,7 @@ impl Default for Settings {
             presets: Vec::new(),
             integrations: BTreeMap::new(),
             skip_permissions: Vec::new(),
+            worker_full_access: false,
             shell_integration: true,
             check_updates: true,
             group_active: false,
@@ -1068,7 +1069,6 @@ impl Default for Settings {
             sidebar_width: 248.0,
             sidebar_font_size: default_sidebar_font_size(),
             sidebar_hidden: false,
-            sidebar_compact: false,
             files_height: 0.0,
             files_width: default_files_width(),
             files_hidden: false,

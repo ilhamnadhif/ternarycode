@@ -1186,11 +1186,7 @@ impl App {
         let body = self.last_body.unwrap_or_else(|| {
             // Before the first frame: the saved window size less the sidebar, bars and header.
             let [_, _, w, h] = self.settings.window.unwrap_or([0.0, 0.0, 1280.0, 800.0]);
-            let left = match (self.settings.sidebar_hidden, self.settings.sidebar_compact) {
-                (true, _) => 0.0,
-                (false, true) => crate::ui::sidebar::COMPACT_W,
-                (false, false) => self.settings.sidebar_width,
-            };
+            let left = if self.settings.sidebar_hidden { 0.0 } else { self.settings.sidebar_width };
             egui::Rect::from_min_max(
                 egui::pos2(left, ui::focus::HEADER_H),
                 egui::pos2(w.max(left + 200.0), (h - ui::style::EDGE).max(ui::focus::HEADER_H + 100.0)),
@@ -3855,7 +3851,8 @@ impl App {
         } else {
             None
         };
-        let command = self.team.link(pane)
+        let worker = self.team.link(pane);
+        let command = worker
             .filter(|link| link.provider == agent)
             .and_then(|link| {
                 let id = self.panes.get(&pane)?.agent_session.as_deref()?;
@@ -3863,7 +3860,10 @@ impl App {
                 tc_agent::sessions::resume_command(agent, &program, id)
             })
             .unwrap_or(command);
-        let typed = self.launch_command_for_profile(&preset, &command, profile.as_ref());
+        let command = if worker.is_some() && self.settings.worker_full_access {
+            integrate::worker_full_access(agent, &command)
+        } else { command };
+        let typed = self.launch_command_for_profile_ex(&preset, &command, profile.as_ref(), worker.is_none());
         if let Some(p) = self.panes.get_mut(&pane) {
             p.resume = None;
             p.active_profile = profile.map(|x| x.id);
@@ -4803,11 +4803,6 @@ impl App {
             }
             Action::ToggleSidebar => {
                 self.settings.sidebar_hidden = !self.settings.sidebar_hidden;
-                self.settings_changed();
-            }
-            Action::ToggleCompactSidebar => {
-                self.settings.sidebar_compact = !self.settings.sidebar_compact;
-                self.settings.sidebar_hidden = false;
                 self.settings_changed();
             }
             Action::Palette => self.open_palette(PaletteMode::All),
@@ -6727,7 +6722,6 @@ fn shortcuts() -> &'static [(egui::Modifiers, egui::Key, Action)] {
         ];
         keys.extend(map.map(|(key, action)| (cmd, key, action)));
         keys.push((Modifiers::CTRL | Modifiers::ALT, Key::J, Action::BackAttention));
-        keys.push((Modifiers::CTRL | Modifiers::ALT, Key::B, Action::ToggleCompactSidebar));
         keys.push((Modifiers::CTRL | Modifiers::ALT, Key::Z, Action::ToggleZenMode));
         keys.push((Modifiers::CTRL | Modifiers::ALT, Key::E, Action::TogglePanelExpanded));
         keys.push((Modifiers::CTRL | Modifiers::ALT, Key::ArrowUp, Action::MoveActiveProject(true)));

@@ -432,7 +432,9 @@ fn failed(ui: &mut Ui, rect: Rect, error: &str, ask: &mut Option<Ask>) {
             t("This binary file cannot be displayed"),
             t("TernaryCode cannot preview binary or unsupported files. You can open it in its default app or reveal it in Finder.").to_string(),
         ),
-        e if e.contains("password") => (icons::LOCK_SIMPLE, t("This PDF is password-protected"), t("TernaryCode can’t show protected PDFs. Your default app can.").to_string()),
+        e if e.to_ascii_lowercase().contains("password") || e.to_ascii_lowercase().contains("encrypted") => (
+            icons::LOCK_SIMPLE, t("This document is password-protected"), t("Open it in its default app to enter the password.").to_string(),
+        ),
         e if e.contains("too big") => (icons::FILE, t("This file is too big to show here"), e.to_string()),
         e if e.contains("cannot be shown here") => (icons::FILE, t("This format can’t be shown here"), t("Supported: PDF, Word, PowerPoint, Excel, ODS, CSV/TSV and images.").to_string()),
         e if e.contains("no pages") => (icons::FILE, t("This PDF has no pages"), String::new()),
@@ -444,8 +446,15 @@ fn failed(ui: &mut Ui, rect: Rect, error: &str, ask: &mut Option<Ask>) {
     };
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
         kit::empty_state(ui, icon, title, &body, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+            let width = kit::button_width(ui, Some(icons::ARROW_SQUARE_OUT), t("Open in default app"), None, true)
+                + kit::button_width(ui, Some(icons::FOLDER_OPEN), reveal_label(), None, true) + 8.0;
+            let layout = if width <= ui.available_width() {
+                egui::Layout::left_to_right(egui::Align::Center)
+            } else {
+                egui::Layout::top_down(egui::Align::Center)
+            };
+            ui.allocate_ui_with_layout(vec2(width.min(ui.available_width()), kit::BUTTON_S), layout, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                 if kit::button_ex(ui, kit::Kind::Secondary, Some(icons::ARROW_SQUARE_OUT), t("Open in default app"), true).clicked() {
                     *ask = Some(Ask::OpenDefault);
                 }

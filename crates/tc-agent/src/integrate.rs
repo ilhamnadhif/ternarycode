@@ -338,6 +338,54 @@ pub fn model_command(agent: AgentKind, command: &str, model: Option<&str>, effor
     result
 }
 
+/// Apply only to the worker's base command, before adding a prompt or hook arguments.
+/// A preset can already have a different approval mode; CLIs reject duplicate modes.
+pub fn worker_full_access(agent: AgentKind, command: &str) -> String {
+    let flag = match agent {
+        AgentKind::OpenCode => "--auto",
+        _ => match crate::sessions::skip_permissions_flag(agent) {
+            Some(flag) => flag,
+            None => return command.to_string(),
+        },
+    };
+    let command = command.trim();
+    if command.is_empty() { return String::new(); }
+    let (prefix, args) = command.split_at(program_end(command));
+    let mut parts = vec![prefix, flag];
+    if agent == AgentKind::Gemini { parts.push("--skip-trust"); }
+    let mut rest = args.trim_start();
+    while !rest.is_empty() {
+        let end = first_shell_word_end(rest);
+        let word = &rest[..end];
+        if end == 0 || word == "--" { break; }
+        rest = rest[end..].trim_start();
+        let option = unquote_shell_word(word);
+        let opt = option.split('=').next().unwrap_or(option);
+        let next = &rest[..first_shell_word_end(rest)];
+        let takes_value = match agent {
+            AgentKind::Devin | AgentKind::Claude => opt == "--permission-mode",
+            AgentKind::Gemini => opt == "--approval-mode",
+            AgentKind::Codex if matches!(opt, "-c" | "--config") => {
+                let value = word.split_once('=').map_or(next, |(_, v)| v);
+                matches!(unquote_shell_word(value).split('=').next().map(str::trim), Some("approval_policy" | "sandbox_mode"))
+            }
+            AgentKind::Codex => matches!(opt, "-s" | "--sandbox" | "-a" | "--ask-for-approval"),
+            _ => false,
+        };
+        if takes_value {
+            if opt == option && !next.starts_with('-') { rest = rest[next.len()..].trim_start(); }
+        } else if opt != flag && !matches!((agent, opt),
+            (AgentKind::Codex, "--full-auto" | "--approve-for-me")
+            | (AgentKind::Gemini, "-y" | "--skip-trust")
+            | (AgentKind::Devin | AgentKind::Antigravity, "--sandbox"))
+        {
+            parts.push(word);
+        }
+    }
+    if !rest.is_empty() { parts.push(rest); }
+    parts.join(" ")
+}
+
 /// Returns whether `command` already contains `flag` as a standalone shell word.
 fn has_shell_flag(command: &str, flag: &str) -> bool {
     let mut rest = command.trim_start();
@@ -365,7 +413,15 @@ pub fn insert_flag(command: &str, flag: &str) -> String {
     if trimmed.is_empty() || has_shell_flag(trimmed, flag) {
         return trimmed.to_string();
     }
+    let (head, tail) = trimmed.split_at(program_end(trimmed));
+    format!("{head} {flag}{tail}")
+}
+
+fn program_end(trimmed: &str) -> usize {
     const WRAPPERS: &[&str] = &["npx", "bunx", "pnpx", "env", "exec", "nohup", "sudo", "command", "time"];
+    let assignment = |w: &str| w.split_once('=').is_some_and(|(k, _)| {
+        !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    });
     let mut pos = 0usize;
     let mut insert_at = None;
     while pos < trimmed.len() {
@@ -386,7 +442,7 @@ pub fn insert_flag(command: &str, flag: &str) -> String {
         pos += end;
         insert_at = Some(pos);
         // Leading `KEY=value` assignment before the real command.
-        if !word.starts_with(['\'', '"', '-']) && unquoted.contains('=') && !unquoted.contains('/') && !unquoted.contains('\\') {
+        if assignment(word) {
             continue;
         }
         if WRAPPERS.iter().any(|w| base.eq_ignore_ascii_case(w)) {
@@ -420,8 +476,7 @@ pub fn insert_flag(command: &str, flag: &str) -> String {
                     }
                     continue;
                 }
-                let u2 = unquote_shell_word(w2);
-                if !w2.starts_with(['\'', '"']) && u2.contains('=') && !u2.contains('/') && !u2.contains('\\') {
+                if assignment(w2) {
                     continue;
                 }
                 insert_at = Some(probe);
@@ -434,9 +489,7 @@ pub fn insert_flag(command: &str, flag: &str) -> String {
         }
         break;
     }
-    let at = insert_at.unwrap_or(trimmed.len());
-    let (head, tail) = trimmed.split_at(at);
-    format!("{head} {flag}{tail}")
+    insert_at.unwrap_or(trimmed.len())
 }
 
 /// The hook program and the commands that run it.
@@ -2459,6 +2512,22 @@ mod tests {
         assert!(hooks_path.exists());
         assert_eq!(uninstall(&rec2, &hooks()), Ok(Uninstalled::Restored));
         assert!(!plugin.exists());
+    }
+
+    #[test]
+    fn worker_access_replaces_conflicting_flags_without_changing_model_or_task() {
+        for (agent, cmd, expected) in [
+            (AgentKind::Devin, "devin --permission-mode normal --model swe-2-1 -- '--permission-mode normal'", "devin --permission-mode=dangerous --model swe-2-1 -- '--permission-mode normal'"),
+            (AgentKind::Claude, "claude --permission-mode=default --resume a", "claude --dangerously-skip-permissions --resume a"),
+            (AgentKind::Codex, "codex -s workspace-write -a on-request -c 'approval_policy=\"never\"' -c model_reasoning_effort=high", "codex --dangerously-bypass-approvals-and-sandbox -c model_reasoning_effort=high"),
+            (AgentKind::Gemini, "npx -y gemini --approval-mode plan -y", "npx -y gemini --yolo --skip-trust"),
+            (AgentKind::Devin, r#"env HOME="/my path" "/bin/devin cli" --permission-mode=smart"#, r#"env HOME="/my path" "/bin/devin cli" --permission-mode=dangerous"#),
+            (AgentKind::Antigravity, "agy --sandbox --model example-high", "agy --dangerously-skip-permissions --model example-high"),
+            (AgentKind::OpenCode, "opencode --auto --session x", "opencode --auto --session x"),
+        ] {
+            assert_eq!(worker_full_access(agent, cmd), expected);
+            assert_eq!(worker_full_access(agent, expected), expected);
+        }
     }
 
     #[test]

@@ -1216,6 +1216,10 @@ impl App {
         }
 
         let mut preset = self.preset_for_agent(target.agent);
+        let worker = self.team.link(pane_id).is_some();
+        if worker && self.settings.worker_full_access {
+            preset.command = integrate::worker_full_access(target.agent, &preset.command);
+        }
         if let Some(link) = self.team.link(pane_id).filter(|l| l.provider == target.agent) {
             preset.command = crate::orchestration::worker_program(link, &preset.command);
         }
@@ -1253,7 +1257,7 @@ impl App {
             }
         };
 
-        let typed = self.launch_command_for_profile(&preset, &base_cmd, Some(&target));
+        let typed = self.launch_command_for_profile_ex(&preset, &base_cmd, Some(&target), !worker);
 
         let now = Instant::now();
         if let Some(pane) = self.panes.get_mut(&pane_id) {

@@ -877,7 +877,6 @@ impl App {
                         Action::OpenWeb(format!("http://127.0.0.1:{}/?pair={}", srv.port, srv.pair_token()))
                     }),
                     "sidebar" => Some(Action::ToggleSidebar),
-                    "compact-sidebar" => Some(Action::ToggleCompactSidebar),
                     "attention" => Some(Action::ToggleAttention),
                     "rename" => self.project(self.active.unwrap_or_default()).map(|p| Action::RenamePath(p.path.join(rest.trim()))),
                     "settings" => Some(Action::Settings),

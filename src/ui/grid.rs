@@ -23,7 +23,7 @@ use crate::i18n::{t, tf};
 use crate::project::{Project, Tab};
 
 const TILE_HEADER: f32 = 40.0;
-/// The foot of a tile that asks for something (Needs input, Done, Failed, Resume): a notice,
+/// The foot of a tile that asks for something (Failed, Resume): a notice,
 /// 8 from the tile's sides and bottom.
 const TILE_FOOT_H: f32 = kit::NOTICE_H;
 const FOOT_PAD: f32 = 8.0;
@@ -458,8 +458,6 @@ impl App {
             (
                 x.tracker.status,
                 x.tracker.wants_attention(),
-                x.tracker.message.clone(),
-                x.label(),
                 status::described(&x.tracker),
                 x.program_title.clone(),
             )
@@ -477,8 +475,6 @@ impl App {
         let panel_fits = crate::ui::browser_panel::tile_fits_panel(rect.width() - 8.0, rect.height() - TILE_HEADER - 8.0);
         let web = self.tile_web(project_id, &in_tile);
         let web_small = rect.width() < 380.0 || rect.height() < 260.0;
-        // An agent that finished its turn: what it changed is one click away.
-        let review = pane_id.filter(|id| self.panes.get(id).is_some_and(|x| x.tracker.status == Status::Done));
         // An agent without the hooks (it can't say when it needs the user).
         let unconnected = pane_id.and_then(|id| self.panes.get(&id).and_then(|x| self.unconnected(x)).map(|a| (id, a)));
         let keyboard_here = self
@@ -532,7 +528,7 @@ impl App {
         let mut right = open_rect.left() - 8.0;
         // The status as a pill (the tabs' chips say it when there are several tabs).
         if strip.is_empty()
-            && let Some((s, _, _, _, said, doing)) = &pane_status
+            && let Some((s, _, said, doing)) = &pane_status
             && !matches!(s, Status::Idle | Status::Ended)
         {
             let text = match s {
@@ -678,21 +674,16 @@ impl App {
             painter.rect_filled(Rect::from_min_size(line.min, vec2(line.width() * f, 2.0)), CornerRadius::same(1), c);
             body_top += 4.0;
         }
-        // What the tile asks of the user, in its foot: the question, what an agent finished,
-        // what failed, or the agent that can be resumed.
+        // Only an error or an actionable resume banner takes space from the terminal.
         let mut body_bottom = rect.bottom() - 5.0;
         let resume_pane = layout.as_ref().map(|l| l.panes()).unwrap_or_default().into_iter().find(|id| self.panes.get(id).is_some_and(|x| x.resume.is_some()));
         let foot_kind = match (attention, status_now) {
-            (true, Some(Status::NeedsInput)) => Some(Foot::Wait),
-            (true, Some(Status::Done | Status::CommandDone)) => Some(Foot::Done),
-            (true, Some(Status::Failed(_))) => Some(Foot::Fail),
+            (true, Some(Status::Failed(code))) => pane_id.map(|id| Foot::Fail(id, code)),
             _ => resume_pane.map(Foot::Resume),
         };
         if let Some(kind) = foot_kind.filter(|_| rect.height() > TILE_HEADER + TILE_FOOT_H + 60.0) {
             let area = Rect::from_min_max(pos2(rect.left() + FOOT_PAD, rect.top()), pos2(rect.right() - FOOT_PAD, rect.bottom() - FOOT_PAD));
-            let since = pane_id.and_then(|id| self.panes.get(&id)).map(|x| x.tracker.since);
-            let top = self.tile_foot(ui, area, kind, pane_id, pane_status.as_ref().map(|x| (x.2.clone(), x.3.clone(), x.0)), since, review, &open_action, &name);
-            body_bottom = top;
+            body_bottom = self.tile_foot(ui, area, kind, &open_action, &name);
         }
 
         // Body: inset so the terminal's square corners stay inside the card's round ones.
@@ -1235,9 +1226,7 @@ fn chip_dot(painter: &egui::Painter, rect: Rect, color: egui::Color32, ring: egu
 /// What a tile's foot says.
 #[derive(Clone, Copy, PartialEq)]
 enum Foot {
-    Wait,
-    Done,
-    Fail,
+    Fail(PaneId, i32),
     /// The pane whose agent ran there before a restart.
     Resume(PaneId),
 }
@@ -1273,100 +1262,36 @@ impl App {
         None
     }
 
-    /// A tile's foot: the notice that says what the tile asks of the user, with what to do about
-    /// it, at the bottom of `area` (the tile less its padding). `said`: the pane's message, its
-    /// name, its status. Returns where the notice starts (the terminals end there).
-    #[allow(clippy::too_many_arguments)]
-    fn tile_foot(
-        &mut self,
-        ui: &mut Ui,
-        area: Rect,
-        kind: Foot,
-        pane: Option<PaneId>,
-        said: Option<(Option<String>, String, Status)>,
-        since: Option<Instant>,
-        review: Option<PaneId>,
-        open: &Action,
-        name: &str,
-    ) -> f32 {
-        let _ = name;
-        // An agent to resume: the pane's own banner (`resume_banner`).
-        if let Foot::Resume(id) = kind {
-            let rect = Rect::from_min_max(pos2(area.left(), area.bottom() - kit::NOTICE_H), area.max);
-            self.resume_banner(ui, id, rect, true);
-            note_foot(ui, rect);
-            return rect.top();
-        }
-        let (message, label, status) = said.unwrap_or((None, String::new(), Status::Idle));
-        let who = pane.and_then(|id| self.panes.get(&id)).and_then(|x| x.tracker.agent.or(x.last_agent)).map_or_else(|| label.clone(), |a| a.label().to_string());
-        // What it says: tone, title, second line, optional primary/secondary buttons.
-        let (tone, title, body, primary, secondary) = match kind {
-            Foot::Wait => {
-                use super::focus::Ask;
-                let ask = super::focus::ask_of(message.as_deref());
-                let (title, body) = match ask {
-                    Ask::Permission { tool, target } if tool == "Bash" => (tf("{} wants to run a command", &[&who]), Some(format!("Bash · {target}"))),
-                    Ask::Permission { tool, target } => (tf("{} wants to use {}", &[&who, &tool]), Some(format!("{tool} · {target}"))),
-                    Ask::Plan(plan) => (tf("{} wants to apply its plan", &[&who]), Some(plan)),
-                    Ask::Question(q) => (tf("{} has a question", &[&who]), Some(q)),
-                    Ask::Confirm(said) => (tf("{} needs your confirmation", &[&who]), said),
-                };
-                // Open the pane so the user answers directly inside the agent's own UI.
-                (kit::Tone::Input, title, body, Some((t("Open"), None)), None)
+    fn tile_foot(&mut self, ui: &mut Ui, area: Rect, kind: Foot, open: &Action, _name: &str) -> f32 {
+        let rect = Rect::from_min_max(pos2(area.left(), area.bottom() - kit::NOTICE_H), area.max);
+        let (id, code) = match kind {
+            Foot::Resume(id) => {
+                self.resume_banner(ui, id, rect, true);
+                note_foot(ui, rect);
+                return rect.top();
             }
-            Foot::Done => {
-                let title = if status == Status::CommandDone { tf("{} finished", &[&label]) } else { tf("{} finished its turn", &[&who]) };
-                // What its run changed ("2 files · +41"), else what it said last.
-                let stats = pane.filter(|_| status == Status::Done).and_then(|id| self.done_stats(id)).filter(|s| s.0 > 0);
-                let body = match stats {
-                    Some((n, a, d)) => {
-                        let mut s = format!("{} · +{a}", crate::i18n::count(n, t("1 file"), t("{} files")));
-                        if d > 0 {
-                            s.push_str(&format!(" −{d}"));
-                        }
-                        Some(s)
-                    }
-                    None => message.filter(|_| status == Status::Done),
-                };
-                // Informational only: no Review/Commit buttons outside the agent's own flow.
-                (kit::Tone::Done, title, body, None, None)
-            }
-            Foot::Fail => {
-                let what = message.or_else(|| pane.and_then(|id| self.panes.get(&id)).and_then(|x| x.program_title.clone())).unwrap_or_else(|| label.clone());
-                let code = match status {
-                    Status::Failed(code) => code,
-                    _ => 1,
-                };
-                let ago = since.map(|s| tf("{} ago", &[&status::age(s)]));
-                (kit::Tone::Failed, tf("{} exited with code {}", &[&what, &code.to_string()]), ago, Some((t("Open"), None)), None)
-            }
-            Foot::Resume(_) => return area.bottom(),
+            Foot::Fail(id, code) => (id, code),
         };
-        let h = if body.is_some() { kit::NOTICE_H } else { kit::NOTICE_H_SHORT };
-        let rect = Rect::from_min_max(pos2(area.left(), area.bottom() - h), area.max);
+        let Some(pane) = self.panes.get(&id) else { return area.bottom() };
+        let what = pane.tracker.message.clone().or_else(|| pane.program_title.clone()).unwrap_or_else(|| pane.label());
+        let title = tf("{} exited with code {}", &[&what, &code.to_string()]);
+        let body = tf("{} ago", &[&status::age(pane.tracker.since)]);
+        let primary = Some((t("Open"), None));
         let out = ui
             .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                kit::notice(ui, rect.width(), tone, None, &title, body.as_deref(), primary, secondary, true)
+                kit::notice(ui, rect.width(), kit::Tone::Failed, None, &title, Some(&body), primary, None, true)
             })
             .inner;
         #[cfg(debug_assertions)]
         {
-            crate::devtest::record(format!("tile-foot:{name}"), out.rect);
-            let (dismiss_r, first, second) = notice_buttons(ui, out.rect, primary, secondary, true);
-            if let Some(id) = review.or(pane) {
-                dismiss_r.into_iter().for_each(|r| crate::devtest::record(format!("tile-dismiss:{id}"), r));
-            }
-            if kind == Foot::Wait {
-                first.into_iter().for_each(|r| crate::devtest::record(format!("tile-foot-primary:{name}"), r));
-                second.into_iter().for_each(|r| crate::devtest::record(format!("tile-foot-open:{name}"), r));
-            }
+            crate::devtest::record(format!("tile-foot:{_name}"), out.rect);
+            let (dismiss_r, _, _) = notice_buttons(ui, out.rect, primary, None, true);
+            dismiss_r.into_iter().for_each(|r| crate::devtest::record(format!("tile-dismiss:{id}"), r));
         }
-        if out.dismissed
-            && let Some(id) = review.or(pane)
-        {
+        if out.dismissed {
             self.actions.push(Action::DismissNotice(id));
         }
-        if matches!(kind, Foot::Wait | Foot::Fail) && out.primary {
+        if out.primary {
             self.actions.push(open.clone());
         }
         note_foot(ui, rect);

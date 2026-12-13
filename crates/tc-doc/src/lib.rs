@@ -12,6 +12,14 @@ pub mod office;
 pub mod pdf;
 pub mod sheet;
 
+/// Decode BOM-marked text (including Windows Unicode exports) without treating
+/// arbitrary binary data with embedded zeroes as editable source code.
+pub fn utf16_text(bytes: &[u8]) -> Option<String> {
+    let (encoding, skip) = encoding_rs::Encoding::for_bom(bytes)?;
+    if encoding == encoding_rs::UTF_8 || bytes.starts_with(b"\xff\xfe\0\0") { return None; }
+    Some(encoding.decode_without_bom_handling(&bytes[skip..]).0.into_owned())
+}
+
 /// An image as straight (not premultiplied) RGBA, row by row.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rgba {
@@ -29,8 +37,9 @@ pub enum Kind {
     Sheet,
     Csv,
     Image,
-    /// A format known but not readable here (old binary Word and PowerPoint): offered to open
-    /// in the default app.
+    Archive,
+    Preview,
+    /// Unrecognized binary files are offered to the default app.
     Unsupported,
 }
 
@@ -39,12 +48,13 @@ impl Kind {
         let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
         Some(match ext.as_str() {
             "pdf" => Self::Pdf,
-            "docx" | "docm" | "dotx" | "dotm" => Self::Word,
-            "pptx" | "pptm" | "ppsx" | "potx" => Self::Slides,
-            "xlsx" | "xlsm" | "xlsb" | "xls" | "xla" | "xlam" | "ods" => Self::Sheet,
-            "csv" | "tsv" => Self::Csv,
+            "docx" | "docm" | "dotx" | "dotm" | "doc" | "rtf" | "odt" | "ott" | "fodt" => Self::Word,
+            "pptx" | "pptm" | "ppsx" | "potx" | "ppsm" | "potm" | "ppt" | "pps" | "pot" | "odp" | "otp" | "fodp" => Self::Slides,
+            "xlsx" | "xlsm" | "xlsb" | "xls" | "xlt" | "xltm" | "xltx" | "xla" | "xlam" | "ods" | "ots" => Self::Sheet,
+            "csv" | "tsv" | "tab" | "psv" => Self::Csv,
             "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico" => Self::Image,
-            "doc" | "ppt" | "pps" | "odt" | "odp" | "rtf" | "pages" | "numbers" | "key" => Self::Unsupported,
+            "pages" | "numbers" | "key" => Self::Preview,
+            "zip" | "jar" | "war" | "ear" | "whl" | "apk" | "ipa" | "vsix" | "epub" => Self::Archive,
             _ => return None,
         })
     }
@@ -58,6 +68,8 @@ impl Kind {
             Self::Sheet => "Spreadsheet",
             Self::Csv => "CSV",
             Self::Image => "Image",
+            Self::Archive => "Archive",
+            Self::Preview => "Document preview",
             Self::Unsupported => "Document",
         }
     }
@@ -84,8 +96,7 @@ pub fn load(path: &Path) -> Result<Doc, String> {
         return Err(format!("the file is too big to show ({} MB)", len / 1024 / 1024));
     }
     match kind {
-        Kind::Word => office::read_docx(path).map(Doc::Text),
-        Kind::Slides => office::read_pptx(path).map(Doc::Slides),
+        Kind::Word | Kind::Slides | Kind::Archive | Kind::Preview => office::read_document(path, kind),
         Kind::Sheet => sheet::read_workbook(path).map(Doc::Sheet),
         Kind::Csv => sheet::read_csv(path).map(Doc::Sheet),
         Kind::Image => {
@@ -107,7 +118,7 @@ mod tests {
         assert_eq!(Kind::of(Path::new("x.docx")), Some(Kind::Word));
         assert_eq!(Kind::of(Path::new("x.xls")), Some(Kind::Sheet));
         assert_eq!(Kind::of(Path::new("x.tsv")), Some(Kind::Csv));
-        assert_eq!(Kind::of(Path::new("x.doc")), Some(Kind::Unsupported));
+        assert_eq!(Kind::of(Path::new("x.doc")), Some(Kind::Word));
         assert_eq!(Kind::of(Path::new("x.rs")), None);
         assert_eq!(Kind::of(Path::new("Makefile")), None);
     }

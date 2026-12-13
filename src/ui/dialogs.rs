@@ -1307,8 +1307,8 @@ fn install_preview(ui: &mut Ui, path: &std::path::Path, before: Option<&str>, di
                         None => text,
                     };
                     let mut job = egui::text::LayoutJob::default();
-                    for (c, piece) in crate::editor::line_colors(clipped_text, &syntax, dark, if add || del { p.text } else { p.text_muted }) {
-                        job.append(&piece, 0.0, egui::TextFormat::simple(font.clone(), c));
+                    for (c, piece) in crate::editor::line_colors(clipped_text, &syntax, dark, if add || del { p.text } else { p.text_muted }).iter() {
+                        job.append(piece, 0.0, egui::TextFormat::simple(font.clone(), *c));
                     }
                     let cx = sx + 12.0 + 8.0;
                     job.wrap = egui::text::TextWrapping::truncate_at_width((r.right() - 12.0 - cx).max(40.0));

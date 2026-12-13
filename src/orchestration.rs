@@ -631,6 +631,9 @@ impl App {
         if let Some((program, _)) = self.missing_agent(&preset) {
             return Err(format!("{program} is not installed. Install it from Run agent first."));
         }
+        if self.settings.worker_full_access {
+            preset.command = integrate::worker_full_access(agent, &preset.command);
+        }
         let mut environment = std::mem::take(&mut preset.env);
         let mut unset = Vec::new();
         if let Some(p) = &profile {

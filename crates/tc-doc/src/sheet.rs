@@ -1,8 +1,11 @@
 //! Spreadsheets (xlsx, xlsm, xlsb, xls, ods) and CSV as tables of display text.
 
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use calamine::{Data, Reader, Sheets, open_workbook_auto};
+use calamine::{Data, Reader, Sheets, open_workbook, open_workbook_auto};
+use quick_xml::events::Event;
 
 /// Cells kept per sheet; the rest is cut (the viewer says so).
 pub const MAX_CELLS: usize = 2_000_000;
@@ -70,7 +73,6 @@ impl Sheet {
     }
 
     fn from_rows_with_cap(name: String, origin: (u32, u32), rows: impl Iterator<Item = Vec<Cell>>, cap: usize) -> Self {
-        let mut cells = Vec::new();
         let mut grid: Vec<Vec<Cell>> = Vec::new();
         let mut cols = 0;
         let mut truncated = false;
@@ -94,16 +96,16 @@ impl Sheet {
         let mut widths = vec![3u16; cols];
         for row in grid.iter().take(WIDTH_SAMPLE) {
             for (c, cell) in row.iter().take(cols).enumerate() {
-                let n = cell.text().chars().count().min(60) as u16;
+                let n = cell.text().chars().take(60).count() as u16;
                 widths[c] = widths[c].max(n);
             }
         }
         let rows = grid.len();
-        cells.reserve(rows * cols);
+        let mut cells = Vec::with_capacity(rows * cols);
         for mut row in grid {
-            row.resize(cols, Cell::Empty);
-            row.truncate(cols);
-            cells.extend(row);
+            let end = cells.len() + cols;
+            cells.extend(row.drain(..row.len().min(cols)));
+            cells.resize(end, Cell::Empty);
         }
         Sheet { name, rows, cols, origin, cells, widths, truncated, error: None }
     }
@@ -233,7 +235,34 @@ fn sheet_of_cells(name: String, mut cells: Vec<Placed>, more: bool, cap: usize) 
 
 /// Reads every sheet of a workbook (a sheet that fails says why, the others still show).
 pub fn read_workbook(path: &Path) -> Result<Workbook, String> {
-    let mut book = open_workbook_auto(path).map_err(|e| e.to_string())?;
+    let mut book = match open_workbook_auto(path) {
+        Ok(book) => book,
+        Err(original) => {
+            // Many "Excel" exports have an .xls extension but contain OOXML,
+            // SpreadsheetML, an HTML table or tab-separated Unicode text.
+            let mut head = Vec::new();
+            File::open(path).and_then(|f| f.take(16_384).read_to_end(&mut head)).map_err(|e| e.to_string())?;
+            if head.starts_with(b"PK\x03\x04") {
+                if let Ok(x) = open_workbook(path) { Sheets::Xlsx(x) }
+                else if let Ok(x) = open_workbook(path) { Sheets::Xlsb(x) }
+                else { Sheets::Ods(open_workbook(path).map_err(|_| original.to_string())?) }
+            } else if head.starts_with(b"\xd0\xcf\x11\xe0") {
+                if let Ok(x) = open_workbook(path) { Sheets::Xls(x) }
+                else { return legacy_xls(path).map_err(|_| original.to_string()); }
+            } else {
+                let decoded = crate::utf16_text(&head);
+                let text = decoded.as_deref().unwrap_or_else(|| std::str::from_utf8(&head).unwrap_or(""));
+                if text.trim_start_matches('\u{feff}').trim_start().starts_with('<') || head.first() == Some(&b'<') {
+                    return markup_tables(path);
+                }
+                let sample = decoded.as_deref().map(str::as_bytes).unwrap_or(&head);
+                if !sample.contains(&0) && sample.iter().any(|b| b",;\t|".contains(b)) {
+                    return read_csv(path);
+                }
+                return Err(original.to_string());
+            }
+        }
+    };
     let mut sheets = Vec::new();
     let mut budget = WORKBOOK_MAX_CELLS;
     for name in book.sheet_names() {
@@ -281,9 +310,99 @@ pub fn read_workbook(path: &Path) -> Result<Workbook, String> {
             Err(e) => sheets.push(Sheet { name, error: Some(e.to_string()), ..Default::default() }),
         }
     }
+    if matches!(book, Sheets::Xls(_)) && sheets.iter().all(|s| s.error.is_some())
+        && let Ok(fallback) = legacy_xls(path)
+    {
+        return Ok(fallback);
+    }
     if sheets.is_empty() {
         return Err("the workbook has no sheets".into());
     }
+    Ok(Workbook { sheets })
+}
+
+fn legacy_xls(path: &Path) -> Result<Workbook, String> {
+    let doc = office_oxide::Document::open(path).map_err(|e| e.to_string())?;
+    let workbook = doc.as_xls().filter(|x| !x.sheets.is_empty()).ok_or("not an Excel workbook")?;
+    let mut sheets = Vec::new();
+    let mut budget = WORKBOOK_MAX_CELLS;
+    for source in &workbook.sheets {
+        let rows = source.rows.iter().enumerate().map(|(r, row)| (0..row.len()).map(|c| {
+            source.display_text(r, c).map_or(Cell::Empty, |v| csv_cell(v.as_bytes()))
+        }).collect());
+        let sheet = Sheet::from_rows_with_cap(source.name.clone(), (0, 0), rows, budget.min(MAX_CELLS));
+        budget = budget.saturating_sub(sheet.cells.len());
+        sheets.push(sheet);
+    }
+    Ok(Workbook { sheets })
+}
+
+/// Treat exported tables as data only. Do not render HTML or execute scripts/formulas.
+fn markup_tables(path: &Path) -> Result<Workbook, String> {
+    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+    let text = crate::utf16_text(&raw).map(std::borrow::Cow::Owned).unwrap_or_else(|| {
+        std::str::from_utf8(&raw).map(std::borrow::Cow::Borrowed).unwrap_or_else(|_| encoding_rs::WINDOWS_1252.decode(&raw).0)
+    });
+    let mut reader = quick_xml::Reader::from_str(&text);
+    reader.config_mut().check_end_names = false;
+    reader.config_mut().allow_unmatched_ends = true;
+    reader.config_mut().expand_empty_elements = true;
+    let mut sheets = Vec::new();
+    let mut name = None;
+    let mut budget = WORKBOOK_MAX_CELLS;
+    let mut cells = Vec::new();
+    let mut value = None::<String>;
+    let (mut row, mut col) = (0u32, 0u32);
+    let mut in_table = false;
+    let mut skip = false;
+    loop {
+        let event = reader.read_event().map_err(|e| e.to_string())?;
+        match &event {
+            Event::Start(e) => {
+                let index = || crate::office::attr(e, b"Index").and_then(|s| s.parse::<u32>().ok()).and_then(|n| n.checked_sub(1));
+                match e.local_name().as_ref().to_ascii_lowercase().as_slice() {
+                    b"script" | b"style" => skip = true,
+                    _ if skip => {}
+                    b"worksheet" => name = crate::office::attr(e, b"Name"),
+                    b"table" if !in_table => { in_table = true; row = 0; }
+                    b"tr" | b"row" if in_table => { row = index().unwrap_or(row); col = 0; }
+                    b"td" | b"th" | b"cell" if in_table => { col = index().unwrap_or(col); value = Some(String::new()); }
+                    b"br" => if let Some(v) = &mut value { v.push('\n'); },
+                    _ => {}
+                }
+            }
+            Event::Text(t) if !skip => if let Some(v) = &mut value { v.push_str(&t.decode().map_err(|e| e.to_string())?); },
+            Event::CData(t) if !skip => if let Some(v) = &mut value { v.push_str(&String::from_utf8_lossy(t)); },
+            Event::GeneralRef(r) if !skip => if let Some(v) = &mut value { v.push_str(&crate::office::resolve_entity(&String::from_utf8_lossy(r))); },
+            Event::End(e) => match e.local_name().as_ref().to_ascii_lowercase().as_slice() {
+                b"script" | b"style" => skip = false,
+                _ if skip || !in_table => {}
+                b"td" | b"th" | b"cell" => {
+                    if let Some(v) = value.take() && cells.len() <= budget.min(MAX_CELLS) {
+                        cells.push(((row, col), csv_cell(v.trim().as_bytes())));
+                    }
+                    col = col.saturating_add(1);
+                }
+                b"tr" | b"row" => row = row.saturating_add(1),
+                b"table" => {
+                    in_table = false;
+                    if !cells.is_empty() {
+                        let title = name.take().unwrap_or_else(|| format!("Sheet {}", sheets.len() + 1));
+                        let cap = budget.min(MAX_CELLS);
+                        let more = cells.len() > cap;
+                        let sheet = sheet_of_cells(title, std::mem::take(&mut cells), more, cap);
+                        budget = budget.saturating_sub(sheet.cells.len());
+                        sheets.push(sheet);
+                        if budget == 0 { break; }
+                    }
+                }
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if sheets.is_empty() { return Err("no readable spreadsheet tables".into()); }
     Ok(Workbook { sheets })
 }
 
@@ -305,7 +424,7 @@ fn sniff_delimiter(head: &[u8], tsv: bool) -> u8 {
 
 /// A CSV field: numbers are shown right-aligned; codes with leading zeros stay text.
 fn csv_cell(field: &[u8]) -> Cell {
-    let s = String::from_utf8_lossy(field);
+    let s = std::str::from_utf8(field).map(std::borrow::Cow::Borrowed).unwrap_or_else(|_| encoding_rs::WINDOWS_1252.decode(field).0);
     let t = s.trim();
     if t.is_empty() {
         return Cell::Empty;
@@ -318,20 +437,27 @@ fn csv_cell(field: &[u8]) -> Cell {
 }
 
 pub fn read_csv(path: &Path) -> Result<Workbook, String> {
-    use std::io::{BufReader, Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut head = Vec::with_capacity(16 * 1024);
     file.by_ref().take(16 * 1024).read_to_end(&mut head).map_err(|e| e.to_string())?;
     let bom = if head.starts_with(b"\xEF\xBB\xBF") { 3u64 } else { 0u64 };
     let sample = &head[bom as usize..];
-    let tsv = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tsv"));
-    let delimiter = sniff_delimiter(sample, tsv);
+    let tsv = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tsv") || e.eq_ignore_ascii_case("tab"));
+    if crate::utf16_text(sample).is_some() {
+        file.take(crate::MAX_BYTES).read_to_end(&mut head).map_err(|e| e.to_string())?;
+        let text = crate::utf16_text(&head).ok_or("invalid UTF-16 spreadsheet")?;
+        return delimited(path, text.as_bytes(), sniff_delimiter(&text.as_bytes()[..text.len().min(16384)], tsv));
+    }
     file.seek(SeekFrom::Start(bom)).map_err(|e| e.to_string())?;
+    delimited(path, BufReader::new(file.take(crate::MAX_BYTES)), sniff_delimiter(sample, tsv))
+}
+
+fn delimited(path: &Path, data: impl Read, delimiter: u8) -> Result<Workbook, String> {
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
         .delimiter(delimiter)
-        .from_reader(BufReader::new(file.take(crate::MAX_BYTES)));
+        .from_reader(data);
     // A record that cannot be read ends the sheet there, marked as cut (not shortened silently).
     let mut broken = false;
     let rows = reader
@@ -408,6 +534,30 @@ mod tests {
     }
 
     #[test]
+    fn biff8_and_html_xml_and_text_exports_under_the_same_extension() {
+        let book = read_workbook(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/quarter.xls")).unwrap();
+        assert_eq!(book.sheets.len(), 2);
+        assert_eq!(book.sheets[0].cell(1, 1).text(), "Jakarta");
+        assert_eq!(book.sheets[1].cell(0, 0).text(), "Annual");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.xls");
+        std::fs::write(&path, "<HTML><TABLE><TR><TH>A &amp; B</TH><TD>009</TD></TR></TABLE></HTML>").unwrap();
+        let book = read_workbook(&path).unwrap();
+        assert_eq!(book.sheets[0].cell(0, 0).text(), "A & B");
+        assert_eq!(book.sheets[0].cell(0, 1).text(), "009");
+        std::fs::write(&path, r#"<Workbook><Worksheet ss:Name="Sales"><Table><Row><Cell><Data>A</Data></Cell><Cell ss:Index="3"><Data>79</Data></Cell></Row></Table></Worksheet></Workbook>"#).unwrap();
+        let book = read_workbook(&path).unwrap();
+        assert_eq!(book.sheets[0].name, "Sales");
+        assert_eq!(book.sheets[0].cell(0, 2).text(), "79");
+        let utf16: Vec<_> = "\u{feff}city\tcode\r\nMedan\t07".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&path, utf16).unwrap();
+        let book = read_workbook(&path).unwrap();
+        assert_eq!(book.sheets[0].cell(1, 1).text(), "07");
+        std::fs::write(&path, [0, 6, 44, 4, 3]).unwrap();
+        assert!(read_workbook(&path).is_err());
+    }
+
+    #[test]
     fn a_workbook_reads_every_sheet() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("b.xlsx");
@@ -443,6 +593,11 @@ mod tests {
         assert_eq!(s.origin, (1, 1));
         assert_eq!(s.cell(0, 0), &Cell::Text("hello".into()));
         assert_eq!(s.cell(0, 1), &Cell::Number("2.5".into()));
+        for ext in ["xls", "XLS", "xltx", "xlsm", "xlam", "xla"] {
+            let other = p.with_extension(ext);
+            std::fs::copy(&p, &other).unwrap();
+            assert_eq!(read_workbook(&other).unwrap().sheets[0].cell(0, 0).text(), "hello");
+        }
     }
 
     #[test]

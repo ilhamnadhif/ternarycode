@@ -4,6 +4,7 @@
 
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
@@ -30,18 +31,65 @@ pub const MAX_VIRTUAL_LINE_CHARS: usize = 4_000;
 /// Known binary / non-text extensions that should always open the unsupported-binary info card
 /// rather than attempting UTF-8 text editing (even if the first 8 KB happen to lack NUL bytes).
 const BINARY_EXTENSIONS: &[&str] = &[
-    "bin", "dat", "exe", "dll", "so", "dylib", "o", "a", "lib", "obj", "wasm", "pyc", "pyo",
+    "bin", "exe", "dll", "so", "dylib", "o", "a", "lib", "wasm", "pyc", "pyo",
     "class", "jar", "war", "ear", "zip", "tar", "gz", "tgz", "bz2", "xz", "zst", "7z", "rar",
     "dmg", "pkg", "iso", "img", "deb", "rpm", "apk", "ipa", "msi", "cab", "mp3", "mp4", "m4a",
     "m4v", "mov", "avi", "mkv", "webm", "wav", "flac", "ogg", "opus", "aac", "ttf", "otf",
     "woff", "woff2", "eot", "sqlite", "sqlite3", "db", "mdb", "psd", "ai", "sketch", "fig",
     "blend", "fbx", "glb", "heic", "heif", "avif", "raw", "cr2", "nef", "dng", "icns", "cur",
     "p12", "pfx", "der", "keystore", "jks", "parquet", "avro", "arrow", "npy", "npz", "pt",
-    "pth", "onnx", "safetensors", "gguf",
+    "onnx", "safetensors", "gguf",
 ];
 
-/// Cached `(start, end)` byte ranges for each line in a virtualized read-only buffer.
-pub type LineRanges = std::sync::Arc<Vec<(usize, usize)>>;
+/// Keep one offset per line, plus sparse character checkpoints for scrolling
+/// horizontally through minified Unicode without rescanning the whole prefix.
+#[derive(Default)]
+pub struct VirtualLines {
+    starts: Vec<usize>,
+    checkpoints: std::collections::HashMap<usize, Vec<usize>>,
+    pub columns: usize,
+}
+
+impl VirtualLines {
+    const STEP: usize = 256;
+
+    pub fn new(text: &str) -> Self {
+        let mut out = Self::default();
+        let mut start = 0;
+        for (i, row) in text.split('\n').enumerate() {
+            out.starts.push(start);
+            start += row.len() + 1;
+            let row = row.strip_suffix('\r').unwrap_or(row);
+            let width = if row.is_ascii() { row.len() } else if row.len() > MAX_VIRTUAL_LINE_CHARS {
+                let checkpoints = out.checkpoints.entry(i).or_default();
+                row.char_indices().enumerate().inspect(|(n, (byte, _))| {
+                    if n.is_multiple_of(Self::STEP) { checkpoints.push(*byte); }
+                }).count()
+            } else { row.chars().count() };
+            out.columns = out.columns.max(width);
+        }
+        out
+    }
+
+    pub fn line_count(&self) -> usize { self.starts.len() }
+
+    pub fn line<'a>(&self, text: &'a str, i: usize) -> Option<&'a str> {
+        let end = self.starts.get(i + 1).map_or(text.len(), |next| next - 1);
+        let row = text.get(*self.starts.get(i)?..end)?;
+        Some(row.strip_suffix('\r').unwrap_or(row))
+    }
+
+    pub fn window<'a>(&self, i: usize, row: &'a str, start: usize, count: usize) -> &'a str {
+        let offset = |col: usize| match self.checkpoints.get(&i) {
+            None => col.min(row.len()),
+            Some(index) => {
+                let Some(&byte) = index.get(col / Self::STEP) else { return row.len() };
+                row[byte..].char_indices().nth(col % Self::STEP).map_or(row.len(), |(n, _)| byte + n)
+            }
+        };
+        &row[offset(start)..offset(start + count)]
+    }
+}
 
 pub struct OpenFile {
     pub path: PathBuf,
@@ -84,7 +132,7 @@ pub struct OpenFile {
     /// Where lines start, for the revision it was made for (language server positions).
     pub index: Option<(u64, tc_lsp::pos::LineIndex)>,
     /// Cached line byte ranges for the virtualized viewer, keyed by `rev`.
-    pub virtual_lines: Option<(u64, LineRanges)>,
+    pub virtual_lines: Option<(u64, std::sync::Arc<VirtualLines>)>,
     pub syntax: String,
     /// Syntax colours, kept per line so an edit colours only what it changed.
     pub highlight: Highlight,
@@ -344,16 +392,22 @@ pub fn load(path: &Path) -> Result<OpenFile, OpenError> {
             .read_to_end(&mut bytes)
             .map_err(|e| OpenError::Io(e.to_string()))?;
     }
-    if is_binary_file(path, &bytes) {
-        return Err(OpenError::Binary);
-    }
     let truncated = bytes.len() > SHOW_AT_MOST;
     bytes.truncate(SHOW_AT_MOST);
-    // Text that is not UTF-8 (Latin-1, say) shows with replacement marks; saving would write
-    // those marks into the file, so it opens read-only. (A cut at 2 MB may split a character:
-    // that file is read-only anyway.)
-    let lossy = std::str::from_utf8(&bytes).is_err() && !truncated;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    // Non-UTF-8 previews must never save a transcoded file over the original.
+    let (text, lossy) = if let Some(text) = tc_doc::utf16_text(&bytes) {
+        (text, true)
+    } else {
+        if is_binary_file(path, &bytes) { return Err(OpenError::Binary); }
+        match String::from_utf8(bytes) {
+            Ok(text) => (text, false),
+            Err(e) if truncated && e.utf8_error().error_len().is_none() => {
+                let end = e.utf8_error().valid_up_to();
+                (String::from_utf8_lossy(&e.as_bytes()[..end]).into_owned(), false)
+            }
+            Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), true),
+        }
+    };
     let (lines, max_line_bytes, crlf) = (count_lines(&text), max_line_len(&text), text.contains("\r\n"));
     let virtual_only = truncated || text.len() > MAX_TEXTEDIT_BYTES || max_line_bytes > MAX_HIGHLIGHT_LINE_LEN;
     Ok(OpenFile {
@@ -786,12 +840,12 @@ fn ternary_theme(dark: bool) -> Theme {
 /// Lines longer than [`MAX_HIGHLIGHT_LINE_LEN`] skip regex tokenization to avoid hangs.
 /// Backed by a bounded thread-local cache so diff/virtual-viewer frames never re-run syntect
 /// regexes or lock the global syntax set on unchanged lines.
-pub fn line_colors(line: &str, syntax: &str, dark: bool, plain: Color32) -> Vec<(Color32, String)> {
+pub fn line_colors(line: &str, syntax: &str, dark: bool, plain: Color32) -> Rc<[(Color32, String)]> {
     if line.len() > MAX_HIGHLIGHT_LINE_LEN {
-        return vec![(plain, line.to_string())];
+        return Rc::from([(plain, line.to_string())]);
     }
     const LINE_CACHE_CAP: usize = 2048;
-    type LineCacheEntry = (String, String, bool, Color32, Vec<(Color32, String)>);
+    type LineCacheEntry = (String, String, bool, Color32, Rc<[(Color32, String)]>);
     thread_local! {
         static LINE_CACHE: std::cell::RefCell<std::collections::HashMap<u64, LineCacheEntry>> =
             std::cell::RefCell::new(std::collections::HashMap::new());
@@ -813,15 +867,15 @@ pub fn line_colors(line: &str, syntax: &str, dark: bool, plain: Color32) -> Vec<
     }
     let h = highlighting();
     let Some(syntax_ref) = h.syntaxes.find_syntax_by_extension(syntax).or_else(|| h.syntaxes.find_syntax_by_token(syntax)) else {
-        return vec![(plain, line.to_string())];
+        return Rc::from([(plain, line.to_string())]);
     };
     let mut hl = syntect::easy::HighlightLines::new(syntax_ref, theme(&h, dark));
-    let spans = match hl.highlight_line(line, &h.syntaxes) {
+    let spans: Rc<[_]> = match hl.highlight_line(line, &h.syntaxes) {
         Ok(ranges) => ranges
             .into_iter()
             .map(|(style, piece)| (Color32::from_rgb(style.foreground.r, style.foreground.g, style.foreground.b), piece.to_string()))
             .collect(),
-        Err(_) => vec![(plain, line.to_string())],
+        Err(_) => Rc::from([(plain, line.to_string())]),
     };
     LINE_CACHE.with_borrow_mut(|c| {
         if c.len() >= LINE_CACHE_CAP {
@@ -1358,6 +1412,31 @@ mod tests {
         let job = layout("fn main() { let x = 1; }\n", "rs", true, FontId::monospace(12.0), Color32::WHITE);
         let colors: std::collections::HashSet<_> = job.sections.iter().map(|s| s.format.color).collect();
         assert!(colors.len() > 2, "{colors:?}");
+    }
+
+    #[test]
+    fn virtual_windows_keep_crlf_and_unicode_offsets_across_chunks() {
+        let line = "a\u{1f680}".repeat(6200);
+        let text = format!("one\r\n{line}\r\n");
+        let view = VirtualLines::new(&text);
+        assert_eq!(view.line_count(), 3);
+        assert_eq!(view.columns, 12400);
+        assert_eq!(view.line(&text, 0), Some("one"));
+        assert_eq!(view.line(&text, 2), Some(""));
+        assert_eq!(view.window(1, view.line(&text, 1).unwrap(), 8191, 3), "\u{1f680}a\u{1f680}");
+        assert_eq!(view.window(1, &line, 12399, 300), "\u{1f680}");
+    }
+
+    #[test]
+    fn utf16_code_is_readable_but_cannot_be_overwritten_as_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("build.ps1");
+        let code = "Write-Output 'hello'\r\n";
+        let bytes: Vec<u8> = std::iter::once(0xfeff).chain(code.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let file = load(&path).ok().unwrap();
+        assert!(file.read_only && file.crlf);
+        assert_eq!(file.text, code);
     }
 
     #[test]

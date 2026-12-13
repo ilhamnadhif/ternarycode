@@ -54,20 +54,7 @@ impl App {
                     self.title_bar(ui)
                 });
         }
-        // Narrow: project tiles only, its width fixed.
-        if !self.zen_mode && self.settings.sidebar_compact && !self.settings.sidebar_hidden {
-            egui::Panel::left("sidebar-compact")
-                .show_separator_line(false)
-                .resizable(false)
-                .exact_size(super::sidebar::COMPACT_W)
-                .frame(egui::Frame::NONE.fill(p.chrome))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = spacing;
-                    ui.expand_to_include_rect(ui.max_rect());
-                    self.sidebar_compact(ui)
-                });
-        }
-        if !self.zen_mode && !self.settings.sidebar_compact {
+        if !self.zen_mode {
             let mut visible = !self.settings.sidebar_hidden;
             let sync = std::mem::take(&mut self.sidebar_width_sync);
             let mut panel = egui::Panel::left("sidebar")
@@ -569,4 +556,3 @@ fn command_box(ui: &mut Ui, rect: egui::Rect, cmd: &str, framed: bool) -> bool {
     let b = egui::Rect::from_center_size(egui::pos2(rect.right() - 6.0 - 12.0, rect.center().y), egui::vec2(24.0, 24.0));
     ui.scope_builder(egui::UiBuilder::new().max_rect(b), |ui| kit::icon_button_ex(ui, icons::COPY, crate::i18n::t("Copy"), false, 24.0)).inner.clicked()
 }
-

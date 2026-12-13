@@ -1324,26 +1324,6 @@ fn clip_chars(s: &str, max_chars: usize) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Byte offsets `(start, end)` of each line in `text` (excluding trailing `\r`/`\n`).
-fn compute_line_ranges(text: &str) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    let mut start = 0usize;
-    for (i, b) in text.bytes().enumerate() {
-        if b == b'\n' {
-            let end = if i > start && text.as_bytes()[i - 1] == b'\r' { i - 1 } else { i };
-            ranges.push((start, end));
-            start = i + 1;
-        }
-    }
-    let end = if text.len() > start && text.as_bytes()[text.len() - 1] == b'\r' {
-        text.len() - 1
-    } else {
-        text.len()
-    };
-    ranges.push((start, end));
-    ranges
-}
-
 /// Virtualized fast read-only code viewer for large (> 350 KB), truncated (> 2 MB), or
 /// long-line/minified files (such as Draw.io HTML exports or minified JS/JSON bundles).
 /// Only paints visible rows and caps per-line glyph counts so GPU vertex buffers stay < 1 MB.
@@ -1404,20 +1384,25 @@ fn paint_virtual_text(
 
     // Cache line byte ranges on the OpenFile so scrolling never re-scans a 2 MB buffer and
     // closing/reopening or freeing editor memory cannot leak or reuse stale byte offsets.
-    let ranges: crate::editor::LineRanges = match &file.virtual_lines {
+    let ranges = match &file.virtual_lines {
         Some((rev, r)) if *rev == file.rev => r.clone(),
         _ => {
-            let r = std::sync::Arc::new(compute_line_ranges(&file.text));
+            let r = std::sync::Arc::new(crate::editor::VirtualLines::new(&file.text));
             file.virtual_lines = Some((file.rev, r.clone()));
             r
         }
     };
-    let total_lines = ranges.len().max(1);
+    let total_lines = ranges.line_count();
+    let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0')).max(1.0);
     let mut area = egui::ScrollArea::both()
         .id_salt(("virtual-editor", project, file.path.clone()))
         .auto_shrink([false, false]);
     if let Some(line) = goto {
-        area = area.vertical_scroll_offset((line.saturating_sub(5) as f32) * line_h);
+        let line = line.clamp(1, total_lines);
+        let col = find.and_then(|f| f.matches.get(f.current?)).filter(|m| m.line + 1 == line).map_or(0, |m| m.col.0);
+        file.caret = (line, col + 1);
+        area = area.vertical_scroll_offset((line.saturating_sub(5) as f32) * line_h)
+            .horizontal_scroll_offset(col.saturating_sub(12) as f32 * char_w);
     }
     let number_font = egui::FontId::monospace(font_size - 1.0);
     let view_id = egui::Id::new(("editor-text", file.path.clone()));
@@ -1425,62 +1410,55 @@ fn paint_virtual_text(
     crate::devtest::record("editor-text", ui.available_rect_before_wrap().intersect(ui.clip_rect()));
     let mut seen = ui.ctx().memory(|m| m.has_focus(view_id));
     let mut clicked_line = None;
-    let syntax = file.syntax.clone();
     let plain = p.text;
     let max_chars = crate::editor::MAX_VIRTUAL_LINE_CHARS;
-    area.show_rows(ui, line_h, total_lines, |ui, row_range| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        let view_w = ui.available_width().max(200.0);
+    kit::show_rows(area, ui, line_h, total_lines, |ui, row_range| {
+        let view_w = ui.available_width().max(gutter + ranges.columns as f32 * char_w + 24.0);
+        let left = (ui.clip_rect().left() - ui.max_rect().left() - gutter).max(0.0);
+        let first = ((left / char_w) as usize).saturating_sub(32);
+        let visible = ((ui.clip_rect().width() / char_w).ceil() as usize + 64).min(max_chars);
+        #[cfg(debug_assertions)]
+        let mut bottom = ui.max_rect().top();
         for line_idx in row_range {
-            let (s, e) = ranges.get(line_idx).copied().unwrap_or((0, 0));
-            let raw = file.text.get(s..e).unwrap_or("");
-            let (shown, omitted_chars) = if raw.len() > max_chars {
-                match raw.char_indices().nth(max_chars) {
-                    Some((cut, _)) => (&raw[..cut], raw[cut..].chars().count()),
-                    None => (raw, 0),
-                }
+            let raw = ranges.line(&file.text, line_idx).unwrap_or_default();
+            let (shown, start) = if raw.len() > max_chars {
+                (ranges.window(line_idx, raw, first, visible), first)
             } else {
                 (raw, 0)
             };
             let mut job = egui::text::LayoutJob::default();
             job.wrap.max_width = f32::INFINITY;
-            if raw.len() <= crate::editor::MAX_HIGHLIGHT_LINE_LEN {
-                for (c, piece) in crate::editor::line_colors(shown, &syntax, dark, plain) {
-                    job.append(&piece, 0.0, egui::TextFormat::simple(font.clone(), c));
+            if raw.len() <= max_chars {
+                for (c, piece) in crate::editor::line_colors(shown, &file.syntax, dark, plain).iter() {
+                    job.append(piece, 0.0, egui::TextFormat::simple(font.clone(), *c));
                 }
             } else {
                 job.append(shown, 0.0, egui::TextFormat::simple(font.clone(), plain));
             }
-            if omitted_chars > 0 {
-                job.append(
-                    &format!("  … (+{} {})", omitted_chars, t("more chars")),
-                    0.0,
-                    egui::TextFormat::simple(font.clone(), p.text_faint),
-                );
-            }
             let galley = ui.painter().layout_job(job);
             let row_w = view_w.max(gutter + galley.size().x + 24.0);
             let (rect, resp) = ui.allocate_exact_size(vec2(row_w, line_h), Sense::click());
+            let text_x = rect.left() + gutter + start as f32 * char_w;
+            #[cfg(debug_assertions)]
+            { bottom = rect.bottom(); }
             let current = file.caret.0 == line_idx + 1;
             if current {
                 ui.painter().rect_filled(rect, CornerRadius::ZERO, p.hover);
             }
             // Highlight any ⌘F find matches on this visible line.
             if let Some(f) = find.filter(|f| !f.matches.is_empty()) {
-                let from = f.matches.partition_point(|m| m.line < line_idx);
+                let from = f.matches.partition_point(|m| m.line < line_idx || (m.line == line_idx && m.col.1 <= start));
                 for (mi, m) in f.matches.iter().enumerate().skip(from) {
                     if m.line > line_idx {
                         break;
                     }
-                    if m.col.0 >= max_chars {
-                        continue;
-                    }
-                    let c0 = m.col.0;
-                    let c1 = m.col.1.min(max_chars);
+                    if m.col.0 >= start + max_chars { break; }
+                    let c0 = m.col.0.saturating_sub(start);
+                    let c1 = m.col.1.saturating_sub(start).min(max_chars);
                     let row0 = galley.rows.first();
                     if let Some(r0) = row0 {
-                        let x0 = rect.left() + gutter + r0.x_offset(egui::epaint::text::CharIndex(c0));
-                        let x1 = rect.left() + gutter + r0.x_offset(egui::epaint::text::CharIndex(c1));
+                        let x0 = text_x + r0.x_offset(egui::epaint::text::CharIndex(c0));
+                        let x1 = text_x + r0.x_offset(egui::epaint::text::CharIndex(c1));
                         let hr = Rect::from_min_max(pos2(x0, rect.top() + 1.0), pos2(x1.max(x0 + 2.0), rect.bottom() - 1.0));
                         let is_cur = f.current == Some(mi);
                         ui.painter().rect_filled(
@@ -1499,12 +1477,16 @@ fn paint_virtual_text(
                 number_font.clone(),
                 if current { p.text_muted } else { p.text_faint },
             );
-            ui.painter().galley(pos2(rect.left() + gutter, rect.center().y - galley.size().y / 2.0), galley, plain);
+            ui.painter().galley(pos2(text_x, rect.center().y - galley.size().y / 2.0), galley, plain);
             if resp.clicked() {
                 clicked_line = Some(line_idx + 1);
                 ui.ctx().memory_mut(|m| m.request_focus(view_id));
                 seen = true;
             }
+        }
+        #[cfg(debug_assertions)]
+        if bottom >= ui.clip_rect().bottom() - 2.0 {
+            crate::devtest::record("virtual-rows-filled", ui.clip_rect());
         }
     });
     if let Some(ln) = clicked_line {
@@ -1512,9 +1494,7 @@ fn paint_virtual_text(
     }
     if seen && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
         let idx = file.caret.0.saturating_sub(1);
-        if let Some((s, e)) = ranges.get(idx).copied()
-            && let Some(line) = file.text.get(s..e)
-        {
+        if let Some(line) = ranges.line(&file.text, idx) {
             ui.ctx().copy_text(line.to_string());
         }
     }

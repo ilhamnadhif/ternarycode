@@ -9,9 +9,12 @@ publish = false
 [dependencies]
 calamine = "0.38.0"
 csv = "1.4.0"
+encoding_rs = "0.8.44"
 hayro = "0.9.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
+office_oxide = "0.1.17"
 quick-xml = "0.41.0"
+rtf-parser-tt = "0.7.0"
 zip = { version = "9.5.0", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]

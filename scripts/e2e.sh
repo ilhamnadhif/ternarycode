@@ -72,7 +72,7 @@ if [ -z "$ONLY" ] || [[ "team team-restart team-manual team-devin team-manage te
     cp "$ROOT/scripts/e2e-team.py" "$TEAM/bin/claude"
     chmod +x "$TEAM/bin/claude"
     for cli in codex devin grok agy gemini opencode; do ln -s claude "$TEAM/bin/$cli"; done
-    printf '{"presets":[{"id":"claude","name":"Claude","agent":"claude","command":"%s/bin/claude"}],"failover":{"mode":"manual"}}\n' "$TEAM" > "$WORK/data-team/settings.json"
+    printf '{"worker_full_access":true,"presets":[{"id":"claude","name":"Claude","agent":"claude","command":"%s/bin/claude"}],"failover":{"mode":"manual"}}\n' "$TEAM" > "$WORK/data-team/settings.json"
     TERNARYCODE_AGENT_HOME="$TEAM" run team 70 "sleep 1000;; action add-project $P1;; sleep 1500;; keys python3 $ROOT/scripts/e2e-team.py parent\\r;; wait-tabs 0:2 1:3 2:4 3:5;; wait-screen TEAM-OK;; expect-shown session-pane:3;; expect-shown session-pane:4;; expect-shown session-pane:5;; shot e2e-team;; click session-pane:4;; wait-screen Limit-worker;; wait-shown rate-limit-banner:4;; click session-pane:2;; wait-screen TEAM-OK;; keys python3 $ROOT/scripts/e2e-team.py close\\r;; wait-screen CLOSE-OK;; wait-tabs 0:2 1:3 2:5;; expect-hidden session-pane:4;; quit"
     if [ -f "$WORK/data-team/workspace.json" ]; then
         cp "$WORK/data-team/"{settings,workspace}.json "$WORK/data-team-restart/"
@@ -85,7 +85,7 @@ if [ -z "$ONLY" ] || [[ "team team-restart team-manual team-devin team-manage te
     TERNARYCODE_AGENT_HOME="$TEAM" run team-devin 40 "sleep 1000;; action add-project $P1;; sleep 1500;; keys python3 $ROOT/scripts/e2e-team.py devin-parent\\r;; wait-screen DEVIN-OK;; wait-tabs 0:2 1:3;; click session-pane:3;; wait-screen Devin-worker;; wait-status needs-input;; expect-shown agent-profiles;; shot e2e-team-devin;; click agent-profiles;; wait-shown settings-body;; quit"
     mkdir -p "$WORK/data-team-manage" "$WORK/data-team-picker"
     cat > "$WORK/data-team-manage/settings.json" <<JSON
-{"presets":[
+{"worker_full_access":true,"presets":[
  {"id":"devin","name":"Devin","agent":"devin","command":"$TEAM/bin/devin"},
  {"id":"claude","name":"Claude","agent":"claude","command":"$TEAM/bin/claude"},
  {"id":"codex","name":"Codex","agent":"codex","command":"$TEAM/bin/codex -m old -c model_reasoning_effort=low"},
@@ -123,7 +123,7 @@ fi
 run jump 40 "sleep 1000;; action add-project $P2;; sleep 1000;; action add-project $P1;; sleep 1200;; hook 2 claude Notification permission_prompt;; sleep 400;; wait-queue 1;; action next-attention;; sleep 400;; expect-project beta;; wait-queue 1;; key enter;; sleep 400;; wait-queue 0;; action back-attention;; sleep 400;; expect-project alpha;; action select 0;; sleep 400;; expect-project beta;; quit"
 
 # A question asked in the pane being looked at still waits for the user until it is answered.
-run focused-question 40 "sleep 1000;; action add-project $P1;; sleep 1200;; hook 2 claude PermissionRequest;; sleep 400;; wait-queue 1;; expect-shown approval:2;; key enter;; sleep 400;; wait-queue 0;; quit"
+run focused-question 40 "sleep 1000;; action add-project $P1;; sleep 1200;; hook 2 claude PermissionRequest;; sleep 400;; wait-queue 1;; expect-hidden approval:2;; expect-shown hide-sidebar;; expect-hidden sidebar-compact;; key enter;; sleep 400;; wait-queue 0;; quit"
 
 # The Inbox (⌥⌘J): ↵ approves the ask chosen, ⌫ marks the finished turn seen, Esc goes back
 # where it was opened from; ⌥⌘J again goes back too.
@@ -471,6 +471,7 @@ run lazy-2 40 "sleep 2500;; expect-started 4;; expect-shown tile:g1;; expect-sho
 # Documents in the editor: a PDF renders its pages, a CSV and a Word file read into a table and
 # text, a picture shows; a CSV can be edited as text.
 DOCS="$WORK/docs"; mkdir -p "$DOCS"
+cp "$ROOT/tests/quarter.xls" "$DOCS/"
 printf 'name,qty,code\nalpha,3,007\nbeta,4.5,\n' > "$DOCS/data.csv"
 python3 - "$DOCS" <<'PY'
 import sys, zipfile
@@ -499,7 +500,17 @@ def chunk(t, data):
 raw = b"\x00" + b"\xff\x00\x00\xff" * 2
 png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 1, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
 open(d + "/dot.png", "wb").write(png)
+open(d + "/export.xls", "w").write("<table><tr><th>Code</th><th>Total</th></tr><tr><td>121</td><td>305</td></tr></table>")
+open(d + "/windows.xls", "w", encoding="utf-16").write("city\tcountry\nJakarta\tIndonesia\n")
+open(d + "/notes.rtf", "w").write(r"{\rtf1\ansi Welcome\par Hello}")
+open(d + "/build.ps1", "w", encoding="utf-16").write("Write-Output 123")
+for kind in ["odt", "odp"]:
+    with zipfile.ZipFile(d + "/sample." + kind, "w") as z:
+        z.writestr("content.xml", "<office:document-content><office:body><draw:page><text:p>Hello world</text:p></draw:page></office:body></office:document-content>")
+with zipfile.ZipFile(d + "/project.zip", "w") as z:
+    z.writestr("src/index.ts", "export default true")
 PY
+run doc-legacy 65 "sleep 1000;; action add-project $DOCS;; sleep 1200;; open-file $DOCS/quarter.xls;; wait-doc kind=sheet state=ready sheets=2 rows=2 cols=2;; shot e2e-legacy-excel;; open-file $DOCS/export.xls;; wait-doc sheets=1 rows=2 cols=2;; open-file $DOCS/windows.xls;; wait-doc kind=sheet state=ready rows=2 cols=2;; open-file $DOCS/notes.rtf;; wait-doc kind=word state=ready blocks>0;; open-file $DOCS/sample.odp;; wait-doc kind=slides state=ready slides=1;; open-file $DOCS/sample.odt;; wait-doc kind=word state=ready blocks=1;; open-file $DOCS/project.zip;; wait-doc kind=archive state=ready blocks=1;; open-file $DOCS/build.ps1;; wait-editor Write-Output 123;; quit"
 run docs 60 "sleep 1000;; action add-project $DOCS;; sleep 1200;; open-file $DOCS/report.pdf;; wait-doc kind=pdf state=ready pages=2;; wait-doc rendered>0;; shot e2e-doc-pdf;; open-file $DOCS/data.csv;; wait-doc kind=csv state=ready rows=3 cols=3;; open-file $DOCS/notes.docx;; wait-doc kind=word state=ready blocks=2;; open-file $DOCS/dot.png;; wait-doc kind=image pictures=1;; open-file $DOCS/data.csv;; wait-doc rows=3;; quit"
 # ⌘F in a document (after a click in it took the keyboard from the terminal): a PDF's text on
 # both pages, then Enter to the second; a sheet's cell (selected); a Word file's words.
@@ -599,7 +610,10 @@ with open(os.path.join(d, "huge-flow.html"), "w") as f:
     f.write("<!DOCTYPE html>\n<html><body><div data-mx=\"" + ("A" * 2_600_000) + "\"></div></body></html>\n")
 with open(os.path.join(d, "firmware.bin"), "wb") as f:
     f.write(b"\x00\x01\x02\x03BINARY_FIRMWARE_PAYLOAD\x00\xff\xfe" * 64)
+with open(os.path.join(d, "rows.json"), "w") as f:
+    f.writelines("    \"row%d\": \"hello world, sample text\",\n" % i for i in range(16000))
 ' "$VH"
+run editor-virtual-scroll 45 "sleep 1000;; action add-project $VH;; sleep 1100;; open-file $VH/rows.json;; wait-shown virtual-rows-filled;; scroll editor-text -300;; sleep 800;; expect-shown virtual-rows-filled;; shot e2e-viewer-scrolled;; open-file $VH/rows.json:12001;; sleep 600;; wait-caret 12001;; expect-shown virtual-rows-filled;; quit"
 run editor-viewers-hardening 60 "sleep 1000;; action add-project $VH;; sleep 1200;; open-file $VH/huge-flow.html;; sleep 1000;; expect-shown editor-text;; expect-shown editor-open-browser;; shot e2e-viewer-huge-html;; open-file $VH/firmware.bin;; sleep 800;; wait-doc kind=unsupported state=failed;; expect-shown doc-body;; shot e2e-viewer-binary;; quit"
 
 
@@ -634,9 +648,8 @@ RS="$WORK/scope"; mkdir -p "$RS" && (cd "$RS" && git init -q -b main && printf '
 run review-scope 70 "sleep 1000;; action add-project $RS;; sleep 1500;; hook 2 claude SessionStart;; sleep 300;; wait-snapshot;; action review;; wait-review Added:notes/n1.md,Added:notes/n2.md;; expect-review Head drawer;; expect-shown review-dir:notes;; action review-agent;; wait-review Added:notes/n1.md,Added:notes/n2.md;; expect-review Head drawer;; click review-base:Run;; sleep 800;; wait-review ;; expect-review Run drawer;; expect-shown review-show-head;; shot e2e-review-scope-empty;; click review-show-head;; wait-review Added:notes/n1.md,Added:notes/n2.md;; expect-review Head drawer;; shot e2e-review-drawer;; quit"
 
 run review 60 "sleep 1000;; action add-project $R;; sleep 1200;; hook 2 claude SessionStart;; sleep 300;; wait-snapshot;; write-file $R/edit.txt line 1\\nline 2 changed\\nline 3\\n;; write-file $R/new.txt brand new\\n;; rm-file $R/gone.txt;; sleep 300;; action review;; sleep 1500;; wait-review Added:new.txt,Deleted:gone.txt,Modified:edit.txt;; quit"
-# An agent that finished while another project was open: Review in the list of what waits, and
-# on its Grid tile, opens what it changed.
-run review-done 70 "sleep 1000;; action add-project $R;; sleep 1200;; hook 2 claude SessionStart;; sleep 300;; wait-snapshot;; write-file $R/done.txt finished\\n;; action add-project $P1;; sleep 1200;; hook 2 claude Stop;; sleep 600;; action attention;; sleep 600;; click att-review:2;; sleep 1500;; wait-review Added:done.txt;; expect-project repo;; key esc;; sleep 600;; action select-name alpha;; sleep 800;; hook 2 claude Stop;; sleep 600;; action grid;; sleep 1200;; expect-shown tile-foot:repo;; expect-hidden tile-review:2;; expect-hidden tile-commit:2;; shot e2e-review-done;; click tile-dismiss:2;; sleep 500;; expect-hidden tile-foot:repo;; quit"
+# Review stays in Inbox. A completion never covers the terminal or its Overview tile.
+run review-done 70 "sleep 1000;; action add-project $R;; sleep 1200;; hook 2 claude SessionStart;; sleep 300;; wait-snapshot;; write-file $R/done.txt finished\\n;; action add-project $P1;; sleep 1200;; hook 2 claude Stop;; sleep 600;; action attention;; sleep 600;; click att-review:2;; sleep 1500;; wait-review Added:done.txt;; expect-project repo;; key esc;; sleep 600;; expect-hidden done:2;; action select-name alpha;; sleep 800;; hook 2 claude Stop;; sleep 600;; action grid;; sleep 1200;; expect-shown tile:repo;; expect-hidden tile-foot:repo;; expect-hidden tile-review:2;; expect-hidden tile-commit:2;; shot e2e-review-done;; quit"
 
 # Shell integration (OSC 133) with the user's own shell configuration: a quick failure stays
 # quiet; a long one is reported as failed with its exit code.

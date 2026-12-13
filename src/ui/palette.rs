@@ -573,7 +573,6 @@ impl App {
             add(icons::TEXT_AA, t("Actual Size"), Action::FontReset);
             add(icons::BROOM, t("Clear Scrollback"), Action::ClearScrollback);
             add(icons::SIDEBAR_SIMPLE, t("Show/Hide Sidebar"), Action::ToggleSidebar);
-            add(icons::SIDEBAR_SIMPLE, t("Narrow Sidebar"), Action::ToggleCompactSidebar);
             add(icons::ARROWS_OUT, t("Zen Mode"), Action::ToggleZenMode);
             add(icons::PLUGS_CONNECTED, t("Agent Integrations…"), Action::Integrations);
             add(icons::GEAR_SIX, t("Settings…"), Action::Settings);

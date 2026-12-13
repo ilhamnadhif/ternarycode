@@ -139,7 +139,6 @@ impl AppMenu {
         let reload = item(t("Reload Page"), Action::BrowserReload);
         let files = item(t("Show/Hide File Tree"), Action::ToggleFiles);
         let sidebar = item(t("Show/Hide Sidebar"), Action::ToggleSidebar);
-        let compact = item(t("Narrow Sidebar"), Action::ToggleCompactSidebar);
         let zen = item(t("Zen Mode"), Action::ToggleZenMode);
         let focus = item(t("Focus View"), Action::SetView(View::Focus));
         let grid = item(t("Overview"), Action::ToggleGrid);
@@ -161,7 +160,6 @@ impl AppMenu {
                 &move_up,
                 &move_down,
                 &sidebar,
-                &compact,
                 &zen,
                 &editor,
                 &drawer,

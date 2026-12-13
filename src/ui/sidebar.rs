@@ -1,6 +1,6 @@
 //! The sidebar (Slate): the places on top (Search, Inbox, Overview), then the projects in the
 //! order the user chose (⌘1–9 never move), the selected one opening its sessions (its tabs) and
-//! worktrees, and Settings cleanly at the foot. Narrow (⌥⌘B), a rail of tiles. Typing in Search
+//! worktrees, and Settings cleanly at the foot. Typing in Search
 //! filters the projects in place.
 
 use eframe::egui::{self, Align2, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
@@ -16,8 +16,6 @@ use tc_core::status::Status;
 pub const TOP_H: f32 = 44.0;
 /// The title row (the window's buttons on macOS, Hide Sidebar).
 const TITLE_H: f32 = 40.0;
-/// The narrow sidebar (⌥⌘B): a rail of tiles.
-pub const COMPACT_W: f32 = 76.0;
 /// A section's header ("Projects").
 pub const SECTION_H: f32 = 28.0;
 const PAD: f32 = 8.0;
@@ -143,17 +141,6 @@ impl App {
         let title = Rect::from_min_size(full.min, vec2(full.width(), TITLE_H));
         super::view::window_drag_area(ui, title, "sidebar-top");
         let toggle = Rect::from_center_size(pos2(full.right() - 6.0 - 13.0, title.center().y), vec2(26.0, 26.0));
-        let compact_btn = Rect::from_center_size(pos2(toggle.left() - 2.0 - 13.0, title.center().y), vec2(26.0, 26.0));
-        let cr = ui
-            .scope_builder(egui::UiBuilder::new().max_rect(compact_btn), |ui| {
-                kit::icon_button_ex(ui, icons::COLUMNS, &kit::tip(t("Compact Sidebar"), Action::ToggleCompactSidebar), false, 26.0)
-            })
-            .inner;
-        #[cfg(debug_assertions)]
-        crate::devtest::record("sidebar-compact", cr.rect);
-        if cr.clicked() {
-            self.actions.push(Action::ToggleCompactSidebar);
-        }
         let r = ui
             .scope_builder(egui::UiBuilder::new().max_rect(toggle), |ui| {
                 kit::icon_button_ex(ui, icons::SIDEBAR_SIMPLE, &kit::tip(t("Hide Sidebar"), Action::ToggleSidebar), false, 26.0)
@@ -1026,183 +1013,6 @@ impl App {
         }
     }
 
-    /// The narrow sidebar: Search, Inbox (its count on it), Overview, then a tile per project
-    /// (the selected one raised, a dot when it waits, failed or finished unseen), Settings at
-    /// the foot. Hovering a tile names it.
-    pub fn sidebar_compact(&mut self, ui: &mut Ui) {
-        let p = style::pal(ui);
-        let dark = ui.visuals().dark_mode;
-        let full = ui.max_rect();
-        let title = Rect::from_min_size(full.min, vec2(full.width(), TITLE_H));
-        super::view::window_drag_area(ui, title, "sidebar-top");
-        let cx = full.center().x;
-        let cell = |y: f32| Rect::from_min_size(pos2(cx - 18.0, y), vec2(36.0, 32.0));
-        let mut y = title.bottom();
-        // Expand back to full sidebar (one click from the compact rail).
-        let r = rail_button(ui, cell(y), icons::SIDEBAR_SIMPLE, &kit::tip(t("Expand Sidebar"), Action::ToggleCompactSidebar), false, false, &p);
-        #[cfg(debug_assertions)]
-        crate::devtest::record("sidebar-expand", r.rect);
-        if r.clicked() {
-            self.actions.push(Action::ToggleCompactSidebar);
-        }
-        y += 32.0 + 8.0;
-        // Search (the full sidebar comes back with the field in it).
-        let r = rail_button(ui, cell(y), icons::MAGNIFYING_GLASS, &kit::tip(t("Search"), Action::Palette), false, true, &p);
-        if r.clicked() {
-            self.actions.push(Action::Palette);
-        }
-        y += 32.0 + 8.0;
-        let waiting = self.attention_queue().len() + self.unreviewed_automation_alerts_count();
-        let r = rail_button(ui, cell(y), icons::TRAY, &kit::tip(t("Inbox"), Action::ToggleAttention), self.view == View::Inbox, false, &p);
-        #[cfg(debug_assertions)]
-        crate::devtest::record("nav:inbox", r.rect);
-        if waiting > 0 {
-            let text = waiting.to_string();
-            let g = ui.painter().layout_no_wrap(text, style::mono_semibold(style::DATA - 1.0), egui::Color32::from_rgb(0x11, 0x11, 0x13));
-            let w = (g.size().x + 6.0).max(14.0);
-            let badge = Rect::from_min_size(pos2(r.rect.left() + 22.0, r.rect.top() - 3.0), vec2(w, 14.0));
-            ui.painter().rect_filled(badge, CornerRadius::same(7), p.warn);
-            ui.painter().galley(badge.center() - g.size() / 2.0, g, egui::Color32::BLACK);
-        }
-        if r.clicked() {
-            self.actions.push(Action::ToggleAttention);
-        }
-        y += 32.0 + 8.0;
-        let r = rail_button(ui, cell(y), icons::SQUARES_FOUR, &kit::tip(t("Overview"), Action::ToggleGrid), self.view == View::Grid && !self.attention_open, false, &p);
-        #[cfg(debug_assertions)]
-        crate::devtest::record("nav:overview", r.rect);
-        if r.clicked() {
-            self.actions.push(Action::SetView(if self.view == View::Grid { View::Focus } else { View::Grid }));
-        }
-        y += 32.0 + 8.0;
-        let r = rail_button(ui, cell(y), icons::CLOCK, &kit::tip(t("Automations"), Action::ToggleAutomations), self.view == View::Automations, false, &p);
-        #[cfg(debug_assertions)]
-        crate::devtest::record("nav:automations", r.rect);
-        let auto_running = self.running_automations_count();
-        let auto_alerts = self.unreviewed_automation_alerts_count();
-        if auto_running > 0 || auto_alerts > 0 {
-            let dot_col = if auto_running > 0 { p.info } else { p.warn };
-            ui.painter().circle_filled(pos2(r.rect.right() - 6.0, r.rect.top() + 6.0), 4.0, dot_col);
-        }
-        if r.clicked() {
-            self.actions.push(Action::ToggleAutomations);
-        }
-        y += 32.0 + 8.0;
-        ui.painter().hline((cx - 14.0)..=(cx + 14.0), y + 0.5, Stroke::new(1.0, p.border));
-        y += 1.0 + 8.0;
-        let gear = Rect::from_min_size(pos2(cx - 18.0, full.bottom() - 10.0 - 32.0), vec2(36.0, 32.0));
-        let r = rail_button(ui, gear, icons::GEAR_SIX, &kit::tip(t("Settings"), Action::Settings), false, false, &p);
-        #[cfg(debug_assertions)]
-        crate::devtest::record("sidebar-settings", gear);
-        if r.clicked() {
-            self.actions.push(Action::Settings);
-        }
-        // The projects (a worktree shows as its project), Active first, then Idle.
-        let list = Rect::from_min_max(pos2(full.left(), y), pos2(full.right(), gear.top() - 8.0));
-        let active_ids = self.sidebar_active(ui.rect_contains_pointer(list));
-        let active_root = self.active.and_then(|id| self.root_project(id)).map(|x| x.id);
-        let build_row = |x: &crate::project::Project| {
-            // Its dot: the most urgent of it and its worktrees, when it asks for the user.
-            let mut dot: Option<(u8, egui::Color32)> = None;
-            let mut wt_count = 0usize;
-            for pr in self.projects.iter().filter(|c| c.id == x.id || c.parent == Some(x.id)) {
-                if pr.parent == Some(x.id) {
-                    wt_count += 1;
-                }
-                if let Some((st, attention)) = self.project_status(pr) {
-                    let cand = match st {
-                        Status::NeedsInput => Some((3, p.warn)),
-                        Status::Failed(_) => Some((2, p.err)),
-                        Status::Done | Status::CommandDone if attention => Some((1, p.ok)),
-                        _ => None,
-                    };
-                    if let Some((rank, c)) = cand
-                        && dot.is_none_or(|(best, _)| rank > best)
-                    {
-                        dot = Some((rank, c));
-                    }
-                }
-            }
-            (x.id, x.name.clone(), dot.map(|(_, c)| c), active_ids.contains(&x.id), wt_count)
-        };
-        let (mut active_rows, idle_rows): (Vec<_>, Vec<_>) = self
-            .projects
-            .iter()
-            .filter(|x| x.parent.is_none())
-            .map(build_row)
-            .partition(|r| r.3);
-        let active_count = active_rows.len();
-        active_rows.extend(idle_rows);
-        self.sidebar_order = active_rows.iter().map(|r| r.0).collect();
-        let rows = active_rows;
-        let mut pick = None;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
-            ui.set_clip_rect(list.intersect(ui.clip_rect()));
-            egui::ScrollArea::vertical()
-                .id_salt("sidebar-compact")
-                .auto_shrink([false, false])
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    for (idx, (id, name, dot, is_active, wt_count)) in rows.iter().enumerate() {
-                        if active_count > 0 && idx == active_count {
-                            let (sep, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
-                            ui.painter().hline((sep.center().x - 14.0)..=(sep.center().x + 14.0), sep.center().y, Stroke::new(1.0, p.border));
-                        }
-                        let (cell, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
-                        let on = active_root == Some(*id) && self.view == View::Focus && !self.attention_open;
-                        let back = Rect::from_center_size(cell.center(), vec2(36.0, 36.0));
-                        if on {
-                            ui.painter().rect(back, CornerRadius::same(8), p.subtle, Stroke::new(1.0, p.border), StrokeKind::Inside);
-                        } else if resp.hovered() {
-                            ui.painter().rect_filled(back, CornerRadius::same(8), p.hover);
-                        }
-                        let tile = Rect::from_center_size(cell.center(), vec2(19.0, 19.0));
-                        let tone = if on {
-                            kit::FolderTone::Selected
-                        } else if resp.hovered() {
-                            kit::FolderTone::Hover
-                        } else if *is_active {
-                            kit::FolderTone::Active
-                        } else {
-                            kit::FolderTone::Idle
-                        };
-                        kit::paint_project_folder(ui.painter(), tile, tone, dark);
-                        if let Some(c) = dot {
-                            let at = pos2(back.left() + 27.0 + 4.0, back.top() + 1.0 + 4.0);
-                            ui.painter().circle_filled(at, 5.0, p.chrome);
-                            ui.painter().circle_filled(at, 3.0, *c);
-                        }
-                        if *wt_count > 0 {
-                            let at = pos2(back.right() - 6.0, back.bottom() - 6.0);
-                            ui.painter().circle_filled(at, 5.5, if on { p.surface } else { p.chrome });
-                            ui.painter().text(
-                                at,
-                                Align2::CENTER_CENTER,
-                                icons::GIT_FORK,
-                                style::icon_font(9.0),
-                                if on || *is_active { p.accent_text } else { p.text_faint },
-                            );
-                        }
-                        #[cfg(debug_assertions)]
-                        crate::devtest::record(format!("project:{name}"), cell);
-                        let tip = if *wt_count > 0 {
-                            format!("{name} · {}", crate::i18n::count(*wt_count, t("1 worktree"), t("{} worktrees")))
-                        } else {
-                            name.clone()
-                        };
-                        if resp.on_hover_text(tip).clicked() {
-                            pick = Some(*id);
-                        }
-                    }
-                });
-        });
-        if let Some(id) = pick {
-            self.attention_open = false;
-            self.actions.push(Action::SelectProject(id));
-        }
-    }
-
     /// The rows of the project list (indexes into `projects`, and whether a row is only there
     /// for a worktree found under it, dimmed). While the search is empty: every project, each
     /// followed by its worktrees unless they are folded away. While it holds letters: the
@@ -1498,23 +1308,6 @@ fn count_pill(painter: &egui::Painter, right_center: egui::Pos2, n: usize, p: &s
     painter.rect_filled(rect, CornerRadius::same(9), style::tint(p.warn, dark));
     painter.galley(rect.center() - g.size() / 2.0, g, p.warn);
     w
-}
-
-/// A button of the rail (36 × 32): raised when on, the hover fill under the pointer.
-fn rail_button(ui: &mut Ui, rect: Rect, icon: &str, tip: &str, on: bool, filled: bool, p: &style::Palette) -> egui::Response {
-    let r = ui.interact(rect, egui::Id::new(("rail", icon)), Sense::click()).on_hover_text(tip);
-    if r.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let painter = ui.painter();
-    if on {
-        painter.rect(rect, CornerRadius::same(style::RADIUS_ROW), p.subtle, Stroke::new(1.0, p.border), StrokeKind::Inside);
-    } else if r.hovered() || filled {
-        painter.rect_filled(rect, CornerRadius::same(style::RADIUS_ROW), if r.hovered() && filled { p.subtle } else { p.hover });
-    }
-    let ink = if on || r.hovered() { p.text } else { p.text_muted };
-    painter.text(rect.center(), Align2::CENTER_CENTER, icon, style::icon_font(16.0), ink);
-    r
 }
 
 /// A group's collapsible header line (`Active` / `Idle`): caret, name, count, and (for Active)

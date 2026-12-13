@@ -123,7 +123,6 @@ impl App {
                 Some((t("Move Project Up"), A::MoveActiveProject(true))),
                 Some((t("Move Project Down"), A::MoveActiveProject(false))),
                 Some((t("Show/Hide Sidebar"), A::ToggleSidebar)),
-                Some((t("Narrow Sidebar"), A::ToggleCompactSidebar)),
                 Some((t("Zen Mode"), A::ToggleZenMode)),
                 Some((t("Files"), A::ToggleEditor)),
                 Some((t("Show/Hide Panel"), A::ToggleDrawer)),

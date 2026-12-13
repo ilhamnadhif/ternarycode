@@ -2929,7 +2929,7 @@ pub(super) fn paint_line(ui: &Ui, r: Rect, kind: LineKind, old: Option<u32>, new
         (full_text, 0)
     };
     let mut at = 0;
-    for (c, piece) in crate::editor::line_colors(text, syntax, dark, plain) {
+    for (c, piece) in crate::editor::line_colors(text, syntax, dark, plain).iter() {
         // A piece split where the changed words begin and end.
         let end = at + piece.len();
         let mut cuts = vec![at, end];
@@ -2945,7 +2945,7 @@ pub(super) fn paint_line(ui: &Ui, r: Rect, kind: LineKind, old: Option<u32>, new
         for w in cuts.windows(2) {
             let (s, e) = (w[0], w[1]);
             let on = hl.as_ref().is_some_and(|h| s >= h.start && e <= h.end);
-            let format = egui::TextFormat { font_id: mono.clone(), color: c, background: if on { hl_bg } else { Color32::TRANSPARENT }, ..Default::default() };
+            let format = egui::TextFormat { font_id: mono.clone(), color: *c, background: if on { hl_bg } else { Color32::TRANSPARENT }, ..Default::default() };
             job.append(&piece[s - at..e - at], 0.0, format);
         }
         at = end;

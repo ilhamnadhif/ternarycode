@@ -178,10 +178,10 @@ fn resolve_file_visual(name: &str, is_link: bool, p: &Palette) -> FileVisual {
             FileVisual::Vector(VectorFileIcon::Image, teal)
         }
         "pdf" => FileVisual::Glyph(FILE_PDF, coral),
-        "docx" | "docm" | "dotx" | "doc" | "odt" | "rtf" => FileVisual::Glyph(FILE_DOC, blue),
-        "xlsx" | "xlsm" | "xlsb" | "xls" | "ods" => FileVisual::Glyph(FILE_XLS, green),
-        "csv" | "tsv" => FileVisual::Glyph(FILE_CSV, green),
-        "pptx" | "pptm" | "ppsx" | "ppt" | "odp" | "key" => FileVisual::Glyph(FILE_PPT, rust),
+        "docx" | "docm" | "dotx" | "dotm" | "doc" | "odt" | "ott" | "fodt" | "rtf" | "pages" => FileVisual::Glyph(FILE_DOC, blue),
+        "xlsx" | "xlsm" | "xlsb" | "xls" | "xla" | "xlam" | "xlt" | "xltx" | "xltm" | "ods" | "ots" | "numbers" => FileVisual::Glyph(FILE_XLS, green),
+        "csv" | "tsv" | "tab" | "psv" => FileVisual::Glyph(FILE_CSV, green),
+        "pptx" | "pptm" | "ppsx" | "ppsm" | "ppt" | "pps" | "pot" | "potm" | "potx" | "odp" | "otp" | "fodp" | "key" => FileVisual::Glyph(FILE_PPT, rust),
         "zip" | "gz" | "tgz" | "xz" | "bz2" | "zst" | "tar" | "7z" | "rar" | "deb" | "rpm"
         | "jar" | "war" | "dmg" | "pkg" => FileVisual::Glyph(FILE_ZIP, orange),
         "txt" | "log" | "rst" | "out" => FileVisual::Glyph(FILE_TEXT, slate),

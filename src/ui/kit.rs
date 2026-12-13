@@ -29,7 +29,6 @@ pub fn key_labels(action: &crate::actions::Action) -> Option<(&'static str, &'st
     ];
     Some(match action {
         A::ToggleSidebar => ("⌘B", "Ctrl+Shift+B"),
-        A::ToggleCompactSidebar => ("⌥⌘B", "Ctrl+Alt+B"),
         A::ToggleEditor => ("⌘E", "Ctrl+Shift+Y"),
         A::ToggleZenMode => ("⌥⌘Z", "Ctrl+Alt+Z"),
         A::ToggleDrawer => ("⇧⌘L", "Ctrl+Shift+L"),
@@ -834,7 +833,7 @@ pub fn empty_state(
         paint_empty_tile(ui.painter(), rect, icon, &p);
         ui.add_space(EMPTY_GAP);
         ui.scope(|ui| {
-            ui.set_max_width(EMPTY_TEXT_W);
+            ui.set_max_width(EMPTY_TEXT_W.min(ui.available_width()));
             ui.add(egui::Label::new(RichText::new(title).font(style::semibold(style::HEADING)).color(p.text)).wrap());
             if !body.is_empty() {
                 ui.add_space(EMPTY_GAP);

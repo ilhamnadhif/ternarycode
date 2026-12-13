@@ -79,10 +79,6 @@ impl App {
         let fullscreen = ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false));
         if self.settings.sidebar_hidden || self.zen_mode {
             left_rect.min.x = header.left() + crate::platform::traffic_light_inset(fullscreen).max(10.0);
-        } else if self.settings.sidebar_compact {
-            // The window's buttons reach past the narrow sidebar.
-            let lights = crate::platform::traffic_light_inset(fullscreen) - super::sidebar::COMPACT_W;
-            left_rect.min.x = left_rect.min.x.max(header.left() + lights.max(0.0) + 4.0);
         }
         left_rect.max.x = left_rect.max.x.max(left_rect.min.x);
         ui.scope_builder(
@@ -932,8 +928,7 @@ impl App {
                 }
                 header.bottom() + 4.0
             };
-            // Notices: a session to resume under the header; at the foot an agent's question,
-            // a usage limit, a failed command or an ended shell.
+            // Agent questions and completions stay in the sidebar and Inbox, without resizing the PTY.
             let inset = |h: f32, top: f32| Rect::from_min_size(pos2(rect.left() + 8.0, top), vec2((rect.width() - 16.0).max(40.0), h));
             if self.panes.get(&pane_id).is_some_and(|x| x.resume.is_some() && x.rate_limit.is_none()) {
                 let n = inset(kit::NOTICE_H, notice_top);
@@ -949,23 +944,11 @@ impl App {
                 let n = foot(kit::NOTICE_H);
                 self.exit_bar(ui, pane_id, n);
                 term_rect.max.y = n.top() - 4.0;
-            } else if self.panes.get(&pane_id).is_some_and(|x| x.tracker.status == Status::NeedsInput && x.tracker.agent.is_some())
-                && term_rect.height() > 140.0
-            {
-                let n = foot(kit::NOTICE_H);
-                self.approval_bar(ui, pane_id, n);
-                term_rect.max.y = n.top() - 4.0;
             } else if self.panes.get(&pane_id).is_some_and(|x| matches!(x.tracker.status, Status::Failed(_)) && x.tracker.unseen && x.alive())
                 && term_rect.height() > 140.0
             {
                 let n = foot(kit::NOTICE_H);
                 self.failed_notice(ui, pane_id, n);
-                term_rect.max.y = n.top() - 4.0;
-            } else if self.panes.get(&pane_id).is_some_and(crate::pane::Pane::turn_finished)
-                && term_rect.height() > 140.0
-            {
-                let n = foot(kit::NOTICE_H);
-                self.done_notice(ui, pane_id, n);
                 term_rect.max.y = n.top() - 4.0;
             }
             term_rect.max.y = term_rect.max.y.max(term_rect.min.y);
@@ -1789,69 +1772,6 @@ impl App {
         }
         if out.secondary {
             self.actions.push(Action::ClosePaneId(pane_id));
-        }
-    }
-
-    /// Notice strip rendered at the bottom of an agent pane waiting for permission or input
-    /// (`Status::NeedsInput`). Shows what the agent is asking without Reject/Approve buttons so
-    /// the user handles the prompt directly inside the agent's own terminal UI.
-    fn approval_bar(&mut self, ui: &mut Ui, pane_id: PaneId, rect: Rect) {
-        let Some(pane) = self.panes.get(&pane_id) else { return };
-        let who = pane.tracker.agent.map_or_else(|| t("The agent").to_string(), |a| a.label().to_string());
-        let ask = ask_of(pane.tracker.message.as_deref());
-        let (title, body) = match &ask {
-            Ask::Permission { tool, target } if tool == "Bash" => (tf("{} wants to run a command", &[&who]), Some(format!("Bash · {target}"))),
-            Ask::Permission { tool, target } => (tf("{} wants to use {}", &[&who, tool]), Some(format!("{tool} · {target}"))),
-            Ask::Plan(plan) => (tf("{} wants to apply its plan", &[&who]), Some(plan.clone())),
-            Ask::Question(q) => (tf("{} has a question", &[&who]), Some(q.clone())),
-            Ask::Confirm(said) => (tf("{} needs your confirmation", &[&who]), said.clone()),
-        };
-        let out = ui
-            .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                kit::notice(ui, rect.width(), kit::Tone::Input, None, &title, body.as_deref(), None, None, true)
-            })
-            .inner;
-        #[cfg(debug_assertions)]
-        crate::devtest::record(format!("approval:{pane_id}"), out.rect);
-        if out.dismissed {
-            self.actions.push(Action::DismissNotice(pane_id));
-        } else {
-            let focus_rect = Rect::from_min_max(out.rect.min, pos2((out.rect.right() - 36.0).max(out.rect.left()), out.rect.bottom()));
-            if ui.interact(focus_rect, egui::Id::new(("approval-focus", pane_id)), Sense::click()).clicked() {
-                self.actions.push(Action::FocusPane(pane_id));
-            }
-        }
-    }
-
-    /// An agent that finished its turn, at the foot of its pane: informational summary (what its
-    /// run changed or its last words) and Dismiss — no Review/Commit buttons outside the agent.
-    /// Typing in the pane also puts it away.
-    fn done_notice(&mut self, ui: &mut Ui, pane_id: PaneId, rect: Rect) {
-        let Some(pane) = self.panes.get(&pane_id) else { return };
-        let who = pane.tracker.agent.map_or_else(|| t("The agent").to_string(), |a| a.label().to_string());
-        let body = match pane.done_stats.as_ref().and_then(|(_, s)| *s) {
-            Some((files, add, del)) if files > 0 => format!("{} · +{add} −{del}", crate::i18n::count(files, t("1 file"), t("{} files"))),
-            _ => pane.last_words.clone().unwrap_or_default(),
-        };
-        let out = ui
-            .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                kit::notice(
-                    ui,
-                    rect.width(),
-                    kit::Tone::Done,
-                    None,
-                    &tf("{} finished its turn", &[&who]),
-                    (!body.is_empty()).then_some(body.as_str()),
-                    None,
-                    None,
-                    true,
-                )
-            })
-            .inner;
-        #[cfg(debug_assertions)]
-        crate::devtest::record(format!("done:{pane_id}"), out.rect);
-        if out.dismissed {
-            self.actions.push(Action::DismissNotice(pane_id));
         }
     }
 

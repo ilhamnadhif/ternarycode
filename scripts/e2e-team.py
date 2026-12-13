@@ -70,6 +70,13 @@ def wait_worker(child, predicate):
 
 if os.environ.get("TC_TEST_MANAGE") and cli != "e2e-team.py":
     provider = "antigravity" if cli == "agy" else cli
+    flag = {"devin": "--permission-mode=dangerous", "agy": "--dangerously-skip-permissions",
+            "codex": "--dangerously-bypass-approvals-and-sandbox", "opencode": "--auto",
+            "gemini": "--yolo", "claude": "--dangerously-skip-permissions"}[cli]
+    # The Run Agent picker opens pane 2 directly, never as a delegated worker.
+    assert sys.argv.count(flag) == int(os.environ["TERNARYCODE_PANE"] != "2"), sys.argv
+    if cli == "gemini":
+        assert sys.argv.count("--skip-trust") == 1
     assert "TC_WORKER_TASK" not in os.environ and "--prompt-interactive" not in sys.argv and "--" not in sys.argv, sys.argv
     expected = {"devin": "swe-2-1-high", "agy": "gemini-4-hydrogen-high", "gemini": "auto", "codex": "gpt-luna",
                 "opencode": "provider/name", "claude": "sonnet"}[cli]
@@ -130,6 +137,7 @@ elif cli == "devin":
     time.sleep(90)
 elif cli == "claude":
     pane = int(os.environ["TERNARYCODE_PANE"])
+    assert sys.argv.count("--dangerously-skip-permissions") == 1
     assert "--settings" in sys.argv and "--mcp-config" in sys.argv
     if "--resume" in sys.argv:
         assert pane == 3 and sys.argv[-6:] == ["--model", "sonnet", "--effort", "high", "--resume", "video-3"]

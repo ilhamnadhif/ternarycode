@@ -9,6 +9,8 @@ use std::path::Path;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
+use crate::{Doc, Kind};
+
 /// Pictures kept per document (the rest are left out).
 const MAX_IMAGES: usize = 500;
 
@@ -227,7 +229,7 @@ fn local(name: &[u8]) -> &[u8] {
 
 /// An attribute by local name.
 #[allow(deprecated)] // `normalized_value` needs the document's XML version; 1.0 escapes suffice
-fn attr(e: &BytesStart, name: &[u8]) -> Option<String> {
+pub(crate) fn attr(e: &BytesStart, name: &[u8]) -> Option<String> {
     e.attributes().flatten().find(|a| local(a.key.as_ref()) == name).map(|a| {
         a.unescape_value()
             .map(|v| v.into_owned())
@@ -847,8 +849,9 @@ pub fn read_docx(path: &Path) -> Result<RichDoc, String> {
     Ok(RichDoc { blocks, images: images.list, images_skipped: images.skipped })
 }
 
-fn resolve_entity(name: &str) -> String {
+pub(crate) fn resolve_entity(name: &str) -> String {
     match name {
+        "nbsp" => " ".into(),
         "amp" => "&".into(),
         "lt" => "<".into(),
         "gt" => ">".into(),
@@ -861,6 +864,115 @@ fn resolve_entity(name: &str) -> String {
                 .or_else(|| n.strip_prefix('#').and_then(|d| d.parse().ok()));
             code.and_then(char::from_u32).map(String::from).unwrap_or_default()
         }
+    }
+}
+
+fn paragraph(text: &str) -> Para {
+    Para { spans: vec![RunProps::default().span(text.to_string(), false)], ..Default::default() }
+}
+
+fn text_preview(text: &str) -> Result<Doc, String> {
+    if text.trim().is_empty() { return Err("no readable text in this document".into()); }
+    let blocks = text.lines().map(|s| Block::Para(paragraph(s))).collect();
+    Ok(Doc::Text(RichDoc { blocks, ..Default::default() }))
+}
+
+/// Text flow for OpenDocument, not its print layout. Never follow linked objects.
+fn open_document(xml: &[u8], presentation: bool) -> Result<Doc, String> {
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().expand_empty_elements = true;
+    let mut buf = Vec::new();
+    let mut blocks = Vec::new();
+    let mut slides = Slides::default();
+    let mut para: Option<Para> = None;
+    let mut body = false;
+    loop {
+        match reader.read_event_into(&mut buf).map_err(|e| e.to_string())? {
+            Event::Start(e) => match e.local_name().as_ref() {
+                b"body" => body = true,
+                b"p" | b"h" if body => {
+                    let mut p = Para::default();
+                    if e.local_name().as_ref() == b"h" {
+                        p.style = ParaStyle::Heading(attr(&e, b"outline-level").and_then(|s| s.parse().ok()).unwrap_or(1));
+                    }
+                    para = Some(p);
+                }
+                b"tab" | b"line-break" | b"s" => if let Some(p) = &mut para {
+                    p.spans.push(match e.local_name().as_ref() {
+                        b"tab" => Span::Tab,
+                        b"line-break" => Span::Break,
+                        _ => RunProps::default().span(" ".into(), false),
+                    });
+                },
+                _ => {}
+            },
+            Event::Text(e) => if let Some(p) = &mut para {
+                push_text(&mut p.spans, &RunProps::default(), false, &e.decode().map_err(|e| e.to_string())?);
+            },
+            Event::GeneralRef(e) => if let Some(p) = &mut para {
+                push_text(&mut p.spans, &RunProps::default(), false, &resolve_entity(&String::from_utf8_lossy(&e)));
+            },
+            Event::End(e) => match e.local_name().as_ref() {
+                b"p" | b"h" => if let Some(p) = para.take() { blocks.push(Block::Para(p)); },
+                b"page" if presentation && body => slides.slides.push(Slide { blocks: std::mem::take(&mut blocks), ..Default::default() }),
+                b"body" => break,
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    if presentation && !slides.slides.is_empty() { Ok(Doc::Slides(slides)) }
+    else if !blocks.is_empty() { Ok(Doc::Text(RichDoc { blocks, ..Default::default() })) }
+    else { Err("no readable text in this document".into()) }
+}
+
+pub(crate) fn read_document(path: &Path, kind: Kind) -> Result<Doc, String> {
+    let ext = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    match ext.as_str() {
+        "rtf" | "doc" | "ppt" | "pps" | "pot" => {
+            let mut magic = [0; 5];
+            std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).map_err(|e| e.to_string())?;
+            if &magic == b"{\\rtf" || ext == "rtf" {
+                if std::fs::metadata(path).map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024 { return Err("RTF too big to preview".into()); }
+                let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+                let rtf = rtf_parser_tt::RtfDocument::from_bytes(&bytes).map_err(|_| "invalid RTF document")?;
+                return text_preview(&rtf.get_text());
+            }
+            let doc = office_oxide::Document::open(path).map_err(|e| e.to_string())?;
+            if let Some(deck) = doc.as_ppt() {
+                let slides: Vec<_> = deck.slides.iter().map(|s| Slide {
+                    blocks: s.text_runs.iter().map(|r| Block::Para(paragraph(&r.text))).collect(),
+                    ..Default::default()
+                }).collect();
+                if !slides.is_empty() { return Ok(Doc::Slides(Slides { slides, ..Default::default() })); }
+            }
+            text_preview(&doc.plain_text())
+        }
+        "odt" | "ott" | "odp" | "otp" => {
+            let xml = Package::open(path)?.read("content.xml").ok_or("missing OpenDocument content.xml")?;
+            open_document(&xml, kind == Kind::Slides)
+        }
+        "fodt" | "fodp" => open_document(&std::fs::read(path).map_err(|e| e.to_string())?, kind == Kind::Slides),
+        _ if kind == Kind::Preview => {
+            let mut pkg = Package::open(path)?;
+            let bytes = ["preview.jpg", "preview-web.jpg", "QuickLook/Thumbnail.jpg", "preview-micro.jpg"]
+                .iter().find_map(|name| pkg.read(name)).ok_or("no embedded preview; open in the default app")?;
+            crate::img::decode(&bytes, crate::img::MAX_SIDE).map(Doc::Image)
+        }
+        _ if kind == Kind::Archive => {
+            let pkg = Package::open(path)?;
+            let mut blocks = Vec::new();
+            for name in pkg.zip.file_names().take(10_000) {
+                let name = name.map_err(|e| e.to_string())?;
+                blocks.push(Block::Para(paragraph(&name.chars().take(512).collect::<String>())));
+            }
+            if blocks.len() < pkg.zip.len() { blocks.push(Block::Para(paragraph("..."))); }
+            Ok(Doc::Text(RichDoc { blocks, ..Default::default() }))
+        }
+        _ if kind == Kind::Slides => read_pptx(path).map(Doc::Slides),
+        _ => read_docx(path).map(Doc::Text),
     }
 }
 
