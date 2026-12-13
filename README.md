@@ -28,7 +28,7 @@
 
 ![Claude Code asks to run a command in storefront: the pane is ringed in amber, a notice offers Reject and Approve, and the sidebar, Inbox and status bar all count it](docs/screenshots/focus.png)
 
-Running **Claude Code**, **Codex**, **Antigravity CLI (`agy`)**, or **OpenCode** across several projects usually means scattered terminal windows, logging out and in again when an account hits its limit, and guessing which agent is waiting for you. TernaryCode puts every project, session, account and page in one fast native app.
+Running **Claude Code**, **Codex**, **Devin CLI**, **Antigravity CLI (`agy`)**, or **OpenCode** across several projects usually means scattered terminal windows, logging out and in again when an account hits its limit, and guessing which agent is waiting for you. TernaryCode puts every project, session, account and page in one fast native app.
 
 No Electron, no cloud middleman: it launches in ~0.2 s, idles at 0% CPU, and keeps every credential on your machine.
 
@@ -74,11 +74,19 @@ TernaryCode updates itself (the `.deb`, `.rpm`, and portable `.zip` through a ne
 ## Quick start
 
 1. **Add a project**: **+** in the sidebar, drop a folder on the window, or run `ternarycode .` in any terminal.
-2. **Run an agent** (`⇧⌘A`): Claude Code, Codex, Antigravity CLI or OpenCode, in a new tab, this tab, or a new worktree — or resume one of its earlier sessions.
+2. **Run an agent** (`⇧⌘A`): Claude Code, Codex, Devin CLI, Antigravity CLI or OpenCode, in a new tab, this tab, or a new worktree — or resume one of its earlier sessions.
 3. **Answer it where it asks**: Approve or Reject in the pane, or `⌘J` to the next agent that waits. Everything waiting is in the **Inbox**.
 4. **Add your other accounts** (optional): **Settings → Accounts → Add account**, sign in once per account, drag to set the failover order.
 
 ## Features
+
+### Parallel terminal sessions
+
+Ask your main agent: **“Use TernaryCode `agent_spawn` to make three videos in three Claude Code sessions, Sonnet with high effort. Give each its own output folder. Watch for limits and report the results.”** Each child is a real terminal under its parent in the sidebar. Click to open it, or right-click to go back to its parent or close it. They share the working directory, not separate worktrees.
+
+The parent can wait for updates with `agent_status` and close a direct child with `agent_close`. Children send results with `agent_report`. No report is typed into a shell. The hierarchy survives restart; TernaryCode offers to resume a worker when its exact conversation ID is known. [Tool examples, supported CLIs and limits](docs/terminal-agents.md).
+
+**Devin CLI** uses your local login. In **Settings → Agents**, MCP only registers the pane-scoped server in Devin's user `mcp_config.json`; Install also adds status hooks. Use `/usage` in Devin for credits and ACUs.
 
 ### The workspace
 

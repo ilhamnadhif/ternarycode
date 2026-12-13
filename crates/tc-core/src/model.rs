@@ -438,10 +438,23 @@ impl SavedLayout {
     }
 }
 
+/// Only the visible link is persisted. Prompts, reports and permission state stay in memory.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkerLink {
+    pub parent: PaneId,
+    pub provider: AgentKind,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PaneSave {
     pub id: PaneId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker: Option<WorkerLink>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// The shell's directory when last seen.
     pub cwd: Option<PathBuf>,
     pub title: Option<String>,
@@ -1126,10 +1139,10 @@ impl Settings {
         // Antigravity accounts share `agy`'s live OS keyring via manual switching (never custom
         // config folders). Legacy Gemini / OpenCode / Custom profiles are dropped cleanly.
         self.profiles.retain(|pr| {
-            matches!(pr.agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity)
+            matches!(pr.agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity | AgentKind::Devin)
         });
         for pr in &mut self.profiles {
-            if pr.agent == AgentKind::Antigravity {
+            if matches!(pr.agent, AgentKind::Antigravity | AgentKind::Devin) {
                 pr.use_default_auth = true;
                 pr.config_dir = None;
             }
@@ -1551,10 +1564,10 @@ mod tests {
             builtin: false,
         });
         let all = s.presets();
-        assert_eq!(all.len(), 5);
+        assert_eq!(all.len(), 6);
         assert_eq!(all[0].command, "claude --model opus");
         assert!(all[0].builtin);
-        assert_eq!(all[4].id, "aider");
+        assert_eq!(all[5].id, "aider");
         // An edited built-in that is no longer one (Gemini CLI's, saved before Antigravity CLI
         // replaced it): the user's own now, so it can be deleted.
         s.presets.push(Preset {
@@ -1567,7 +1580,7 @@ mod tests {
             builtin: true,
         });
         let all = s.presets();
-        assert_eq!(all.len(), 6);
+        assert_eq!(all.len(), 7);
         assert!(all.iter().any(|p| p.id == "antigravity" && p.command == "agy" && p.builtin));
         assert!(all.iter().any(|p| p.id == "gemini" && !p.builtin));
     }

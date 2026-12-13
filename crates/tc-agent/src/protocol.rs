@@ -55,7 +55,8 @@ pub const ASKING_TOOLS: &[&str] = &["ExitPlanMode", "AskUserQuestion"];
 pub fn classify(agent: AgentKind, event: &str, kind: Option<&str>) -> Option<HookSignal> {
     use HookSignal::*;
     match agent {
-        AgentKind::Claude => match event {
+        AgentKind::Claude | AgentKind::Devin => match event {
+            "PreToolUse" if agent == AgentKind::Devin && kind == Some("ask_user_question") => Some(NeedsInput),
             "SessionStart" => Some(SessionStart),
             // The plan's approval and a question to the user are tools that wait for them
             // (`kind` is the tool's name).
@@ -177,7 +178,7 @@ pub fn extract(
     let kind = text(&payload["notification_type"])
         .or_else(|| {
             // Which tool is about to run (only the ones that ask the user matter).
-            (agent == AgentKind::Claude && event == "PreToolUse")
+            (matches!(agent, AgentKind::Claude | AgentKind::Devin) && event == "PreToolUse")
                 .then(|| text(&payload["tool_name"]))
                 .flatten()
         })
@@ -207,14 +208,14 @@ pub fn extract(
             }
         }
         // The plan to approve (its title), or the question asked.
-        (AgentKind::Claude, "PreToolUse") => match text(&payload["tool_name"]).as_deref() {
+        (AgentKind::Claude | AgentKind::Devin, "PreToolUse") => match text(&payload["tool_name"]).as_deref() {
             Some("ExitPlanMode") => text(&payload["tool_input"]["plan"]).and_then(|plan| {
                 plan.lines()
                     .map(|l| l.trim().trim_start_matches('#').trim())
                     .find(|l| !l.is_empty())
                     .map(|l| format!("Plan: {l}"))
             }),
-            Some("AskUserQuestion") => text(&payload["tool_input"]["questions"][0]["question"])
+            Some("AskUserQuestion" | "ask_user_question") => text(&payload["tool_input"]["questions"][0]["question"])
                 .or_else(|| text(&payload["tool_input"]["question"])),
             _ => None,
         },
@@ -231,7 +232,8 @@ pub fn extract(
         (AgentKind::Antigravity, "PreToolUse") if text(&payload["toolCall"]["name"]).as_deref() == Some("ask_question") => {
             text(&payload["toolCall"]["args"]["questions"][0]["question"])
         }
-        (AgentKind::Antigravity, "Stop") => text(&payload["error"]).or_else(|| text(&payload["message"])),
+        (AgentKind::Antigravity | AgentKind::Devin, "Stop" | "StopFailure") => text(&payload["error"])
+            .or_else(|| text(&payload["message"])).or_else(|| text(&payload["last_assistant_message"])),
         _ => text(&payload["message"]),
     }
     .map(shorten);

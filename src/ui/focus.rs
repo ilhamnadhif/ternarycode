@@ -213,6 +213,12 @@ impl App {
         if run.on_hover_text(kit::tip(t("Start an agent in a new pane"), Action::PickPreset)).clicked() {
             self.actions.push(Action::PickPreset);
         }
+        let profiles = kit::icon_button_ex(ui, icons::USER_CIRCLE, t("Agent profiles"), false, 28.0);
+        #[cfg(debug_assertions)]
+        crate::devtest::record("agent-profiles", profiles.rect);
+        if profiles.clicked() {
+            self.actions.push(Action::OpenProfiles);
+        }
         ui.add_space(8.0);
         self.top_bar_usage_capsule(ui);
         ui.add_space(6.0);
@@ -264,8 +270,7 @@ impl App {
                 let agent = self
                     .panes
                     .get(&tab.focused)
-                    .and_then(|pane| pane.tracker.agent)
-                    .filter(|a| super::agent_logo::has(*a));
+                    .and_then(|pane| pane.tracker.agent.or_else(|| self.team.link(pane.id).map(|l| l.provider)));
                 (i, label, waiting, doing, tab.focused, progress, web, agent)
             })
             .collect();
@@ -1715,6 +1720,7 @@ impl App {
     /// a Grid tile says it in its foot): the agent's logo, what happened, Resume Session, ×.
     pub(super) fn resume_banner(&mut self, ui: &mut Ui, pane_id: PaneId, rect: Rect, tile: bool) {
         let Some((agent, _)) = self.panes.get(&pane_id).and_then(|x| x.resume.clone()) else { return };
+        let primary = Some((t("Resume session"), Some("↵")));
         let out = ui
             .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                 kit::notice(
@@ -1724,7 +1730,7 @@ impl App {
                     Some(icons::CLOCK_COUNTER_CLOCKWISE),
                     &tf("{} ran here before the restart", &[agent.label()]),
                     Some(&tf("Resume continues {}'s last session in this pane", &[agent.label()])),
-                    Some((t("Resume session"), Some("↵"))),
+                    primary,
                     None,
                     true,
                 )
@@ -1733,8 +1739,13 @@ impl App {
         #[cfg(debug_assertions)]
         {
             let at = if tile { "tile-" } else { "" };
-            crate::devtest::record(format!("{at}resume:{pane_id}"), out.rect);
-            crate::devtest::record(format!("{at}dismiss:{pane_id}"), out.rect);
+            let (dismiss, resume, _) = super::grid::notice_buttons(ui, out.rect, primary, None, true);
+            if let Some(r) = resume {
+                crate::devtest::record(format!("{at}resume:{pane_id}"), r);
+            }
+            if let Some(r) = dismiss {
+                crate::devtest::record(format!("{at}dismiss:{pane_id}"), r);
+            }
         }
         let _ = tile;
         if out.primary {

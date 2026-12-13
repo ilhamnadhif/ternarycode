@@ -8,9 +8,9 @@
   `cargo xwin clippy --locked --target x86_64-pc-windows-msvc --workspace --all-targets -- -D warnings`
 - Linux is not cross-checked from macOS (`ring` needs `x86_64-linux-gnu-gcc`); CI builds it.
 - `scripts/e2e.sh [name]` (macOS, debug build) runs scenarios whose name contains `name`, for
-  example `scripts/e2e.sh smoke`. It opens app windows, uses the system clipboard, and the app it
-  starts calls the real `agy usage --json` of the signed-in Antigravity account. The whole suite
-  takes tens of minutes.
+  example `scripts/e2e.sh smoke`. It opens app windows and uses the system clipboard. The standard
+  fixtures use a test keyring and skip live `agy usage` queries. `scripts/e2e.sh team` exercises
+  delegation and manual launches with stand-in CLIs. The whole suite takes tens of minutes.
 
 ## Conventions
 

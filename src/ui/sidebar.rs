@@ -123,6 +123,8 @@ enum Line {
 /// What a session row shows.
 pub(crate) struct SessionRow {
     pub(crate) title: String,
+    worker: Option<(tc_core::PaneId, bool)>,
+    limited: bool,
     agent: Option<tc_core::agent::AgentKind>,
     meta: String,
     status: Option<Status>,
@@ -453,6 +455,8 @@ impl App {
             let is_live_pane = |pane_id: tc_core::PaneId| -> bool {
                 self.panes.get(&pane_id).is_some_and(|x| {
                     x.tracker.agent.is_some()
+                        || self.team.link(pane_id).is_some()
+                        || self.team.children(pane_id).next().is_some()
                         || x.last_agent.is_some()
                         || x.resume.is_some()
                         || shows_status(x.tracker.status)
@@ -471,6 +475,16 @@ impl App {
                     for (p_idx, pane_id) in tab_panes.into_iter().enumerate() {
                         rows.push((k, pane_id, p_idx == 0));
                     }
+                }
+                // Tab order is independent of the delegation tree. A drag or a split
+                // should never strand a worker under a different parent.
+                if rows.iter().any(|&(_, id, _)| self.team.link(id).is_some()) {
+                    let order: std::collections::HashMap<_, _> = rows.iter().enumerate()
+                        .map(|(i, &(_, id, _))| (id, i)).collect();
+                    rows.sort_by_key(|&(_, id, _)| {
+                        let parent = self.team.link(id).and_then(|l| order.get(&l.parent));
+                        (parent.copied().unwrap_or(order[&id]), parent.is_some(), id)
+                    });
                 }
                 rows
             };
@@ -782,8 +796,22 @@ impl App {
                                 }
                                 let Some(s) = self.session_row(*project, *tab, *pane) else { continue };
                                 paint_session_row(ui, rect, &s, resp.hovered(), *is_last, *in_worktree, *outer_continues, dark, sc, &p);
-                                if resp.on_hover_text(&s.title).clicked() {
+                                let resp = resp.on_hover_text(&s.title);
+                                if resp.clicked() {
                                     pick = Some(Action::FocusPane(*pane));
+                                }
+                                if let Some((parent, _)) = s.worker {
+                                    resp.context_menu(|ui| {
+                                        kit::menu_body(ui);
+                                        if kit::menu_item(ui, Some(icons::ARROW_LEFT), t("Go to parent session"), None, false).clicked() {
+                                            pick = Some(Action::FocusPane(parent));
+                                            ui.close();
+                                        }
+                                        if kit::menu_item(ui, Some(icons::X), t("Close child session"), None, false).clicked() {
+                                            self.dialog = Some(Dialog::ConfirmClosePane(*pane, s.title.clone()));
+                                            ui.close();
+                                        }
+                                    });
                                 }
                             }
                         }
@@ -907,16 +935,37 @@ impl App {
         } else {
             pane.map(pane_title).unwrap_or_else(|| self.leaf_label(pane_id))
         };
-        let status = pane.map(|x| x.tracker.status).filter(|s| shows_status(*s));
+        let link = self.team.link(pane_id);
+        let mut status = pane.map(|x| x.tracker.status).filter(|s| shows_status(*s));
+        let state = self.team.state(pane_id);
+        let limited = state == Some("rate_limited");
+        if let Some(state) = state {
+            status = match state {
+                "blocked" | "needs_input" | "rate_limited" => Some(Status::NeedsInput),
+                "failed" => Some(Status::Failed(1)),
+                "done" => Some(Status::Done),
+                "working" | "starting" => Some(Status::Running),
+                _ => status,
+            };
+        }
         let server = pane.and_then(|p| p.live_servers().min_by_key(|s| s.port).map(|s| s.url.as_str()));
+        let n = self.team.children(pane_id).count();
         let meta = match (server, pane) {
+            _ if limited => t("Limit").into(),
+            _ if n > 0 => crate::i18n::count(n, t("1 agent"), t("{} agents")),
+            _ if let Some(l) = link => {
+                let name = l.model.as_deref().unwrap_or(l.provider.label());
+                l.effort.as_deref().map_or_else(|| name.into(), |e| format!("{name} {e}"))
+            }
             (Some(url), _) => super::focus::server_label(url).rsplit_once(':').map_or_else(|| super::focus::server_label(url).to_string(), |(_, port)| format!(":{port}")),
             (None, Some(x)) if x.tracker.agent.is_some() && !matches!(x.tracker.status, Status::Idle | Status::Unknown | Status::Ended) => short_age(x.tracker.since.elapsed().as_secs()),
             _ => String::new(),
         };
         Some(SessionRow {
             title,
-            agent: pane.and_then(|x| x.tracker.agent.or(x.last_agent)),
+            worker: link.map(|l| (l.parent, self.team.children(l.parent).last() == Some(pane_id))),
+            limited,
+            agent: pane.and_then(|x| x.tracker.agent.or(x.last_agent)).or_else(|| link.map(|l| l.provider)),
             meta,
             status,
             on: self.view == View::Focus && self.active == Some(project) && pr.active_tab == k && tab.focused == pane_id && !self.attention_open,
@@ -1801,18 +1850,29 @@ fn paint_session_row(
 ) {
     let painter = ui.painter();
     let rail_x = rect.left() + 8.0 + sc.icon / 2.0;
+    let branch = |x| {
+        if let Some((_, last_worker)) = s.worker {
+            if !is_last {
+                painter.vline(x, (rect.top() - 1.0)..=(rect.bottom() + 1.0), Stroke::new(1.0, p.border_strong));
+            }
+            let child_x = x + 22.0;
+            paint_tree_elbow(painter, rect, child_x, child_x + 7.0, last_worker, if s.limited { p.rate_limited } else { p.accent });
+            child_x
+        } else {
+            paint_tree_elbow(painter, rect, x, x + 7.0, is_last, p.border_strong);
+            x
+        }
+    };
     let (body, av, pad_x, gap, title_sz, glyph_sz) = if in_worktree {
         if outer_continues {
             painter.vline(rail_x, (rect.top() - 1.0)..=(rect.bottom() + 1.0), Stroke::new(1.0, p.border_strong));
         }
         let wt_ic = (sc.icon - 2.0).max(12.0);
         let rail2_x = rail_x + 9.0 + 6.5 + wt_ic / 2.0;
-        let body = Rect::from_min_max(pos2(rail2_x + 8.5, rect.top()), rect.max);
-        paint_tree_elbow(painter, rect, rail2_x, body.left() - 1.5, is_last, p.border_strong);
+        let body = Rect::from_min_max(pos2(branch(rail2_x) + 8.5, rect.top()), rect.max);
         (body, (sc.icon - 2.0).max(13.0), 6.0, 6.0, (sc.small - 0.5).max(11.0), 11.5)
     } else {
-        let body = Rect::from_min_max(pos2(rail_x + 9.0, rect.top()), rect.max);
-        paint_tree_elbow(painter, rect, rail_x, body.left() - 1.5, is_last, p.border_strong);
+        let body = Rect::from_min_max(pos2(branch(rail_x) + 9.0, rect.top()), rect.max);
         (body, sc.icon, 8.0, 7.0, sc.small, 12.0)
     };
     if s.on {
@@ -1843,7 +1903,7 @@ fn paint_session_row(
                 right -= pw + 5.0;
             }
         } else {
-            let g = painter.layout_no_wrap(s.meta.clone(), style::mono(sc.data), p.text_faint);
+            let g = painter.layout_no_wrap(s.meta.clone(), style::mono(sc.data), if s.limited { p.rate_limited } else { p.text_faint });
             if right - g.size().x - 6.0 - x >= 36.0 {
                 right -= g.size().x;
                 painter.galley(pos2(right, cy - g.size().y / 2.0), g, p.text_faint);

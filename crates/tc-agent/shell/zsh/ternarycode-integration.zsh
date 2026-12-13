@@ -104,6 +104,14 @@ _tc_deferred_init() {
         precmd_functions+=(_tc_precmd_ps1)
     fi
     builtin unfunction _tc_deferred_init
+    if [[ -n ${TERNARYCODE_HOOK-} && -n ${TERNARYCODE_SOCK-} ]]; then
+        local tc_cli
+        for tc_cli in claude codex devin; do
+            if (( $+commands[$tc_cli] && ! ${+functions[$tc_cli]} && ! ${+aliases[$tc_cli]} )); then
+                functions[$tc_cli]='command "$TERNARYCODE_HOOK" launch '"$tc_cli"' "$@"'
+            fi
+        done
+    fi
     # `open https://…` typed here opens in TernaryCode's browser (unless the user has an `open`
     # of their own); anything else goes to macOS's `open`.
     if [[ -n ${TERNARYCODE_HOOK-} && $OSTYPE == darwin* && -x /usr/bin/open ]] && (( ! ${+functions[open]} && ! ${+aliases[open]} )); then

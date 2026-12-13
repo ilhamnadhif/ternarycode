@@ -19,6 +19,14 @@ use serde_json::{Value, json};
 use tc_core::agent::AgentKind;
 use tc_core::model::Integration;
 
+pub fn devin_config_dir(home: &Path) -> PathBuf {
+    std::env::var_os(if cfg!(windows) { "APPDATA" } else { "XDG_CONFIG_HOME" })
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(if cfg!(windows) { "AppData/Roaming" } else { ".config" }))
+        .join("devin")
+}
+
 pub const ENV_CLAUDE_SETTINGS: &str = "TC_CLAUDE_SETTINGS";
 /// The file passed with `claude --settings` in Installed mode: allows TernaryCode's browser tools
 /// without duplicating hooks already installed in `~/.claude/settings.json`, and terminates the
@@ -86,7 +94,7 @@ pub fn codex_developer_instructions(config_toml: &str) -> Option<String> {
 
 /// The variables `ternarycode-hook mcp` needs from the pane. Codex passes only those it is told
 /// to; Gemini CLI drops any with TOKEN in its name unless the server's `env` names it.
-const MCP_ENV: [&str; 3] = [crate::ENV_SOCK, crate::ENV_PANE, crate::ENV_TOKEN];
+const MCP_ENV: [&str; 4] = [crate::ENV_SOCK, crate::ENV_PANE, crate::ENV_TOKEN, ENV_BROWSER_AGENTS];
 
 /// How long an agent waits for a browser tool: a page may load slowly, or the user be asked
 /// whether the agent may open a site.
@@ -288,6 +296,31 @@ fn unquote_shell_word(w: &str) -> &str {
         .and_then(|s| s.strip_suffix('"'))
         .or_else(|| w.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
         .unwrap_or(w)
+}
+
+/// Override a model or effort in an edited preset without splitting quoted paths or
+/// duplicating flags that some CLIs reject. Values are validated identifiers, not shell text.
+pub fn set_agent_option(command: &str, flag: &str, value: &str) -> String {
+    let mut rest = command.trim_start();
+    while !rest.is_empty() {
+        let end = first_shell_word_end(rest);
+        let word = &rest[..end];
+        if end == 0 || word == "--" {
+            break;
+        }
+        let option = word.split_once('=').map_or(word, |(key, _)| key);
+        if option == flag || (flag == "--model" && option == "-m") {
+            let start = command.len() - rest.len();
+            rest = &rest[end..];
+            if word == option {
+                rest = rest.trim_start();
+                rest = &rest[first_shell_word_end(rest)..];
+            }
+            return format!("{}{} {}{}", &command[..start], flag, value, rest);
+        }
+        rest = rest[end..].trim_start();
+    }
+    format!("{command} {flag} {value}")
 }
 
 /// Returns whether `command` already contains `flag` as a standalone shell word.
@@ -500,8 +533,7 @@ impl Hooks {
     }
 
     /// `developer_instructions="…"` for `codex -c`: the user's own (`own`, from `config.toml`),
-    /// then which browser is theirs in a TernaryCode pane. `tools` off: the browser tools'
-    /// disabled entry again, a flag that changes nothing.
+    /// then how to use TernaryCode's session tools and, when enabled, its browser.
     /// On Windows, when the user's own text cannot go through PowerShell whole (it has a `"`),
     /// the guide is not passed and theirs stays as their config sets it.
     pub fn codex_guide_override(&self, tools: bool, own: Option<&str>) -> String {
@@ -509,12 +541,13 @@ impl Hooks {
     }
 
     fn codex_guide_for(&self, tools: bool, own: Option<&str>, win: bool) -> String {
+        let guide = if tools { format!("{CODEX_GUIDE}\n\n{}", crate::mcp::TEAM_GUIDE) } else { crate::mcp::TEAM_GUIDE.into() };
         let text = match own {
-            Some(own) => format!("{own}\n\n{CODEX_GUIDE}"),
-            None => CODEX_GUIDE.to_string(),
+            Some(own) => format!("{own}\n\n{guide}"),
+            None => guide,
         };
-        if !tools || (win && Self::toml_literal(&text).is_none()) {
-            return self.codex_mcp_for(tools, win);
+        if win && Self::toml_literal(&text).is_none() {
+            return self.codex_mcp_for(true, win);
         }
         format!("developer_instructions={}", Self::toml_arg(&text, win))
     }
@@ -628,10 +661,11 @@ impl Hooks {
     pub fn pane_env(&self, integrations_dir: &Path, tools: bool, codex_config: Option<&str>) -> io::Result<Vec<(String, String)>> {
         let mut env = self.agent_env(integrations_dir, tools, codex_config)?;
         // OpenCode reads no MCP server's instructions either: its guide is a file it includes.
-        if tools {
+        {
             let guide = integrations_dir.join("opencode-browser.md");
-            if std::fs::read(&guide).ok().as_deref() != Some(CODEX_GUIDE.as_bytes()) {
-                tc_core::persist::write_private(&guide, CODEX_GUIDE.as_bytes())?;
+            let text = if tools { format!("{CODEX_GUIDE}\n\n{}", crate::mcp::TEAM_GUIDE) } else { crate::mcp::TEAM_GUIDE.into() };
+            if std::fs::read(&guide).ok().as_deref() != Some(text.as_bytes()) {
+                tc_core::persist::write_private(&guide, text.as_bytes())?;
             }
             if let Some(config) = self.opencode_config(&guide, std::env::var(ENV_OPENCODE_CONFIG).ok().as_deref()) {
                 env.push((ENV_OPENCODE_CONFIG.into(), config));
@@ -647,7 +681,7 @@ impl Hooks {
         for (path, text) in [
             (&file, self.claude_settings()),
             (&installed_file, self.claude_installed_settings()),
-            (&mcp, self.claude_mcp(tools)),
+            (&mcp, self.claude_mcp(true)),
         ] {
             // Unchanged since the last launch (the usual case): not written again (each write
             // syncs to disk).
@@ -667,7 +701,7 @@ impl Hooks {
             (ENV_CLAUDE_MCP.into(), mcp.to_string_lossy().into_owned()),
             (ENV_CODEX_HOOKS.into(), self.codex_hooks_override()),
             (ENV_CODEX_NOTIFY.into(), self.codex_notify_override()),
-            (ENV_CODEX_MCP.into(), self.codex_mcp_override(tools)),
+            (ENV_CODEX_MCP.into(), self.codex_mcp_override(true)),
             (ENV_CODEX_GUIDE.into(), self.codex_guide_override(tools, codex_config.and_then(codex_developer_instructions).as_deref())),
             (ENV_BROWSER_AGENTS.into(), if tools { "1" } else { "0" }.into()),
         ])
@@ -939,6 +973,9 @@ pub fn launch_command_with(
     codex_own_notify: bool,
 ) -> String {
     let flags = match (agent, integration) {
+        // A shared daemon can retain the first pane's environment for unrelated sessions.
+        (Some(AgentKind::Devin), Integration::PerLaunch | Integration::Installed)
+            if !command.contains("--process-model") && !has_shell_flag(command, "--cloud") => "--process-model in-process".into(),
         (Some(AgentKind::Claude), Integration::PerLaunch) => claude_flags(),
         // Installed: hooks live in ~/.claude/settings.json; browser tools and permissions still
         // go per launch (`--settings` follows variadic `--mcp-config` so trailing prompts are
@@ -1031,6 +1068,42 @@ fn is_ours(command: &str, hooks: &Hooks) -> bool {
 /// Adds TernaryCode's hooks to Claude Code's `settings.json`, keeping everything else (and its
 /// order) as it is.
 pub fn plan_claude(hooks: &Hooks, path: &Path) -> Result<InstallPlan, String> {
+    plan_json_hooks(hooks, path, AgentKind::Claude, CLAUDE_EVENTS)
+}
+
+pub fn plan_devin(hooks: &Hooks, path: &Path) -> Result<InstallPlan, String> {
+    plan_json_hooks(hooks, path, AgentKind::Devin, &[
+        "SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PostToolUse", "Stop", "SessionEnd",
+    ])
+}
+
+/// Devin 3000.3+ reads MCP from a separate file. Never take over a user-defined server.
+pub fn plan_devin_mcp(hooks: &Hooks, path: &Path) -> Result<InstallPlan, String> {
+    let before = read_existing(path)?;
+    let mut root: Value = serde_json::from_str(before.as_deref().unwrap_or("{}")).map_err(|e| e.to_string())?;
+    let servers = root.as_object_mut().ok_or("Invalid Devin MCP configuration")?
+        .entry("mcpServers").or_insert_with(|| json!({})).as_object_mut().ok_or("Invalid mcpServers")?;
+    if let Some(server) = servers.get("ternarycode") {
+        if !server["command"].as_str().is_some_and(|s| is_ours(s, hooks)) || server["args"] != json!(["mcp", "devin"]) {
+            return Err("Devin already has a different server named ternarycode".into());
+        }
+        if server["command"] == hooks.bin.to_string_lossy().as_ref() {
+            return Ok(InstallPlan {
+                agent: AgentKind::Devin, path: path.into(), after: before.clone().unwrap_or_default(),
+                before, before_normalized: None, extra_files: Vec::new(),
+            });
+        }
+    }
+    let server = servers.entry("ternarycode").or_insert_with(|| json!({"args": ["mcp", "devin"]}));
+    server["command"] = json!(hooks.bin);
+    Ok(InstallPlan {
+        agent: AgentKind::Devin, path: path.into(), before,
+        after: serde_json::to_string_pretty(&root).map_err(|e| e.to_string())? + "\n",
+        before_normalized: None, extra_files: Vec::new(),
+    })
+}
+
+fn plan_json_hooks(hooks: &Hooks, path: &Path, agent: AgentKind, events: &[&str]) -> Result<InstallPlan, String> {
     let before = read_existing(path)?;
     let mut root: Value = match before.as_deref().map(str::trim) {
         None | Some("") => json!({}),
@@ -1045,13 +1118,13 @@ pub fn plan_claude(hooks: &Hooks, path: &Path) -> Result<InstallPlan, String> {
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or("\"hooks\" is not an object")?;
-    for event in CLAUDE_EVENTS {
+    for event in events {
         let groups = hooks_obj
             .entry(event.to_string())
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .ok_or_else(|| format!("\"hooks.{event}\" is not a list"))?;
-        let desired = hooks.command(AgentKind::Claude, event);
+        let desired = hooks.command(agent, event);
         let mut present = false;
         for g in groups.iter_mut() {
             if let Some(hs) = g.get_mut("hooks").and_then(Value::as_array_mut) {
@@ -1077,7 +1150,7 @@ pub fn plan_claude(hooks: &Hooks, path: &Path) -> Result<InstallPlan, String> {
         .and_then(|v| serde_json::to_string_pretty(&v).ok())
         .map(|s| s + "\n");
     Ok(InstallPlan {
-        agent: AgentKind::Claude,
+        agent,
         path: path.to_path_buf(),
         before,
         after,
@@ -1636,7 +1709,7 @@ fn remove_ours(record: &InstallRecord, text: &str, hooks: &Hooks) -> Result<(), 
             // The plugin file is TernaryCode's own; changed or not, it goes.
             return std::fs::remove_file(&record.path).map_err(|e| e.to_string());
         }
-        AgentKind::Claude | AgentKind::Gemini => {
+        AgentKind::Claude | AgentKind::Gemini | AgentKind::Devin => {
             let mut root: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
             if !root.is_object() {
                 return Err(format!("{} is not a JSON object; nothing was changed", record.path.display()));
@@ -1813,7 +1886,7 @@ mod tests {
         assert!(on.starts_with("mcp_servers.ternarycode={command="));
         // Approved for the run: Codex asks before each call of a server that is not (and fails
         // it where it may not ask).
-        assert!(on.ends_with(",args=[\"mcp\",\"codex\"],env_vars=[\"TERNARYCODE_SOCK\",\"TERNARYCODE_PANE\",\"TERNARYCODE_TOKEN\"],tool_timeout_sec=900,default_tools_approval_mode=\"approve\"}"));
+        assert!(on.ends_with(",args=[\"mcp\",\"codex\"],env_vars=[\"TERNARYCODE_SOCK\",\"TERNARYCODE_PANE\",\"TERNARYCODE_TOKEN\",\"TC_BROWSER_AGENTS\"],tool_timeout_sec=900,default_tools_approval_mode=\"approve\"}"));
         assert!(hooks().codex_mcp_for(false, false).ends_with(",default_tools_approval_mode=\"approve\",enabled=false}"));
         // Each parses as TOML (`codex -c` takes a value that does not as a plain string).
         let parses = |kv: &str| {
@@ -1875,10 +1948,11 @@ mod tests {
         }
         assert_eq!(read(&h.codex_notify_for(true), "notify"), toml::Value::from(vec![bin, "codex", "notify"]));
         // The guide (it has a `'`), and after the user's own, lines and all.
-        assert_eq!(read(&h.codex_guide_for(true, None, true), "developer_instructions").as_str(), Some(CODEX_GUIDE));
+        let guide = format!("{CODEX_GUIDE}\n\n{}", crate::mcp::TEAM_GUIDE);
+        assert_eq!(read(&h.codex_guide_for(true, None, true), "developer_instructions").as_str(), Some(guide.as_str()));
         let own = "Answer in Indonesian.\nIt's C:\\x, kept.\r\n\tIndented.";
         let both = read(&h.codex_guide_for(true, Some(own), true), "developer_instructions");
-        assert_eq!(both.as_str().unwrap(), format!("{own}\n\n{CODEX_GUIDE}"));
+        assert_eq!(both.as_str().unwrap(), format!("{own}\n\n{guide}"));
         // Theirs with a `"`: not passed (their config keeps it), a flag that changes nothing.
         assert_eq!(h.codex_guide_for(true, Some("Say \"hi\"."), true), h.codex_mcp_for(true, true));
         // A path with a space and no short form: quoted, as before.
@@ -1909,9 +1983,8 @@ mod tests {
         // The user's own, with quotes, a backslash and lines, come first, whole.
         let own = "Answer in \"Indonesian\".\nPaths like C:\\x stay as written.\n\tIndented.";
         let both = read(&hooks().codex_guide_for(true, Some(own), false));
-        assert_eq!(both, format!("{own}\n\n{CODEX_GUIDE}"));
-        // Browser tools off: a flag that changes nothing.
-        assert_eq!(hooks().codex_guide_override(false, Some(own)), hooks().codex_mcp_override(false));
+        assert_eq!(both, format!("{own}\n\n{guide}"));
+        assert_eq!(read(&hooks().codex_guide_for(false, Some(own), false)), format!("{own}\n\n{}", crate::mcp::TEAM_GUIDE));
         // Read from config.toml: top level only, any kind of string.
         assert_eq!(codex_developer_instructions("model = \"o3\"\ndeveloper_instructions = '''\nBe brief.'''\n").as_deref(), Some("Be brief."));
         assert_eq!(codex_developer_instructions("developer_instructions = \"Be \\\"brief\\\".\"\n[profiles.x]\n").as_deref(), Some("Be \"brief\"."));
@@ -1942,6 +2015,35 @@ mod tests {
         // Not a JSON object: theirs stays as it is.
         assert_eq!(hooks().opencode_config(guide, Some("{model: x}")), None);
         assert_eq!(hooks().opencode_config(guide, Some("[1]")), None);
+    }
+
+    #[test]
+    fn devin_mcp_and_hooks_are_independent_and_reversible() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mcp_config.json");
+        let original = r#"{"mcpServers":{"mine":{"command":"my-server"}}}"#;
+        std::fs::write(&file, original).unwrap();
+        let plan = plan_devin_mcp(&hooks(), &file).unwrap();
+        let record = apply(&plan, &dir.path().join("b")).unwrap();
+        assert_eq!(plan_devin_mcp(&hooks(), &file).unwrap().after, plan.after);
+        let config: Value = serde_json::from_str(&plan.after).unwrap();
+        assert_eq!(config["mcpServers"]["mine"]["command"], "my-server");
+        assert_eq!(config["mcpServers"]["ternarycode"]["args"], json!(["mcp", "devin"]));
+        assert_eq!(uninstall(&record, &hooks()), Ok(Uninstalled::Restored));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        std::fs::write(&file, r#"{"mcpServers":{"ternarycode":{"command":"mine"}}}"#).unwrap();
+        assert!(plan_devin_mcp(&hooks(), &file).is_err());
+        let path = dir.path().join("config.json");
+        let plan = plan_devin(&hooks(), &path).unwrap();
+        assert!(plan.after.contains("devin SessionStart") && plan.after.contains("devin PermissionRequest"));
+        assert!(!plan.after.contains("claude") && !plan.after.contains("mcpServers"));
+        let record = apply(&plan, &dir.path().join("b")).unwrap();
+        let mut changed: Value = serde_json::from_str(&plan.after).unwrap();
+        changed["agent"] = json!({"model":"sonnet"});
+        std::fs::write(&path, changed.to_string()).unwrap();
+        assert_eq!(uninstall(&record, &hooks()), Ok(Uninstalled::Removed));
+        let left: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(left, json!({"agent":{"model":"sonnet"}}));
     }
 
     #[test]
@@ -2061,7 +2163,7 @@ mod tests {
         assert!(plan.after.contains("[[hooks.PermissionRequest]]"));
         // The browser tools, with the pane's variables passed through.
         assert!(plan.after.contains("[mcp_servers.ternarycode]\n"));
-        assert!(plan.after.contains("args = [\"mcp\", \"codex\"]\nenv_vars = [\"TERNARYCODE_SOCK\", \"TERNARYCODE_PANE\", \"TERNARYCODE_TOKEN\"]\ntool_timeout_sec = 900\n"));
+        assert!(plan.after.contains("args = [\"mcp\", \"codex\"]\nenv_vars = [\"TERNARYCODE_SOCK\", \"TERNARYCODE_PANE\", \"TERNARYCODE_TOKEN\", \"TC_BROWSER_AGENTS\"]\ntool_timeout_sec = 900\n"));
         let record = apply(&plan, &dir.path().join("b")).unwrap();
         // Installed: planned again, nothing changes.
         assert_eq!(plan_codex(&hooks(), &path).unwrap().after, plan.after);

@@ -1295,12 +1295,6 @@ impl App {
             let rect = Rect::from_min_max(pos2(area.left(), area.bottom() - kit::NOTICE_H), area.max);
             self.resume_banner(ui, id, rect, true);
             note_foot(ui, rect);
-            #[cfg(debug_assertions)]
-            {
-                let (dismiss, resume, _) = notice_buttons(ui, rect, Some((t("Resume session"), Some("↵"))), None, true);
-                resume.into_iter().for_each(|r| crate::devtest::record(format!("tile-resume:{id}"), r));
-                dismiss.into_iter().for_each(|r| crate::devtest::record(format!("tile-dismiss:{id}"), r));
-            }
             return rect.top();
         }
         let (message, label, status) = said.unwrap_or((None, String::new(), Status::Idle));
@@ -1399,7 +1393,7 @@ pub(super) fn word_segments(ui: &Ui, rect: Rect, labels: &[String]) -> Vec<Rect>
 /// Where `kit::notice` puts its buttons in `rect` (dismiss, primary, secondary), for the
 /// development scripts' clicks.
 #[cfg(debug_assertions)]
-fn notice_buttons(ui: &Ui, rect: Rect, primary: Option<(&str, Option<&str>)>, secondary: Option<&str>, dismiss: bool) -> (Option<Rect>, Option<Rect>, Option<Rect>) {
+pub(super) fn notice_buttons(ui: &Ui, rect: Rect, primary: Option<(&str, Option<&str>)>, secondary: Option<&str>, dismiss: bool) -> (Option<Rect>, Option<Rect>, Option<Rect>) {
     let cy = rect.center().y;
     let mut right = rect.right() - 8.0;
     let mut at = |w: f32| {

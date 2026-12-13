@@ -54,6 +54,7 @@ pub mod lsp;
 #[cfg(target_os = "macos")]
 pub mod notify_native;
 pub mod onboarding;
+mod orchestration;
 pub mod pane;
 pub mod paths;
 pub mod platform;

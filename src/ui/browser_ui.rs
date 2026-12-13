@@ -241,9 +241,15 @@ impl App {
         // Interactive Element Picker toggle button (always right beside ⋯).
         let pick_r = Rect::from_min_max(pos2(right - ICON_S, cy - ICON_S / 2.0), pos2(right, cy + ICON_S / 2.0));
         right = pick_r.left() - BAR_GAP;
-        // The browser profile the page's project uses (once the user has more than Default):
-        // its name, or only its mark where room is short.
-        let profile_w = self.web_profiles_shown().then(|| (self.web_profile_chip_width(ui, id, true), self.web_profile_chip_width(ui, id, false)));
+        // Keep the profile picker visible even before the first alternate profile exists.
+        let profile_rect = crate::browser::profiles_supported().then(|| {
+            let full_w = self.web_profile_chip_width(ui, id, true);
+            let full = self.web_profiles_shown() && right - full_w - BAR_GAP - field_left >= MIN_FIELD;
+            let width = if full { full_w } else { self.web_profile_chip_width(ui, id, false) };
+            let r = Rect::from_min_size(pos2(right - width, cy - ICON_S / 2.0), vec2(width, ICON_S));
+            right = r.left() - BAR_GAP;
+            (r, full)
+        });
         let mut chip = |w: f32| {
             (right - w - BAR_GAP - field_left >= MIN_FIELD).then(|| {
                 let r = Rect::from_min_max(pos2(right - w, cy - ICON_S / 2.0), pos2(right, cy + ICON_S / 2.0));
@@ -251,7 +257,6 @@ impl App {
                 r
             })
         };
-        let profile_rect = profile_w.and_then(|(full, mini)| chip(full).map(|r| (r, true)).or_else(|| chip(mini).map(|r| (r, false))));
         let count_w = |n: usize| ui.painter().layout_no_wrap(n.to_string(), style::mono(style::DATA), p.text).size().x;
         // The console's warnings and errors, when there are any (a click opens its drawer).
         let issues = errors + warnings;
@@ -273,7 +278,7 @@ impl App {
         let back = nav(icons::ARROW_LEFT, t("Back"));
         let forward = nav(icons::ARROW_RIGHT, t("Forward"));
         let reload = nav(icons::ARROW_CLOCKWISE, t("Reload"));
-        let field = Rect::from_min_max(pos2(x, cy - 15.0), pos2(right.max(x + 60.0), cy + 15.0));
+        let field = Rect::from_min_max(pos2(x, cy - 15.0), pos2(right.max(x), cy + 15.0));
         let fid = egui::Id::new(("browser-address", id));
         let typing = ui.memory(|m| m.has_focus(fid));
         // How the address is typed: without http://, with https:// (Enter keeps the scheme).
@@ -1458,15 +1463,6 @@ impl App {
         {
             self.actions.push(Action::FocusPane(pane));
             ui.close();
-        }
-        // While Default is the only browser profile: the way to another (its chip after).
-        if crate::browser::profiles_supported() && self.settings.web_profiles.is_empty() {
-            let project = self.browsers.get(&id).map(|b| b.project);
-            kit::menu_sep(ui);
-            if kit::menu_item(ui, Some(icons::USER_SWITCH), t("Use Another Account…"), None, false).clicked() {
-                self.actions.push(Action::NewWebProfile(project));
-                ui.close();
-            }
         }
         kit::menu_sep(ui);
         if kit::menu_item(ui, Some(icons::MAGNIFYING_GLASS), t("Find…"), Some(if mac { "⌘F" } else { "Ctrl+F" }), false).clicked() {

@@ -13,7 +13,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use crate::protocol::{CallMsg, HookMsg};
 
 /// Largest amount read from one connection.
-const MAX_CONNECTION: u64 = 64 * 1024;
+// One batch can carry eight independent 12 KB task prompts plus the JSON envelope.
+pub(crate) const MAX_CONNECTION: u64 = 128 * 1024;
 /// Longest time one connection is read.
 const CONNECTION_TIME: std::time::Duration = std::time::Duration::from_secs(5);
 /// Longest time a tool call waits for the app's answer (a page that loads slowly, or the user
@@ -559,6 +560,8 @@ mod tests {
         let got = crate::mcp::call_app(&pane(&token), "browser_navigate", &serde_json::json!({"url": "localhost:3000"}));
         assert_eq!(got["text"], "browser_navigate localhost:3000");
         let refused = crate::mcp::call_app(&pane("wrong"), "browser_snapshot", &serde_json::json!({}));
+        assert!(refused["error"].is_string());
+        let refused = crate::mcp::call_app(&pane("wrong"), "agent_spawn", &serde_json::json!({}));
         assert!(refused["error"].is_string());
         assert_eq!(*asked.lock(), vec!["browser_navigate".to_string()]);
     }

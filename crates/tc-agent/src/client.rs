@@ -46,6 +46,13 @@ pub fn message(
     let token = env(ENV_TOKEN)?;
     let agent_slug = args.first()?;
     let agent = AgentKind::from_slug(agent_slug)?;
+    // Devin imports Claude hooks by default. Do not mislabel them (or run Claude's
+    // browser policy against a different CLI's tool payload).
+    let agent = if agent == AgentKind::Claude && env("DEVIN_PROJECT_DIR").is_some() {
+        AgentKind::Devin
+    } else {
+        agent
+    };
     let mut event = args.get(1)?.clone();
     let raw = match args.get(2) {
         Some(json) => Some(json.clone().into_bytes()),
@@ -166,6 +173,8 @@ fn antigravity_hook_output(event: &str, in_pane: bool, tools: bool, payload: &Va
 pub fn run(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("mcp") => return crate::mcp::run(&args[1..]),
+        Some("launch") => return crate::manual::run(&args[1..]),
+        Some("tools" | "call") => return crate::mcp::cli(args),
         Some("browse") => return browse(&args[1..]),
         _ => {}
     }
@@ -176,7 +185,19 @@ pub fn run(args: &[String]) -> i32 {
     let stdin = if args.len() < 3 { read_stdin() } else { None };
     let raw = args.get(2).map(|j| j.clone().into_bytes()).or_else(|| stdin.clone());
     if let Some((sock, msg)) = message(args, env, || stdin) {
+        if msg.agent == "devin" && env("TC_MANUAL_DEVIN").as_deref() == Some("off") {
+            return 0;
+        }
         let _ = send(&sock, &msg);
+        // Devin's built-in browser and subagents can coexist with MCP. SessionStart puts
+        // the pane's tool choices in context before the first turn, including on resume.
+        if msg.agent == "devin" && msg.event == "SessionStart" {
+            let browser = env(crate::integrate::ENV_BROWSER_AGENTS).as_deref() != Some("0");
+            println!("{}", serde_json::json!({"hookSpecificOutput": {
+                "hookEventName": "SessionStart", "additionalContext": crate::mcp::instructions(browser)
+            }}));
+            return 0;
+        }
         if is_antigravity {
             let tools = crate::guard::tools_on(AgentKind::Antigravity, env);
             let payload: Value = raw.and_then(|r| serde_json::from_slice(&r).ok()).unwrap_or(Value::Null);
@@ -243,7 +264,7 @@ fn open_default_command(url: &str) -> Option<std::process::Command> {
     };
     // Avoid infinite recursion on Linux where `xdg-open` falls back to `$BROWSER` (which points
     // to TernaryCode's `browse.js` wrapper -> `ternarycode-hook browse` -> `open_default`).
-    cmd.env_remove("BROWSER").env_remove(ENV_SOCK).arg(url);
+    cmd.env_remove("BROWSER").env_remove(ENV_SOCK).env_remove(ENV_PANE).env_remove(ENV_TOKEN).arg(url);
     Some(cmd)
 }
 
@@ -298,6 +319,16 @@ mod tests {
         })
         .unwrap();
         assert_eq!(m.event, "AfterAgent");
+    }
+
+    #[test]
+    fn devin_imported_claude_hook_preserves_real_provider() {
+        let env = |k: &str| if k == "DEVIN_PROJECT_DIR" { Some("/work".into()) } else { env_of(PANE_ENV)(k) };
+        let args = ["claude".into(), "PreToolUse".into(), r#"{"tool_name":"ask_user_question","session_id":"s1"}"#.into()];
+        let (_, m) = message(&args, env, || None).unwrap();
+        assert_eq!(m.agent, "devin");
+        assert_eq!(m.session.as_deref(), Some("s1"));
+        assert_eq!(crate::protocol::classify(AgentKind::Devin, &m.event, m.kind.as_deref()), Some(tc_core::status::HookSignal::NeedsInput));
     }
 
     #[test]

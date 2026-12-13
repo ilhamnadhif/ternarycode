@@ -994,6 +994,7 @@ impl App {
                                     let providers = [
                                         (AgentKind::Claude, "Claude Code"),
                                         (AgentKind::Codex, "Codex"),
+                                        (AgentKind::Devin, "Devin CLI"),
                                         (AgentKind::Antigravity, "Antigravity CLI"),
                                     ];
                                     let names: Vec<&str> = providers.iter().map(|(_, n)| *n).collect();
@@ -1028,6 +1029,8 @@ impl App {
                                 };
                                 let agent_note = if draft.agent == AgentKind::Antigravity {
                                     t("1 active login in OS keyring; extra accounts stay in keyring vault until switched.")
+                                } else if draft.agent == AgentKind::Devin {
+                                    t("Uses the local Devin sign-in. Check session credits and ACUs with /usage in Devin.")
                                 } else if draft.use_default_auth {
                                     t("Uses your default CLI sign-in folder automatically.")
                                 } else {

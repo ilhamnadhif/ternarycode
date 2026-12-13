@@ -533,12 +533,16 @@ pub fn decision(agent: AgentKind, event: &str, payload: &Value, tools: bool, pro
 /// override does not disable it; Antigravity CLI uses the plugin inside a TernaryCode pane unless
 /// `TC_BROWSER_AGENTS=0`.
 pub fn tools_on(agent: AgentKind, env: impl Fn(&str) -> Option<String>) -> bool {
+    // The MCP server can still be present for agent orchestration alone.
+    if env(crate::integrate::ENV_BROWSER_AGENTS).as_deref() == Some("0") {
+        return false;
+    }
     match agent {
         AgentKind::Claude => env(crate::integrate::ENV_CLAUDE_MCP)
             .and_then(|p| std::fs::read_to_string(p).ok())
             .is_some_and(|t| t.contains("\"ternarycode\"")),
         AgentKind::Codex => env(crate::integrate::ENV_CODEX_MCP).is_some_and(|v| v.contains("ternarycode") && !v.contains("enabled=false")),
-        AgentKind::Antigravity => env(crate::ENV_SOCK).is_some() && env(crate::integrate::ENV_BROWSER_AGENTS).as_deref() != Some("0"),
+        AgentKind::Antigravity => env(crate::ENV_SOCK).is_some(),
         _ => false,
     }
 }
@@ -624,6 +628,11 @@ mod tests {
 
     #[test]
     fn finds_other_browser_tools() {
+        assert!(!tools_on(AgentKind::Codex, |k| match k {
+            crate::integrate::ENV_BROWSER_AGENTS => Some("0".into()),
+            crate::integrate::ENV_CODEX_MCP => Some("mcp_servers.ternarycode={}".into()),
+            _ => None,
+        }));
         let mcp = |t: &str| other_browser(&json!({"tool_name": t, "tool_input": {}})).map(|b| b.name);
         assert_eq!(mcp("mcp__claude-in-chrome__navigate"), Some("Chrome"));
         assert_eq!(mcp("mcp__zen__computer"), Some("Zen"));

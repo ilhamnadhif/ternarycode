@@ -566,6 +566,9 @@ impl Tracker {
                 }
                 self.set(Status::Unknown, Source::Process, false, now)
             }
+            // A wrapper or interpreter can be detected after the agent already asked a
+            // question. Process polling is not an answer; the next hook or shell return is.
+            Foreground::Program { agent: None, .. } if self.hooks_active && matches!(self.source, Source::Hook(_)) => false,
             Foreground::Program { agent: None, .. } => {
                 self.set(Status::Running, Source::Process, false, now)
             }
@@ -591,6 +594,24 @@ mod tests {
             signal,
             message: None,
         }
+    }
+
+    #[test]
+    fn late_wrapper_detection_keeps_a_hook_question_open() {
+        let now = Instant::now();
+        let mut t = Tracker::new(now);
+        t.apply(Event::Hook {
+            agent: AgentKind::Devin, signal: HookSignal::NeedsInput, message: Some("Which folder?".into()),
+        }, now);
+        t.apply(prog("python3", None), now);
+        t.set_focused(true, now);
+        assert_eq!(t.status, Status::NeedsInput);
+        assert_eq!(t.message.as_deref(), Some("Which folder?"));
+        assert!(t.wants_attention());
+        t.apply(Event::Foreground(Foreground::Shell), now);
+        assert!(!t.wants_attention());
+        t.apply(prog("python3", None), now);
+        assert_eq!(t.status, Status::Running);
     }
 
     #[test]

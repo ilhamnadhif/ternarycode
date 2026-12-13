@@ -64,6 +64,13 @@ functions -e __tc_fish_marks_prompt
 # `open https://…` (macOS) / `xdg-open https://…` (Linux) opens in TernaryCode's browser
 # (unless the user already defines their own function).
 if status --is-interactive; and set -q TERNARYCODE_HOOK; and test -n "$TERNARYCODE_HOOK"
+    for tc_cli in claude codex devin
+        if set -q TERNARYCODE_SOCK; and command -sq $tc_cli; and not functions -q $tc_cli
+            function $tc_cli --inherit-variable tc_cli
+                command "$TERNARYCODE_HOOK" launch $tc_cli $argv
+            end
+        end
+    end
     if test (uname -s) = Darwin; and test -x /usr/bin/open; and not functions -q open
         function open
             if test (count $argv) -eq 1; and string match -qr '^https?://' -- "$argv[1]"; and set -q TERNARYCODE_SOCK; and test -n "$TERNARYCODE_SOCK"

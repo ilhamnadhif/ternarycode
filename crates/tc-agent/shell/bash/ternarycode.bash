@@ -185,6 +185,14 @@ __tc_unboot() {
 
 # `open https://…` typed here opens in TernaryCode's browser (unless the user has an `open` of
 # their own); anything else goes to macOS's `open`.
+if [[ -n ${TERNARYCODE_HOOK-} && -n ${TERNARYCODE_SOCK-} ]]; then
+    for __tc_cli in claude codex devin; do
+        if [[ $(builtin type -t "$__tc_cli") == file ]]; then
+            builtin eval "$__tc_cli"'() { command "$TERNARYCODE_HOOK" launch '"$__tc_cli"' "$@"; }'
+        fi
+    done
+    unset __tc_cli
+fi
 if [[ -n ${TERNARYCODE_HOOK-} && $OSTYPE == darwin* && -x /usr/bin/open ]] && ! builtin declare -F open >/dev/null &&
     ! builtin alias open >/dev/null 2>&1; then
     open() {

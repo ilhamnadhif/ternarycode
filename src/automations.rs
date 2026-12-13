@@ -889,6 +889,8 @@ impl AutomationDraft {
             self.agent = AgentKind::Antigravity;
         } else if has(&["opencode"]) {
             self.agent = AgentKind::OpenCode;
+        } else if has(&["devin"]) {
+            self.agent = AgentKind::Devin;
         } else if has(&["shell", "bash", "zsh", "script", "powershell"]) {
             self.agent = AgentKind::Custom;
         }
@@ -1051,6 +1053,7 @@ pub fn automation_agent_label(agent: AgentKind) -> &'static str {
         AgentKind::Codex => "Codex",
         AgentKind::Antigravity => "Antigravity CLI",
         AgentKind::OpenCode => "OpenCode",
+        AgentKind::Devin => "Devin CLI",
         AgentKind::Custom => "Shell command",
         AgentKind::Gemini => "Gemini CLI",
     }
@@ -1639,6 +1642,21 @@ fn build_command(
             c.args(["-p", prompt, "--output-format", "text"]);
             c
         }
+        AgentKind::Devin => {
+            let (program, prompt) = agent_program("devin", prompt, path_env);
+            let mut c = crate::platform::command(program);
+            c.args(["--process-model", "in-process"]);
+            match session {
+                SessionArg::Resume(id) => { c.args(["--resume", id]); }
+                SessionArg::Latest | SessionArg::New(_) => { c.arg("--continue"); }
+                SessionArg::Fresh => {}
+            }
+            if auto_approve {
+                c.arg("--permission-mode=dangerous");
+            }
+            c.args(["--print", &prompt]);
+            c
+        }
         AgentKind::OpenCode => {
             let (program, prompt) = agent_program("opencode", prompt, path_env);
             let prompt = prompt.as_str();
@@ -1851,6 +1869,17 @@ pub(crate) fn build_live_base_command(
                 SessionArg::Latest | SessionArg::New(_) => parts.push("--last".into()),
             }
             parts.push(prompt_expr.to_string());
+        }
+        AgentKind::Devin => {
+            match session {
+                SessionArg::Fresh => {}
+                SessionArg::Resume(id) => parts.push(format!("--resume {id}")),
+                SessionArg::Latest | SessionArg::New(_) => parts.push("--continue".into()),
+            }
+            if auto_approve && !base.contains("--permission-mode") {
+                parts.push("--permission-mode=dangerous".into());
+            }
+            parts.push(format!("-- {prompt_expr}"));
         }
         AgentKind::OpenCode => {
             match session {
@@ -2764,7 +2793,7 @@ impl App {
         let mut auto_failover = false;
         if profiles::supports_profile(auto.agent) {
             if let Some(pid) = &auto.profile_id {
-                if let Some(p) = all_profiles.iter().find(|p| p.id == *pid && p.enabled) {
+                if let Some(p) = all_profiles.iter().find(|p| p.id == *pid && p.enabled && p.agent == auto.agent) {
                     candidates.push(Some(p.clone()));
                 }
             } else {
@@ -2775,6 +2804,11 @@ impl App {
                     .cloned()
                     .collect();
                 healthy.sort_by_key(|p| p.fallback_order);
+                // Older customized account lists may have no entry for a newly added CLI.
+                // Try that CLI's local sign-in before considering a different provider.
+                if !all_profiles.iter().any(|p| p.agent == auto.agent) {
+                    candidates.push(None);
+                }
                 let mut cross: Vec<AgentProfile> = if self.settings.failover.cross_provider {
                     all_profiles
                         .iter()
@@ -4505,6 +4539,9 @@ mod tests {
         let args_of = |c: &Command| -> Vec<String> {
             c.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
         };
+
+        let devin = build_command(AgentKind::Devin, "check repo", SessionArg::Resume("s1"), false, None, None, None);
+        assert_eq!(args_of(&devin), ["--process-model", "in-process", "--resume", "s1", "--print", "check repo"]);
 
         // Antigravity with auto_approve passes --dangerously-skip-permissions and never passes --mode auto.
         let agy_on = build_command(AgentKind::Antigravity, "check repo", SessionArg::Fresh, true, None, None, None);

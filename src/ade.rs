@@ -142,6 +142,7 @@ impl ProfileDraft {
             AgentKind::Codex => "chatgpt",
             AgentKind::Gemini => "gemini",
             AgentKind::OpenCode => "opencode",
+            AgentKind::Devin => "devin",
             AgentKind::Antigravity => "agy",
             AgentKind::Custom => "agent",
         };
@@ -290,7 +291,7 @@ impl App {
             .settings
             .profiles
             .iter()
-            .filter(|p| matches!(p.agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity))
+            .filter(|p| profiles::supports_profile(p.agent))
             .cloned()
             .collect();
         if list.is_empty() {
@@ -304,7 +305,7 @@ impl App {
     pub fn ensure_mutable_profiles(&mut self) {
         self.settings
             .profiles
-            .retain(|p| matches!(p.agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity));
+            .retain(|p| profiles::supports_profile(p.agent));
         if self.settings.profiles.is_empty() {
             self.settings.profiles = profiles::default_profiles();
         }
@@ -586,7 +587,7 @@ impl App {
             if !in_any_agent {
                 continue;
             }
-            let supports_prof = pane.tracker.agent.is_some_and(profiles::supports_profile);
+            let supports_prof = pane.tracker.agent.is_some_and(profiles::supports_profile) || self.team.link(pane.id).is_some();
             let elapsed = now.duration_since(pane.last_limit_check);
             if elapsed < Duration::from_millis(1200) {
                 if pane.last_output > pane.last_limit_check {
@@ -793,6 +794,14 @@ impl App {
                         .entry(key)
                         .or_insert_with(|| {
                             let mut rep = tc_agent::sessions::profile_usage(agent, &root);
+                            if agent == AgentKind::Devin && !cfg!(test)
+                                && !(cfg!(debug_assertions) && std::env::var_os("TERNARYCODE_AGENT_HOME").is_some())
+                            {
+                                rep.signed_in = match tc_agent::sessions::devin_executable(&home) {
+                                    Some(bin) => tc_agent::sessions::devin_signed_in(&bin, &home),
+                                    None => Some(false),
+                                };
+                            }
                             if agent == AgentKind::Antigravity && rep.signed_in != Some(false) {
                                 // After a manual keyring switch, only accept cli.log email written
                                 // AFTER the switch so the outgoing account's log never bleeds in.
@@ -927,7 +936,7 @@ impl App {
                 Some(h) => tc_agent::sessions::Roots::under(Path::new(h)),
                 None => tc_agent::sessions::Roots::from_env(&home),
             };
-            for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Antigravity, AgentKind::Gemini] {
+            for agent in AgentKind::ALL.into_iter().filter(|&a| tc_agent::sessions::listable(a)) {
                 let default_prof = if profiles::supports_profile(agent) {
                     profiles
                         .iter()
@@ -962,6 +971,7 @@ impl App {
                 }
                 let dir = profiles::resolved_config_dir(prof, &home, &data);
                 let roots = tc_agent::sessions::Roots {
+                    devin: None,
                     claude: dir.clone(),
                     codex: dir.clone(),
                     gemini: dir.clone(),
@@ -1037,7 +1047,7 @@ impl App {
 
     /// Collects secret values from configured profiles for redaction before writing handoff files
     /// or streaming pane tails to Mobile Companions.
-    fn known_profile_secrets(&self) -> Vec<String> {
+    pub(crate) fn known_profile_secrets(&self) -> Vec<String> {
         let mut secrets = Vec::new();
         for p in self.effective_profiles() {
             if let Some(k) = p.api_key.filter(|k| k.len() >= 8) {
@@ -1057,6 +1067,7 @@ impl App {
 
     /// Handles a newly detected rate-limit pause on `pane_id`.
     pub fn handle_rate_limit(&mut self, ctx: &egui::Context, pane_id: PaneId, hit: RateLimitHit) {
+        self.team.limit(pane_id, hit.retry_after);
         let now = Instant::now();
         let profiles = self.effective_profiles();
         let Some((project_id, agent, from_profile, session_id)) = self.panes.get(&pane_id).and_then(|p| {
@@ -1144,11 +1155,16 @@ impl App {
         // Only show a floating toast when the pane is not already in front of the user (avoid
         // stacking a pushy toast over the inline banner they already see).
         if self.command_pane() != Some(pane_id) {
-            self.toast_with(
-                ToastKind::Warn,
-                tf("{} hit its usage limit. Choose another account to resume.", &[&from_profile]),
-                Some((t("Accounts").into(), Action::OpenProfiles)),
-            );
+            if self.team.link(pane_id).is_some() && let Some(pane) = self.panes.get(&pane_id) {
+                let text = tf("{} hit its usage limit ({} / {}).", &[&pane.name(), agent.label(), &from_profile]);
+                self.toast_with(ToastKind::Warn, text, Some((t("Show").into(), Action::FocusPane(pane_id))));
+            } else {
+                self.toast_with(
+                    ToastKind::Warn,
+                    tf("{} hit its usage limit. Choose another account to resume.", &[&from_profile]),
+                    Some((t("Accounts").into(), Action::OpenProfiles)),
+                );
+            }
         }
         self.push_companion_now();
     }
@@ -1230,7 +1246,10 @@ impl App {
             );
         }
 
-        let preset = self.preset_for_agent(target.agent);
+        let mut preset = self.preset_for_agent(target.agent);
+        if let Some(link) = self.team.link(pane_id).filter(|l| l.provider == target.agent) {
+            preset.command = crate::orchestration::worker_program(link, &preset.command);
+        }
 
         let native_resume = session_id
             .as_deref()
@@ -1257,6 +1276,7 @@ impl App {
                 match target.agent {
                     AgentKind::Claude | AgentKind::Codex | AgentKind::Gemini => format!("{} {q}", preset.command.trim()),
                     AgentKind::Antigravity => format!("{} -i {q}", preset.command.trim()),
+                    AgentKind::Devin => format!("{} -- {q}", preset.command.trim()),
                     _ => preset.command.clone(),
                 }
             } else {
@@ -1296,7 +1316,9 @@ impl App {
             }
             pane.type_command(typed);
         }
-        if let Some(proj) = self.project_mut(project_id) {
+        if self.team.link(pane_id).is_some() {
+            self.team.switching(pane_id, &target.id, target.agent);
+        } else if let Some(proj) = self.project_mut(project_id) {
             proj.active_profile = Some(target.id.clone());
         }
 
@@ -1757,6 +1779,9 @@ impl App {
     /// Antigravity account immediately so switching accounts updates quota without waiting on any
     /// older scan or Claude/Codex file walks.
     pub fn refresh_agy_usage_now(&mut self, ctx: &egui::Context) {
+        if cfg!(debug_assertions) && std::env::var_os("TERNARYCODE_AGENT_HOME").is_some() {
+            return;
+        }
         let Some(profile_id) = self.active_agy_profile_id() else {
             return;
         };
@@ -2085,7 +2110,7 @@ impl App {
                     .or_else(|| p.preset.as_deref().and_then(AgentKind::from_slug));
                 let supports_profiles = pane_agent.is_some_and(profiles::supports_profile);
                 // The agents the phone wraps: what they ask and what they are doing.
-                let wrapped = pane_agent.filter(|a| matches!(a, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity));
+                let wrapped = pane_agent.filter(|a| profiles::supports_profile(*a));
                 let (output, prompt, activity) = if wrapped.is_some() || p.tracker.status == Status::NeedsInput {
                     let (screen, cols) = p.screen_and_cols();
                     let tail_slice = tail_n_lines(&screen, 45);
@@ -2343,7 +2368,7 @@ impl App {
         let configured = &self.settings.profiles;
         let has_any_supported = configured
             .iter()
-            .any(|p| matches!(p.agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity));
+            .any(|p| profiles::supports_profile(p.agent));
         if !has_any_supported {
             return Some("agy1".to_string());
         }

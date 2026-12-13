@@ -40,6 +40,8 @@ pub struct Session {
 /// Where each agent keeps its files.
 #[derive(Clone, Debug)]
 pub struct Roots {
+    /// Only for live lookups. Never invoke an installed CLI for synthetic/test roots.
+    pub devin: Option<PathBuf>,
     pub claude: PathBuf,
     pub codex: PathBuf,
     pub gemini: PathBuf,
@@ -56,6 +58,7 @@ impl Roots {
         let antigravity = var("AGY_DATA_DIR")
             .unwrap_or_else(|| home.join(".gemini").join("antigravity-cli"));
         Self {
+            devin: devin_executable(home),
             claude: var("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude")),
             codex: var("CODEX_HOME").unwrap_or_else(|| home.join(".codex")),
             gemini,
@@ -66,6 +69,7 @@ impl Roots {
     /// The defaults under `home` only (tests).
     pub fn under(home: &Path) -> Self {
         Self {
+            devin: None,
             claude: home.join(".claude"),
             codex: home.join(".codex"),
             gemini: home.join(".gemini"),
@@ -76,7 +80,7 @@ impl Roots {
 
 /// Whether the agent's sessions can be listed (and resumed by id).
 pub fn listable(agent: AgentKind) -> bool {
-    matches!(agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Gemini | AgentKind::Antigravity)
+    matches!(agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Gemini | AgentKind::Antigravity | AgentKind::Devin)
 }
 
 pub fn valid_session_id(id: &str) -> bool {
@@ -94,7 +98,7 @@ pub fn resume_command(agent: AgentKind, command: &str, id: &str) -> Option<Strin
     }
     let command = command.trim();
     match agent {
-        AgentKind::Claude | AgentKind::Gemini => Some(format!("{command} --resume {id}")),
+        AgentKind::Claude | AgentKind::Gemini | AgentKind::Devin => Some(format!("{command} --resume {id}")),
         AgentKind::Codex => Some(format!("{command} resume {id}")),
         AgentKind::Antigravity => Some(format!("{command} --conversation {id}")),
         AgentKind::OpenCode => Some(format!("{command} --session {id}")),
@@ -108,6 +112,7 @@ pub fn resume_command(agent: AgentKind, command: &str, id: &str) -> Option<Strin
 pub fn skip_permissions_flag(agent: AgentKind) -> Option<&'static str> {
     match agent {
         AgentKind::Claude => Some("--dangerously-skip-permissions"),
+        AgentKind::Devin => Some("--permission-mode=dangerous"),
         AgentKind::Codex => Some("--dangerously-bypass-approvals-and-sandbox"),
         AgentKind::Gemini => Some("--yolo"),
         AgentKind::Antigravity => Some("--dangerously-skip-permissions"),
@@ -118,6 +123,7 @@ pub fn skip_permissions_flag(agent: AgentKind) -> Option<&'static str> {
 /// The agent's sessions in `project`, newest first, at most `limit`.
 pub fn list(agent: AgentKind, project: &Path, roots: &Roots, limit: usize) -> Vec<Session> {
     let mut out = match agent {
+        AgentKind::Devin => roots.devin.as_deref().and_then(|bin| devin_sessions(bin, project)).unwrap_or_default(),
         AgentKind::Claude => claude(project, &roots.claude, limit),
         AgentKind::Codex => codex(project, &roots.codex, limit),
         AgentKind::Gemini => gemini(project, &roots.gemini, limit),
@@ -133,6 +139,79 @@ pub fn list(agent: AgentKind, project: &Path, roots: &Roots, limit: usize) -> Ve
 }
 
 // ----- reading --------------------------------------------------------------------------------
+
+pub fn devin_executable(home: &Path) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .chain([home.join(".local/bin"), PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")])
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(if cfg!(windows) { "devin.exe" } else { "devin" }))
+        .find(|bin| bin.is_file())
+}
+
+// Read-only, bounded CLI queries. Do not open Devin's live database or store its auth output.
+fn devin_query(bin: &Path, cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.current_dir(cwd).args(args).args(["--process-model", "in-process"])
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let pipe = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut data = Vec::new();
+        pipe.take(8 * 1024 * 1024).read_to_end(&mut data).ok()?;
+        Some(data)
+    });
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(None) if start.elapsed() < Duration::from_secs(4) => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    reader.join().ok()?
+}
+
+fn devin_sessions(bin: &Path, project: &Path) -> Option<Vec<Session>> {
+    parse_devin_sessions(&devin_query(bin, project, &["list", "--format", "json"])?, project)
+}
+
+pub fn devin_signed_in(bin: &Path, home: &Path) -> Option<bool> {
+    // Both "Logged in" and "Not logged in" exit successfully. Unknown output is inconclusive.
+    let bytes = devin_query(bin, home, &["auth", "status"])?;
+    let status = std::str::from_utf8(&bytes).ok()?.trim_start();
+    if status.starts_with("Not logged in") {
+        Some(false)
+    } else if status.starts_with("Logged in") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn parse_devin_sessions(data: &[u8], project: &Path) -> Option<Vec<Session>> {
+    let rows: Vec<Value> = serde_json::from_slice(data).ok()?;
+    Some(rows.iter().filter_map(|row| {
+        let id = row["id"].as_str()?;
+        if !valid_session_id(id) || !same_folder(Path::new(row["working_directory"].as_str()?), project) {
+            return None;
+        }
+        let title = row["title"].as_str().unwrap_or("").trim().lines().next().unwrap_or(id);
+        let updated = SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(row["last_activity_at"].as_u64()?))?;
+        Some(Session { id: id.into(), title: title.chars().take(160).collect(), updated, branch: None })
+    }).collect())
+}
 
 /// The complete lines in the first `head` and the last `tail` bytes of a file (a line cut at
 /// either edge is left out). The two overlap when the file is small.
@@ -902,6 +981,7 @@ pub fn title(agent: AgentKind, cwd: &Path, roots: &Roots, id: &str) -> Option<St
         return None;
     }
     let title = match agent {
+        AgentKind::Devin => list(agent, cwd, roots, 100).into_iter().find(|s| s.id == id).map(|s| s.title),
         AgentKind::Claude => {
             let path = crate::transcript::find(agent, roots, cwd, id)?;
             claude_session(&path, SystemTime::UNIX_EPOCH).map(|s| s.title)
@@ -2895,6 +2975,19 @@ mod tests {
     fn claude_folder_names() {
         assert_eq!(claude_dir_name(Path::new("/Users/me/Developments/RUST/ternarycode")), "-Users-me-Developments-RUST-ternarycode");
         assert_eq!(claude_dir_name(Path::new("/a/my_app.v2 x")), "-a-my-app-v2-x");
+    }
+
+    #[test]
+    fn devin_history_is_project_scoped_and_resumes_by_id() {
+        let rows = br#"[
+            {"id":"d_123","working_directory":"/p","title":"First\nSecond","last_activity_at":123},
+            {"id":"other","working_directory":"/p2","title":"Elsewhere","last_activity_at":124},
+            {"id":"bad;id","working_directory":"/p","last_activity_at":125}
+        ]"#;
+        let sessions = parse_devin_sessions(rows, Path::new("/p")).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].title, "First");
+        assert_eq!(resume_command(AgentKind::Devin, "devin", &sessions[0].id).as_deref(), Some("devin --resume d_123"));
     }
 
     #[test]

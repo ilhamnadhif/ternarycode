@@ -1506,7 +1506,14 @@ impl App {
             })
         };
         let res = match (agent, mode) {
-            (AgentKind::Claude | AgentKind::Codex, Integration::PerLaunch) => (true, t("Added to each run")),
+            (AgentKind::Claude | AgentKind::Codex, Integration::PerLaunch) => (true, t("Run agent and integrated shells")),
+            (AgentKind::Devin, Integration::PerLaunch | Integration::Installed) => {
+                let configured = Self::agent_config_path(agent)
+                    .and_then(|p| std::fs::read(p.with_file_name("mcp_config.json")).ok())
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .is_some_and(|v| v["mcpServers"]["ternarycode"]["command"] == self.hook_bin.bin.to_string_lossy().as_ref());
+                if configured { (true, t("Devin MCP registry")) } else { (false, t("Check Devin MCP settings")) }
+            }
             (AgentKind::Claude, Integration::Installed) => (true, t("Added to each run")),
             (AgentKind::Claude, _) => (false, t("Hooks off")),
             // In every pane (`OPENCODE_CONFIG_CONTENT`), whatever its hooks.
@@ -2406,13 +2413,13 @@ impl App {
         let per_launch = matches!(agent, AgentKind::Claude | AgentKind::Codex);
         let installed = self.installed(agent);
         let shown = match self.settings.integration(agent) {
-            Integration::PerLaunch if !per_launch => Integration::Off,
+            Integration::PerLaunch if !per_launch && agent != AgentKind::Devin => Integration::Off,
             Integration::Installed if installed.is_none() => Integration::Off,
             m => m,
         };
         let mut modes = Vec::new();
-        if per_launch {
-            modes.push((Integration::PerLaunch, t("Per launch")));
+        if per_launch || agent == AgentKind::Devin {
+            modes.push((Integration::PerLaunch, if agent == AgentKind::Devin { t("MCP only") } else { t("Per launch") }));
         }
         modes.push((
             Integration::Installed,
@@ -2437,6 +2444,7 @@ impl App {
         }
         if let Some(m) = mode {
             self.settings.integrations.insert(agent.slug().into(), m);
+            self.sync_manual_integrations();
         }
         if let Some(a) = action {
             self.actions.push(a);
@@ -2637,6 +2645,7 @@ fn hooks_note(agent: AgentKind) -> &'static str {
         AgentKind::Claude => t("Per launch adds the hooks and browser tools to each run, without touching your files. Installed writes them into ~/.claude/settings.json, with a backup."),
         AgentKind::Codex => t("Per launch adds the hooks, notify and browser tools to each run. Codex asks you once to trust TernaryCode's hooks (its own security check)."),
         AgentKind::Gemini => t("Install adds hooks to ~/.gemini/settings.json (tool permissions, finished turns). Gemini CLI has no per-launch option."),
+        AgentKind::Devin => t("TernaryCode adds a pane-only server to Devin's mcp_config.json. Install also connects status and session hooks in config.json with a backup."),
         AgentKind::Antigravity => t("Install adds a TernaryCode plugin to ~/.gemini/config/plugins/ternarycode (status hooks and built-in browser tools; inactive outside TernaryCode)."),
         _ => t("Install adds a small plugin file to OpenCode's plugins folder (permission requests, finished turns). OpenCode has no per-launch option."),
     }

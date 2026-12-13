@@ -376,6 +376,7 @@ pub struct App {
     custom_project_order: bool,
     pub active: Option<ProjectId>,
     pub panes: HashMap<PaneId, Pane>,
+    pub(crate) team: crate::orchestration::Team,
     next_id: u64,
     pub view: View,
     pub jumps: Jumps,
@@ -814,6 +815,9 @@ impl App {
         let pane_env = hook_bin.pane_env(&paths::integrations_dir(), settings.browser_agents, codex_config.as_deref());
         let per_launch = pane_env.is_ok();
         let mut base_env = pane_env.unwrap_or_default();
+        base_env.push(("TERNARYCODE_HOOK".into(), hook_bin.bin.to_string_lossy().into_owned()));
+        base_env.push(("TERNARYCODE_TOOLS".into(), "ternarycode tools | ternarycode call <tool> '<json>' | ternarycode hook mcp custom".into()));
+        base_env.extend(tc_agent::manual::modes(&settings));
         // Shell integration (OSC 133): scripts in the data folder, activated through the
         // environment only; the user's dotfiles load as usual.
         if settings.shell_integration {
@@ -840,11 +844,9 @@ impl App {
         #[cfg(unix)]
         if let Some(dir) = hooks.as_ref().and_then(|h| h.path().parent())
             && let Ok(script) = integrate::write_browse_script(dir, &hook_bin)
+            && std::env::var_os("BROWSER").is_none()
         {
-            base_env.push(("TERNARYCODE_HOOK".into(), hook_bin.bin.to_string_lossy().into_owned()));
-            if std::env::var_os("BROWSER").is_none() {
-                base_env.push(("BROWSER".into(), script.to_string_lossy().into_owned()));
-            }
+            base_env.push(("BROWSER".into(), script.to_string_lossy().into_owned()));
         }
         let codex_hooks = !codex_config.as_deref().is_some_and(integrate::codex_has_own_hooks);
         let codex_own_notify = codex_config.as_deref().is_some_and(integrate::codex_has_own_notify);
@@ -869,6 +871,18 @@ impl App {
             }
         }
 
+        // Devin uses a dedicated server registry rather than a per-run MCP flag. Leave
+        // config.json (personal settings and lifecycle hooks) to the explicit Install dialog.
+        if !cfg!(test) && std::env::var_os("TERNARYCODE_DATA_DIR").is_none()
+            && settings.integration(AgentKind::Devin) != Integration::Off
+            && hook_bin.bin.is_file()
+            && let Some(config) = Self::agent_config_path(AgentKind::Devin)
+            && (config.parent().is_some_and(Path::is_dir) || tc_agent::sessions::devin_executable(&paths::home_dir()).is_some())
+            && let Err(err) = Self::sync_devin_mcp(&hook_bin, &config)
+        {
+            eprintln!("Devin MCP: {err}");
+        }
+
         #[cfg(target_os = "macos")]
         let menu = Some((ui::menu::AppMenu::install(), ui::menu::event_channel(ctx)));
 
@@ -890,6 +904,7 @@ impl App {
             custom_project_order: false,
             active: None,
             panes: HashMap::new(),
+            team: Default::default(),
             next_id: 1,
             view: View::Focus,
             jumps: Jumps::default(),
@@ -1123,7 +1138,7 @@ impl App {
 
     /// What a shell starts with; `pane` registers it with the hook server (none for a pane that
     /// is created asleep: it registers when it wakes).
-    fn spawn_ctx<'a>(&'a self, ctx: &'a egui::Context, pane: Option<PaneId>) -> SpawnCtx<'a> {
+    pub(crate) fn spawn_ctx<'a>(&'a self, ctx: &'a egui::Context, pane: Option<PaneId>) -> SpawnCtx<'a> {
         let dark = ctx.global_style().visuals.dark_mode;
         let scheme = self.scheme(dark);
         SpawnCtx {
@@ -1402,10 +1417,16 @@ impl App {
                         let preset = info
                             .preset
                             .as_ref()
-                            .and_then(|pid| presets.iter().find(|p| &p.id == pid))
+                            .and_then(|pid| presets.iter().find(|p| &p.id == pid && p.agent == Some(agent)))
                             .or_else(|| presets.iter().find(|p| p.agent == Some(agent)));
-                        if let Some(command) =
-                            preset.and_then(|p| p.resume.clone().or(Some(p.command.clone())))
+                        if let Some(command) = preset.and_then(|p| {
+                            let exact = info.session_id.as_deref().and_then(|s| tc_agent::sessions::resume_command(agent, &p.command, s));
+                            if exact.is_some() {
+                                pane.agent_session.clone_from(&info.session_id);
+                            }
+                            // Never resume another worker's "most recent" conversation.
+                            exact.or_else(|| info.worker.is_none().then(|| p.resume.clone().unwrap_or_else(|| p.command.clone())))
+                        })
                         {
                             pane.resume = Some((agent, command));
                             pane.last_agent = Some(agent);
@@ -1451,6 +1472,7 @@ impl App {
                 });
             }
             project.active_tab = restored.active.min(project.tabs.len() - 1);
+            self.team.restore(&project, &pane_info);
             // The panel's pages, asleep until shown: those saved in it (in its order), then those
             // taken out of tabs.
             let mut pages: Vec<PaneId> = saved.panes.iter().filter(|p| p.browser.is_some() && !restored.pages.contains(&p.id)).map(|p| p.id).collect();
@@ -1513,6 +1535,8 @@ impl App {
                         .filter_map(|id| self.panes.get(&id))
                         .map(|pane| PaneSave {
                             id: pane.id,
+                            worker: self.team.link(pane.id).cloned(),
+                            session_id: pane.agent_session.clone().filter(|s| tc_agent::sessions::valid_session_id(s)),
                             cwd: Some(pane.cwd.clone()),
                             title: pane.title.clone(),
                             agent: pane.last_agent,
@@ -2171,6 +2195,7 @@ impl App {
                         self.finalize_agy_profile_login(ctx, &profile_id, true);
                     }
                 }
+                UiMsg::Call(call, reply) if call.call.starts_with("agent_") => self.team_call(ctx, call, reply),
                 UiMsg::Call(call, reply) => self.browser_call(call, reply),
                 UiMsg::Hook(msg) => {
                     let mut log_info: Option<(ProjectId, Option<String>, crate::profiles::LogLevel, String)> = None;
@@ -2186,8 +2211,7 @@ impl App {
                     let session_end = matches!(msg.event.as_str(), "SessionEnd" | "session.end");
                     let session_start = matches!(msg.event.as_str(), "SessionStart" | "start");
                     let tool_progress = matches!(msg.event.as_str(), "PreToolUse" | "PostToolUse" | "PostInvocation");
-                    let stop_has_limit_err = turn_done
-                        && msg.message.as_deref().and_then(crate::profiles::detect_rate_limit).is_some();
+                    let stop_limit = msg.message.as_deref().filter(|_| turn_done).and_then(crate::profiles::detect_rate_limit);
                     let mut live_done_session: Option<String> = None;
                     let mut want_turn_before: Option<(PaneId, ProjectId)> = None;
                     let mut want_turn_checkpoint: Option<(PaneId, ProjectId, AgentKind, String, Option<String>)> = None;
@@ -2206,7 +2230,7 @@ impl App {
                         // A live tool invocation or fresh session start proves the current account
                         // is not stuck on a stale cooldown (even if an older resumed transcript
                         // still shows a previous account's error line in scrollback).
-                        if tool_progress || session_start || (turn_done && !stop_has_limit_err && pane.rate_limit.is_none()) {
+                        if tool_progress || session_start || (turn_done && stop_limit.is_none() && pane.rate_limit.is_none()) {
                             clear_prof_for_pane = Some(msg.pane);
                         }
                         if turn_done {
@@ -2294,7 +2318,18 @@ impl App {
                         self.invalidate_project_session_cache(proj);
                         self.request_project_sessions_refresh(proj, Duration::from_secs(2));
                     }
+                    if turn_start {
+                        self.team.started(msg.pane);
+                    }
                     if turn_done || session_end {
+                        if let Some(hit) = stop_limit {
+                            // A Stop hook may be the only visible limit signal in a background PTY.
+                            if self.panes.get(&msg.pane).is_some_and(|p| p.rate_limit.is_none() && p.limit_ignore_until.is_none_or(|t| now >= t)) {
+                                self.handle_rate_limit(ctx, msg.pane, hit);
+                            }
+                        } else if turn_done {
+                            self.team.turn_ended(msg.pane, msg.event == "StopFailure");
+                        }
                         self.on_live_automation_turn_done(msg.pane, msg.message.clone(), live_done_session);
                     }
                     if let Some((proj, prof, lvl, text)) = log_info {
@@ -3325,6 +3360,7 @@ impl App {
     }
 
     pub(crate) fn drop_pane(&mut self, id: PaneId) {
+        self.team.remove(id);
         let finish_agy_login = self
             .agy_login_pending
             .as_mut()
@@ -3696,7 +3732,7 @@ impl App {
     /// A built-in agent's program missing from the PATH a new pane gets, and whether npm (that
     /// installs it) is missing too. None when it is there, when that PATH isn't known yet, or
     /// for a program TernaryCode knows no install for (an alias or a script is fine there).
-    fn missing_agent(&self, preset: &Preset) -> Option<(String, bool)> {
+    pub(crate) fn missing_agent(&self, preset: &Preset) -> Option<(String, bool)> {
         let install = preset.agent.and_then(tc_core::agent::install_command)?;
         let program = tc_core::agent::command_program(&preset.command)?;
         #[cfg(windows)]
@@ -3793,6 +3829,14 @@ impl App {
         } else {
             None
         };
+        let command = self.team.link(pane)
+            .filter(|link| link.provider == agent)
+            .and_then(|link| {
+                let id = self.panes.get(&pane)?.agent_session.as_deref()?;
+                let program = crate::orchestration::worker_program(link, &preset.command);
+                tc_agent::sessions::resume_command(agent, &program, id)
+            })
+            .unwrap_or(command);
         let typed = self.launch_command_for_profile(&preset, &command, profile.as_ref());
         if let Some(p) = self.panes.get_mut(&pane) {
             p.resume = None;
@@ -4052,10 +4096,48 @@ impl App {
         paths::integrations_dir().join(format!("{}-install.json", agent.slug()))
     }
 
+    fn sync_devin_mcp(hooks: &integrate::Hooks, config: &Path) -> Result<(), String> {
+        let path = config.with_file_name("mcp_config.json");
+        if path.is_symlink() {
+            return Err("Leaving symlinked mcp_config.json unchanged".into());
+        }
+        let plan = integrate::plan_devin_mcp(hooks, &path)?;
+        if plan.before.as_deref() != Some(&plan.after) {
+            let record = integrate::apply(&plan, &paths::integrations_dir().join("backup")).map_err(|e| e.to_string())?;
+            tc_core::persist::save_json(&paths::integrations_dir().join("devin-mcp.json"), &record).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sync_manual_integrations(&mut self) {
+        self.base_env.retain(|(k, _)| !k.starts_with("TC_MANUAL_"));
+        self.base_env.extend(tc_agent::manual::modes(&self.settings));
+        if cfg!(test) || std::env::var_os("TERNARYCODE_DATA_DIR").is_some() {
+            return;
+        }
+        if self.settings.integration(AgentKind::Devin) == Integration::Off {
+            let path = paths::integrations_dir().join("devin-mcp.json");
+            if let Ok(bytes) = std::fs::read(&path)
+                && let Ok(record) = serde_json::from_slice::<InstallRecord>(&bytes)
+            {
+                match integrate::uninstall(&record, &self.hook_bin) {
+                    Ok(_) => { let _ = std::fs::remove_file(path); }
+                    Err(e) => self.toast(e),
+                }
+            }
+        } else if let Some(config) = Self::agent_config_path(AgentKind::Devin)
+            && (config.parent().is_some_and(Path::is_dir) || tc_agent::sessions::devin_executable(&paths::home_dir()).is_some())
+            && let Err(e) = Self::sync_devin_mcp(&self.hook_bin, &config)
+        {
+            self.toast_err(e);
+        }
+    }
+
     pub(crate) fn agent_config_path(agent: AgentKind) -> Option<PathBuf> {
         let home = paths::home_dir();
         match agent {
             AgentKind::Claude => Some(home.join(".claude/settings.json")),
+            AgentKind::Devin => Some(integrate::devin_config_dir(&home).join("config.json")),
             AgentKind::Codex => Some(home.join(".codex/config.toml")),
             AgentKind::Gemini => Some(home.join(".gemini/settings.json")),
             AgentKind::Antigravity => Some(home.join(".gemini/config/plugins/ternarycode/hooks.json")),
@@ -4800,6 +4882,7 @@ impl App {
                 };
                 let plan = match agent {
                     AgentKind::Claude => integrate::plan_claude(&self.hook_bin, &path),
+                    AgentKind::Devin => integrate::plan_devin(&self.hook_bin, &path),
                     AgentKind::Codex => integrate::plan_codex(&self.hook_bin, &path),
                     AgentKind::Gemini => integrate::plan_gemini(&self.hook_bin, &path),
                     AgentKind::Antigravity => integrate::plan_antigravity(&self.hook_bin, &path),
@@ -4818,6 +4901,12 @@ impl App {
             }
             Action::ConfirmInstall => {
                 if let Some(Dialog::Install(plan, _)) = self.dialog.take() {
+                    if plan.agent == AgentKind::Devin
+                        && let Err(e) = Self::sync_devin_mcp(&self.hook_bin, &plan.path)
+                    {
+                        self.dialog = Some(Dialog::Message(t("Cannot install browser tools").into(), e));
+                        return;
+                    }
                     match integrate::apply(&plan, &paths::integrations_dir().join("backup")) {
                         Ok(record) => {
                             let saved = tc_core::persist::save_json(
@@ -4831,6 +4920,7 @@ impl App {
                             self.settings
                                 .integrations
                                 .insert(plan.agent.slug().into(), Integration::Installed);
+                            self.sync_manual_integrations();
                             self.settings_changed();
                             self.toast_ok(match saved {
                                 Ok(()) if running > 0 => format!(
@@ -4899,6 +4989,7 @@ impl App {
                     Integration::Off
                 };
                 self.settings.integrations.insert(agent.slug().into(), after);
+                self.sync_manual_integrations();
                 self.settings_changed();
             }
             Action::OpenFile(path, line) => {
@@ -6114,6 +6205,7 @@ impl App {
         self.services_follow();
         self.update_attention();
         self.ade_tick(ctx);
+        self.team.tick(ctx, &self.panes);
         self.answer_jobs_tick(ctx);
         self.automations_tick(ctx);
         self.take_run_snapshots();
@@ -6841,4 +6933,3 @@ mod shortcut_tests {
         }
     }
 }
-

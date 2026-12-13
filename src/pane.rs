@@ -948,7 +948,7 @@ impl Pane {
         matches!(
             &self.tracker.fg,
             Foreground::Program {
-                agent: Some(AgentKind::Claude | AgentKind::Codex | AgentKind::Gemini | AgentKind::OpenCode | AgentKind::Antigravity),
+                agent: Some(AgentKind::Claude | AgentKind::Codex | AgentKind::Gemini | AgentKind::OpenCode | AgentKind::Antigravity | AgentKind::Devin),
                 ..
             }
         )
@@ -1869,10 +1869,19 @@ pub(crate) fn resume_session_from_argv(argv: &[String]) -> Option<ResumeArgv> {
         None
     };
     let mut saw_continue = false;
+    let codex = recognize(argv, None) == Some(AgentKind::Codex);
     let args = argv.get(1..)?;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if codex && matches!(arg, "-c" | "--config") {
+            // A Codex MCP or model override is not Claude's "continue".
+            i += 2;
+            continue;
+        }
         if let Some(val) = arg
             .strip_prefix("--conversation=")
             .or_else(|| arg.strip_prefix("--resume="))
@@ -1901,11 +1910,12 @@ pub(crate) fn resume_session_from_argv(argv: &[String]) -> Option<ResumeArgv> {
 /// Returns `true` when an agent CLI invocation is resuming a previous conversation (e.g.
 /// `agy --conversation <id>`, `claude --resume <id>`, `claude -c`, `codex resume <id>`).
 pub(crate) fn is_resume_argv(argv: &[String]) -> bool {
-    argv.iter().skip(1).any(|arg| {
+    let codex = recognize(argv, None) == Some(AgentKind::Codex);
+    argv.iter().skip(1).take_while(|s| *s != "--").any(|arg| {
         matches!(
             arg.as_str(),
-            "--conversation" | "--resume" | "-r" | "--continue" | "-c" | "resume"
-        ) || arg.starts_with("--conversation=")
+            "--conversation" | "--resume" | "-r" | "--continue" | "resume"
+        ) || (!codex && arg == "-c") || arg.starts_with("--conversation=")
             || arg.starts_with("--resume=")
             || arg.starts_with("-r=")
     })
@@ -2056,6 +2066,10 @@ mod place_tests {
 
     #[test]
     fn resume_argv_detects_agent_session_resumes() {
+        let codex = ["codex".into(), "-c".into(), "mcp_servers.ternarycode={}".into(), "start fresh".into()];
+        assert!(!is_resume_argv(&codex));
+        assert_eq!(resume_session_from_argv(&codex), None);
+        assert_eq!(resume_session_from_argv(&["devin".into(), "--".into(), "resume".into(), "work".into()]), None);
         assert!(is_resume_argv(&["agy".into(), "--conversation".into(), "abc-123".into()]));
         assert!(is_resume_argv(&["agy".into(), "--conversation=abc-123".into()]));
         assert!(is_resume_argv(&["claude".into(), "--resume".into(), "sess-1".into()]));

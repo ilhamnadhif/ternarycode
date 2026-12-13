@@ -469,6 +469,7 @@ function ic(name, cls) {
 }
 function normalizeAgent(raw) {
   const v = String(raw || "").toLowerCase();
+  if (v.includes("devin")) return "devin";
   if (v.includes("claude")) return "claude";
   if (v.includes("codex") || v.includes("chatgpt") || v.includes("openai")) return "codex";
   if (v.includes("opencode")) return "opencode";
@@ -485,6 +486,7 @@ function agentTile(agent, size) {
   let inner = ic("term", "s12");
   if (k === "claude") inner = AG_CLAUDE_SVG;
   else if (k === "codex") inner = AG_CODEX_SVG;
+  else if (k === "devin") inner = `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="11.5" fill="#3890ff"/><path d="M8.5 9v6m7-6v6" stroke="white" stroke-width="3" stroke-linecap="round"/></svg>`;
   else if (k === "opencode") inner = AG_OPENCODE_SVG;
   else if (k === "antigravity") inner = `<img src="${AG_ANTIGRAVITY_URI}" alt="">`;
   else if (k === "gemini") inner = `<span class="c-accent">${ic("sparkle", "s12")}</span>`;
@@ -1685,6 +1687,7 @@ function renderAccountsScreen() {
 const AGENT_OPTS = [
   { slug: "claude", label: "Claude Code", prof: true },
   { slug: "codex", label: "Codex", prof: true },
+  { slug: "devin", label: "Devin CLI", prof: true },
   { slug: "antigravity", label: "Antigravity", prof: true },
   { slug: "opencode", label: "OpenCode", prof: false },
   { slug: "gemini", label: "Gemini CLI", prof: false },

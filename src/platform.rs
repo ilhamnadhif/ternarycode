@@ -11,6 +11,8 @@ const INHERITED_MARKERS: &[&str] = &[
     "CLAUDE_CODE_SSE_PORT",
     "CODEX_SANDBOX",
     "CODEX_SANDBOX_NETWORK_DISABLED",
+    "DEVIN_PROJECT_DIR",
+    "TC_WORKER_TASK",
     "TERNARYCODE_SOCK",
     "TERNARYCODE_PANE",
     "TERNARYCODE_TOKEN",
@@ -1173,4 +1175,3 @@ mod tests {
         );
     }
 }
-

@@ -1869,6 +1869,7 @@ impl App {
                                         (AgentKind::Codex, "Codex", "auto-agent:codex"),
                                         (AgentKind::Antigravity, "Antigravity", "auto-agent:antigravity"),
                                         (AgentKind::OpenCode, "OpenCode", "auto-agent:opencode"),
+                                        (AgentKind::Devin, "Devin", "auto-agent:devin"),
                                         (AgentKind::Custom, "Shell", "auto-agent:shell"),
                                     ];
                                     let agent_segs: Vec<kit::Seg> = agents

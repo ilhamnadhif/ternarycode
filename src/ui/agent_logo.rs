@@ -15,9 +15,9 @@ const ANTIGRAVITY: &[u8] = include_bytes!("../../assets/agents/antigravity.png")
 /// Claude's orange (Simple Icons' brand colour).
 const CLAUDE_COLOR: Color32 = Color32::from_rgb(0xD9, 0x77, 0x57);
 
-/// Whether the agent has a logo (else its tile shows letters).
+/// Whether the agent has a branded logo. Custom CLIs use the same neutral mark as shells.
 pub fn has(agent: AgentKind) -> bool {
-    matches!(agent, AgentKind::Claude | AgentKind::Codex | AgentKind::OpenCode | AgentKind::Gemini | AgentKind::Antigravity)
+    agent != AgentKind::Custom
 }
 
 /// Paints the agent's logo filling the square `r`, `ink` for the marks in the text colour;
@@ -27,13 +27,27 @@ pub fn paint(painter: &egui::Painter, r: Rect, agent: AgentKind, ink: Color32, d
     let (name, png, tint) = match agent {
         AgentKind::Claude => ("claude", CLAUDE, CLAUDE_COLOR),
         AgentKind::Codex => ("openai", OPENAI, ink),
+        AgentKind::Devin => {
+            let s = r.width().min(r.height());
+            let blue = fade(Color32::from_rgb(56, 144, 255));
+            painter.circle_filled(r.center(), s * 0.49, blue);
+            for x in [-0.15, 0.15] {
+                let eye = r.center() + vec2(x * s, -0.02 * s);
+                painter.rect_filled(Rect::from_center_size(eye, vec2(s * 0.13, s * 0.34)), s * 0.065, fade(Color32::WHITE));
+            }
+            return true;
+        }
         // Antigravity CLI (`agy`) replaced Gemini CLI: render Antigravity's logo in its own colours.
         AgentKind::Antigravity | AgentKind::Gemini => ("antigravity", ANTIGRAVITY, Color32::WHITE),
         AgentKind::OpenCode => {
             opencode(painter, r, fade(ink));
             return true;
         }
-        _ => return false,
+        AgentKind::Custom => {
+            painter.text(r.center(), egui::Align2::CENTER_CENTER, super::icons::TERMINAL_WINDOW,
+                super::style::icon_font(r.height()), fade(ink));
+            return true;
+        }
     };
     let Some(tex) = texture(painter.ctx(), name, png) else { return false };
     painter.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), fade(tint));
@@ -81,6 +95,6 @@ mod tests {
             let alpha: Vec<u8> = img.pixels.chunks(4).map(|p| p[3]).collect();
             assert!(alpha.contains(&255) && alpha.contains(&0));
         }
-        assert!(has(AgentKind::OpenCode) && has(AgentKind::Antigravity) && !has(AgentKind::Custom));
+        assert!(has(AgentKind::OpenCode) && has(AgentKind::Antigravity) && has(AgentKind::Devin) && !has(AgentKind::Custom));
     }
 }

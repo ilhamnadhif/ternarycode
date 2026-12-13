@@ -13,17 +13,19 @@ pub enum AgentKind {
     OpenCode,
     Gemini,
     Antigravity,
+    Devin,
     /// A program the user marked as an agent in a custom preset.
     Custom,
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 6] = [
+    pub const ALL: [AgentKind; 7] = [
         AgentKind::Claude,
         AgentKind::Codex,
         AgentKind::OpenCode,
         AgentKind::Gemini,
         AgentKind::Antigravity,
+        AgentKind::Devin,
         AgentKind::Custom,
     ];
 
@@ -35,6 +37,7 @@ impl AgentKind {
             AgentKind::OpenCode => "OC",
             AgentKind::Gemini => "Gm",
             AgentKind::Antigravity => "AG",
+            AgentKind::Devin => "Dv",
             AgentKind::Custom => "AI",
         }
     }
@@ -46,6 +49,7 @@ impl AgentKind {
             AgentKind::OpenCode => "OpenCode",
             AgentKind::Gemini => "Gemini CLI",
             AgentKind::Antigravity => "Antigravity CLI",
+            AgentKind::Devin => "Devin CLI",
             AgentKind::Custom => "Agent",
         }
     }
@@ -58,6 +62,7 @@ impl AgentKind {
             AgentKind::OpenCode => "opencode",
             AgentKind::Gemini => "gemini",
             AgentKind::Antigravity => "antigravity",
+            AgentKind::Devin => "devin",
             AgentKind::Custom => "custom",
         }
     }
@@ -128,6 +133,7 @@ pub fn builtin_presets() -> Vec<Preset> {
             "agy",
             "agy --continue",
         ),
+        p("devin", "Devin CLI", AgentKind::Devin, "devin", "devin --continue"),
     ]
 }
 
@@ -147,6 +153,8 @@ pub fn install_command(agent: AgentKind) -> Option<&'static str> {
         AgentKind::OpenCode => "npm install -g opencode-ai",
         AgentKind::Antigravity if windows => "irm https://antigravity.google/cli/install.ps1 | iex",
         AgentKind::Antigravity => "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        AgentKind::Devin if windows => "irm https://cli.devin.ai/install.ps1 | iex",
+        AgentKind::Devin => "curl -fsSL https://cli.devin.ai/install.sh | bash",
         AgentKind::Custom => return None,
     })
 }
@@ -230,12 +238,15 @@ pub fn recognize(argv: &[String], exe: Option<&str>) -> Option<AgentKind> {
             "opencode" => Some(AgentKind::OpenCode),
             "gemini" => Some(AgentKind::Gemini),
             "agy" | "antigravity" => Some(AgentKind::Antigravity),
+            "devin" | "devin-cli" => Some(AgentKind::Devin),
             _ => None,
         }
     };
     let by_path = |path: &str| -> Option<AgentKind> {
         let path = path.replace('\\', "/");
-        if path.contains("/@anthropic-ai/claude-code/") || path.contains("/claude/versions/") {
+        if path.contains("/devin/cli/_versions/") && path.ends_with("/bin/devin") {
+            Some(AgentKind::Devin)
+        } else if path.contains("/@anthropic-ai/claude-code/") || path.contains("/claude/versions/") {
             Some(AgentKind::Claude)
         } else if path.contains("/@openai/codex/") {
             Some(AgentKind::Codex)
@@ -258,10 +269,11 @@ pub fn recognize(argv: &[String], exe: Option<&str>) -> Option<AgentKind> {
     if let Some(f) = first {
         match f.to_ascii_lowercase().as_str() {
             "node" | "bun" | "deno" | "nodejs" => {
-                for arg in argv.iter().skip(1).filter(|a| !a.starts_with('-')).take(2) {
-                    if let Some(a) = by_name(basename(arg)).or_else(|| by_path(arg)) {
-                        return Some(a);
-                    }
+                // The next word after the script is user input, not another executable.
+                if let Some(arg) = argv.iter().skip(1).find(|a| !a.starts_with('-'))
+                    && let Some(a) = by_name(basename(arg)).or_else(|| by_path(arg))
+                {
+                    return Some(a);
                 }
             }
             // POSIX shell wrapper scripts (`#!/bin/sh`, Homebrew/mise/asdf shims): inspect ONLY the
@@ -310,6 +322,9 @@ mod tests {
 
     #[test]
     fn recognizes_agents_however_they_are_installed() {
+        assert_eq!(recognize(&v(&["devin", "--model", "sonnet"]), None), Some(AgentKind::Devin));
+        assert_eq!(recognize(&v(&[r"C:\bin\devin.exe"]), None), Some(AgentKind::Devin));
+        assert_eq!(recognize(&v(&["node", "unknown-cli.js", "claude"]), None), None);
         assert_eq!(recognize(&v(&["claude"]), None), Some(AgentKind::Claude));
         // Windows: native builds and npm installs run through node.exe.
         assert_eq!(
@@ -369,7 +384,7 @@ mod tests {
             assert_eq!(AgentKind::from_slug(a.slug()), Some(a));
         }
         let presets = builtin_presets();
-        assert_eq!(presets.len(), 4);
+        assert_eq!(presets.len(), 5);
         assert!(presets.iter().all(|p| p.resume.is_some() && p.builtin));
     }
 
@@ -384,7 +399,7 @@ mod tests {
             let program = if agent == AgentKind::Antigravity { "agy" } else { agent.slug() };
             assert_eq!(command_program(&p.command), Some(program));
             assert_eq!(recognize(&[program.to_string()], None), Some(agent));
-            assert_eq!(needs_npm(install), !matches!(agent, AgentKind::Claude | AgentKind::Antigravity), "{install}");
+            assert_eq!(needs_npm(install), !matches!(agent, AgentKind::Claude | AgentKind::Antigravity | AgentKind::Devin), "{install}");
         }
         // Gemini CLI is no longer one of them (Antigravity CLI replaced it), but it is still
         // recognised when typed.

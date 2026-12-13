@@ -260,6 +260,7 @@ impl ProfileRuntime {
     pub fn is_ready(&self, prof: &AgentProfile, now: Instant) -> bool {
         self.is_healthy(now)
             && self.auth_status(prof) != AuthStatus::NotSignedIn
+            && (prof.agent != AgentKind::Devin || self.auth_status(prof) != AuthStatus::Unknown)
             && !self.is_quota_exhausted(prof, now_unix_secs())
     }
 }
@@ -314,7 +315,7 @@ pub struct ProjectSessionItem {
 /// Whether `agent` has an account profile in Accounts & Usage (usage tracking, monitor popover,
 /// auth status, and failover participation).
 pub fn supports_profile(agent: AgentKind) -> bool {
-    matches!(agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity)
+    matches!(agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity | AgentKind::Devin)
 }
 
 /// Whether `agent` supports multiple isolated account folders (separate sign-in directories).
@@ -352,6 +353,15 @@ pub fn default_profiles() -> Vec<AgentProfile> {
             name: "Antigravity".into(),
             agent: AgentKind::Antigravity,
             fallback_order: 3,
+            enabled: true,
+            use_default_auth: true,
+            ..Default::default()
+        },
+        AgentProfile {
+            id: "devin1".into(),
+            name: "Devin".into(),
+            agent: AgentKind::Devin,
+            fallback_order: 4,
             enabled: true,
             use_default_auth: true,
             ..Default::default()
@@ -396,7 +406,7 @@ pub fn detect_agy_plan(screen: &str) -> Option<String> {
 pub fn session_roots(profile: Option<&AgentProfile>, home: &Path, data_dir: &Path) -> tc_agent::sessions::Roots {
     if let Some(p) = profile.filter(|p| !p.use_default_auth || has_custom_config_dir(p)) {
         let dir = resolved_config_dir(p, home, data_dir);
-        return tc_agent::sessions::Roots { claude: dir.clone(), codex: dir.clone(), gemini: dir.clone(), antigravity: dir };
+        return tc_agent::sessions::Roots { devin: None, claude: dir.clone(), codex: dir.clone(), gemini: dir.clone(), antigravity: dir };
     }
     match std::env::var_os("TERNARYCODE_AGENT_HOME").filter(|_| cfg!(debug_assertions)) {
         Some(h) => tc_agent::sessions::Roots::under(Path::new(&h)),
@@ -427,6 +437,7 @@ pub fn resolved_config_dir(profile: &AgentProfile, home: &Path, data_dir: &Path)
                 .or_else(|| env_path("GEMINI_CLI_HOME").map(|h| h.join(".gemini")))
                 .unwrap_or_else(|| home.join(".gemini")),
             AgentKind::OpenCode => home.join(".config").join("opencode"),
+            AgentKind::Devin => tc_agent::integrate::devin_config_dir(home),
             AgentKind::Antigravity => env_path("AGY_DATA_DIR")
                 .unwrap_or_else(|| home.join(".gemini").join("antigravity-cli")),
             AgentKind::Custom => data_dir.join("profiles").join(sanitize_id(&profile.id)),
@@ -481,7 +492,7 @@ pub fn profile_env(profile: &AgentProfile, home: &Path, data_dir: &Path) -> BTre
                 env.insert("XDG_CONFIG_HOME".into(), cfg.to_string_lossy().into_owned());
                 env.insert("XDG_DATA_HOME".into(), dat.to_string_lossy().into_owned());
             }
-            AgentKind::Custom => {
+            AgentKind::Devin | AgentKind::Custom => {
                 env.insert("TC_PROFILE_DIR".into(), dir_s);
             }
         }
@@ -517,6 +528,9 @@ pub fn profile_env(profile: &AgentProfile, home: &Path, data_dir: &Path) -> BTre
             AgentKind::Gemini | AgentKind::Antigravity => {
                 env.insert("GEMINI_API_KEY".into(), key.into());
             }
+            AgentKind::Devin => {
+                env.insert("DEVIN_API_KEY".into(), key.into());
+            }
             AgentKind::OpenCode | AgentKind::Custom => {
                 env.insert("TC_API_KEY".into(), key.into());
             }
@@ -539,6 +553,11 @@ pub fn profile_unset_env(profile: &AgentProfile) -> Vec<&'static str> {
     let uses_default = profile.use_default_auth && !has_custom_config_dir(profile);
     let has_key = profile.api_key.as_deref().is_some_and(|k| !k.trim().is_empty());
     match profile.agent {
+        AgentKind::Devin => {
+            if !has_key && !uses_default {
+                unset.push("DEVIN_API_KEY");
+            }
+        }
         AgentKind::Claude => {
             if uses_default {
                 unset.push("CLAUDE_CONFIG_DIR");
@@ -672,6 +691,7 @@ pub fn login_command(agent: AgentKind) -> &'static str {
         AgentKind::Codex => "codex login",
         AgentKind::Gemini => "gemini",
         AgentKind::OpenCode => "opencode auth login",
+        AgentKind::Devin => "devin auth login",
         AgentKind::Antigravity => "agy acp --login",
         AgentKind::Custom => "echo 'Configure credentials for this custom profile'",
     }
@@ -684,8 +704,9 @@ pub fn default_command(agent: AgentKind) -> &'static str {
         AgentKind::Codex => "codex",
         AgentKind::Gemini => "gemini",
         AgentKind::OpenCode => "opencode",
+        AgentKind::Devin => "devin",
         AgentKind::Antigravity => "agy",
-        AgentKind::Custom => "claude",
+        AgentKind::Custom => "",
     }
 }
 
@@ -799,6 +820,7 @@ fn is_error_prefix_token(raw: &str) -> bool {
             | "claude"
             | "anthropic"
             | "codex"
+            | "devin"
             | "chatgpt"
             | "openai"
             | "gemini"
@@ -1198,17 +1220,23 @@ pub fn test_profile_connection(
     }
     let program = default_command(profile.agent);
     let found = match path_env {
-        Some(p) => tc_lsp::servers::resolve(program, p).is_some(),
+        Some(p) => tc_lsp::servers::resolve(program, p),
         None => {
             let full = tc_lsp::servers::user_path();
-            tc_lsp::servers::resolve(program, &full).is_some()
+            tc_lsp::servers::resolve(program, &full)
         }
     };
-    if !found {
+    let Some(bin) = found else {
         return Err(format!("CLI `{program}` not found on PATH"));
-    }
+    };
     if has_key {
         Ok(format!("`{program}` ready · API key configured"))
+    } else if profile.agent == AgentKind::Devin {
+        match tc_agent::sessions::devin_signed_in(&bin, home) {
+            Some(true) => Ok("Devin CLI ready: signed in.".into()),
+            Some(false) => Err("Devin CLI is not signed in. Click Sign in.".into()),
+            None => Err("Could not verify the current sign-in. Check `devin auth status`.".into()),
+        }
     } else if tc_agent::sessions::is_signed_in(profile.agent, &dir) == Some(true) {
         Ok(format!("`{program}` ready · auth session found"))
     } else if tc_agent::sessions::is_signed_in(profile.agent, &dir).is_none() && has_files {
@@ -1250,6 +1278,11 @@ mod tests {
 
         assert!(supports_profile(AgentKind::Claude));
         assert!(supports_profile(AgentKind::Codex));
+        let devin = AgentProfile { agent: AgentKind::Devin, id: "devin1".into(), use_default_auth: true, ..Default::default() };
+        assert!(supports_profile(devin.agent));
+        assert!(!supports_multi_profile(devin.agent));
+        assert_eq!(default_command(devin.agent), "devin");
+        assert_eq!(profile_env(&devin, home, data), BTreeMap::from([("TC_AGENT_PROFILE".into(), "devin1".into())]));
         assert!(supports_profile(AgentKind::Antigravity));
         assert!(!supports_profile(AgentKind::OpenCode));
         assert!(supports_multi_profile(AgentKind::Claude));

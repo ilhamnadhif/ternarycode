@@ -6,6 +6,7 @@
 pub mod client;
 pub mod guard;
 pub mod integrate;
+pub mod manual;
 pub mod mcp;
 pub mod proc;
 pub mod protocol;

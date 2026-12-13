@@ -28,7 +28,7 @@
 
 ![Claude Code minta izin menjalankan perintah di storefront: pane diberi cincin kuning, notice menawarkan Reject dan Approve, dan sidebar, Inbox, serta status bar ikut menghitungnya](docs/screenshots/focus.png)
 
-Menjalankan **Claude Code**, **Codex**, **Antigravity CLI (`agy`)**, atau **OpenCode** di banyak project biasanya berarti jendela terminal berserakan, logout-login ulang saat kuota akun habis, dan menebak agent mana yang sedang menunggu. TernaryCode menyatukan semua project, sesi, akun, dan halaman web dalam satu aplikasi native yang cepat.
+Menjalankan **Claude Code**, **Codex**, **Devin CLI**, **Antigravity CLI (`agy`)**, atau **OpenCode** di banyak project biasanya berarti jendela terminal berserakan, logout-login ulang saat kuota akun habis, dan menebak agent mana yang sedang menunggu. TernaryCode menyatukan semua project, sesi, akun, dan halaman web dalam satu aplikasi native yang cepat.
 
 Tanpa Electron dan tanpa server perantara: terbuka ~0,2 detik, CPU 0% saat diam, dan semua kredensial tetap di mesin Anda.
 
@@ -72,11 +72,19 @@ TernaryCode memperbarui dirinya sendiri (`.deb`, `.rpm`, dan `.zip` portabel lew
 ## Mulai cepat
 
 1. **Tambah project**: **+** di sidebar, jatuhkan folder ke jendela, atau jalankan `ternarycode .` di terminal mana pun.
-2. **Jalankan agent** (`⇧⌘A`): Claude Code, Codex, Antigravity CLI, atau OpenCode, di tab baru, tab ini, atau worktree baru — atau lanjutkan salah satu sesi sebelumnya.
+2. **Jalankan agent** (`⇧⌘A`): Claude Code, Codex, Devin CLI, Antigravity CLI, atau OpenCode, di tab baru, tab ini, atau worktree baru — atau lanjutkan salah satu sesi sebelumnya.
 3. **Jawab di tempat ia bertanya**: Approve atau Reject di pane, atau `⌘J` ke agent berikutnya yang menunggu. Semua yang menunggu ada di **Inbox**.
 4. **Tambahkan akun lain** (opsional): **Settings → Accounts → Add account**, login sekali per akun, geser untuk mengatur urutan failover.
 
 ## Fitur
+
+### Sesi paralel
+
+Coba minta ke agent utama: **“Pakai `agent_spawn` TernaryCode untuk membuat tiga video dengan tiga sesi Claude Code, model Sonnet dan effort high. Pakai folder output berbeda. Pantau limit dan laporkan hasilnya.”** Setiap sesi anak punya terminal sendiri di bawah induknya di sidebar. Klik untuk membuka, atau klik kanan untuk kembali ke induk atau menutup sesi. Semua memakai folder kerja yang sama, bukan worktree terpisah.
+
+Induk bisa menunggu kabar lewat `agent_status` dan menutup anak langsung lewat `agent_close`. Anak mengirim hasil dengan `agent_report`. Laporan tidak diketikkan ke shell. Setelah restart, hierarki dipulihkan dan sesi anak bisa dilanjutkan jika ID percakapannya diketahui. [Contoh perintah dan batasan](docs/terminal-agents.md).
+
+**Devin CLI** memakai login lokal. Di **Settings → Agents**, MCP only mendaftarkan server khusus pane di `mcp_config.json` pengguna Devin. Install juga menambahkan hook status. Lihat kredit dan ACU dengan `/usage` di Devin.
 
 ### Workspace
 

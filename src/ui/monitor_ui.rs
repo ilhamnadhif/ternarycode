@@ -224,10 +224,11 @@ impl App {
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 8.0;
                                 let agy_count = profiles.iter().filter(|pr| pr.agent == AgentKind::Antigravity).count();
-                                const GROUP_ORDER: [AgentKind; 4] = [
+                                const GROUP_ORDER: [AgentKind; 5] = [
                                     AgentKind::Claude,
                                     AgentKind::Antigravity,
                                     AgentKind::Codex,
+                                    AgentKind::Devin,
                                     AgentKind::OpenCode,
                                 ];
                                 let mut first_group = true;
@@ -1000,9 +1001,12 @@ impl App {
         if profiles.is_empty() {
             return None;
         }
-        let pick_id = self.current_pane().and_then(|id| {
-            let pane = self.panes.get(&id)?;
-            if let Some(agent) = pane.tracker.agent.or(pane.last_agent) {
+        let current = self.current_pane().and_then(|id| self.panes.get(&id));
+        let foreground = current.and_then(|pane| pane.tracker.agent.or(pane.last_agent).or_else(|| {
+            matches!(pane.tracker.fg, tc_core::status::Foreground::Program { .. }).then_some(AgentKind::Custom)
+        }));
+        let pick_id = current.and_then(|pane| {
+            if let Some(agent) = foreground {
                 self.resolved_pane_profile_id(pane, agent, &profiles)
             } else {
                 pane.active_profile.clone()
@@ -1013,6 +1017,9 @@ impl App {
 
         let mut best: Option<(&tc_core::model::AgentProfile, &crate::profiles::ProfileRuntime, bool, bool, bool, f32)> = None;
         for pr in profiles.iter().filter(|pr| pr.enabled) {
+            if foreground.is_some_and(|agent| agent != pr.agent) {
+                continue;
+            }
             if pr.agent == AgentKind::Antigravity && !self.is_agy_profile_active(&pr.id) {
                 continue;
             }
@@ -1060,9 +1067,9 @@ impl App {
 
         let Some((pr, rt, _, _, _, _)) = best else {
             return Some(TopBarUsageData {
-                agent: None,
-                account_id: t("Accounts").to_string(),
-                title: t("Accounts").to_string(),
+                agent: foreground,
+                account_id: foreground.map_or_else(|| t("Accounts"), AgentKind::label).to_string(),
+                title: foreground.map_or_else(|| t("Accounts"), AgentKind::label).to_string(),
                 groups: Vec::new(),
                 limited: false,
                 peak_pct: 0.0,
