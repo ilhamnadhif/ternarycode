@@ -283,13 +283,18 @@ pub fn rename_saved_account(
     if old_id == new_id {
         return Ok(());
     }
-    if let Some(bytes) = store.read(VAULT_SERVICE, old_id)?
-        && !bytes.is_empty()
-    {
-        store.write(VAULT_SERVICE, new_id, &bytes)?;
-        store.delete(VAULT_SERVICE, old_id)?;
+    let Some(bytes) = store.read(VAULT_SERVICE, old_id)?.filter(|v| !v.is_empty()) else {
+        return Err(crate::i18n::tf("No saved login found for {}. The account was not renamed.", &[old_id]));
+    };
+    match store.read(VAULT_SERVICE, new_id)? {
+        Some(existing) if existing != bytes => {
+            return Err(crate::i18n::tf("A different login is already saved under {}. Choose another ID.", &[new_id]));
+        }
+        // A previous attempt may have copied the slot but failed to remove the old one.
+        Some(_) => {}
+        None => store.write(VAULT_SERVICE, new_id, &bytes)?,
     }
-    Ok(())
+    store.delete(VAULT_SERVICE, old_id)
 }
 
 /// Deletes a saved account snapshot from `VAULT_SERVICE` without touching the live `agy` login.
@@ -1277,6 +1282,20 @@ mod tests {
             store.read(AGY_SERVICE, AGY_ACCOUNT).unwrap().as_deref(),
             Some(b"live-secret".as_slice())
         );
+    }
+
+    #[test]
+    fn rename_preserves_both_accounts_on_conflict_and_can_retry_after_partial_copy() {
+        let store = MemoryStore::default();
+        store.write(VAULT_SERVICE, "one", b"first").unwrap();
+        store.write(VAULT_SERVICE, "two", b"second").unwrap();
+        assert!(rename_saved_account(&store, "missing", "one").is_err());
+        assert!(rename_saved_account(&store, "one", "two").is_err());
+        assert_eq!(store.read(VAULT_SERVICE, "two").unwrap().as_deref(), Some(b"second".as_slice()));
+        store.write(VAULT_SERVICE, "copy", b"first").unwrap();
+        rename_saved_account(&store, "one", "copy").unwrap();
+        assert_eq!(store.read(VAULT_SERVICE, "one").unwrap(), None);
+        assert_eq!(store.read(VAULT_SERVICE, "copy").unwrap().as_deref(), Some(b"first".as_slice()));
     }
 
     #[test]

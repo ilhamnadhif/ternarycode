@@ -1762,6 +1762,23 @@ impl App {
                 eprintln!("DEVTEST EXPLORER-READS {arg}: {reads}");
             }
             "log" => eprintln!("DEVTEST LOG: {arg}"),
+            // Simulate late replies for the *same* profile after switching away and back.
+            "stale-usage" => {
+                let profile_id = arg.trim().to_string();
+                let snapshot = tc_agent::sessions::AgyQuotaSnapshot::default();
+                let scan = self.agy_quota_scan_gen;
+                let cache = crate::ade::agy_quota_cache_gen();
+                for (scan_gen, cache_gen) in [(scan.wrapping_sub(1), cache), (scan, cache.wrapping_sub(1))] {
+                    let _ = self.app_tx.send(crate::app::AppMsg::AgyQuotaUpdated {
+                        scan_gen, cache_gen, profile_id: profile_id.clone(), email: None, snapshot: Ok(snapshot.clone()),
+                    });
+                }
+                let _ = self.app_tx.send(crate::app::AppMsg::ProfileUsages(
+                    self.usage_scan_gen.wrapping_sub(1), vec![(profile_id, tc_agent::sessions::ProfileUsageReport {
+                        quota_groups: vec![Default::default()], quota_fetched_at_unix: Some(i64::MAX), ..Default::default()
+                    })],
+                ));
+            }
             "expect-agy-profile" => {
                 let mut ok = true;
                 let mut id = arg.trim().to_string();

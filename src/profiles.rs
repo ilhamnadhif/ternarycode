@@ -120,15 +120,13 @@ impl ProfileRuntime {
     /// Prefers server-reported quota (e.g. Codex `rate_limits.primary`), else computes from
     /// `limit_5h_tokens` (or legacy `daily_token_budget`).
     pub fn quota_5h_used_pct(&self, prof: &AgentProfile) -> Option<f32> {
-        if self.effective_state(Instant::now()) == ProfileState::RateLimited {
-            return Some(100.0);
-        }
         if let Some(used) = self.usage.window_5h.used_percent {
             if self.usage.window_5h.resets_at_unix.is_some_and(|ts| ts <= now_unix_secs()) {
-                return Some(0.0);
+                return None;
             }
             return Some(used.clamp(0.0, 100.0));
         }
+        self.usage_updated?;
         let budget = prof.limit_5h_tokens.or(prof.daily_token_budget).filter(|&b| b > 0)?;
         let used = self.usage.window_5h.tokens.total();
         Some(((used as f64 / budget as f64) * 100.0).clamp(0.0, 100.0) as f32)
@@ -140,20 +138,18 @@ impl ProfileRuntime {
     pub fn quota_weekly_used_pct(&self, prof: &AgentProfile) -> Option<f32> {
         if let Some(used) = self.usage.window_weekly.used_percent {
             if self.usage.window_weekly.resets_at_unix.is_some_and(|ts| ts <= now_unix_secs()) {
-                return Some(0.0);
+                return None;
             }
             return Some(used.clamp(0.0, 100.0));
         }
+        self.usage_updated?;
         let budget = prof.limit_weekly_tokens.filter(|&b| b > 0)?;
         let used = self.usage.window_weekly.tokens.total();
         Some(((used as f64 / budget as f64) * 100.0).clamp(0.0, 100.0) as f32)
     }
 
-    /// Seconds remaining until the 5-hour window resets (active cooldown wins, else rolling reset).
-    pub fn window_5h_reset_secs(&self, now_unix: i64, now: Instant) -> Option<u64> {
-        if let Some(s) = self.reset_remaining_secs(now) {
-            return Some(s);
-        }
+    /// A retry cooldown may be unrelated to this window. Show it separately.
+    pub fn window_5h_reset_secs(&self, now_unix: i64) -> Option<u64> {
         let target = self.usage.window_5h.resets_at_unix?;
         let rem = target.saturating_sub(now_unix);
         (rem > 0).then_some(rem as u64)
@@ -181,7 +177,7 @@ impl ProfileRuntime {
         self.quota_5h_used_pct(prof).is_some()
             || self.usage.window_5h.tokens.total() > 0
             || self.usage.window_5h.turns > 0
-            || self.usage.window_5h.resets_at_unix.is_some()
+            || self.usage.window_5h.resets_at_unix.is_some_and(|r| r > now_unix_secs())
     }
 
     /// Whether this profile actually has a long (Weekly / 30d) quota window to display.
@@ -189,7 +185,7 @@ impl ProfileRuntime {
         self.quota_weekly_used_pct(prof).is_some()
             || self.usage.window_weekly.tokens.total() > 0
             || self.usage.window_weekly.turns > 0
-            || self.usage.window_weekly.resets_at_unix.is_some()
+            || self.usage.window_weekly.resets_at_unix.is_some_and(|r| r > now_unix_secs())
     }
 
     /// Short label for the primary short window (`"5h"` by default, or provider-reported hours).
@@ -223,22 +219,13 @@ impl ProfileRuntime {
         }
     }
 
-    /// Remaining quota percentage if a budget or server quota is known (or `Some(0.0)` while rate-limited).
+    /// Remaining quota percentage if a budget or server quota is known.
     pub fn quota_remaining_pct(&self, prof: &AgentProfile) -> Option<f32> {
-        if self.effective_state(Instant::now()) == ProfileState::RateLimited {
-            return Some(0.0);
-        }
         let used = match (self.quota_5h_used_pct(prof), self.quota_weekly_used_pct(prof)) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         };
-        if let Some(used) = used {
-            return Some((100.0 - used).clamp(0.0, 100.0));
-        }
-        let budget = prof.daily_token_budget.filter(|&b| b > 0)?;
-        let used = self.tokens_in.saturating_add(self.tokens_out);
-        let pct = 100.0 * (1.0 - (used as f64 / budget as f64)).clamp(0.0, 1.0);
-        Some(pct as f32)
+        used.map(|u| (100.0 - u).clamp(0.0, 100.0))
     }
 
     /// Seconds remaining until rate-limit / cooldown reset, if any.
@@ -418,6 +405,31 @@ pub fn has_custom_config_dir(profile: &AgentProfile) -> bool {
     profile.config_dir.as_ref().is_some_and(|d| !d.as_os_str().is_empty())
 }
 
+/// A pane's launch profile is not the same thing as the current device login. An
+/// unbound, manually started CLI must never inherit an arbitrary isolated account.
+pub fn session_profile<'a>(
+    agent: AgentKind,
+    bound: Option<&str>,
+    device_login: Option<&str>,
+    profiles: &'a [AgentProfile],
+) -> Option<&'a AgentProfile> {
+    if !supports_profile(agent) {
+        return None;
+    }
+    if let Some(id) = bound
+        && let Some(pr) = profiles.iter().find(|p| p.id == id && p.agent == agent)
+    {
+        return Some(pr);
+    }
+    if agent == AgentKind::Antigravity {
+        return profiles.iter().find(|p| p.agent == agent && Some(p.id.as_str()) == device_login);
+    }
+    let mut defaults = profiles.iter().filter(|p| p.agent == agent && p.enabled && p.use_default_auth
+        && !has_custom_config_dir(p) && p.api_key.is_none() && p.extra_env.is_empty());
+    let candidate = defaults.next()?;
+    defaults.next().is_none().then_some(candidate)
+}
+
 /// Resolves the config/auth root folder for `profile`.
 /// - Explicit non-empty `profile.config_dir` wins.
 /// - `use_default_auth` maps to `~/.claude`, `~/.codex`, `~/.gemini/antigravity-cli` (honoring standard env vars).
@@ -429,6 +441,18 @@ pub fn resolved_config_dir(profile: &AgentProfile, home: &Path, data_dir: &Path)
         return dir.clone();
     }
     if profile.use_default_auth {
+        #[cfg(debug_assertions)]
+        if let Some(home) = std::env::var_os("TERNARYCODE_AGENT_HOME") {
+            let home = PathBuf::from(home);
+            let roots = tc_agent::sessions::Roots::under(&home);
+            return match profile.agent {
+                AgentKind::Claude => roots.claude,
+                AgentKind::Codex => roots.codex,
+                AgentKind::Gemini => roots.gemini,
+                AgentKind::Antigravity => roots.antigravity,
+                other => home.join(".config").join(other.slug()),
+            };
+        }
         let env_path = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
         return match profile.agent {
             AgentKind::Claude => env_path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude")),
@@ -1464,6 +1488,21 @@ Enter to confirm · Esc to cancel";
     }
 
     #[test]
+    fn session_binding_wins_over_device_login_and_never_guesses_an_isolated_account() {
+        let mut profiles = default_profiles();
+        profiles.push(AgentProfile { id: "agy2".into(), agent: AgentKind::Antigravity, enabled: true, ..Default::default() });
+        profiles.push(AgentProfile { id: "work".into(), agent: AgentKind::Codex, enabled: true, use_default_auth: false, ..Default::default() });
+        let pick = |agent, bound| session_profile(agent, bound, Some("agy2"), &profiles).map(|p| p.id.as_str());
+        assert_eq!(pick(AgentKind::Antigravity, Some("agy1")), Some("agy1"));
+        assert_eq!(pick(AgentKind::Antigravity, None), Some("agy2"));
+        assert_eq!(pick(AgentKind::Codex, Some("work")), Some("work"));
+        assert_eq!(pick(AgentKind::Codex, Some("agy1")), Some("chatgpt1"));
+        assert_eq!(pick(AgentKind::Custom, Some("work")), None);
+        profiles.retain(|p| p.id == "work");
+        assert!(session_profile(AgentKind::Codex, None, None, &profiles).is_none());
+    }
+
+    #[test]
     fn quota_exhaustion_and_expired_cooldown_behavior() {
         let now = Instant::now();
         let future = now_unix_secs() + 3600;
@@ -1487,6 +1526,7 @@ Enter to confirm · Esc to cancel";
 
         // Once the weekly reset timestamp passes, it is no longer exhausted.
         rt.usage.window_weekly.resets_at_unix = Some(past);
+        assert_eq!(rt.quota_weekly_used_pct(&prof), None);
         assert!(!rt.is_quota_exhausted(&prof, now_unix_secs()));
         assert!(rt.is_ready(&prof, now));
 
@@ -1498,6 +1538,8 @@ Enter to confirm · Esc to cancel";
         };
         assert_eq!(expired.effective_state(now), ProfileState::Idle);
         assert!(expired.is_ready(&prof, now));
+        rt.state = ProfileState::RateLimited;
+        assert_eq!(rt.quota_5h_used_pct(&prof), Some(10.0), "a generic limit is not a 100% observation");
     }
 
     #[test]

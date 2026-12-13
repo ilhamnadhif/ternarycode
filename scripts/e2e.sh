@@ -684,13 +684,115 @@ SCROLL_SCRIPT="$SCROLL_SCRIPT;; sleep 1000;; action select-name proj-01;; sleep 
 run ade-sidebar-scroll 90 "$SCROLL_SCRIPT"
 
 # 3. Multi-account Profiles view, Account popup modal, Rate-Limit Manual & Auto Failover, and All-Agent Usage Monitor.
+if [ -z "$ONLY" ] || [[ "usage-accounts usage-antigravity usage-codex usage-switch usage-manage usage-last-tab" == *"$ONLY"* ]]; then
+    USAGE="$WORK/usage"
+    mkdir -p "$USAGE/bin" "$USAGE/personal" "$USAGE/work" "$USAGE/.gemini/antigravity-cli" \
+        "$WORK/data-usage-accounts" "$WORK/data-usage-antigravity" "$WORK/keyring"
+    # Keep the mock alive even when a handoff adds arguments. Its marker verifies which
+    # account the new process actually received, independently of the toolbar state.
+    cat > "$USAGE/bin/claude" <<'SH'
+#!/bin/sh
+echo "CLAUDE-ROOT:${CLAUDE_CONFIG_DIR##*/}"
+sleep 180
+exit 0
+SH
+    cat > "$USAGE/bin/agy" <<'SH'
+#!/bin/sh
+case "$*" in
+    *--conversation*) echo "RESUMED:$*" ;;
+esac
+echo "AGY-STARTED"
+sleep 180
+exit 0
+SH
+    chmod +x "$USAGE/bin/"{agy,claude}
+    profile_usage() {
+        printf '{"oauthAccount":{"accountUuid":"%s","emailAddress":"%s@example.test","planDisplayName":"Pro"},"cachedUsageUtilization":{"fetchedAtMs":%s000,"utilization":{"five_hour":{"utilization":%s},"seven_day":{"utilization":%s}}}}' "$1" "$1" "$(date +%s)" "$2" "$3"
+    }
+    profile_usage personal 13 8 > "$USAGE/personal/.claude.json"
+    profile_usage work 74 39 > "$USAGE/work/.claude.json"
+    cat > "$WORK/data-usage-accounts/settings.json" <<JSON
+{"profiles":[{"id":"personal","agent":"claude","config_dir":"$USAGE/personal"},{"id":"work","agent":"claude","config_dir":"$USAGE/work"},{"id":"devin1","agent":"devin","use_default_auth":true}],
+ "presets":[{"id":"claude","name":"Claude Code","agent":"claude","command":"$USAGE/bin/claude 180"}],"integrations":{"claude":"off"},"browser_agents":false}
+JSON
+    TERNARYCODE_AGENT_HOME="$USAGE" run usage-accounts 95 "sleep 1000;; action add-project $P1;; sleep 1000;; wait-shown usage-focus:none;; action run-agent claude;; wait-agent claude;; wait-screen CLAUDE-ROOT:personal;; wait-shown usage-peak:personal:13;; click usage-meter;; wait-shown usage-selected:personal;; click usage-action:work;; wait-shown usage-cancel;; click usage-cancel;; sleep 300;; expect-hidden usage-confirm;; expect-shown usage-focus:personal;; key esc;; sleep 300;; action new-tab;; wait-tabs 0:2 1:3;; wait-shown usage-focus:none;; click usage-meter;; wait-shown usage-action:work;; click usage-action:work;; wait-tabs 0:2 1:3 2:4;; wait-agent claude;; wait-screen CLAUDE-ROOT:work;; wait-shown usage-peak:work:74;; click usage-meter;; wait-shown usage-selected:work;; shot e2e-usage-accounts;; write-file $USAGE/work/.claude.json $(profile_usage work 82 42);; wait-shown usage-peak:work:82;; click usage-provider:devin;; sleep 350;; expect-shown usage-peak:work:82;; key esc;; sleep 300;; click tab:0;; wait-shown usage-peak:personal:13;; click usage-meter;; wait-shown usage-selected:personal;; click usage-action:work;; wait-shown usage-confirm;; click usage-confirm;; wait-screen CLAUDE-ROOT:work;; wait-agent claude;; wait-shown usage-peak:work:82;; sleep 1000;; click tab:1;; wait-shown usage-focus:none;; click tab:2;; wait-shown usage-peak:work:82;; restart-in-place;; sleep 2300;; wait-tabs 0:2 1:3 2:4;; wait-shown usage-peak:work:82;; quit"
+
+    mkdir -p "$WORK/data-usage-codex"
+    ln -s /bin/sleep "$USAGE/bin/codex"
+    codex_usage() {
+        printf '{"payload":{"rate_limits":{"plan_type":"free","primary":{"used_percent":%s,"window_minutes":43200,"resets_at":%s}}}}' "$1" "$2"
+    }
+    ROLLOUT=sessions/2026/12/01/rollout.jsonl
+    for root in .codex codex2 codex3; do
+        mkdir -p "$USAGE/$root/${ROLLOUT%/*}"
+        printf '{"access_token":"fixture"}\n' > "$USAGE/$root/auth.json"
+    done
+    cat > "$WORK/data-usage-codex/settings.json" <<JSON
+{"profiles":[{"id":"chatgpt1","agent":"codex","use_default_auth":true},{"id":"chatgpt2","agent":"codex","config_dir":"$USAGE/codex2"},{"id":"chatgpt3","agent":"codex","config_dir":"$USAGE/codex3"}],
+ "presets":[{"id":"codex","name":"Codex","agent":"codex","command":"$USAGE/bin/codex 180"}],"integrations":{"codex":"off"},"browser_agents":false}
+JSON
+    NOW=$(date +%s)
+    codex_usage 24 "$((NOW + 200000))" > "$USAGE/.codex/$ROLLOUT"
+    codex_usage 69 "$((NOW + 180000))" > "$USAGE/codex2/$ROLLOUT"
+    codex_usage 96 "$((NOW + 110000))" > "$USAGE/codex3/$ROLLOUT"
+    TERNARYCODE_AGENT_HOME="$USAGE" run usage-codex 65 "sleep 1000;; action add-project $P1;; sleep 1000;; keys $USAGE/bin/codex 180\\r;; wait-agent codex;; wait-shown usage-peak:chatgpt1:24;; click usage-meter;; wait-shown usage-selected:chatgpt1;; wait-shown usage-action:chatgpt2;; wait-shown usage-action:chatgpt3;; shot e2e-usage-codex;; write-file $USAGE/.codex/$ROLLOUT $(codex_usage 100 $((NOW - 1)));; wait-hidden usage-peak:chatgpt1:24;; expect-hidden usage-peak:chatgpt1:0;; expect-hidden usage-peak:chatgpt1:100;; write-file $USAGE/.codex/$ROLLOUT $(codex_usage 0 $((NOW + 86400)));; wait-shown usage-peak:chatgpt1:0;; write-file $USAGE/.codex/auth.json {};; wait-hidden usage-peak:chatgpt1:0;; wait-shown usage-action:chatgpt1;; key esc;; sleep 300;; key ctrl+c;; wait-shown usage-focus:none;; quit"
+
+    cat > "$WORK/data-usage-antigravity/settings.json" <<JSON
+{"profiles":[{"id":"agy1","agent":"antigravity","use_default_auth":true,"cached_email":"one@example.test"},{"id":"agy2","agent":"antigravity","use_default_auth":true,"cached_email":"two@example.test"}],
+ "agy_active_account":"agy1","agy_saved_profiles":["agy1","agy2"],"presets":[{"id":"antigravity","name":"Antigravity","agent":"antigravity","command":"$USAGE/bin/agy 180"}],"browser_agents":false}
+JSON
+    echo '{"fixture":1}' > "$WORK/keyring/gemini__antigravity.bin"
+    echo '{"fixture":2}' > "$WORK/keyring/com.ternarycode.agy-accounts__agy2.bin"
+    echo '{}' > "$USAGE/.gemini/antigravity-cli/settings.json"
+    agy_usage() {
+        printf '{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":%s},{"window":"weekly","remaining_fraction":0.97}]},{"name":"Claude and GPT models","buckets":[{"window":"5h","remaining_fraction":0.98}]}]}' "$1"
+    }
+    agy_usage 0.89 > "$USAGE/agy1.usage.json"
+    agy_usage 0.27 > "$USAGE/agy2.usage.json"
+    TERNARYCODE_AGENT_HOME="$USAGE" run usage-antigravity 90 "sleep 1000;; action add-project $P1;; sleep 1000;; keys $USAGE/bin/agy 180\\r;; wait-agent antigravity;; wait-shown usage-peak:agy1:11;; action new-tab;; wait-tabs 0:2 1:3;; wait-shown usage-focus:none;; click usage-meter;; wait-shown usage-action:agy2;; click usage-action:agy2;; wait-shown usage-confirm;; click usage-confirm;; wait-agy-synced agy2;; keys $USAGE/bin/agy 180\\r;; wait-agent antigravity;; wait-shown usage-peak:agy2:73;; click tab:0;; wait-shown usage-peak:agy1:11;; click usage-meter;; wait-shown usage-selected:agy1;; shot e2e-usage-agy-saved;; key esc;; sleep 300;; click tab:1;; wait-shown usage-peak:agy2:73;; click usage-meter;; wait-shown usage-selected:agy2;; write-file $USAGE/agy2.usage.json {};; click usage-refresh;; wait-shown usage-sync-failed:agy2;; expect-shown usage-peak:agy2:73;; write-file $USAGE/agy2.usage.json $(agy_usage 0.12);; click usage-refresh;; wait-shown usage-peak:agy2:88;; expect-hidden usage-sync-failed:agy2;; key esc;; sleep 300;; click tab:0;; wait-shown usage-peak:agy1:11;; restart-in-place;; sleep 2300;; wait-shown usage-peak:agy1:11;; wait-agy-synced agy2;; click tab:1;; wait-shown usage-peak:agy2:88;; quit"
+
+    # Edits must not move an open tab to an unrelated login, even when the vault rejects
+    # a rename or delete. A directory instead of a file simulates a failed vault deletion.
+    mkdir -p "$WORK/data-usage-manage" "$WORK/keyring/com.ternarycode.agy-accounts__locked.bin"
+    cat > "$WORK/data-usage-manage/settings.json" <<JSON
+{"profiles":[{"id":"one","agent":"antigravity","use_default_auth":true,"fallback_order":1},{"id":"spare","agent":"antigravity","use_default_auth":true,"fallback_order":2},{"id":"locked","agent":"antigravity","use_default_auth":true,"fallback_order":3}],
+ "agy_active_account":"one","agy_saved_profiles":["one","spare","locked"],"browser_agents":false}
+JSON
+    agy_usage 0.54 > "$USAGE/one.usage.json"
+    agy_usage 0.54 > "$USAGE/renamed.usage.json"
+    for slot in one spare occupied; do
+        printf '{"fixture":"%s"}\n' "$slot" > "$WORK/keyring/com.ternarycode.agy-accounts__${slot}.bin"
+    done
+    RENAME="click profile-more:one;; wait-shown profile-edit:one;; expect-hidden profile-remove:one;; click profile-edit:one;; wait-shown profile-id-field;; click profile-id-field;; key cmd+a"
+    MANAGE="sleep 1000;; action add-project $P1;; sleep 1000;; keys $USAGE/bin/agy 180\\r;; wait-agent antigravity;; wait-shown usage-peak:one:46;; action profiles;; wait-shown settings-body;; sleep 400;; scroll settings-body@0.5,0.5 -240;; sleep 400"
+    MANAGE+=";; $RENAME;; keys occupied;; click profile-save;; wait-toast already saved under occupied;; wait-agy-synced one;; expect-agy-profile one active=true saved=true groups=2;; expect-hidden profile-more:occupied"
+    MANAGE+=";; $RENAME;; keys renamed;; click profile-save;; wait-agy-synced renamed;; wait-shown profile-more:renamed;; expect-hidden profile-more:one;; expect-agy-profile renamed active=true saved=true groups=2"
+    MANAGE+=";; click profile-more:locked;; wait-shown profile-remove:locked;; click profile-remove:locked;; wait-shown profile-delete:locked;; click profile-delete:locked;; wait-toast Dev keyring delete failed;; expect-agy-profile locked saved=true active=false"
+    MANAGE+=";; click profile-more:spare;; wait-shown profile-remove:spare;; click profile-remove:spare;; wait-shown profile-delete:spare;; click profile-delete:spare;; wait-hidden profile-more:spare;; key esc;; wait-shown usage-peak:renamed:46;; restart-in-place;; sleep 2200;; wait-shown usage-peak:renamed:46;; expect-agy-profile renamed active=true saved=true groups=2;; quit"
+    TERNARYCODE_AGENT_HOME="$USAGE" run usage-manage 90 "$MANAGE"
+
+    mkdir -p "$WORK/data-usage-switch"
+    cat > "$WORK/data-usage-switch/settings.json" <<JSON
+{"profiles":[{"id":"first","agent":"antigravity","use_default_auth":true},{"id":"second","agent":"antigravity","use_default_auth":true}],
+ "agy_active_account":"first","agy_saved_profiles":["first","second"],"presets":[{"id":"antigravity","name":"Antigravity","agent":"antigravity","command":"$USAGE/bin/agy"}],"browser_agents":false}
+JSON
+    agy_usage 0.68 > "$USAGE/first.usage.json"
+    agy_usage 0.17 > "$USAGE/second.usage.json"
+    echo '{"fixture":1}' > "$WORK/keyring/gemini__antigravity.bin"
+    CHANGE="click usage-meter;; wait-shown usage-action:second;; click usage-action:second;; wait-shown usage-confirm;; click usage-confirm"
+    TERNARYCODE_AGENT_HOME="$USAGE" run usage-switch 85 "sleep 1000;; action add-project $P1;; sleep 1000;; keys $USAGE/bin/agy --conversation switch-test\\r;; wait-agent antigravity;; wait-shown usage-peak:first:32;; $CHANGE;; wait-toast was not found;; wait-agy-synced first;; expect-shown usage-peak:first:32;; expect-screen-count AGY-STARTED 1;; write-file $WORK/keyring/com.ternarycode.agy-accounts__second.bin {\"fixture\":2};; $CHANGE;; wait-agy-synced second;; wait-shown usage-peak:second:83;; sleep 1200;; wait-agent antigravity;; expect-screen-count AGY-STARTED 2;; expect-screen-count RESUMED: 2;; expect-agy-profile first active=false saved=true groups=2;; expect-agy-profile second active=true saved=true groups=2;; stale-usage second;; sleep 300;; expect-shown usage-peak:second:83;; expect-agy-profile second groups=2;; wait-tabs 0:2;; quit"
+
+    run usage-last-tab 55 "sleep 1000;; action add-project $P1;; sleep 1200;; wait-tabs 0:2;; click tab-close:0;; wait-tabs 0:3;; wait-shown usage-focus:none;; expect-project alpha;; sleep 1000;; keys echo fresh-shell-ok\\r;; wait-screen fresh-shell-ok;; action split-right;; wait-tabs 0:3,4;; sleep 1000;; keys $USAGE/bin/claude 90\\r;; wait-agent claude;; click tab-close:0;; wait-shown dialog-ok;; expect-dialog open;; key esc;; wait-hidden dialog-ok;; expect-dialog closed;; wait-tabs 0:3,4;; click tab-close:0;; wait-shown dialog-ok;; click dialog-ok;; wait-tabs 0:5;; wait-shown usage-focus:none;; click new-tab;; wait-tabs 0:5 1:6;; quit"
+fi
+
 # The failover types the next account's agent in the pane: here a stand-in that only says so, not
 # the real CLI (which would start with the developer's own account).
 printf '#!/bin/sh\necho "stand-in agent $*"\nexec sleep 60\n' > "$WORK/bin/stand-in-agent"; chmod +x "$WORK/bin/stand-in-agent"
-mkdir -p "$WORK/data-ade-profiles-monitor"
+mkdir -p "$WORK/data-ade-profiles-monitor" "$TERNARYCODE_AGENT_HOME/.codex"
+printf '{"access_token":"fixture"}\n' > "$TERNARYCODE_AGENT_HOME/.codex/auth.json"
 printf '{"presets":[{"id":"claude","name":"Claude Code","agent":"claude","command":"%s"},{"id":"codex","name":"Codex","agent":"codex","command":"%s"},{"id":"antigravity","name":"Antigravity CLI","agent":"antigravity","command":"%s"}]}\n' \
     "$WORK/bin/stand-in-agent" "$WORK/bin/stand-in-agent" "$WORK/bin/stand-in-agent" > "$WORK/data-ade-profiles-monitor/settings.json"
-run ade-profiles-monitor 60 "sleep 1000;; action add-project $P1;; sleep 1200;; set-failover manual;; trigger-limit claude1;; sleep 500;; expect-shown rate-limit-banner:2;; shot e2e-ade-failover;; set-failover auto;; trigger-limit claude1;; sleep 500;; wait-toast auto-resumed|otomatis dilanjutkan;; action profiles;; sleep 600;; expect-dialog open;; expect-shown settings-body;; shot e2e-ade-profiles;; scroll settings-body@0.5,0.5 -260;; sleep 300;; click profiles-add;; sleep 400;; expect-shown profile-editor-modal;; shot e2e-ade-account-popup;; key esc;; sleep 400;; expect-hidden profile-editor-modal;; expect-dialog open;; key esc;; sleep 500;; expect-dialog closed;; action monitor;; sleep 600;; expect-dialog open;; key esc;; sleep 500;; expect-dialog closed;; wait-shown usage-meter;; click usage-meter;; sleep 400;; expect-shown monitor-popover;; shot e2e-ade-popover;; click usage-meter;; sleep 300;; expect-hidden monitor-popover;; quit"
+run ade-profiles-monitor 60 "sleep 1000;; action add-project $P1;; sleep 1200;; set-failover manual;; trigger-limit claude1;; sleep 500;; expect-shown rate-limit-banner:2;; shot e2e-ade-failover;; set-failover auto;; trigger-limit claude1;; sleep 500;; wait-toast auto-resumed|otomatis dilanjutkan;; wait-shown usage-focus:chatgpt1;; hook 2 claude SessionEnd;; sleep 200;; expect-shown usage-focus:chatgpt1;; action profiles;; sleep 600;; expect-dialog open;; expect-shown settings-body;; shot e2e-ade-profiles;; scroll settings-body@0.5,0.5 -260;; sleep 300;; click profiles-add;; sleep 400;; expect-shown profile-editor-modal;; shot e2e-ade-account-popup;; key esc;; sleep 400;; expect-hidden profile-editor-modal;; expect-dialog open;; key esc;; sleep 500;; expect-dialog closed;; action monitor;; sleep 600;; expect-dialog open;; key esc;; sleep 500;; expect-dialog closed;; wait-shown usage-meter;; click usage-meter;; sleep 400;; expect-shown monitor-popover;; expect-shown usage-selected:chatgpt1;; shot e2e-ade-popover;; click usage-meter;; sleep 300;; expect-hidden monitor-popover;; quit"
 
 # 4. Phone Pairing view, QR code rendering, and real Mobile Companion HTTP/SSE/Input API handshake.
 PAIRPORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')

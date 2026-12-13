@@ -249,7 +249,13 @@ impl App {
             .iter()
             .enumerate()
             .map(|(i, tab)| {
-                let label = tab.title.clone().unwrap_or_else(|| self.leaf_label(tab.focused));
+                let mut label = tab.title.clone().unwrap_or_else(|| self.leaf_label(tab.focused));
+                if let Some(pane) = self.panes.get(&tab.focused)
+                    && let Some(id) = self.distinct_account(pane)
+                    && pane.tracker.agent.or(pane.last_agent).is_some_and(|a| a.label() == label)
+                {
+                    label = format!("{label} · {id}");
+                }
                 let waiting = tab
                     .layout
                     .panes()
@@ -535,10 +541,12 @@ impl App {
                                 for (i, label, waiting, doing, focused, progress, web, agent) in &tabs {
                                     let dragging = self.tab_drag == Some(*i);
                                     let on = on_terminal && *i == active_tab;
-                                    let (r, close) = terminal_tab(ui, label, waiting.as_ref().map(|w| w.0), on, dragging, tabs.len() > 1, *progress, *web, *agent);
-                                    if close {
+                                    let (r, close) = terminal_tab(ui, label, waiting.as_ref().map(|w| w.0), on, dragging, *progress, *web, *agent);
+                                    if close.clicked() || close.middle_clicked() || r.middle_clicked() {
                                         self.actions.push(Action::CloseTab(*i));
                                     }
+                                    #[cfg(debug_assertions)]
+                                    crate::devtest::record(format!("tab-close:{i}"), close.rect);
                                     if on && scroll_to_active {
                                         r.scroll_to_me(None);
                                     }
@@ -549,11 +557,8 @@ impl App {
                                     if r.hovered() || r.is_pointer_button_down_on() {
                                         self.tabs_hot = true;
                                     }
-                                    if r.clicked() && !close {
+                                    if r.clicked() && !close.clicked() {
                                         self.actions.push(Action::SelectTab(*i));
-                                    }
-                                    if r.middle_clicked() && tabs.len() > 1 {
-                                        self.actions.push(Action::CloseTab(*i));
                                     }
                                     // Dragged: along the strip to reorder, onto a pane to split it.
                                     if r.drag_started() && tabs.len() > 1 {
@@ -562,12 +567,15 @@ impl App {
                                     let hint = if tabs.len() > 1 {
                                         t("Drag to reorder, or onto a pane to split it").to_string()
                                     } else {
-                                        kit::tip(t("Split Right"), Action::SplitRight)
+                                        t("Closing the last tab opens a fresh terminal").to_string()
                                     };
                                     let mut tip = match waiting {
                                         Some((_, said)) => format!("{said}\n{hint}"),
                                         None => hint,
                                     };
+                                    if let Some(id) = self.panes.get(focused).and_then(|p| p.active_profile.as_deref()) {
+                                        tip = format!("{}\n{tip}", tf("Session account: {}", &[id]));
+                                    }
                                     if let Some(doing) = doing {
                                         tip = format!("{doing}\n{tip}");
                                     }
@@ -2388,11 +2396,10 @@ fn terminal_tab(
     waiting: Option<Status>,
     on: bool,
     dragging: bool,
-    closable: bool,
     progress: Option<(u8, Option<u8>)>,
     web: Option<bool>,
     agent: Option<tc_core::agent::AgentKind>,
-) -> (egui::Response, bool) {
+) -> (egui::Response, egui::Response) {
     let p = style::pal(ui);
     let dark = ui.visuals().dark_mode;
     let font = style::medium(12.5);
@@ -2402,12 +2409,11 @@ fn terminal_tab(
     // Something waiting, failed or finished: a dot after the label.
     let dot = waiting.filter(|s| matches!(s, Status::NeedsInput | Status::Failed(_) | Status::Done | Status::CommandDone));
     let dot_w = if dot.is_some() { 7.0 + 6.0 } else { 0.0 };
-    let close_w = if closable { 4.0 + 14.0 } else { 0.0 };
-    let w = 10.0 + 13.0 + 7.0 + galley.size().x + dot_w + close_w + if closable { 4.0 } else { 10.0 };
+    let w = 10.0 + 13.0 + 7.0 + galley.size().x + dot_w + 4.0 + 14.0 + 4.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click_and_drag());
     let close_rect = Rect::from_center_size(pos2((rect.right() - 4.0 - 7.0).round(), rect.center().y.round()), vec2(16.0, 16.0));
-    let close_resp = closable.then(|| ui.interact(close_rect, resp.id.with("close"), Sense::click()));
-    let close_hot = close_resp.as_ref().is_some_and(egui::Response::hovered);
+    let close_resp = ui.interact(close_rect, resp.id.with("close"), Sense::click());
+    let close_hot = close_resp.hovered();
     let tab_hot = resp.hovered() || close_hot;
     if tab_hot {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2453,17 +2459,13 @@ fn terminal_tab(
         let f = value.map_or(0.3, |v| v.min(100) as f32 / 100.0);
         painter.rect_filled(Rect::from_min_size(track.min, vec2(track.width() * f, 2.0)), CornerRadius::same(1), c);
     }
-    let mut closed = false;
-    if let Some(c) = close_resp {
-        if close_hot {
-            painter.rect_filled(close_rect, CornerRadius::same(4), p.subtle);
-        }
-        if on || tab_hot {
-            kit::paint_close_x(&painter, close_rect.center(), 3.25, if close_hot { p.text } else { p.text_faint });
-        }
-        closed = c.on_hover_text(t("Close Tab")).clicked();
+    if close_hot {
+        painter.rect_filled(close_rect, CornerRadius::same(4), p.subtle);
     }
-    (resp, closed)
+    if on || tab_hot {
+        kit::paint_close_x(&painter, close_rect.center(), 3.25, if close_hot { p.text } else { p.text_faint });
+    }
+    (resp, close_resp.on_hover_text(t("Close Tab")))
 }
 
 /// An open Code Editor file tab inside the unified Center Stage tab strip.

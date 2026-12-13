@@ -1212,7 +1212,11 @@ fn parse_claude_usage_file(path: &Path, fallback_ts: i64, min_cut_unix: i64) -> 
     }
     let mut by_id: HashMap<String, (TokenUsage, i64)> = HashMap::new();
     let mut anons: Vec<(TokenUsage, i64)> = Vec::new();
-    for line in recent_jsonl_lines(path, 8 * 1024 * 1024, 64 * 1024 * 1024, min_cut_unix, |l| l.contains("\"usage\"")) {
+    let imported = imported_ranges(path);
+    for (offset, line) in recent_jsonl_lines(path, 8 * 1024 * 1024, 64 * 1024 * 1024, min_cut_unix, |l| l.contains("\"usage\"")) {
+        if imported.iter().any(|r| r.contains(&offset)) {
+            continue;
+        }
         let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
         if !v["type"].as_str().is_none_or(|t| t == "assistant") {
             continue;
@@ -1273,11 +1277,15 @@ fn parse_codex_usage_file(path: &Path, fallback_ts: i64, min_cut_unix: i64) -> A
     let mut prev_total: Option<(u64, u64, u64)> = None;
     let mut turns: Vec<(i64, TokenUsage)> = Vec::new();
     let mut best_rl: Option<(i64, bool, Value)> = None;
-    for line in &lines {
+    let imported = imported_ranges(path);
+    for (offset, line) in &lines {
+        // Keep cumulative counts as a baseline, but never charge the receiving account
+        // for earlier turns or use the previous account's quota/plan.
+        let local = !imported.iter().any(|r| r.contains(offset));
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
         let payload = &v["payload"];
         let ev_ts = v["timestamp"].as_str().and_then(parse_iso_unix).unwrap_or(fallback_ts);
-        if payload["rate_limits"].is_object() {
+        if local && payload["rate_limits"].is_object() {
             let rl = &payload["rate_limits"];
             let is_primary_id = rl["limit_id"].as_str().is_none_or(|id| id == "codex");
             let has_window = rl["primary"].is_object() || rl["secondary"].is_object();
@@ -1338,7 +1346,7 @@ fn parse_codex_usage_file(path: &Path, fallback_ts: i64, min_cut_unix: i64) -> A
         if let Some(cur) = cur_total {
             prev_total = Some(cur);
         }
-        if delta.total() > 0 || delta.cache_read > 0 {
+        if local && (delta.total() > 0 || delta.cache_read > 0) {
             turns.push((ev_ts, delta));
         }
     }
@@ -1372,7 +1380,7 @@ fn parse_agy_usage_file(path: &Path, fallback_ts: i64, cut_7d: i64) -> Arc<Cache
         l.contains("\"input_tokens\"") || l.contains("\"output_tokens\"") || l.contains("\"USER_INPUT\"")
     });
     let mut events = Vec::new();
-    for line in lines {
+    for (_, line) in lines {
         let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
         let ts = v["created_at"]
             .as_str()
@@ -1403,15 +1411,48 @@ fn parse_agy_usage_file(path: &Path, fallback_ts: i64, cut_7d: i64) -> Arc<Cache
     parsed
 }
 
-/// Atomically copies `src` to `dst` if `dst` is missing or older/different than `src`.
-fn copy_if_newer(src: &Path, dst: &Path) -> bool {
+// A resumed transcript is append-only. Record just the ranges copied from elsewhere,
+// not the transcript itself, so A -> B -> A still counts A's original turns once.
+fn imported_ranges(path: &Path) -> Vec<std::ops::Range<u64>> {
+    let Ok(bytes) = fs::read(path.with_extension("tc-imports")) else { return Vec::new() };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn record_import(tmp: &Path, dst: &Path) -> std::io::Result<bool> {
+    let len = fs::metadata(tmp)?.len();
+    let mut start = 0;
+    let mut ranges = Vec::new();
     if dst.is_file() {
-        let same_or_newer = modified(dst) >= modified(src)
-            && fs::metadata(dst).ok().map(|m| m.len()) == fs::metadata(src).ok().map(|m| m.len());
-        if same_or_newer {
-            return true;
+        let mut old = BufReader::new(File::open(dst)?);
+        let mut new = File::open(tmp)?;
+        let mut buf = [0; 8192];
+        let mut other = [0; 8192];
+        loop {
+            let n = old.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            new.read_exact(&mut other[..n])?;
+            if buf[..n] != other[..n] {
+                // Independent edits on both accounts: use a handoff instead of overwriting
+                // either conversation or charging its previous turns to the other account.
+                return Err(std::io::Error::other("Session histories have diverged"));
+            }
+            start += n as u64;
         }
+        if start == len {
+            return Ok(false);
+        }
+        ranges = imported_ranges(dst);
     }
+    ranges.push(start..len);
+    tc_core::persist::save_json(&dst.with_extension("tc-imports"), &ranges)?;
+    Ok(true)
+}
+
+/// Replace a transcript only if the source extends it. Never unlink a working destination
+/// when an atomic replacement fails (for example, an open file on Windows).
+fn copy_if_newer(src: &Path, dst: &Path) -> bool {
     let Some(dir) = dst.parent() else { return false };
     if fs::create_dir_all(dir).is_err() {
         return false;
@@ -1423,20 +1464,20 @@ fn copy_if_newer(src: &Path, dst: &Path) -> bool {
         std::process::id(),
         dst.file_name().and_then(|n| n.to_str()).unwrap_or("session")
     ));
-    if fs::copy(src, &tmp).is_err() {
+    let copy = fs::copy(src, &tmp).and_then(|_| record_import(&tmp, dst));
+    if !matches!(copy, Ok(true)) {
         let _ = fs::remove_file(&tmp);
-        return false;
+        return copy.is_ok();
     }
     if fs::rename(&tmp, dst).is_ok() {
         true
     } else {
-        // Windows rename onto an existing file fails: remove target and retry once.
-        let _ = fs::remove_file(dst);
-        let ok = fs::rename(&tmp, dst).is_ok();
-        if !ok {
-            let _ = fs::remove_file(&tmp);
+        let mut ranges = imported_ranges(dst);
+        if ranges.pop().is_some() {
+            let _ = tc_core::persist::save_json(&dst.with_extension("tc-imports"), &ranges);
         }
-        ok
+        let _ = fs::remove_file(&tmp);
+        false
     }
 }
 
@@ -1777,17 +1818,16 @@ fn apply_codex_window(
     }
     let mut used = obj["used_percent"].as_f64().map(|v| (v as f32).clamp(0.0, 100.0));
     let mins = obj["window_minutes"].as_u64().and_then(|v| u32::try_from(v).ok());
-    let mut resets = obj["resets_at"].as_i64();
+    let resets = obj["resets_at"].as_i64();
     if used.is_none() && resets.is_none() {
         return (None, None);
     }
     let mut expired_reset = None;
-    // If the provider window already rolled past its reset time, report 0% and clear stale reset.
+    // A reset invalidates the observation. Only the provider can report a real 0%.
     if let Some(r) = resets
         && r <= now_unix
     {
-        used = Some(0.0);
-        resets = None;
+        used = None;
         expired_reset = Some(r);
     }
     let is_short = match mins {
@@ -1940,7 +1980,7 @@ fn read_claude_account_state(root: &Path, now_unix: i64, report: &mut ProfileUsa
         let window_start = match resets {
             Some(r) if r <= now_unix => {
                 // Cached utilization belongs to a window that already reset: exclude pre-reset tokens.
-                pct = Some(0.0);
+                pct = None;
                 resets = None;
                 Some(r.max(now_unix - span_secs))
             }
@@ -1998,7 +2038,7 @@ fn read_claude_account_state(root: &Path, now_unix: i64, report: &mut ProfileUsa
 /// Reads recent lines matching `needle` from a JSONL file: full stream up to `max_full`, else
 /// reverse 256 KB chunks from EOF (up to `max_scan` bytes) stopping once line timestamps drop
 /// below `min_cut_unix - 3600`, returned in chronological order.
-fn recent_jsonl_lines(path: &Path, max_full: u64, max_scan: u64, min_cut_unix: i64, match_line: fn(&str) -> bool) -> Vec<String> {
+fn recent_jsonl_lines(path: &Path, max_full: u64, max_scan: u64, min_cut_unix: i64, match_line: fn(&str) -> bool) -> Vec<(u64, String)> {
     let Ok(meta) = fs::metadata(path) else { return Vec::new() };
     let len = meta.len();
     let Ok(mut f) = File::open(path) else { return Vec::new() };
@@ -2006,11 +2046,13 @@ fn recent_jsonl_lines(path: &Path, max_full: u64, max_scan: u64, min_cut_unix: i
         let mut lines = Vec::new();
         let mut reader = BufReader::new(f);
         let mut raw = Vec::new();
+        let mut offset = 0;
         while reader.read_until(b'\n', &mut raw).unwrap_or(0) > 0 {
             let s = String::from_utf8_lossy(&raw);
             if match_line(&s) {
-                lines.push(s.trim_end_matches(['\r', '\n']).to_string());
+                lines.push((offset, s.trim_end_matches(['\r', '\n']).to_string()));
             }
+            offset += raw.len() as u64;
             raw.clear();
         }
         return lines;
@@ -2021,7 +2063,7 @@ fn recent_jsonl_lines(path: &Path, max_full: u64, max_scan: u64, min_cut_unix: i
     let mut pos = len;
     let mut carry = Vec::<u8>::new();
     let mut skip_oversized = false;
-    let mut rev_lines = Vec::<String>::new();
+    let mut rev_lines = Vec::new();
     let stop_before = min_cut_unix.saturating_sub(3_600);
     while pos > floor {
         let start = pos.saturating_sub(CHUNK).max(floor);
@@ -2089,7 +2131,7 @@ fn recent_jsonl_lines(path: &Path, max_full: u64, max_scan: u64, min_cut_unix: i
                     chunk_oldest_ts = Some(chunk_oldest_ts.map_or(ts, |o| o.min(ts)));
                 }
                 if match_line(trimmed) {
-                    rev_lines.push(trimmed.to_string());
+                    rev_lines.push((start + line_start as u64, trimmed.to_string()));
                 }
             }
             if line_start == slice_start {
@@ -2104,7 +2146,7 @@ fn recent_jsonl_lines(path: &Path, max_full: u64, max_scan: u64, min_cut_unix: i
     if pos == 0 && !carry.is_empty() && let Ok(s) = std::str::from_utf8(&carry) {
         let trimmed = s.trim_end_matches(['\r', '\n']);
         if match_line(trimmed) {
-            rev_lines.push(trimmed.to_string());
+            rev_lines.push((0, trimmed.to_string()));
         }
     }
     rev_lines.reverse();
@@ -2355,7 +2397,8 @@ pub fn profile_usage(agent: AgentKind, root: &Path) -> ProfileUsageReport {
             let mut server_weekly = WindowQuota::default();
             let mut expired_5h_reset: Option<i64> = None;
             let mut expired_long_reset: Option<i64> = None;
-            if let Some((_, _, (pt, w5, wl, e5, el))) = best_rl {
+            if let Some((ts, _, (pt, w5, wl, e5, el))) = best_rl {
+                report.quota_fetched_at_unix = Some(ts);
                 if let Some(p) = pt {
                     report.plan_type = Some(p);
                 }
@@ -2372,14 +2415,14 @@ pub fn profile_usage(agent: AgentKind, root: &Path) -> ProfileUsageReport {
             if has_srv_5h {
                 report.window_5h.used_percent = server_5h.used_percent;
                 report.window_5h.window_minutes = server_5h.window_minutes.or(Some(300));
-                report.window_5h.resets_at_unix = server_5h.resets_at_unix;
+                report.window_5h.resets_at_unix = server_5h.resets_at_unix.filter(|&ts| ts > now_unix);
             } else if !has_srv_long && !turn_tokens.is_empty() {
                 report.window_5h.window_minutes = Some(300);
             }
             if has_srv_long {
                 report.window_weekly.used_percent = server_weekly.used_percent;
                 report.window_weekly.window_minutes = server_weekly.window_minutes.or(Some(10_080));
-                report.window_weekly.resets_at_unix = server_weekly.resets_at_unix;
+                report.window_weekly.resets_at_unix = server_weekly.resets_at_unix.filter(|&ts| ts > now_unix);
             } else if !has_srv_5h && !turn_tokens.is_empty() {
                 report.window_weekly.window_minutes = Some(10_080);
             }
@@ -2675,16 +2718,11 @@ pub fn parse_agy_usage_json(raw: &str, now_unix: i64) -> Option<AgyQuotaSnapshot
 /// quota percentages and exact reset timestamps.
 pub fn apply_agy_quota(report: &mut ProfileUsageReport, snap: &AgyQuotaSnapshot) {
     let ref_now = snap.fetched_at_unix;
-    let mut groups = snap.groups.clone();
-    for g in &mut groups {
-        for b in &mut g.buckets {
-            if b.resets_at_unix.is_some_and(|ts| ts <= ref_now) {
-                b.remaining_fraction = 1.0;
-                b.resets_at_unix = None;
-            }
-        }
-    }
-    report.quota_groups = groups;
+    report.quota_groups.clone_from(&snap.groups);
+    report.window_5h.used_percent = None;
+    report.window_5h.resets_at_unix = None;
+    report.window_weekly.used_percent = None;
+    report.window_weekly.resets_at_unix = None;
     report.quota_fetched_at_unix = Some(snap.fetched_at_unix);
 
     // Pick the most-consumed (lowest remaining) active bucket for each window across model groups.
@@ -2692,6 +2730,9 @@ pub fn apply_agy_quota(report: &mut ProfileUsageReport, snap: &AgyQuotaSnapshot)
     let mut best_wk: Option<(f32, Option<i64>)> = None;
     for g in &report.quota_groups {
         for b in &g.buckets {
+            if b.resets_at_unix.is_some_and(|ts| ts <= ref_now) {
+                continue;
+            }
             let used_pct = ((1.0 - b.remaining_fraction) * 100.0).clamp(0.0, 100.0);
             match b.window.as_str() {
                 "5h" => {
@@ -3109,18 +3150,28 @@ mod tests {
         assert!(copy_session_between_roots(AgentKind::Claude, proj, &from, &to, sid));
         let dst = to.join("projects/-work-app").join(format!("{sid}.jsonl"));
         assert!(dst.is_file());
-        // Round-trip failover: updating `dst` to be newer and copying back overwrites stale `src`!
+        assert_eq!(profile_usage(AgentKind::Claude, &to).recent_24h.total(), 0);
+        // The resumed account only pays for new turns, even after a round trip.
         let newer = concat!(
             "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":500,\"output_tokens\":10}}}\n",
             "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":500,\"output_tokens\":120}}}\n",
         );
-        fs::write(&dst, newer).unwrap();
+        let original = fs::read_to_string(&dst).unwrap();
+        fs::write(&dst, original + newer).unwrap();
+        // Deduplicating by message.id keeps the FINAL/max output tokens (120, not 10!).
+        let dedup = profile_usage(AgentKind::Claude, &to).recent_24h;
+        assert_eq!((dedup.input, dedup.output), (500, 120));
         age(&src, 60);
         assert!(copy_session_between_roots(AgentKind::Claude, proj, &to, &from, sid));
         assert!(fs::read_to_string(&src).unwrap().contains("\"output_tokens\":120"));
-        // Deduplicating by message.id keeps the FINAL/max output tokens (120, not 10!).
-        let dedup = profile_usage(AgentKind::Claude, &from).recent_24h;
-        assert_eq!((dedup.input, dedup.output), (500, 120));
+        assert_eq!(profile_usage(AgentKind::Claude, &from).recent_24h.total(), 2700);
+
+        let before = fs::read(&dst).unwrap();
+        let fork = fs::read_to_string(&src).unwrap().replace("1200", "1234");
+        fs::write(&src, fork).unwrap();
+        assert!(!copy_session_between_roots(AgentKind::Claude, proj, &from, &to, sid));
+        assert_eq!(fs::read(&dst).unwrap(), before);
+        assert_eq!(profile_usage(AgentKind::Claude, &to).recent_24h.total(), 620);
 
         // Leading dash (CLI flag injection) and path traversal must be rejected.
         assert!(!copy_session_between_roots(AgentKind::Claude, proj, &from, &to, "../evil"));
@@ -3137,6 +3188,39 @@ mod tests {
         );
         assert!(copy_session_between_roots(AgentKind::Gemini, proj, &gfrom, &gto, "g123-abcd"));
         assert!(gto.join(".gemini/tmp/app/chats/session-2026-11-23-g123.jsonl").is_file());
+    }
+
+    #[test]
+    fn codex_handoff_keeps_quota_and_cumulative_deltas_local() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        let file = "sessions/2026/12/01/rollout-1.jsonl";
+        let row = |total, pct, reset| format!("{}\n", serde_json::json!({
+            "payload": {"info":{"total_token_usage":{"input_tokens":total}},
+                "rate_limits":{"primary":{"used_percent":pct,"window_minutes":300,"resets_at":reset}}}
+        }));
+        let now = unix_secs(SystemTime::now());
+        let prefix = format!("{{\"payload\":{{\"id\":\"worker\"}}}}\n{}", row(500, 81, now + 60));
+        write(&a.join(file), &prefix);
+        assert!(copy_session_between_roots(AgentKind::Codex, tmp.path(), &a, &b, "worker"));
+        let imported = profile_usage(AgentKind::Codex, &b);
+        assert!(imported.quota_fetched_at_unix.is_none());
+        assert_eq!(imported.recent_24h.total(), 0);
+        let next = prefix + &row(700, 12, now + 90);
+        write(&b.join(file), &next);
+        let rep = profile_usage(AgentKind::Codex, &b);
+        assert_eq!(rep.recent_24h.total(), 200);
+        assert_eq!(rep.window_5h.used_percent, Some(12.0));
+        assert!(rep.quota_fetched_at_unix.is_some());
+        assert!(copy_session_between_roots(AgentKind::Codex, tmp.path(), &b, &a, "worker"));
+        let original = profile_usage(AgentKind::Codex, &a);
+        assert_eq!(original.window_5h.used_percent, Some(81.0));
+        assert_eq!(original.recent_24h.total(), 500);
+        write(&b.join(file), &(next + &row(710, 97, now - 1)));
+        let reset = profile_usage(AgentKind::Codex, &b);
+        assert_eq!(reset.window_5h.used_percent, None);
+        assert_eq!(reset.window_5h.resets_at_unix, None);
     }
 
     #[test]

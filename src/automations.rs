@@ -2744,6 +2744,13 @@ impl App {
         let Some(idx) = self.automations.iter().position(|a| a.id == auto_id) else {
             return;
         };
+        // Validate before cancelling a previous run. A pinned profile must not silently
+        // execute with the default login if it has since been disabled or removed.
+        let agent = self.automations[idx].agent;
+        let pinned = self.automations[idx].profile_id.clone();
+        if profiles::supports_profile(agent) && !self.launch_account_available(agent, pinned.as_deref()) {
+            return;
+        }
         let overlap = self.automations[idx].overlap;
         if let Some(active) = self.active_automation_runs.get_mut(auto_id) {
             match overlap {
@@ -2789,6 +2796,7 @@ impl App {
         // Build candidate profiles (pinned or auto-failover sorted by fallback order, healthy first).
         let now_inst = Instant::now();
         let all_profiles = self.effective_profiles();
+        let device = self.active_agy_profile_id();
         let mut candidates: Vec<Option<AgentProfile>> = Vec::new();
         let mut auto_failover = false;
         if profiles::supports_profile(auto.agent) {
@@ -2824,6 +2832,10 @@ impl App {
                 }
             }
         }
+        // A vault snapshot is not an independent login. Never bill a saved account by name
+        // when the CLI would use the device login instead.
+        candidates.retain(|c| c.as_ref().is_none_or(|p| p.agent != AgentKind::Antigravity ||
+            (!self.agy_vault_busy && self.agy_login_pending.is_none() && device.as_ref() == Some(&p.id))));
         // A live run types its own agent's command: only that agent's accounts can be used.
         if auto.execution_mode == ExecutionMode::LiveSession {
             candidates.retain(|c| c.as_ref().is_none_or(|p| p.agent == auto.agent));

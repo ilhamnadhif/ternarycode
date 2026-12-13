@@ -237,6 +237,14 @@ impl Team {
         }
     }
 
+    pub fn rename_profile(&mut self, old: &str, new: &str) {
+        for worker in self.workers.values_mut() {
+            if worker.profile.as_deref() == Some(old) {
+                worker.profile = Some(new.into());
+            }
+        }
+    }
+
     pub fn switching(&mut self, id: PaneId, next: &str, provider: AgentKind) {
         let Some(w) = self.workers.get_mut(&id) else { return };
         let inbox = self.inboxes.entry(w.link.parent).or_default();
@@ -399,6 +407,9 @@ impl App {
             return Err("Parent project or working directory is no longer available.".into());
         }
         let agent = link.provider;
+        if agent == AgentKind::Antigravity && (self.agy_vault_busy || self.agy_login_pending.is_some()) {
+            return Err("Wait for the Antigravity device login change to finish.".into());
+        }
         let profile = if let Some(id) = batch.profile {
             Some(self.profile_by_id(&id).filter(|p| p.enabled && p.agent == agent)
                 .filter(|p| agent != AgentKind::Antigravity || self.is_agy_profile_active(&p.id))

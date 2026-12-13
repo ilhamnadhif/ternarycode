@@ -514,6 +514,8 @@ const STATUS_MAP = {
 };
 const ACCOUNT_MAP = {
   idle: ["done", "Ready"],
+  saved: ["idle", "Saved"],
+  unverified: ["idle", "Unverified"],
   running: ["running", "In use"],
   not_signed_in: ["needs_input", "Not signed in"],
   rate_limited: ["rate_limited", "Limited"],
@@ -1078,10 +1080,13 @@ function currentPane() {
   const panes = (state && state.panes) || [];
   return panes.find((p) => p.id === selectedPaneId) || panes[0] || null;
 }
+function accountReady(p) {
+  return p.enabled && p.signed_in === true && (p.state === "idle" || p.state === "running");
+}
 function healthyProfilesFor(pane) {
   const cross = !state || state.cross_provider !== false;
   return ((state && state.profiles) || [])
-    .filter((p) => p.enabled && p.signed_in !== false && p.state !== "rate_limited" && p.state !== "cooldown" && p.state !== "error" && p.id !== pane.profile && (cross || !pane.provider || p.provider === pane.provider))
+    .filter((p) => accountReady(p) && p.id !== pane.profile && (cross || !pane.provider || p.provider === pane.provider))
     .sort((a, b) => ((pane.provider && a.provider === pane.provider) ? 0 : 1) - ((pane.provider && b.provider === pane.provider) ? 0 : 1));
 }
 function projectTargetForPane(pane) {
@@ -1137,7 +1142,7 @@ async function sendComposer(paneId, inputId) {
 async function switchProfile(paneId, profileId) {
   try {
     await api(`/api/pane/${paneId}/switch-profile`, { method: "POST", body: JSON.stringify({ profile_id: profileId }) });
-    showToast(`Switched to ${profileId}`);
+    showToast(`Requested switch to ${profileId}`);
   } catch {}
 }
 async function closePane(pane) {
@@ -1618,7 +1623,7 @@ function renderQuotaMeter(w) {
   if (!w) return "";
   const pct = w.used_pct != null ? Math.round(w.used_pct) : null;
   const tone = pct == null ? "idle" : pct >= 90 ? "limited" : pct >= 70 ? "input" : "accent";
-  const val = pct != null ? `${pct}%${w.tokens ? ` · ${fmtTokens(w.tokens)}` : ""}` : `${fmtTokens(w.tokens || 0)} tok`;
+  const val = pct != null ? `${pct}%${w.tokens ? ` · ${fmtTokens(w.tokens)}` : ""}` : w.tokens ? `${fmtTokens(w.tokens)} tok` : "Awaiting update";
   const rst = fmtReset(w.resets_at_unix);
   return `<div class="meter">
     <div class="meter-top">
@@ -1626,7 +1631,7 @@ function renderQuotaMeter(w) {
       <span class="meter-val${pct != null && pct >= 70 ? ` c-${tone}` : ""}">${esc(val)}</span>
       ${rst ? `<span class="meter-rst">↺ ${esc(rst)}</span>` : ""}
     </div>
-    <div class="bar"><i class="b-${tone}" style="width:${pct != null ? Math.min(100, Math.max(0, pct)) : 0}%"></i></div>
+    ${pct == null ? "" : `<div class="bar"><i class="b-${tone}" style="width:${Math.min(100, Math.max(0, pct))}%"></i></div>`}
   </div>`;
 }
 
@@ -1635,14 +1640,15 @@ function renderAccountsScreen() {
   const profiles = (state && state.profiles) || [];
   const runningCount = panes.filter((p) => p.status === "running").length;
   const enabledCount = profiles.filter((p) => p.enabled).length;
-  const healthyCount = profiles.filter((p) => p.enabled && p.signed_in !== false && p.state !== "rate_limited" && p.state !== "cooldown" && p.state !== "error").length;
+  const healthyCount = profiles.filter(accountReady).length;
   const tok5h = profiles.reduce((s, p) => s + ((p.window_5h && p.window_5h.tokens) || 0), 0);
   const isAuto = (state && state.failover_mode) === "auto";
 
   const cards = profiles.length ? profiles.map((p, idx) => {
-    const effState = !p.enabled ? "disabled" : (p.state === "idle" && p.signed_in === false ? "not_signed_in" : p.state);
+    const effState = !p.enabled ? "disabled" : p.state !== "idle" ? p.state : p.signed_in == null ? "unverified" : p.signed_in ? "idle" : "not_signed_in";
     const acc = ACCOUNT_MAP[effState] || ["idle", String(p.state || "").replace("_", " ")];
     const hint = p.account_hint ? `${p.provider} · ${p.account_hint}` : p.provider;
+    const tokens = (p.tokens_in || 0) + (p.tokens_out || 0);
     return `<div class="card acct-card" style="margin-bottom:10px${p.enabled ? "" : ";opacity:.55"}">
       <div class="acct-top">
         ${agentTile(p.provider, 22)}
@@ -1656,9 +1662,10 @@ function renderAccountsScreen() {
         </div>
         ${statusPill(acc[0], acc[1])}
       </div>
+      ${p.state === "saved" ? `<div class="acct-hint">Cached usage · Change device login on desktop</div>` : ""}
       ${renderQuotaMeter(p.window_5h)}
       ${renderQuotaMeter(p.window_weekly)}
-      ${!p.window_5h && !p.window_weekly ? `<div class="mono" style="font-size:11px;color:var(--text-3)">Usage: ${fmtTokens((p.tokens_in || 0) + (p.tokens_out || 0))} tokens</div>` : ""}
+      ${!p.window_5h && !p.window_weekly && p.state !== "saved" ? `<div class="acct-hint">${tokens ? `Local activity: ${fmtTokens(tokens)} tokens` : "No usage reported yet"}</div>` : ""}
     </div>`;
   }).join("") : `<div class="card" style="padding:16px;color:var(--text-2)">No AI agent accounts configured on this host yet.</div>`;
 
@@ -1702,7 +1709,7 @@ function renderSpawnSheetHtml() {
   const activeOpt = AGENT_OPTS.find((a) => a.slug === spawnSheet.agent) || AGENT_OPTS[0];
   const allSess = wt ? (wt.sessions || []) : (project.sessions || []);
   const agentSess = spawnSheet.agent === "shell" ? [] : allSess.filter((s) => normalizeAgent(s.agent) === spawnSheet.agent);
-  const profiles = activeOpt.prof ? (state.profiles || []).filter((p) => p.enabled && normalizeAgent(p.provider) === spawnSheet.agent) : [];
+  const profiles = activeOpt.prof ? (state.profiles || []).filter((p) => p.enabled && p.state !== "saved" && p.signed_in !== false && normalizeAgent(p.provider) === spawnSheet.agent) : [];
   const sub = wt ? `${project.name} › ${wt.name}${wt.branch ? ` · ${wt.branch}` : ""}` : (project.branch ? `${project.name} · ${project.branch}` : project.name);
   const targetId = wt ? wt.id : project.id;
 

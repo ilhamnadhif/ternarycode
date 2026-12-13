@@ -16,6 +16,18 @@ ternarycode call agent_status
 
 Use an installed provider: `claude`, `codex`, `devin`, `opencode`, `antigravity` or `gemini`. The provider is a CLI, not a model family. `model` is an optional CLI model ID or alias; `effort` is supported separately by Claude Code, Codex and Antigravity. Use a supported combination for your account. For example, use `{"provider":"devin","model":"sonnet","tasks":[{"title":"Review","prompt":"Review the staged changes."}]}` to run Sonnet via Devin CLI. To choose an account, pass its enabled TernaryCode `profile` ID. Antigravity requires the active login.
 
+## Accounts and usage
+
+The toolbar follows the focused terminal, including a split pane or a worker. A plain shell shows **Accounts** instead of another tab's quota. If more than one account is configured for a provider, the sidebar shows the launch account beside ordinary sessions. Open the toolbar menu to compare accounts without changing sessions.
+
+- **Claude and Codex:** Use **Switch** to restart only this tab. TernaryCode resumes the conversation by ID when possible. For isolated accounts it copies the transcript, not the login. New copies include a `.tc-imports` sidecar so inherited turns and quota reports do not count against the receiving account. If the histories diverged, neither is overwritten.
+- **Antigravity:** There is one shared device login. **Use login** changes it without restarting an existing tab. **Switch** changes the login if necessary and restarts the selected tab. Other running processes may retain their original login. **At launch** identifies that original account, not a guarantee about billing. Saved accounts show their last sync, never the device's current usage.
+- **Hand off:** Changing providers, or switching without a usable native resume, can share a redacted summary of the task and recent terminal output with the destination. Review the destination before confirming.
+
+Percentages are **used**, not remaining. The toolbar shows the highest reported window for that account. Local activity, configured budgets and cached reports are labeled separately. TernaryCode rescans on activity, focus changes and periodically while open. A refresh can only show what the CLI has reported; a reset without a new reading is not a measured 0%.
+
+Closing the last terminal tab leaves a new shell in the project. If a program is still running, confirm or cancel before closing it.
+
 ## Monitoring and closing
 
 - `agent_spawn` returns the created pane IDs and a cursor. One parent may have eight children, with 32 total per app. Children cannot create another level. Each child uses the parent's working directory and its own PTY. Assign different output files; simultaneous edits can conflict. Launching a real agent can use paid quota.

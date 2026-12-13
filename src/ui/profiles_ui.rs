@@ -46,12 +46,13 @@ fn profile_pill(state: ProfileState, enabled: bool, auth: AuthStatus, exhausted:
         return Pill::State(Status::Idle, t("Off"));
     }
     match state {
-        ProfileState::Running => Pill::State(Status::Running, t("In use")),
         ProfileState::RateLimited => Pill::Icon(icons::HOURGLASS_MEDIUM, t("Limited"), p.rate_limited),
         ProfileState::Cooldown => Pill::Icon(icons::HOURGLASS_MEDIUM, t("Cooling down"), p.cooldown),
         ProfileState::Error => Pill::State(Status::Failed(1), t("Error")),
+        _ if exhausted => Pill::Icon(icons::HOURGLASS_MEDIUM, t("Limited"), p.rate_limited),
+        ProfileState::Running => Pill::State(Status::Running, t("Running")),
         ProfileState::Idle if auth == AuthStatus::NotSignedIn => Pill::Icon(icons::KEY, t("Not signed in"), p.warn),
-        ProfileState::Idle if exhausted => Pill::Icon(icons::HOURGLASS_MEDIUM, t("Limited"), p.rate_limited),
+        ProfileState::Idle if auth == AuthStatus::Unknown => Pill::State(Status::Idle, t("Unverified")),
         ProfileState::Idle => Pill::State(Status::Done, t("Ready")),
     }
 }
@@ -220,7 +221,7 @@ fn meter_rest(painter: &egui::Painter, m: &Meter, pct_w: f32) -> f32 {
 }
 
 /// An account's usage windows (5h and the week, or what the provider has), as meters.
-pub(super) fn profile_meters(prof: &AgentProfile, rt: &profiles::ProfileRuntime, now_unix: i64, now: Instant, with_tokens: bool) -> Vec<Meter> {
+pub(super) fn profile_meters(prof: &AgentProfile, rt: &profiles::ProfileRuntime, now_unix: i64) -> Vec<Meter> {
     let mut out = Vec::new();
     if rt.has_window_5h(prof) {
         let pct = rt.quota_5h_used_pct(prof);
@@ -228,9 +229,9 @@ pub(super) fn profile_meters(prof: &AgentProfile, rt: &profiles::ProfileRuntime,
         out.push(Meter {
             label: rt.window_5h_label(),
             pct,
-            tokens: ((with_tokens || pct.is_none()) && tok > 0).then(|| tf("{} tok", &[&profiles::format_tokens(tok)])),
+            tokens: (tok > 0).then(|| tf("{} tok", &[&profiles::format_tokens(tok)])),
             turns: rt.usage.window_5h.turns,
-            reset: rt.window_5h_reset_secs(now_unix, now).map(short_countdown),
+            reset: rt.window_5h_reset_secs(now_unix).map(short_countdown),
         });
     }
     if rt.has_window_weekly(prof) {
@@ -240,12 +241,22 @@ pub(super) fn profile_meters(prof: &AgentProfile, rt: &profiles::ProfileRuntime,
         out.push(Meter {
             label,
             pct,
-            tokens: ((with_tokens || pct.is_none()) && tok > 0).then(|| tf("{} tok", &[&profiles::format_tokens(tok)])),
+            tokens: (tok > 0).then(|| tf("{} tok", &[&profiles::format_tokens(tok)])),
             turns: rt.usage.window_weekly.turns,
             reset: rt.window_weekly_reset_secs(now_unix).map(short_countdown),
         });
     }
     out
+}
+
+pub(super) fn group_meters(group: &tc_agent::sessions::QuotaGroup, now_unix: i64) -> Vec<Meter> {
+    group.buckets.iter().map(|b| {
+        let valid = b.resets_at_unix.is_none_or(|ts| ts > now_unix);
+        let label = if b.window == "weekly" { "Wk".into() } else { b.window.clone() };
+        let pct = valid.then(|| ((1.0 - b.remaining_fraction) * 100.0).clamp(0.0, 100.0));
+        let reset = b.resets_at_unix.filter(|_| valid).map(|ts| short_countdown(ts.saturating_sub(now_unix) as u64));
+        Meter { label, pct, tokens: None, turns: 0, reset }
+    }).collect()
 }
 
 /// What the ⋯ menu of an account asked for.
@@ -273,7 +284,7 @@ impl App {
         {
             ui.data_mut(|d| d.remove::<usize>(drag_id));
         }
-        let summary = [(t("Agents running"), ""), (t("Healthy accounts"), ""), (t("Rate-limited"), ""), (t("Tokens · 5h"), ""), (t("Tokens · week"), "")];
+        let summary = [(t("Agents running"), ""), (t("Healthy accounts"), ""), (t("Rate-limited"), ""), (t("Tokens · 5h"), ""), (t("Tokens · long window"), "")];
         if any_hit(search, &summary) {
             self.usage_summary(ui);
         }
@@ -306,14 +317,14 @@ impl App {
         let healthy = profiles
             .iter()
             .filter(|pr| {
-                if !pr.enabled {
+                if !pr.enabled || (pr.agent == AgentKind::Antigravity && !self.is_agy_profile_active(&pr.id)) {
                     return false;
                 }
                 let rt = self.profiles_rt.get(&pr.id);
                 let auth = rt
                     .map(|r| self.effective_profile_auth(pr, r))
                     .unwrap_or_else(|| self.effective_profile_auth(pr, &Default::default()));
-                auth != AuthStatus::NotSignedIn && rt.is_none_or(|r| r.is_ready(pr, now))
+                matches!(auth, AuthStatus::SignedIn | AuthStatus::ApiKey) && rt.is_none_or(|r| r.is_ready(pr, now))
             })
             .count();
         let cells = [
@@ -321,7 +332,7 @@ impl App {
             (t("Healthy accounts"), format!("{healthy} / {enabled}"), if healthy > 0 { p.ok } else { p.text }),
             (t("Rate-limited"), limited.to_string(), if limited > 0 { p.rate_limited } else { p.text }),
             (t("Tokens · 5h"), profiles::format_tokens(total_5h), p.text),
-            (t("Tokens · week"), profiles::format_tokens(total_weekly), p.text),
+            (t("Tokens · long window"), profiles::format_tokens(total_weekly), p.text),
         ];
         raised(ui, 16, |ui| {
             let w = ui.available_width();
@@ -415,7 +426,7 @@ impl App {
         }
         let can_drag = profiles.len() > 1 && search.trim().is_empty();
         let agy_count = profiles.iter().filter(|pr| pr.agent == AgentKind::Antigravity).count();
-        let agy_busy = self.agy_vault_busy;
+        let agy_busy = self.agy_vault_busy || self.agy_login_pending.is_some();
         let mut row_rects: Vec<Rect> = Vec::with_capacity(profiles.len());
 
         gap(ui);
@@ -431,7 +442,11 @@ impl App {
                 let is_inactive_saved_agy = is_agy && !is_active_agy && is_saved_agy;
                 let is_dragged = dragging == Some(idx);
                 let dir = crate::paths::contract_tilde(&profiles::resolved_config_dir(prof, &home, data));
-                let meters = profile_meters(prof, &rt, now_unix, now, true);
+                let meters = if (is_agy && !is_active_agy) || auth == AuthStatus::NotSignedIn {
+                    Vec::new()
+                } else {
+                    profile_meters(prof, &rt, now_unix)
+                };
                 c.divider();
                 let fill = if is_dragged {
                     p.accent_tint
@@ -483,12 +498,12 @@ impl App {
                     swr.on_hover_text(t("In the failover order"));
                     right = sw.left() - 10.0;
                     if is_inactive_saved_agy {
-                        let bw = kit::button_width(ui, Some(icons::USER_SWITCH), t("Switch"), None, true);
+                        let bw = kit::button_width(ui, Some(icons::USER_SWITCH), t("Use login"), None, true);
                         let br = Rect::from_min_size(pos2(right - bw, cy - 11.0), vec2(bw, 22.0));
                         let b = ui
                             .scope_builder(egui::UiBuilder::new().max_rect(br), |ui| {
-                                ui.add_enabled_ui(!agy_busy, |ui| {
-                                    kit::button_ex(ui, kit::Kind::Secondary, Some(icons::USER_SWITCH), t("Switch"), true)
+                                ui.add_enabled_ui(prof.enabled && !agy_busy, |ui| {
+                                    kit::button_ex(ui, kit::Kind::Secondary, Some(icons::USER_SWITCH), t("Use login"), true)
                                 })
                                 .inner
                             })
@@ -498,7 +513,7 @@ impl App {
                         let tip = if agy_busy {
                             t("Keyring operation in progress…").to_string()
                         } else {
-                            tf("Switch live Antigravity OS keyring login to {}", &[&prof.id])
+                            tf("Use {} for the shared device login. Open tabs keep their launch account labels.", &[&prof.id])
                         };
                         if b.on_hover_text(tip).clicked() {
                             row_action = Some((prof.id.clone(), RowAction::AgySwitch));
@@ -541,7 +556,7 @@ impl App {
                             if agy_busy {
                                 (t("Switching…"), p.info)
                             } else {
-                                (t("Active"), p.ok)
+                                (t("Device login"), p.ok)
                             }
                         } else {
                             match auth {
@@ -558,7 +573,7 @@ impl App {
                         }
                     }
                     let eff_state = rt.effective_state(now);
-                    let exhausted = rt.is_quota_exhausted(prof, now_unix);
+                    let exhausted = auth != AuthStatus::NotSignedIn && rt.is_quota_exhausted(prof, now_unix);
                     let mut x = avatar.right() + 10.0;
                     let left_clip = Rect::from_min_max(pos2(x, r1.top()), pos2(right.max(x), r1.bottom())).intersect(ui.clip_rect());
                     let lp = ui.painter().with_clip_rect(left_clip);
@@ -569,7 +584,7 @@ impl App {
                     let id_tip = if is_active_agy {
                         t("Active in OS keyring (gemini / antigravity)").to_string()
                     } else if is_inactive_saved_agy {
-                        t("Saved in OS keyring vault (click Switch to activate)").to_string()
+                        t("Saved account. Quota is from the last device sync.").to_string()
                     } else if is_agy {
                         t("Not signed in yet (click Sign in to add this account)").to_string()
                     } else {
@@ -644,13 +659,19 @@ impl App {
                                 row_action = Some((prof.id.clone(), RowAction::SignIn));
                             }
                         }
-                        if kit::menu_item(ui, Some(icons::PENCIL_SIMPLE), t("Edit…"), None, false).clicked() {
+                        let edit = kit::menu_item(ui, Some(icons::PENCIL_SIMPLE), t("Edit…"), None, false);
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record(format!("profile-edit:{}", prof.id), edit.rect);
+                        if edit.clicked() {
                             row_action = Some((prof.id.clone(), RowAction::Edit));
                         }
                         kit::menu_sep(ui);
-                        let can_delete = profiles.len() > 1;
+                        let reason = self.profile_delete_blocker(prof, &profiles);
+                        let can_delete = reason.is_none();
                         let del = ui.add_enabled_ui(can_delete, |ui| kit::menu_item(ui, Some(icons::TRASH), t("Delete…"), None, can_delete)).inner;
-                        let del = if can_delete { del } else { del.on_disabled_hover_text(t("At least one account is needed")) };
+                        #[cfg(debug_assertions)]
+                        if can_delete { crate::devtest::record(format!("profile-remove:{}", prof.id), del.rect); }
+                        let del = if let Some(reason) = reason { del.on_disabled_hover_text(reason) } else { del };
                         if del.clicked() {
                             row_action = Some((prof.id.clone(), RowAction::Delete));
                         }
@@ -659,33 +680,9 @@ impl App {
                     // Row 2: the usage windows (including native multi-group quotas), under the avatar.
                     let indent = 56.0;
                     let room = w - indent;
-                    if !rt.usage.quota_groups.is_empty() {
+                    if auth != AuthStatus::NotSignedIn && !rt.usage.quota_groups.is_empty() {
                         for grp in &rt.usage.quota_groups {
-                            let group_meters: Vec<Meter> = grp
-                                .buckets
-                                .iter()
-                                .map(|b| {
-                                    let expired = b.resets_at_unix.is_some_and(|ts| ts <= now_unix);
-                                    let used_pct = if expired {
-                                        0.0
-                                    } else {
-                                        ((1.0 - b.remaining_fraction) * 100.0).clamp(0.0, 100.0)
-                                    };
-                                    let lbl = match b.window.as_str() {
-                                        "5h" => "5h".to_string(),
-                                        "weekly" => "Wk".to_string(),
-                                        other => other.to_string(),
-                                    };
-                                    let reset = (!expired)
-                                        .then_some(b.resets_at_unix)
-                                        .flatten()
-                                        .and_then(|ts| {
-                                            let rem = ts.saturating_sub(now_unix);
-                                            (rem > 0).then(|| short_countdown(rem as u64))
-                                        });
-                                    Meter { label: lbl, pct: Some(used_pct), tokens: None, turns: 0, reset }
-                                })
-                                .collect();
+                            let group_meters = group_meters(grp, now_unix);
                             if group_meters.is_empty() {
                                 continue;
                             }
@@ -878,41 +875,46 @@ impl App {
         }
     }
 
-    /// Removes an account (at least one stays), and what pointed to it.
+    fn profile_has_session(&self, id: &str) -> bool {
+        self.panes.values().any(|p| p.active_profile.as_deref() == Some(id)
+            && (p.tracker.agent.is_some() || p.resume.is_some() || p.has_pending_command() || self.team.link(p.id).is_some()))
+    }
+
+    fn profile_delete_blocker(&self, pr: &AgentProfile, profiles: &[AgentProfile]) -> Option<&'static str> {
+        if profiles.len() <= 1 {
+            return Some(t("At least one account is needed"));
+        }
+        if self.profile_has_session(&pr.id) {
+            return Some(t("Switch or close the sessions using this account before deleting it."));
+        }
+        if self.agy_vault_busy || (pr.agent == AgentKind::Antigravity && self.agy_login_pending.is_some()) {
+            return Some(t("Wait for the device login change to finish."));
+        }
+        if pr.agent == AgentKind::Antigravity && self.is_agy_profile_active(&pr.id)
+            && profiles.iter().any(|p| p.agent == AgentKind::Antigravity && p.id != pr.id)
+        {
+            return Some(t("Use another Antigravity login before deleting the device account."));
+        }
+        None
+    }
+
     fn delete_profile(&mut self, id: &str) {
         self.ensure_mutable_profiles();
-        if self.settings.profiles.len() <= 1 {
+        let Some(pr) = self.settings.profiles.iter().find(|p| p.id == id) else { return };
+        if let Some(reason) = self.profile_delete_blocker(pr, &self.settings.profiles) {
+            self.toast(reason.into());
             return;
         }
-        let was_agy = self
-            .settings
-            .profiles
-            .iter()
-            .any(|x| x.id == id && x.agent == AgentKind::Antigravity);
-        let was_active_agy = was_agy && self.is_agy_profile_active(id);
+        if pr.agent == AgentKind::Antigravity {
+            self.agy_delete_vault_entry(id.to_string());
+            return;
+        }
+        self.finish_profile_delete(id);
+    }
+
+    pub(crate) fn finish_profile_delete(&mut self, id: &str) {
         self.settings.profiles.retain(|x| x.id != id);
         self.profiles_rt.remove(id);
-        if was_agy {
-            self.agy_delete_vault_entry(id.to_string());
-            if was_active_agy {
-                if let Some(next_saved) = self
-                    .settings
-                    .profiles
-                    .iter()
-                    .find(|p| p.agent == AgentKind::Antigravity && self.is_agy_profile_saved(&p.id))
-                    .map(|p| p.id.clone())
-                {
-                    self.agy_switch_account(next_saved);
-                } else {
-                    // Live keyring still holds the deleted account's token; mark switch time so
-                    // old logs cannot bleed onto any remaining unsaved profile.
-                    self.agy_switched_at = Some(std::time::SystemTime::now());
-                    if !self.settings.profiles.iter().any(|p| p.agent == AgentKind::Antigravity) {
-                        self.force_usage_refresh_now(&self.ctx.clone(), true);
-                    }
-                }
-            }
-        }
         for pane in self.panes.values_mut() {
             if pane.active_profile.as_deref() == Some(id) {
                 pane.active_profile = None;
@@ -927,11 +929,7 @@ impl App {
             }
         }
         for list in self.project_sessions.values_mut() {
-            for item in list {
-                if item.profile_id.as_deref() == Some(id) {
-                    item.profile_id = None;
-                }
-            }
+            list.retain(|item| item.profile_id.as_deref() != Some(id));
         }
         self.sessions_scan_at.clear();
         if self.profile_draft.as_ref().and_then(|d| d.editing_id.as_deref()) == Some(id) {
@@ -939,6 +937,7 @@ impl App {
         }
         self.settings_changed();
         self.recompute_usage_totals();
+        self.force_usage_refresh_now(&self.ctx.clone(), false);
         self.push_companion_now();
         self.toast(tf("Removed account {}.", &[id]));
     }
@@ -953,7 +952,8 @@ impl App {
         let existing = self.effective_profiles();
         let sanitized_id = profiles::sanitize_id(draft.id.trim());
         let id_empty = draft.id.trim().is_empty();
-        let id_dup = !id_empty && existing.iter().any(|x| x.id == sanitized_id && draft.editing_id.as_deref() != Some(x.id.as_str()));
+        let id_dup = !id_empty && (existing.iter().any(|x| x.id == sanitized_id && draft.editing_id.as_deref() != Some(x.id.as_str()))
+            || self.pending_agy_rename.as_ref().is_some_and(|pr| pr.id == sanitized_id));
         let single_folder = !profiles::supports_multi_profile(draft.agent);
         if single_folder {
             draft.use_default_auth = true;
@@ -1039,14 +1039,16 @@ impl App {
                                 c.row(t("Agent"), agent_note, |ui| {
                                     agent_picker(ui, &mut draft);
                                 });
+                                let edit_id = |ui: &mut Ui| {
+                                    let field = mono_field(ui, egui::Id::new("prof-id"), &mut draft.id, "claude2", 140.0, false);
+                                    #[cfg(debug_assertions)]
+                                    crate::devtest::record("profile-id-field", field.rect);
+                                    field.on_hover_text(t("A short name for panes and menus."));
+                                };
                                 if id_dup {
-                                    c.row_note(t("Account id"), t("Another account has this id."), p.err, |ui| {
-                                        mono_field(ui, egui::Id::new("prof-id"), &mut draft.id, "claude2", 140.0, false);
-                                    });
+                                    c.row_note(t("Account id"), t("Another account has this id."), p.err, edit_id);
                                 } else {
-                                    c.row(t("Account id"), t("A short name for panes and menus."), |ui| {
-                                        mono_field(ui, egui::Id::new("prof-id"), &mut draft.id, "claude2", 140.0, false);
-                                    });
+                                    c.row(t("Account id"), t("A short name for panes and menus."), edit_id);
                                 }
                                 c.row(t("Name"), "", |ui| {
                                     kit::field(ui, egui::Id::new("prof-name"), &mut draft.name, None, "Claude 2", 200.0, false);
@@ -1093,55 +1095,88 @@ impl App {
         if cancel {
             self.profile_draft = None;
         } else if save && ok {
+            if (self.agy_vault_busy || self.agy_login_pending.is_some())
+                && (draft.agent == AgentKind::Antigravity || existing.iter().any(|p| {
+                    p.agent == AgentKind::Antigravity && Some(&p.id) == draft.editing_id.as_ref()
+                }))
+            {
+                self.toast(t("Wait for the device login change to finish.").into());
+                return;
+            }
             self.ensure_mutable_profiles();
             let editing = draft.editing_id.clone();
+            let in_use = editing.as_deref().is_some_and(|id| self.profile_has_session(id));
             let next_order = self.settings.profiles.iter().map(|x| x.fallback_order).max().unwrap_or(0) + 1;
             if let Some(old_id) = editing
                 && let Some(slot) = self.settings.profiles.iter_mut().find(|x| x.id == old_id)
             {
+                if slot.agent != draft.agent && [slot.agent, draft.agent].contains(&AgentKind::Antigravity) {
+                    self.toast(t("Add a separate account to change providers. Antigravity uses the device login.").into());
+                    return;
+                }
                 let order = slot.fallback_order;
-                let updated = draft.into_profile(order);
+                let mut updated = draft.into_profile(order);
                 let is_agy = updated.agent == AgentKind::Antigravity;
                 let new_id = updated.id.clone();
+                // An isolated folder defaults to profiles/<id>. A rename must keep using the
+                // same login and history rather than silently creating a new, empty directory.
+                if old_id != new_id && slot.agent == updated.agent && !slot.use_default_auth && !updated.use_default_auth
+                    && !profiles::has_custom_config_dir(slot) && !profiles::has_custom_config_dir(&updated)
+                {
+                    updated.config_dir = Some(profiles::resolved_config_dir(slot, &crate::paths::home_dir(), crate::paths::data_dir()));
+                }
+                let home = crate::paths::home_dir();
+                let data = crate::paths::data_dir();
+                let login_changed = slot.agent != updated.agent || slot.api_key != updated.api_key || slot.extra_env != updated.extra_env
+                    || profiles::resolved_config_dir(slot, &home, data) != profiles::resolved_config_dir(&updated, &home, data);
+                if login_changed {
+                    if in_use {
+                        self.toast(t("Switch or close the sessions using this account before changing its login.").into());
+                        return;
+                    }
+                    updated.cached_email = None;
+                    updated.cached_plan = None;
+                }
+                if old_id != new_id && is_agy {
+                    self.profile_draft = None;
+                    self.agy_rename_vault_entry(old_id, updated);
+                    return;
+                }
+                if login_changed {
+                    self.profiles_rt.remove(&old_id);
+                }
                 *slot = updated;
                 if old_id != new_id {
                     self.rename_profile_refs(&old_id, &new_id);
-                    if is_agy {
-                        self.agy_rename_vault_entry(old_id, new_id);
-                    }
                 }
             } else {
                 let new_prof = draft.into_profile(next_order);
-                if new_prof.agent == AgentKind::Antigravity {
-                    let had_agy = self.settings.profiles.iter().any(|x| x.agent == AgentKind::Antigravity);
-                    if self.settings.agy_active_account.is_none()
-                        && had_agy
-                        && let Some(cur_active) = self.active_agy_profile_id()
-                    {
-                        self.settings.agy_active_account = Some(cur_active);
-                    }
-                    if had_agy {
-                        self.agy_unauthenticated.insert(new_prof.id.clone());
-                        let rt = self.profiles_rt.entry(new_prof.id.clone()).or_default();
-                        rt.usage.signed_in = Some(false);
-                    }
+                if new_prof.agent == AgentKind::Antigravity && self.active_agy_profile_id().is_some() {
+                    self.agy_unauthenticated.insert(new_prof.id.clone());
+                    let rt = self.profiles_rt.entry(new_prof.id.clone()).or_default();
+                    rt.usage.signed_in = Some(false);
                 }
                 self.settings.profiles.push(new_prof);
             }
-            self.settings_changed();
             self.profile_draft = None;
-            self.recompute_usage_totals();
-            self.usage_scan_at = None;
-            self.push_companion_now();
-            self.toast_ok(t("Account saved.").into());
+            self.finish_profile_save(ctx);
         } else {
             self.profile_draft = Some(draft);
         }
     }
 
+    pub(crate) fn finish_profile_save(&mut self, ctx: &egui::Context) {
+        self.settings_changed();
+        self.recompute_usage_totals();
+        self.force_usage_refresh_now(ctx, false);
+        self.push_companion_now();
+        self.toast_ok(t("Account saved.").into());
+    }
+
     /// An account's id changed: every pane, project and session that pointed to the old one
     /// follows.
-    fn rename_profile_refs(&mut self, old_id: &str, new_id: &str) {
+    pub(crate) fn rename_profile_refs(&mut self, old_id: &str, new_id: &str) {
+        self.team.rename_profile(old_id, new_id);
         if let Some(rt) = self.profiles_rt.remove(old_id) {
             self.profiles_rt.insert(new_id.to_string(), rt);
         }
@@ -1149,16 +1184,25 @@ impl App {
             if pane.active_profile.as_deref() == Some(old_id) {
                 pane.active_profile = Some(new_id.to_string());
             }
-            if let Some(b) = &mut pane.rate_limit
-                && b.from_profile == old_id
-            {
-                b.from_profile = new_id.to_string();
+            if let Some(b) = &mut pane.rate_limit {
+                if b.from_profile == old_id { b.from_profile = new_id.to_string(); }
+                if b.auto_switched_to.as_deref() == Some(old_id) { b.auto_switched_to = Some(new_id.to_string()); }
             }
         }
         for proj in &mut self.projects {
             if proj.active_profile.as_deref() == Some(old_id) {
                 proj.active_profile = Some(new_id.to_string());
             }
+        }
+        let mut renamed = false;
+        for automation in &mut self.automations {
+            if automation.profile_id.as_deref() == Some(old_id) {
+                automation.profile_id = Some(new_id.to_string());
+                renamed = true;
+            }
+        }
+        if renamed {
+            self.mark_automations_dirty();
         }
         for list in self.project_sessions.values_mut() {
             for item in list {

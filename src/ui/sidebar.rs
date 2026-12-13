@@ -938,7 +938,8 @@ impl App {
         let link = self.team.link(pane_id);
         let mut status = pane.map(|x| x.tracker.status).filter(|s| shows_status(*s));
         let state = self.team.state(pane_id);
-        let limited = state == Some("rate_limited");
+        let limited = state == Some("rate_limited")
+            || pane.is_some_and(|p| p.rate_limit.as_ref().is_some_and(|b| b.auto_switched_to.is_none()));
         if let Some(state) = state {
             status = match state {
                 "blocked" | "needs_input" | "rate_limited" => Some(Status::NeedsInput),
@@ -958,6 +959,7 @@ impl App {
                 l.effort.as_deref().map_or_else(|| name.into(), |e| format!("{name} {e}"))
             }
             (Some(url), _) => super::focus::server_label(url).rsplit_once(':').map_or_else(|| super::focus::server_label(url).to_string(), |(_, port)| format!(":{port}")),
+            (None, Some(x)) if let Some(id) = self.distinct_account(x) => id.to_string(),
             (None, Some(x)) if x.tracker.agent.is_some() && !matches!(x.tracker.status, Status::Idle | Status::Unknown | Status::Ended) => short_age(x.tracker.since.elapsed().as_secs()),
             _ => String::new(),
         };
@@ -970,6 +972,12 @@ impl App {
             status,
             on: self.view == View::Focus && self.active == Some(project) && pr.active_tab == k && tab.focused == pane_id && !self.attention_open,
         })
+    }
+
+    pub(super) fn distinct_account<'a>(&self, pane: &'a crate::pane::Pane) -> Option<&'a str> {
+        let id = pane.active_profile.as_deref()?;
+        let agent = pane.tracker.agent.or(pane.last_agent)?;
+        self.settings.profiles.iter().any(|p| p.agent == agent && p.id != id).then_some(id)
     }
 
     /// No projects yet: a dashed card with Add project.

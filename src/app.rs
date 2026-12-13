@@ -655,6 +655,7 @@ pub struct App {
     pub sessions_scan_at: HashMap<ProjectId, Instant>,
     pub sessions_running: HashSet<ProjectId>,
     pub usage_scan_at: Option<Instant>,
+    pub usage_focus: Option<PaneId>,
     pub usage_scan_running: bool,
     pub usage_scan_gen: u64,
     pub usage_scan_pending: bool,
@@ -664,7 +665,8 @@ pub struct App {
     pub agy_quota_fail_streak: u8,
     pub agy_repair_attempted_for: Option<String>,
     pub agy_live_acl_migration_attempted: bool,
-    pub pending_agy_pane_handoff: Option<(PaneId, String)>,
+    pub pending_agy_pane_handoff: Option<(PaneId, u64, Option<String>, String)>,
+    pub pending_agy_rename: Option<tc_core::model::AgentProfile>,
     pub agy_switched_at: Option<std::time::SystemTime>,
     pub agy_login_pending: Option<crate::ade::AgyLoginPending>,
     pub agy_login_probe_at: Option<Instant>,
@@ -1062,6 +1064,7 @@ impl App {
             sessions_scan_at: HashMap::new(),
             sessions_running: HashSet::new(),
             usage_scan_at: None,
+            usage_focus: None,
             usage_scan_running: false,
             usage_scan_gen: 1,
             usage_scan_pending: false,
@@ -1072,6 +1075,7 @@ impl App {
             agy_repair_attempted_for: None,
             agy_live_acl_migration_attempted: false,
             pending_agy_pane_handoff: None,
+            pending_agy_rename: None,
             agy_switched_at: None,
             agy_login_pending: None,
             agy_login_probe_at: None,
@@ -2209,6 +2213,12 @@ impl App {
                     let turn_start = hook_signal == Some(tc_core::status::HookSignal::Working)
                         && matches!(msg.event.as_str(), "PreInvocation" | "UserPromptSubmit" | "BeforeAgent");
                     let session_end = matches!(msg.event.as_str(), "SessionEnd" | "session.end");
+                    if (session_end || turn_done) && self.panes.get(&msg.pane).is_some_and(|p| {
+                        p.limit_ignore_until.is_some_and(|u| now < u) && p.last_agent.is_some() && p.last_agent != hook_agent
+                    }) {
+                        // A trailing Stop/SessionEnd from the provider we just interrupted.
+                        continue;
+                    }
                     let session_start = matches!(msg.event.as_str(), "SessionStart" | "start");
                     let tool_progress = matches!(msg.event.as_str(), "PreToolUse" | "PostToolUse" | "PostInvocation");
                     let stop_limit = msg.message.as_deref().filter(|_| turn_done).and_then(crate::profiles::detect_rate_limit);
@@ -2309,7 +2319,7 @@ impl App {
                             self.clear_profile_rate_limit(&prof_id, now);
                         }
                     }
-                    if session_start {
+                    if session_start || session_end {
                         self.request_usage_refresh(now);
                     }
                     if (session_start || turn_done || session_end)
@@ -2506,7 +2516,11 @@ impl App {
                 }
                 AppMsg::ProfileUsages(scan_gen, reports) => {
                     self.usage_scan_running = false;
-                    let stale_scan = scan_gen != self.usage_scan_gen;
+                    if scan_gen != self.usage_scan_gen {
+                        self.usage_scan_at = None;
+                        ctx.request_repaint();
+                        continue;
+                    }
                     let active_agy = self.active_agy_profile_id();
                     let valid = self.effective_profiles();
                     let mut auto_clear_limits: Vec<String> = Vec::new();
@@ -2517,11 +2531,10 @@ impl App {
                             // Never let an in-flight pre-switch scan overwrite the newly active
                             // Antigravity account's quota, email, or persisted snapshot.
                             if prof_agent == AgentKind::Antigravity
-                                && (stale_scan || active_agy.as_deref() != Some(id.as_str()))
+                                && (self.agy_vault_busy || active_agy.as_deref() != Some(id.as_str()))
                             {
                                 continue;
                             }
-                            let is_saved_agy = self.is_agy_profile_saved(&id);
                             let unauth_pending = self
                                 .agy_login_pending
                                 .as_ref()
@@ -2529,19 +2542,16 @@ impl App {
                                 || self.agy_unauthenticated.contains(&id);
                             let rt = self.profiles_rt.entry(id.clone()).or_default();
                             if prof_agent == AgentKind::Antigravity {
-                                if unauth_pending && !is_saved_agy {
+                                if unauth_pending {
                                     // Do not let leftover `~/.gemini/antigravity-cli/settings.json`
                                     // or pre-login files falsely flip a clearing/logging-in profile to Ready!
-                                    report.signed_in = Some(false);
-                                    report.account_email = None;
-                                    report.plan_type = None;
-                                    report.quota_groups.clear();
-                                    report.window_5h.used_percent = None;
-                                    report.window_5h.resets_at_unix = None;
-                                    report.window_weekly.used_percent = None;
-                                    report.window_weekly.resets_at_unix = None;
-                                    report.quota_fetched_at_unix = None;
+                                    report = tc_agent::sessions::ProfileUsageReport { signed_in: Some(false), ..Default::default() };
                                 } else {
+                                    // A successful live quota check is stronger evidence than local
+                                    // onboarding files, which may not exist for a vault login.
+                                    if rt.usage.signed_in == Some(true) && !rt.usage.quota_groups.is_empty() {
+                                        report.signed_in = Some(true);
+                                    }
                                     if report.account_email.is_none() {
                                         report.account_email = rt.usage.account_email.clone();
                                     }
@@ -2587,11 +2597,7 @@ impl App {
                         self.clear_profile_rate_limit(&id, now);
                     }
                     self.recompute_usage_totals();
-                    if self.usage_scan_pending || stale_scan {
-                        self.usage_scan_pending = false;
-                        self.usage_scan_at = None;
-                        ctx.request_repaint();
-                    }
+                    ctx.request_repaint();
                     companion_dirty = true;
                 }
                 AppMsg::AgyQuotaUpdated {
@@ -2608,6 +2614,7 @@ impl App {
                     let active_agy = self.active_agy_profile_id();
                     if scan_gen == self.agy_quota_scan_gen
                         && cache_gen == cur_cache_gen
+                        && !self.agy_vault_busy
                         && active_agy.as_deref() == Some(profile_id.as_str())
                     {
                         match snapshot {
@@ -2658,7 +2665,8 @@ impl App {
                 }
                 AppMsg::ProjectSessions(pid, list) => {
                     self.sessions_running.remove(&pid);
-                    if self.project(pid).is_some() {
+                    // Renaming/removing an account invalidates any scan using its old ID.
+                    if self.sessions_scan_at.contains_key(&pid) && self.project(pid).is_some() {
                         self.project_sessions.insert(pid, list);
                         companion_dirty = true;
                     }
@@ -3586,6 +3594,9 @@ impl App {
         }
         // The agent's program is not on the PATH a new shell gets: say how to install it rather
         // than type a command the shell refuses.
+        if let Some(agent) = preset.agent && !self.launch_account_available(agent, explicit_profile.as_deref()) {
+            return;
+        }
         if check && let Some((program, npm)) = self.missing_agent(&preset) {
             self.dialog = Some(Dialog::AgentMissing {
                 preset: preset.id.clone(),
@@ -3814,6 +3825,9 @@ impl App {
         }) else {
             return;
         };
+        if !self.launch_account_available(agent, pane_profile.as_deref()) {
+            return;
+        }
         let preset = pane_preset
             .as_ref()
             .and_then(|id| presets.iter().find(|x| &x.id == id))
@@ -5600,15 +5614,13 @@ impl App {
                     return;
                 };
                 if prof.agent == AgentKind::Antigravity && !self.is_agy_profile_active(&prof.id) {
-                    let pane_is_agy = self
-                        .panes
-                        .get(&pane)
-                        .and_then(|p| p.tracker.agent.or(p.last_agent))
-                        == Some(AgentKind::Antigravity);
-                    if !pane_is_agy {
-                        self.pending_agy_pane_handoff = Some((pane, prof.id.clone()));
+                    if self.agy_vault_busy || self.agy_login_pending.is_some() {
+                        self.toast(t("Wait for the Antigravity login change to finish.").into());
+                        return;
                     }
                     if self.is_agy_profile_saved(&prof.id) {
+                        let Some(p) = self.panes.get(&pane) else { return };
+                        self.pending_agy_pane_handoff = Some((pane, p.generation, p.agent_session.clone(), prof.id.clone()));
                         self.agy_switch_account(prof.id);
                     } else {
                         self.pending_agy_pane_handoff = None;
