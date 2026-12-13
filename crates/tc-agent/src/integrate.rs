@@ -298,29 +298,44 @@ fn unquote_shell_word(w: &str) -> &str {
         .unwrap_or(w)
 }
 
-/// Override a model or effort in an edited preset without splitting quoted paths or
-/// duplicating flags that some CLIs reject. Values are validated identifiers, not shell text.
-pub fn set_agent_option(command: &str, flag: &str, value: &str) -> String {
+/// A new model cannot inherit a stale effort (or a duplicate -m) from an edited preset.
+/// Retain other options, including quoted paths and unrelated Codex settings, verbatim.
+pub fn model_command(agent: AgentKind, command: &str, model: Option<&str>, effort: Option<&str>) -> String {
+    if model.is_none() && effort.is_none() { return command.trim().into(); }
+    let mut parts = Vec::new();
     let mut rest = command.trim_start();
     while !rest.is_empty() {
         let end = first_shell_word_end(rest);
         let word = &rest[..end];
-        if end == 0 || word == "--" {
-            break;
-        }
-        let option = word.split_once('=').map_or(word, |(key, _)| key);
-        if option == flag || (flag == "--model" && option == "-m") {
-            let start = command.len() - rest.len();
-            rest = &rest[end..];
-            if word == option {
-                rest = rest.trim_start();
-                rest = &rest[first_shell_word_end(rest)..];
-            }
-            return format!("{}{} {}{}", &command[..start], flag, value, rest);
-        }
+        if end == 0 || word == "--" { break; }
         rest = rest[end..].trim_start();
+        let option = word.split_once('=').map_or(word, |(key, _)| key);
+        let next = &rest[..first_shell_word_end(rest)];
+        if agent == AgentKind::Codex && matches!(option, "-c" | "--config") {
+            let value = word.split_once('=').map_or(next, |(_, v)| v);
+            let key = unquote_shell_word(value).split('=').next().unwrap_or("").trim();
+            if key == "model_reasoning_effort" || (key == "model" && model.is_some()) {
+                if word == option { rest = rest[next.len()..].trim_start(); }
+                continue;
+            }
+        }
+        if option == "--effort" || (model.is_some() && matches!(option, "--model" | "-m")) {
+            if word == option && !next.starts_with('-') { rest = rest[next.len()..].trim_start(); }
+            continue;
+        }
+        parts.push(word);
     }
-    format!("{command} {flag} {value}")
+    let mut result = parts.join(" ");
+    if let Some(model) = model { result.push_str(&format!(" --model {model}")); }
+    if let Some(effort) = effort {
+        match agent {
+            AgentKind::Codex => result.push_str(&format!(" -c model_reasoning_effort={effort}")),
+            AgentKind::Claude | AgentKind::Antigravity => result.push_str(&format!(" --effort {effort}")),
+            _ => {}
+        }
+    }
+    if !rest.is_empty() { result.push(' '); result.push_str(rest); }
+    result
 }
 
 /// Returns whether `command` already contains `flag` as a standalone shell word.

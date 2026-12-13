@@ -175,7 +175,7 @@ pub enum Dialog {
     /// The agent picker: the preset chosen, the session row chosen (0 a new session, then the
     /// earlier ones, or its last), where it runs (0 new tab, 1 split right, 2 split down), and
     /// the new worktree it may run in.
-    RunAgent { selected: usize, session: usize, place: usize, wt: crate::worktree::Form },
+    RunAgent { selected: usize, session: usize, place: usize, wt: crate::worktree::Form, models: Box<crate::model_catalog::Picker> },
     /// Merging a worktree's branch into its base (optionally committing uncommitted files first,
     /// then typing `git merge` in a terminal of its project).
     MergeWorktree {
@@ -2202,6 +2202,13 @@ impl App {
                 UiMsg::Call(call, reply) if call.call.starts_with("agent_") => self.team_call(ctx, call, reply),
                 UiMsg::Call(call, reply) => self.browser_call(call, reply),
                 UiMsg::Hook(msg) => {
+                    // The server accepted the hook before a close or account switch. Its
+                    // queued message must not update the replacement terminal.
+                    if !msg.token.is_empty() && !self.panes.get(&msg.pane)
+                        .is_some_and(|p| p.hook_env.as_ref().is_some_and(|(_, token)| *token == msg.token))
+                    {
+                        continue;
+                    }
                     let mut log_info: Option<(ProjectId, Option<String>, crate::profiles::LogLevel, String)> = None;
                     let mut clear_prof_for_pane: Option<PaneId> = None;
                     let hook_agent = AgentKind::from_slug(&msg.agent);
@@ -3587,6 +3594,10 @@ impl App {
         place: Option<usize>,
         explicit_profile: Option<String>,
     ) {
+        let explicit_profile = match &launch {
+            crate::actions::Launch::Model(m) => m.profile.clone(),
+            _ => explicit_profile,
+        };
         let check = !std::mem::take(&mut self.skip_agent_check);
         if self.active.is_none() {
             self.toast(t("Add a project first.").into());
@@ -3657,6 +3668,7 @@ impl App {
         let Some(pane) = pane else { return };
         self.ensure_terminals_visible();
         let base = match &launch {
+            crate::actions::Launch::Model(m) => Some(m.command(&preset)),
             crate::actions::Launch::Last => preset.resume.clone().filter(|r| !r.trim().is_empty()),
             crate::actions::Launch::Session(id) => {
                 preset.agent.and_then(|a| tc_agent::sessions::resume_command(a, &preset.command, id))
@@ -4824,7 +4836,7 @@ impl App {
                     } else {
                         self.last_agent_place
                     };
-                    self.dialog = Some(Dialog::RunAgent { selected, session: 0, place, wt });
+                    self.dialog = Some(Dialog::RunAgent { selected, session: 0, place, wt, models: Default::default() });
                 }
             }
             Action::SetView(v) => {
@@ -5377,9 +5389,9 @@ impl App {
                 }
             }
             Action::OpenInDefaultBrowser(path) => platform::open_in_browser(&path),
-            Action::NewWorktree { preset, name, base } => {
+            Action::NewWorktree { preset, name, base, model } => {
                 if let Some(root) = self.active.and_then(|id| self.root_project(id)).map(|p| p.id) {
-                    self.create_worktree(root, preset, name, base);
+                    self.create_worktree(root, preset, name, base, model, None);
                 }
             }
             Action::ToggleWorktrees(id) => {
@@ -6217,7 +6229,8 @@ impl App {
         self.services_follow();
         self.update_attention();
         self.ade_tick(ctx);
-        self.team.tick(ctx, &self.panes);
+        self.finish_model_calls(ctx);
+        self.team.tick(ctx, &mut self.panes);
         self.answer_jobs_tick(ctx);
         self.automations_tick(ctx);
         self.take_run_snapshots();

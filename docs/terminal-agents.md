@@ -3,6 +3,7 @@
 Start a main CLI in a TernaryCode project. Ask it to use **TernaryCode** tools, not its private subagents. The CLI decides which tools to call. You can also run the following directly from that terminal:
 
 ```sh
+ternarycode call agent_models '{"provider":"claude","query":"sonnet"}'
 ternarycode call agent_spawn '{
   "provider": "claude", "model": "sonnet", "effort": "high",
   "tasks": [
@@ -14,7 +15,37 @@ ternarycode call agent_spawn '{
 ternarycode call agent_status
 ```
 
-Use an installed provider: `claude`, `codex`, `devin`, `opencode`, `antigravity` or `gemini`. The provider is a CLI, not a model family. `model` is an optional CLI model ID or alias; `effort` is supported separately by Claude Code, Codex and Antigravity. Use a supported combination for your account. For example, use `{"provider":"devin","model":"sonnet","tasks":[{"title":"Review","prompt":"Review the staged changes."}]}` to run Sonnet via Devin CLI. To choose an account, pass its enabled TernaryCode `profile` ID. Antigravity requires the active login.
+## Choosing a model
+
+In **Run agent**, choose **New session** and open **Model**. Search by name or effort and hover over a result for the exact CLI ID. Refresh retries discovery. The selection applies to this launch, including a new worktree; it does not edit the preset or the CLI's saved default. **Preset default** keeps the existing command and CLI settings, which can include a high reasoning level.
+
+`agent_models` accepts the CLI provider, an optional search `query` and an optional enabled `profile` ID. Use the same account when spawning. Antigravity requires the active device login. Listing a model is not a guarantee of available quota or account access.
+
+| Provider | Source and launch rule |
+| --- | --- |
+| `devin` | `devin models list --format json`. Use a listed variant UID, e.g. `swe-2-1-high`. Fast and priority variants are separate choices. |
+| `antigravity` | `agy models`. Use an exact ID such as `gemini-4-hydrogen-high`, not a guessed name and a separate flag. |
+| `codex` | `codex debug models`. Only listed models and their supported reasoning levels are offered. |
+| `opencode` | `opencode models --pure`. Use `provider/model` without a separate effort. |
+| `claude`, `gemini` | Local settings and CLI aliases, not a live account catalog. Check `/model` in the CLI. Claude also accepts an effort on supported models. |
+
+An explicit worker model is checked before creating any panes. An ambiguous or unavailable choice fails without falling back to a different tier. If discovery fails, check the CLI installation and login, retry, or explicitly use the preset default by omitting both `model` and `effort`.
+
+## Open first, assign later
+
+Omit `prompt` to start an interactive session without an initial task. Use the ID returned in `created` in place of `4`:
+
+```sh
+ternarycode call agent_models '{"provider":"devin","query":"SWE 2.1 high"}'
+ternarycode call agent_spawn '{"provider":"devin","model":"swe-2-1-high","tasks":[{"title":"Research"}]}'
+ternarycode call agent_status
+ternarycode call agent_send '{"id":4,"prompt":"Find the latest news and include source links."}'
+ternarycode call agent_focus '{"id":4}'
+```
+
+Wait for `can_send` before sending. `submitted` means the prompt was sent to that terminal, not that the task succeeded. No input is queued for a busy worker. The TUI must be in the foreground and accept bracketed paste. If it is waiting for permission, inspect it with `agent_focus` and answer in person. If the terminal changes between paste and submission, inspect the draft before retrying. A CLI without hooks may need to call `agent_report` to signal completion.
+
+`model` and `effort` are launch choices. `observed_model` is separate: when TernaryCode recognises Antigravity's status line or a Devin tier label, a conflicting level is flagged in the sidebar and `agent_status`. Further delegated prompts are blocked while it differs. A missing reading is not confirmation of the running model. For an explicit Antigravity effort variant, the initial task also waits up to 20 seconds for a matching status line. If it cannot be verified, inspect the session before sending the task yourself. Changing the launch selection does not change sessions already running.
 
 ## Accounts and usage
 
@@ -33,7 +64,7 @@ Closing the last terminal tab leaves a new shell in the project. If a program is
 - `agent_spawn` returns the created pane IDs and a cursor. One parent may have eight children, with 32 total per app. Children cannot create another level. Each child uses the parent's working directory and its own PTY. Assign different output files; simultaneous edits can conflict. Launching a real agent can use paid quota.
 - In a child, `ternarycode call agent_report '{"state":"done","message":"Wrote out/intro/video.mp4"}'` sends a result to the parent. Other states: `working`, `blocked`, `failed`, `rate_limited`. For `rate_limited`, include `retry_after_seconds` if known. Reports are untrusted output; do not include secrets.
 - In the parent, `ternarycode call agent_status '{"after":3,"wait_seconds":25}'` waits up to 25 seconds for a change. Replace `3` with the last cursor. Repeat using the returned cursor. The snapshot includes current states and the last report; up to 64 recent events include exits, usage limits, retry times when available, and account switches. Status hooks and terminal detection depend on the CLI. `exited` does not imply a successful task.
-- `ternarycode call agent_close '{"id":4}'` stops and removes child `4` if it belongs to that parent. Closing the parent instead leaves its children as independent terminals. File edits remain.
+- `ternarycode call agent_close '{"id":4}'` stops and removes child `4` if it belongs to that parent. To interrupt a busy worker, confirm with the user first, then include `"confirm_interrupt":true`. Closing the parent instead leaves its children as independent terminals. File edits remain.
 - The parent is the terminal pane. A resumed workspace remembers its links, titles and model choices, not reports, prompts or running jobs. A normal restart does not automatically rerun paid work or guess which conversation a child should resume.
 
 ## Browser and manual launches

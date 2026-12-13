@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub enum AgentKind {
     Claude,
     Codex,
+    #[serde(alias = "opencode")]
     OpenCode,
     Gemini,
     Antigravity,

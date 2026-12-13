@@ -51,6 +51,7 @@ pub mod history;
 pub mod i18n;
 pub mod instance;
 pub mod lsp;
+pub mod model_catalog;
 #[cfg(target_os = "macos")]
 pub mod notify_native;
 pub mod onboarding;

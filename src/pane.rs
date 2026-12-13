@@ -330,6 +330,9 @@ pub struct Pane {
     /// When the user last pressed Enter in it (sent a prompt to its agent, say). Not merely typed:
     /// keys typed while an agent works are no new prompt.
     pub last_prompt: Option<Instant>,
+    /// A delegated paste must not merge with local input, including input during its submit delay.
+    pub(crate) input_seq: u64,
+    pub(crate) input_draft: bool,
     /// When Enter was last pressed: the shell may take a moment to start the command.
     enter_at: Option<Instant>,
     /// How often the PTY was resized (Gate C: switching views must not resize).
@@ -457,6 +460,8 @@ impl Pane {
             typed: false,
             remote_opened: false,
             last_prompt: None,
+            input_seq: 0,
+            input_draft: false,
             enter_at: None,
             resizes: 0,
             shown: Arc::new(std::sync::atomic::AtomicU8::new(Shown::Hidden as u8)),
@@ -909,6 +914,8 @@ impl Pane {
     /// Keys typed or text pasted by the user.
     pub fn input(&mut self, bytes: Vec<u8>) {
         self.typed = true;
+        self.input_seq = self.input_seq.wrapping_add(1);
+        self.input_draft = !bytes.ends_with(b"\r") && bytes != b"\x03";
         // User input must echo immediately: never hold back painting behind a resize snapshot.
         self.resize_hold_until_ns.store(0, std::sync::atomic::Ordering::Relaxed);
         self.write(bytes);
@@ -973,6 +980,7 @@ impl Pane {
     pub fn type_command(&mut self, command: String) {
         // A command typed in for the user (an agent, a resume, a merge) is the pane in use.
         self.typed = true;
+        self.input_draft = false;
         self.pending_command = Some(command);
         self.type_pending(Instant::now());
     }
@@ -1183,6 +1191,34 @@ impl Pane {
             matches!(self.tracker.fg, Foreground::Program { .. })
         };
         self.program_title = self.seen_title.as_deref().filter(|_| program).and_then(clean_title);
+    }
+
+    /// Check again before both paste and submit: a hook may outlive its CLI, or a
+    /// permission menu may have appeared while the parent was deciding to send.
+    pub(crate) fn agent_input_group(&self, agent: AgentKind) -> Option<i32> {
+        use tc_term::alacritty_terminal::term::TermMode;
+        let session = self.session.as_ref()?;
+        if self.input_draft || !self.shared.term.lock().mode().contains(TermMode::BRACKETED_PASTE) {
+            return None;
+        }
+        let pgid = session.pty.foreground_pgid()?;
+        if Some(pgid) != self.last_pgid || Some(pgid) == self.shell_pgid || pgid == session.pty.pid() as i32
+            || self.shared.prompt.lock().at_prompt || self.cmd_done_seq != self.typed_cmd_seq
+            || !match self.tracker.fg {
+                Foreground::Program { agent: Some(a), .. } => a == agent,
+                Foreground::Program { agent: None, .. } => self.tracker.hooks_active && self.tracker.agent == Some(agent),
+                _ => false,
+            }
+        {
+            return None;
+        }
+        let (screen, cols) = self.screen_and_cols();
+        if crate::agent_prompt::parse(Some(agent), &screen, cols).is_some()
+            || crate::agent_prompt::activity(Some(agent), &screen).working
+        {
+            return None;
+        }
+        Some(pgid)
     }
 
     /// Looks at the PTY's foreground process group when a check is due.

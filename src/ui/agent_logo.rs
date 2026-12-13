@@ -1,4 +1,4 @@
-//! The agents' own logos (Claude Code, Codex, OpenCode, Antigravity CLI) where an
+//! The agents' own logos (Claude Code, Codex, Devin, OpenCode, Antigravity CLI) where an
 //! agent is shown in a small tile, in place of two letters. The Claude and OpenAI (for Codex)
 //! marks are Simple Icons' (CC0), drawn white into `assets/agents/` and tinted here: Claude in
 //! its brand colour, OpenAI in the text colour (its mark is black or white).
@@ -10,6 +10,8 @@ use tc_core::agent::AgentKind;
 
 const CLAUDE: &[u8] = include_bytes!("../../assets/agents/claude.png");
 const OPENAI: &[u8] = include_bytes!("../../assets/agents/openai.png");
+// https://devin.ai/favicon.svg, with its padding trimmed and white for tinting.
+const DEVIN: &[u8] = include_bytes!("../../assets/agents/devin.png");
 const ANTIGRAVITY: &[u8] = include_bytes!("../../assets/agents/antigravity.png");
 
 /// Claude's orange (Simple Icons' brand colour).
@@ -27,16 +29,7 @@ pub fn paint(painter: &egui::Painter, r: Rect, agent: AgentKind, ink: Color32, d
     let (name, png, tint) = match agent {
         AgentKind::Claude => ("claude", CLAUDE, CLAUDE_COLOR),
         AgentKind::Codex => ("openai", OPENAI, ink),
-        AgentKind::Devin => {
-            let s = r.width().min(r.height());
-            let blue = fade(Color32::from_rgb(56, 144, 255));
-            painter.circle_filled(r.center(), s * 0.49, blue);
-            for x in [-0.15, 0.15] {
-                let eye = r.center() + vec2(x * s, -0.02 * s);
-                painter.rect_filled(Rect::from_center_size(eye, vec2(s * 0.13, s * 0.34)), s * 0.065, fade(Color32::WHITE));
-            }
-            return true;
-        }
+        AgentKind::Devin => ("devin", DEVIN, ink),
         // Antigravity CLI (`agy`) replaced Gemini CLI: render Antigravity's logo in its own colours.
         AgentKind::Antigravity | AgentKind::Gemini => ("antigravity", ANTIGRAVITY, Color32::WHITE),
         AgentKind::OpenCode => {
@@ -88,7 +81,7 @@ mod tests {
 
     #[test]
     fn logos_decode() {
-        for png in [CLAUDE, OPENAI, ANTIGRAVITY] {
+        for png in [CLAUDE, OPENAI, DEVIN, ANTIGRAVITY] {
             let img = tc_doc::img::decode(png, 256).unwrap();
             assert_eq!((img.width, img.height), (64, 64));
             // A mark on a clear ground: some pixels drawn, some not.

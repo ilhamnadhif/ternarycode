@@ -54,6 +54,7 @@ pub struct Made {
     pub branch: String,
     pub base: String,
     pub preset: String,
+    pub model: Option<crate::actions::ModelSelection>,
     /// Optional initial prompt to pass directly into the newly launched agent (e.g. GitHub Issue / PR review).
     pub initial_prompt: Option<String>,
     /// The commit it started at and the files copied into it.
@@ -479,18 +480,13 @@ impl App {
 
     /// Makes the worktree off the UI thread (`git worktree add`, then CoW-cloning the setup's
     /// ignored files); [`App::on_worktree_made`] lists it and starts the agent in it.
-    pub fn create_worktree(&mut self, root: ProjectId, preset: String, name: String, base: String) {
-        self.create_worktree_with_prompt(root, preset, name, base, None);
-    }
-
-    /// Same as [`App::create_worktree`], optionally passing an initial prompt to the agent
-    /// (for 1-click "Fix in worktree" from GitHub Issues & PR review comments).
-    pub fn create_worktree_with_prompt(
+    pub fn create_worktree(
         &mut self,
         root: ProjectId,
         preset: String,
         name: String,
         base: String,
+        model: Option<crate::actions::ModelSelection>,
         initial_prompt: Option<String>,
     ) {
         let Some(p) = self.project(root) else { return };
@@ -543,6 +539,7 @@ impl App {
                 branch,
                 base,
                 preset,
+                model,
                 initial_prompt,
                 result,
             })));
@@ -586,8 +583,15 @@ impl App {
         self.refresh_git(id);
         self.dispatch(ctx, Action::SelectProject(id));
         // The trusted setup command (if any), then the agent (optionally with an initial prompt).
-        if let Some(preset) = self.presets().into_iter().find(|p| p.id == made.preset) {
-            let profile = preset.agent.and_then(|a| self.preferred_profile_for(a, Some(id)));
+        if let Some(mut preset) = self.presets().into_iter().find(|p| p.id == made.preset) {
+            let selected = made.model.as_ref().and_then(|m| m.profile.as_deref());
+            if let Some(agent) = preset.agent && !self.launch_account_available(agent, selected) {
+                self.mark_dirty();
+                return;
+            }
+            if let Some(m) = &made.model { preset.command = m.command(&preset); }
+            let profile = selected.and_then(|s| self.profile_by_id(s))
+                .or_else(|| preset.agent.and_then(|a| self.preferred_profile_for(a, Some(id))));
             let base_cmd = match (&made.initial_prompt, preset.agent) {
                 (Some(prompt), Some(agent_kind)) if !prompt.trim().is_empty() => {
                     let prompt_dir = crate::paths::data_dir().join("worktree-prompts");

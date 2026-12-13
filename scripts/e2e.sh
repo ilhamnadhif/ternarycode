@@ -66,14 +66,14 @@ printf 'png' > "$WORK/drop me.png"
 run smoke 40 "sleep 1200;; action add-project $P1;; sleep 1500;; keys echo hello-tc\\r;; wait-screen hello-tc;; wait-status idle;; expect-project alpha;; hook-latency claude PermissionRequest needs-input;; hook-latency claude Stop idle|done;; quit"
 
 # Actual PTYs, authenticated socket, MCP and shell fallback; never start a paid CLI.
-if [ -z "$ONLY" ] || [[ "team team-restart team-manual team-devin" == *"$ONLY"* ]]; then
+if [ -z "$ONLY" ] || [[ "team team-restart team-manual team-devin team-manage team-picker team-hookless team-discovery" == *"$ONLY"* ]]; then
     TEAM="$WORK/team"
     mkdir -p "$TEAM/bin" "$WORK/data-team" "$WORK/data-team-restart"
     cp "$ROOT/scripts/e2e-team.py" "$TEAM/bin/claude"
     chmod +x "$TEAM/bin/claude"
-    for cli in codex devin grok; do ln -s claude "$TEAM/bin/$cli"; done
+    for cli in codex devin grok agy gemini opencode; do ln -s claude "$TEAM/bin/$cli"; done
     printf '{"presets":[{"id":"claude","name":"Claude","agent":"claude","command":"%s/bin/claude"}],"failover":{"mode":"manual"}}\n' "$TEAM" > "$WORK/data-team/settings.json"
-    run team 70 "sleep 1000;; action add-project $P1;; sleep 1500;; keys python3 $ROOT/scripts/e2e-team.py parent\\r;; wait-tabs 0:2 1:3 2:4 3:5;; wait-screen TEAM-OK;; expect-shown session-pane:3;; expect-shown session-pane:4;; expect-shown session-pane:5;; shot e2e-team;; click session-pane:4;; wait-screen Limit-worker;; wait-shown rate-limit-banner:4;; click session-pane:2;; wait-screen TEAM-OK;; keys python3 $ROOT/scripts/e2e-team.py close\\r;; wait-screen CLOSE-OK;; wait-tabs 0:2 1:3 2:5;; expect-hidden session-pane:4;; quit"
+    TERNARYCODE_AGENT_HOME="$TEAM" run team 70 "sleep 1000;; action add-project $P1;; sleep 1500;; keys python3 $ROOT/scripts/e2e-team.py parent\\r;; wait-tabs 0:2 1:3 2:4 3:5;; wait-screen TEAM-OK;; expect-shown session-pane:3;; expect-shown session-pane:4;; expect-shown session-pane:5;; shot e2e-team;; click session-pane:4;; wait-screen Limit-worker;; wait-shown rate-limit-banner:4;; click session-pane:2;; wait-screen TEAM-OK;; keys python3 $ROOT/scripts/e2e-team.py close\\r;; wait-screen CLOSE-OK;; wait-tabs 0:2 1:3 2:5;; expect-hidden session-pane:4;; quit"
     if [ -f "$WORK/data-team/workspace.json" ]; then
         cp "$WORK/data-team/"{settings,workspace}.json "$WORK/data-team-restart/"
         run team-restart 40 "sleep 1800;; wait-tabs 0:2 1:3 2:5;; keys python3 $ROOT/scripts/e2e-team.py restored\\r;; wait-screen RESTORE-OK;; click session-pane:3;; wait-shown resume:3;; click resume:3;; wait-screen RESUMED-EXACT;; expect-shown session-pane:5;; click session-pane:5;; sleep 400;; expect-hidden resume:5;; quit"
@@ -82,7 +82,41 @@ if [ -z "$ONLY" ] || [[ "team team-restart team-manual team-devin" == *"$ONLY"* 
     ZDOTDIR="$TEAM" run team-manual 45 "sleep 1000;; action add-project $P1;; sleep 1500;; keys export PATH=$TEAM/bin:/usr/bin:/bin; claude --version-check-test; codex --version-check-test; devin --version-check-test; grok --version-check-test\\r;; wait-screen MANUAL-claude;; wait-screen MANUAL-codex;; wait-screen MANUAL-devin;; wait-screen MANUAL-grok;; quit"
     mkdir -p "$WORK/data-team-devin"
     printf '{"presets":[{"id":"devin","name":"Devin","agent":"devin","command":"%s/bin/devin"}],"failover":{"mode":"manual"}}\n' "$TEAM" > "$WORK/data-team-devin/settings.json"
-    run team-devin 40 "sleep 1000;; action add-project $P1;; sleep 1500;; keys python3 $ROOT/scripts/e2e-team.py devin-parent\\r;; wait-screen DEVIN-OK;; wait-tabs 0:2 1:3;; click session-pane:3;; wait-screen Devin-worker;; wait-status needs-input;; expect-shown agent-profiles;; shot e2e-team-devin;; click agent-profiles;; wait-shown settings-body;; quit"
+    TERNARYCODE_AGENT_HOME="$TEAM" run team-devin 40 "sleep 1000;; action add-project $P1;; sleep 1500;; keys python3 $ROOT/scripts/e2e-team.py devin-parent\\r;; wait-screen DEVIN-OK;; wait-tabs 0:2 1:3;; click session-pane:3;; wait-screen Devin-worker;; wait-status needs-input;; expect-shown agent-profiles;; shot e2e-team-devin;; click agent-profiles;; wait-shown settings-body;; quit"
+    mkdir -p "$WORK/data-team-manage" "$WORK/data-team-picker"
+    cat > "$WORK/data-team-manage/settings.json" <<JSON
+{"presets":[
+ {"id":"devin","name":"Devin","agent":"devin","command":"$TEAM/bin/devin"},
+ {"id":"claude","name":"Claude","agent":"claude","command":"$TEAM/bin/claude"},
+ {"id":"codex","name":"Codex","agent":"codex","command":"$TEAM/bin/codex -m old -c model_reasoning_effort=low"},
+ {"id":"antigravity","name":"Antigravity","agent":"antigravity","command":"$TEAM/bin/agy --model old --effort xhigh"},
+ {"id":"opencode","name":"OpenCode","agent":"opencode","command":"$TEAM/bin/opencode"},
+ {"id":"gemini","name":"Gemini","agent":"gemini","command":"$TEAM/bin/gemini"}],"failover":{"mode":"manual"}}
+JSON
+    cp "$WORK/data-team-manage/settings.json" "$WORK/data-team-picker/settings.json"
+    TC_TEST_MANAGE=1 TERNARYCODE_AGENT_HOME="$TEAM" TERNARYCODE_DEV_WAIT=20 run team-manage 75 "sleep 1000;; action add-project $P1;; sleep 1500;; keys python3 $ROOT/scripts/e2e-team.py manage\\r;; wait-screen READY-devin;; dump-pane 2;; wait-tabs 0:2 1:3 2:4;; click session-pane:2;; wait-screen MANAGE-OK;; expect-shown session-pane:3;; expect-hidden session-pane:9;; quit"
+    TC_TEST_MANAGE=1 TERNARYCODE_AGENT_HOME="$TEAM" run team-picker 50 "sleep 1000;; action add-project $P1;; sleep 1400;; action pick;; wait-shown agent:devin;; click agent:codex;; sleep 300;; click run-model;; wait-shown run-model:gpt-luna;; expect-hidden run-model:hidden;; click run-model:gpt-luna;; wait-shown select:run-effort;; click agent:devin;; wait-hidden select:run-effort;; sleep 300;; click run-model;; wait-shown run-model:swe-2-1-high;; click run-model-filter;; keys swe 2.1 high;; sleep 400;; expect-hidden run-model:swe-2-1-xhigh;; shot e2e-model-picker;; click run-model:swe-2-1-high;; sleep 300;; click dialog-ok;; wait-screen READY-devin;; quit"
+    mkdir -p "$WORK/data-team-discovery" "$WORK/data-team-hookless" "$TEAM/no-hooks"
+    sed 's|/bin/gemini|/absent/gemini|' "$WORK/data-team-manage/settings.json" > "$WORK/data-team-discovery/settings.json"
+    TERNARYCODE_AGENT_HOME="$TEAM" TERNARYCODE_DEV_WAIT=26 run team-discovery 50 "sleep 1000;; action add-project $P1;; sleep 1300;; keys python3 $ROOT/scripts/e2e-team.py discovery $TEAM/bin\\r;; wait-screen DISCOVERY-OK;; dump-pane 2;; wait-tabs 0:2;; quit"
+    cat > "$TEAM/no-hooks/devin" <<'SH'
+#!/bin/bash
+if [[ $1 == models ]]; then echo '{"families":[{"variants":[{"model_uid":"swe-2-1-high"}]}]}'; exit; fi
+python3 -c '
+import os, tty
+tty.setraw(0)
+print("\x1b[?2004h", end="", flush=True)
+data = b""
+while not data.endswith(b"\x1b[201~\r"):
+    data += os.read(0, 4096)
+assert b"follow up" in data
+' || exit 2
+"$TERNARYCODE_HOOK" call agent_report '{"state":"done","message":"received"}'
+sleep 45
+SH
+    chmod +x "$TEAM/no-hooks/devin"
+    printf '{"presets":[{"id":"devin","name":"Devin","agent":"devin","command":"%s/no-hooks/devin"}]}\n' "$TEAM" > "$WORK/data-team-hookless/settings.json"
+    TERNARYCODE_AGENT_HOME="$TEAM" run team-hookless 40 "sleep 1000;; action add-project $P1;; sleep 1300;; keys python3 $ROOT/scripts/e2e-team.py hookless\\r;; wait-screen HOOKLESS-OK;; dump-pane 2;; dump-pane 3;; wait-tabs 0:2 1:3;; quit"
 fi
 
 # ⌘J jumps to the waiting agent and back; ⌘1 is beta, listed first while it is under Active.

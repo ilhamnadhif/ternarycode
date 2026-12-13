@@ -150,7 +150,7 @@ fn antigravity_hook_output(event: &str, in_pane: bool, tools: bool, payload: &Va
         "SessionStart" if in_pane && tools => serde_json::json!({
             "injectSteps": [{
                 "systemMessage": {
-                    "systemMessage": crate::integrate::ANTIGRAVITY_GUIDE,
+                    "systemMessage": format!("{}\n\n{}", crate::integrate::ANTIGRAVITY_GUIDE, crate::mcp::TEAM_GUIDE),
                 }
             }]
         })

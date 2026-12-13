@@ -796,7 +796,20 @@ impl App {
                                 }
                                 let Some(s) = self.session_row(*project, *tab, *pane) else { continue };
                                 paint_session_row(ui, rect, &s, resp.hovered(), *is_last, *in_worktree, *outer_continues, dark, sc, &p);
-                                let resp = resp.on_hover_text(&s.title);
+                                let resp = resp.on_hover_ui(|ui| {
+                                    ui.label(&s.title);
+                                    if let Some(link) = self.team.link(*pane) {
+                                        let account = self.panes.get(pane).and_then(|p| p.active_profile.as_deref());
+                                        ui.label(account.map_or_else(|| link.provider.label().into(), |a| format!("{} / {a}", link.provider.label())));
+                                        let model = link.model.as_deref().unwrap_or(t("Preset default"));
+                                        let requested = link.effort.as_deref().map_or_else(|| model.to_string(), |e| format!("{model} / {e}"));
+                                        ui.label(tf("Requested: {}", &[&requested]));
+                                        if let Some(actual) = self.team.observed_model(*pane) {
+                                            let ink = if self.team.model_mismatch(*pane) { p.warn } else { p.text };
+                                            ui.colored_label(ink, tf("Reported by CLI: {}", &[actual]));
+                                        }
+                                    }
+                                });
                                 if resp.clicked() {
                                     pick = Some(Action::FocusPane(*pane));
                                 }
@@ -953,10 +966,15 @@ impl App {
         let n = self.team.children(pane_id).count();
         let meta = match (server, pane) {
             _ if limited => t("Limit").into(),
+            _ if self.team.model_mismatch(pane_id) => {
+                status = Some(Status::NeedsInput);
+                t("Model mismatch").into()
+            }
             _ if n > 0 => crate::i18n::count(n, t("1 agent"), t("{} agents")),
             _ if let Some(l) = link => {
-                let name = l.model.as_deref().unwrap_or(l.provider.label());
-                l.effort.as_deref().map_or_else(|| name.into(), |e| format!("{name} {e}"))
+                let name = self.team.observed_model(pane_id).or(l.model.as_deref()).unwrap_or(l.provider.label());
+                let short = name.strip_prefix("gemini-").or_else(|| name.strip_prefix("claude-")).unwrap_or(name);
+                l.effort.as_deref().map_or_else(|| short.into(), |e| format!("{short} {e}"))
             }
             (Some(url), _) => super::focus::server_label(url).rsplit_once(':').map_or_else(|| super::focus::server_label(url).to_string(), |(_, port)| format!(":{port}")),
             (None, Some(x)) if let Some(id) = self.distinct_account(x) => id.to_string(),

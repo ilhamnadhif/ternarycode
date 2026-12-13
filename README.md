@@ -84,7 +84,7 @@ TernaryCode updates itself (the `.deb`, `.rpm`, and portable `.zip` through a ne
 
 Ask your main agent: **“Use TernaryCode `agent_spawn` to make three videos in three Claude Code sessions, Sonnet with high effort. Give each its own output folder. Watch for limits and report the results.”** Each child is a real terminal under its parent in the sidebar. Click to open it, or right-click to go back to its parent or close it. They share the working directory, not separate worktrees.
 
-The parent can wait for updates with `agent_status` and close a direct child with `agent_close`. Children send results with `agent_report`. No report is typed into a shell. The hierarchy survives restart; TernaryCode offers to resume a worker when its exact conversation ID is known. [Tool examples, supported CLIs and limits](docs/terminal-agents.md).
+Use **Run agent → Model** or `agent_models` to find the provider's model IDs. Omit the prompt in `agent_spawn` to open a blank session. The parent can monitor with `agent_status`, send follow-ups with `agent_send`, show a terminal with `agent_focus` and close it with `agent_close`. Children return results with `agent_report`. The hierarchy survives restart; TernaryCode offers to resume a worker when its exact conversation ID is known. [Tool examples, supported CLIs and limits](docs/terminal-agents.md).
 
 **Devin CLI** uses your local login. In **Settings → Agents**, MCP only registers the pane-scoped server in Devin's user `mcp_config.json`; Install also adds status hooks. Use `/usage` in Devin for credits and ACUs.
 

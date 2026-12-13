@@ -17,6 +17,7 @@ use super::{icons, kit, style};
 use crate::actions::Action;
 use crate::app::{App, Busy, Dialog};
 use crate::i18n::{t, tf};
+use crate::model_catalog::Picker;
 
 /// A confirmation.
 pub const W_CONFIRM: f32 = 440.0;
@@ -597,8 +598,8 @@ impl App {
                         keep = false;
                     }
                 }
-                Dialog::RunAgent { selected, session, place, wt } => {
-                    keep = self.run_agent_dialog(ui, selected, session, place, wt, enter);
+                Dialog::RunAgent { selected, session, place, wt, models } => {
+                    keep = self.run_agent_dialog(ui, selected, session, place, wt, models, enter);
                 }
                 Dialog::MergeWorktree { id, commit_first, message, message_init, committing, error } => {
                     keep = self.merge_worktree_dialog(ui, *id, commit_first, message, message_init, committing, error, enter);
@@ -1326,10 +1327,106 @@ fn install_preview(ui: &mut Ui, path: &std::path::Path, before: Option<&str>, di
 const NO_HOOKS_ID: &str = "run-agent-no-hooks";
 
 impl App {
-    /// The Run Agent dialog: which agent (with how it tells TernaryCode that it needs you),
-    /// whether to continue its last session, and where it runs. Returns whether it stays open.
+    fn run_model_picker(&self, ui: &mut Ui, preset: &tc_core::agent::Preset, picker: &mut Picker) {
+        let p = style::pal(ui);
+        if let Some(rx) = &mut picker.pending {
+            match rx.try_recv() {
+                Ok(result) => { picker.catalog = Some(result); picker.pending = None; }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    picker.catalog = Some(Err(t("Lookup interrupted. Try again.").into()));
+                    picker.pending = None;
+                }
+                Err(_) => {}
+            }
+        }
+        let load = |picker: &mut Picker| {
+            *picker = Picker::default();
+            match self.model_target(preset.clone(), self.active, None) {
+                Ok(target) => {
+                    picker.pending = Some(self.load_models(&target));
+                    picker.target = Some(target);
+                }
+                Err(e) => picker.catalog = Some(Err(e)),
+            }
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let current = picker.selected.as_ref().map_or(t("Preset default"), |m| &m.label);
+            let length = current.chars().count();
+            let short = if length > 31 {
+                format!("{}...{}", current.chars().take(17).collect::<String>(), current.chars().skip(length - 11).collect::<String>())
+            } else { current.to_string() };
+            let button = kit::button_ex(ui, kit::Kind::Secondary, Some(icons::CARET_DOWN), &short, false);
+            if let Some(m) = &picker.selected { button.clone().on_hover_text(&m.id); }
+            #[cfg(debug_assertions)]
+            crate::devtest::record("run-model", button.rect);
+            if button.clicked() {
+                picker.filter.clear();
+                if picker.catalog.is_none() && picker.pending.is_none() { load(picker); }
+            }
+            egui::Popup::menu(&button).width(328.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                ui.ctx().move_to_top(ui.layer_id());
+                kit::menu_body(ui);
+                ui.set_min_width(310.0);
+                ui.horizontal(|ui| {
+                    let field = kit::filter_field(ui, egui::Id::new("run-model-filter"), &mut picker.filter, Some(icons::MAGNIFYING_GLASS), t("Search model or effort"), 270.0);
+                    if button.clicked() { field.request_focus(); }
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("run-model-filter", field.rect);
+                    if kit::icon_button_ex(ui, icons::ARROWS_CLOCKWISE, t("Refresh models"), false, 26.0).clicked() && picker.pending.is_none() {
+                        load(picker);
+                    }
+                });
+                if kit::menu_item(ui, picker.selected.is_none().then_some(icons::CHECK), t("Preset default"), None, false).clicked() {
+                    picker.selected = None;
+                    picker.effort = None;
+                    ui.close();
+                }
+                match &picker.catalog {
+                    None => { ui.label(RichText::new(t("Reading models...")).color(p.text_muted)); }
+                    Some(Err(msg)) => { ui.label(RichText::new(msg).color(p.warn)); }
+                    Some(Ok(c)) => {
+                        let account = picker.target.as_ref().and_then(|t| t.profile.as_ref()).map(|pr| &*pr.id);
+                        let source = account.map_or_else(|| c.source.to_string(), |id| format!("{id} / {}", c.source));
+                        ui.label(RichText::new(source).size(style::SMALL).color(p.text_muted));
+                        kit::menu_sep(ui);
+                        egui::ScrollArea::vertical().id_salt("model-list").max_height(238.0).auto_shrink([false, true]).show(ui, |ui| {
+                            let mut any = false;
+                            for m in c.models.iter().filter(|m| m.matches(&picker.filter)) {
+                                any = true;
+                                let on = picker.selected.as_ref().is_some_and(|s| s.id == m.id);
+                                let row = kit::menu_item(ui, on.then_some(icons::CHECK), &m.label, None, false);
+                                #[cfg(debug_assertions)]
+                                if ui.is_rect_visible(row.rect) { crate::devtest::record(format!("run-model:{}", m.id), row.rect); }
+                                if row.on_hover_text(&m.id).clicked() {
+                                    picker.selected = Some(m.clone());
+                                    picker.effort = None;
+                                    ui.close();
+                                }
+                            }
+                            if !any { ui.label(t("No matching models. Check the spelling or refresh.")); }
+                        });
+                    }
+                }
+            });
+            if let Some(m) = picker.selected.as_ref().filter(|m| !m.efforts.is_empty()) {
+                let mut choices = vec![t("Auto effort")];
+                choices.extend(m.efforts.iter().map(String::as_str));
+                if let Some(i) = kit::select(ui, "run-effort", picker.effort.as_deref().unwrap_or(choices[0]), &choices, 102.0) {
+                    picker.effort = (i > 0).then(|| choices[i].to_string());
+                }
+            } else if picker.pending.is_some() {
+                ui.spinner();
+            } else if picker.selected.is_none() {
+                ui.label(RichText::new(t("Uses saved CLI settings")).color(p.text_muted).size(style::SMALL));
+            }
+        });
+    }
+
+    /// The Run Agent dialog: which agent, whether to continue its last session,
+    /// and where it runs. Returns whether it stays open.
     #[allow(clippy::too_many_arguments)]
-    fn run_agent_dialog(&mut self, ui: &mut Ui, selected: &mut usize, session: &mut usize, place: &mut usize, wt: &mut crate::worktree::Form, enter: bool) -> bool {
+    fn run_agent_dialog(&mut self, ui: &mut Ui, selected: &mut usize, session: &mut usize, place: &mut usize, wt: &mut crate::worktree::Form, models: &mut Picker, enter: bool) -> bool {
         use crate::actions::Launch;
         let p = style::pal(ui);
         let dark = ui.visuals().dark_mode;
@@ -1344,7 +1441,8 @@ impl App {
         }
         // A new worktree is made of the project (of a worktree: of its project), a git one.
         let name_id = egui::Id::new("worktree-name");
-        let naming = ui.memory(|m| m.has_focus(name_id));
+        let menu_open = egui::Popup::is_any_open(ui.ctx());
+        let naming = menu_open || ui.memory(|m| m.has_focus(name_id));
         let root = self
             .active
             .and_then(|id| self.root_project(id))
@@ -1366,6 +1464,7 @@ impl App {
         *selected = (*selected).min(n.saturating_sub(1));
         if *selected != before {
             *session = 0;
+            *models = Picker::default();
         }
         // Which presets' agents report no status (the "no hooks" beside their name).
         let ids: Vec<String> = presets.iter().map(|x| x.id.clone()).collect();
@@ -1412,7 +1511,7 @@ impl App {
         let mut moved = false;
         let sessions_shown = !wt.on;
         ui.input(|i| {
-            if !sessions_shown {
+            if !sessions_shown || menu_open {
                 return;
             }
             if i.key_pressed(Key::ArrowDown) {
@@ -1425,6 +1524,12 @@ impl App {
             }
         });
         *session = (*session).min(count);
+        if models.target.is_some() {
+            let current = chosen.clone().and_then(|pr| self.model_target(pr, self.active, None).ok());
+            if current != models.target { *models = Picker::default(); }
+        }
+        let new_command = |preset: &tc_core::agent::Preset| models.selection()
+            .map_or_else(|| preset.command.clone(), |m| m.command(preset));
 
         // The new worktree: what the repository has, a free name for the agent chosen, where
         // it starts from. Cache filesystem-probing name suggestion & validation across frames.
@@ -1489,7 +1594,7 @@ impl App {
                     .and_then(|s| agent.and_then(|a| tc_agent::sessions::resume_command(a, &preset.command, &s.id)))
                     .unwrap_or_else(|| preset.command.clone()),
                 (Rows::Last(c), 1, false) => c.clone(),
-                _ => preset.command.clone(),
+                _ => new_command(preset),
             };
             let mut line = self.launch_command(preset, &base_cmd);
             if wt.on
@@ -1506,10 +1611,10 @@ impl App {
         // A new session's line: its command with the values of its flags left out.
         let new_session_line = chosen
             .as_ref()
-            .map(|x| self.launch_command(x, &x.command).split(' ').map(|w| if w.trim_matches('"').starts_with('$') { "…" } else { w }).collect::<Vec<_>>().join(" "))
+            .map(|x| self.launch_command(x, &new_command(x)).split(' ').map(|w| if w.trim_matches('"').starts_with('$') { "…" } else { w }).collect::<Vec<_>>().join(" "))
             .unwrap_or_default();
 
-        let mut run = enter;
+        let mut run = enter && !menu_open;
         body(ui, |ui| {
             let inner_w = ui.available_width();
             let list_w = RUN_AGENT_LIST_W.min((inner_w * 0.32).round());
@@ -1564,6 +1669,7 @@ impl App {
                             if resp.clicked() && *selected != i {
                                 *selected = i;
                                 *session = 0;
+                                *models = Picker::default();
                             }
                             if resp.double_clicked() {
                                 run = true;
@@ -1632,6 +1738,9 @@ impl App {
                                 note(ui, t("A folder and a branch of its own, so agents in one repository don’t overwrite each other."));
                             }
                         });
+                    }
+                    if (wt.on || *session == 0) && agent.is_some_and(|a| a != AgentKind::Custom) && let Some(preset) = &chosen {
+                        option_row(ui, t("Model"), &mut |ui| self.run_model_picker(ui, preset, models));
                     }
                     if wt.on
                         && let Some(r) = &root
@@ -1807,7 +1916,7 @@ impl App {
         } else {
             (tf("1–{} agent · ↑↓ session · ↵ run", &[&digits]), if *session > 0 { tf("Resume {}", &[&name]) } else { tf("Run {}", &[&name]) })
         };
-        let enabled = !wt.on || wt_ready;
+        let enabled = (!wt.on || wt_ready) && ((!wt.on && *session != 0) || models.pending.is_none());
         footer_with(ui, Some(&hint), |ui| {
             let r = ui.add_enabled_ui(enabled, |ui| kit::button_keys(ui, kit::Kind::Primary, None, &label, Some("↵"), false)).inner;
             #[cfg(debug_assertions)]
@@ -1817,16 +1926,17 @@ impl App {
                 keep = false;
             }
         });
+        if run && !enabled { return keep; }
         if run && wt.on {
             if wt_ready && let Some(preset) = &chosen {
-                self.actions.push(Action::NewWorktree { preset: preset.id.clone(), name: wt.name.trim().to_string(), base });
+                self.actions.push(Action::NewWorktree { preset: preset.id.clone(), name: wt.name.trim().to_string(), base, model: models.selection() });
                 keep = false;
             }
             return keep;
         }
         if run && let Some(preset) = &chosen {
             let launch = match (&rows, *session) {
-                (_, 0) => Launch::New,
+                (_, 0) => models.selection().map_or(Launch::New, Launch::Model),
                 (Rows::Sessions(v), k) => v.get(k - 1).map_or(Launch::New, |s| Launch::Session(s.id.clone())),
                 (Rows::Last(_), _) => Launch::Last,
                 _ => Launch::New,

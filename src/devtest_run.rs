@@ -893,7 +893,7 @@ impl App {
                         let mut words = rest.split_whitespace();
                         match (words.next(), words.next(), words.next()) {
                             (Some(preset), Some(name), Some(base)) => {
-                                Some(Action::NewWorktree { preset: preset.into(), name: name.into(), base: base.into() })
+                                Some(Action::NewWorktree { preset: preset.into(), name: name.into(), base: base.into(), model: None })
                             }
                             _ => None,
                         }

@@ -1,0 +1,476 @@
+//! Provider catalogs for Run Agent and terminal delegation. Only canonical IDs enter a command.
+
+use std::ffi::OsString;
+use std::process::Stdio;
+use std::time::{Duration, SystemTime};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use tc_core::agent::{AgentKind, Preset, split_command_line};
+use tc_core::model::AgentProfile;
+use tokio::io::AsyncReadExt;
+use tokio::sync::oneshot;
+
+use crate::app::App;
+use crate::i18n::{t, tf};
+use crate::{paths, platform, profiles};
+
+const LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+const CLAUDE_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+pub fn valid_id(s: &str) -> bool {
+    s.len() <= 128 && s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
+}
+
+pub fn valid_level(s: &str) -> bool {
+    LEVELS.contains(&s)
+}
+
+fn key(s: &str) -> String {
+    s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-").to_ascii_lowercase()
+}
+
+/// Only a recognized status line, never text from the conversation or a launch command.
+pub fn agy_footer(screen: &str) -> Option<String> {
+    let mut lines = screen.lines().rev().map(str::trim).filter(|s| !s.is_empty());
+    let mut line = lines.next()?;
+    if line.contains("shift+tab to cycle") { line = lines.next()?; }
+    let mut fields = line.trim().rsplitn(3, " \u{b7} ");
+    let effort = fields.next()?.trim().to_ascii_lowercase();
+    let name = fields.next()?.trim();
+    let mode = fields.next()?.split("   ").last()?.trim().to_ascii_lowercase();
+    if !matches!(mode.as_str(), "auto" | "plan" | "accept-edits" | "accept edits") || !valid_level(&effort)
+        || !(name.starts_with("Gemini ") || name.starts_with("Claude "))
+        || name.len() > 80 || name.chars().any(|c| !c.is_ascii_alphanumeric() && !" .-".contains(c))
+    {
+        return None;
+    }
+    Some(format!("{}-{effort}", key(name)))
+}
+
+/// Devin prints the model at the left of the last row, separated from shortcuts
+/// by a wide gutter. Only compare labels with an unambiguous base-tier spelling.
+pub fn devin_footer(screen: &str) -> Option<String> {
+    let line = screen.lines().rev().find(|l| !l.trim().is_empty())?.trim();
+    let (label, _) = line.split_once("    ")?;
+    let name = label.strip_suffix(" Thinking").unwrap_or(label);
+    if !["SWE-", "Claude ", "GPT-", "Gemini "].iter().any(|s| name.starts_with(s))
+        || name.contains("Ultrafast") || name.contains("Priority") || name.contains("Fast")
+        || name.chars().any(|c| !c.is_ascii_alphanumeric() && !" .-".contains(c))
+    {
+        return None;
+    }
+    let id = key(name);
+    id.rsplit_once('-').is_some_and(|(_, level)| valid_level(level)).then_some(id)
+}
+
+pub fn tier_mismatch(expected: &str, actual: &str) -> bool {
+    let expected = key(expected);
+    expected.rsplit('-').next().is_some_and(valid_level) && expected != actual
+}
+
+#[derive(Clone, Serialize)]
+pub struct Model {
+    pub id: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    aliases: Vec<String>,
+}
+
+impl Model {
+    fn new(id: &str, label: Option<&str>) -> Self {
+        let label = label.filter(|l| !l.is_empty() && l.len() <= 160 && !l.chars().any(char::is_control)).unwrap_or(id);
+        Self { id: id.into(), label: label.into(), efforts: Vec::new(), aliases: Vec::new() }
+    }
+
+    fn names(&self) -> impl Iterator<Item = &str> {
+        [self.id.as_str(), self.label.as_str()].into_iter().chain(self.aliases.iter().map(String::as_str))
+    }
+
+    pub fn matches(&self, query: &str) -> bool {
+        let query = key(query);
+        self.names().any(|name| {
+            let name = key(name);
+            query.split('-').all(|q| name.split('-').any(|s| s.starts_with(q)))
+        })
+    }
+}
+
+pub struct Catalog {
+    pub models: Vec<Model>,
+    pub source: &'static str,
+    provider: AgentKind,
+}
+
+impl Catalog {
+    pub fn list(&self, query: &str, profile: Option<&str>) -> Value {
+        let models: Vec<_> = self.models.iter().filter(|m| m.matches(query)).collect();
+        let rule = match self.provider {
+            AgentKind::Devin | AgentKind::Antigravity => "Choose the exact ID including the requested effort. Do not substitute a different tier or speed.",
+            AgentKind::Claude | AgentKind::Codex => "Choose a model and optionally one of its listed efforts.",
+            _ => "Use the listed ID without a separate effort.",
+        };
+        json!({"provider":self.provider.slug(), "profile":profile, "source":self.source, "models":models,
+            "rule":rule, "availability_verified":false, "total":self.models.len()})
+    }
+
+    /// Resolve labels before validating the shell argument. A family must never select the
+    /// first (possibly faster or more expensive) variant just because it is first in the list.
+    pub fn resolve(&self, model: &str, effort: Option<&str>) -> Result<(String, Option<String>), String> {
+        let model = model.trim();
+        if !model.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            || model.len() > 160 || !model.bytes().all(|b| b.is_ascii_alphanumeric() || b" ._:/-()".contains(&b))
+        {
+            return Err("Use a listed model name or ID, not command arguments.".into());
+        }
+        let effort = effort.map(|s| s.trim().to_ascii_lowercase());
+        let level = effort.as_deref();
+        if level.is_some_and(|e| !valid_level(e)) {
+            return Err("Unsupported effort. Use agent_models to check this provider.".into());
+        }
+        let packed = matches!(self.provider, AgentKind::Antigravity | AgentKind::Devin);
+        let mut wanted = key(model);
+        if packed && let Some(level) = level {
+            let tail = wanted.rsplit('-').next().unwrap_or_default();
+            if valid_level(tail) && tail != level {
+                return Err("Conflicting model variant and effort. Choose one listed ID from agent_models.".into());
+            }
+            if tail != level { wanted.push('-'); wanted.push_str(level); }
+        }
+        let exact = self.models.iter().find(|m| m.id.eq_ignore_ascii_case(model));
+        if let Some(m) = exact && (!packed || level.is_none() || key(&m.id) == wanted) {
+            return self.choice(m, level);
+        }
+        let matches: Vec<_> = self.models.iter().filter(|m| m.names().any(|n| key(n) == wanted)).collect();
+        if let [m] = matches.as_slice() {
+            return self.choice(m, level);
+        }
+        let stem = wanted.rsplit_once('-').filter(|(_, s)| valid_level(s)).map_or(&*wanted, |(s, _)| s);
+        let mut choices: Vec<_> = self.models.iter().filter(|m| m.names().any(|n| key(n).contains(stem))).take(8).map(|m| &*m.id).collect();
+        if choices.is_empty() { choices.extend(self.models.iter().take(6).map(|m| &*m.id)); }
+        Err(format!("No unique matching model for {}. Use agent_models and ask which exact ID to use. Choices: {}.", self.provider.slug(), choices.join(", ")))
+    }
+
+    fn choice(&self, model: &Model, level: Option<&str>) -> Result<(String, Option<String>), String> {
+        if matches!(self.provider, AgentKind::Antigravity | AgentKind::Devin) {
+            return Ok((model.id.clone(), None));
+        }
+        if let Some(level) = level && !model.efforts.iter().any(|e| e == level) {
+            let choices = if model.efforts.is_empty() { "omit effort".to_string() } else { model.efforts.join(", ") };
+            return Err(format!("Unsupported effort for {}. Choices: {choices}.", model.id));
+        }
+        Ok((model.id.clone(), level.map(String::from)))
+    }
+
+    fn parse(provider: AgentKind, raw: &str) -> Option<Self> {
+        let mut models = Vec::new();
+        let source = match provider {
+            AgentKind::Devin => {
+                let doc: Value = serde_json::from_str(raw).ok()?;
+                for family in doc["families"].as_array()? {
+                    let slug = family["slug"].as_str().unwrap_or("");
+                    if hidden(family) { continue; }
+                    for variant in family["variants"].as_array().into_iter().flatten() {
+                        if hidden(variant) { continue; }
+                        let Some(id) = variant["model_uid"].as_str().filter(|s| valid_id(s)) else { continue };
+                        let mut m = Model::new(id, variant["label"].as_str());
+                        // Only the base speed tier inherits a family shortcut, never Fast/Priority.
+                        if let Some(rest) = key(id).strip_prefix(&key(slug))
+                            && (rest.is_empty() || rest.strip_prefix('-').is_some_and(valid_level))
+                        {
+                            for alias in family["aliases"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|s| valid_id(s)) {
+                                m.aliases.push(format!("{alias}{rest}"));
+                            }
+                        }
+                        models.push(m);
+                    }
+                }
+                "devin models list --format json"
+            }
+            AgentKind::Antigravity => {
+                for line in raw.lines() {
+                    let Some((id, label)) = line.trim().split_once(char::is_whitespace) else { continue };
+                    if !valid_id(id) || !id.contains('-') || label.trim().is_empty() { continue; }
+                    let mut m = Model::new(id, Some(label.trim()));
+                    let parts: Vec<_> = id.split('-').collect();
+                    if parts.len() >= 3 && parts[0] == "gemini" && parts[1].parse::<u32>().is_ok() {
+                        m.aliases.push(format!("gemini-{}", parts[2..].join("-")));
+                    }
+                    models.push(m);
+                }
+                "agy models"
+            }
+            AgentKind::Codex => {
+                let doc: Value = serde_json::from_str(raw).ok()?;
+                for row in doc["models"].as_array()? {
+                    let Some(id) = row["slug"].as_str().filter(|s| valid_id(s)) else { continue };
+                    if hidden(row) || row["visibility"].as_str().is_some_and(|s| s != "list") { continue; }
+                    let mut m = Model::new(id, row["display_name"].as_str());
+                    m.efforts = row["supported_reasoning_levels"].as_array().into_iter().flatten()
+                        .filter_map(|v| v["effort"].as_str()).filter(|s| valid_level(s)).map(String::from).collect();
+                    models.push(m);
+                }
+                "codex debug models"
+            }
+            AgentKind::OpenCode => {
+                for id in raw.lines().map(str::trim).filter(|s| valid_id(s) && s.contains('/')) {
+                    models.push(Model::new(id, None));
+                }
+                "opencode models --pure"
+            }
+            _ => return None,
+        };
+        if models.is_empty() && matches!(provider, AgentKind::Antigravity | AgentKind::OpenCode) && !raw.trim().is_empty() {
+            return None;
+        }
+        Some(Self { provider, models, source })
+    }
+
+    // These two CLIs have an interactive /model picker, not a non-interactive catalog.
+    fn local(provider: AgentKind, settings: &Value) -> Self {
+        let claude = provider == AgentKind::Claude;
+        let allowed = settings["availableModels"].as_array().filter(|_| claude);
+        let defaults: &[&str] = if claude { &["sonnet", "opus", "fable", "haiku"] } else { &["auto", "pro", "flash", "flash-lite"] };
+        let mut ids = match allowed {
+            Some(list) => list.iter().filter_map(Value::as_str).collect::<Vec<_>>(),
+            None => defaults.to_vec(),
+        };
+        if allowed.is_none() && let Some(current) = settings["model"].as_str().or_else(|| settings["model"]["name"].as_str())
+            && !ids.contains(&current)
+        {
+            ids.push(current);
+        }
+        let models = ids.into_iter().filter(|s| valid_id(s)).map(|id| {
+            let mut m = Model::new(id, None);
+            if claude && !id.contains("haiku") { m.efforts = CLAUDE_LEVELS.iter().map(|s| s.to_string()).collect(); }
+            m
+        }).collect();
+        Self { models, provider, source: t("Local settings and CLI aliases; check /model for account access") }
+    }
+}
+
+fn hidden(item: &Value) -> bool {
+    item["hidden"] == true || item["is_hidden"] == true || item["available"] == false || item["is_available"] == false
+        || matches!(item["visibility"].as_str(), Some("hide" | "hidden" | "unlisted"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tc_agent::integrate::model_command;
+
+    #[test]
+    fn devin_resolves_real_uids_without_upgrading_speed_or_level() {
+        let raw = json!({"families":[{"family_label":"SWE-2.1","slug":"swe-2.1","aliases":["swe"],"variants":[
+            {"model_uid":"swe-2-1-high-lightning","label":"SWE-2.1 Ultrafast High"},
+            {"model_uid":"swe-2-1","label":"SWE-2.1"},
+            {"model_uid":"swe-2-1-high","label":"SWE-2.1 High"},
+            {"model_uid":"swe-2-1-xhigh","label":"SWE-2.1 XHigh"},
+            {"model_uid":"bad;cmd","label":"invalid"}
+        ]}]});
+        let c = Catalog::parse(AgentKind::Devin, &raw.to_string()).unwrap();
+        assert_eq!(c.models.len(), 4);
+        for (name, level) in [("swe 2.1 high", None), ("SWE-2.1", Some("High")), ("swe-2-1-high", Some("high")), ("swe", Some("high"))] {
+            let (id, flag) = c.resolve(name, level).unwrap();
+            assert_eq!(id, "swe-2-1-high");
+            assert_eq!(model_command(AgentKind::Devin, "devin --model old --effort low", Some(&id), flag.as_deref()), "devin --model swe-2-1-high");
+        }
+        assert!(c.resolve("swe-2-1-xhigh", Some("high")).is_err());
+        assert!(c.resolve("swe-2.1", Some("max")).is_err());
+        assert!(c.resolve("swe-2.1 high;echo", None).is_err());
+        assert_eq!(c.list("swe 2.1 high", None)["models"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn hidden_models_and_unknown_local_names_are_not_choices() {
+        let raw = json!({"families":[{"variants":[
+            {"model_uid":"old","is_available":false},{"model_uid":"private","hidden":true}
+        ]}]});
+        assert!(Catalog::parse(AgentKind::Devin, &raw.to_string()).unwrap().models.is_empty());
+        assert!(Catalog::parse(AgentKind::Devin, "{}").is_none());
+        for (provider, id) in [(AgentKind::Claude, "claude-unknown"), (AgentKind::Gemini, "gemini-hydrogen")] {
+            assert!(Catalog::local(provider, &Value::Null).resolve(id, None).is_err());
+        }
+    }
+
+    #[test]
+    fn hydrogen_high_is_not_the_device_default_and_ambiguous_versions_need_a_choice() {
+        let raw = "Fetching available models...\ngemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n";
+        let c = Catalog::parse(AgentKind::Antigravity, raw).unwrap();
+        for (name, level) in [("gemini-hydrogen", Some("high")), ("Gemini Hydrogen High", None), ("Gemini 4 Hydrogen (High)", None)] {
+            let (id, flag) = c.resolve(name, level).unwrap();
+            assert_eq!(model_command(AgentKind::Antigravity, "agy --effort=xhigh -m old --model other", Some(&id), flag.as_deref()),
+                "agy --model gemini-4-hydrogen-high");
+        }
+        assert!(c.resolve("gemini-hydrogen", None).is_err());
+        assert!(c.resolve("gemini-hydrogen", Some("max")).is_err());
+        let next = Catalog::parse(AgentKind::Antigravity, &format!("{raw}gemini-5-hydrogen-high\tGemini 5 Hydrogen (High)")).unwrap();
+        assert!(next.resolve("gemini-hydrogen", Some("high")).is_err());
+        let actual = agy_footer("    auto  \u{b7} Gemini 4 Hydrogen \u{b7} xhigh").unwrap();
+        assert!(tier_mismatch("gemini-4-hydrogen-high", &actual));
+        assert!(!tier_mismatch("gemini-4-hydrogen-xhigh", &actual));
+        assert!(agy_footer("Gemini 4 Hydrogen (High)").is_none());
+        let actual = devin_footer("SWE-2.1 High                     ctrl+o to cycle modes").unwrap();
+        assert!(tier_mismatch("swe-2-1-xhigh", &actual));
+        assert!(!tier_mismatch("swe-2-1-high", &actual));
+        assert!(devin_footer("Task: use SWE-2.1 High").is_none());
+        assert!(devin_footer("SWE-2.1 Ultrafast High    shortcuts").is_none());
+    }
+
+    #[test]
+    fn codex_uses_visibility_and_per_model_levels_instead_of_a_global_limit() {
+        let raw = json!({"models":[{"slug":"private","visibility":"hide"},{"slug":"gpt-luna","visibility":"list",
+            "supported_reasoning_levels":[{"effort":"max"},{"effort":"low"}]}, {"slug":"other","supported_reasoning_levels":[]}]});
+        let c = Catalog::parse(AgentKind::Codex, &raw.to_string()).unwrap();
+        assert!(c.resolve("private", None).is_err());
+        assert!(c.resolve("other", Some("low")).is_err());
+        assert!(c.resolve("gpt-luna", Some("xhigh")).is_err());
+        let (id, level) = c.resolve("GPT Luna", Some("max")).unwrap();
+        assert_eq!(model_command(AgentKind::Codex, "codex -m old -c 'model_reasoning_effort=\"high\"' --config=model=old -c other=1",
+            Some(&id), level.as_deref()), "codex -c other=1 --model gpt-luna -c model_reasoning_effort=max");
+    }
+
+    #[test]
+    fn local_aliases_restrictions_and_opencode_ids() {
+        let c = Catalog::local(AgentKind::Claude, &json!({"availableModels":["sonnet","haiku"]}));
+        assert!(c.resolve("sonnet", Some("high")).is_ok());
+        assert!(c.resolve("haiku", Some("max")).is_err());
+        assert!(c.resolve("claude-opus-5", None).is_err());
+        let c = Catalog::local(AgentKind::Gemini, &json!({"model":{"name":"gemini-example"}}));
+        assert!(c.resolve("gemini-example", None).is_ok());
+        assert!(c.resolve("auto", Some("high")).is_err());
+        let c = Catalog::parse(AgentKind::OpenCode, "provider/model\nother/model\n").unwrap();
+        assert!(c.resolve("provider/model", None).is_ok());
+        assert!(c.resolve("model", None).is_err());
+        assert!(c.resolve("other/model", Some("high")).is_err());
+        for agent in AgentKind::ALL { assert!(Catalog::parse(agent, "not signed in").is_none()); }
+    }
+}
+
+pub type Lookup = oneshot::Receiver<Result<Catalog, String>>;
+
+#[derive(Default)]
+pub struct Picker {
+    pub target: Option<Target>,
+    pub pending: Option<Lookup>,
+    pub catalog: Option<Result<Catalog, String>>,
+    pub selected: Option<Model>,
+    pub effort: Option<String>,
+    pub filter: String,
+}
+
+impl Picker {
+    pub fn selection(&self) -> Option<crate::actions::ModelSelection> {
+        Some(crate::actions::ModelSelection {
+            id: self.selected.as_ref()?.id.clone(), effort: self.effort.clone(),
+            profile: self.target.as_ref()?.profile.as_ref().map(|p| p.id.clone()),
+        })
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Target {
+    pub preset: Preset,
+    pub profile: Option<AgentProfile>,
+    switched_at: Option<SystemTime>,
+}
+
+impl App {
+    pub fn model_target(&self, preset: Preset, project: Option<tc_core::ProjectId>, requested: Option<&str>) -> Result<Target, String> {
+        let agent = preset.agent.filter(|a| *a != AgentKind::Custom).ok_or("Choose a supported CLI provider.")?;
+        let agy = agent == AgentKind::Antigravity;
+        if agy && (self.agy_vault_busy || self.agy_login_pending.is_some()) {
+            return Err(t("Wait for the device login change to finish.").into());
+        }
+        let profile = if let Some(id) = requested {
+            Some(self.profile_by_id(id).filter(|p| p.enabled && p.agent == agent && (!agy || self.is_agy_profile_active(&p.id)))
+                .ok_or(t("Choose an enabled account for this provider (active login for Antigravity)."))?)
+        } else {
+            self.preferred_profile_for(agent, project)
+        };
+        Ok(Target { preset, profile, switched_at: if agy { self.agy_switched_at } else { None } })
+    }
+
+    pub fn load_models(&self, target: &Target) -> Lookup {
+        let target = target.clone();
+        let path = self.lsp.path_env.clone();
+        let ctx = self.ctx.clone();
+        let (mut tx, rx) = oneshot::channel();
+        self.rt.spawn(async move {
+            let result = tokio::select! {
+                _ = tx.closed() => return,
+                result = tokio::time::timeout(Duration::from_secs(12), target.read(path)) =>
+                    result.unwrap_or_else(|_| Err(t("Model lookup timed out. Check the CLI login, then retry.").into())),
+            };
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        rx
+    }
+}
+
+impl Target {
+    async fn read(self, path: Option<OsString>) -> Result<Catalog, String> {
+        let agent = self.preset.agent.ok_or("Missing provider")?;
+        let (program, _) = split_command_line(&self.preset.command).ok_or("Empty preset")?;
+        let home = paths::home_dir();
+        let roots = profiles::session_roots(self.profile.as_ref(), &home, paths::data_dir());
+        // Never run a user-supplied shell string, wrapper or task as a catalog probe.
+        let base = program.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+        let name = base.strip_suffix(".exe").or_else(|| base.strip_suffix(".cmd")).or_else(|| base.strip_suffix(".bat")).unwrap_or(&base);
+        if name != profiles::default_command(agent) && !(agent == AgentKind::Devin && name == "devin-cli") {
+            return Err(t("Model discovery needs a direct CLI preset, not a shell wrapper.").into());
+        }
+        let path = match path {
+            Some(p) => p,
+            None => tokio::task::spawn_blocking(tc_lsp::servers::user_path).await.map_err(|_| "Could not read PATH.")?,
+        };
+        let exe = tc_lsp::servers::resolve(&program, &path).filter(|p| p.is_absolute())
+            .ok_or_else(|| tf("{} is not installed or not on PATH.", &[agent.label()]))?;
+        #[cfg(debug_assertions)]
+        if let Some(root) = std::env::var_os("TERNARYCODE_AGENT_HOME") && !exe.starts_with(root) {
+            return Err("No fixture for this CLI.".into());
+        }
+        let empty = || tf("{} listed no selectable models. Check the account or use the preset default.", &[agent.label()]);
+        let args: &[&str] = match agent {
+            AgentKind::Claude | AgentKind::Gemini => {
+                let dir = if agent == AgentKind::Claude { roots.claude } else { roots.gemini };
+                let invalid = || tf("Cannot read {} settings. Check settings.json, then retry.", &[agent.label()]);
+                let settings = match std::fs::read(dir.join("settings.json")) {
+                    Ok(raw) => serde_json::from_slice(&raw).map_err(|_| invalid())?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
+                    Err(_) => return Err(invalid()),
+                };
+                let catalog = Catalog::local(agent, &settings);
+                return (!catalog.models.is_empty()).then_some(catalog).ok_or_else(empty);
+            }
+            AgentKind::Devin => &["models", "list", "--format", "json"],
+            AgentKind::Antigravity => &["models"],
+            AgentKind::Codex => &["debug", "models"],
+            AgentKind::OpenCode => &["models", "--pure"],
+            _ => return Err("No model discovery for custom commands.".into()),
+        };
+        let mut cmd = platform::command(exe);
+        cmd.args(args).current_dir(&home).stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped());
+        cmd.env("PATH", path).envs(&self.preset.env);
+        if let Some(p) = &self.profile {
+            for k in profiles::profile_unset_env(p) {
+                if !self.preset.env.contains_key(k) { cmd.env_remove(k); }
+            }
+            cmd.envs(profiles::profile_env(p, &home, paths::data_dir()));
+        }
+        cmd.env("NO_COLOR", "1");
+        let error = || tf("Cannot read models from {}. Check the CLI version and sign-in, then retry.", &[agent.label()]);
+        let mut child = tokio::process::Command::from(cmd).kill_on_drop(true).spawn().map_err(|_| error())?;
+        let mut raw = String::new();
+        const MAX: u64 = 8 * 1024 * 1024;
+        child.stdout.take().ok_or_else(error)?.take(MAX + 1).read_to_string(&mut raw).await.map_err(|_| error())?;
+        if raw.len() as u64 > MAX || !child.wait().await.is_ok_and(|status| status.success()) { return Err(error()); }
+        if raw.trim().is_empty() { return Err(empty()); }
+        let catalog = Catalog::parse(agent, &raw).ok_or_else(error)?;
+        (!catalog.models.is_empty()).then_some(catalog).ok_or_else(empty)
+    }
+}

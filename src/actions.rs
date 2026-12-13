@@ -6,10 +6,28 @@ use tc_core::agent::AgentKind;
 use tc_core::model::View;
 use tc_core::{PaneId, ProjectId};
 
+/// A one-off selection from the chosen account's catalog, not a preset edit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelSelection {
+    pub id: String,
+    pub effort: Option<String>,
+    pub profile: Option<String>,
+}
+
+impl ModelSelection {
+    pub fn command(&self, preset: &tc_core::agent::Preset) -> String {
+        match preset.agent {
+            Some(agent) => tc_agent::integrate::model_command(agent, &preset.command, Some(&self.id), self.effort.as_deref()),
+            None => preset.command.clone(),
+        }
+    }
+}
+
 /// Which session an agent starts with.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Launch {
     New,
+    Model(ModelSelection),
     /// Its last session (the preset's resume command, `claude --continue`).
     Last,
     /// An earlier session, by the agent's id for it.
@@ -112,7 +130,7 @@ pub enum Action {
     TypeInTerminal(String),
     /// Run Agent → New worktree: makes a worktree of the project in view (called `name`,
     /// starting at the branch `base`) and starts the preset in it.
-    NewWorktree { preset: String, name: String, base: String },
+    NewWorktree { preset: String, name: String, base: String, model: Option<ModelSelection> },
     /// Folds or unfolds a project's worktrees in the sidebar.
     ToggleWorktrees(ProjectId),
     /// Asks how to remove a worktree (and its branch).
