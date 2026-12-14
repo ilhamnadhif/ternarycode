@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde_json::{Value, json};
+use tc_agent::integrate;
 use tc_core::agent::{AgentKind, Preset, split_command_line};
 use tc_core::ProjectId;
 
@@ -75,6 +76,30 @@ impl Target {
 }
 
 impl App {
+    // MCP registration alone does not forward provider errors. For a new installation
+    // load the status plugin only in the worker PTY, without changing global config.
+    pub(crate) fn opencode_worker_config(&self, preset: Option<&String>) -> Result<Option<String>, String> {
+        let agent = AgentKind::OpenCode;
+        if self.settings.integration(agent) == tc_core::model::Integration::Off
+            || Self::agent_config_path(agent).is_some_and(|path| path.is_file())
+        {
+            return Ok(None);
+        }
+        let inline = preset.or_else(|| self.base_env.iter().find(|(k, _)| k == integrate::ENV_OPENCODE_CONFIG).map(|(_, v)| v));
+        let invalid = "Cannot add the OpenCode worker status plugin. Check OPENCODE_CONFIG_CONTENT.";
+        let mut config: Value = serde_json::from_str(inline.ok_or(invalid)?).map_err(|_| invalid)?;
+        let plugins = config.as_object_mut().ok_or(invalid)?.entry("plugin").or_insert_with(|| json!([]))
+            .as_array_mut().ok_or(invalid)?;
+        let file = paths::integrations_dir().join("worker-opencode.mjs");
+        let plugin = integrate::opencode_plugin(&self.hook_bin);
+        if std::fs::read(&file).ok().as_deref() != Some(plugin.as_bytes()) {
+            paths::write_private(&file, plugin.as_bytes()).map_err(|_| "Could not prepare OpenCode status plugin.")?;
+        }
+        let url = json!(crate::browser::file_url(&file));
+        if !plugins.contains(&url) { plugins.push(url); }
+        Ok(Some(config.to_string()))
+    }
+
     pub(crate) fn worker_path(&self) -> Option<OsString> {
         #[cfg(debug_assertions)]
         if let Some(root) = std::env::var_os("TERNARYCODE_AGENT_HOME") {
@@ -130,7 +155,11 @@ impl App {
             AgentKind::Codex => (Some(roots.codex.join("config.toml")), "debug models", "disabled"),
             AgentKind::Antigravity => (Some(roots.antigravity.join("settings.json")), "models", "disabled"),
             AgentKind::Gemini => (Some(roots.gemini.join("settings.json")), "settings and aliases", "defaults only"),
-            AgentKind::OpenCode => (None, "models --pure", "disabled"),
+            AgentKind::OpenCode => (Self::agent_config_path(agent).and_then(|p| {
+                let dir = p.parent()?.parent()?;
+                let file = dir.join("opencode.json");
+                Some(if file.is_file() { file } else { dir.join("opencode.jsonc") })
+            }), "models --pure --verbose", "disabled"),
             AgentKind::Devin => (Some(tc_agent::integrate::devin_config_dir(&paths::home_dir()).join("config.json")), "models list --format json", "background"),
             AgentKind::Custom => (None, "inspect --help then list models", "probe required"),
         };
@@ -156,12 +185,29 @@ impl App {
                     "state":rt.map(|r| r.effective_state(now).slug()),
                     "retry_after_seconds":rt.and_then(|r| r.reset_at?.checked_duration_since(now)).map(|d| d.as_secs())})
             }).collect();
+        let mcp = match agent {
+            AgentKind::Custom => None,
+            AgentKind::OpenCode => {
+                let inline = target.preset.env.get(tc_agent::integrate::ENV_OPENCODE_CONFIG)
+                    .or_else(|| self.base_env.iter().find(|(k, _)| k == tc_agent::integrate::ENV_OPENCODE_CONFIG).map(|(_, v)| v));
+                inline.and_then(|s| serde_json::from_str::<Value>(s).ok()).map(|c| {
+                    let server = &c["mcp"]["ternarycode"];
+                    server["enabled"] != false && server["command"] == json!([self.hook_bin.bin, "mcp", "opencode"])
+                })
+            }
+            _ if isolated && self.settings.integration(agent) == tc_core::model::Integration::Installed => None,
+            _ => Some(self.per_launch && self.browser_tools_status(agent).0),
+        };
+        let permission_flag = if agent == AgentKind::OpenCode { Some("--auto") }
+            else { tc_agent::sessions::skip_permissions_flag(agent) };
         json!({"provider":target.provider_id(),"name":target.preset.name,"installed":installed,
             "os":std::env::consts::OS,"architecture":std::env::consts::ARCH,"model_discovery":models,
             "selected_profile":profile.map(|p| &p.id),"profiles":accounts,"login_scope":login,"login_verified":false,
             "config_present":config.map(|p| p.is_file()),"preset_environment":!target.preset.env.is_empty(),
             "profile_environment":profile.is_some_and(|p| !p.extra_env.is_empty() || p.api_key.is_some()),
             "worker_full_access_requested":self.settings.worker_full_access,"worker_updates":updates,
+            "worker_permission_flag":permission_flag.filter(|_| self.settings.worker_full_access),
+            "mcp_configured":mcp, "mcp_connection":"unknown", "tool_execution_verified":false,
             "browser_enabled":self.settings.browser_agents, "terminal_questions":matches!(agent, AgentKind::Claude | AgentKind::Antigravity),
             "integration":if agent == AgentKind::Custom { json!("terminal tools") } else { json!(self.settings.integration(agent)) }})
     }
@@ -187,6 +233,6 @@ impl App {
                 }
             }
         }).collect();
-        Ok(json!({"providers":providers,"next":"Call agent_models with the provider ID before launching. Installation does not prove login or model access."}))
+        Ok(json!({"providers":providers,"next":"Before launching, call agent_models. Check model tool_calls, cli commands, MCP configuration and worker_tools against the task. Installation does not prove login or tool access."}))
     }
 }

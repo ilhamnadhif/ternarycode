@@ -1466,7 +1466,7 @@ impl App {
     }
 
     /// Whether `agent` gets the browser tools, and how that reads (Settings → Agents).
-    fn browser_tools_status(&self, agent: AgentKind) -> (bool, &'static str) {
+    pub(crate) fn browser_tools_status(&self, agent: AgentKind) -> (bool, &'static str) {
         let mode = self.settings.integration(agent);
         let rev = self.installed_rev.get();
         let mode_id = match mode {
@@ -1511,7 +1511,14 @@ impl App {
                 let configured = Self::agent_config_path(agent)
                     .and_then(|p| std::fs::read(p.with_file_name("mcp_config.json")).ok())
                     .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                    .is_some_and(|v| v["mcpServers"]["ternarycode"]["command"] == self.hook_bin.bin.to_string_lossy().as_ref());
+                    .is_some_and(|v| {
+                        let server = &v["mcpServers"]["ternarycode"];
+                        server["disabled"] != true && server["args"] == serde_json::json!(["mcp", "devin"])
+                            && server["command"].as_str().is_some_and(|s| {
+                                let path = std::path::Path::new(s);
+                                path.file_name() == self.hook_bin.bin.file_name() && path.is_absolute() && path.is_file()
+                            })
+                    });
                 if configured { (true, t("Devin MCP registry")) } else { (false, t("Check Devin MCP settings")) }
             }
             (AgentKind::Claude, Integration::Installed) => (true, t("Added to each run")),
@@ -2056,7 +2063,9 @@ impl App {
         let access = (t("Full access for child sessions"), t("New and resumed workers can run commands, change files and visit sites without asking. Codex also skips its sandbox. Only use in trusted projects."));
         section(ui, search, Some(t("Orchestration")), None, &[access], |c| {
             c.row(access.0, access.1, |ui| {
-                let _ = kit::switch(ui, &mut self.settings.worker_full_access);
+                let _response = kit::switch(ui, &mut self.settings.worker_full_access);
+                #[cfg(debug_assertions)]
+                crate::devtest::record("worker-full-access", _response.rect);
             });
         });
         let mut presets = self.settings.presets();

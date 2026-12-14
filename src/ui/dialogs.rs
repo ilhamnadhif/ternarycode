@@ -1343,7 +1343,7 @@ impl App {
             *picker = Picker::default();
             match self.model_target(preset.clone(), self.active, None) {
                 Ok(target) => {
-                    picker.pending = Some(self.load_models(&target));
+                    picker.pending = Some(self.load_models(&target, false));
                     picker.target = Some(target);
                 }
                 Err(e) => picker.catalog = Some(Err(e)),

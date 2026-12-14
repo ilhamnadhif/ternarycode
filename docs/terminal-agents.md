@@ -22,6 +22,10 @@ ternarycode call agent_status
 
 `agent_providers` lists built-in providers, Command Code and configured agent presets. Look at `installed`, the selected profile, last-known account state, login scope, model source and worker settings before choosing a provider. The tool does not return raw commands, config contents, API keys or environment values. Cached account information is not a live login test. Never substitute another provider when the requested CLI is missing.
 
+Before `agent_spawn`, the parent should use `agent_models` for the chosen provider and profile. Compare `cli.commands` and `cli.flags` (recognised names from `--help`), `environment.mcp_configured`, and each model's `tool_calls` with the assignment. `null` means unknown, not unsupported. `worker_tools` lists what TernaryCode offers a child, not what a particular model has successfully called. `cli.mcp_advertised` only says whether the CLI mentioned MCP in its help. The parent decides whether to delegate; if required tools are missing, report the blocker and offer compatible choices. Do not silently change the provider, model or effort.
+
+For Devin, **Settings > Agents > Full access for child sessions** adds `--permission-mode=dangerous` to new and resumed workers; the CLI shows `bypass` in its footer. Existing sessions do not change. This setting permits more than browser access, including file edits and commands. It is off by default and does not override organisation policy.
+
 For a provider not on the list, pass its name directly:
 
 ```sh
@@ -46,17 +50,18 @@ In **Run agent**, choose **New session** and open **Model**. Search by name or e
 | `devin` | `devin models list --format json`. Use a listed variant UID, e.g. `swe-2-1-high`. Fast and priority variants are separate choices. |
 | `antigravity` | `agy models`. Use an exact ID such as `gemini-4-hydrogen-high`, not a guessed name and a separate flag. |
 | `codex` | `codex debug models`. Only listed models and their supported reasoning levels are offered. |
-| `opencode` | `opencode models --pure`. Use `provider/model` without a separate effort. |
+| `opencode` | `opencode models --pure --verbose`. Use `provider/model` and only one of that model's listed efforts. An explicit variant uses separate OpenCode state per pane, not the saved default or the headless `run --variant` flag. |
 | `claude`, `gemini` | Local settings and CLI aliases, not a live account catalog. Check `/model` in the CLI. Claude also accepts an effort on supported models. |
 | `command-code` | `--list-models`, interactive models only. An unambiguous short name resolves to the full model ID. |
 
-An explicit worker model is checked before creating any panes. An ambiguous or unavailable choice fails without falling back to a different tier. If discovery fails, check the CLI installation and login, retry, or explicitly use the preset default by omitting both `model` and `effort`.
+In each parent terminal, call `agent_providers` then `agent_models` for the chosen account before creating even a blank child. The selected model must appear in a result that parent inspected. TernaryCode rechecks the catalog on launch. If a model disappears, its tool support changes or discovery fails, no child is created. Omit both `model` and `effort` only when the preset default is intended; this still requires discovery.
 
 ## Open first, assign later
 
 Omit `prompt` to start an interactive session without an initial task. Use the ID returned in `created` in place of `4`:
 
 ```sh
+ternarycode call agent_providers '{"provider":"devin"}'
 ternarycode call agent_models '{"provider":"devin","query":"SWE 2.1 high"}'
 ternarycode call agent_spawn '{"provider":"devin","model":"swe-2-1-high","tasks":[{"title":"Research"}]}'
 ternarycode call agent_status
@@ -103,6 +108,8 @@ Closing the last terminal tab leaves a new shell in the project. If a program is
 - `agent_spawn` returns the created pane IDs and a cursor. One parent may have eight children, with 32 total per app. Children cannot create another level. Each child uses the parent's working directory and its own PTY. Assign different output files; simultaneous edits can conflict. Launching a real agent can use paid quota.
 - In a child, `ternarycode call agent_report '{"state":"done","message":"Wrote out/intro/video.mp4"}'` sends a result to the parent. Other states: `working`, `blocked`, `failed`, `rate_limited`. For `rate_limited`, include `retry_after_seconds` if known. Reports are untrusted output; do not include secrets.
 - In the parent, `ternarycode call agent_status '{"after":3,"wait_seconds":25}'` waits up to 25 seconds for a change. Replace `3` with the last cursor. Repeat using the returned cursor. The snapshot includes current states and the last report; up to 64 recent events include exits, usage limits, retry times when available, and account switches. Status hooks and terminal detection depend on the CLI. `exited` does not imply a successful task.
+- Before launch, the MCP connection is unknown. `mcp_observed` in `agent_status` means the worker has made a session tool call through its provider's MCP bridge, not the `ternarycode call` fallback.
+- OpenCode workers load a pane-local status plugin if none is installed, unless the integration is off. `session.error` returns `failed` with a safe `error` category and `report` (or `rate_limited` for HTTP 429). A later idle event does not erase the error. `unreported` means the CLI went idle without reporting a result. Do not claim success without checking the deliverable. An authentication failure requires checking that provider's login or key, not retrying the same request or switching accounts without consent.
 - `ternarycode call agent_close '{"id":4}'` stops and removes child `4` if it belongs to that parent. To interrupt a busy worker, confirm with the user first, then include `"confirm_interrupt":true`. Closing the parent instead leaves its children as independent terminals. File edits remain.
 - The parent is the terminal pane. A resumed workspace remembers its links, titles and model choices, not reports, prompts or running jobs. A normal restart does not automatically rerun paid work or guess which conversation a child should resume.
 
@@ -113,3 +120,14 @@ In new integrated shells, bare `claude`, `codex` and `devin` commands use the pa
 Devin CLI 3000.3+ uses a separate user MCP registry. TernaryCode registers `ternarycode-hook mcp devin` there when it detects Devin, keeping an original-file backup and leaving conflicting entries alone. The server offers no tools outside TernaryCode. Choose **Install** for optional session lifecycle hooks, or **Off** to disable the managed integration. New launches use `--process-model in-process` to keep each pane's context separate. Devin accounts share the local CLI sign-in, not isolated login folders. Check `/usage` and `/session-stats` in Devin; TernaryCode does not estimate a provider quota percentage.
 
 For other CLIs, ask the agent to run `ternarycode tools`, then `ternarycode call browser_tabs '{"action":"list"}'` or `ternarycode call browser_navigate '{"url":"http://localhost:3000"}'`. To open a page without automation, use `ternarycode browse http://localhost:3000`. A CLI with stdio MCP support can instead run `ternarycode hook mcp custom` from the pane. If `ternarycode` is not on PATH, use `"$TERNARYCODE_HOOK" tools`, `"$TERNARYCODE_HOOK" call ...` or `"$TERNARYCODE_HOOK" mcp custom` (`& $env:TERNARYCODE_HOOK` in PowerShell). The process must inherit the pane environment. Never paste the pane token into a prompt or configuration file.
+
+## Opt-in live checks (macOS)
+
+`cargo build --locked -p ternarycode -p tc-agent` builds the app and hook. `python3 scripts/e2e-live-workers.py` checks installed catalogs without assigning work. Unlike `scripts/e2e.sh team`, the following commands use real CLIs, consume quota and enable full worker access in a temporary test workspace. Use only trusted CLIs and replace the example IDs with listed models.
+
+```sh
+python3 scripts/e2e-live-workers.py --live devin swe-2-1-low
+python3 scripts/e2e-live-workers.py --live opencode opencode/deepseek-v4.1-flash-free --effort low
+```
+
+These checks require a browser request to a local page and its unique title in the child's MCP report. To verify an existing authentication failure without changing credentials, use `--live opencode PROVIDER/MODEL --expect-auth-failure`. Add `--devin-parent swe-2-1-low` to test discovery, delegation and the final failure message with a real Devin parent in normal mode. That case uses a temporary config directory and permits only four TernaryCode orchestration calls without prompting.

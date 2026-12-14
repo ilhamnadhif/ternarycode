@@ -949,6 +949,12 @@ pub fn activity(agent: Option<AgentKind>, screen: &str) -> AgentActivity {
     let mut out = AgentActivity::default();
     let bottom: Vec<&str> = lines.iter().rev().take(14).copied().collect();
     match agent {
+        Some(AgentKind::Devin) => {
+            out.working = bottom.iter().take(7).any(|line| {
+                line.trim_start().starts_with("\u{276d} Guide Devin while it works")
+                    || line.trim_end().ends_with("(esc twice to interrupt)")
+            });
+        }
         Some(AgentKind::Claude) => {
             if let Some(f) = bottom.iter().find(|l| l.contains("shift+tab to cycle") || l.contains("mode on") || l.contains("? for shortcuts") || l.contains("esc to interrupt")) {
                 out.working = f.contains("esc to interrupt");

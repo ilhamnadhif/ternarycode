@@ -613,6 +613,14 @@ impl App {
                 _ => preset.command.clone(),
             };
             let agent = self.launch_command_for_profile(&preset, &base_cmd, profile.as_ref());
+            let agent = if preset.agent == Some(tc_core::agent::AgentKind::OpenCode)
+                && let Some(m) = &made.model && let Some(level) = &m.effort
+            {
+                match crate::model_catalog::opencode_variant(pane, &m.id, level, &agent) {
+                    Ok(command) => command,
+                    Err(e) => { self.toast(e); self.mark_dirty(); return; }
+                }
+            } else { agent };
             let run = setup.run.trim();
             let line = if run.is_empty() { agent } else { crate::ship::chain(&[run.to_string(), agent]) };
             if let Some(p) = self.panes.get_mut(&pane) {

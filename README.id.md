@@ -80,7 +80,7 @@ TernaryCode memperbarui dirinya sendiri (`.deb`, `.rpm`, dan `.zip` portabel lew
 
 ### Sesi paralel
 
-Gunakan `agent_providers` untuk memeriksa CLI yang terpasang, cakupan profil, dan pengaturan sesi anak. Periksa model Command Code atau CLI lain yang kompatibel lewat `agent_models` sebelum membuka sesi. Anak bisa bertanya lewat `agent_ask`; induk melihat pertanyaan lewat `agent_status` dan membalas lewat `agent_answer` tanpa berpindah tab.
+Gunakan `agent_providers` untuk memeriksa CLI yang terpasang, cakupan profil, dan pengaturan sesi anak. Sebelum membuka sesi, gunakan `agent_models` untuk mencocokkan perintah CLI, konfigurasi MCP, dukungan tool pada model, dan pilihan effort dengan tugasnya. Dukungan yang belum diketahui bukan bukti bahwa tool bisa digunakan. Error provider OpenCode dilaporkan ke induk, bukan dianggap sukses saat terminal kembali diam. Anak bisa bertanya lewat `agent_ask`; induk melihat pertanyaan lewat `agent_status` dan membalas lewat `agent_answer` tanpa berpindah tab.
 
 Coba minta ke agent utama: **“Pakai `agent_spawn` TernaryCode untuk membuat tiga video dengan tiga sesi Claude Code, model Sonnet dan effort high. Pakai folder output berbeda. Pantau limit dan laporkan hasilnya.”** Setiap sesi anak punya terminal sendiri di bawah induknya di sidebar. Klik untuk membuka, atau klik kanan untuk kembali ke induk atau menutup sesi. Semua memakai folder kerja yang sama, bukan worktree terpisah.
 

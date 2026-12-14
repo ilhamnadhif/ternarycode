@@ -72,7 +72,8 @@ pub fn classify(agent: AgentKind, event: &str, kind: Option<&str>) -> Option<Hoo
                 "idle_prompt" | "agent_completed" => Some(TurnDone),
                 _ => None,
             },
-            "Stop" | "StopFailure" => Some(TurnDone),
+            "Stop" => Some(TurnDone),
+            "StopFailure" => Some(TurnFailed),
             "SessionEnd" => Some(SessionEnd),
             _ => None,
         },
@@ -103,7 +104,8 @@ pub fn classify(agent: AgentKind, event: &str, kind: Option<&str>) -> Option<Hoo
                 "idle" => Some(TurnDone),
                 _ => None,
             },
-            "session.idle" | "session.error" => Some(TurnDone),
+            "session.idle" => Some(TurnDone),
+            "session.error" => Some(TurnFailed),
             "permission.asked" | "permission.updated" => Some(NeedsInput),
             "permission.replied" => Some(Working),
             _ => None,
@@ -131,6 +133,46 @@ pub fn classify(agent: AgentKind, event: &str, kind: Option<&str>) -> Option<Hoo
 
 fn text(v: &Value) -> Option<String> {
     v.as_str().map(str::to_string).filter(|s| !s.trim().is_empty())
+}
+
+// Provider response bodies, headers and even error messages can contain credentials.
+// Only the category crosses the hook socket; do not try to redact and forward the text.
+fn opencode_error(payload: &Value) -> &'static str {
+    let err = &payload["error"];
+    let data = &err["data"];
+    match (err["name"].as_str(), data["statusCode"].as_u64()) {
+        (Some("ProviderAuthError"), _) | (_, Some(401)) => "authentication",
+        (_, Some(403)) => "forbidden",
+        (_, Some(402)) => "billing",
+        (_, Some(429)) => "rate_limit",
+        (_, Some(404)) => "not_found",
+        (_, Some(500..=599)) => "service",
+        (Some("MessageAbortedError"), _) => "cancelled",
+        (Some("ContextOverflowError" | "MessageOutputLengthError"), _) => "context",
+        _ => {
+            let message = data["message"].as_str().or_else(|| payload["message"].as_str())
+                .unwrap_or_default().chars().take(256).collect::<String>().to_ascii_lowercase();
+            if ["authentication fail", "invalid api key", "incorrect api key", "unauthorized"].iter().any(|s| message.contains(s)) {
+                "authentication"
+            } else {
+                "provider"
+            }
+        }
+    }
+}
+
+pub fn opencode_failure(kind: Option<&str>) -> &'static str {
+    match kind {
+        Some("authentication") => "OpenCode authentication failed. Check the selected provider's sign-in or API key before retrying.",
+        Some("forbidden") => "OpenCode: access denied. Check the account's model permissions.",
+        Some("billing") => "OpenCode: the provider requires payment or credits.",
+        Some("rate_limit") => "OpenCode: rate limit exceeded. Wait before retrying.",
+        Some("not_found") => "OpenCode: provider endpoint or model not found.",
+        Some("service") => "OpenCode: provider service error. Try again later.",
+        Some("cancelled") => "OpenCode: the turn was cancelled.",
+        Some("context") => "OpenCode: context or output limit reached.",
+        _ => "OpenCode reported a session error. Inspect the child terminal before retrying.",
+    }
 }
 
 /// How long the task's line kept from a prompt may be.
@@ -175,6 +217,10 @@ pub fn extract(
     event: &str,
     payload: &Value,
 ) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+    if agent == AgentKind::OpenCode && event == "session.error" {
+        let kind = opencode_error(payload);
+        return (Some(kind.into()), Some(opencode_failure(Some(kind)).into()), text(&payload["sessionID"]), None);
+    }
     let kind = text(&payload["notification_type"])
         .or_else(|| {
             // Which tool is about to run (only the ones that ask the user matter).
@@ -309,6 +355,26 @@ mod tests {
             classify(AgentKind::Custom, "needs-input", None),
             Some(HookSignal::NeedsInput)
         );
+    }
+
+    #[test]
+    fn opencode_errors_are_categories_not_provider_payloads() {
+        let agent = AgentKind::OpenCode;
+        for (status, category) in [(401, "authentication"), (402, "billing"), (403, "forbidden"),
+            (404, "not_found"), (429, "rate_limit"), (503, "service"), (400, "provider")]
+        {
+            let event = json!({"sessionID":"ses_one", "message":"private top level", "type":"private",
+                "error":{"name":"APIError","data":{"statusCode":status,"message":"private key",
+                    "responseBody":"private body", "responseHeaders":{"Authorization":"private"}}}});
+            let (kind, report, session, cwd) = extract(agent, "session.error", &event);
+            assert_eq!(kind.as_deref(), Some(category));
+            assert_eq!(classify(agent, "session.error", kind.as_deref()), Some(HookSignal::TurnFailed));
+            assert!(!report.unwrap().contains("private"));
+            assert_eq!(session.as_deref(), Some("ses_one"));
+            assert!(cwd.is_none());
+        }
+        assert_eq!(opencode_error(&json!({"error":{"name":"ProviderAuthError"}})), "authentication");
+        assert_eq!(opencode_error(&json!({"error":{"data":{"message":"Authentication Fails, Your api key: **** is invalid"}}})), "authentication");
     }
 
     #[test]

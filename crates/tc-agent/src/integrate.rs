@@ -1420,10 +1420,12 @@ export const TernaryCode = async () => ({{
   event: async ({{ event }}) => {{
     if (!process.env.TERNARYCODE_SOCK || !EVENTS.has(event?.type)) return;
     try {{
-      const child = spawn(HOOK, ["opencode", event.type, JSON.stringify(event.properties ?? {{}})], {{
-        stdio: "ignore",
+      const child = spawn(HOOK, ["opencode", event.type], {{
+        stdio: ["pipe", "ignore", "ignore"],
       }});
       child.on("error", () => {{}});
+      child.stdin.on("error", () => {{}});
+      child.stdin.end(JSON.stringify(event.properties ?? {{}}));
       child.unref?.();
     }} catch {{}}
   }},

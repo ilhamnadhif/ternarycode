@@ -944,7 +944,7 @@ impl App {
             || pane.is_some_and(|p| p.rate_limit.as_ref().is_some_and(|b| b.auto_switched_to.is_none()));
         if let Some(state) = state {
             status = match state {
-                "blocked" | "needs_input" | "rate_limited" | "asking_parent" => Some(Status::NeedsInput),
+                "blocked" | "needs_input" | "rate_limited" | "asking_parent" | "unreported" => Some(Status::NeedsInput),
                 "failed" => Some(Status::Failed(1)),
                 "done" => Some(Status::Done),
                 "working" | "starting" => Some(Status::Running),
@@ -955,6 +955,7 @@ impl App {
         let n = self.team.children(pane_id).count();
         let meta = match (server, pane) {
             _ if limited => t("Limit").into(),
+            _ if state == Some("unreported") => t("No report").into(),
             _ if state == Some("asking_parent") => t("Asking parent").into(),
             _ if self.team.model_mismatch(pane_id) => {
                 status = Some(Status::NeedsInput);
@@ -1214,6 +1215,7 @@ pub fn attention_short(pane: &crate::pane::Pane) -> String {
             Some(m) => format!("{} · {m}", t("Finished")),
             None => t("Finished").to_string(),
         },
+        Status::Failed(_) if matches!(pane.tracker.source, tc_core::status::Source::Hook(_)) => attention_what(pane),
         Status::Failed(code) => format!("{} · {}", pane.label(), crate::i18n::tf("exit {}", &[&code.to_string()])),
         Status::CommandDone => format!("{} · {}", pane.label(), t("finished")),
         _ => status::text(s),
@@ -1223,7 +1225,7 @@ pub fn attention_short(pane: &crate::pane::Pane) -> String {
 pub fn attention_what(pane: &crate::pane::Pane) -> String {
     let s = pane.tracker.status;
     match s {
-        Status::NeedsInput | Status::Done => pane.tracker.message.clone().unwrap_or_else(|| status::text(s)),
+        Status::NeedsInput | Status::Done | Status::Failed(_) => pane.tracker.message.clone().unwrap_or_else(|| status::text(s)),
         _ => status::text(s),
     }
 }

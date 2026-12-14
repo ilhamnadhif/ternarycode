@@ -112,6 +112,7 @@ JSON
     cat > "$TEAM/no-hooks/devin" <<'SH'
 #!/bin/bash
 if [[ $1 == models ]]; then echo '{"families":[{"variants":[{"model_uid":"swe-2-1-high"}]}]}'; exit; fi
+if [[ $1 == --help ]]; then echo '--model <name>'; exit; fi
 python3 -c '
 import os, tty
 tty.setraw(0)

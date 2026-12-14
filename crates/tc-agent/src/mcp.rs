@@ -19,13 +19,19 @@ const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-0
 
 pub const TEAM_GUIDE: &str = "For user-requested sessions use TernaryCode tools, not internal subagents. \
 First call agent_providers to inspect installation, profile and configuration, then agent_models for that CLI and account. \
+Before spawning, decide whether the task needs tools. Inspect cli.commands/flags, the model's tool_calls, \
+environment.mcp_configured, worker_tools and the worker permission policy. Never assume unknown means supported. \
+If the user expects bypass but worker_full_access_requested is false, tell them to enable Settings > Agents > Full access for child sessions before spawning. \
+If a required tool is unsupported, explain the blocker and offer compatible options. Do not silently substitute. \
 For unlisted CLIs pass the requested provider name to agent_providers. Report missing tools; never silently install or substitute. \
 Match the exact model and effort; never guess IDs, \
 silently change tier, or ask the user to find an ID. Offer listed choices if ambiguous. \
 Use agent_spawn with one title per terminal. To only open a session OMIT prompt; do not invent a task. \
 For 'tell it', 'give it a task', etc., find the existing child via agent_status and use agent_send, \
 not instructions for the user to type or a second spawn. Use agent_focus to show a child, agent_close \
-only when requested. Monitor assigned tasks via agent_status with after and wait_seconds=25 until done. \
+only when requested. Monitor assigned tasks via agent_status with after and wait_seconds=25. \
+On failed or rate_limited, relay the provider/model and safe error to the user; do not retry unchanged credentials. \
+Idle, unreported or done without a result is not proof of task success. Check the report and requested deliverables. \
 When a child has a question, use agent_answer with its id and question_id; ask the user only if needed. \
 As a worker ask your parent for clarification via agent_ask, not an interactive user prompt. \
 Report limits, mismatches or approval requests; do not answer permissions. Launch settings are not \
@@ -68,6 +74,12 @@ pub fn tools() -> Value {
     tools_cached().clone()
 }
 
+pub fn worker_tools(browser: bool) -> Vec<&'static str> {
+    tools_cached().as_array().into_iter().flatten().filter_map(|tool| tool["name"].as_str())
+        .filter(|name| matches!(*name, "agent_ask" | "agent_report") || browser && name.starts_with("browser_"))
+        .collect()
+}
+
 fn build_tools() -> Value {
     let mut tools = team_tools();
     if let (Some(all), Value::Array(browser)) = (tools.as_array_mut(), browser_tools()) {
@@ -80,7 +92,7 @@ fn team_tools() -> Value {
     json!([
         {
             "name":"agent_spawn",
-            "description":"First call agent_models. Start child terminals in the same project. Omit prompt for a blank interactive session; never invent a placeholder task. Use agent_send for follow-ups. Returns IDs and a cursor, not confirmation of the live model.",
+            "description":"First inspect agent_providers and agent_models for tool support and exact model/effort. Never silently drop a requested effort. Start child terminals in the same project. Omit prompt for a blank session. Returns IDs and a cursor, not confirmation of the live model.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["provider","tasks"],"properties":{
                 "provider":{"type":"string","minLength":1,"maxLength":64,"description":"Provider ID returned by agent_providers or agent_models."},
                 "model":{"type":"string","description":"Exact ID from agent_models, including any variant suffix. Omit for the preset default."},
@@ -98,7 +110,7 @@ fn team_tools() -> Value {
         },
         {
             "name":"agent_models",
-            "description":"Discover model IDs and reasoning levels before agent_spawn. Search with a family name such as SWE 2.1 or Hydrogen. Returns provider-specific rules and source, not a guarantee of account access.",
+            "description":"Before agent_spawn, inspect advertised CLI commands and flags, MCP configuration, worker tools, per-model tool_calls (null means unknown), IDs and efforts. Choose only a compatible worker. This does not test credentials or execute the model.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["provider"],"properties":{
                 "provider":{"type":"string","minLength":1,"maxLength":64,"description":"Provider ID or CLI name, e.g. command-code, claude, codex, devin, opencode, antigravity, gemini."},
                 "profile":{"type":"string"},"query":{"type":"string","maxLength":128}
@@ -119,7 +131,7 @@ fn team_tools() -> Value {
         },
         {
             "name":"agent_status",
-            "description":"List your child sessions, reports, questions, usage limits and exits. Answer pending questions with agent_answer. Pass the last cursor as after and wait_seconds=25 to wait for changes. Repeat until finished.",
+            "description":"Monitor child sessions. Relay errors and blockers from state, error and report. Never claim success from idle, unreported or done without results. Answer questions with agent_answer. Pass the last cursor as after and wait_seconds=25 to wait for changes.",
             "inputSchema":{"type":"object","additionalProperties":false,"properties":{"after":{"type":"integer","minimum":0},"wait_seconds":{"type":"integer","minimum":0,"maximum":30}}},
             "annotations":{"readOnlyHint":true}
         },

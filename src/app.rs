@@ -2197,7 +2197,7 @@ impl App {
                 }
                 UiMsg::Call(call, reply) if call.call.starts_with("agent_") => self.team_call(ctx, call, reply),
                 UiMsg::Call(call, reply) => self.browser_call(call, reply),
-                UiMsg::Hook(msg) => {
+                UiMsg::Hook(mut msg) => {
                     // The server accepted the hook before a close or account switch. Its
                     // queued message must not update the replacement terminal.
                     if !msg.token.is_empty() && !self.panes.get(&msg.pane)
@@ -2210,11 +2210,29 @@ impl App {
                     let hook_agent = AgentKind::from_slug(&msg.agent);
                     let hook_signal = hook_agent
                         .and_then(|a| tc_agent::protocol::classify(a, &msg.event, msg.kind.as_deref()));
-                    let turn_done = hook_signal == Some(tc_core::status::HookSignal::TurnDone)
+                    let failed = hook_signal == Some(tc_core::status::HookSignal::TurnFailed);
+                    let opencode = hook_agent == Some(AgentKind::OpenCode);
+                    if opencode && failed {
+                        // Older hook binaries can still send a raw event type as `kind`.
+                        if !matches!(msg.kind.as_deref(), Some("authentication" | "forbidden" | "billing" | "rate_limit"
+                            | "not_found" | "service" | "cancelled" | "context"))
+                        {
+                            msg.kind = Some("provider".into());
+                        }
+                        msg.message = Some(tc_agent::protocol::opencode_failure(msg.kind.as_deref()).into());
+                    }
+                    let turn_done = failed || hook_signal == Some(tc_core::status::HookSignal::TurnDone)
                         || matches!(msg.event.as_str(), "Stop" | "AfterAgent" | "session.idle")
                         || msg.kind.as_deref() == Some("agent-turn-complete");
+                    if opencode && turn_done && !failed && self.panes.get(&msg.pane)
+                        .is_some_and(|p| matches!(p.tracker.status, Status::Failed(_)) && p.agent_session == msg.session)
+                    {
+                        continue;
+                    }
                     let turn_start = hook_signal == Some(tc_core::status::HookSignal::Working)
-                        && matches!(msg.event.as_str(), "PreInvocation" | "UserPromptSubmit" | "BeforeAgent");
+                        && (matches!(msg.event.as_str(), "PreInvocation" | "UserPromptSubmit" | "BeforeAgent")
+                            || opencode && msg.kind.as_deref() == Some("busy")
+                                && self.panes.get(&msg.pane).is_some_and(|p| p.tracker.status != Status::Running));
                     let session_end = matches!(msg.event.as_str(), "SessionEnd" | "session.end");
                     if (session_end || turn_done) && self.panes.get(&msg.pane).is_some_and(|p| {
                         p.limit_ignore_until.is_some_and(|u| now < u) && p.last_agent.is_some() && p.last_agent != hook_agent
@@ -2224,7 +2242,7 @@ impl App {
                     }
                     let session_start = matches!(msg.event.as_str(), "SessionStart" | "start");
                     let tool_progress = matches!(msg.event.as_str(), "PreToolUse" | "PostToolUse" | "PostInvocation");
-                    let stop_limit = msg.message.as_deref().filter(|_| turn_done).and_then(crate::profiles::detect_rate_limit);
+                    let stop_limit = msg.message.as_deref().filter(|_| turn_done && !(opencode && failed)).and_then(crate::profiles::detect_rate_limit);
                     let mut live_done_session: Option<String> = None;
                     let mut want_turn_before: Option<(PaneId, ProjectId)> = None;
                     let mut want_turn_checkpoint: Option<(PaneId, ProjectId, AgentKind, String, Option<String>)> = None;
@@ -2243,7 +2261,7 @@ impl App {
                         // A live tool invocation or fresh session start proves the current account
                         // is not stuck on a stale cooldown (even if an older resumed transcript
                         // still shows a previous account's error line in scrollback).
-                        if tool_progress || session_start || (turn_done && stop_limit.is_none() && pane.rate_limit.is_none()) {
+                        if tool_progress || session_start || (turn_done && !failed && stop_limit.is_none() && pane.rate_limit.is_none()) {
                             clear_prof_for_pane = Some(msg.pane);
                         }
                         if turn_done {
@@ -2341,7 +2359,8 @@ impl App {
                                 self.handle_rate_limit(ctx, msg.pane, hit);
                             }
                         } else if turn_done {
-                            self.team.turn_ended(msg.pane, msg.event == "StopFailure");
+                            let error = if opencode { msg.kind.as_deref() } else { None };
+                            self.team.turn_ended(msg.pane, failed.then_some(error.unwrap_or("provider")));
                         }
                         self.on_live_automation_turn_done(msg.pane, msg.message.clone(), live_done_session);
                     }
@@ -3704,6 +3723,14 @@ impl App {
         }
         let mut project = None;
         let command = self.launch_command_for_profile(&preset, &base, profile.as_ref());
+        let command = if preset.agent == Some(AgentKind::OpenCode)
+            && let crate::actions::Launch::Model(m) = &launch && let Some(level) = &m.effort
+        {
+            match crate::model_catalog::opencode_variant(pane, &m.id, level, &command) {
+                Ok(command) => command,
+                Err(e) => { self.toast(e); return; }
+            }
+        } else { command };
         if let Some(p) = self.panes.get_mut(&pane) {
             p.preset = Some(preset.id.clone());
             p.active_profile = profile.as_ref().map(|x| x.id.clone());
@@ -3865,6 +3892,14 @@ impl App {
         } else { command };
         let typed = self.launch_command_for_profile_ex(&preset, &command, profile.as_ref(), worker.is_none());
         let typed = if worker.is_some() { crate::orchestration::quiet_worker(agent, typed) } else { typed };
+        let typed = if agent == AgentKind::OpenCode && let Some(link) = worker
+            && let (Some(model), Some(level)) = (&link.model, &link.effort)
+        {
+            match crate::model_catalog::opencode_variant(pane, model, level, &typed) {
+                Ok(command) => command,
+                Err(e) => { self.toast(e); return; }
+            }
+        } else { typed };
         if let Some(p) = self.panes.get_mut(&pane) {
             p.resume = None;
             p.active_profile = profile.map(|x| x.id);
@@ -3881,6 +3916,20 @@ impl App {
         if self.panes.get(&id).is_none_or(Pane::alive) {
             return;
         }
+        let mut worker_env;
+        let mut env = &self.base_env;
+        if self.team.link(id).is_some_and(|link| link.provider == AgentKind::OpenCode) {
+            let preset = self.preset_for_agent(AgentKind::OpenCode);
+            match self.opencode_worker_config(preset.env.get(integrate::ENV_OPENCODE_CONFIG)) {
+                Ok(Some(config)) => {
+                    worker_env = self.base_env.clone();
+                    worker_env.push((integrate::ENV_OPENCODE_CONFIG.into(), config));
+                    env = &worker_env;
+                }
+                Ok(None) => {}
+                Err(error) => { self.toast_err(error); return; }
+            }
+        }
         let spawn_hook = self.hooks.as_ref().map(|h| {
             (
                 h.path().to_string_lossy().into_owned(),
@@ -3893,7 +3942,7 @@ impl App {
             rt: self.rt.handle(),
             tx: &self.tx,
             ctx,
-            env: &self.base_env,
+            env,
             hook: spawn_hook,
             scrollback: self.settings.scrollback,
             palette,

@@ -80,6 +80,7 @@ pub enum HookSignal {
     Working,
     NeedsInput,
     TurnDone,
+    TurnFailed,
     SessionEnd,
 }
 
@@ -394,6 +395,10 @@ impl Tracker {
                     }
                     HookSignal::Working => self.set(Status::Running, source, false, now),
                     HookSignal::NeedsInput => self.set(Status::NeedsInput, source, true, now),
+                    HookSignal::TurnFailed => self.set(Status::Failed(1), source, true, now),
+                    // OpenCode emits both idle notifications after a session.error.
+                    HookSignal::TurnDone if agent == AgentKind::OpenCode
+                        && self.source == source && matches!(self.status, Status::Failed(_)) => return false,
                     HookSignal::TurnDone => {
                         if self.focused {
                             self.set(Status::Idle, source, false, now)
@@ -407,7 +412,7 @@ impl Tracker {
                     self.working_hooks = false;
                 }
                 // A question, or the agent's last words when it finished its turn.
-                if matches!(self.status, Status::NeedsInput | Status::Done) {
+                if matches!(self.status, Status::NeedsInput | Status::Done | Status::Failed(_)) {
                     let words = message.is_some() || signal == HookSignal::TurnDone;
                     if words {
                         self.message = message;
@@ -687,6 +692,23 @@ mod tests {
         t.apply(hook(HookSignal::Working), t0);
         assert!(!t.expire(t0 + ENTER_CONFIRM * 2));
         assert_eq!(t.status, Status::Running);
+    }
+
+    #[test]
+    fn opencode_idle_after_error_is_not_success() {
+        let now = Instant::now();
+        let mut tracker = Tracker::new(now);
+        let event = |signal| Event::Hook { agent: AgentKind::OpenCode, signal, message: None };
+        tracker.apply(event(HookSignal::Working), now);
+        tracker.apply(event(HookSignal::TurnFailed), now);
+        let ask = tracker.ask;
+        tracker.apply(event(HookSignal::TurnDone), now);
+        tracker.apply(event(HookSignal::TurnDone), now);
+        assert!(matches!(tracker.status, Status::Failed(_)));
+        assert_eq!(tracker.ask, ask);
+        tracker.apply(event(HookSignal::Working), now);
+        tracker.apply(event(HookSignal::TurnDone), now);
+        assert_eq!(tracker.status, Status::Done);
     }
 
     #[test]

@@ -12,6 +12,9 @@ import tty
 
 hook = os.environ.get("TERNARYCODE_HOOK")
 cli = os.path.basename(sys.argv[0])
+if sys.argv[1:] == ["--help"] and cli in ("claude", "devin", "codex", "agy", "gemini", "opencode"):
+    print("Commands:\n  mcp   Manage servers\n  --model <name>  [default: private-test-value]")
+    sys.exit(0)
 if sys.argv[1:] == ["models", "list", "--format", "json"] and cli == "devin":
     scenario = Path(sys.argv[0]).parent / "scenario"
     if scenario.is_file():
@@ -37,8 +40,9 @@ if sys.argv[1:] == ["debug", "models"] and cli == "codex":
     print(json.dumps({"models": [{"slug": "hidden", "visibility": "hide"},
                                 {"slug": "gpt-luna", "visibility": "list", "supported_reasoning_levels": [{"effort": "max"}]}]}))
     sys.exit(0)
-if sys.argv[1:] == ["models", "--pure"] and cli == "opencode":
+if sys.argv[1:] == ["models", "--pure", "--verbose"] and cli == "opencode":
     print("provider/name")
+    print(json.dumps({"providerID": "provider", "id": "name", "capabilities": {"toolcall": True}}))
     sys.exit(0)
 
 
@@ -240,6 +244,7 @@ elif sys.argv[1] == "providers":
     assert "not a recognized" in call("agent_models", {"provider":"unrelated"}, reject=True)
     print("MISSING-OK", flush=True)
     (folder/"command-code").symlink_to("claude")
+    assert mcp("agent_providers", {"provider":"Command Code"})["providers"][0]["installed"]
     info = mcp("agent_models", {"provider":"Command Code"})
     assert info["environment"]["capabilities"]["version"] == "v1.96.1", info
     assert [r["id"] for r in info["models"]] == ["moon/Kimi-2.5","claude-sonnet-5"], info
@@ -248,6 +253,7 @@ elif sys.argv[1] == "providers":
     assert not call("agent_status")["workers"]
     print("CATALOG-OK", flush=True)
     for i, provider, model, program in ((3,"commandcode","kimi-2.5","command-code"),(4,"Studio CLI","acme/blue","studio-cli"),(5,"demo-agent","acme/blue","demo-agent")):
+        mcp("agent_providers", {"provider":provider})
         info = mcp("agent_models", {"provider":provider})
         assert "internal" not in str(info) and "private-test-value" not in str(info)
         r = mcp("agent_spawn", dict(task, provider=provider, model=model))
@@ -256,6 +262,8 @@ elif sys.argv[1] == "providers":
     print("DYNAMIC-OK", flush=True)
 elif sys.argv[1] == "questions":
     call("agent_ask", {"question": "not a child"}, reject=True)
+    call("agent_providers")
+    call("agent_models", {"provider":"claude"})
     result = call("agent_spawn", {"provider":"claude","tasks":[{"title":"First","prompt":"hello"},{"title":"Second","prompt":"hello"}]})
     assert result["created"] == [3, 4]
     for _ in range(14):
@@ -289,6 +297,13 @@ elif sys.argv[1] == "parent":
     call("agent_report", {"state": "done", "message": "no parent"}, reject=True)
     batch = {"provider": "claude", "model": "sonnet", "effort": "high",
              "tasks": [{"title": "Video %d" % i, "prompt": "video %d\nQuotes: ' \"$HOME\" `echo`" % i} for i in (3, 4, 5)]}
+    assert "agent_providers" in call("agent_spawn", batch, reject=True)
+    call("agent_providers")
+    assert "agent_models" in call("agent_spawn", {"provider":"claude","tasks":[{"title":"Blank"}]}, reject=True)
+    mcp("agent_models", {"provider":"claude", "query":"haiku"})
+    assert "agent_models" in call("agent_spawn", batch, reject=True)
+    assert not call("agent_status")["workers"]
+    mcp("agent_models", {"provider":"claude", "query":"sonnet"})
     call("agent_spawn", dict(batch, model="--invalid"), reject=True)
     result = mcp("agent_spawn", batch)
     assert result["created"] == [3, 4, 5], result
@@ -313,6 +328,8 @@ elif sys.argv[1] == "close":
     print("CLOSE-OK")
 elif sys.argv[1] == "devin-parent":
     batch = {"provider": "devin", "model": "sonnet", "tasks": [{"title": "Narration", "prompt": "Review narration"}]}
+    call("agent_providers")
+    call("agent_models", {"provider":"devin","profile":"devin1"})
     call("agent_spawn", dict(batch, profile="claude1"), reject=True)
     result = call("agent_spawn", dict(batch, profile="devin1"))
     assert result["created"] == [3], result
@@ -324,6 +341,8 @@ elif sys.argv[1] == "devin-parent":
         raise AssertionError(result)
     print("DEVIN-OK")
 elif sys.argv[1] == "discovery":
+    call("agent_providers")
+    call("agent_models", {"provider":"devin"})
     scenario = Path(sys.argv[2]) / "scenario"
     for mode in ("invalid", "empty", "unavailable", "timeout"):
         scenario.write_text(mode)
@@ -338,6 +357,8 @@ elif sys.argv[1] == "discovery":
     assert "not installed" in call("agent_models", {"provider": "gemini"}, reject=True)
     print("DISCOVERY-OK")
 elif sys.argv[1] == "hookless":
+    call("agent_providers")
+    call("agent_models", {"provider":"devin"})
     batch = {"provider": "devin", "model": "swe-2-1-high", "tasks": [{"title": "No hooks"}]}
     assert call("agent_spawn", batch)["created"] == [3]
     wait_worker(3, lambda r: r["can_send"])
@@ -345,6 +366,7 @@ elif sys.argv[1] == "hookless":
     wait_worker(3, lambda r: r["report"] == "received")
     print("HOOKLESS-OK")
 elif sys.argv[1] == "manage":
+    call("agent_providers")
     for i, (provider, name, effort, expected) in enumerate([
         ("antigravity", "gemini-hydrogen", "high", "gemini-4-hydrogen-high"),
         ("devin", "swe 2.1 high", None, "swe-2-1-high"),
@@ -354,6 +376,11 @@ elif sys.argv[1] == "manage":
         ("claude", "sonnet", "high", "sonnet"),
     ], 3):
         listed = mcp("agent_models", {"provider": provider})
+        assert listed["cli"]["mcp_advertised"] and "private-test-value" not in str(listed)
+        if provider == "opencode":
+            assert listed["models"][0]["tool_calls"] is True
+        if provider == "devin":
+            assert listed["models"][0]["tool_calls"] is None
         assert expected in [m["id"] for m in listed["models"]] and "hidden" not in str(listed)
         batch = {"provider": provider, "model": name, "tasks": [{"title": "Blank " + provider}]}
         if effort:

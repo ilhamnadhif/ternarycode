@@ -1143,6 +1143,14 @@ impl Pane {
                 self.tracker.apply(Event::Notify { message }, now)
             }
             OscSignal::Prompt(mark) => {
+                // Devin emits OSC 133;D at the end of an assistant turn. It is not a shell
+                // exit if the same recognised Devin process still owns this terminal.
+                if matches!(mark, PromptMark::CommandFinished(_))
+                    && matches!(self.tracker.fg, Foreground::Program { agent: Some(AgentKind::Devin), .. })
+                    && self.agent_foreground_group(AgentKind::Devin).is_some()
+                {
+                    return false;
+                }
                 // Back at the prompt: what the program said it was doing is over, and the
                 // servers it started with it.
                 if matches!(mark, PromptMark::PromptStart | PromptMark::CommandFinished(_)) {
@@ -1197,19 +1205,21 @@ impl Pane {
 
     /// Check again before both paste and submit: a hook may outlive its CLI, or a
     /// permission menu may have appeared while the parent was deciding to send.
-    pub(crate) fn agent_input_group(&self, agent: AgentKind) -> Option<i32> {
+    pub(crate) fn agent_input_group(&self, agent: AgentKind) -> Result<i32, &'static str> {
         use tc_term::alacritty_terminal::term::TermMode;
-        if self.input_draft || !self.shared.term.lock().mode().contains(TermMode::BRACKETED_PASTE) {
-            return None;
+        if self.input_draft { return Err("A draft is open in the child terminal."); }
+        if !self.shared.term.lock().mode().contains(TermMode::BRACKETED_PASTE) {
+            return Err("The child is not accepting bracketed paste.");
         }
-        let pgid = self.agent_foreground_group(agent)?;
+        let pgid = self.agent_foreground_group(agent).ok_or("The child CLI is not confirmed in the foreground.")?;
         let (screen, cols) = self.screen_and_cols();
-        if crate::agent_prompt::parse(Some(agent), &screen, cols).is_some()
-            || crate::agent_prompt::activity(Some(agent), &screen).working
-        {
-            return None;
+        if crate::agent_prompt::parse(Some(agent), &screen, cols).is_some() {
+            return Err("The child has an interactive prompt. Inspect it with agent_focus.");
         }
-        Some(pgid)
+        if crate::agent_prompt::activity(Some(agent), &screen).working {
+            return Err("The child is still working.");
+        }
+        Ok(pgid)
     }
 
     pub(crate) fn agent_foreground_group(&self, agent: AgentKind) -> Option<i32> {
@@ -1422,7 +1432,7 @@ impl Pane {
         if self.title_due.is_none()
             && matches!(
                 tc_agent::protocol::classify(agent, &msg.event, msg.kind.as_deref()),
-                Some(tc_core::status::HookSignal::TurnDone | tc_core::status::HookSignal::SessionStart)
+                Some(tc_core::status::HookSignal::TurnDone | tc_core::status::HookSignal::TurnFailed | tc_core::status::HookSignal::SessionStart)
             )
         {
             self.title_due = Some(now);

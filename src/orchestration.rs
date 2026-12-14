@@ -80,7 +80,7 @@ fn validate_options(link: &WorkerLink) -> Result<(), &'static str> {
         return Err("Use a model ID, not CLI flags or a command.");
     }
     if let Some(effort) = link.effort.as_deref() {
-        if !matches!(link.provider, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity) {
+        if !matches!(link.provider, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity | AgentKind::OpenCode) {
             return Err("This CLI has no separate effort flag. Use the full model ID instead.");
         }
         if !model_catalog::valid_level(effort) {
@@ -203,12 +203,15 @@ struct Worker {
     profile: Option<String>,
     state: &'static str,
     report: Option<String>,
+    error: Option<String>,
+    mcp_observed: bool,
     last_status: Option<Status>,
     started: bool,
     empty: bool,
     initial: Option<FirstPrompt>,
     submit: Option<PendingSubmit>,
     observed: Option<String>,
+    pending_model: Option<(String, Instant)>,
     scanned: u64,
     question: Option<Question>,
     // Only a parsed question may be relayed, never the raw terminal or an approval dialog.
@@ -218,8 +221,8 @@ struct Worker {
 
 impl Worker {
     fn new(link: WorkerLink, state: &'static str) -> Self {
-        Self { link, profile: None, state, report: None, last_status: None, started: false,
-            empty: false, initial: None, submit: None, observed: None, scanned: 0,
+        Self { link, profile: None, state, report: None, error: None, mcp_observed: false, last_status: None, started: false,
+            empty: false, initial: None, submit: None, observed: None, pending_model: None, scanned: 0,
             question: None, native: None, native_scan: None }
     }
 
@@ -241,16 +244,16 @@ impl Worker {
     }
 
     fn ready(&self, pane: &Pane) -> bool {
-        self.question.is_none() && self.native.is_none() && self.initial.is_none() && self.submit.is_none() && !self.mismatch() && pane.alive() && !pane.has_pending_command() && pane.resume.is_none()
-            && (matches!(self.state, "done" | "blocked" | "ready") || (self.empty && self.state == "active"))
+        self.question.is_none() && self.native.is_none() && self.initial.is_none() && self.submit.is_none()
+            && self.pending_model.is_none() && !self.mismatch() && pane.alive() && !pane.has_pending_command() && pane.resume.is_none()
+            && (matches!(self.state, "done" | "unreported" | "blocked" | "ready") || (self.empty && self.state == "active"))
             && matches!(pane.tracker.status, Status::Idle | Status::Done | Status::Unknown)
             && pane.tracker.agent == Some(self.link.provider)
             && pane.rate_limit.as_ref().is_none_or(|b| b.auto_switched_to.is_some())
     }
 
     fn paste(&mut self, ctx: &egui::Context, pane: &Pane, parent_generation: u64, text: &str) -> Result<&mut PendingSubmit, &'static str> {
-        let group = pane.agent_input_group(self.link.provider)
-            .ok_or("Worker not at an interactive agent prompt. Check agent_status or use agent_focus.")?;
+        let group = pane.agent_input_group(self.link.provider)?;
         let bytes = tc_term::widget::paste_bytes(&pane.shared, &assignment(text));
         if !bytes.starts_with(b"\x1b[200~") {
             return Err("Worker is not accepting bracketed paste. Use agent_focus to inspect it.");
@@ -263,7 +266,7 @@ impl Worker {
         }))
     }
 
-    fn observe(&mut self, pane: &Pane) {
+    fn observe(&mut self, pane: &Pane, ctx: &egui::Context, now: Instant) {
         if pane.dormant() || pane.resume.is_some() || pane.has_pending_command() {
             return;
         }
@@ -282,7 +285,28 @@ impl Worker {
                 _ => None,
             };
             if let Some(model) = model {
-                self.observed = Some(model);
+                // Devin briefly paints its default tier while loading a new conversation.
+                // Hold input until that contradiction settles instead of reporting a false mismatch.
+                if self.link.provider == AgentKind::Devin && self.observed.as_ref() != Some(&model)
+                    && self.link.model.as_deref().is_some_and(|id| model_catalog::tier_mismatch(id, &model))
+                {
+                    if self.pending_model.as_ref().is_none_or(|(m, _)| m != &model) {
+                        self.pending_model = Some((model, now + Duration::from_millis(550)));
+                    }
+                } else {
+                    self.pending_model = None;
+                    self.observed = Some(model);
+                }
+            }
+        }
+        if let Some((_, deadline)) = self.pending_model {
+            if now < deadline {
+                ctx.request_repaint_after(deadline - now);
+            } else {
+                self.pending_model = None;
+                if let Some(model) = model_catalog::devin_footer(&pane.screen_tail(1)) {
+                    self.observed = Some(model);
+                }
             }
         }
         if exited {
@@ -294,9 +318,9 @@ impl Worker {
         } else if changed && active {
             self.state = match status {
                 Status::NeedsInput if self.state != "rate_limited" => "needs_input",
-                Status::Failed(_) => "failed",
+                Status::Failed(_) if self.state != "rate_limited" => "failed",
                 Status::Running if !matches!(self.state, "done" | "blocked" | "failed" | "rate_limited") => "working",
-                Status::Done if !matches!(self.state, "blocked" | "failed" | "rate_limited") => "done",
+                Status::Done if !matches!(self.state, "blocked" | "failed" | "rate_limited" | "unreported" | "ready") => "done",
                 Status::Idle | Status::Unknown if self.state == "restored" || (self.empty && self.state != "rate_limited") => "ready",
                 _ if matches!(self.state, "starting" | "restored" | "switching") => "active",
                 _ => self.state,
@@ -305,8 +329,17 @@ impl Worker {
     }
 }
 
+// A lookup in another parent, or before this PTY was restarted, is not a
+// preflight. Keep only public IDs and the capability the parent actually saw.
+#[derive(Default)]
+struct Inspection {
+    generation: u64,
+    models: HashMap<Option<String>, HashMap<String, Option<bool>>>,
+}
+
 #[derive(Default)]
 struct Inbox {
+    inspected: HashMap<String, Inspection>,
     cursor: u64,
     events: VecDeque<Value>,
     wait: Option<(u64, Instant, Reply)>,
@@ -394,6 +427,7 @@ impl Team {
                 return;
             }
             w.state = state;
+            if state != "failed" { w.error = None; }
             if message.is_some() {
                 w.report = message;
             }
@@ -438,7 +472,10 @@ impl Team {
             w.link.effort = None;
         }
         w.report = None;
+        w.error = None;
+        w.mcp_observed = false;
         w.observed = None;
+        w.pending_model = None;
         w.initial = None;
         if let Some(reply) = w.submit.take().and_then(|pending| pending.reply) {
             send(reply, Err("Account changed. The prompt was not submitted.".into()));
@@ -447,9 +484,24 @@ impl Team {
         w.started = false;
     }
 
-    pub fn turn_ended(&mut self, id: PaneId, failed: bool) {
-        if !matches!(self.state(id), Some("blocked" | "rate_limited" | "failed")) {
-            self.update(id, if failed { "failed" } else { "done" }, None, None);
+    pub fn turn_ended(&mut self, id: PaneId, error: Option<&str>) {
+        let Some(w) = self.workers.get(&id) else { return };
+        if w.state == "rate_limited" && error != Some("rate_limit") { return; }
+        if let Some(kind) = error {
+            let opencode = w.link.provider == AgentKind::OpenCode;
+            let message = if opencode { tc_agent::protocol::opencode_failure(Some(kind)) } else { "The provider reported a failed turn." };
+            let state = if opencode && kind == "rate_limit" { "rate_limited" } else { "failed" };
+            let parent = w.link.parent;
+            self.update(id, state, Some(message.into()), None);
+            self.workers.get_mut(&id).unwrap().error = Some(kind.into());
+            if let Some(event) = self.inboxes.get_mut(&parent).and_then(|i| i.events.back_mut()) {
+                event["error"] = json!(kind);
+                event["report"] = json!(message);
+            }
+        } else if !matches!(w.state, "blocked" | "failed" | "done") {
+            let state = if w.link.provider != AgentKind::OpenCode { "done" }
+                else if w.empty { "ready" } else { "unreported" };
+            self.update(id, state, None, None);
         }
     }
 
@@ -457,14 +509,15 @@ impl Team {
         let workers: Vec<_> = self.children(parent).filter_map(|id| {
             let pane = panes.get(&id)?;
             let w = &self.workers[&id];
+            let input = w.ready(pane).then(|| pane.agent_input_group(w.link.provider));
             Some(json!({
                 "id":id, "title":pane.title, "provider":if w.link.provider == AgentKind::Custom {
                     pane.preset.as_deref().unwrap_or("custom")
                 } else { w.link.provider.slug() },
                 "model":w.link.model, "effort":w.link.effort, "profile":pane.active_profile.as_ref().or(w.profile.as_ref()),
-                "observed_model":w.observed, "model_mismatch":w.mismatch(),
-                "can_send":w.ready(pane) && pane.agent_input_group(w.link.provider).is_some(),
-                "state":self.state(id), "question":w.pending_question(), "report":w.report, "exit_code":pane.last_cmd_exit,
+                "observed_model":w.observed, "model_mismatch":w.mismatch(), "mcp_observed":w.mcp_observed,
+                "can_send":matches!(input, Some(Ok(_))), "input_blocked":input.and_then(Result::err),
+                "state":self.state(id), "question":w.pending_question(), "report":w.report, "error":w.error, "exit_code":pane.last_cmd_exit,
                 "switched_to":pane.rate_limit.as_ref().and_then(|b| b.auto_switched_to.as_deref())
             }))
         }).collect();
@@ -480,7 +533,7 @@ impl Team {
             let Some(pane) = panes.get_mut(&id) else { continue };
             let before = w.state;
             let mismatch = w.mismatch();
-            w.observe(pane);
+            w.observe(pane, ctx, now);
             if let Some(q) = &mut w.question {
                 if now >= q.expires || Some(q.generations.0) != parent || q.generations.1 != pane.generation
                     || matches!(w.state, "failed" | "exited" | "rate_limited") || !pane.alive()
@@ -522,7 +575,7 @@ impl Team {
                 } else if Some(pending.parent_generation) == parent && pending.reply.as_ref().is_none_or(|r| !r.is_closed())
                     && pane.generation == pending.generation
                     && pane.input_seq == pending.input_seq && w.ready(pane)
-                    && pane.agent_input_group(w.link.provider) == Some(pending.group)
+                    && pane.agent_input_group(w.link.provider) == Ok(pending.group)
                 {
                     pane.arm_new_limit_turn();
                     pane.last_prompt = Some(now);
@@ -530,6 +583,7 @@ impl Team {
                     w.state = "working";
                     w.empty = false;
                     w.report = None;
+                    w.error = None;
                     if let Some(reply) = pending.reply { send(reply, Ok(json!({"submitted":id,"state":"working"}))); }
                 } else {
                     if pane.generation == pending.generation && pane.input_seq == pending.input_seq {
@@ -747,10 +801,19 @@ impl App {
                     && p.hook_env.as_ref().is_some_and(|(_, token)| *token == call.token)).ok_or("Parent session changed.")?;
                 let current = self.worker_target(call.args["provider"].as_str().ok_or("Missing provider.")?, pane.project, call.args["profile"].as_str())?;
                 if target != current { return Err("Account or preset changed during discovery. Retry agent_models.".into()); }
+                let profile = target.profile.as_ref().map(|p| p.id.clone());
+                let inspection = self.team.inboxes.get_mut(&call.pane)
+                    .and_then(|i| i.inspected.get_mut(target.provider_id())).filter(|i| i.generation == generation);
                 if call.call == "agent_models" {
-                    let mut data = catalog.list(call.args["query"].as_str().unwrap_or(""), target.profile.as_ref().map(|p| p.id.as_str()));
+                    let query = call.args["query"].as_str().unwrap_or("");
+                    if let Some(check) = inspection {
+                        let models = check.models.entry(profile.clone()).or_default();
+                        models.extend(catalog.models.iter().filter(|m| m.matches(query)).map(|m| (m.id.clone(), m.tool_calls)));
+                    }
+                    let mut data = catalog.list(query, profile.as_deref());
                     data["provider"] = json!(target.provider_id());
                     data["environment"] = self.provider_environment(&target);
+                    data["worker_tools"] = json!(tc_agent::mcp::worker_tools(self.settings.browser_agents));
                     if let Some(cli) = &catalog.external {
                         data["environment"]["capabilities"] = json!({"version":cli.version, "full_access":cli.yolo,
                             "initial_prompt":cli.prompt_flag.is_some(),"model_override":true});
@@ -758,7 +821,7 @@ impl App {
                     }
                     return Ok(data);
                 }
-                self.spawn_workers(ctx, call.pane, &call.args, Some(&catalog))
+                self.spawn_workers(ctx, call.pane, &call.args, &catalog, target)
             });
             send(reply, result);
         }
@@ -770,15 +833,20 @@ impl App {
             return send(reply, Err("Only a live TernaryCode terminal can use session tools.".into()));
         };
         let args = &call.args;
-        if call.call == "agent_models" || (call.call == "agent_spawn" && (args["model"].is_string()
-            || args["provider"].as_str().and_then(worker_providers::kind) == Some(AgentKind::Custom))) {
+        if let Some(worker) = self.team.workers.get_mut(&id)
+            && worker.link.provider != AgentKind::Custom && call.agent.as_deref() == Some(worker.link.provider.slug())
+        {
+            worker.mcp_observed = true;
+        }
+        if matches!(call.call.as_str(), "agent_models" | "agent_spawn") {
             if self.team.pending.len() >= MAX_TOTAL {
                 return send(reply, Err("Too many concurrent model lookups. Retry shortly.".into()));
             }
             let target = (|| -> Result<_, String> {
                 let provider = args["provider"].as_str().ok_or("Choose a provider with agent_providers.")?;
                 if call.call == "agent_spawn" {
-                    self.worker_batch(id, args)?;
+                    let (batch, _) = self.worker_batch(id, args)?;
+                    return self.worker_target(provider, pane.project, batch.profile.as_deref());
                 } else if args.get("query").is_some_and(|q| q.as_str().is_none_or(|s| s.len() > 128))
                     || args.get("profile").is_some_and(|p| !p.is_string())
                 {
@@ -791,15 +859,28 @@ impl App {
             if let Some((key, value)) = probe.preset.agent.and_then(update_env) {
                 probe.preset.env.insert(key.into(), value.into());
             }
-            let lookup = self.load_models(&probe);
+            let lookup = self.load_models(&probe, call.call == "agent_models");
             self.team.pending.push(PendingModels { call, reply, generation: pane.generation, target, lookup });
             return;
         }
         let result = match call.call.as_str() {
-            "agent_providers" => self.worker_providers(pane.project, args),
+            "agent_providers" => self.worker_providers(pane.project, args).inspect(|data| {
+                let inbox = self.team.inboxes.entry(id).or_default();
+                for row in data["providers"].as_array().into_iter().flatten() {
+                    if let Some(provider) = row["provider"].as_str() {
+                        if row["installed"] != true {
+                            inbox.inspected.remove(provider);
+                        } else {
+                            let check = inbox.inspected.entry(provider.into()).or_default();
+                            if check.generation != pane.generation {
+                                *check = Inspection { generation: pane.generation, ..Default::default() };
+                            }
+                        }
+                    }
+                }
+            }),
             "agent_ask" => return self.ask_parent(ctx, id, args, reply),
             "agent_answer" => self.answer_worker(ctx, id, args),
-            "agent_spawn" => self.spawn_workers(ctx, id, args, None),
             "agent_status" => {
                 let after = args["after"].as_u64();
                 let wait = args["wait_seconds"].as_u64().unwrap_or(0).min(30);
@@ -819,6 +900,9 @@ impl App {
             "agent_report" => {
                 if self.team.link(id).is_none() {
                     return send(reply, Err("Only a child session can report to its parent.".into()));
+                }
+                if self.team.workers[&id].error.is_some() {
+                    return send(reply, Err("Provider already reported a failure. Start a new turn before reporting progress.".into()));
                 }
                 let state = ["working", "blocked", "done", "failed", "rate_limited"].into_iter()
                     .find(|s| args["state"].as_str() == Some(*s));
@@ -896,16 +980,23 @@ impl App {
         Ok((batch, link))
     }
 
-    fn spawn_workers(&mut self, ctx: &egui::Context, parent: PaneId, args: &Value, catalog: Option<&Catalog>) -> Result<Value, String> {
+    fn spawn_workers(&mut self, ctx: &egui::Context, parent: PaneId, args: &Value, catalog: &Catalog, target: Target) -> Result<Value, String> {
         let (batch, mut link) = self.worker_batch(parent, args)?;
+        let owner = &self.panes[&parent];
+        let parent_generation = owner.generation;
+        let profile_id = target.profile.as_ref().map(|p| p.id.clone());
+        let checked = self.team.inboxes.get(&parent).and_then(|i| i.inspected.get(target.provider_id()))
+            .filter(|i| i.generation == parent_generation).and_then(|i| i.models.get(&profile_id)).filter(|m| !m.is_empty())
+            .ok_or("Before spawning, call agent_providers then agent_models for this CLI and profile. Check commands, tool_calls and MCP.")?;
         if let Some(model) = &batch.model {
-            let (id, level) = catalog.ok_or("Check agent_models first.")?.resolve(model, batch.effort.as_deref())?;
+            let (id, level) = catalog.resolve(model, batch.effort.as_deref())?;
+            if !catalog.models.iter().any(|m| m.id == id && checked.get(&id) == Some(&m.tool_calls)) {
+                return Err("Inspect the selected model and its current tool_calls with agent_models before spawning.".into());
+            }
             link.model = Some(id);
             link.effort = level;
         }
         validate_options(&link)?;
-        let owner = &self.panes[&parent];
-        let parent_generation = owner.generation;
         let project = owner.project;
         let cwd = owner.cwd.clone();
         if !cwd.is_dir() || self.project(project).is_none() {
@@ -914,11 +1005,11 @@ impl App {
         let agent = link.provider;
         let verify_tier = agent == AgentKind::Antigravity && link.model.as_deref()
             .and_then(|s| s.rsplit_once('-')).is_some_and(|(_, tier)| model_catalog::valid_level(tier));
-        let Target { mut preset, profile, .. } = self.worker_target(&batch.provider, project, batch.profile.as_deref())?;
+        let Target { mut preset, profile, .. } = target;
         if let Some((program, _)) = self.missing_agent(&preset) {
             return Err(format!("{program} is not installed. Install it from Run agent first."));
         }
-        let external = catalog.and_then(|c| c.external.as_ref());
+        let external = catalog.external.as_ref();
         if agent == AgentKind::Custom {
             let cli = external.ok_or("External worker needs live model discovery.")?;
             if cli.prompt_flag.is_none() && batch.tasks.iter().any(|t| !t.prompt.trim().is_empty()) {
@@ -941,6 +1032,11 @@ impl App {
             unset = profiles::profile_unset_env(p);
             unset.retain(|k| !environment.contains_key(*k));
         }
+        if agent == AgentKind::OpenCode
+            && let Some(config) = self.opencode_worker_config(environment.get(integrate::ENV_OPENCODE_CONFIG))?
+        {
+            environment.insert(integrate::ENV_OPENCODE_CONFIG.into(), config);
+        }
         let launch = |base: String| {
             let command = self.launch_command_for_profile_ex(&preset, &base, None, false);
             quiet_worker(agent, integrate::with_env_and_unset(&command, &BTreeMap::new(), &unset))
@@ -955,14 +1051,22 @@ impl App {
         } else { launch(worker_command(&link, &preset.command)) };
         let size = self.grid_in(&Layout::Pane(0), 0);
         let mut created = Vec::new();
+        let mut launches = Vec::new();
         for task in batch.tasks {
             let id = self.new_id();
+            let empty = task.prompt.trim().is_empty() || verify_tier;
+            let base = if empty { &interactive } else { &assigned };
+            let command = if agent == AgentKind::OpenCode && let (Some(model), Some(level)) = (&link.model, &link.effort) {
+                model_catalog::opencode_variant(id, model, level, base)?
+            } else { base.clone() };
+            launches.push((id, task, empty, command));
+        }
+        for (id, task, empty, command) in launches {
             let mut spawn = self.spawn_ctx(ctx, Some(id));
             // Keep prompts and account values out of the shell's command line and history.
             // The shell expands a single quoted reference; the task cannot become shell code.
             let mut env = spawn.env.to_vec();
             env.extend(environment.clone());
-            let empty = task.prompt.trim().is_empty() || verify_tier;
             if !empty { env.push(("TC_WORKER_TASK".into(), assignment(&task.prompt))); }
             spawn.env = &env;
             let mut pane = Pane::new(id, project, cwd.clone(), size, &spawn, true);
@@ -972,7 +1076,7 @@ impl App {
             pane.worker_exe = external.map(|cli| cli.exe.clone());
             pane.active_profile = profile.as_ref().map(|p| p.id.clone());
             if pane.alive() {
-                pane.type_command(if empty { interactive.clone() } else { assigned.clone() });
+                pane.type_command(command);
             }
             let state = if pane.alive() { "starting" } else { "failed" };
             self.panes.insert(id, pane);
@@ -1036,6 +1140,34 @@ mod tests {
     }
 
     #[test]
+    fn failed_worker_wakes_only_its_parent_and_idle_cannot_clear_the_error() {
+        let mut team = Team::default();
+        let mut link = batch().validate(1, 0).unwrap();
+        link.provider = AgentKind::OpenCode;
+        team.workers.insert(3, Worker::new(link, "working"));
+        team.turn_ended(3, Some("authentication"));
+        team.turn_ended(3, None);
+        team.turn_ended(3, None);
+        assert_eq!(team.state(3), Some("failed"));
+        assert!(team.workers[&3].report.as_ref().unwrap().contains("authentication"));
+        assert_eq!(team.inboxes[&1].events.len(), 1);
+        assert_eq!(team.inboxes[&1].events[0]["state"], "failed");
+        assert_eq!(team.inboxes[&1].events[0]["error"], "authentication");
+        team.started(3);
+        team.turn_ended(3, Some("rate_limit"));
+        team.turn_ended(3, None);
+        assert_eq!(team.state(3), Some("rate_limited"));
+        assert_eq!(team.workers[&3].error.as_deref(), Some("rate_limit"));
+        team.started(3);
+        team.turn_ended(3, None);
+        assert_eq!(team.state(3), Some("unreported"));
+        assert!(team.workers[&3].error.is_none() && team.workers[&3].report.is_none());
+        team.update(3, "done", Some("result".into()), None);
+        team.turn_ended(3, None);
+        assert_eq!(team.state(3), Some("done"));
+    }
+
+    #[test]
     fn ownership_and_limits_survive_out_of_order_stop() {
         let mut team = Team::default();
         for (parent, id) in [(1, 3), (1, 4), (2, 5)] {
@@ -1044,13 +1176,13 @@ mod tests {
         assert!(team.owns(1, 3));
         assert!(!team.owns(2, 3) && !team.owns(3, 4) && !team.owns(3, 1));
         team.limit(3, Some(Duration::from_secs(120)));
-        team.turn_ended(3, false);
+        team.turn_ended(3, None);
         assert_eq!(team.state(3), Some("rate_limited"));
         assert_eq!(team.inboxes[&1].events[0]["retry_after_seconds"], 120);
         assert!(!team.inboxes.contains_key(&2));
         team.switching(3, "claude2", AgentKind::Claude);
         team.started(3);
-        team.turn_ended(3, false);
+        team.turn_ended(3, None);
         assert_eq!(team.state(3), Some("done"));
         let inbox = &team.inboxes[&1];
         assert_eq!(inbox.since(1).next().unwrap()["switched_to"], "claude2");

@@ -3541,7 +3541,9 @@ impl App {
             }
 
             if live.hook_done {
-                to_finish.push((id, false, true, None));
+                let failed = matches!(pane.tracker.status, tc_core::status::Status::Failed(_));
+                let error = failed.then(|| live.hook_message.clone().unwrap_or_else(|| "Agent turn failed".into()));
+                to_finish.push((id, false, !failed, error));
             } else if let Some(exit) = pane.exit {
                 let ok = matches!(exit, tc_term::pty::ExitInfo::Code(0));
                 let err = (!ok).then(|| "Live session shell exited with error".into());

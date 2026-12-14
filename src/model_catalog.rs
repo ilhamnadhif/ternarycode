@@ -27,6 +27,26 @@ pub fn valid_level(s: &str) -> bool {
     LEVELS.contains(&s)
 }
 
+/// OpenCode's interactive client reads variants from its state, not `run --variant`.
+/// Keep the actual account, sessions and config, but never edit the user's model.json.
+pub fn opencode_variant(pane: tc_core::PaneId, model: &str, effort: &str, command: &str) -> Result<String, String> {
+    if !valid_id(model) || !model.contains('/') || !valid_level(effort) {
+        return Err(t("Unsupported OpenCode model or effort.").into());
+    }
+    let dir = paths::data_dir().join("opencode-state").join(pane.to_string());
+    let state = dir.join("opencode");
+    let file = state.join("model.json");
+    let error = || t("Could not set the OpenCode variant. The agent was not started.").to_string();
+    tc_core::persist::ensure_private_dir(&state).map_err(|_| error())?;
+    let value = json!({"variant":{(model):effort}});
+    tc_core::persist::write_private(&file, value.to_string().as_bytes()).map_err(|_| error())?;
+    let env = std::collections::BTreeMap::from([("XDG_STATE_HOME".into(), dir.to_str().ok_or_else(error)?.into())]);
+    let scoped = tc_agent::integrate::with_env(command, &env);
+    Ok(if cfg!(windows) {
+        format!("& {{ $oldState=$env:XDG_STATE_HOME; try {{ {scoped} }} finally {{ $env:XDG_STATE_HOME=$oldState }} }}")
+    } else { scoped })
+}
+
 fn key(s: &str) -> String {
     s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-").to_ascii_lowercase()
 }
@@ -54,6 +74,7 @@ pub fn agy_footer(screen: &str) -> Option<String> {
 pub fn devin_footer(screen: &str) -> Option<String> {
     let line = screen.lines().rev().find(|l| !l.trim().is_empty())?.trim();
     let (label, _) = line.split_once("    ")?;
+    let label = label.strip_suffix(" \u{b7} bypass").unwrap_or(label);
     let name = label.strip_suffix(" Thinking").unwrap_or(label);
     if !["SWE-", "Claude ", "GPT-", "Gemini "].iter().any(|s| name.starts_with(s))
         || name.contains("Ultrafast") || name.contains("Priority") || name.contains("Fast")
@@ -76,6 +97,8 @@ pub struct Model {
     pub label: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub efforts: Vec<String>,
+    /// None means the catalog does not declare tool support, not that tools are unavailable.
+    pub tool_calls: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     aliases: Vec<String>,
 }
@@ -83,7 +106,7 @@ pub struct Model {
 impl Model {
     fn new(id: &str, label: Option<&str>) -> Self {
         let label = label.filter(|l| !l.is_empty() && l.len() <= 160 && !l.chars().any(char::is_control)).unwrap_or(id);
-        Self { id: id.into(), label: label.into(), efforts: Vec::new(), aliases: Vec::new() }
+        Self { id: id.into(), label: label.into(), efforts: Vec::new(), tool_calls: None, aliases: Vec::new() }
     }
 
     fn names(&self) -> impl Iterator<Item = &str> {
@@ -104,6 +127,35 @@ pub struct Catalog {
     pub source: &'static str,
     provider: AgentKind,
     pub external: Option<External>,
+    cli: Option<Value>,
+}
+
+// Report only recognised command names and option spellings, never free-form help
+// text, defaults, environment values or example commands from an external executable.
+fn cli_capabilities(help: &str, program: &str) -> Value {
+    const COMMANDS: &[&str] = &["agent", "auth", "config", "debug", "doctor", "help", "list", "login", "logout",
+        "mcp", "models", "plugin", "plugins", "providers", "resume", "run", "session", "sessions", "skills", "tools"];
+    const FLAGS: &[&str] = &["--agent", "--approval-mode", "--auto", "--config", "--continue", "--conversation",
+        "--dangerously-bypass-approvals-and-sandbox", "--dangerously-skip-permissions", "--effort", "--list-models",
+        "--mcp-config", "--model", "--no-auto-update", "--permission-mode", "--process-model", "--prompt",
+        "--prompt-interactive", "--resume", "--sandbox", "--session", "--skip-trust", "--trust", "--variant", "--yolo"];
+    let mut commands = Vec::new();
+    let mut flags = Vec::new();
+    for line in help.lines() {
+        let mut words = line.split_whitespace();
+        let Some(first) = words.next() else { continue };
+        let cmd = if first == program { words.next().unwrap_or_default() } else { first.trim_end_matches(',') };
+        // A deeply indented continuation of an option description isn't a subcommand.
+        if line.len() - line.trim_start().len() <= 8 && COMMANDS.contains(&cmd) && !commands.contains(&cmd) {
+            commands.push(cmd);
+        }
+        if !first.starts_with('-') { continue; }
+        for flag in line.split_whitespace().take_while(|s| s.starts_with('-')).map(|s| s.split([',', '=', '<', '[']).next().unwrap_or("")) {
+            if FLAGS.contains(&flag) && !flags.contains(&flag) { flags.push(flag); }
+        }
+    }
+    let mcp = commands.contains(&"mcp") || flags.contains(&"--mcp-config");
+    json!({"source":"--help","commands":commands,"flags":flags,"mcp_advertised":mcp})
 }
 
 pub struct External {
@@ -120,11 +172,12 @@ impl Catalog {
         let models: Vec<_> = self.models.iter().filter(|m| m.matches(query)).collect();
         let rule = match self.provider {
             AgentKind::Devin | AgentKind::Antigravity => "Choose the exact ID including the requested effort. Do not substitute a different tier or speed.",
-            AgentKind::Claude | AgentKind::Codex => "Choose a model and optionally one of its listed efforts.",
+            AgentKind::Claude | AgentKind::Codex | AgentKind::OpenCode => "Choose a model and optionally one of its listed efforts. Never drop a requested effort or change provider on failure.",
             _ => "Use the listed ID without a separate effort.",
         };
         json!({"provider":self.provider.slug(), "profile":profile, "source":self.source, "models":models,
-            "rule":rule, "availability_verified":false, "total":self.models.len()})
+            "rule":rule, "availability_verified":false, "total":self.models.len(), "cli":self.cli,
+            "tool_calls_note":"true/false = declared by the model catalog; null = unknown. Check CLI integration separately. Neither proves login, access, or a working tool call."})
     }
 
     /// Resolve labels before validating the shell argument. A family must never select the
@@ -187,6 +240,7 @@ impl Catalog {
                         if hidden(variant) { continue; }
                         let Some(id) = variant["model_uid"].as_str().filter(|s| valid_id(s)) else { continue };
                         let mut m = Model::new(id, variant["label"].as_str());
+                        m.tool_calls = variant["supports_tool_calls"].as_bool();
                         // Only the base speed tier inherits a family shortcut, never Fast/Priority.
                         if let Some(rest) = key(id).strip_prefix(&key(slug))
                             && (rest.is_empty() || rest.strip_prefix('-').is_some_and(valid_level))
@@ -219,6 +273,11 @@ impl Catalog {
                     let Some(id) = row["slug"].as_str().filter(|s| valid_id(s)) else { continue };
                     if hidden(row) || row["visibility"].as_str().is_some_and(|s| s != "list") { continue; }
                     let mut m = Model::new(id, row["display_name"].as_str());
+                    m.tool_calls = row["supports_tool_calls"].as_bool().or_else(|| match row["tool_mode"].as_str()? {
+                        "code_mode_only" | "function_calling" => Some(true),
+                        "none" => Some(false),
+                        _ => None,
+                    });
                     m.efforts = row["supported_reasoning_levels"].as_array().into_iter().flatten()
                         .filter_map(|v| v["effort"].as_str()).filter(|s| valid_level(s)).map(String::from).collect();
                     models.push(m);
@@ -226,17 +285,36 @@ impl Catalog {
                 "codex debug models"
             }
             AgentKind::OpenCode => {
-                for id in raw.lines().map(str::trim).filter(|s| valid_id(s) && s.contains('/')) {
-                    models.push(Model::new(id, None));
+                // Each ID is followed by a JSON document, not a single JSON array.
+                let mut rest = raw.trim_start();
+                while !rest.is_empty() {
+                    let (line, tail) = rest.split_once('\n').unwrap_or((rest, ""));
+                    let id = line.trim();
+                    rest = tail.trim_start();
+                    if !valid_id(id) || !id.contains('/') { continue; }
+                    let mut m = Model::new(id, None);
+                    if rest.starts_with('{') {
+                        let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+                        let meta = stream.next()?.ok()?;
+                        rest = rest[stream.byte_offset()..].trim_start();
+                        if id != format!("{}/{}", meta["providerID"].as_str()?, meta["id"].as_str()?) { return None; }
+                        if hidden(&meta) { continue; }
+                        m.tool_calls = meta["capabilities"]["toolcall"].as_bool();
+                        if let Some(variants) = meta["variants"].as_object() {
+                            m.efforts = variants.iter().filter(|(k, v)| valid_level(k) && v["disabled"] != true)
+                                .map(|(k, _)| k.clone()).collect();
+                        }
+                    }
+                    models.push(m);
                 }
-                "opencode models --pure"
+                "opencode models --pure --verbose"
             }
             _ => return None,
         };
         if models.is_empty() && matches!(provider, AgentKind::Antigravity | AgentKind::OpenCode) && !raw.trim().is_empty() {
             return None;
         }
-        Some(Self { provider, models, source, external: None })
+        Some(Self { provider, models, source, external: None, cli: None })
     }
 
     fn external_models(raw: &str, command_code: bool) -> Vec<Model> {
@@ -245,7 +323,9 @@ impl Catalog {
             for row in doc.as_array().or_else(|| doc["models"].as_array()).into_iter().flatten() {
                 if hidden(row) || row["headless_only"] == true { continue; }
                 let Some(id) = row.as_str().or_else(|| row["id"].as_str()).filter(|s| valid_id(s)) else { continue };
-                models.push(Model::new(id, row["name"].as_str()));
+                let mut m = Model::new(id, row["name"].as_str());
+                m.tool_calls = row["supports_tool_calls"].as_bool().or_else(|| row["capabilities"]["toolcall"].as_bool());
+                models.push(m);
             }
             return models;
         }
@@ -280,7 +360,7 @@ impl Catalog {
             if claude && !id.contains("haiku") { m.efforts = CLAUDE_LEVELS.iter().map(|s| s.to_string()).collect(); }
             m
         }).collect();
-        Self { models, provider, external: None, source: t("Local settings and CLI aliases; check /model for account access") }
+        Self { models, provider, external: None, cli: None, source: t("Local settings and CLI aliases; check /model for account access") }
     }
 }
 
@@ -350,6 +430,31 @@ mod tests {
         assert!(!tier_mismatch("swe-2-1-high", &actual));
         assert!(devin_footer("Task: use SWE-2.1 High").is_none());
         assert!(devin_footer("SWE-2.1 Ultrafast High    shortcuts").is_none());
+        assert_eq!(devin_footer("SWE-2.1 Low \u{b7} bypass        ctrl+v to paste image").as_deref(), Some("swe-2-1-low"));
+    }
+
+    #[test]
+    fn opencode_capabilities_are_per_provider_and_unknown_is_not_false() {
+        let raw = r#"deepseek/model
+{"providerID":"deepseek","id":"model","capabilities":{"toolcall":true},
+ "variants":{"low":{},"high":{},"max":{},"xhigh":{"disabled":true}}}
+other/model
+{"providerID":"other","id":"model","capabilities":{"toolcall":false},"options":{"key":"private"}}
+old/model
+"#;
+        let c = Catalog::parse(AgentKind::OpenCode, raw).unwrap();
+        assert!(c.resolve("deepseek/model", Some("low")).is_ok());
+        assert!(c.resolve("deepseek/model", Some("xhigh")).is_err());
+        assert!(c.resolve("other/model", Some("low")).is_err());
+        let out = c.list("model", None);
+        assert_eq!(out["models"][0]["tool_calls"], true);
+        assert_eq!(out["models"][1]["tool_calls"], false);
+        assert!(out["models"][2]["tool_calls"].is_null());
+        assert!(!out.to_string().contains("private"));
+        let help = cli_capabilities("  opencode mcp   manage servers\n  --auto     Auto\n  -m, --model  [default: private]\n  examples: --variant", "opencode");
+        assert_eq!(help["commands"], json!(["mcp"]));
+        assert_eq!(help["flags"], json!(["--auto","--model"]));
+        assert!(!help.to_string().contains("private"));
     }
 
     #[test]
@@ -426,7 +531,7 @@ impl App {
         Ok(Target { preset, profile, switched_at: if agy { self.agy_switched_at } else { None } })
     }
 
-    pub fn load_models(&self, target: &Target) -> Lookup {
+    pub fn load_models(&self, target: &Target, inspect_cli: bool) -> Lookup {
         let target = target.clone();
         let path = self.lsp.path_env.clone();
         let ctx = self.ctx.clone();
@@ -434,7 +539,7 @@ impl App {
         self.rt.spawn(async move {
             let result = tokio::select! {
                 _ = tx.closed() => return,
-                result = tokio::time::timeout(Duration::from_secs(12), target.read(path)) =>
+                result = tokio::time::timeout(Duration::from_secs(12), target.read(path, inspect_cli)) =>
                     result.unwrap_or_else(|_| Err(t("Model lookup timed out. Check the CLI login, then retry.").into())),
             };
             let _ = tx.send(result);
@@ -468,7 +573,7 @@ impl Target {
         roots
     }
 
-    async fn read(self, path: Option<OsString>) -> Result<Catalog, String> {
+    async fn read(self, path: Option<OsString>, inspect_cli: bool) -> Result<Catalog, String> {
         let agent = self.preset.agent.ok_or("Missing provider")?;
         let (program, _) = split_command_line(&self.preset.command).ok_or("Empty preset")?;
         let home = paths::home_dir();
@@ -493,6 +598,22 @@ impl Target {
         if agent == AgentKind::Custom {
             return self.discover_external(exe, &path).await;
         }
+        let command = |args: &[&str]| {
+            let mut cmd = platform::command(&exe);
+            cmd.args(args).current_dir(&home).stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped());
+            cmd.env("PATH", &path).envs(&self.preset.env);
+            if let Some(p) = &self.profile {
+                for k in profiles::profile_unset_env(p) {
+                    if !self.preset.env.contains_key(k) { cmd.env_remove(k); }
+                }
+                cmd.envs(profiles::profile_env(p, &home, paths::data_dir()));
+            }
+            cmd.env("NO_COLOR", "1");
+            cmd
+        };
+        let cli = if inspect_cli {
+            cli_help(command(&["--help"])).await.map(|help| cli_capabilities(&help, name))
+        } else { None };
         let args: &[&str] = match agent {
             AgentKind::Claude | AgentKind::Gemini => {
                 let dir = if agent == AgentKind::Claude { roots.claude } else { roots.gemini };
@@ -502,29 +623,21 @@ impl Target {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
                     Err(_) => return Err(invalid()),
                 };
-                let catalog = Catalog::local(agent, &settings);
+                let mut catalog = Catalog::local(agent, &settings);
+                catalog.cli = cli;
                 return (!catalog.models.is_empty()).then_some(catalog).ok_or_else(empty);
             }
             AgentKind::Devin => &["models", "list", "--format", "json"],
             AgentKind::Antigravity => &["models"],
             AgentKind::Codex => &["debug", "models"],
-            AgentKind::OpenCode => &["models", "--pure"],
+            AgentKind::OpenCode => &["models", "--pure", "--verbose"],
             _ => return Err("No model discovery for custom commands.".into()),
         };
-        let mut cmd = platform::command(exe);
-        cmd.args(args).current_dir(&home).stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped());
-        cmd.env("PATH", path).envs(&self.preset.env);
-        if let Some(p) = &self.profile {
-            for k in profiles::profile_unset_env(p) {
-                if !self.preset.env.contains_key(k) { cmd.env_remove(k); }
-            }
-            cmd.envs(profiles::profile_env(p, &home, paths::data_dir()));
-        }
-        cmd.env("NO_COLOR", "1");
         let error = || tf("Cannot read models from {}. Check the CLI version and sign-in, then retry.", &[agent.label()]);
-        let raw = probe(cmd).await.ok_or_else(error)?;
+        let raw = probe(command(args)).await.ok_or_else(error)?;
         if raw.trim().is_empty() { return Err(empty()); }
-        let catalog = Catalog::parse(agent, &raw).ok_or_else(error)?;
+        let mut catalog = Catalog::parse(agent, &raw).ok_or_else(error)?;
+        catalog.cli = cli;
         (!catalog.models.is_empty()).then_some(catalog).ok_or_else(empty)
     }
 
@@ -535,7 +648,7 @@ impl Target {
             cmd.env("PATH", path).envs(&self.preset.env).env("NO_COLOR", "1");
             cmd
         };
-        let help = probe(command(&["--help"])).await.ok_or("CLI installed but --help failed. Check the CLI version and runtime.")?;
+        let help = cli_help(command(&["--help"])).await.ok_or("CLI installed but --help failed. Check the CLI version and runtime.")?;
         let has = |flag: &str| help.split(|c: char| c.is_whitespace() || ",=<[]()".contains(c)).any(|s| s == flag);
         let command_code = help.lines().take(5).any(|s| s.starts_with("Command Code"));
         if self.provider_id() == crate::worker_providers::COMMAND_CODE && !command_code {
@@ -556,8 +669,24 @@ impl Target {
         let version = help.lines().take(3).flat_map(str::split_whitespace).find(|s| s.contains('.')
             && s.len() <= 32 && s.trim_start_matches('v').bytes().all(|b| b.is_ascii_digit() || b == b'.')).map(str::to_string);
         let external = External { exe, no_update, yolo: has("--yolo"), trust: command_code && has("--trust"), prompt_flag, version };
-        Ok(Catalog { provider: AgentKind::Custom, source, models, external: Some(external) })
+        let cli = Some(cli_capabilities(&help, self.provider_id()));
+        Ok(Catalog { provider: AgentKind::Custom, source, models, external: Some(external), cli })
     }
+}
+
+async fn cli_help(mut cmd: std::process::Command) -> Option<String> {
+    // OpenCode writes its help to stderr. Drain both streams, bounded and off the UI thread.
+    tokio::time::timeout(Duration::from_secs(4), async {
+        cmd.stderr(Stdio::piped());
+        let mut child = tokio::process::Command::from(cmd).kill_on_drop(true).spawn().ok()?;
+        let mut stdout = child.stdout.take()?.take(256 * 1024);
+        let mut stderr = child.stderr.take()?.take(256 * 1024);
+        let (mut out, mut err) = (String::new(), String::new());
+        tokio::try_join!(stdout.read_to_string(&mut out), stderr.read_to_string(&mut err)).ok()?;
+        if !child.wait().await.ok()?.success() { return None; }
+        if out.trim().is_empty() { out = err; }
+        (!out.trim().is_empty()).then_some(out)
+    }).await.ok().flatten()
 }
 
 async fn probe(cmd: std::process::Command) -> Option<String> {
