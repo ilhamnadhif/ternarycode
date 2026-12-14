@@ -943,12 +943,23 @@ fn antigravity(lines: &[&str], cols: usize) -> Option<AgentPrompt> {
 
 // ----- What the agent is doing ---------------------------------------------------------------------
 
+// Only the home screen has this placeholder. The in-session composer uses
+// different hints, and the shortcut row can disappear on narrow terminals.
+pub fn opencode_blank_editor(screen: &str) -> bool {
+    screen.lines().rev().any(|line| {
+        line.trim_start().strip_prefix('\u{2503}').is_some_and(|s| s.trim_start().starts_with("Ask anything"))
+    })
+}
+
 /// The agent's activity, mode and model from its status lines.
 pub fn activity(agent: Option<AgentKind>, screen: &str) -> AgentActivity {
     let lines = screen_lines(screen);
     let mut out = AgentActivity::default();
     let bottom: Vec<&str> = lines.iter().rev().take(14).copied().collect();
     match agent {
+        Some(AgentKind::OpenCode) => {
+            out.working = bottom.iter().take(3).any(|line| line.contains("esc interrupt") && line.contains("commands"));
+        }
         Some(AgentKind::Devin) => {
             out.working = bottom.iter().take(7).any(|line| {
                 line.trim_start().starts_with("\u{276d} Guide Devin while it works")
@@ -1425,6 +1436,14 @@ mod tests {
 
     #[test]
     fn activity_lines_per_agent() {
+        let loading = "OpenCode\nStarting MCP servers";
+        let ready = "  \u{2503}  Ask anything\u{2026} \"Fix broken tests\"\n  \u{2503}  Build auto\n  tab agents  ctrl+p commands";
+        let working = "  esc interrupt        11.2K (6%)  ctrl+p commands    \u{2022} OpenCode 1.19.5";
+        assert!(!opencode_blank_editor(loading));
+        assert!(opencode_blank_editor(ready));
+        assert!(!activity(Some(AgentKind::OpenCode), ready).working);
+        assert!(activity(Some(AgentKind::OpenCode), working).working);
+
         let w = activity(Some(AgentKind::Claude), &screen("claude-working"));
         assert!(w.working);
         assert_eq!(w.label.as_deref(), Some("Orbiting…"));

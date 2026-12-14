@@ -127,7 +127,7 @@ For other CLIs, ask the agent to run `ternarycode tools`, then `ternarycode call
 
 ```sh
 python3 scripts/e2e-live-workers.py --live devin swe-2-1-low
-python3 scripts/e2e-live-workers.py --live opencode opencode/deepseek-v4.1-flash-free --effort low
+python3 scripts/e2e-live-workers.py --live opencode opencode/deepseek-v4.1-flash-free --effort low --blank
 ```
 
-These checks require a browser request to a local page and its unique title in the child's MCP report. To verify an existing authentication failure without changing credentials, use `--live opencode PROVIDER/MODEL --expect-auth-failure`. Add `--devin-parent swe-2-1-low` to test discovery, delegation and the final failure message with a real Devin parent in normal mode. That case uses a temporary config directory and permits only four TernaryCode orchestration calls without prompting.
+These checks require a browser request to a local page and its unique title in the child's MCP report. `--blank` creates an empty session and sends the task as soon as `can_send` is true. To verify an existing authentication failure without changing credentials, use `--live opencode PROVIDER/MODEL --expect-auth-failure`. Add `--devin-parent swe-2-1-low` to test discovery, delegation and the final failure message with a real Devin parent in normal mode. That case uses a temporary config directory and permits only four TernaryCode orchestration calls without prompting.

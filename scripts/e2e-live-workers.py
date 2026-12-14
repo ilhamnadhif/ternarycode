@@ -84,8 +84,23 @@ def parent(options):
         task = (f"Only use TernaryCode MCP. Call browser_navigate on http://127.0.0.1:{server.server_port}/check "
                 "then call agent_report with state done and only the page title as message. "
                 "Do not run other tools, commands or edit files. Then stop.")
-        result = call("agent_spawn", **args, tasks=[{"title": "Live browser check", "prompt": task}])
+        assignment = {"title": "Live browser check"}
+        if not options.blank:
+            assignment["prompt"] = task
+        result = call("agent_spawn", **args, tasks=[assignment])
         child, = result["created"]
+        if options.blank:
+            # Send on the first positive readiness signal, not after a startup grace period.
+            deadline = time.monotonic() + 25
+            while time.monotonic() < deadline:
+                result = call("agent_status", after=result["cursor"])
+                worker, = result["workers"]
+                if worker["can_send"]:
+                    assert call("agent_send", id=child, prompt=task)["submitted"] == child
+                    break
+                time.sleep(.05)
+            else:
+                raise TimeoutError("Blank child did not reach the prompt")
         deadline = time.monotonic() + 120
         last = None
         while time.monotonic() < deadline:
@@ -131,10 +146,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", nargs=2, metavar=("PROVIDER", "MODEL"))
     parser.add_argument("--effort")
+    parser.add_argument("--blank", action="store_true", help="Start empty and send immediately when can_send becomes true")
     parser.add_argument("--expect-auth-failure", action="store_true")
     parser.add_argument("--devin-parent", metavar="MODEL", help="Test OpenCode auth failure with a real Devin parent")
     parser.add_argument("--parent", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.blank and (not args.live or args.devin_parent):
+        parser.error("--blank requires --live without --devin-parent")
     if args.devin_parent and not (args.live and args.live[0] == "opencode" and args.expect_auth_failure):
         parser.error("--devin-parent requires --live opencode MODEL --expect-auth-failure")
     for name in [*(args.live or []), args.effort, args.devin_parent]:

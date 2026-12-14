@@ -152,6 +152,8 @@ elif os.environ.get("TC_TEST_MANAGE") and cli != "e2e-team.py":
         assert "--effort" not in sys.argv
     tty.setraw(sys.stdin.fileno())
     print("\x1b[?2004hREADY-" + cli + "\r\n", end="", flush=True)
+    if cli == "opencode":
+        print("   \u2503  Ask anything\u2026\r\n   tab agents  ctrl+p commands", end="", flush=True)
     if cli == "agy":
         actual = "xhigh" if os.environ["TERNARYCODE_PANE"] == "9" else "high"
         print("   auto   \u00b7 Gemini 4 Hydrogen \u00b7 " + actual, end="", flush=True)

@@ -277,7 +277,8 @@ impl Worker {
         let exited = !pane.alive() || (!active && self.started)
             || (pane.cmd_done_seq != pane.typed_cmd_seq && !matches!(pane.tracker.fg, Foreground::Program { .. }));
         self.started |= active;
-        if active && self.scanned != pane.output_seq {
+        let output_changed = self.scanned != pane.output_seq;
+        if active && output_changed {
             self.scanned = pane.output_seq;
             let model = match self.link.provider {
                 AgentKind::Antigravity => model_catalog::agy_footer(&pane.screen_tail(3)),
@@ -315,6 +316,15 @@ impl Worker {
             }
         } else if pane.rate_limit.as_ref().is_some_and(|b| b.auto_switched_to.is_none()) {
             self.state = "rate_limited";
+        } else if active && self.empty && self.link.provider == AgentKind::OpenCode && self.submit.is_none()
+            && matches!(self.state, "starting" | "active" | "ready" | "needs_input")
+            && matches!(status, Status::Idle | Status::Unknown | Status::Done)
+        {
+            // OpenCode accepts bracketed paste before mounting its editor. Only
+            // advertise readiness (and wake a waiting parent) once it is visible.
+            if changed || output_changed {
+                self.state = if agent_prompt::opencode_blank_editor(&pane.screen_and_cols().0) { "ready" } else { "starting" };
+            }
         } else if changed && active {
             self.state = match status {
                 Status::NeedsInput if self.state != "rate_limited" => "needs_input",
@@ -499,8 +509,9 @@ impl Team {
                 event["report"] = json!(message);
             }
         } else if !matches!(w.state, "blocked" | "failed" | "done") {
-            let state = if w.link.provider != AgentKind::OpenCode { "done" }
-                else if w.empty { "ready" } else { "unreported" };
+            // For blank OpenCode sessions only the visible composer proves readiness.
+            if w.link.provider == AgentKind::OpenCode && w.empty { return; }
+            let state = if w.link.provider == AgentKind::OpenCode { "unreported" } else { "done" };
             self.update(id, state, None, None);
         }
     }
@@ -1144,15 +1155,22 @@ mod tests {
         let mut team = Team::default();
         let mut link = batch().validate(1, 0).unwrap();
         link.provider = AgentKind::OpenCode;
-        team.workers.insert(3, Worker::new(link, "working"));
+        let mut worker = Worker::new(link, "starting");
+        worker.empty = true;
+        team.workers.insert(3, worker);
+        team.turn_ended(3, None);
+        assert_eq!(team.state(3), Some("starting"));
+        team.started(3);
+        let cursor = team.inboxes[&1].cursor;
         team.turn_ended(3, Some("authentication"));
         team.turn_ended(3, None);
         team.turn_ended(3, None);
         assert_eq!(team.state(3), Some("failed"));
         assert!(team.workers[&3].report.as_ref().unwrap().contains("authentication"));
-        assert_eq!(team.inboxes[&1].events.len(), 1);
-        assert_eq!(team.inboxes[&1].events[0]["state"], "failed");
-        assert_eq!(team.inboxes[&1].events[0]["error"], "authentication");
+        let events: Vec<_> = team.inboxes[&1].since(cursor).collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["state"], "failed");
+        assert_eq!(events[0]["error"], "authentication");
         team.started(3);
         team.turn_ended(3, Some("rate_limit"));
         team.turn_ended(3, None);
