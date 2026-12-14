@@ -943,6 +943,20 @@ fn antigravity(lines: &[&str], cols: usize) -> Option<AgentPrompt> {
 
 // ----- What the agent is doing ---------------------------------------------------------------------
 
+// Login failures may leave an interactive CLI alive without a usable turn or
+// any hook. Match only known UI diagnostics and never send their text upstream.
+pub fn worker_failure(agent: AgentKind, screen: &str) -> Option<&'static str> {
+    match agent {
+        AgentKind::Claude if screen.lines().any(|line| {
+            let line = line.trim_start().trim_start_matches('\u{23bf}').trim_start();
+            line.starts_with("OAuth token revoked") && line.contains("Please run /login")
+        }) => Some("authentication"),
+        AgentKind::Gemini if screen.contains("Failed to sign in. Message: This client is no longer supported")
+            && screen.contains("Sign in with Google") => Some("unsupported_client"),
+        _ => None,
+    }
+}
+
 // Only the home screen has this placeholder. The in-session composer uses
 // different hints, and the shortcut row can disappear on narrow terminals.
 pub fn opencode_blank_editor(screen: &str) -> bool {
@@ -1432,6 +1446,17 @@ mod tests {
             let p = parse(None, &screen(name), 126).unwrap_or_else(|| panic!("{name}"));
             assert!(p.options.len() >= 2, "{name}");
         }
+    }
+
+    #[test]
+    fn worker_login_failures_require_provider_diagnostics() {
+        let claude = "  \u{23bf} \u{a0}OAuth token revoked \u{b7} Please run /login";
+        let gemini = " 1. Sign in with Google\nFailed to sign in. Message: This client is no longer supported for Gemini Code Assist";
+        assert_eq!(worker_failure(AgentKind::Claude, claude), Some("authentication"));
+        assert_eq!(worker_failure(AgentKind::Gemini, gemini), Some("unsupported_client"));
+        assert_eq!(worker_failure(AgentKind::Claude, "Task: OAuth token revoked Please run /login"), None);
+        assert_eq!(worker_failure(AgentKind::Gemini, "1. Sign in with Google"), None);
+        assert_eq!(worker_failure(AgentKind::Devin, claude), None);
     }
 
     #[test]

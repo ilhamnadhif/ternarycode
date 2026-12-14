@@ -18,10 +18,12 @@ use crate::{ENV_PANE, ENV_SOCK, ENV_TOKEN};
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 pub const TEAM_GUIDE: &str = "For user-requested sessions use TernaryCode tools, not internal subagents. \
-First call agent_providers to inspect installation, profile and configuration, then agent_models for that CLI and account. \
+Before each batch call agent_providers to inspect installation, profile and configuration, then agent_models for that CLI and account. \
+Use a focused query for large catalogs. If MCP tools are missing or stale, use `ternarycode tools` and \
+`ternarycode call TOOL JSON` in this same terminal instead, including for discovery. Never print pane credentials. \
 Before spawning, decide whether the task needs tools. Inspect cli.commands/flags, the model's tool_calls, \
 environment.mcp_configured, worker_tools and the worker permission policy. Never assume unknown means supported. \
-If the user expects bypass but worker_full_access_requested is false, tell them to enable Settings > Agents > Full access for child sessions before spawning. \
+Children automatically request full access, including file changes and commands, where the CLI supports it. Only delegate user-requested work in trusted projects. \
 If a required tool is unsupported, explain the blocker and offer compatible options. Do not silently substitute. \
 For unlisted CLIs pass the requested provider name to agent_providers. Report missing tools; never silently install or substitute. \
 Match the exact model and effort; never guess IDs, \
@@ -320,8 +322,15 @@ fn answer_with(
         "ping" => json!({}),
         "tools/list" => {
             let mut listed = if available { tools() } else { json!([]) };
-            if !tools_enabled && let Some(list) = listed.as_array_mut() {
-                list.retain(|t| t["name"].as_str().is_some_and(|s| s.starts_with("agent_")));
+            // The app owns the relationship, including after resume, handoff or
+            // closing a parent. An inherited shell variable cannot track it.
+            if let Some(pane) = env && let Some(list) = listed.as_array_mut() {
+                if call(pane, "agent_role", &json!({}))["worker"] == true {
+                    let allowed = worker_tools(tools_enabled);
+                    list.retain(|t| t["name"].as_str().is_some_and(|s| allowed.contains(&s)));
+                } else if !tools_enabled {
+                    list.retain(|t| t["name"].as_str().is_some_and(|s| s.starts_with("agent_")));
+                }
             }
             json!({"tools": listed})
         }
@@ -366,13 +375,22 @@ pub(crate) struct Pane {
     pub(crate) agent: Option<String>,
 }
 
+impl Pane {
+    fn request(&self, name: &str, args: &Value) -> crate::protocol::CallMsg {
+        crate::protocol::CallMsg {
+            pane: self.pane, token: self.token.clone(), agent: self.agent.clone(),
+            call: name.to_string(), discovery_tools: true, args: args.clone(),
+        }
+    }
+}
+
 /// Sends a tool call to the app and waits for its answer.
 #[cfg(unix)]
 pub(crate) fn call_app(p: &Pane, name: &str, args: &Value) -> Value {
     use std::io::Read;
     use std::time::Duration;
     const MAX_REPLY: u64 = 32 * 1024 * 1024;
-    let msg = crate::protocol::CallMsg { pane: p.pane, token: p.token.clone(), agent: p.agent.clone(), call: name.to_string(), args: args.clone() };
+    let msg = p.request(name, args);
     let result = (|| -> std::io::Result<Value> {
         let mut stream = std::os::unix::net::UnixStream::connect(&p.sock)?;
         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -392,7 +410,7 @@ pub(crate) fn call_app(p: &Pane, name: &str, args: &Value) -> Value {
 pub(crate) fn call_app(p: &Pane, name: &str, args: &Value) -> Value {
     use std::io::BufRead;
     const ERROR_PIPE_BUSY: i32 = 231;
-    let msg = crate::protocol::CallMsg { pane: p.pane, token: p.token.clone(), agent: p.agent.clone(), call: name.to_string(), args: args.clone() };
+    let msg = p.request(name, args);
     let result = (|| -> std::io::Result<Value> {
         let start = std::time::Instant::now();
         let mut pipe = loop {
@@ -546,6 +564,23 @@ mod tests {
         assert_eq!(n, 30);
         // Closing its page (the tab) is one of them: “close the browser” has a tool.
         assert!(told.contains("browser_close"), "{told}");
+    }
+
+    #[test]
+    fn a_worker_lists_only_its_own_tools() {
+        let worker = |_: &Pane, name: &str, _: &Value| {
+            assert_eq!(name, "agent_role");
+            json!({"worker":true})
+        };
+        let list = json!({"id":1,"method":"tools/list"});
+        for browser in [false, true] {
+            let response = answer_with(&list, &pane(), browser, &worker).unwrap();
+            let names: Vec<_> = response["result"]["tools"].as_array().unwrap().iter()
+                .map(|tool| tool["name"].as_str().unwrap()).collect();
+            assert_eq!(names.contains(&"browser_navigate"), browser);
+            assert!(names.contains(&"agent_report") && names.contains(&"agent_ask"));
+            assert!(!names.contains(&"agent_spawn") && !names.contains(&"agent_close"));
+        }
     }
 
     #[test]

@@ -966,13 +966,8 @@ impl App {
         let resp = widget::show_readable(ui, rect, &mut pane.view, &pane.shared, style, input_enabled, alive, min_scale, wheel);
         let how = crate::pane::Shown::of(ui, pane_id, &pane.view, crate::pane::Shown::Preview);
         self.shown_now.insert(pane_id, how);
-        let typed = !resp.input.is_empty();
-        if typed {
-            if resp.input.contains(&b'\r') {
-                pane.entered(std::time::Instant::now());
-            }
-            pane.input(resp.input);
-        }
+        let typed = !resp.keyboard.is_empty();
+        pane.widget_input(resp.input, resp.keyboard, std::time::Instant::now());
         if let Some(bytes) = resp.paste_without_text {
             pane.paste_without_text(bytes);
         }

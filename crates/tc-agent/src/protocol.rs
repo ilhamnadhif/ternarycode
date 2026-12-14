@@ -42,6 +42,9 @@ pub struct CallMsg {
     pub agent: Option<String>,
     /// The tool (`browser_navigate`, …).
     pub call: String,
+    /// Absent on pre-discovery MCP servers retained by an in-place upgrade.
+    #[serde(default)]
+    pub discovery_tools: bool,
     #[serde(default)]
     pub args: Value,
 }

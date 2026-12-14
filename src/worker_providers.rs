@@ -187,6 +187,30 @@ impl App {
             }).collect();
         let mcp = match agent {
             AgentKind::Custom => None,
+            AgentKind::Gemini if self.settings.integration(agent) == tc_core::model::Integration::PerLaunch => {
+                let key = "GEMINI_CLI_SYSTEM_DEFAULTS_PATH";
+                if target.preset.env.contains_key(key) || profile.is_some_and(|p| p.extra_env.contains_key(key))
+                    || !crate::orchestration::gemini_defaults_available()
+                {
+                    None
+                } else {
+                    Some(self.per_launch)
+                }
+            }
+            AgentKind::Antigravity if !isolated && self.settings.integration(agent) != tc_core::model::Integration::Off => {
+                // A globally registered plugin can outlive this app's install record.
+                Some(Self::agent_config_path(agent)
+                    .and_then(|p| std::fs::read(p.with_file_name("mcp_config.json")).ok())
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .is_some_and(|v| {
+                        let server = &v["mcpServers"]["ternarycode"];
+                        server["disabled"] != true && server["args"] == json!(["mcp", "antigravity"])
+                            && server["command"].as_str().is_some_and(|s| {
+                                let path = Path::new(s);
+                                path.is_absolute() && path.file_name() == self.hook_bin.bin.file_name() && path.is_file()
+                            })
+                    }))
+            }
             AgentKind::OpenCode => {
                 let inline = target.preset.env.get(tc_agent::integrate::ENV_OPENCODE_CONFIG)
                     .or_else(|| self.base_env.iter().find(|(k, _)| k == tc_agent::integrate::ENV_OPENCODE_CONFIG).map(|(_, v)| v));
@@ -205,8 +229,8 @@ impl App {
             "selected_profile":profile.map(|p| &p.id),"profiles":accounts,"login_scope":login,"login_verified":false,
             "config_present":config.map(|p| p.is_file()),"preset_environment":!target.preset.env.is_empty(),
             "profile_environment":profile.is_some_and(|p| !p.extra_env.is_empty() || p.api_key.is_some()),
-            "worker_full_access_requested":self.settings.worker_full_access,"worker_updates":updates,
-            "worker_permission_flag":permission_flag.filter(|_| self.settings.worker_full_access),
+            "worker_full_access_requested":permission_flag.map(|_| true),"worker_updates":updates,
+            "worker_permission_flag":permission_flag,
             "mcp_configured":mcp, "mcp_connection":"unknown", "tool_execution_verified":false,
             "browser_enabled":self.settings.browser_agents, "terminal_questions":matches!(agent, AgentKind::Claude | AgentKind::Antigravity),
             "integration":if agent == AgentKind::Custom { json!("terminal tools") } else { json!(self.settings.integration(agent)) }})

@@ -31,6 +31,88 @@ def call(tool, **args):
     return json.loads(p.stdout)
 
 
+def rejected(tool, **args):
+    p = subprocess.run([os.environ["TERNARYCODE_HOOK"], "call", tool, json.dumps(args)],
+                       capture_output=True, timeout=35)
+    assert p.returncode == 1, f"{tool} was not rejected"
+
+
+def roundtrip(child, cursor):
+    answer = None
+    sent = False
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        snapshot = call("agent_status", after=cursor, wait_seconds=1)
+        cursor = snapshot["cursor"]
+        worker, = snapshot["workers"]
+        assert worker["id"] == child and not worker["model_mismatch"]
+        assert worker["state"] not in ("failed", "rate_limited", "exited", "blocked")
+        if not sent and worker["can_send"]:
+            task = ("Only use TernaryCode MCP. Call agent_ask with question 'Which code?' and wait for the "
+                    "reply, then call agent_report state done with exactly the answer as message. No other actions.")
+            assert call("agent_send", id=child, prompt=task)["submitted"] == child
+            sent = True
+        elif sent and not answer and (question := worker["question"]):
+            assert question["source"] == "message" and question["text"].strip() == "Which code?"
+            rejected("agent_close", id=child)
+            rejected("agent_send", id=child, prompt="Not submitted")
+            answer = secrets.token_hex(8)
+            args = dict(id=child, question_id=question["question_id"], answer=answer)
+            assert call("agent_answer", **args)["answered"] == child
+            rejected("agent_answer", **args)
+        elif answer and worker["state"] == "done" and worker["can_send"]:
+            assert (worker["report"] or "").strip() == answer
+            assert call("agent_focus", id=child)["focused"] == child
+            assert call("agent_close", id=child)["closed"] == child
+            assert not call("agent_status")["workers"]
+            print("Verified follow-up, busy guard, round trip, stale answer rejection, focus and close.")
+            return
+    raise TimeoutError("No verified follow-up")
+
+
+def handoff(options):
+    """Run from the restored parent PTY. The app driver operates only the account picker."""
+    worker, = call("agent_status")["workers"]
+    assert worker["id"] == 3 and worker["state"] == "restored" and worker["model"] == options.live[1]
+    (options.parent / "restored").touch()
+    code = secrets.token_hex(6)
+    prompt = (f"Only call TernaryCode MCP agent_report with state done and message {code}. "
+              f"If handed off, the new agent must call agent_report with state done and message HANDOFF-{code}. "
+              "Do not change files or run commands.")
+    cursor = 0
+    phase = "resume"
+    deadline = time.monotonic() + 150
+    while time.monotonic() < deadline:
+        status = call("agent_status", after=cursor, wait_seconds=1)
+        cursor = status["cursor"]
+        worker, = status["workers"]
+        assert worker["id"] == 3 and not worker["model_mismatch"]
+        assert worker["state"] not in ("failed", "rate_limited", "exited", "blocked")
+        if not worker["can_send"]:
+            continue
+        if phase == "resume":
+            assert worker["provider"] == "devin"
+            assert call("agent_send", id=3, prompt=prompt)["submitted"] == 3
+            phase = "devin"
+        elif worker["state"] == "done" and worker["mcp_observed"]:
+            if phase == "devin":
+                assert worker["provider"] == "devin" and worker["report"] == code
+                assert call("agent_focus", id=3)["focused"] == 3
+                (options.parent / "switch").touch()
+                phase = "codex"
+            elif worker["provider"] == "codex" and phase == "codex":
+                assert worker["report"] == "HANDOFF-" + code
+                follow = f"Only call TernaryCode MCP agent_report with state done and message FOLLOW-{code}."
+                assert call("agent_send", id=3, prompt=follow)["submitted"] == 3
+                phase = "follow"
+            elif phase == "follow":
+                assert worker["provider"] == "codex" and worker["report"] == "FOLLOW-" + code
+                assert call("agent_close", id=3)["closed"] == 3
+                print("Verified Devin resume, handoff to Codex and follow-up in the original child pane.")
+                return
+    raise TimeoutError(f"No verified result for handoff phase {phase}")
+
+
 def check_models(provider):
     data = call("agent_models", provider=provider)
     cli = data.get("cli") or {}
@@ -123,6 +205,8 @@ def parent(options):
             elif worker["state"] == "done" and worker["report"]:
                 assert received.is_set() and worker["report"].strip() == code and worker["mcp_observed"]
                 print("Verified browser request and unique result in the parent.")
+                if options.roundtrip:
+                    roundtrip(child, result["cursor"])
                 return
             elif worker["state"] in ("failed", "exited", "rate_limited", "blocked"):
                 raise RuntimeError(f"worker {worker['state']}: {worker['error']}")
@@ -147,12 +231,18 @@ def main():
     parser.add_argument("--live", nargs=2, metavar=("PROVIDER", "MODEL"))
     parser.add_argument("--effort")
     parser.add_argument("--blank", action="store_true", help="Start empty and send immediately when can_send becomes true")
+    parser.add_argument("--roundtrip", action="store_true", help="Send a follow-up and answer a worker question")
+    parser.add_argument("--handoff-codex", action="store_true", help="Reopen the workspace, resume Devin and switch it to Codex")
     parser.add_argument("--expect-auth-failure", action="store_true")
     parser.add_argument("--devin-parent", metavar="MODEL", help="Test OpenCode auth failure with a real Devin parent")
     parser.add_argument("--parent", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.blank and (not args.live or args.devin_parent):
         parser.error("--blank requires --live without --devin-parent")
+    if args.roundtrip and (not args.live or args.expect_auth_failure):
+        parser.error("--roundtrip requires --live without --expect-auth-failure")
+    if args.handoff_codex and (not args.live or args.live[0] != "devin" or args.roundtrip or args.expect_auth_failure):
+        parser.error("--handoff-codex requires --live devin MODEL without --roundtrip or --expect-auth-failure")
     if args.devin_parent and not (args.live and args.live[0] == "opencode" and args.expect_auth_failure):
         parser.error("--devin-parent requires --live opencode MODEL --expect-auth-failure")
     for name in [*(args.live or []), args.effort, args.devin_parent]:
@@ -161,6 +251,10 @@ def main():
     if args.parent:
         if args.devin_parent:
             devin_parent(args)
+        if args.handoff_codex and (args.parent / "passed").exists():
+            handoff(args)
+            (args.parent / "handoff-ok").touch()
+            return
         try:
             parent(args)
             (args.parent / "passed").touch()
@@ -180,11 +274,9 @@ def main():
         settings.write_text(json.dumps({"worker_full_access": False, "browser_agents": not args.devin_parent,
                                         "browser_agent_ask": True, "failover": {"mode": "manual"}}))
         steps = ["sleep 1300", f"action add-project {folder}/project", "sleep 1600"]
-        if args.live:
-            steps += ["action settings", "wait-shown settings:Agents", "click settings:Agents",
-                      "wait-shown worker-full-access", "click worker-full-access", "sleep 1000", "key esc", "sleep 600"]
         command = shlex.join([sys.executable, str(Path(__file__).resolve()), "--parent", temp, *sys.argv[1:]])
-        env = dict(os.environ, TERNARYCODE_DATA_DIR=str(folder / "data"), TERNARYCODE_DEV_WAIT="160")
+        env = dict(os.environ, TERNARYCODE_DATA_DIR=str(folder / "data"),
+                   TERNARYCODE_DEV_WAIT="300" if args.roundtrip else "160")
         if args.devin_parent:
             # The test parent gets only these four MCP approvals, never global bypass.
             config = folder / "config/devin"
@@ -195,22 +287,36 @@ def main():
             (config / "config.json").write_text(json.dumps({"permissions": {"allow": allow}}))
             server = {"command": str(binary.with_name("ternarycode-hook")), "args": ["mcp", "devin"]}
             (config / "mcp_config.json").write_text(json.dumps({"mcpServers": {"ternarycode": server}}))
-            steps += [f"keys {command}\\r", "wait-agent devin", "wait-tabs 0:2 1:3",
+            steps += [f"pane-input {command}\\r", "wait-agent devin", "wait-tabs 0:2 1:3",
                       "wait-screen PARENT:failed:authentication", "dump-pane 2", "quit"]
         else:
-            steps += [f"keys {command} > {shlex.quote(temp)}/result 2>&1\\r", f"wait-file {temp}/finished", "sleep 2500", "quit"]
+            steps += [f"pane-input {command} > {shlex.quote(temp)}/result 2>&1\\r", f"wait-file {temp}/finished", "sleep 2500", "quit"]
         env["TERNARYCODE_DEV_SCRIPT"] = ";; ".join(steps)
-        result = subprocess.run([binary], env=env, capture_output=True, timeout=360 if args.devin_parent else 195)
+        result = subprocess.run([binary], env=env, capture_output=True, timeout=360 if args.devin_parent or args.roundtrip else 195)
         if (folder / "result").exists():
             print((folder / "result").read_text())
         assert result.returncode == 0 and b"DEVTEST DONE" in result.stderr and b"DEVTEST FAIL" not in result.stderr
-        assert json.loads(settings.read_text())["worker_full_access"] == bool(args.live)
+        assert "worker_full_access" not in json.loads(settings.read_text())
         if args.devin_parent:
             calls = re.findall(r"Called (agent_\w+) from ternarycode", result.stderr.decode(errors="replace"))
             assert calls[:4] == tools and calls.count("agent_spawn") == 1, calls
             print("Devin -> OpenCode: verified preflight, spawn and PARENT:failed:authentication.")
         else:
             assert (folder / "passed").exists()
+        if args.handoff_codex:
+            steps = ["sleep 1550", "click session-pane:2", "sleep 1000",
+                     f"pane-input {command} > {shlex.quote(temp)}/handoff-result 2>&1\\r",
+                     f"wait-file {folder}/restored", "click session-pane:3", "wait-shown resume:3", "click resume:3",
+                     f"wait-file {folder}/switch", "wait-shown usage-focus:devin1", "sleep 1200", "click usage-meter",
+                     "wait-shown usage-provider:codex", "click usage-provider:codex", "wait-shown usage-action:chatgpt1",
+                     "click usage-action:chatgpt1", "wait-shown usage-confirm", "click usage-confirm",
+                     "wait-shown usage-focus:chatgpt1", f"wait-file {folder}/handoff-ok", "quit"]
+            env["TERNARYCODE_DEV_SCRIPT"] = ";; ".join(steps)
+            env["TERNARYCODE_DEV_WAIT"] = "60"
+            result = subprocess.run([binary], env=env, capture_output=True, timeout=215)
+            print((folder / "handoff-result").read_text())
+            assert result.returncode == 0 and b"DEVTEST DONE" in result.stderr and b"DEVTEST FAIL" not in result.stderr
+            assert (folder / "handoff-ok").exists()
 
 
 if __name__ == "__main__":

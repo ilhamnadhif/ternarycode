@@ -276,6 +276,8 @@ pub fn pane_widget_id(pane: u64) -> Id {
 pub struct TermResponse {
     /// Bytes for the program (keys, paste, mouse reports, focus events).
     pub input: Vec<u8>,
+    /// Only the keys and pastes within `input`, excluding terminal reports.
+    pub keyboard: std::ops::Range<usize>,
     /// New grid size and pixel size when the pane was resized.
     pub resized: Option<(GridSize, u32, u32)>,
     pub focused: bool,
@@ -1591,6 +1593,7 @@ fn show_inner(
             term.selection = None;
             shared.bump_revision();
             view.blink_epoch = ui.input(|i| i.time);
+            out.keyboard = out.input.len()..out.input.len() + typed.len();
             out.input.extend(typed);
         }
     }

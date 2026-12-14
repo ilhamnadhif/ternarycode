@@ -2,6 +2,7 @@
 //! only to its own idle agent, never arbitrary keystrokes or answers to permission prompts.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -113,26 +114,48 @@ pub(crate) fn update_env(agent: AgentKind) -> Option<(&'static str, &'static str
 
 // Gemini has no CLI toggle. Supply defaults only when no administrator defaults exist.
 // Never replace a user's settings, system policy, or an explicit defaults path.
-fn gemini_defaults() -> Option<String> {
+pub(crate) fn gemini_defaults_available() -> bool {
     let system = std::env::var_os("GEMINI_CLI_SYSTEM_SETTINGS_PATH").map(std::path::PathBuf::from)
         .unwrap_or_else(|| if cfg!(target_os = "macos") { "/Library/Application Support/GeminiCli/settings.json".into() }
             else if cfg!(windows) { r"C:\ProgramData\gemini-cli\settings.json".into() }
             else { "/etc/gemini-cli/settings.json".into() });
-    if std::env::var_os("GEMINI_CLI_SYSTEM_DEFAULTS_PATH").is_some()
-        || !matches!(system.with_file_name("system-defaults.json").try_exists(), Ok(false)) { return None; }
+    std::env::var_os("GEMINI_CLI_SYSTEM_DEFAULTS_PATH").is_none()
+        && matches!(system.with_file_name("system-defaults.json").try_exists(), Ok(false))
+}
+
+fn gemini_defaults(app: &App) -> Option<String> {
+    if !gemini_defaults_available() { return None; }
     let path = paths::integrations_dir().join("worker-gemini-defaults.json");
-    let data = br#"{"general":{"enableAutoUpdate":false,"enableAutoUpdateNotification":false}}"#;
-    if std::fs::read(&path).ok().as_deref() != Some(data) {
+    let mut defaults = json!({"general":{"enableAutoUpdate":false,"enableAutoUpdateNotification":false}});
+    if app.per_launch && app.settings.integration(AgentKind::Gemini) == tc_core::model::Integration::PerLaunch {
+        defaults["mcpServers"] = json!({"ternarycode":app.hook_bin.gemini_mcp()});
+    }
+    let data = defaults.to_string();
+    if std::fs::read(&path).ok().as_deref() != Some(data.as_bytes()) {
         paths::ensure_private_dir(path.parent()?).ok()?;
-        paths::write_private(&path, data).ok()?;
+        paths::write_private(&path, data.as_bytes()).ok()?;
     }
     path.to_str().map(str::to_owned)
 }
 
-pub(crate) fn quiet_worker(agent: AgentKind, command: String) -> String {
+pub(crate) fn worker_options(agent: AgentKind, command: &str, cwd: &Path) -> String {
+    let base = integrate::worker_options(agent, command);
+    // agy's --dangerously-skip-permissions covers tools, not workspace trust.
+    // Its --settings override lives only in this process, not in the user's profile.
+    if agent != AgentKind::Antigravity || command.contains("--settings") { return base; }
+    let Some(dir) = cwd.to_str().filter(|_| cwd.is_absolute()) else { return base };
+    let settings = json!({"trustedWorkspaces":[dir]}).to_string();
+    let arg = if cfg!(windows) {
+        format!("'{}'", settings.replace('\'', "''").replace('"', "\\\""))
+    } else { integrate::shell_quote(&settings) };
+    integrate::insert_flag(&base, &format!("--settings {arg}"))
+}
+
+pub(crate) fn quiet_worker(app: &App, agent: AgentKind, command: String) -> String {
     let path;
     let (key, value) = if agent == AgentKind::Gemini {
-        let Some(defaults) = gemini_defaults() else { return command };
+        if command.contains("GEMINI_CLI_SYSTEM_DEFAULTS_PATH") { return command; }
+        let Some(defaults) = gemini_defaults(app) else { return command };
         path = defaults;
         ("GEMINI_CLI_SYSTEM_DEFAULTS_PATH", path.as_str())
     } else if let Some(pair) = update_env(agent) { pair } else { return command };
@@ -280,6 +303,19 @@ impl Worker {
         let output_changed = self.scanned != pane.output_seq;
         if active && output_changed {
             self.scanned = pane.output_seq;
+            if matches!(self.link.provider, AgentKind::Claude | AgentKind::Gemini)
+                && self.error.as_deref().is_none_or(|e| e == "provider") && !self.mcp_observed
+                && let Some(kind) = agent_prompt::worker_failure(self.link.provider, &pane.screen_tail(32))
+            {
+                self.state = "failed";
+                self.error = Some(kind.into());
+                self.report = Some(match kind {
+                    "unsupported_client" => "Gemini rejected this CLI version at sign-in. Check account support and update the CLI.",
+                    _ => "Claude authentication failed. Sign in with /login before retrying.",
+                }.into());
+                self.cancel_question();
+                return;
+            }
             let model = match self.link.provider {
                 AgentKind::Antigravity => model_catalog::agy_footer(&pane.screen_tail(3)),
                 AgentKind::Devin => model_catalog::devin_footer(&pane.screen_tail(1)),
@@ -327,11 +363,11 @@ impl Worker {
             }
         } else if changed && active {
             self.state = match status {
-                Status::NeedsInput if self.state != "rate_limited" => "needs_input",
+                Status::NeedsInput if !matches!(self.state, "rate_limited" | "failed") => "needs_input",
                 Status::Failed(_) if self.state != "rate_limited" => "failed",
                 Status::Running if !matches!(self.state, "done" | "blocked" | "failed" | "rate_limited") => "working",
-                Status::Done if !matches!(self.state, "blocked" | "failed" | "rate_limited" | "unreported" | "ready") => "done",
-                Status::Idle | Status::Unknown if self.state == "restored" || (self.empty && self.state != "rate_limited") => "ready",
+                Status::Done if !matches!(self.state, "done" | "blocked" | "failed" | "rate_limited" | "ready") => "unreported",
+                Status::Idle | Status::Unknown if self.state == "restored" || (self.empty && !matches!(self.state, "rate_limited" | "failed")) => "ready",
                 _ if matches!(self.state, "starting" | "restored" | "switching") => "active",
                 _ => self.state,
             };
@@ -350,12 +386,49 @@ struct Inspection {
 #[derive(Default)]
 struct Inbox {
     inspected: HashMap<String, Inspection>,
+    // Only the lookup, never the task. A legacy parent must request the results
+    // through its existing read-only tool, then make a separate launch decision.
+    legacy_lookup: Option<(u64, Instant, Value)>,
     cursor: u64,
     events: VecDeque<Value>,
     wait: Option<(u64, Instant, Reply)>,
 }
 
 impl Inbox {
+    fn discovery_required(&mut self, current: bool, generation: u64, provider: &str, batch: &Batch) -> String {
+        if current {
+            return "No child started. Call agent_providers then agent_models for the selected provider, profile and model. \
+                Check commands, tool_calls, MCP and permissions before retrying agent_spawn with a listed ID.".into();
+        }
+        // Upgrading in place can leave a parent with just four MCP tools and
+        // no socket access from its sandboxed shell. Never store the prompt.
+        let mut lookup = json!({"provider":provider});
+        if let Some(profile) = &batch.profile { lookup["profile"] = json!(profile); }
+        if let Some(model) = batch.model.as_ref().filter(|s| s.len() <= 128) { lookup["query"] = json!(model); }
+        if let Some(level) = batch.effort.as_deref().filter(|s| model_catalog::valid_level(s)) {
+            lookup["effort"] = json!(level);
+        }
+        self.legacy_lookup = Some((generation, Instant::now() + Duration::from_secs(120), lookup));
+        "No child started. Call agent_providers then agent_models. If these tools are missing, call agent_status \
+            with empty arguments {} (no cursor) for both results under discovery. Inspect the result, then retry \
+            agent_spawn with the exact model ID. Do not use the shell.".into()
+    }
+
+    fn take_discovery(&mut self, generation: u64) -> Option<Value> {
+        self.legacy_lookup.take().filter(|(g, deadline, _)| *g == generation && *deadline > Instant::now())
+            .map(|(_, _, args)| args)
+    }
+
+    fn inspect_provider(&mut self, provider: &str, generation: u64) {
+        if self.legacy_lookup.as_ref().is_some_and(|(_, _, args)| args["provider"] == provider) {
+            self.legacy_lookup = None;
+        }
+        let check = self.inspected.entry(provider.into()).or_default();
+        if check.generation != generation {
+            *check = Inspection { generation, ..Default::default() };
+        }
+    }
+
     fn push(&mut self, id: PaneId, state: &str, retry: Option<Duration>) {
         self.cursor += 1;
         if self.events.len() == 64 {
@@ -496,6 +569,7 @@ impl Team {
 
     pub fn turn_ended(&mut self, id: PaneId, error: Option<&str>) {
         let Some(w) = self.workers.get(&id) else { return };
+        if error == Some("provider") && w.error.is_some() { return; }
         if w.state == "rate_limited" && error != Some("rate_limit") { return; }
         if let Some(kind) = error {
             let opencode = w.link.provider == AgentKind::OpenCode;
@@ -511,8 +585,7 @@ impl Team {
         } else if !matches!(w.state, "blocked" | "failed" | "done") {
             // For blank OpenCode sessions only the visible composer proves readiness.
             if w.link.provider == AgentKind::OpenCode && w.empty { return; }
-            let state = if w.link.provider == AgentKind::OpenCode { "unreported" } else { "done" };
-            self.update(id, state, None, None);
+            self.update(id, "unreported", None, None);
         }
     }
 
@@ -543,6 +616,7 @@ impl Team {
             let parent = panes.get(&w.link.parent).filter(|p| p.alive()).map(|p| p.generation);
             let Some(pane) = panes.get_mut(&id) else { continue };
             let before = w.state;
+            let prior_error = w.error.is_some() && w.error.as_deref() != Some("provider");
             let mismatch = w.mismatch();
             w.observe(pane, ctx, now);
             if let Some(q) = &mut w.question {
@@ -609,7 +683,7 @@ impl Team {
                     }
                 }
             }
-            if before != w.state {
+            if before != w.state || (!prior_error && w.error.as_deref().is_some_and(|e| e != "provider")) {
                 self.inboxes.entry(w.link.parent).or_default().push(id, w.state, None);
             }
         }
@@ -813,15 +887,14 @@ impl App {
                 let current = self.worker_target(call.args["provider"].as_str().ok_or("Missing provider.")?, pane.project, call.args["profile"].as_str())?;
                 if target != current { return Err("Account or preset changed during discovery. Retry agent_models.".into()); }
                 let profile = target.profile.as_ref().map(|p| p.id.clone());
-                let inspection = self.team.inboxes.get_mut(&call.pane)
-                    .and_then(|i| i.inspected.get_mut(target.provider_id())).filter(|i| i.generation == generation);
-                if call.call == "agent_models" {
+                if call.call == "agent_models" || call.call == "agent_status" {
                     let query = call.args["query"].as_str().unwrap_or("");
-                    if let Some(check) = inspection {
-                        let models = check.models.entry(profile.clone()).or_default();
-                        models.extend(catalog.models.iter().filter(|m| m.matches(query)).map(|m| (m.id.clone(), m.tool_calls)));
-                    }
-                    let mut data = catalog.list(query, profile.as_deref());
+                    let legacy = call.call == "agent_status";
+                    let mut data = if legacy {
+                        catalog.legacy_list(query, call.args["effort"].as_str(), profile.as_deref())
+                    } else {
+                        catalog.list(query, profile.as_deref())
+                    };
                     data["provider"] = json!(target.provider_id());
                     data["environment"] = self.provider_environment(&target);
                     data["worker_tools"] = json!(tc_agent::mcp::worker_tools(self.settings.browser_agents));
@@ -829,27 +902,61 @@ impl App {
                         data["environment"]["capabilities"] = json!({"version":cli.version, "full_access":cli.yolo,
                             "initial_prompt":cli.prompt_flag.is_some(),"model_override":true});
                         data["environment"]["worker_updates"] = json!(if cli.no_update { "disabled" } else { "provider default" });
+                        data["environment"]["worker_full_access_requested"] = json!(cli.yolo);
+                        if cli.yolo { data["environment"]["worker_permission_flag"] = json!("--yolo"); }
+                    }
+                    let flag = data["environment"]["worker_permission_flag"].as_str()
+                        .and_then(|s| s.split('=').next());
+                    data["environment"]["worker_permission_advertised"] = json!(flag.zip(data["cli"]["flags"].as_array())
+                        .map(|(flag, flags)| flags.iter().any(|f| f == flag)));
+                    let inbox = self.team.inboxes.entry(call.pane).or_default();
+                    if legacy {
+                        if data["environment"]["installed"] != true { return Err("Provider is not installed.".into()); }
+                        inbox.inspect_provider(target.provider_id(), generation);
+                    }
+                    if let Some(check) = inbox.inspected.get_mut(target.provider_id()).filter(|i| i.generation == generation) {
+                        let models = check.models.entry(profile).or_default();
+                        for row in data["models"].as_array().into_iter().flatten() {
+                            if let Some(id) = row["id"].as_str() { models.insert(id.into(), row["tool_calls"].as_bool()); }
+                        }
+                    }
+                    if legacy {
+                        let mut status = self.team.snapshot(call.pane, &self.panes, 0);
+                        status["discovery"] = data;
+                        status["next"] = json!("No child started. Results are filtered by discovery.query, not the entire catalog. Check environment, cli, worker_tools and models. Retry agent_spawn only with a compatible listed ID. For another model, request discovery using its own name and tier, not a previous ID.");
+                        return Ok(status);
                     }
                     return Ok(data);
                 }
-                self.spawn_workers(ctx, call.pane, &call.args, &catalog, target)
+                self.spawn_workers(ctx, &call, &catalog, target)
             });
             send(reply, result);
         }
     }
 
-    pub(crate) fn team_call(&mut self, ctx: &egui::Context, call: CallMsg, reply: Reply) {
+    pub(crate) fn team_call(&mut self, ctx: &egui::Context, mut call: CallMsg, reply: Reply) {
         let id = call.pane;
         let Some(pane) = self.panes.get(&id).filter(|p| p.alive() && p.hook_env.as_ref().is_some_and(|(_, token)| *token == call.token)) else {
             return send(reply, Err("Only a live TernaryCode terminal can use session tools.".into()));
         };
+        if call.call == "agent_role" {
+            let _ = reply.send(json!({"worker":self.team.link(id).is_some()}));
+            return;
+        }
+        let mut legacy = false;
+        if !call.discovery_tools && call.call == "agent_status" && call.args.as_object().is_some_and(|a| a.is_empty())
+            && let Some(lookup) = self.team.inboxes.get_mut(&id).and_then(|i| i.take_discovery(pane.generation))
+        {
+            call.args = lookup;
+            legacy = true;
+        }
         let args = &call.args;
         if let Some(worker) = self.team.workers.get_mut(&id)
             && worker.link.provider != AgentKind::Custom && call.agent.as_deref() == Some(worker.link.provider.slug())
         {
             worker.mcp_observed = true;
         }
-        if matches!(call.call.as_str(), "agent_models" | "agent_spawn") {
+        if legacy || matches!(call.call.as_str(), "agent_models" | "agent_spawn") {
             if self.team.pending.len() >= MAX_TOTAL {
                 return send(reply, Err("Too many concurrent model lookups. Retry shortly.".into()));
             }
@@ -870,7 +977,7 @@ impl App {
             if let Some((key, value)) = probe.preset.agent.and_then(update_env) {
                 probe.preset.env.insert(key.into(), value.into());
             }
-            let lookup = self.load_models(&probe, call.call == "agent_models");
+            let lookup = self.load_models(&probe, call.call != "agent_spawn");
             self.team.pending.push(PendingModels { call, reply, generation: pane.generation, target, lookup });
             return;
         }
@@ -882,10 +989,7 @@ impl App {
                         if row["installed"] != true {
                             inbox.inspected.remove(provider);
                         } else {
-                            let check = inbox.inspected.entry(provider.into()).or_default();
-                            if check.generation != pane.generation {
-                                *check = Inspection { generation: pane.generation, ..Default::default() };
-                            }
+                            inbox.inspect_provider(provider, pane.generation);
                         }
                     }
                 }
@@ -965,7 +1069,10 @@ impl App {
                     return;
                 } else {
                     let worker = &self.team.workers[&child];
-                    let busy = matches!(worker.state, "working" | "starting" | "switching") || worker.submit.is_some() || worker.initial.is_some() || worker.question.is_some()
+                    // The CLI can have the task before its first working hook arrives.
+                    let busy = matches!(worker.state, "working" | "starting" | "switching")
+                        || (worker.state == "active" && !worker.empty)
+                        || worker.submit.is_some() || worker.initial.is_some() || worker.question.is_some()
                         || self.panes[&child].tracker.status == Status::Running;
                     if busy && args["confirm_interrupt"] != true {
                         return send(reply, Err("Child is busy. Confirm interruption with the user, then retry with confirm_interrupt=true.".into()));
@@ -991,18 +1098,22 @@ impl App {
         Ok((batch, link))
     }
 
-    fn spawn_workers(&mut self, ctx: &egui::Context, parent: PaneId, args: &Value, catalog: &Catalog, target: Target) -> Result<Value, String> {
-        let (batch, mut link) = self.worker_batch(parent, args)?;
+    fn spawn_workers(&mut self, ctx: &egui::Context, call: &CallMsg, catalog: &Catalog, target: Target) -> Result<Value, String> {
+        let parent = call.pane;
+        let (batch, mut link) = self.worker_batch(parent, &call.args)?;
         let owner = &self.panes[&parent];
         let parent_generation = owner.generation;
         let profile_id = target.profile.as_ref().map(|p| p.id.clone());
-        let checked = self.team.inboxes.get(&parent).and_then(|i| i.inspected.get(target.provider_id()))
-            .filter(|i| i.generation == parent_generation).and_then(|i| i.models.get(&profile_id)).filter(|m| !m.is_empty())
-            .ok_or("Before spawning, call agent_providers then agent_models for this CLI and profile. Check commands, tool_calls and MCP.")?;
+        let inbox = self.team.inboxes.entry(parent).or_default();
+        let checked = inbox.inspected.get(target.provider_id())
+            .filter(|i| i.generation == parent_generation).and_then(|i| i.models.get(&profile_id)).filter(|m| !m.is_empty());
+        let Some(checked) = checked else {
+            return Err(inbox.discovery_required(call.discovery_tools, parent_generation, target.provider_id(), &batch));
+        };
         if let Some(model) = &batch.model {
             let (id, level) = catalog.resolve(model, batch.effort.as_deref())?;
             if !catalog.models.iter().any(|m| m.id == id && checked.get(&id) == Some(&m.tool_calls)) {
-                return Err("Inspect the selected model and its current tool_calls with agent_models before spawning.".into());
+                return Err(inbox.discovery_required(call.discovery_tools, parent_generation, target.provider_id(), &batch));
             }
             link.model = Some(id);
             link.effort = level;
@@ -1016,6 +1127,7 @@ impl App {
         let agent = link.provider;
         let verify_tier = agent == AgentKind::Antigravity && link.model.as_deref()
             .and_then(|s| s.rsplit_once('-')).is_some_and(|(_, tier)| model_catalog::valid_level(tier));
+        let provider_id = target.provider_id().to_owned();
         let Target { mut preset, profile, .. } = target;
         if let Some((program, _)) = self.missing_agent(&preset) {
             return Err(format!("{program} is not installed. Install it from Run agent first."));
@@ -1029,12 +1141,12 @@ impl App {
             let exe = cli.exe.to_str().ok_or("Unsupported CLI path.")?;
             preset.command = if cfg!(windows) { format!("& '{}'", exe.replace('\'', "''")) } else { integrate::shell_quote(exe) };
             if cli.no_update { preset.command.push_str(" --no-auto-update"); }
-            if self.settings.worker_full_access && cli.yolo {
+            if cli.yolo {
                 preset.command.push_str(" --yolo");
                 if cli.trust { preset.command.push_str(" --trust"); }
             }
         } else {
-            preset.command = integrate::worker_options(agent, &preset.command, self.settings.worker_full_access);
+            preset.command = worker_options(agent, &preset.command, &cwd);
         }
         let mut environment = std::mem::take(&mut preset.env);
         let mut unset = Vec::new();
@@ -1050,7 +1162,7 @@ impl App {
         }
         let launch = |base: String| {
             let command = self.launch_command_for_profile_ex(&preset, &base, None, false);
-            quiet_worker(agent, integrate::with_env_and_unset(&command, &BTreeMap::new(), &unset))
+            quiet_worker(self, agent, integrate::with_env_and_unset(&command, &BTreeMap::new(), &unset))
         };
         let interactive = launch(worker_program(&link, &preset.command));
         // The automation builder treats Custom as a raw shell command. External agents
@@ -1072,6 +1184,9 @@ impl App {
             } else { base.clone() };
             launches.push((id, task, empty, command));
         }
+        // Consume discovery once per accepted batch. A rejected request
+        // starts nothing and can still be corrected using the same catalog.
+        self.team.inboxes.entry(parent).or_default().inspected.remove(&provider_id);
         for (id, task, empty, command) in launches {
             let mut spawn = self.spawn_ctx(ctx, Some(id));
             // Keep prompts and account values out of the shell's command line and history.
@@ -1151,6 +1266,24 @@ mod tests {
     }
 
     #[test]
+    fn compatibility_discovery_is_read_only_once_and_bound_to_the_parent_generation() {
+        let mut inbox = Inbox::default();
+        let mut b = batch();
+        b.profile = Some("work".into());
+        inbox.discovery_required(true, 1, "claude", &b);
+        assert!(inbox.take_discovery(1).is_none());
+        inbox.discovery_required(false, 1, "claude", &b);
+        assert!(inbox.take_discovery(2).is_none());
+        inbox.discovery_required(false, 2, "claude", &b);
+        let lookup = inbox.take_discovery(2).unwrap();
+        assert_eq!(lookup, json!({"provider":"claude","query":b.model,"profile":"work","effort":b.effort}));
+        assert!(inbox.take_discovery(2).is_none() && inbox.inspected.is_empty());
+        inbox.discovery_required(false, 2, "claude", &b);
+        inbox.inspect_provider("claude", 2);
+        assert!(inbox.take_discovery(2).is_none());
+    }
+
+    #[test]
     fn failed_worker_wakes_only_its_parent_and_idle_cannot_clear_the_error() {
         let mut team = Team::default();
         let mut link = batch().validate(1, 0).unwrap();
@@ -1201,7 +1334,7 @@ mod tests {
         team.switching(3, "claude2", AgentKind::Claude);
         team.started(3);
         team.turn_ended(3, None);
-        assert_eq!(team.state(3), Some("done"));
+        assert_eq!(team.state(3), Some("unreported"));
         let inbox = &team.inboxes[&1];
         assert_eq!(inbox.since(1).next().unwrap()["switched_to"], "claude2");
         assert_eq!(inbox.since(1).count(), 3);

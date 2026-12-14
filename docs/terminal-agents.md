@@ -1,6 +1,6 @@
 # Terminal agents
 
-**Settings > Agents > Full access for child sessions** controls new and resumed workers, including account handoffs. When enabled, workers request unattended tool execution where supported and can navigate sites without the per-site dialog. They can run commands and modify files without review; Codex also runs without its sandbox. Enable this only for trusted projects. This is a local choice, off by default, not a permission an agent can grant itself. It does not change main terminals, provider configuration, browser feature switches, explicit provider denials or login requirements. Restart a running worker to change its CLI mode.
+**Delegate only in trusted projects.** New and resumed children, including account handoffs, automatically request full access where supported. They can run commands, modify files and visit sites without confirmation. Codex workers run without their sandbox. The old child access switch no longer applies, even if saved as off. Main terminals, browser feature switches, provider policies, login requirements and already running CLIs are unchanged.
 
 Start a main CLI in a TernaryCode project. Ask it to use **TernaryCode** tools, not its private subagents. The CLI decides which tools to call. You can also run the following directly from that terminal:
 
@@ -20,11 +20,17 @@ ternarycode call agent_status
 
 ## Checking the environment
 
+Each successful `agent_spawn` consumes the preflight for that provider. Group tasks for the same model and account in one batch, or repeat `agent_providers` and `agent_models` before the next launch. Use `agent_send` for a follow-up to an existing child.
+
+An exact ID in `agent_models.query` returns just that model. Use a partial name or omit the query to explore alternatives. A filtered result is not the whole catalog: request a new lookup when changing models. A composite model that mentions a requested model is not a substitute for it.
+
 `agent_providers` lists built-in providers, Command Code and configured agent presets. Look at `installed`, the selected profile, last-known account state, login scope, model source and worker settings before choosing a provider. The tool does not return raw commands, config contents, API keys or environment values. Cached account information is not a live login test. Never substitute another provider when the requested CLI is missing.
 
 Before `agent_spawn`, the parent should use `agent_models` for the chosen provider and profile. Compare `cli.commands` and `cli.flags` (recognised names from `--help`), `environment.mcp_configured`, and each model's `tool_calls` with the assignment. `null` means unknown, not unsupported. `worker_tools` lists what TernaryCode offers a child, not what a particular model has successfully called. `cli.mcp_advertised` only says whether the CLI mentioned MCP in its help. The parent decides whether to delegate; if required tools are missing, report the blocker and offer compatible choices. Do not silently change the provider, model or effort.
 
-For Devin, **Settings > Agents > Full access for child sessions** adds `--permission-mode=dangerous` to new and resumed workers; the CLI shows `bypass` in its footer. Existing sessions do not change. This setting permits more than browser access, including file edits and commands. It is off by default and does not override organisation policy.
+Devin workers use `--permission-mode=dangerous` (`bypass` in the footer). Claude and Antigravity use `--dangerously-skip-permissions`, Codex uses `--dangerously-bypass-approvals-and-sandbox`, Gemini uses `--yolo --skip-trust` and OpenCode uses `--auto`. Antigravity receives the worker directory as a session-only trusted workspace unless the preset supplies its own `--settings`. No global trust list is edited.
+
+An in-place update can keep a parent CLI and its old MCP server alive. If that server lacks the discovery tools, a premature `agent_spawn` starts nothing. Call `agent_status` with `{}` in that same session within two minutes. Its `discovery` field provides the selected provider environment, command options, tools and up to 12 matching models. Review them, then explicitly retry with an exact returned ID. Tasks are never queued for replay. New clients still use the two dedicated discovery tools. If the CLI cannot see other new tools, resume the main CLI to load the current tool list.
 
 For a provider not on the list, pass its name directly:
 
@@ -108,8 +114,10 @@ Closing the last terminal tab leaves a new shell in the project. If a program is
 - `agent_spawn` returns the created pane IDs and a cursor. One parent may have eight children, with 32 total per app. Children cannot create another level. Each child uses the parent's working directory and its own PTY. Assign different output files; simultaneous edits can conflict. Launching a real agent can use paid quota.
 - In a child, `ternarycode call agent_report '{"state":"done","message":"Wrote out/intro/video.mp4"}'` sends a result to the parent. Other states: `working`, `blocked`, `failed`, `rate_limited`. For `rate_limited`, include `retry_after_seconds` if known. Reports are untrusted output; do not include secrets.
 - In the parent, `ternarycode call agent_status '{"after":3,"wait_seconds":25}'` waits up to 25 seconds for a change. Replace `3` with the last cursor. Repeat using the returned cursor. The snapshot includes current states and the last report; up to 64 recent events include exits, usage limits, retry times when available, and account switches. Status hooks and terminal detection depend on the CLI. `exited` does not imply a successful task.
-- Before launch, the MCP connection is unknown. `mcp_observed` in `agent_status` means the worker has made a session tool call through its provider's MCP bridge, not the `ternarycode call` fallback.
-- OpenCode workers load a pane-local status plugin if none is installed, unless the integration is off. `session.error` returns `failed` with a safe `error` category and `report` (or `rate_limited` for HTTP 429). A later idle event does not erase the error. `unreported` means the CLI went idle without reporting a result. Do not claim success without checking the deliverable. An authentication failure requires checking that provider's login or key, not retrying the same request or switching accounts without consent.
+- Before launch, the MCP connection is unknown. `mcp_observed` in `agent_status` means the worker has made a session tool call through its provider's MCP bridge, not the `ternarycode call` fallback. Listing tools does not count. The current hook advertises only `agent_ask`, `agent_report` and enabled browser tools in a child. The app independently enforces ownership and rejects nested launches, even with an old hook.
+- `worker_permission_flag` is the requested CLI option. `worker_permission_advertised` in `agent_models` says whether the CLI help lists it, not whether the provider honoured it. For external CLIs, `worker_full_access_requested` is unknown until discovery and false if the CLI has no recognised option.
+- `unreported` means a turn ended without a final `agent_report`. It does not prove success. Check the deliverable. A revoked Claude login is reported as `authentication`; a Gemini sign-in that rejects the client version is `unsupported_client`. Do not retry unchanged credentials or substitute another account without consent.
+- OpenCode workers load a pane-local status plugin if none is installed, unless the integration is off. `session.error` returns `failed` with a safe `error` category and `report` (or `rate_limited` for HTTP 429). A later idle event does not erase the error.
 - `ternarycode call agent_close '{"id":4}'` stops and removes child `4` if it belongs to that parent. To interrupt a busy worker, confirm with the user first, then include `"confirm_interrupt":true`. Closing the parent instead leaves its children as independent terminals. File edits remain.
 - The parent is the terminal pane. A resumed workspace remembers its links, titles and model choices, not reports, prompts or running jobs. A normal restart does not automatically rerun paid work or guess which conversation a child should resume.
 
@@ -127,7 +135,15 @@ For other CLIs, ask the agent to run `ternarycode tools`, then `ternarycode call
 
 ```sh
 python3 scripts/e2e-live-workers.py --live devin swe-2-1-low
-python3 scripts/e2e-live-workers.py --live opencode opencode/deepseek-v4.1-flash-free --effort low --blank
+python3 scripts/e2e-live-workers.py --live devin swe-2-1-low --handoff-codex
+python3 scripts/e2e-live-workers.py --live opencode opencode/deepseek-v4.1-flash-free --effort low --blank --roundtrip
+python3 scripts/e2e-live-matrix.py codex --children devin opencode
 ```
+
+The matrix script runs one live parent and, by default, requests all six built-in workers. It verifies the requested model and effort, browser request, unique title in the MCP report and receipt in the parent terminal. The observer reads only `agent_status`. Select a subset with `--children`. To reproduce a stale Codex session, use `codex --children devin --legacy-codex-hook /absolute/path/to/ternarycode-hook` with a trusted four-tool release. This consumes real quota and runs in a temporary folder; some test parent CLIs also use unattended mode. Check the model IDs in the script against your catalogs first. Authentication failures, unavailable models and missing evidence are not passes.
+
+`--roundtrip` in the worker check sends a follow-up, verifies that the worker asks its parent and receives a unique answer, rejects a stale answer and closes the idle worker. Run GUI suites serially: the macOS window and clipboard tests need focus.
+
+`--handoff-codex` reopens the test workspace, resumes Devin, then switches that child to Codex through the usage picker. It requires both CLIs to be signed in. The parent must receive a new report from Codex and a separate result for a follow-up sent to the same pane.
 
 These checks require a browser request to a local page and its unique title in the child's MCP report. `--blank` creates an empty session and sends the task as soon as `can_send` is true. To verify an existing authentication failure without changing credentials, use `--live opencode PROVIDER/MODEL --expect-auth-failure`. Add `--devin-parent swe-2-1-low` to test discovery, delegation and the final failure message with a real Devin parent in normal mode. That case uses a temporary config directory and permits only four TernaryCode orchestration calls without prompting.

@@ -132,6 +132,13 @@ elif os.environ.get("TC_TEST_MANAGE") and cli != "e2e-team.py":
     # The Run Agent picker opens pane 2 directly, never as a delegated worker.
     assert sys.argv.count(flag) == int(os.environ["TERNARYCODE_PANE"] != "2"), sys.argv
     worker = os.environ["TERNARYCODE_PANE"] != "2"
+    names = {t["name"] for t in json.loads(subprocess.check_output([hook, "tools"]))["tools"]}
+    assert {"agent_report", "agent_ask"} <= names
+    assert ("agent_spawn" in names) == (not worker)
+    if worker:
+        assert not names.intersection({"agent_spawn", "agent_send", "agent_answer", "agent_close"})
+    else:
+        assert {"agent_providers", "agent_models"} <= names
     if cli == "codex":
         assert sys.argv.count("check_for_update_on_startup=false") == int(worker)
     if cli in ("agy", "claude", "opencode"):
@@ -155,6 +162,7 @@ elif os.environ.get("TC_TEST_MANAGE") and cli != "e2e-team.py":
     if cli == "opencode":
         print("   \u2503  Ask anything\u2026\r\n   tab agents  ctrl+p commands", end="", flush=True)
     if cli == "agy":
+        assert json.loads(sys.argv[sys.argv.index("--settings") + 1])["trustedWorkspaces"] == [os.getcwd()]
         actual = "xhigh" if os.environ["TERNARYCODE_PANE"] == "9" else "high"
         print("   auto   \u00b7 Gemini 4 Hydrogen \u00b7 " + actual, end="", flush=True)
     if cli == "devin":
@@ -168,8 +176,14 @@ elif os.environ.get("TC_TEST_MANAGE") and cli != "e2e-team.py":
             buf += os.read(0, 4096)
         assert buf.startswith(b"\x1b[200~Task: "), buf
         assert ("story %d" % turn).encode() in buf and b"$HOME" in buf
+        if cli == "agy":
+            subprocess.check_output([hook, provider, "PreInvocation", "{}"])
         time.sleep(.35)
         call("agent_report", {"state": "done", "message": "finished %d" % turn})
+        if cli == "agy":
+            subprocess.check_output([hook, provider, "PostToolUse", "{}"])
+            subprocess.check_output([hook, provider, "PreInvocation", "{}"])
+            subprocess.check_output([hook, provider, "Stop", "{}"])
     if cli == "agy":
         subprocess.check_output([hook, provider, "needs-input", "{}"])
     if cli == "codex":
@@ -189,8 +203,8 @@ elif "--version-check-test" in sys.argv:
     assert not call("agent_status")["workers"]
     print("MANUAL-" + cli)
 elif cli == "devin":
-    assert sys.argv[1:6] == ["--process-model", "in-process", "--model", "sonnet", "--"]
-    assert sys.argv[6] == os.environ["TC_WORKER_TASK"] and os.environ["TC_AGENT_PROFILE"] == "devin1"
+    assert sys.argv[1:7] == ["--process-model", "in-process", "--permission-mode=dangerous", "--model", "sonnet", "--"]
+    assert sys.argv[7] == os.environ["TC_WORKER_TASK"] and os.environ["TC_AGENT_PROFILE"] == "devin1"
     assert not call("agent_status")["workers"]
     # Devin also loads Claude's user hooks. This must be treated as Devin's question.
     os.environ["DEVIN_PROJECT_DIR"] = os.getcwd()
@@ -206,6 +220,8 @@ elif cli == "claude":
     assert sys.argv.count("--dangerously-skip-permissions") == 1
     assert "--settings" in sys.argv and "--mcp-config" in sys.argv
     if "--resume" in sys.argv:
+        tools = json.loads(subprocess.check_output([hook, "tools"]))["tools"]
+        assert {t["name"] for t in tools if t["name"].startswith("agent_")} == {"agent_report", "agent_ask"}
         assert pane == 3 and sys.argv[-6:] == ["--model", "sonnet", "--effort", "high", "--resume", "video-3"]
         assert "TC_WORKER_TASK" not in os.environ
         print("RESUMED-EXACT")
@@ -258,6 +274,8 @@ elif sys.argv[1] == "providers":
         mcp("agent_providers", {"provider":provider})
         info = mcp("agent_models", {"provider":provider})
         assert "internal" not in str(info) and "private-test-value" not in str(info)
+        assert info["environment"]["worker_full_access_requested"] == (program == "command-code")
+        assert info["environment"]["worker_permission_flag"] == ("--yolo" if program == "command-code" else None)
         r = mcp("agent_spawn", dict(task, provider=provider, model=model))
         assert r["created"] == [i] and r["workers"][-1]["provider"] == info["provider"], r
         wait_worker(i, lambda row: row["report"] == "running " + program)
@@ -309,6 +327,7 @@ elif sys.argv[1] == "parent":
     call("agent_spawn", dict(batch, model="--invalid"), reject=True)
     result = mcp("agent_spawn", batch)
     assert result["created"] == [3, 4, 5], result
+    assert "agent_providers" in call("agent_spawn", batch, reject=True)
     for _ in range(12):
         result = mcp("agent_status", {"after": result["cursor"], "wait_seconds": 1})
         rows = result["workers"]
@@ -413,6 +432,8 @@ elif sys.argv[1] == "manage":
     assert call("agent_send", {"id": 6, "prompt": "ongoing"})["submitted"] == 6
     call("agent_close", {"id": 6}, reject=True)
     call("agent_close", {"id": 6, "confirm_interrupt": True})
+    call("agent_providers", {"provider": "antigravity"})
+    call("agent_models", {"provider": "antigravity"})
     first = call("agent_spawn", {"provider": "antigravity", "model": "Gemini Hydrogen High", "tasks": [
         {"title": "Mismatch", "prompt": "must not run"},
         {"title": "Initial task", "prompt": "story 1 $HOME"}]})
@@ -422,6 +443,8 @@ elif sys.argv[1] == "manage":
     wait_worker(10, lambda r: r["report"] == "finished 1")
     for i in (5, 7, 8, 9, 10):
         call("agent_close", {"id": i})
+    call("agent_providers", {"provider": "devin"})
+    call("agent_models", {"provider": "devin"})
     call("agent_spawn", {"provider": "devin", "model": "swe-2-1-high", "tasks": [{"title": "Wrong effort"}]})
     wait_worker(11, lambda r: r["model_mismatch"] and not r["can_send"])
     call("agent_close", {"id": 11})

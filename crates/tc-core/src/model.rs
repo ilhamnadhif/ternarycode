@@ -738,9 +738,6 @@ pub struct Settings {
     /// Agents (by slug) Run Agent starts without their permission prompts (Claude Code's
     /// `--dangerously-skip-permissions`, …), as last chosen there.
     pub skip_permissions: Vec<String>,
-    /// Local consent for unattended child CLIs. Never supplied by the parent via MCP.
-    #[serde(default)]
-    pub worker_full_access: bool,
     /// Shell integration (OSC 133) injected into zsh, bash and fish.
     pub shell_integration: bool,
     /// Look for a new version on GitHub at launch and every few hours.
@@ -1051,7 +1048,6 @@ impl Default for Settings {
             presets: Vec::new(),
             integrations: BTreeMap::new(),
             skip_permissions: Vec::new(),
-            worker_full_access: false,
             shell_integration: true,
             check_updates: true,
             group_active: false,

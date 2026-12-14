@@ -72,7 +72,7 @@ if [ -z "$ONLY" ] || [[ "team team-restart team-manual team-devin team-manage te
     cp "$ROOT/scripts/e2e-team.py" "$TEAM/bin/claude"
     chmod +x "$TEAM/bin/claude"
     for cli in codex devin grok agy gemini opencode; do ln -s claude "$TEAM/bin/$cli"; done
-    printf '{"worker_full_access":true,"presets":[{"id":"claude","name":"Claude","agent":"claude","command":"%s/bin/claude"}],"failover":{"mode":"manual"}}\n' "$TEAM" > "$WORK/data-team/settings.json"
+    printf '{"presets":[{"id":"claude","name":"Claude","agent":"claude","command":"%s/bin/claude"}],"failover":{"mode":"manual"}}\n' "$TEAM" > "$WORK/data-team/settings.json"
     TERNARYCODE_AGENT_HOME="$TEAM" run team 70 "sleep 1000;; action add-project $P1;; sleep 1500;; keys python3 $ROOT/scripts/e2e-team.py parent\\r;; wait-tabs 0:2 1:3 2:4 3:5;; wait-screen TEAM-OK;; expect-shown session-pane:3;; expect-shown session-pane:4;; expect-shown session-pane:5;; shot e2e-team;; click session-pane:4;; wait-screen Limit-worker;; wait-shown rate-limit-banner:4;; click session-pane:2;; wait-screen TEAM-OK;; keys python3 $ROOT/scripts/e2e-team.py close\\r;; wait-screen CLOSE-OK;; wait-tabs 0:2 1:3 2:5;; expect-hidden session-pane:4;; quit"
     if [ -f "$WORK/data-team/workspace.json" ]; then
         cp "$WORK/data-team/"{settings,workspace}.json "$WORK/data-team-restart/"
@@ -85,7 +85,7 @@ if [ -z "$ONLY" ] || [[ "team team-restart team-manual team-devin team-manage te
     TERNARYCODE_AGENT_HOME="$TEAM" run team-devin 40 "sleep 1000;; action add-project $P1;; sleep 1500;; keys python3 $ROOT/scripts/e2e-team.py devin-parent\\r;; wait-screen DEVIN-OK;; wait-tabs 0:2 1:3;; click session-pane:3;; wait-screen Devin-worker;; wait-status needs-input;; expect-shown agent-profiles;; shot e2e-team-devin;; click agent-profiles;; wait-shown settings-body;; quit"
     mkdir -p "$WORK/data-team-manage" "$WORK/data-team-picker"
     cat > "$WORK/data-team-manage/settings.json" <<JSON
-{"worker_full_access":true,"presets":[
+{"worker_full_access":false,"presets":[
  {"id":"devin","name":"Devin","agent":"devin","command":"$TEAM/bin/devin"},
  {"id":"claude","name":"Claude","agent":"claude","command":"$TEAM/bin/claude"},
  {"id":"codex","name":"Codex","agent":"codex","command":"$TEAM/bin/codex -m old -c model_reasoning_effort=low"},
@@ -95,7 +95,7 @@ if [ -z "$ONLY" ] || [[ "team team-restart team-manual team-devin team-manage te
 JSON
     cp "$WORK/data-team-manage/settings.json" "$WORK/data-team-picker/settings.json"
     mkdir -p "$WORK/data-team-providers" "$TEAM/lib/node_modules/demo-agent"
-    printf '{"worker_full_access":true,"presets":[{"id":"studio","name":"Studio CLI","agent":"custom","command":"%s/bin/studio-cli","env":{"TEST_PRESET":"private-test-value"}}]}\n' "$TEAM" > "$WORK/data-team-providers/settings.json"
+    printf '{"presets":[{"id":"studio","name":"Studio CLI","agent":"custom","command":"%s/bin/studio-cli","env":{"TEST_PRESET":"private-test-value"}}]}\n' "$TEAM" > "$WORK/data-team-providers/settings.json"
     cp "$TEAM/bin/claude" "$TEAM/bin/studio-cli"
     cp "$TEAM/bin/claude" "$TEAM/lib/node_modules/demo-agent/demo-agent"
     ln -s ../lib/node_modules/demo-agent/demo-agent "$TEAM/bin/demo-agent"
@@ -850,7 +850,7 @@ mkdir -p "$WORK/data-ade-profiles-monitor" "$TERNARYCODE_AGENT_HOME/.codex"
 printf '{"access_token":"fixture"}\n' > "$TERNARYCODE_AGENT_HOME/.codex/auth.json"
 printf '{"presets":[{"id":"claude","name":"Claude Code","agent":"claude","command":"%s"},{"id":"codex","name":"Codex","agent":"codex","command":"%s"},{"id":"antigravity","name":"Antigravity CLI","agent":"antigravity","command":"%s"}]}\n' \
     "$WORK/bin/stand-in-agent" "$WORK/bin/stand-in-agent" "$WORK/bin/stand-in-agent" > "$WORK/data-ade-profiles-monitor/settings.json"
-run ade-profiles-monitor 60 "sleep 1000;; action add-project $P1;; sleep 1200;; set-failover manual;; trigger-limit claude1;; sleep 500;; expect-shown rate-limit-banner:2;; shot e2e-ade-failover;; set-failover auto;; trigger-limit claude1;; sleep 500;; wait-toast auto-resumed|otomatis dilanjutkan;; wait-shown usage-focus:chatgpt1;; hook 2 claude SessionEnd;; sleep 200;; expect-shown usage-focus:chatgpt1;; action profiles;; sleep 600;; expect-dialog open;; expect-shown settings-body;; shot e2e-ade-profiles;; scroll settings-body@0.5,0.5 -260;; sleep 300;; click profiles-add;; sleep 400;; expect-shown profile-editor-modal;; shot e2e-ade-account-popup;; key esc;; sleep 400;; expect-hidden profile-editor-modal;; expect-dialog open;; key esc;; sleep 500;; expect-dialog closed;; action monitor;; sleep 600;; expect-dialog open;; key esc;; sleep 500;; expect-dialog closed;; wait-shown usage-meter;; click usage-meter;; sleep 400;; expect-shown monitor-popover;; expect-shown usage-selected:chatgpt1;; shot e2e-ade-popover;; click usage-meter;; sleep 300;; expect-hidden monitor-popover;; quit"
+run ade-profiles-monitor 60 "sleep 1000;; action add-project $P1;; sleep 1200;; set-failover manual;; trigger-limit claude1;; sleep 500;; expect-shown rate-limit-banner:2;; shot e2e-ade-failover;; set-failover auto;; trigger-limit claude1;; sleep 500;; wait-toast Switching to chatgpt1;; wait-shown usage-focus:chatgpt1;; hook 2 claude SessionEnd;; sleep 200;; expect-shown usage-focus:chatgpt1;; action profiles;; sleep 600;; expect-dialog open;; expect-shown settings-body;; shot e2e-ade-profiles;; scroll settings-body@0.5,0.5 -260;; sleep 300;; click profiles-add;; sleep 400;; expect-shown profile-editor-modal;; shot e2e-ade-account-popup;; key esc;; sleep 400;; expect-hidden profile-editor-modal;; expect-dialog open;; key esc;; sleep 500;; expect-dialog closed;; action monitor;; sleep 600;; expect-dialog open;; key esc;; sleep 500;; expect-dialog closed;; wait-shown usage-meter;; click usage-meter;; sleep 400;; expect-shown monitor-popover;; expect-shown usage-selected:chatgpt1;; shot e2e-ade-popover;; click usage-meter;; sleep 300;; expect-hidden monitor-popover;; quit"
 
 # 4. Phone Pairing view, QR code rendering, and real Mobile Companion HTTP/SSE/Input API handshake.
 PAIRPORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')

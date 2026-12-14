@@ -82,6 +82,8 @@ TernaryCode updates itself (the `.deb`, `.rpm`, and portable `.zip` through a ne
 
 ### Parallel terminal sessions
 
+**Delegate only in trusted projects.** Child sessions automatically request full access, including commands, file changes and browser navigation without confirmation. Codex workers run without their sandbox. This does not change the main session's permissions.
+
 Check `agent_providers` for installed CLIs, profile scope and worker settings. Before launching, use `agent_models` to compare CLI commands, MCP configuration, model tool support and reasoning levels with the task. Unknown support is not a successful tool test. OpenCode reports provider failures to the parent instead of treating idle as success. Workers can ask for clarification with `agent_ask`; the parent sees questions in `agent_status` and replies with `agent_answer` without switching tabs.
 
 Ask your main agent: **“Use TernaryCode `agent_spawn` to make three videos in three Claude Code sessions, Sonnet with high effort. Give each its own output folder. Watch for limits and report the results.”** Each child is a real terminal under its parent in the sidebar. Click to open it, or right-click to go back to its parent or close it. They share the working directory, not separate worktrees.

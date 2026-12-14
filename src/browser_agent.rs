@@ -776,12 +776,9 @@ impl App {
         out
     }
 
-    /// Sites `agent_pane` in `project` may open without asking: unattended automations with
-    /// Auto-approve tools enabled can open any site without stalling on an interactive prompt.
+    /// Workers and unattended automations with Auto-approve tools may navigate without a dialog.
     fn agent_sites_for(&self, project: tc_core::ProjectId, agent_pane: PaneId) -> Vec<String> {
-        if self.automation_mcp_auto_approve(agent_pane)
-            || (self.settings.worker_full_access && self.team.link(agent_pane).is_some())
-        {
+        if self.automation_mcp_auto_approve(agent_pane) || self.team.link(agent_pane).is_some() {
             return vec!["*".into()];
         }
         self.agent_sites(project)

@@ -169,7 +169,40 @@ pub struct External {
 
 impl Catalog {
     pub fn list(&self, query: &str, profile: Option<&str>) -> Value {
+        if let Some(model) = self.models.iter().find(|m| m.id == query.trim()) {
+            return self.listing(&[model], profile);
+        }
         let models: Vec<_> = self.models.iter().filter(|m| m.matches(query)).collect();
+        self.listing(&models, profile)
+    }
+
+    /// A legacy status lookup comes from a proposed launch, not a free-text
+    /// search. Don't mix a standalone model with composites containing its ID.
+    pub fn legacy_list(&self, query: &str, effort: Option<&str>, profile: Option<&str>) -> Value {
+        const LIMIT: usize = 12;
+        let mut models: Vec<_> = if let Ok((id, _)) = self.resolve(query, effort) {
+            self.models.iter().filter(|m| m.id == id).collect()
+        } else {
+            // The old client may omit a vendor prefix ("sonnet-5.5-low").
+            let mut suffix = format!("-{}", key(query));
+            if matches!(self.provider, AgentKind::Devin | AgentKind::Antigravity)
+                && let Some(level) = effort && !valid_level(suffix.rsplit('-').next().unwrap_or_default())
+            {
+                suffix.push('-');
+                suffix.push_str(level);
+            }
+            self.models.iter().filter(|m| !query.is_empty() && key(&m.id).ends_with(&suffix)).take(LIMIT + 1).collect()
+        };
+        if models.is_empty() {
+            models.extend(self.models.iter().filter(|m| m.matches(query)).take(LIMIT + 1));
+        }
+        let mut data = self.listing(&models[..models.len().min(LIMIT)], profile);
+        data["query"] = json!(query);
+        data["truncated"] = json!(models.len() > LIMIT);
+        data
+    }
+
+    fn listing(&self, models: &[&Model], profile: Option<&str>) -> Value {
         let rule = match self.provider {
             AgentKind::Devin | AgentKind::Antigravity => "Choose the exact ID including the requested effort. Do not substitute a different tier or speed.",
             AgentKind::Claude | AgentKind::Codex | AgentKind::OpenCode => "Choose a model and optionally one of its listed efforts. Never drop a requested effort or change provider on failure.",
@@ -394,6 +427,31 @@ mod tests {
         assert!(c.resolve("swe-2.1", Some("max")).is_err());
         assert!(c.resolve("swe-2.1 high;echo", None).is_err());
         assert_eq!(c.list("swe 2.1 high", None)["models"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn legacy_discovery_keeps_standalone_tiers_separate_from_composites() {
+        let raw = json!({"families":[{"variants":[
+            {"model_uid":"fusion-claude-sonnet-5-5-low-sidekick-swe-2-1-medium"},
+            {"model_uid":"claude-sonnet-5-low"},
+            {"model_uid":"claude-sonnet-5-5-low"},
+            {"model_uid":"swe-2-1-low"}
+        ]}]});
+        let c = Catalog::parse(AgentKind::Devin, &raw.to_string()).unwrap();
+        assert_eq!(c.list("claude-sonnet-5-5-low", None)["models"].as_array().unwrap().len(), 1);
+        assert_eq!(c.list("sonnet", None)["models"].as_array().unwrap().len(), 3);
+        for (query, effort, expected) in [
+            ("sonnet-5.5-low", Some("low"), "claude-sonnet-5-5-low"),
+            ("Sonnet 5.5", Some("low"), "claude-sonnet-5-5-low"),
+            ("SWE 2.1 Low", None, "swe-2-1-low"),
+            ("fusion-claude-sonnet-5-5-low-sidekick-swe-2-1-medium", None, &c.models[0].id[..]),
+        ] {
+            let data = c.legacy_list(query, effort, None);
+            let rows = data["models"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["id"], expected);
+        }
+        assert_eq!(c.legacy_list("unavailable", None, None)["models"], json!([]));
     }
 
     #[test]

@@ -915,12 +915,30 @@ impl Pane {
 
     /// Keys typed or text pasted by the user.
     pub fn input(&mut self, bytes: Vec<u8>) {
+        self.note_input(&bytes);
+        self.write(bytes);
+    }
+
+    // A focus change or mouse report must reach the TUI, but neither
+    // creates a draft nor clears one that the user was already editing.
+    pub fn widget_input(&mut self, bytes: Vec<u8>, keyboard: std::ops::Range<usize>, now: Instant) {
+        if bytes.is_empty() { return; }
+        if !keyboard.is_empty() {
+            let keys = &bytes[keyboard];
+            if keys.contains(&b'\r') {
+                self.entered(now);
+            }
+            self.note_input(keys);
+        }
+        self.write(bytes);
+    }
+
+    fn note_input(&mut self, bytes: &[u8]) {
         self.typed = true;
         self.input_seq = self.input_seq.wrapping_add(1);
         self.input_draft = !bytes.ends_with(b"\r") && bytes != b"\x03";
         // User input must echo immediately: never hold back painting behind a resize snapshot.
         self.resize_hold_until_ns.store(0, std::sync::atomic::Ordering::Relaxed);
-        self.write(bytes);
     }
 
     pub fn alive(&self) -> bool {
@@ -1008,11 +1026,18 @@ impl Pane {
             return None;
         }
         let at_prompt = self.shared.prompt.lock().at_prompt;
-        let in_program = matches!(self.tracker.fg, tc_core::status::Foreground::Program { .. });
+        // The PTY reader can see the next prompt before the UI has consumed
+        // the old CLI's CommandFinished. Wait for the shell to take over so
+        // that exit cannot be counted against the new command.
+        if matches!(self.tracker.fg, Foreground::Program { .. }) {
+            let next = now + Duration::from_millis(200);
+            self.schedule_fg_check(if at_prompt { now } else { next });
+            return Some(next);
+        }
         let quiet = if self.tracker.shell_marks || self.expects_marks { PROMPT_MARK_WAIT } else { QUIET_BEFORE_TYPING };
         let due = self.last_output + quiet;
-        if !at_prompt && (in_program || now < due) {
-            return Some(if in_program { now + Duration::from_millis(200) } else { due });
+        if !at_prompt && now < due {
+            return Some(due);
         }
         let command = self.pending_command.take()?;
         self.typed_cmd_seq = self.cmd_done_seq;
@@ -2301,6 +2326,21 @@ mod place_tests {
         assert_eq!(pane.shared.term.lock().columns(), 75);
         assert_eq!(pane.shared.term.lock().screen_lines(), 28);
         assert_eq!(pane.pty_grid, Some(GridSize { cols: 75, rows: 28 }));
+    }
+
+    #[test]
+    fn focus_and_mouse_reports_do_not_change_the_worker_draft() {
+        let mut pane = test_pane(80, 24);
+        let now = Instant::now();
+        pane.widget_input(b"\x1b[O".to_vec(), 0..0, now);
+        assert!(!pane.input_draft);
+        pane.widget_input(b"\x1b[Ix".to_vec(), 3..4, now);
+        pane.widget_input(b"\x1b[<35;11;2M".to_vec(), 0..0, now);
+        assert!(pane.input_draft);
+        assert_eq!(pane.input_seq, 1);
+        pane.widget_input(b"\r\x1b[<35;12;2M".to_vec(), 0..1, now);
+        assert!(!pane.input_draft);
+        assert_eq!(pane.last_prompt, Some(now));
     }
 
     #[test]

@@ -981,13 +981,8 @@ impl App {
             if let Some((size, w, h)) = resp.resized {
                 pane.resize_pty(size, w, h);
             }
-            let typed = !resp.input.is_empty();
-            if typed {
-                if resp.input.contains(&b'\r') {
-                    pane.entered(now);
-                }
-                pane.input(resp.input);
-            }
+            let typed = !resp.keyboard.is_empty();
+            pane.widget_input(resp.input, resp.keyboard, now);
             if let Some(bytes) = resp.paste_without_text {
                 pane.paste_without_text(bytes);
             }

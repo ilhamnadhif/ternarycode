@@ -2229,9 +2229,11 @@ impl App {
                     {
                         continue;
                     }
+                    // Antigravity repeats PreInvocation after each tool result,
+                    // including agent_report. That is still the same user turn.
                     let turn_start = hook_signal == Some(tc_core::status::HookSignal::Working)
-                        && (matches!(msg.event.as_str(), "PreInvocation" | "UserPromptSubmit" | "BeforeAgent")
-                            || opencode && msg.kind.as_deref() == Some("busy")
+                        && (matches!(msg.event.as_str(), "UserPromptSubmit" | "BeforeAgent")
+                            || (msg.event == "PreInvocation" || opencode && msg.kind.as_deref() == Some("busy"))
                                 && self.panes.get(&msg.pane).is_some_and(|p| p.tracker.status != Status::Running));
                     let session_end = matches!(msg.event.as_str(), "SessionEnd" | "session.end");
                     if (session_end || turn_done) && self.panes.get(&msg.pane).is_some_and(|p| {
@@ -3888,10 +3890,10 @@ impl App {
             })
             .unwrap_or(command);
         let command = if worker.is_some() {
-            integrate::worker_options(agent, &command, self.settings.worker_full_access)
+            crate::orchestration::worker_options(agent, &command, &self.panes[&pane].cwd)
         } else { command };
         let typed = self.launch_command_for_profile_ex(&preset, &command, profile.as_ref(), worker.is_none());
-        let typed = if worker.is_some() { crate::orchestration::quiet_worker(agent, typed) } else { typed };
+        let typed = if worker.is_some() { crate::orchestration::quiet_worker(self, agent, typed) } else { typed };
         let typed = if agent == AgentKind::OpenCode && let Some(link) = worker
             && let (Some(model), Some(level)) = (&link.model, &link.effort)
         {
