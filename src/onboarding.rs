@@ -194,7 +194,7 @@ fn find_agents(agents: Vec<(AgentKind, String)>, path: Option<&std::ffi::OsStrin
 
 /// The first version-looking word `exe --version` prints ("2.1.319").
 fn version_of(exe: &Path) -> Option<String> {
-    let mut child = std::process::Command::new(exe)
+    let mut child = crate::platform::command(exe)
         .arg("--version")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

@@ -240,7 +240,12 @@ fn with_env_and_unset_for(
             .map(|k| format!("Remove-Item Env:{k} -ErrorAction SilentlyContinue"))
             .collect();
         parts.extend(vars.iter().map(|(k, v)| format!("$env:{k}={}", quote(v))));
-        format!("{}; {command}", parts.join("; "))
+        // PowerShell's environment is process-wide, even inside a script block.
+        // Restore the interactive shell's previous account on exit or Ctrl+C.
+        let keys = clears.iter().copied().chain(vars.iter().map(|(k, _)| k.as_str())).collect::<Vec<_>>();
+        let save = keys.iter().enumerate().map(|(i,k)| format!("$tcOld{i}=$env:{k}")).collect::<Vec<_>>().join("; ");
+        let restore = keys.iter().enumerate().map(|(i,k)| format!("$env:{k}=$tcOld{i}")).collect::<Vec<_>>().join("; ");
+        format!("& {{ {save}; try {{ {}; {command} }} finally {{ {restore} }} }}", parts.join("; "))
     } else if !clears.is_empty() {
         let mut parts: Vec<String> = vec!["env".into()];
         for k in &clears {
@@ -1990,7 +1995,22 @@ mod tests {
         env.insert("NOTE".to_string(), "it's here".to_string());
         env.insert("bad name".to_string(), "x".to_string());
         assert_eq!(with_env_for("claude", &env, false), "ANTHROPIC_MODEL='opus' NOTE='it'\\''s here' claude");
-        assert_eq!(with_env_for("claude", &env, true), "$env:ANTHROPIC_MODEL='opus'; $env:NOTE='it''s here'; claude");
+        let cmd = with_env_for("claude", &env, true);
+        assert!(cmd.contains("$env:ANTHROPIC_MODEL='opus'; $env:NOTE='it''s here'; claude"));
+        assert!(cmd.contains("finally { $env:ANTHROPIC_MODEL=$tcOld0; $env:NOTE=$tcOld1 }"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn switching_profile_restores_the_interactive_powershell_environment() {
+        let env = std::collections::BTreeMap::from([("CODEX_HOME".into(), "profile b".into())]);
+        let launch = with_env_and_unset("Write-Output $env:CODEX_HOME; if ($env:TC_TEST_OLD) { throw 'not cleared' }", &env, &["TC_TEST_OLD"]);
+        let script = format!("$ErrorActionPreference='Stop'; {launch}; Write-Output $env:CODEX_HOME; Write-Output $env:TC_TEST_OLD");
+        let out = std::process::Command::new("powershell.exe")
+            .env("CODEX_HOME", "profile a").env("TC_TEST_OLD", "original")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(), ["profile b", "profile a", "original"]);
     }
 
     #[test]

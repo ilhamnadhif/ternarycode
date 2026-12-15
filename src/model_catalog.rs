@@ -41,10 +41,7 @@ pub fn opencode_variant(pane: tc_core::PaneId, model: &str, effort: &str, comman
     let value = json!({"variant":{(model):effort}});
     tc_core::persist::write_private(&file, value.to_string().as_bytes()).map_err(|_| error())?;
     let env = std::collections::BTreeMap::from([("XDG_STATE_HOME".into(), dir.to_str().ok_or_else(error)?.into())]);
-    let scoped = tc_agent::integrate::with_env(command, &env);
-    Ok(if cfg!(windows) {
-        format!("& {{ $oldState=$env:XDG_STATE_HOME; try {{ {scoped} }} finally {{ $env:XDG_STATE_HOME=$oldState }} }}")
-    } else { scoped })
+    Ok(tc_agent::integrate::with_env(command, &env))
 }
 
 fn key(s: &str) -> String {

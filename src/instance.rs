@@ -32,6 +32,9 @@ pub enum Instance {
     },
     /// Another instance is running and took over the arguments.
     Forwarded,
+    /// Never allow two independent writers to the same Windows workspace.
+    #[cfg(windows)]
+    Unavailable,
 }
 
 fn lock_path() -> PathBuf {
@@ -89,7 +92,9 @@ pub fn acquire(args: &[String]) -> Instance {
         .open(lock_path())
     {
         Ok(f) => f,
-        // Without a lock file there is no way to coordinate: just run.
+        #[cfg(windows)]
+        Err(_) => return Instance::Unavailable,
+        #[cfg(unix)]
         Err(_) => {
             return Instance::Primary {
                 lock: None,
@@ -103,8 +108,13 @@ pub fn acquire(args: &[String]) -> Instance {
             inbox: listen(),
         },
         Err(TryLockError::WouldBlock) if forward(args) => Instance::Forwarded,
-        // The other instance doesn't answer (still starting, or hung): better a second window
-        // than a launch that does nothing.
+        // A slow startup, stale port file or blocked loopback must not create an
+        // unlocked second GUI. The owner may have exited during forwarding.
+        #[cfg(windows)]
+        Err(_) if lock.try_lock().is_ok() => Instance::Primary { lock: Some(lock), inbox: listen() },
+        #[cfg(windows)]
+        Err(_) => Instance::Unavailable,
+        #[cfg(unix)]
         Err(_) => Instance::Primary {
             lock: None,
             inbox: None,
@@ -192,9 +202,10 @@ fn forward(args: &[String]) -> bool {
             let mut message = token.into_bytes();
             message.extend_from_slice(&json);
             let mut ack = [0u8; 1];
-            return stream.write_all(&message).is_ok()
-                && stream.shutdown(std::net::Shutdown::Write).is_ok()
-                && stream.read_exact(&mut ack).is_ok();
+            if stream.write_all(&message).is_ok() && stream.shutdown(std::net::Shutdown::Write).is_ok() {
+                // Don't repeat a request which may already have been accepted.
+                return stream.read_exact(&mut ack).is_ok() && ack == *b"1";
+            }
         }
         std::thread::sleep(Duration::from_millis(200));
     }

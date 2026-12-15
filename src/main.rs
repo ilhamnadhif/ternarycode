@@ -45,6 +45,11 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let (lock, inbox) = match ternarycode::instance::acquire(&targets) {
+        #[cfg(windows)]
+        Instance::Unavailable => {
+            report_start_failure(ternarycode::i18n::t("Could not open the workspace. Check whether another TernaryCode window is still starting or the data folder is unavailable."));
+            return Ok(());
+        }
         Instance::Forwarded if !restarted => return Ok(()),
         // After an in-place restart (`exec`), this process owns the handed-over live child PTYs
         // and open master fds: never abandon them if another launch raced the lock during `exec`.
@@ -82,7 +87,7 @@ fn main() -> eframe::Result {
 }
 
 /// A window that can't open is said in a dialog: on Windows and Linux nobody sees the console.
-fn report_start_failure(error: &eframe::Error) {
+fn report_start_failure(error: impl std::fmt::Display) {
     eprintln!("TernaryCode could not open its window: {error}");
     #[cfg(not(target_os = "macos"))]
     {

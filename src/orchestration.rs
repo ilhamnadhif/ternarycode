@@ -159,10 +159,7 @@ pub(crate) fn quiet_worker(app: &App, agent: AgentKind, command: String) -> Stri
         path = defaults;
         ("GEMINI_CLI_SYSTEM_DEFAULTS_PATH", path.as_str())
     } else if let Some(pair) = update_env(agent) { pair } else { return command };
-    let scoped = integrate::with_env(&command, &BTreeMap::from([(key.into(), value.into())]));
-    if cfg!(windows) {
-        format!("& {{ $prior=$env:{key}; try {{ {scoped} }} finally {{ $env:{key}=$prior }} }}")
-    } else { scoped }
+    integrate::with_env(&command, &BTreeMap::from([(key.into(), value.into())]))
 }
 
 struct PendingModels {
