@@ -166,12 +166,7 @@ def parent(options):
         task = (f"Only use TernaryCode MCP. Call browser_navigate on http://127.0.0.1:{server.server_port}/check "
                 "then call agent_report with state done and only the page title as message. "
                 "Do not run other tools, commands or edit files. Then stop.")
-        if options.artifacts:
-            task = (f'Create result.md in this working directory containing exactly {code}. '
-                    'Then call TernaryCode MCP agent_report with state done, message equal to the file content, '
-                    'and artifacts [{"path":"result.md","title":"Worker result","type":"document"}]. '
-                    'Do not modify anything else. Stop after reporting.')
-        assignment = {"title": "Live output check" if options.artifacts else "Live browser check"}
+        assignment = {"title": "Live browser check"}
         if not options.blank:
             assignment["prompt"] = task
         result = call("agent_spawn", **args, tasks=[assignment])
@@ -209,13 +204,8 @@ def parent(options):
                     return
             elif worker["state"] == "done" and worker["report"]:
                 assert worker["report"].strip() == code and worker["mcp_observed"]
-                if options.artifacts:
-                    assert (options.parent / "project/result.md").read_text().strip() == code
-                    assert worker["artifacts"] == [{"path": "result.md", "title": "Worker result", "type": "document"}]
-                    print("Verified generated file and structured artifact in agent_status.")
-                else:
-                    assert received.is_set()
-                    print("Verified browser request and unique result in the parent.")
+                assert received.is_set()
+                print("Verified browser request and unique result in the parent.")
                 if options.roundtrip:
                     roundtrip(child, result["cursor"])
                 return
@@ -243,14 +233,11 @@ def main():
     parser.add_argument("--effort")
     parser.add_argument("--blank", action="store_true", help="Start empty and send immediately when can_send becomes true")
     parser.add_argument("--roundtrip", action="store_true", help="Send a follow-up and answer a worker question")
-    parser.add_argument("--artifacts", action="store_true", help="Verify a real worker report, parent status and opening an output")
     parser.add_argument("--handoff-codex", action="store_true", help="Reopen the workspace, resume Devin and switch it to Codex")
     parser.add_argument("--expect-auth-failure", action="store_true")
     parser.add_argument("--devin-parent", metavar="MODEL", help="Test OpenCode auth failure with a real Devin parent")
     parser.add_argument("--parent", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.artifacts and (not args.live or args.expect_auth_failure or args.handoff_codex or args.roundtrip):
-        parser.error("--artifacts needs a single successful --live run")
     if args.blank and (not args.live or args.devin_parent):
         parser.error("--blank requires --live without --devin-parent")
     if args.roundtrip and (not args.live or args.expect_auth_failure):
@@ -305,11 +292,6 @@ def main():
                       "wait-screen PARENT:failed:authentication", "dump-pane 2", "quit"]
         else:
             steps += [f"pane-input {command} > {shlex.quote(temp)}/result 2>&1\\r", f"wait-file {temp}/finished", "sleep 2500"]
-            if args.artifacts:
-                steps += ["click panel-toggle:Outputs", "wait-shown output:0", "click output:0", "wait-active result.md"]
-                steps += ["wait-hidden output:1"]
-                if "TERNARYCODE_SHOT_DIR" in env:
-                    steps += ["sleep 500", "shot live-output"]
             steps += ["quit"]
         env["TERNARYCODE_DEV_SCRIPT"] = ";; ".join(steps)
         result = subprocess.run([binary], env=env, capture_output=True, timeout=360 if args.devin_parent or args.roundtrip else 195)

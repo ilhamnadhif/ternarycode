@@ -136,10 +136,9 @@ pub struct OpenFile {
     pub syntax: String,
     /// Syntax colours, kept per line so an edit colours only what it changed.
     pub highlight: Highlight,
+    pub(crate) structure: crate::ui::structure::Structure,
     /// A document (PDF, Word, sheet, image…) shown instead of text.
     pub doc: Option<Box<crate::docview::DocView>>,
-    /// A worker explicitly reported this path, and when.
-    pub changed_by: Option<(String, std::time::Instant)>,
     /// Lines on disk that differ from the agent's start (or the last commit), marked beside
     /// the line numbers; and what they were worked out for (asked again when that changes).
     pub marks: Vec<tc_git::LineMark>,
@@ -179,6 +178,7 @@ impl OpenFile {
 pub struct Editor {
     pub visible: bool,
     pub side: Option<PathBuf>,
+    pub side_left: bool,
     pub cursors: Option<MultiEdit>,
     pub files: Vec<OpenFile>,
     pub active: usize,
@@ -362,12 +362,28 @@ pub fn find_all_case(text: &str, query: &str, case: bool) -> Vec<Match> {
 const RECENT: usize = 6;
 
 impl Editor {
+    /// Selecting a tab already visible in the other half of a split transfers focus
+    /// without replacing either document or moving it to the opposite side.
+    pub fn select_file(&mut self, index: usize) {
+        if index != self.active && self.side.as_ref() == Some(&self.files[index].path) {
+            self.side = self.file_mut().filter(|f| f.doc.is_none()).map(|f| {
+                f.preview = false;
+                f.path.clone()
+            });
+            self.side_left = !self.side_left;
+            self.cursors = None;
+            self.find = None;
+        }
+        self.active = index;
+    }
+
     /// Closes file `i` (the caller checks it has no unsaved edits).
     pub fn close(&mut self, i: usize) {
         if i >= self.files.len() {
             return;
         }
         let f = self.files.remove(i);
+        if self.side.as_ref() == Some(&f.path) { self.side = None; }
         self.recent.retain(|p| *p != f.path);
         self.recent.insert(0, f.path);
         self.recent.truncate(RECENT);
@@ -498,8 +514,8 @@ pub fn load(path: &Path) -> Result<OpenFile, OpenError> {
         virtual_lines: None,
         syntax: syntax_for(path),
         highlight: Highlight::default(),
+        structure: Default::default(),
         doc: None,
-        changed_by: None,
         marks: Vec::new(),
         marks_key: None,
         preview: false,
@@ -548,7 +564,7 @@ impl OpenFile {
             virtual_lines: None,
             syntax: String::new(),
             highlight: Highlight::default(),
-            changed_by: None,
+            structure: Default::default(),
             marks: Vec::new(),
             marks_key: None,
             preview: false,
@@ -1674,6 +1690,25 @@ mod incremental_highlight {
         let prompt = super::format_editor_selection_prompt("src/lib.rs", l0, l1, "rs", &code, "Check UTF-8 safety");
         assert!(prompt.starts_with("In `src/lib.rs` (L2-L3):\n```rs\n"));
         assert!(prompt.contains("Check UTF-8 safety"));
+    }
+
+    #[test]
+    fn selecting_a_split_tab_keeps_both_files_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ed = super::Editor::default();
+        for name in ["a.rs", "b.rs"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, name).unwrap();
+            ed.insert_opened(super::load(&path).ok().unwrap(), false);
+        }
+        ed.side = Some(ed.files[0].path.clone());
+        ed.select_file(0);
+        assert_eq!(ed.active, 0);
+        assert_eq!(ed.side.as_ref(), Some(&ed.files[1].path));
+        assert!(ed.side_left);
+        ed.select_file(1);
+        assert_eq!(ed.side.as_ref(), Some(&ed.files[0].path));
+        assert!(!ed.side_left);
     }
 
     #[test]

@@ -147,7 +147,8 @@ elif os.environ.get("TC_TEST_MANAGE") and cli != "e2e-team.py":
         assert os.environ.get(name) == value
     if cli == "gemini":
         assert sys.argv.count("--skip-trust") == 1
-    assert "TC_WORKER_TASK" not in os.environ and "--prompt-interactive" not in sys.argv and "--" not in sys.argv, sys.argv
+    delegate = os.environ.get("TC_TEST_DELEGATE")
+    assert ("TC_WORKER_TASK" in os.environ) == bool(delegate) and "--prompt-interactive" not in sys.argv and "--" not in sys.argv, sys.argv
     expected = {"devin": "swe-2-1-high", "agy": "gemini-4-hydrogen-high", "gemini": "auto", "codex": "gpt-luna",
                 "opencode": "provider/name", "claude": "sonnet"}[cli]
     assert sys.argv.count("--model") == 1 and sys.argv[sys.argv.index("--model") + 1] == expected, sys.argv
@@ -157,6 +158,13 @@ elif os.environ.get("TC_TEST_MANAGE") and cli != "e2e-team.py":
         assert sys.argv[sys.argv.index("--effort") + 1] == "high"
     else:
         assert "--effort" not in sys.argv
+    if delegate:
+        task = os.environ["TC_WORKER_TASK"]
+        assert worker and cli == "codex" and sys.argv[-1] == task
+        assert "src/main.rs" in task and "fn main()" in task and "Do not edit files" in task
+        print("IMPACT-OK", flush=True)
+        time.sleep(90)
+        sys.exit(0)
     tty.setraw(sys.stdin.fileno())
     print("\x1b[?2004hREADY-" + cli + "\r\n", end="", flush=True)
     if cli == "opencode":

@@ -270,11 +270,106 @@ enum RowAction {
     Delete,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) enum AccountView {
+    #[default]
+    Accounts,
+    Switching,
+    Activity,
+}
+
+fn view_id() -> egui::Id { egui::Id::new("settings-account-view") }
+
+pub(super) fn reset_view(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<AccountView>(view_id()));
+}
+
+fn filter_id() -> egui::Id { egui::Id::new("settings-account-provider") }
+
+pub(super) fn account_filter(ctx: &egui::Context) -> Option<AgentKind> {
+    ctx.data(|d| d.get_temp::<Option<AgentKind>>(filter_id())).flatten()
+}
+
+pub(super) fn select_provider(ctx: &egui::Context, agent: Option<AgentKind>) {
+    ctx.data_mut(|d| {
+        d.insert_temp(filter_id(), agent);
+        d.remove::<usize>(egui::Id::new("profiles-drag-idx"));
+        d.remove::<String>(egui::Id::new("profiles-delete-confirm"));
+    });
+}
+
+// Reorder only the visible slots. An interleaved provider retains its global priority.
+fn reorder<T>(items: &mut [T], slots: &[usize], from: usize, to: usize) {
+    if from < to {
+        for i in from..to { items.swap(slots[i], slots[i + 1]); }
+    } else {
+        for i in (to..from).rev() { items.swap(slots[i], slots[i + 1]); }
+    }
+}
+
 impl App {
-    /// Settings → Accounts: the usage summary, what happens at a limit, the accounts in
-    /// failover order (drag to reorder), the account editor, then the sessions running now and
-    /// the recent failover events.
-    pub(super) fn accounts_page(&mut self, ui: &mut Ui, search: &str) {
+    pub(super) fn account_tabs(&self, ui: &mut Ui, rect: Rect) -> bool {
+        let profiles = self.effective_profiles();
+        let mut agents = Vec::new();
+        for pr in &profiles {
+            if !agents.contains(&pr.agent) { agents.push(pr.agent); }
+        }
+        let current = ui.data(|d| d.get_temp::<Option<AgentKind>>(filter_id()));
+        let active = current.filter(|a| a.is_none_or(|kind| agents.contains(&kind))).unwrap_or_else(|| {
+            self.target_pane().and_then(|id| self.panes.get(&id))
+                .and_then(|p| p.tracker.agent.or(p.last_agent)).filter(|a| agents.contains(a))
+                .or_else(|| agents.first().copied())
+        });
+        if current != Some(active) { select_provider(ui.ctx(), active); }
+        if agents.len() <= 1 { return false; }
+        let selected = agents.iter().position(|a| Some(*a) == active).unwrap_or(agents.len());
+        let mut tabs: Vec<_> = agents.iter().map(|&a| super::monitor_ui::provider_tab(a)).collect();
+        tabs.push(kit::Seg::new(t("All"), t("All accounts in global failover order")));
+        #[cfg(debug_assertions)]
+        for (i, r) in kit::segment_rects(rect, tabs.len()).into_iter().enumerate() {
+            crate::devtest::record(format!("accounts-provider:{}", agents.get(i).map_or("all", |a| a.slug())), r);
+        }
+        if let Some(i) = kit::segmented_in(ui, rect, ui.id().with("account-groups"), &tabs, selected) {
+            select_provider(ui.ctx(), agents.get(i).copied());
+        }
+        true
+    }
+
+    fn add_account(&mut self, ui: &mut Ui) {
+        let add = if ui.available_width() < 150.0 {
+            kit::icon_button_ex(ui, icons::PLUS, t("Add account"), false, 28.0)
+        } else {
+            kit::button_ex(ui, kit::Kind::Secondary, Some(icons::PLUS), t("Add account"), true)
+        };
+        #[cfg(debug_assertions)]
+        crate::devtest::record("profiles-add", add.rect);
+        if add.clicked() {
+            let agent = account_filter(ui.ctx()).unwrap_or(AgentKind::Claude);
+            self.profile_draft = Some(ProfileDraft::new_for(agent, &self.effective_profiles()));
+        }
+    }
+
+    /// This row stays outside the scrolling list, even for a provider with many accounts.
+    pub(super) fn account_navigation(&mut self, ui: &mut Ui, row: Rect) -> AccountView {
+        let mut view = ui.data(|d| d.get_temp::<AccountView>(view_id())).unwrap_or_default();
+        let items = [(AccountView::Accounts, t("Accounts")), (AccountView::Switching, t("Switching")),
+            (AccountView::Activity, t("Activity"))];
+        ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
+            let tabs = kit::tab_strip(ui, &mut view, &items);
+            #[cfg(debug_assertions)]
+            for ((id, _), tab) in items.iter().zip(&tabs) {
+                crate::devtest::record(format!("account-view:{id:?}"), tab.rect);
+            }
+            let space = Rect::from_min_max(pos2(tabs[2].rect.right() + 6.0, row.top()), row.right_bottom());
+            ui.scope_builder(egui::UiBuilder::new().max_rect(space).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+                self.add_account(ui);
+            });
+        });
+        ui.data_mut(|d| d.insert_temp(view_id(), view));
+        view
+    }
+
+    pub(super) fn accounts_page(&mut self, ui: &mut Ui, search: &str, view: AccountView) {
         // Countdowns tick while the page is open.
         ui.ctx().request_repaint_after(Duration::from_secs(1));
         // Esc cancels an active drag before closing Settings.
@@ -284,35 +379,35 @@ impl App {
         {
             ui.data_mut(|d| d.remove::<usize>(drag_id));
         }
-        let summary = [(t("Agents running"), ""), (t("Healthy accounts"), ""), (t("Rate-limited"), ""), (t("Tokens · 5h"), ""), (t("Tokens · long window"), "")];
-        if any_hit(search, &summary) {
-            self.usage_summary(ui);
+        let searching = !search.trim().is_empty();
+        if searching || view == AccountView::Accounts {
+            let summary = [(t("Agents running"), ""), (t("Healthy accounts"), ""), (t("Rate-limited"), ""),
+                (t("Tokens · 5h"), ""), (t("Tokens · long window"), "")];
+            if any_hit(search, &summary) {
+                self.usage_summary(ui, account_filter(ui.ctx()).filter(|_| !searching));
+            }
+            self.accounts_list(ui, search);
+            if searching && hit(search, t("Add account"), "") {
+                gap(ui);
+                ui.horizontal(|ui| self.add_account(ui));
+            }
         }
-        self.failover_policy(ui, search);
-        self.accounts_list(ui, search);
-        if hit(search, t("Add account"), "") {
-            gap(ui);
-            ui.horizontal(|ui| {
-                let add = kit::button_ex(ui, kit::Kind::Secondary, Some(icons::PLUS), t("Add account"), true);
-                #[cfg(debug_assertions)]
-                crate::devtest::record("profiles-add", add.rect);
-                if add.clicked() {
-                    let existing = self.effective_profiles();
-                    self.profile_draft = Some(ProfileDraft::new_for(AgentKind::Claude, &existing));
-                }
-            });
-        }
-        self.sessions_and_events(ui, search);
+        if searching || view == AccountView::Switching { self.failover_policy(ui, search); }
+        if searching || view == AccountView::Activity { self.sessions_and_events(ui, search); }
     }
 
     /// The numbers at the top: agents running, healthy accounts, rate-limited ones, tokens in
     /// the 5-hour window and in the week.
-    fn usage_summary(&mut self, ui: &mut Ui) {
+    fn usage_summary(&mut self, ui: &mut Ui, provider: Option<AgentKind>) {
         let p = style::pal(ui);
         let now = Instant::now();
-        let profiles = self.effective_profiles();
-        let (running, limited, _errors, _) = self.telemetry_summary();
-        let (total_5h, total_weekly) = self.deduped_window_totals();
+        let mut profiles = self.effective_profiles();
+        profiles.retain(|pr| provider.is_none_or(|a| pr.agent == a));
+        let (running, limited) = self.telemetry_summary(provider);
+        let (total_5h, total_weekly) = match provider {
+            Some(a) => self.provider_windows.get(&a).copied().unwrap_or_default(),
+            None => self.deduped_window_totals(),
+        };
         let enabled = profiles.iter().filter(|pr| pr.enabled).count();
         let healthy = profiles
             .iter()
@@ -358,7 +453,7 @@ impl App {
             (t("Retry a limited account after"), ""),
         ];
         let mut changed = false;
-        section(ui, search, Some(t("When an account hits its limit")), None, &labels, |c| {
+        section(ui, search, Some(t("When an account hits its limit")), Some(t("Applies to all providers")), &labels, |c| {
             c.row(labels[0].0, labels[0].1, |ui| {
                 let modes = [kit::Seg::new(t("Automatically"), "").icon(icons::LIGHTNING), kit::Seg::new(t("Ask me"), "").icon(icons::HAND)];
                 let current = usize::from(self.settings.failover.mode == FailoverMode::Manual);
@@ -400,12 +495,14 @@ impl App {
         let profiles = self.effective_profiles();
         let home = crate::paths::home_dir();
         let data = crate::paths::data_dir();
+        let filter = account_filter(ui.ctx()).filter(|_| search.trim().is_empty());
         let title = t("Accounts, in failover order");
         let title_hit = !search.trim().is_empty() && hit(search, title, "");
         let shown: Vec<usize> = (0..profiles.len())
             .filter(|i| {
                 let pr = &profiles[*i];
-                title_hit || hit(search, &pr.id, &pr.name) || pr.account_hint.as_deref().is_some_and(|h| hit(search, h, ""))
+                filter.is_none_or(|a| pr.agent == a) && (title_hit || hit(search, &pr.id, &pr.name)
+                    || pr.account_hint.as_deref().is_some_and(|h| hit(search, h, "")))
             })
             .collect();
         if shown.is_empty() {
@@ -420,11 +517,11 @@ impl App {
         let confirm_id = egui::Id::new("profiles-delete-confirm");
         let mut confirm: Option<String> = ui.data(|d| d.get_temp(confirm_id));
         let mut dragging: Option<usize> = ui.data(|d| d.get_temp::<usize>(drag_id));
-        if dragging.is_some_and(|i| i >= profiles.len()) || !search.trim().is_empty() {
+        if dragging.is_some_and(|i| i >= shown.len()) || !search.trim().is_empty() {
             dragging = None;
             ui.data_mut(|d| d.remove::<usize>(drag_id));
         }
-        let can_drag = profiles.len() > 1 && search.trim().is_empty();
+        let can_drag = shown.len() > 1 && search.trim().is_empty();
         let agy_count = profiles.iter().filter(|pr| pr.agent == AgentKind::Antigravity).count();
         let agy_busy = self.agy_vault_busy || self.agy_login_pending.is_some();
         let mut row_rects: Vec<Rect> = Vec::with_capacity(profiles.len());
@@ -432,7 +529,7 @@ impl App {
         gap(ui);
         group_head(ui, title, can_drag.then_some(t("Drag to reorder")));
         let table = card(ui, "", |c| {
-            for &idx in &shown {
+            for (rank, &idx) in shown.iter().enumerate() {
                 let prof = &profiles[idx];
                 let rt = self.profiles_rt.get(&prof.id).cloned().unwrap_or_default();
                 let auth = self.effective_profile_auth(prof, &rt);
@@ -440,7 +537,7 @@ impl App {
                 let is_active_agy = is_agy && self.is_agy_profile_active(&prof.id);
                 let is_saved_agy = is_agy && self.is_agy_profile_saved(&prof.id);
                 let is_inactive_saved_agy = is_agy && !is_active_agy && is_saved_agy;
-                let is_dragged = dragging == Some(idx);
+                let is_dragged = dragging == Some(rank);
                 let dir = crate::paths::contract_tilde(&profiles::resolved_config_dir(prof, &home, data));
                 let meters = if (is_agy && !is_active_agy) || auth == AuthStatus::NotSignedIn {
                     Vec::new()
@@ -466,12 +563,12 @@ impl App {
                     let hr = ui.interact(handle, egui::Id::new(("profile-grip", &prof.id)), if can_drag { Sense::drag() } else { Sense::hover() });
                     let lit = is_dragged || (can_drag && hr.hovered());
                     ui.painter().text(pos2(r1.left() + 7.0, cy), Align2::CENTER_CENTER, icons::DOTS_SIX_VERTICAL, style::icon_font(14.0), if lit { p.text_muted } else { p.text_ghost });
-                    let rank = galley(ui, &format!("#{}", idx + 1), style::mono(style::DATA), p.text_faint, None, 14.0);
-                    ui.painter().galley(pos2(r1.left() + 24.0, cy - 7.0), rank, p.text_faint);
+                    let rank_text = galley(ui, &format!("#{}", rank + 1), style::mono(style::DATA), p.text_faint, None, 14.0);
+                    ui.painter().galley(pos2(r1.left() + 24.0, cy - 7.0), rank_text, p.text_faint);
                     if can_drag {
                         if hr.drag_started() {
-                            dragging = Some(idx);
-                            ui.data_mut(|d| d.insert_temp(drag_id, idx));
+                            dragging = Some(rank);
+                            ui.data_mut(|d| d.insert_temp(drag_id, rank));
                         }
                         if is_dragged {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -790,7 +887,7 @@ impl App {
                         painter.circle_filled(pos2(x0, line_y), 3.5, p.accent);
                         painter.circle_filled(pos2(x1, line_y), 3.5, p.accent);
                     }
-                    if let Some(prof) = profiles.get(from) {
+                    if let Some(prof) = profiles.get(shown[from]) {
                         egui::Area::new(egui::Id::new("profiles-drag-ghost"))
                             .order(egui::Order::Tooltip)
                             .interactable(false)
@@ -814,7 +911,7 @@ impl App {
                     if !still_down {
                         if in_zone {
                             let target = if slot > from { slot - 1 } else { slot };
-                            if target != from && target < profiles.len() {
+                            if target != from && target < shown.len() {
                                 drag_reorder = Some((from, target));
                             }
                         }
@@ -851,9 +948,11 @@ impl App {
         if let Some((from, to)) = drag_reorder {
             self.ensure_mutable_profiles();
             self.settings.profiles.sort_by_key(|x| (x.fallback_order, x.id.clone()));
-            if from < self.settings.profiles.len() && to < self.settings.profiles.len() && from != to {
-                let item = self.settings.profiles.remove(from);
-                self.settings.profiles.insert(to, item);
+            let slots: Vec<_> = self.settings.profiles.iter().enumerate()
+                .filter(|(_, p)| profiles::supports_profile(p.agent) && filter.is_none_or(|a| a == p.agent))
+                .map(|(i, _)| i).collect();
+            if from < slots.len() && to < slots.len() && from != to {
+                reorder(&mut self.settings.profiles, &slots, from, to);
                 for (i, p_item) in self.settings.profiles.iter_mut().enumerate() {
                     p_item.fallback_order = (i + 1) as u32;
                 }
@@ -1104,6 +1203,7 @@ impl App {
                 return;
             }
             self.ensure_mutable_profiles();
+            let saved_agent = draft.agent;
             let editing = draft.editing_id.clone();
             let in_use = editing.as_deref().is_some_and(|id| self.profile_has_session(id));
             let next_order = self.settings.profiles.iter().map(|x| x.fallback_order).max().unwrap_or(0) + 1;
@@ -1159,6 +1259,8 @@ impl App {
                 self.settings.profiles.push(new_prof);
             }
             self.profile_draft = None;
+            reset_view(ctx);
+            select_provider(ctx, Some(saved_agent));
             self.finish_profile_save(ctx);
         } else {
             self.profile_draft = Some(draft);
@@ -1219,10 +1321,14 @@ impl App {
     fn sessions_and_events(&mut self, ui: &mut Ui, search: &str) {
         let p = style::pal(ui);
         let dark = ui.visuals().dark_mode;
+        let provider = account_filter(ui.ctx()).filter(|_| search.trim().is_empty());
+        let profiles = self.effective_profiles();
+        let agent_for = |id: &str| profiles.iter().find(|pr| pr.id == id).map(|pr| pr.agent);
         let mut sessions: Vec<_> = self
             .panes
             .values()
             .filter(|x| x.alive() && (x.tracker.agent.is_some() || x.active_profile.is_some()))
+            .filter(|x| provider.is_none_or(|a| x.tracker.agent.or_else(|| x.active_profile.as_deref().and_then(agent_for)) == Some(a)))
             .map(|x| {
                 let task = x.task.clone().or_else(|| x.tracker.message.clone());
                 (x.id, self.project_label(x.project), x.label(), x.active_profile.clone(), x.tracker.status, status::age(x.tracker.since), task)
@@ -1269,10 +1375,14 @@ impl App {
         section(ui, search, Some(t("Recent events")), None, &wanted, |c| {
             c.block(&[], egui::Margin::symmetric(16, 12), |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
-                if self.agent_logs.is_empty() {
+                let mut events = self.agent_logs.iter().rev().filter(|entry| provider.is_none_or(|a| {
+                    entry.profile.as_deref().and_then(agent_for)
+                        .or_else(|| entry.pane.and_then(|id| self.panes.get(&id)?.tracker.agent)) == Some(a)
+                })).take(20).peekable();
+                if events.peek().is_none() {
                     text(ui, t("Nothing happened yet."), FontId::proportional(style::SMALL), p.text_faint, 16.0, false);
                 }
-                for entry in self.agent_logs.iter().rev().take(20) {
+                for entry in events {
                     let c = match entry.level {
                         LogLevel::Failover => p.ok,
                         LogLevel::Warn => p.warn,
@@ -1320,4 +1430,16 @@ fn key_field(ui: &mut Ui, id: egui::Id, key: &mut String, reveal: bool, width: f
             .vertical_align(egui::Align::Center)
             .hint_text(RichText::new("sk-…").color(p.text_faint)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn provider_reorder_preserves_interleaved_accounts() {
+        let mut rows = ["a", "x", "b", "y", "c"];
+        super::reorder(&mut rows, &[0, 2, 4], 0, 2);
+        assert_eq!(rows, ["b", "x", "c", "y", "a"]);
+        super::reorder(&mut rows, &[0, 2, 4], 2, 0);
+        assert_eq!(rows, ["a", "x", "b", "y", "c"]);
+    }
 }

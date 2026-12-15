@@ -1,4 +1,5 @@
 //! The active image owns one bounded working set, not a decode of every file in the directory.
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
@@ -12,8 +13,14 @@ use crate::actions::Action;
 use crate::app::App;
 use crate::i18n::t;
 
+enum Thumbnail {
+    Loading(Receiver<Option<egui::TextureHandle>>),
+    Ready(Option<egui::TextureHandle>),
+}
+
 #[derive(Default)]
 pub(crate) struct Gallery {
+    thumbs: HashMap<PathBuf, Thumbnail>,
     path: PathBuf,
     files: Vec<PathBuf>,
     listing: Option<Receiver<Vec<PathBuf>>>,
@@ -63,7 +70,47 @@ impl Gallery {
     }
 }
 
+impl Gallery {
+    fn thumbnail(&self, path: &Path) -> Option<&egui::TextureHandle> {
+        match self.thumbs.get(path) {
+            Some(Thumbnail::Ready(Some(tex))) => Some(tex),
+            _ => None,
+        }
+    }
+
+    fn poll_thumbnails(&mut self) {
+        for state in self.thumbs.values_mut() {
+            if let Thumbnail::Loading(rx) = state && let Ok(image) = rx.try_recv() {
+                *state = Thumbnail::Ready(image);
+            }
+        }
+    }
+}
+
 impl App {
+    fn request_thumbnails(&mut self, root: &Path, paths: Vec<PathBuf>) {
+        let pending = self.gallery.thumbs.values().filter(|s| matches!(s, Thumbnail::Loading(_))).count();
+        let mut slots = 2usize.saturating_sub(pending);
+        for path in paths {
+            if slots == 0 { break; }
+            if self.gallery.thumbs.contains_key(&path) { continue; }
+            if self.gallery.thumbs.len() >= 64 {
+                self.gallery.thumbs.retain(|_, state| matches!(state, Thumbnail::Loading(_)));
+            }
+            let file = path.clone();
+            let dir = root.to_owned();
+            let ctx = self.ctx.clone();
+            let rx = background(self, move || {
+                let path = crate::paths::canonical(&file);
+                if !path.starts_with(crate::paths::canonical(&dir)) { return None; }
+                Some(ctx.load_texture("gallery-thumbnail", decode(&path, 192)?, Default::default()))
+            });
+            self.gallery.thumbs.insert(path, Thumbnail::Loading(rx));
+            slots -= 1;
+        }
+    }
+
+
     pub(super) fn image_tools(&mut self, ui: &mut Ui, project: ProjectId, mut body: Rect) -> Rect {
         let Some(doc) = self.editors.get(&project).and_then(|e| e.file()).and_then(|f| f.doc.as_ref())
             .filter(|d| d.kind == tc_doc::Kind::Image) else { return body };
@@ -81,7 +128,10 @@ impl App {
                 images
             });
             let before = self.gallery.before.take().filter(|(old, _)| old.parent() == path.parent());
-            self.gallery = Gallery { path: path.clone(), listing: Some(listing), before, strip: self.gallery.strip, slider: 0.5, ..Default::default() };
+            let thumbs = if !doc.reload && self.gallery.path.parent() == path.parent() {
+                std::mem::take(&mut self.gallery.thumbs)
+            } else { HashMap::new() };
+            self.gallery = Gallery { thumbs, path: path.clone(), listing: Some(listing), before, strip: self.gallery.strip, slider: 0.5, ..Default::default() };
         }
         let tex = doc.pictures.get(&0).and_then(|pic| match pic {
             crate::docview::Pic::Ready(tex) => Some(tex.clone()),
@@ -178,6 +228,7 @@ impl App {
         if attach && let Some(pane) = self.current_pane() {
             self.terminal_target(pane, None, Some(path.display().to_string()), PathAction::Attach);
         }
+        if self.gallery.strip { self.gallery.poll_thumbnails(); }
         let files = &self.gallery.files;
         if step != 0 && let Some(i) = files.iter().position(|p| *p == path) {
             let next = (i as isize + step).rem_euclid(files.len() as isize) as usize;
@@ -186,7 +237,6 @@ impl App {
         if self.gallery.strip && !files.is_empty() && body.height() > 220.0 && let Some(dir) = path.parent() {
             let strip = Rect::from_min_max(egui::pos2(body.left(), body.bottom() - 66.0), body.max);
             body.max.y = strip.top();
-            self.outputs.poll_thumbnails();
             let mut loads = Vec::new();
             ui.scope_builder(egui::UiBuilder::new().max_rect(strip), |ui| {
                 ui.set_clip_rect(strip.intersect(ui.clip_rect()));
@@ -199,7 +249,7 @@ impl App {
                         let resp = ui.interact(r, ui.id().with(i), egui::Sense::click());
                         let p = style::pal(ui);
                         ui.painter().rect_filled(r, 4, if *item == path { p.accent } else if resp.hovered() { p.hover } else { p.inset });
-                        if let Some(tex) = self.outputs.thumbnail(item) {
+                        if let Some(tex) = self.gallery.thumbnail(item) {
                             let size = tex.size_vec2();
                             let scale = (76.0 / size.x).min(48.0 / size.y);
                             ui.painter().image(tex.id(), Rect::from_center_size(r.center(), size * scale),

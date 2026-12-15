@@ -39,7 +39,7 @@ def main():
     (p / "Cargo.toml").write_text('[package]\nname="prices"\nversion="0.1.0"\nedition="2024"\n[workspace]\n')
     (p / "src/lib.rs").write_text("pub fn add(a: u64, b: u64) -> u64 {\n    a + b\n}\n\npub mod totals;\n")
     (p / "src/totals.rs").write_text("pub fn total(price: u64) -> u64 {\n    crate::add(price, 2)\n}\n\n"
-                                      "pub fn subtotal(price: u64) -> u64 {\n    crate::add(price, 1)\n}\n")
+                                      "pub fn subtotal(price: u64) -> u64 {\n    crate::add(price, 1)\n}\n\npub fn invoice() -> u64 { total(5) }\n")
     (p / "pubspec.yaml").write_text("name: prices\nenvironment:\n  sdk: ^3.9.0\n")
     (p / "lib/prices.dart").write_text("int orderTotal(int price, int tax) => price + tax;\n")
     (p / "lib/failure.dart").write_text("void rejectPrice() {\n  throw Exception('Invalid price');\n}\n")
@@ -74,21 +74,24 @@ def main():
         "wait-screen Preview", "sleep 300", "mouse move pane:2@0.055,0.06", "sleep 1200", "shot hover",
         "mouse cmd-move pane:2@0.055,0.06", "mouse cmd-down pane:2@0.055,0.06", "mouse cmd-up pane:2@0.055,0.06",
         "wait-doc kind=image state=ready", "wait-active hero banner.png", "sleep 400", "shot opened",
-        "click panel-toggle:Outputs", "wait-shown output:0", "sleep 500", "shot outputs", "click panel-toggle:Outputs",
         "click gallery-strip", "wait-shown gallery-item:0", "wait-shown gallery-item:1",
         "wait-shown gallery-before", "click gallery-before", "click gallery-next", "wait-active changes.png",
         "wait-doc kind=image state=ready", "click gallery-compare", "wait-shown gallery-divider", "sleep 400", "shot compare",
         "focus-pane 0", "sleep 400", r"keys clear; dart run bin/fail.dart\r", "wait-screen Invalid price",
-        "wait-status idle", "click panel-toggle:Outputs", "wait-shown terminal-locations:2", "click terminal-locations:2",
-        f"wait-shown terminal-location:{trace[0]}", "sleep 350", "shot stack", f"click terminal-location:{trace[0]}",
+        "wait-status idle", "shot stack",
+        f"goto {p}/lib/failure.dart {int(trace[1]) - 1} {int(trace[2]) - 1}",
         "wait-active failure.dart", f"wait-caret {trace[1]}", f"wait-column {trace[2]}", "shot error-location",
-        "click panel-toggle:Outputs",
         f"goto {p}/src/lib.rs 0 8", "sleep 300", "action ide refs", "wait-lsp ready", "wait-shown lens-count:0:2",
         "click lens:0", "wait-locations 2", "wait-shown usage:2", "sleep 400", "shot rust-refs",
         "click usage:2", "wait-active totals.rs", "wait-caret 2", "action ide split", "wait-shown side-line:1",
-        "sleep 300", "shot split", f"goto {p}/src/totals.rs 1 12", "sleep 300", "action ide peek",
+        "sleep 300", "shot split", "click side-text", "wait-active lib.rs",
+        "key cmd+a", "keys // split edit", "wait-editor // split edit",
+        *reader("Blame"), "wait-shown blame-line:0", "click reader-close",
+        "click editor-text", "key cmd+z", "wait-editor pub fn add",
+        "click side-text", "wait-active totals.rs", "wait-editor pub fn total", f"goto {p}/src/totals.rs 1 12", "sleep 300", "action ide peek",
         "wait-shown peek-definition", "shot peek", "click peek-definition", "wait-active lib.rs", "wait-caret 1",
-        "action ide split", "sleep 300", "action ide incoming", "wait-locations 2", "wait-shown usage:5", "shot incoming",
+        "action ide split", "sleep 300", "action ide incoming", "wait-locations 2", "wait-shown usage:5", "click call-expand:total",
+        "wait-shown call-expand:invoice", "shot incoming", "action ide impact", "wait-shown impact-results", "shot impact", "key esc", "sleep 300",
         *reader("Fold"), "wait-shown reader-fold:0",
         "wait-shown reader-row:1", "click reader-fold:0", "wait-hidden reader-row:1", "expect-shown reader-row:0",
         "shot fold", "click reader-close",
@@ -99,7 +102,7 @@ def main():
         "click lens:0", "wait-locations 2", "wait-shown usage:5", "sleep 400", "shot dart-refs", "click usage:5",
         "wait-active main.dart", "wait-caret 5", "sleep 300", "shot dart-goto",
         f"goto {p}/usage.txt 0 4", "sleep 300", "action ide refs", "wait-locations 2", "wait-shown usage:1",
-        "sleep 400", "shot fallback", "click panel-toggle:Outputs", "click panel-toggle:Outputs",
+        "sleep 400", "shot fallback", "click panel-toggle:Files", "click panel-toggle:Files",
         f"goto {p}/usage.txt 0 4", "sleep 300", "key alt+shift+l", "sleep 200", "keys newFee",
         r"wait-editor newFee = 10\nnewFee(1)\norderFees = 99", "shot multi", "key esc", "action save",
         f"expect-file {p}/usage.txt newFee(1)", *reader("History"),
@@ -134,6 +137,22 @@ def main():
     assert result.returncode == 0 and b"DEVTEST DONE" in result.stderr and b"DEVTEST FAIL" not in result.stderr
     if media:
         assert result.stderr.count(b"DEVTEST PASS: expect-playing") == 2
+
+    # Restore an older version through the actual UI after the process has exited.
+    history = folder / "data" / "local-history.json"
+    assert history.stat().st_mode & 0o077 == 0
+    assert any("orderFee(1)" in version["text"] for version in json.loads(history.read_text()))
+    restart = ["sleep 1200", f"goto {p}/usage.txt 0 0", "wait-active usage.txt", "wait-editor newFee(1)",
+               *reader("History"), "wait-shown history-picker", "click history-picker", "wait-shown history-version:1",
+               "click history-version:1", "sleep 300", "wait-shown restore-snapshot", "shot history-restart",
+               "click restore-snapshot", "wait-editor orderFee(1)", f"expect-file {p}/usage.txt newFee(1)", "quit"]
+    env["TERNARYCODE_DEV_SCRIPT"] = ";; ".join(restart)
+    result = subprocess.run([binary], env=env, capture_output=True, timeout=70)
+    (folder / "restart.log").write_bytes(result.stderr)
+    for line in result.stderr.decode(errors="replace").splitlines():
+        if re.search(r"DEVTEST (FAIL|DONE)|panicked", line):
+            print("Restart:", line)
+    assert result.returncode == 0 and b"DEVTEST DONE" in result.stderr and b"DEVTEST FAIL" not in result.stderr
 
 
 if __name__ == "__main__":

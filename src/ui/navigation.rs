@@ -18,7 +18,8 @@ use super::{icons, kit, style};
 use crate::actions::Action;
 use crate::app::App;
 use crate::i18n::{t, tf};
-use crate::lsp::LocItem;
+use crate::lsp::{LocItem, ServerKey};
+use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind { References, Text, Incoming, Outgoing, Peek }
@@ -52,6 +53,125 @@ struct Results {
     query: String,
     filter: usize,
     limited: bool,
+    calls: Option<CallTree>,
+}
+
+struct CallTree {
+    key: ServerKey,
+    enc: Encoding,
+    nodes: Vec<CallNode>,
+}
+
+struct CallNode {
+    // Preserve opaque provider data for subsequent expansions.
+    item: Value,
+    path: PathBuf,
+    pos: lt::Position,
+    open: bool,
+    visible: bool,
+    loading: bool,
+    children: Option<Vec<CallNode>>,
+}
+
+fn branch_mut<'a>(nodes: &'a mut [CallNode], path: &[usize]) -> Option<&'a mut CallNode> {
+    let (&first, rest) = path.split_first()?;
+    let node = nodes.get_mut(first)?;
+    if rest.is_empty() { Some(node) } else { branch_mut(node.children.as_mut()?, rest) }
+}
+
+fn call_nodes(value: Value, incoming: bool) -> Vec<CallNode> {
+    let field = if incoming { "from" } else { "to" };
+    let mut seen = HashSet::new();
+    let Value::Array(rows) = value else { return Vec::new() };
+    rows.into_iter().take(3000).filter_map(|mut call| {
+        let item = call.get_mut(field)?.take();
+        let uri: lt::Uri = serde_json::from_value(item["uri"].clone()).ok()?;
+        let path = tc_lsp::pos::path(&uri)?;
+        let pos: lt::Position = serde_json::from_value(item["selectionRange"]["start"].clone()).ok()?;
+        if !seen.insert((path.clone(), pos.line, pos.character)) { return None; }
+        Some(CallNode { item, path, pos, open: false, visible: true, loading: false, children: None })
+    }).collect()
+}
+
+fn result_filters(ui: &mut Ui, query: &mut String, filter: &mut usize) {
+    ui.add(egui::TextEdit::singleline(query).hint_text(t("Filter files and code")).desired_width(f32::INFINITY));
+    ui.horizontal_wrapped(|ui| {
+        for (i, name) in [t("All"), t("Production"), t("Tests")].into_iter().enumerate() {
+            ui.selectable_value(filter, i, name);
+        }
+    });
+}
+
+/// Keep the path to a matching descendant visible. Filtering never issues LSP
+/// requests or changes the branch indices used to route pending responses.
+fn filter_calls(nodes: &mut [CallNode], root: &Path, query: &str, filter: usize) -> bool {
+    let mut any = false;
+    for node in nodes {
+        let path = node.path.strip_prefix(root).unwrap_or(&node.path);
+        let matches = (filter == 0 || is_test(path) == (filter == 2)) && (query.is_empty()
+            || node.item["name"].as_str().is_some_and(|s| s.to_lowercase().contains(query))
+            || path.to_string_lossy().to_lowercase().contains(query));
+        let child = node.open && node.children.as_mut().is_some_and(|c| filter_calls(c, root, query, filter));
+        node.visible = matches || child;
+        any |= node.visible;
+    }
+    any
+}
+
+enum TreeAction {
+    Expand(Vec<usize>, Value),
+    Jump(PathBuf, lt::Position, bool),
+}
+
+fn call_rows(ui: &mut Ui, root: &Path, nodes: &mut [CallNode], route: &mut Vec<usize>,
+    ancestors: &mut Vec<(PathBuf, lt::Position)>, action: &mut Option<TreeAction>) {
+    for (i, node) in nodes.iter_mut().enumerate() {
+        if !node.visible { continue; }
+        route.push(i);
+        let cycle = ancestors.iter().any(|(path, pos)| path == &node.path && pos == &node.pos);
+        let name = node.item["name"].as_str().unwrap_or("?");
+        let file = node.path.strip_prefix(root).unwrap_or(&node.path);
+        let label = format!("{}  ·  {}:{}", name, file.display(), node.pos.line + 1);
+        ui.push_id(&*route, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space((route.len() - 1).min(8) as f32 * 12.0);
+                if cycle {
+                    ui.weak("↻").on_hover_text(t("Recursive call"));
+                } else if node.loading {
+                    ui.add(egui::Spinner::new().size(16.0));
+                } else if node.children.as_ref().is_some_and(Vec::is_empty) {
+                    ui.weak("·").on_hover_text(t("No further calls"));
+                } else if route.len() >= 48 {
+                    ui.weak("…").on_hover_text(t("Start a new search from this symbol"));
+                } else {
+                    let icon = if node.open { icons::CARET_DOWN } else { icons::CARET_RIGHT };
+                    let button = kit::icon_button_ex(ui, icon, t("Toggle calls"), node.open, 20.0);
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record(format!("call-expand:{name}"), button.rect);
+                    if button.clicked() {
+                        node.open = !node.open;
+                        if node.open && node.children.is_none() {
+                            node.loading = true;
+                            *action = Some(TreeAction::Expand(route.clone(), node.item.clone()));
+                        }
+                    }
+                }
+                let split = kit::icon_button_ex(ui, icons::ARROW_SQUARE_OUT, t("Open to Side"), false, 20.0).clicked();
+                let response = ui.add(egui::Label::new(&label).truncate().sense(egui::Sense::click()));
+                #[cfg(debug_assertions)]
+                crate::devtest::record(format!("usage:{}", node.pos.line + 1), response.rect);
+                if split || response.on_hover_text(&label).clicked() {
+                    *action = Some(TreeAction::Jump(node.path.clone(), node.pos, split));
+                }
+            });
+        });
+        if node.open && !cycle && let Some(children) = &mut node.children {
+            ancestors.push((node.path.clone(), node.pos));
+            call_rows(ui, root, children, route, ancestors, action);
+            ancestors.pop();
+        }
+        route.pop();
+    }
 }
 
 #[derive(Default)]
@@ -68,6 +188,15 @@ pub(crate) struct Navigation {
 }
 
 impl Navigation {
+    pub(crate) fn call_failed(&mut self, req: &Request, branch: &[usize]) {
+        if let Some(res) = self.results.get_mut(&req.project).filter(|r| r.req.seq == req.seq)
+            && let Some(tree) = &mut res.calls && let Some(node) = branch_mut(&mut tree.nodes, branch)
+        {
+            node.loading = false;
+            node.open = false;
+        }
+    }
+
     pub(crate) fn forget(&mut self, project: ProjectId) {
         self.results.remove(&project);
         self.invalidate();
@@ -111,7 +240,7 @@ impl Navigation {
 
     #[cfg(debug_assertions)]
     pub(crate) fn count(&self, project: ProjectId) -> Option<usize> {
-        self.results.get(&project).map(|r| r.items.len())
+        self.results.get(&project).map(|r| r.calls.as_ref().map_or(r.items.len(), |tree| tree.nodes.len()))
     }
 }
 
@@ -129,7 +258,7 @@ impl Results {
     fn new(req: Request, mut items: Vec<LocItem>, limited: bool) -> Self {
         items.sort_by(|a, b| (&a.path, a.line, a.col).cmp(&(&b.path, b.line, b.col)));
         items.dedup_by(|a, b| a.path == b.path && a.line == b.line && a.col == b.col);
-        Self { req, items, limited, query: String::new(), filter: 0 }
+        Self { req, items, limited, query: String::new(), filter: 0, calls: None }
     }
 }
 
@@ -241,8 +370,29 @@ impl App {
                     *count = Some(result.items.len());
                 }
                 self.lsp.navigation.results.insert(result.req.project, result);
-                self.switch_panel(PanelTab::References, false);
+                if !matches!(self.dialog, Some(crate::app::Dialog::Delegate(_))) {
+                    self.switch_panel(PanelTab::References, false);
+                }
             }
+        }
+    }
+
+    pub(crate) fn call_results(&mut self, key: &ServerKey, req: Request, branch: Vec<usize>, value: Value, enc: Encoding) {
+        let limited = value.as_array().is_some_and(|a| a.len() > 3000);
+        let nodes = call_nodes(value, req.kind == Kind::Incoming);
+        let project = req.project;
+        if branch.is_empty() {
+            if !self.navigation_current(&req) { return; }
+            let mut res = Results::new(req, Vec::new(), limited);
+            res.calls = Some(CallTree { key: key.clone(), enc, nodes });
+            self.lsp.navigation.results.insert(project, res);
+            self.switch_panel(PanelTab::References, false);
+        } else if let Some(res) = self.lsp.navigation.results.get_mut(&project).filter(|r| r.req.seq == req.seq)
+            && let Some(tree) = &mut res.calls && let Some(node) = branch_mut(&mut tree.nodes, &branch)
+        {
+            node.loading = false;
+            node.children = Some(nodes);
+            res.limited |= limited;
         }
     }
 
@@ -265,6 +415,36 @@ impl App {
             (at <= res.req.at && res.req.at <= at + item.name.chars().count()).then_some((line, at - ix.line_start(line)))
         });
         let Some(res) = self.lsp.navigation.results.get_mut(&project) else { return };
+        if let Some(tree) = &mut res.calls {
+            let mut action = None;
+            let stale = origin.is_none_or(|f| f.rev != res.req.revision);
+            egui::Frame::NONE.inner_margin(10).show(ui, |ui| {
+                ui.strong(format!("{}  ·  {}", res.req.name, res.req.kind.label()));
+                if stale { ui.colored_label(p.warn, t("Source changed. Repeat the search.")); }
+                if res.limited { ui.weak(t("Partial results: search limit reached.")); }
+                result_filters(ui, &mut res.query, &mut res.filter);
+                if !filter_calls(&mut tree.nodes, &root, &res.query.to_lowercase(), res.filter) {
+                    ui.weak(t("No calls found."));
+                }
+                ui.separator();
+                egui::ScrollArea::vertical().id_salt(("calls", res.req.seq)).show(ui, |ui| {
+                    ui.add_enabled_ui(!stale, |ui| call_rows(ui, &root, &mut tree.nodes, &mut Vec::new(), &mut Vec::new(), &mut action));
+                });
+            });
+            let (key, enc, req) = (tree.key.clone(), tree.enc, res.req.clone());
+            match action {
+                Some(TreeAction::Expand(route, item)) => self.expand_calls(&key, req, route, item),
+                Some(TreeAction::Jump(path, pos, split)) => {
+                    if split && let Some(e) = self.editors.get_mut(&project) {
+                        e.side_left = true;
+                        e.side = e.file_mut().map(|f| { f.preview = false; f.path.clone() });
+                    }
+                    self.goto_range(&path, pos, enc, true);
+                }
+                None => {}
+            }
+            return;
+        }
         egui::Frame::NONE.inner_margin(10).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.strong(&res.req.name);
@@ -281,12 +461,7 @@ impl App {
                 ui.colored_label(p.warn, t("Source changed. Repeat the search to refresh results."));
             }
             if res.limited { ui.weak(t("Partial results: search limit reached.")); }
-            ui.add(egui::TextEdit::singleline(&mut res.query).hint_text(t("Filter files and code")).desired_width(f32::INFINITY));
-            ui.horizontal_wrapped(|ui| {
-                for (i, name) in [t("All"), t("Production"), t("Tests")].into_iter().enumerate() {
-                    ui.selectable_value(&mut res.filter, i, name);
-                }
-            });
+            result_filters(ui, &mut res.query, &mut res.filter);
             ui.separator();
             if res.items.is_empty() { ui.weak(t("No references found.")); }
             let query = res.query.to_lowercase();
@@ -327,7 +502,10 @@ impl App {
         });
         if let Some(jump) = jump {
             self.remember_place();
-            if beside && let Some(e) = self.editors.get_mut(&project) { e.side = e.file().map(|f| f.path.clone()); }
+            if beside && let Some(e) = self.editors.get_mut(&project) {
+                e.side_left = true;
+                e.side = e.file_mut().map(|f| { f.preview = false; f.path.clone() });
+            }
             self.actions.push(jump);
         }
     }
@@ -351,6 +529,27 @@ impl App {
             });
         if let Some(jump) = jump { self.remember_place(); self.actions.push(jump); }
         else if open { self.lsp.navigation.peek = Some(result); }
+    }
+
+    pub(super) fn impact_summary(&self, draft: &crate::app::EditorAskDraft, rev: u64, at: usize) -> Option<String> {
+        let res = self.lsp.navigation.results.get(&draft.project)?;
+        if res.req.path != draft.path || res.req.revision != rev || res.req.at != at
+            || !matches!(res.req.kind, Kind::References | Kind::Text) { return None; }
+        let root = &self.project(draft.project)?.path;
+        let files: HashSet<_> = res.items.iter().map(|i| &i.path).collect();
+        let tests = files.iter().filter(|p| is_test(p.strip_prefix(root).unwrap_or(p))).count();
+        let errors = files.iter().filter_map(|path| self.lsp.diagnostics.get(*path)).flat_map(|(_, ds)| ds)
+            .filter(|diag| diag.severity == Some(lt::DiagnosticSeverity::ERROR)).count();
+        let mut summary = tf("{} · Matches {} · Files {} · Test files {} · Existing errors {}", &[
+            res.req.kind.label(), &res.items.len().to_string(), &files.len().to_string(), &tests.to_string(), &errors.to_string()]);
+        if res.limited { summary.push_str(t(" (partial results)")); }
+        if res.req.kind == Kind::Text { summary.push_str(t(" (names may refer to different symbols)")); }
+        for item in res.items.iter().take(24) {
+            if let Ok(rel) = item.path.strip_prefix(root) {
+                summary.push_str(&format!("\n{}:{}", rel.display(), item.line + 1));
+            }
+        }
+        Some(summary)
     }
 
     pub(crate) fn ask_symbol(&mut self, question: &'static str) {
@@ -399,8 +598,37 @@ impl App {
     pub(crate) fn split_editor(&mut self) {
         let Some(e) = self.editor_mut() else { return };
         if e.side.take().is_none() {
+            e.side_left = false;
             e.side = e.files.iter().rev().find(|f| f.doc.is_none() && e.file().is_some_and(|here| here.path != f.path))
                 .or_else(|| e.file()).map(|f| f.path.clone());
+            for f in &mut e.files {
+                if e.side.as_ref() == Some(&f.path) { f.preview = false; }
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recursive_branches_keep_opaque_server_data_and_direction() {
+        let path = std::env::temp_dir().join("calls.rs");
+        let item = serde_json::json!({"uri":tc_lsp::pos::uri(&path).as_str(),"name":"caller",
+            "selectionRange":{"start":{"line":4,"character":6}},"data":{"id":97}});
+        let incoming = serde_json::json!([{"from":item},{"from":item}]);
+        let mut nodes = call_nodes(incoming.clone(), true);
+        assert_eq!(nodes.len(), 1);
+        assert!(call_nodes(incoming, false).is_empty());
+        nodes[0].children = Some(call_nodes(serde_json::json!([{"to":item}]), false));
+        assert_eq!(branch_mut(&mut nodes, &[0,0]).unwrap().item["data"]["id"], 97);
+        assert!(branch_mut(&mut nodes, &[0,1]).is_none());
+        nodes[0].open = true;
+        let root = path.parent().unwrap();
+        branch_mut(&mut nodes, &[0,0]).unwrap().path = root.join("tests/calls.rs");
+        assert!(filter_calls(&mut nodes, root, "caller", 2));
+        assert!(nodes[0].visible && branch_mut(&mut nodes, &[0,0]).unwrap().visible);
+        assert!(!filter_calls(&mut nodes, root, "absent", 0));
     }
 }

@@ -85,6 +85,7 @@ pub fn classify(agent: AgentKind, event: &str, kind: Option<&str>) -> Option<Hoo
             "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "SubagentStart" => Some(Working),
             "PermissionRequest" => Some(NeedsInput),
             "Stop" => Some(TurnDone),
+            "StopFailure" => Some(TurnFailed),
             "SessionEnd" => Some(SessionEnd),
             "notify" => match kind? {
                 "agent-turn-complete" => Some(TurnDone),
@@ -268,6 +269,11 @@ pub fn extract(
                 .or_else(|| text(&payload["tool_input"]["question"])),
             _ => None,
         },
+        // Some failure hooks carry only a provider code. Forward a stable signal
+        // the terminal limit detector understands, without copying the raw error body.
+        (AgentKind::Claude | AgentKind::Codex, "StopFailure")
+            if matches!(payload["error"].as_str().or_else(|| payload["error"]["type"].as_str()),
+                Some("rate_limit" | "rate_limit_error" | "usage_limit_reached")) => Some("Rate limit exceeded".into()),
         (AgentKind::Codex, "notify") => text(&payload["last-assistant-message"]),
         // A finished turn: the agent's last words, when the payload has them (a notification
         // that it is idle says nothing worth showing).
@@ -298,6 +304,20 @@ pub fn extract(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn structured_limit_failures_do_not_need_terminal_text() {
+        for (agent, error) in [
+            (AgentKind::Claude, json!("rate_limit")),
+            (AgentKind::Codex, json!({"type":"usage_limit_reached","message":"private"})),
+        ] {
+            let (kind, message, _, _) = extract(agent, "StopFailure", &json!({"error": error}));
+            assert_eq!(classify(agent, "StopFailure", kind.as_deref()), Some(HookSignal::TurnFailed));
+            assert_eq!(message.as_deref(), Some("Rate limit exceeded"));
+        }
+        let (_, message, _, _) = extract(AgentKind::Claude, "StopFailure", &json!({"error":"authentication_failed"}));
+        assert!(message.is_none());
+    }
 
     #[test]
     fn the_task_is_the_prompts_first_line() {

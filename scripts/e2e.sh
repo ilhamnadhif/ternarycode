@@ -66,7 +66,7 @@ printf 'png' > "$WORK/drop me.png"
 run smoke 40 "sleep 1200;; action add-project $P1;; sleep 1500;; keys echo hello-tc\\r;; wait-screen hello-tc;; wait-status idle;; expect-project alpha;; hook-latency claude PermissionRequest needs-input;; hook-latency claude Stop idle|done;; quit"
 
 # Actual PTYs, authenticated socket, MCP and shell fallback; never start a paid CLI.
-if [ -z "$ONLY" ] || [[ "team team-restart team-manual team-devin team-manage team-picker team-hookless team-discovery team-questions team-providers" == *"$ONLY"* ]]; then
+if [ -z "$ONLY" ] || [[ "team team-restart team-manual team-devin team-manage team-picker team-hookless team-discovery team-questions team-providers team-delegate" == *"$ONLY"* ]]; then
     TEAM="$WORK/team"
     mkdir -p "$TEAM/bin" "$WORK/data-team" "$WORK/data-team-restart"
     cp "$ROOT/scripts/e2e-team.py" "$TEAM/bin/claude"
@@ -82,7 +82,7 @@ if [ -z "$ONLY" ] || [[ "team team-restart team-manual team-devin team-manage te
     ZDOTDIR="$TEAM" run team-manual 45 "sleep 1000;; action add-project $P1;; sleep 1500;; keys export PATH=$TEAM/bin:/usr/bin:/bin; claude --version-check-test; codex --version-check-test; devin --version-check-test; grok --version-check-test\\r;; wait-screen MANUAL-claude;; wait-screen MANUAL-codex;; wait-screen MANUAL-devin;; wait-screen MANUAL-grok;; quit"
     mkdir -p "$WORK/data-team-devin"
     printf '{"presets":[{"id":"devin","name":"Devin","agent":"devin","command":"%s/bin/devin"}],"failover":{"mode":"manual"}}\n' "$TEAM" > "$WORK/data-team-devin/settings.json"
-    TERNARYCODE_AGENT_HOME="$TEAM" run team-devin 40 "sleep 1000;; action add-project $P1;; sleep 1500;; keys python3 $ROOT/scripts/e2e-team.py devin-parent\\r;; wait-screen DEVIN-OK;; wait-tabs 0:2 1:3;; click session-pane:3;; wait-screen Devin-worker;; wait-status needs-input;; expect-shown agent-profiles;; shot e2e-team-devin;; click agent-profiles;; wait-shown settings-body;; quit"
+    TERNARYCODE_AGENT_HOME="$TEAM" run team-devin 40 "sleep 1000;; action add-project $P1;; sleep 1500;; keys python3 $ROOT/scripts/e2e-team.py devin-parent\\r;; wait-screen DEVIN-OK;; wait-tabs 0:2 1:3;; click session-pane:3;; wait-screen Devin-worker;; wait-status needs-input;; expect-shown usage-meter;; shot e2e-team-devin;; click usage-meter;; wait-shown usage-manage;; click usage-manage;; wait-shown settings-body;; quit"
     mkdir -p "$WORK/data-team-manage" "$WORK/data-team-picker"
     cat > "$WORK/data-team-manage/settings.json" <<JSON
 {"worker_full_access":false,"presets":[
@@ -106,6 +106,9 @@ JSON
     TC_TEST_QUESTIONS=1 TERNARYCODE_AGENT_HOME="$TEAM" TERNARYCODE_DEV_WAIT=20 run team-questions 65 "sleep 1000;; action add-project $P1;; sleep 1300;; keys python3 $ROOT/scripts/e2e-team.py questions\\r;; wait-tabs 0:2 1:3 2:4;; wait-screen MESSAGES-OK;; wait-screen NATIVE-OK;; dump-pane 2;; wait-screen QUESTIONS-OK;; quit"
     TC_TEST_MANAGE=1 TERNARYCODE_AGENT_HOME="$TEAM" TERNARYCODE_DEV_WAIT=20 run team-manage 75 "sleep 1000;; action add-project $P1;; sleep 1500;; keys python3 $ROOT/scripts/e2e-team.py manage\\r;; wait-screen READY-devin;; dump-pane 2;; wait-tabs 0:2 1:3 2:4;; click session-pane:2;; wait-screen MANAGE-OK;; expect-shown session-pane:3;; expect-hidden session-pane:9;; quit"
     TC_TEST_MANAGE=1 TERNARYCODE_AGENT_HOME="$TEAM" run team-picker 50 "sleep 1000;; action add-project $P1;; sleep 1400;; action pick;; wait-shown agent:devin;; click agent:codex;; sleep 300;; click run-model;; wait-shown run-model:gpt-luna;; expect-hidden run-model:hidden;; click run-model:gpt-luna;; wait-shown select:run-effort;; click agent:devin;; wait-hidden select:run-effort;; sleep 300;; click run-model;; wait-shown run-model:swe-2-1-high;; click run-model-filter;; keys swe 2.1 high;; sleep 400;; expect-hidden run-model:swe-2-1-xhigh;; shot e2e-model-picker;; click run-model:swe-2-1-high;; sleep 300;; click dialog-ok;; wait-screen READY-devin;; quit"
+    mkdir -p "$WORK/data-team-delegate"
+    cp "$WORK/data-team-manage/settings.json" "$WORK/data-team-delegate/settings.json"
+    TC_TEST_DELEGATE=1 TC_TEST_MANAGE=1 TERNARYCODE_AGENT_HOME="$TEAM" run team-delegate 55 "sleep 1000;; action add-project $P1;; sleep 1300;; goto $P1/src/main.rs 0 4;; wait-active main.rs;; action ide impact;; wait-shown select:delegate-agent;; sleep 300;; click select:delegate-agent;; wait-shown select-opt:delegate-agent:1;; click select-opt:delegate-agent:1;; sleep 300;; click run-model;; wait-shown run-model:gpt-luna;; click run-model:gpt-luna;; wait-shown select:run-effort;; click select:run-effort;; wait-shown select-opt:run-effort:1;; click select-opt:run-effort:1;; sleep 250;; shot e2e-delegate;; click dialog-ok;; wait-tabs 0:2 1:3;; wait-shown session-pane:3;; sleep 700;; click session-pane:3;; wait-screen IMPACT-OK;; quit"
     mkdir -p "$WORK/data-team-discovery" "$WORK/data-team-hookless" "$TEAM/no-hooks"
     sed 's|/bin/gemini|/absent/gemini|' "$WORK/data-team-manage/settings.json" > "$WORK/data-team-discovery/settings.json"
     TERNARYCODE_AGENT_HOME="$TEAM" TERNARYCODE_DEV_WAIT=26 run team-discovery 50 "sleep 1000;; action add-project $P1;; sleep 1300;; keys python3 $ROOT/scripts/e2e-team.py discovery $TEAM/bin\\r;; wait-screen DISCOVERY-OK;; dump-pane 2;; wait-tabs 0:2;; quit"
@@ -590,6 +593,12 @@ FP="$WORK/files-polish"; mkdir -p "$FP/src"
     && git add -A && git -c user.name=t -c user.email=t@t commit -qm init)
 run files-panel-polish 60 "sleep 1000;; action add-project $FP;; sleep 1500;; write-file $FP/edit.txt line 1 changed for header\\n;; write-file $FP/new_feature.txt hello\\n;; write-file $FP/notes_extra.txt extra\\n;; sleep 1200;; action editor;; sleep 600;; wait-tree edit.txt;; expect-shown panel-edge;; expect-hidden files-head-changes;; mouse down panel-edge;; sleep 100;; mouse drag panel-edge@0.5,0.5;; sleep 100;; mouse drag stage@0.82,0.5;; sleep 150;; mouse up stage@0.82,0.5;; sleep 400;; shot e2e-files-panel-resized;; mouse down tree:edit.txt@0.4,0.5;; sleep 100;; mouse drag tree:new_feature.txt@0.4,0.5;; sleep 100;; mouse drag tree:notes_extra.txt@0.4,0.5;; sleep 150;; mouse up tree:notes_extra.txt@0.4,0.5;; sleep 300;; expect-shown files-multi-count;; shot e2e-files-multi-select;; click files-multi-count;; sleep 300;; expect-hidden files-multi-count;; click panel-toggle:Changes;; sleep 800;; wait-review Added:new_feature.txt,Added:notes_extra.txt,Modified:edit.txt;; shot e2e-files-head-changes-jump;; quit"
 
+# Folder badges, file types and the terminal group's add button with an editor tab open.
+ICON="$WORK/icons"
+mkdir -p "$ICON"/{crates,docs,scripts,src,tests,site/assets/{fonts,img}}
+touch "$ICON"/{Cargo.toml,Cargo.lock,AGENTS.md,README.md,build.rs,site/index.html,site/assets/{app.css,app.js,app.ts}}
+run files-icons 50 "sleep 1000;; action add-project $ICON;; sleep 1200;; action editor;; wait-tree site;; click tree:site;; wait-tree site/assets;; click tree:site/assets;; wait-tree site/assets/app.js;; click tree:site/assets/app.js;; wait-open site/assets/app.js;; sleep 600;; shot e2e-explorer-icons;; click new-tab;; wait-tabs 0:2 1:3;; quit"
+
 # Finder -> Code Editor file copy/paste & drag-drop into folders:
 # - Cmd+V pastes Finder clipboard files + folders into the clicked folder,
 # - pasting again creates non-destructive `<name> copy.<ext>` without overwriting,
@@ -742,7 +751,7 @@ SCROLL_SCRIPT="$SCROLL_SCRIPT;; sleep 1000;; action select-name proj-01;; sleep 
 run ade-sidebar-scroll 90 "$SCROLL_SCRIPT"
 
 # 3. Multi-account Profiles view, Account popup modal, Rate-Limit Manual & Auto Failover, and All-Agent Usage Monitor.
-if [ -z "$ONLY" ] || [[ "usage-accounts usage-antigravity usage-codex usage-switch usage-manage usage-last-tab" == *"$ONLY"* ]]; then
+if [ -z "$ONLY" ] || [[ "usage-accounts usage-antigravity usage-codex usage-auto usage-auto-enable usage-switch usage-manage usage-last-tab" == *"$ONLY"* ]]; then
     USAGE="$WORK/usage"
     mkdir -p "$USAGE/bin" "$USAGE/personal" "$USAGE/work" "$USAGE/.gemini/antigravity-cli" \
         "$WORK/data-usage-accounts" "$WORK/data-usage-antigravity" "$WORK/keyring"
@@ -773,12 +782,15 @@ SH
 {"profiles":[{"id":"personal","agent":"claude","config_dir":"$USAGE/personal"},{"id":"work","agent":"claude","config_dir":"$USAGE/work"},{"id":"devin1","agent":"devin","use_default_auth":true}],
  "presets":[{"id":"claude","name":"Claude Code","agent":"claude","command":"$USAGE/bin/claude 180"}],"integrations":{"claude":"off"},"browser_agents":false}
 JSON
-    TERNARYCODE_AGENT_HOME="$USAGE" run usage-accounts 95 "sleep 1000;; action add-project $P1;; sleep 1000;; wait-shown usage-focus:none;; action run-agent claude;; wait-agent claude;; wait-screen CLAUDE-ROOT:personal;; wait-shown usage-peak:personal:13;; click usage-meter;; wait-shown usage-selected:personal;; click usage-action:work;; wait-shown usage-cancel;; click usage-cancel;; sleep 300;; expect-hidden usage-confirm;; expect-shown usage-focus:personal;; key esc;; sleep 300;; action new-tab;; wait-tabs 0:2 1:3;; wait-shown usage-focus:none;; click usage-meter;; wait-shown usage-action:work;; click usage-action:work;; wait-tabs 0:2 1:3 2:4;; wait-agent claude;; wait-screen CLAUDE-ROOT:work;; wait-shown usage-peak:work:74;; click usage-meter;; wait-shown usage-selected:work;; shot e2e-usage-accounts;; write-file $USAGE/work/.claude.json $(profile_usage work 82 42);; wait-shown usage-peak:work:82;; click usage-provider:devin;; sleep 350;; expect-shown usage-peak:work:82;; key esc;; sleep 300;; click tab:0;; wait-shown usage-peak:personal:13;; click usage-meter;; wait-shown usage-selected:personal;; click usage-action:work;; wait-shown usage-confirm;; click usage-confirm;; wait-screen CLAUDE-ROOT:work;; wait-agent claude;; wait-shown usage-peak:work:82;; sleep 1000;; click tab:1;; wait-shown usage-focus:none;; click tab:2;; wait-shown usage-peak:work:82;; restart-in-place;; sleep 2300;; wait-tabs 0:2 1:3 2:4;; wait-shown usage-peak:work:82;; quit"
+    TERNARYCODE_AGENT_HOME="$USAGE" run usage-accounts 95 "sleep 1000;; action add-project $P1;; sleep 1000;; wait-shown usage-focus:none;; action run-agent claude;; wait-agent claude;; wait-screen CLAUDE-ROOT:personal;; wait-shown usage-peak:personal:13;; expect-shown usage-window:personal:5h;; expect-shown usage-window:personal:Wk;; click usage-meter;; wait-shown usage-selected:personal;; click usage-action:work;; wait-shown usage-cancel;; click usage-cancel;; sleep 300;; expect-hidden usage-confirm;; expect-shown usage-focus:personal;; key esc;; sleep 300;; action new-tab;; wait-tabs 0:2 1:3;; wait-shown usage-focus:none;; click usage-meter;; wait-shown usage-action:work;; click usage-action:work;; wait-tabs 0:2 1:3 2:4;; wait-agent claude;; wait-screen CLAUDE-ROOT:work;; wait-shown usage-peak:work:74;; click usage-meter;; wait-shown usage-selected:work;; shot e2e-usage-accounts;; write-file $USAGE/work/.claude.json $(profile_usage work 82 42);; wait-shown usage-peak:work:82;; click usage-provider:devin;; sleep 350;; expect-shown usage-peak:work:82;; click usage-manage;; wait-shown profile-more:devin1;; expect-hidden profile-more:personal;; click accounts-provider:claude;; wait-shown profile-more:personal;; expect-hidden profile-more:devin1;; shot e2e-accounts-grouped;; click account-view:Switching;; wait-hidden profile-more:personal;; expect-hidden accounts-provider:claude;; click account-view:Activity;; wait-shown accounts-provider:claude;; click account-view:Accounts;; wait-shown profile-more:personal;; key esc;; sleep 300;; click tab:0;; wait-shown usage-peak:personal:13;; click usage-meter;; wait-shown usage-selected:personal;; click usage-action:work;; wait-shown usage-confirm;; click usage-confirm;; wait-screen CLAUDE-ROOT:work;; wait-agent claude;; wait-shown usage-peak:work:82;; sleep 1000;; click tab:1;; wait-shown usage-focus:none;; click tab:2;; wait-shown usage-peak:work:82;; restart-in-place;; sleep 2300;; wait-tabs 0:2 1:3 2:4;; wait-shown usage-peak:work:82;; quit"
 
     mkdir -p "$WORK/data-usage-codex"
     ln -s /bin/sleep "$USAGE/bin/codex"
     codex_usage() {
         printf '{"payload":{"rate_limits":{"plan_type":"free","primary":{"used_percent":%s,"window_minutes":43200,"resets_at":%s}}}}' "$1" "$2"
+    }
+    codex_team_usage() {
+        printf '{"payload":{"rate_limits":{"plan_type":"team","primary":{"used_percent":%s,"window_minutes":300,"resets_at":%s},"secondary":{"used_percent":2,"window_minutes":10080,"resets_at":%s}}}}' "${3:-12}" "$1" "$2"
     }
     ROLLOUT=sessions/2026/12/01/rollout.jsonl
     for root in .codex codex2 codex3; do
@@ -793,7 +805,33 @@ JSON
     codex_usage 24 "$((NOW + 200000))" > "$USAGE/.codex/$ROLLOUT"
     codex_usage 69 "$((NOW + 180000))" > "$USAGE/codex2/$ROLLOUT"
     codex_usage 96 "$((NOW + 110000))" > "$USAGE/codex3/$ROLLOUT"
-    TERNARYCODE_AGENT_HOME="$USAGE" run usage-codex 65 "sleep 1000;; action add-project $P1;; sleep 1000;; keys $USAGE/bin/codex 180\\r;; wait-agent codex;; wait-shown usage-peak:chatgpt1:24;; click usage-meter;; wait-shown usage-selected:chatgpt1;; wait-shown usage-action:chatgpt2;; wait-shown usage-action:chatgpt3;; shot e2e-usage-codex;; write-file $USAGE/.codex/$ROLLOUT $(codex_usage 100 $((NOW - 1)));; wait-hidden usage-peak:chatgpt1:24;; expect-hidden usage-peak:chatgpt1:0;; expect-hidden usage-peak:chatgpt1:100;; write-file $USAGE/.codex/$ROLLOUT $(codex_usage 0 $((NOW + 86400)));; wait-shown usage-peak:chatgpt1:0;; write-file $USAGE/.codex/auth.json {};; wait-hidden usage-peak:chatgpt1:0;; wait-shown usage-action:chatgpt1;; key esc;; sleep 300;; key ctrl+c;; wait-shown usage-focus:none;; quit"
+    TERNARYCODE_AGENT_HOME="$USAGE" run usage-codex 65 "sleep 1000;; action add-project $P1;; sleep 1000;; keys $USAGE/bin/codex 180\\r;; wait-agent codex;; wait-shown usage-peak:chatgpt1:24;; expect-shown usage-window:chatgpt1:30d;; expect-hidden usage-window:chatgpt1:5h;; click usage-meter;; wait-shown usage-selected:chatgpt1;; wait-shown usage-action:chatgpt2;; wait-shown usage-action:chatgpt3;; shot e2e-usage-codex;; write-file $USAGE/.codex/$ROLLOUT $(codex_team_usage $((NOW + 14400)) $((NOW + 604800)));; wait-shown usage-peak:chatgpt1:12;; expect-shown usage-window:chatgpt1:5h;; expect-shown usage-window:chatgpt1:Wk;; shot e2e-usage-codex-team;; write-file $USAGE/.codex/$ROLLOUT $(codex_usage 100 $((NOW - 1)));; wait-hidden usage-peak:chatgpt1:12;; expect-hidden usage-peak:chatgpt1:0;; expect-hidden usage-peak:chatgpt1:100;; write-file $USAGE/.codex/$ROLLOUT $(codex_usage 0 $((NOW + 86400)));; wait-shown usage-peak:chatgpt1:0;; write-file $USAGE/.codex/auth.json {};; wait-hidden usage-peak:chatgpt1:0;; wait-shown usage-action:chatgpt1;; key esc;; sleep 300;; key ctrl+c;; wait-shown usage-focus:none;; quit"
+
+    # No error text or hook. A fresh, exhausted 5h window alone must switch
+    # the foreground CLI, even if the weekly allowance is still available.
+    mkdir -p "$USAGE/mock"
+    cat > "$USAGE/mock/codex" <<'SH'
+#!/bin/sh
+echo "CODEX-ROOT:${CODEX_HOME##*/}"
+sleep 180
+exit 0
+SH
+    chmod +x "$USAGE/mock/codex"
+    for scenario in usage-auto usage-auto-enable; do
+        mode=auto
+        enable=""
+        if [ "$scenario" = usage-auto-enable ]; then
+            mode=manual
+            enable="wait-shown usage-peak:chatgpt2:100;; sleep 500;; expect-shown usage-focus:chatgpt2;; click usage-meter;; wait-shown auto-switch;; click auto-switch;; "
+        fi
+        mkdir -p "$WORK/data-$scenario"
+        cat > "$WORK/data-$scenario/settings.json" <<JSON
+{"profiles":[{"id":"chatgpt2","agent":"codex","config_dir":"$USAGE/codex2","fallback_order":1},{"id":"chatgpt3","agent":"codex","config_dir":"$USAGE/codex3","fallback_order":2}],
+ "presets":[{"id":"codex","name":"Codex","agent":"codex","command":"$USAGE/mock/codex"}],"integrations":{"codex":"off"},"browser_agents":false,"failover":{"mode":"$mode","cross_provider":false}}
+JSON
+        codex_team_usage "$((NOW + 14400))" "$((NOW + 604800))" > "$USAGE/codex2/$ROLLOUT"
+        TERNARYCODE_AGENT_HOME="$USAGE" run "$scenario" 60 "sleep 1000;; action add-project $P1;; sleep 1000;; action run-agent codex;; wait-agent codex;; wait-screen CODEX-ROOT:codex2;; wait-shown usage-peak:chatgpt2:12;; write-file $USAGE/codex2/$ROLLOUT $(codex_team_usage $((NOW + 14400)) $((NOW + 604800)) 100);; ${enable}wait-screen CODEX-ROOT:codex3;; wait-shown usage-focus:chatgpt3;; quit"
+    done
 
     cat > "$WORK/data-usage-antigravity/settings.json" <<JSON
 {"profiles":[{"id":"agy1","agent":"antigravity","use_default_auth":true,"cached_email":"one@example.test"},{"id":"agy2","agent":"antigravity","use_default_auth":true,"cached_email":"two@example.test"}],
@@ -807,7 +845,7 @@ JSON
     }
     agy_usage 0.89 > "$USAGE/agy1.usage.json"
     agy_usage 0.27 > "$USAGE/agy2.usage.json"
-    TERNARYCODE_AGENT_HOME="$USAGE" run usage-antigravity 90 "sleep 1000;; action add-project $P1;; sleep 1000;; keys $USAGE/bin/agy 180\\r;; wait-agent antigravity;; wait-shown usage-peak:agy1:11;; action new-tab;; wait-tabs 0:2 1:3;; wait-shown usage-focus:none;; click usage-meter;; wait-shown usage-action:agy2;; click usage-action:agy2;; wait-shown usage-confirm;; click usage-confirm;; wait-agy-synced agy2;; keys $USAGE/bin/agy 180\\r;; wait-agent antigravity;; wait-shown usage-peak:agy2:73;; click tab:0;; wait-shown usage-peak:agy1:11;; click usage-meter;; wait-shown usage-selected:agy1;; shot e2e-usage-agy-saved;; key esc;; sleep 300;; click tab:1;; wait-shown usage-peak:agy2:73;; click usage-meter;; wait-shown usage-selected:agy2;; write-file $USAGE/agy2.usage.json {};; click usage-refresh;; wait-shown usage-sync-failed:agy2;; expect-shown usage-peak:agy2:73;; write-file $USAGE/agy2.usage.json $(agy_usage 0.12);; click usage-refresh;; wait-shown usage-peak:agy2:88;; expect-hidden usage-sync-failed:agy2;; key esc;; sleep 300;; click tab:0;; wait-shown usage-peak:agy1:11;; restart-in-place;; sleep 2300;; wait-shown usage-peak:agy1:11;; wait-agy-synced agy2;; click tab:1;; wait-shown usage-peak:agy2:88;; quit"
+    TERNARYCODE_AGENT_HOME="$USAGE" run usage-antigravity 90 "sleep 1000;; action add-project $P1;; sleep 1000;; keys $USAGE/bin/agy 180\\r;; wait-agent antigravity;; wait-shown usage-peak:agy1:11;; expect-shown usage-window:agy1:5h;; expect-shown usage-window:agy1:Wk;; action new-tab;; wait-tabs 0:2 1:3;; wait-shown usage-focus:none;; click usage-meter;; wait-shown usage-action:agy2;; click usage-action:agy2;; wait-shown usage-confirm;; click usage-confirm;; wait-agy-synced agy2;; keys $USAGE/bin/agy 180\\r;; wait-agent antigravity;; wait-shown usage-peak:agy2:73;; click tab:0;; wait-shown usage-peak:agy1:11;; click usage-meter;; wait-shown usage-selected:agy1;; shot e2e-usage-agy-saved;; key esc;; sleep 300;; click tab:1;; wait-shown usage-peak:agy2:73;; click usage-meter;; wait-shown usage-selected:agy2;; write-file $USAGE/agy2.usage.json {};; click usage-refresh;; wait-shown usage-sync-failed:agy2;; expect-shown usage-peak:agy2:73;; write-file $USAGE/agy2.usage.json $(agy_usage 0.12);; click usage-refresh;; wait-shown usage-peak:agy2:88;; expect-hidden usage-sync-failed:agy2;; key esc;; sleep 300;; click tab:0;; wait-shown usage-peak:agy1:11;; restart-in-place;; sleep 2300;; wait-shown usage-peak:agy1:11;; wait-agy-synced agy2;; click tab:1;; wait-shown usage-peak:agy2:88;; quit"
 
     # Edits must not move an open tab to an unrelated login, even when the vault rejects
     # a rename or delete. A directory instead of a file simulates a failed vault deletion.
@@ -822,7 +860,7 @@ JSON
         printf '{"fixture":"%s"}\n' "$slot" > "$WORK/keyring/com.ternarycode.agy-accounts__${slot}.bin"
     done
     RENAME="click profile-more:one;; wait-shown profile-edit:one;; expect-hidden profile-remove:one;; click profile-edit:one;; wait-shown profile-id-field;; click profile-id-field;; key cmd+a"
-    MANAGE="sleep 1000;; action add-project $P1;; sleep 1000;; keys $USAGE/bin/agy 180\\r;; wait-agent antigravity;; wait-shown usage-peak:one:46;; action profiles;; wait-shown settings-body;; sleep 400;; scroll settings-body@0.5,0.5 -240;; sleep 400"
+    MANAGE="sleep 1000;; action add-project $P1;; sleep 1000;; keys $USAGE/bin/agy 180\\r;; wait-agent antigravity;; wait-shown usage-peak:one:46;; action profiles;; wait-shown settings-body;; wait-shown profile-more:one;; sleep 400"
     MANAGE+=";; $RENAME;; keys occupied;; click profile-save;; wait-toast already saved under occupied;; wait-agy-synced one;; expect-agy-profile one active=true saved=true groups=2;; expect-hidden profile-more:occupied"
     MANAGE+=";; $RENAME;; keys renamed;; click profile-save;; wait-agy-synced renamed;; wait-shown profile-more:renamed;; expect-hidden profile-more:one;; expect-agy-profile renamed active=true saved=true groups=2"
     MANAGE+=";; click profile-more:locked;; wait-shown profile-remove:locked;; click profile-remove:locked;; wait-shown profile-delete:locked;; click profile-delete:locked;; wait-toast Dev keyring delete failed;; expect-agy-profile locked saved=true active=false"
@@ -1045,6 +1083,41 @@ run settings-all-pages 60 "sleep 1000;; action add-project $P1;; sleep 1000;; ac
 AUTO_REPO="$WORK/auto-repo"
 mkdir -p "$AUTO_REPO"
 (cd "$AUTO_REPO" && git init -q -b main && printf 'keep\n' > keep.txt && printf 'line 1\nline 2\n' > edit.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm init)
+mkdir -p "$WORK/data-automations-narrow"
+printf '{"window":[20,50,780,590]}\n' > "$WORK/data-automations-narrow/settings.json"
+run automations-narrow 40 "sleep 1000;; action add-project $AUTO_REPO;; sleep 1100;; click nav:automations;; sleep 350;; click auto-empty-new;; wait-shown auto-modal;; sleep 300;; expect-width auto-modal 690 755;; expect-shown auto-modal-save;; shot e2e-auto-narrow;; scroll auto-modal-scroll -700;; sleep 400;; expect-shown auto-modal-save;; shot e2e-auto-narrow-scroll;; click auto-modal-cancel;; wait-hidden auto-modal;; quit"
+
+# The actual CLI must get the selected account, model and effort on both execution paths.
+# Return a model only for the pinned account, so querying the foreground profile would fail.
+if [ -z "$ONLY" ] || [[ "automations-model" == *"$ONLY"* ]]; then
+    MODEL_HOME="$WORK/automation-cli"
+    mkdir -p "$WORK/data-automations-model" "$MODEL_HOME"/{primary,second}
+    for account in primary second; do echo '{"access_token":"fixture"}' > "$MODEL_HOME/$account/auth.json"; done
+    cat > "$MODEL_HOME/codex" <<'SH'
+#!/bin/sh
+[ "${CODEX_HOME##*/}" = second ] || exit 1
+if [ "$1" = debug ] && [ "$2" = models ]; then
+    echo '{"models":[{"slug":"fixture-model","display_name":"Fixture Model","supported_reasoning_levels":[{"effort":"high"}]},{"slug":"hidden","visibility":"hide"}]}'
+    exit 0
+fi
+case " $* " in
+    *" --model fixture-model -c model_reasoning_effort=high "*) ;;
+    *) exit 2 ;;
+esac
+case " $* " in
+    *" exec "*) echo background >> "$CODEX_HOME/result" ;;
+    *) echo live >> "$CODEX_HOME/result" ;;
+esac
+echo FINISHED
+SH
+    chmod +x "$MODEL_HOME/codex"
+    cat > "$WORK/data-automations-model/settings.json" <<JSON
+{"profiles":[{"id":"primary","agent":"codex","config_dir":"$MODEL_HOME/primary","fallback_order":1},{"id":"second","agent":"codex","config_dir":"$MODEL_HOME/second","fallback_order":2}],
+ "presets":[{"id":"codex","name":"Codex","agent":"codex","command":"$MODEL_HOME/codex"}],"integrations":{"codex":"off"},"browser_agents":false}
+JSON
+    TERNARYCODE_AGENT_HOME="$MODEL_HOME" run automations-model 90 "sleep 1000;; action add-project $AUTO_REPO;; sleep 1200;; click nav:automations;; sleep 400;; click auto-empty-new;; wait-shown auto-modal;; sleep 300;; click auto-field-name;; keys Model test;; click auto-agent:shell;; sleep 250;; expect-hidden run-model;; click auto-agent:codex;; wait-shown run-model;; click select:auto-acc-sel;; wait-shown select-opt:auto-acc-sel:2;; click select-opt:auto-acc-sel:2;; sleep 300;; click run-model;; wait-shown run-model:fixture-model;; expect-hidden run-model:hidden;; shot e2e-auto-models;; click run-model:fixture-model;; wait-shown select:run-effort;; click select:run-effort;; wait-shown select-opt:run-effort:1;; click select-opt:run-effort:1;; sleep 250;; click auto-field-prompt;; keys Check this project;; click auto-ws:project;; sleep 300;; shot e2e-auto-selected;; click auto-modal-save-run;; wait-hidden auto-modal;; wait-automation Model test|clean;; expect-file $MODEL_HOME/second/result live;; click auto-tab:config;; sleep 300;; click auto-edit;; wait-shown auto-model:fixture-model;; wait-shown select:run-effort;; sleep 200;; click auto-exec:bg;; sleep 250;; click auto-modal-save-run;; wait-hidden auto-modal;; wait-automation Model test|clean;; expect-file $MODEL_HOME/second/result background;; click auto-tab:config;; sleep 250;; click auto-edit;; wait-shown auto-model:fixture-model;; sleep 250;; click auto-agent:claude;; wait-hidden auto-model:fixture-model;; expect-hidden select:run-effort;; click auto-modal-cancel;; quit"
+fi
+
 run automations-full 120 "sleep 1000;; action add-project $AUTO_REPO;; sleep 1200;; click nav:automations;; sleep 400;; expect-view automations;; expect-shown automations;; expect-shown auto-empty-new;; expect-shown auto-template:0;; shot e2e-automations-empty;; click auto-template:0;; wait-shown auto-modal;; shot e2e-automations-modal;; click auto-modal-mode:nl;; sleep 250;; click auto-nl-input;; sleep 150;; keys Every weekday at 09:00 check open PRs in a worktree using claude;; sleep 150;; click auto-nl-apply;; sleep 250;; wait-shown auto-field-name;; shot e2e-automations-nl-parsed;; click auto-modal-cancel;; wait-hidden auto-modal;; expect-automation-count 0;; click auto-empty-new;; wait-shown auto-modal;; click auto-field-name;; sleep 100;; keys Worktree Fixer;; sleep 100;; click auto-agent:shell;; sleep 150;; scroll auto-modal-scroll -120;; sleep 150;; click auto-field-prompt;; sleep 100;; keys echo patched-by-auto >> edit.txt && echo auto-diff-ready;; sleep 150;; click auto-modal-save-run;; wait-hidden auto-modal;; expect-automation-count 1;; wait-automation Worktree Fixer|needs-review;; expect-automation-files Worktree Fixer|1;; expect-automation-alerts 1;; expect-not-file $AUTO_REPO/edit.txt patched-by-auto;; shot e2e-automations-review;; click auto-run-review;; sleep 800;; expect-view focus;; wait-review Modified:edit.txt;; shot e2e-automations-review-diff;; click nav:automations;; sleep 400;; expect-view automations;; click auto-run-open;; sleep 500;; expect-view focus;; click nav:automations;; sleep 400;; expect-view automations;; click auto-run-mark-reviewed;; sleep 300;; wait-automation Worktree Fixer|clean;; expect-automation-alerts 0;; click auto-new;; wait-shown auto-modal;; click auto-field-name;; sleep 100;; keys Quiet Audit;; sleep 100;; click auto-agent:shell;; sleep 150;; scroll auto-modal-scroll -120;; sleep 150;; click auto-field-prompt;; sleep 100;; keys echo everything-clean;; sleep 150;; click auto-modal-save-run;; wait-hidden auto-modal;; expect-automation-count 2;; wait-automation Quiet Audit|clean;; expect-automation-files Quiet Audit|0;; expect-automation-alerts 0;; click auto-new;; wait-shown auto-modal;; click auto-field-name;; sleep 100;; keys Failing Check;; sleep 100;; click auto-agent:shell;; sleep 150;; scroll auto-modal-scroll -120;; sleep 150;; click auto-field-prompt;; sleep 100;; keys echo boom-failure >&2 && exit 1;; sleep 150;; scroll auto-modal-scroll -260;; sleep 200;; click auto-ws:project;; sleep 150;; click auto-modal-save-run;; wait-hidden auto-modal;; expect-automation-count 3;; wait-automation Failing Check|failed;; expect-automation-alerts 1;; click nav:inbox;; sleep 400;; expect-view inbox;; wait-shown inbox-auto-row:0;; shot e2e-inbox-automation;; click inbox-auto-open:0;; sleep 400;; expect-view automations;; click nav:inbox;; sleep 400;; wait-shown inbox-auto-seen:0;; click inbox-auto-seen:0;; sleep 300;; expect-automation-alerts 0;; click nav:automations;; sleep 400;; click auto-tab:config;; wait-shown auto-edit;; shot e2e-automations-config;; click auto-edit;; wait-shown auto-modal;; click auto-cadence:interval;; sleep 150;; click auto-modal-save;; wait-hidden auto-modal;; click auto-toggle-enabled;; sleep 250;; expect-automation-enabled Failing Check|false;; click auto-filter:paused;; sleep 250;; wait-shown auto-row-ix:0;; click auto-filter:all;; sleep 250;; click auto-delete;; wait-shown auto-delete-confirm;; click auto-delete-confirm;; sleep 250;; expect-automation-count 2;; click auto-new;; wait-shown auto-modal;; click auto-field-name;; sleep 100;; keys Slow Job;; sleep 100;; click auto-agent:shell;; sleep 150;; scroll auto-modal-scroll -120;; sleep 150;; click auto-field-prompt;; sleep 100;; keys sleep 30;; sleep 150;; click auto-modal-save-run;; wait-hidden auto-modal;; wait-automation Slow Job|running;; wait-shown auto-stop-now;; click auto-stop-now;; wait-automation Slow Job|cancelled;; click auto-delete;; wait-shown auto-delete-confirm;; click auto-delete-confirm;; sleep 250;; expect-automation-count 2;; click auto-templates-btn;; wait-shown auto-template:0;; shot e2e-automations-templates;; quit"
 if [ -d "$WORK/data-automations-full" ]; then
     cp -R "$WORK/data-automations-full" "$WORK/data-automations-persist"

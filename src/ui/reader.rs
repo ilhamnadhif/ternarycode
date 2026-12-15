@@ -1,18 +1,18 @@
-//! Non-editing projections. Folding, notebook output and restoration previews
+//! Non-editing projections. Notebook output and restoration previews
 //! never replace the actual editor buffer or save a projection to disk.
 use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc::Receiver;
-use std::time::Instant;
+use std::time::SystemTime;
 
 use eframe::egui::{self, Rect, RichText, Ui};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use serde_json::Value;
 use tc_core::ProjectId;
 
-use super::{inspect::background, kit, style};
+use super::{inspect::background, kit};
 use crate::actions::Action;
 use crate::app::App;
 use crate::editor::OpenFile;
@@ -39,9 +39,22 @@ impl Mode {
 #[derive(Default)]
 pub(crate) struct Reader {
     current: Option<View>,
-    history: VecDeque<(PathBuf, String, Instant)>,
+    history: VecDeque<Snapshot>,
+    loaded: bool,
     database_closed: Option<PathBuf>,
 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Snapshot {
+    path: PathBuf,
+    text: String,
+    at: SystemTime,
+    // A draft displaced by Restore is recoverable in memory only.
+    #[serde(skip)]
+    draft: bool,
+}
+
+fn history_path() -> PathBuf { crate::paths::data_dir().join("local-history.json") }
 
 struct View {
     path: PathBuf,
@@ -53,6 +66,7 @@ struct View {
     visible: Vec<usize>,
     folded: HashSet<usize>,
     selected: usize,
+    confirm_clear: bool,
     initialized: bool,
 }
 
@@ -74,16 +88,47 @@ impl Row {
 impl Reader {
     pub(super) fn start(&mut self, f: &OpenFile, mode: Mode) {
         self.current = Some(View { path: f.path.clone(), rev: f.rev, mode, table: None, request: None,
-            rows: Vec::new(), visible: Vec::new(), folded: HashSet::new(), selected: 0, initialized: false });
+            rows: Vec::new(), visible: Vec::new(), folded: HashSet::new(), selected: 0, confirm_clear: false, initialized: false });
     }
 
-    pub(crate) fn remember(&mut self, path: &Path, text: &str) {
-        if text.len() > 512 << 10 || self.history.front().is_some_and(|(p, last, _)| p == path && last == text) { return; }
-        self.history.push_front((path.into(), text.into(), Instant::now()));
+    fn load_history(&mut self, file: &Path) {
+        if self.loaded { return; }
+        self.loaded = true;
+        if let Some(bytes) = super::inspect::limited_read(file, 28 << 20)
+            && let Ok(history) = serde_json::from_slice(&bytes)
+        {
+            self.history = history;
+            self.trim();
+        }
+    }
+
+    fn trim(&mut self) {
         let mut bytes = 0;
-        self.history.retain(|(_, s, _)| { bytes += s.len(); bytes <= 4 << 20 });
+        self.history.retain(|s| {
+            if s.text.len() > 512 << 10 { return false; }
+            bytes += s.text.len();
+            bytes <= 4 << 20
+        });
         self.history.truncate(48);
     }
+
+    fn archive(&self) -> Option<Vec<u8>> {
+        serde_json::to_vec(&self.history.iter().filter(|s| !s.draft).collect::<Vec<_>>()).ok()
+    }
+
+    pub(crate) fn remember(&mut self, path: &Path, text: &str, draft: bool) -> bool {
+        if text.len() > 512 << 10 || path == history_path() { return false; }
+        self.load_history(&history_path());
+        if self.history.iter().find(|s| s.path == path).is_some_and(|s| s.text == text && s.draft == draft) { return false; }
+        self.history.push_front(Snapshot { path: path.into(), text: text.into(), at: SystemTime::now(), draft });
+        self.trim();
+        !draft
+    }
+
+    pub(crate) fn persist(&self, saver: &std::sync::Arc<crate::paths::Saver>, rt: &tokio::runtime::Runtime) {
+        if let Some(bytes) = self.archive() { saver.queue(rt, history_path(), bytes); }
+    }
+
 }
 
 fn markdown(src: &str, rows: &mut Vec<Row>) {
@@ -184,32 +229,11 @@ fn database(path: &Path, table: Option<&str>) -> Vec<Row> {
     rows
 }
 
-fn code_rows(src: &str, folds: &[(usize, usize, String)], mode: Mode, file: &Path) -> Vec<Row> {
+fn code_rows(src: &str, folds: &[(usize, usize, String)], mode: Mode) -> Vec<Row> {
     if mode == Mode::Outline {
         return folds.iter().map(|(line, _, name)| Row { line: Some(*line), code: true, ..Row::text(name) }).collect();
     }
-    let mut rows: Vec<_> = src.lines().take(30_000).enumerate().map(|(i, s)| Row { line: Some(i), code: true, ..Row::text(s) }).collect();
-    if mode == Mode::Blame {
-        if let Some(dir) = file.parent() && let Ok(result) = crate::platform::command("git").current_dir(dir)
-            .args(["--no-pager", "blame", "--no-progress", "--date=short", "-L", "1,+30000", "--"]).arg(file).output()
-            && result.status.success()
-        {
-            for (row, s) in rows.iter_mut().zip(String::from_utf8_lossy(&result.stdout).lines()) {
-                if let Some((info, _)) = s.split_once(") ") { row.note = format!("{info})"); }
-            }
-        } else { return vec![Row::text(t("Git blame requires a tracked file."))]; }
-    } else {
-        for &(start, end, _) in folds {
-            let stop = (end + 1).min(rows.len());
-            if let Some(row) = rows.get_mut(start) { row.end = row.end.max(stop); }
-        }
-        let mut stack = Vec::new();
-        for i in 0..rows.len() {
-            if rows[i].text.trim_end().ends_with('{') { stack.push(i); }
-            if rows[i].text.trim_start().starts_with('}') && let Some(a) = stack.pop() { rows[a].end = rows[a].end.max(i + 1); }
-        }
-    }
-    rows
+    src.lines().take(30_000).enumerate().map(|(i, s)| Row { line: Some(i), code: true, ..Row::text(s) }).collect()
 }
 
 impl App {
@@ -228,20 +252,20 @@ impl App {
         let mut restore = None;
         let mut jump = None;
         let mut table = None;
-        let versions: Vec<_> = self.reader.history.iter().filter(|(p, _, _)| p == &f.path).collect();
+        if mode == Mode::History { self.reader.load_history(&history_path()); }
+        let versions: Vec<_> = self.reader.history.iter().filter(|s| s.path == f.path).collect();
+        let mut clear = false;
         if !v.initialized {
             v.initialized = true;
             let file = f.path.clone();
-            let dirty = f.dirty();
             let table = v.table.clone();
-            let text = if mode == Mode::History { versions.get(v.selected).map(|s| s.1.clone()).unwrap_or_default() } else { f.text.clone() };
+            let text = if mode == Mode::History { versions.get(v.selected).map(|s| s.text.clone()).unwrap_or_default() } else { f.text.clone() };
             let folds = self.lsp.outline.get(&file).filter(|(r, _)| *r == f.rev).map(|(_, s)| s.iter()
                 .map(|s| (s.start as usize, s.end as usize, s.name.clone())).collect::<Vec<_>>()).unwrap_or_default();
             v.request = Some(background(self, move || match mode {
                 Mode::Tables => database(&file, table.as_deref()),
                 Mode::Preview => preview(&extension(&file), &text),
-                Mode::Blame if dirty => vec![Row::text(t("Save changes first to align Git blame with the editor."))],
-                _ => code_rows(&text, &folds, mode, &file),
+                _ => code_rows(&text, &folds, mode),
             }));
         }
         if let Some(request) = &v.request && let Ok(rows) = request.try_recv() {
@@ -250,7 +274,6 @@ impl App {
             v.request = None;
             v.folded.clear();
         }
-        let p = style::pal(ui);
         ui.scope_builder(egui::UiBuilder::new().max_rect(body.shrink(10.0)), |ui| {
             ui.set_clip_rect(body.intersect(ui.clip_rect()));
             ui.horizontal_wrapped(|ui| {
@@ -264,17 +287,41 @@ impl App {
                     if ui.button(t("Tables")).clicked() { table = Some(None); }
                 }
                 if mode == Mode::History {
-                    for (i, (_, _, when)) in versions.iter().enumerate() {
-                        if ui.selectable_label(i == v.selected, format!("#{} / {}", i + 1, super::status::short_age(*when))).clicked() {
-                            v.selected = i;
-                            v.initialized = false;
-                        }
+                    if !versions.is_empty() {
+                        let label = |i: usize| {
+                            let snapshot = versions[i];
+                            let time = chrono::DateTime::<chrono::Local>::from(snapshot.at);
+                            let stamp = format!("#{}  {}", i + 1, time.format("%Y-%m-%d %H:%M:%S"));
+                            if snapshot.draft { tf("Draft · {}", &[&stamp]) } else { stamp }
+                        };
+                        v.selected = v.selected.min(versions.len() - 1);
+                        let _picker = egui::ComboBox::from_id_salt("history-version")
+                            .selected_text(label(v.selected))
+                            .show_ui(ui, |ui| {
+                                for i in 0..versions.len() {
+                                    let choice = ui.selectable_label(i == v.selected, label(i));
+                                    #[cfg(debug_assertions)]
+                                    crate::devtest::record(format!("history-version:{i}"), choice.rect);
+                                    if choice.clicked() {
+                                        v.selected = i;
+                                        v.initialized = false;
+                                        v.confirm_clear = false;
+                                        v.request = None;
+                                    }
+                                }
+                            });
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record("history-picker", _picker.response.rect);
+                        if v.confirm_clear {
+                            if ui.button(t("Delete all versions of this file")).clicked() { clear = true; }
+                            if ui.button(t("Cancel")).clicked() { v.confirm_clear = false; }
+                        } else if ui.button(t("Clear file history")).clicked() { v.confirm_clear = true; }
                     }
                     if let Some(s) = versions.get(v.selected) && !f.read_only && v.initialized && v.request.is_none() {
                         let button = ui.button(t("Restore to editor"));
                         #[cfg(debug_assertions)]
                         crate::devtest::record("restore-snapshot", button.rect);
-                        if button.clicked() { restore = Some(s.1.clone()); }
+                        if button.clicked() { restore = Some(s.text.clone()); }
                     }
                 }
             });
@@ -282,7 +329,7 @@ impl App {
             if v.request.is_some() { ui.spinner(); return; }
             if v.rows.is_empty() {
                 ui.weak(match mode {
-                    Mode::History => t("No earlier saves in this session."),
+                    Mode::History => t("No earlier saves for this file."),
                     Mode::Outline => t("Start the language server to load symbols."),
                     _ => t("Nothing to preview."),
                 });
@@ -316,11 +363,6 @@ impl App {
                                 if hidden { v.folded.remove(&i); } else { v.folded.insert(i); }
                             }
                         }
-                        if mode == Mode::Blame && !row.note.is_empty() {
-                            let _note = ui.colored_label(p.text_faint, &row.note);
-                            #[cfg(debug_assertions)]
-                            crate::devtest::record(format!("blame-line:{i}"), _note.rect);
-                        }
                         let r = ui.add(egui::Label::new(text).extend().sense(egui::Sense::click()));
                         #[cfg(debug_assertions)]
                         crate::devtest::record(format!("reader-row:{i}"), r.rect);
@@ -335,8 +377,15 @@ impl App {
             if changed { v.visible.clear(); }
         });
         if let Some(next) = table { v.table = next; v.initialized = false; }
+        if clear {
+            self.reader.history.retain(|s| s.path != f.path);
+            self.reader.persist(&self.saver, &self.rt);
+            close = true;
+        }
         if let Some(text) = restore {
-            self.reader.remember(&f.path, &f.text);
+            if self.reader.remember(&f.path, &f.text, f.dirty()) {
+                self.reader.persist(&self.saver, &self.rt);
+            }
             if let Some(f) = self.editor_mut().and_then(|e| e.file_mut()) {
                 f.text = text;
                 f.preview = false;
@@ -357,5 +406,28 @@ impl App {
         if !close { self.reader.current = Some(v); }
         else if mode == Mode::Tables { self.reader.database_closed = Some(v.path); }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_survives_restart_without_unsaved_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("versions");
+        let path = dir.path().join("example.rs");
+        let mut reader = Reader::default();
+        reader.load_history(&file);
+        for n in 0..55 { reader.remember(&path, &n.to_string(), false); }
+        assert_eq!(reader.history.len(), 48);
+        reader.remember(&path, "draft", true);
+        crate::paths::write_private(&file, &reader.archive().unwrap()).unwrap();
+        let mut reopened = Reader::default();
+        reopened.load_history(&file);
+        assert_eq!(reopened.history[0].text, "54");
+        assert_eq!(reopened.history[0].path, path);
+        assert_eq!(reopened.history.len(), 47);
     }
 }

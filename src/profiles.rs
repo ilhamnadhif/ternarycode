@@ -116,6 +116,43 @@ impl ProfileRuntime {
         !wk_expired && self.usage.window_weekly.used_percent.is_some_and(|u| u >= 99.5)
     }
 
+    /// A live provider report can arrive without a corresponding CLI error.
+    /// Cached reports, local token budgets and rounded percentages are display-only.
+    pub(crate) fn quota_hit(&self, prof: &AgentProfile, unix: i64) -> Option<RateLimitHit> {
+        let fetched = self.usage.quota_fetched_at_unix?;
+        if !(0..300).contains(&unix.saturating_sub(fetched))
+            || self.auth_status(prof) == AuthStatus::NotSignedIn
+            || !self.is_quota_exhausted(prof, unix)
+        {
+            return None;
+        }
+        let mut reset = None;
+        if self.usage.quota_groups.is_empty() {
+            for window in [&self.usage.window_5h, &self.usage.window_weekly] {
+                if window.used_percent.is_some_and(|pct| pct >= 100.0)
+                    && let Some(at) = window.resets_at_unix.filter(|&at| at > unix)
+                {
+                    reset = reset.max(Some(at));
+                }
+            }
+        } else {
+            // A group becomes usable when all of its exhausted windows reset.
+            // The account becomes usable as soon as one such group recovers.
+            for group in self.usage.quota_groups.iter().filter(|g| !g.buckets.is_empty()) {
+                let at = group.buckets.iter().filter(|b| b.remaining_fraction <= 0.0)
+                    .filter_map(|b| b.resets_at_unix).filter(|&t| t > unix).max()?;
+                reset = Some(reset.map_or(at, |prev| prev.min(at)));
+            }
+        }
+        let seconds = reset?.saturating_sub(unix);
+        if seconds > 32 * 86400 { return None; }
+        Some(RateLimitHit {
+            reason: crate::i18n::t("Provider reported 100% usage").into(),
+            pattern: "quota exhausted",
+            retry_after: Some(Duration::from_secs(seconds as u64)),
+        })
+    }
+
     /// Percentage of the 5-hour rolling window already USED (`0.0..=100.0`).
     /// Prefers server-reported quota (e.g. Codex `rate_limits.primary`), else computes from
     /// `limit_5h_tokens` (or legacy `daily_token_budget`).
@@ -1133,31 +1170,20 @@ fn parse_wall_clock_reset(slice: &str) -> Option<Duration> {
 /// limit. Prefers profiles of the same `AgentKind` first, then falls back across providers if
 /// `policy.cross_provider` is enabled.
 pub fn pick_failover_profile<'a>(
-    profiles: &'a [AgentProfile],
+    profiles: impl IntoIterator<Item = &'a AgentProfile>,
     runtime: &std::collections::HashMap<String, ProfileRuntime>,
     current_id: &str,
     current_agent: AgentKind,
     policy: &FailoverSettings,
     now: Instant,
 ) -> Option<&'a AgentProfile> {
-    let mut ordered: Vec<&AgentProfile> = profiles
-        .iter()
+    profiles.into_iter()
         .filter(|p| p.enabled && p.id != current_id)
-        // Antigravity switching is strictly manual (never auto-failover agy -> agy).
+        .filter(|p| policy.cross_provider || p.agent == current_agent)
+        // Antigravity accounts share one device login. Changing it is manual.
         .filter(|p| !(current_agent == AgentKind::Antigravity && p.agent == AgentKind::Antigravity))
         .filter(|p| runtime.get(&p.id).is_none_or(|rt| rt.is_ready(p, now)))
-        .collect();
-    ordered.sort_by_key(|p| (p.fallback_order, p.id.as_str()));
-    // Same provider first (except Antigravity, which never auto-failovers within itself).
-    if current_agent != AgentKind::Antigravity
-        && let Some(same) = ordered.iter().copied().find(|p| p.agent == current_agent)
-    {
-        return Some(same);
-    }
-    if policy.cross_provider {
-        return ordered.into_iter().next();
-    }
-    None
+        .min_by_key(|p| (p.agent != current_agent, p.fallback_order, p.id.as_str()))
 }
 
 /// Writes a concise handoff note containing the interrupted task, recent terminal output, and
@@ -1412,6 +1438,42 @@ Enter to confirm · Esc to cancel";
         assert!(!out.contains("eyJhbGciOiJIUzI1NiJ9"), "{out}");
         assert!(!out.contains("my-super-secret-val"), "{out}");
         assert!(out.contains("[REDACTED]"), "{out}");
+    }
+
+    #[test]
+    fn automatic_switch_requires_current_provider_quota_and_an_unexpired_reset() {
+        let mut rt = ProfileRuntime::default();
+        let prof = AgentProfile { agent: AgentKind::Codex, ..Default::default() };
+        rt.usage.window_5h.used_percent = Some(100.0);
+        rt.usage.window_5h.resets_at_unix = Some(2000);
+        assert!(rt.quota_hit(&prof, 1000).is_none());
+        rt.usage.quota_fetched_at_unix = Some(1000);
+        assert_eq!(rt.quota_hit(&prof, 1000).unwrap().retry_after, Some(Duration::from_secs(1000)));
+        assert!(rt.quota_hit(&prof, 1300).is_none());
+        rt.usage.window_5h.used_percent = Some(99.9);
+        assert!(rt.quota_hit(&prof, 1000).is_none());
+        rt.usage.window_weekly.used_percent = Some(100.0);
+        rt.usage.window_weekly.resets_at_unix = Some(1100);
+        assert_eq!(rt.quota_hit(&prof, 1000).unwrap().retry_after, Some(Duration::from_secs(100)));
+        assert!(rt.quota_hit(&prof, 1100).is_none());
+        rt.usage.signed_in = Some(false);
+        assert!(rt.quota_hit(&prof, 1000).is_none());
+    }
+
+    #[test]
+    fn model_groups_must_all_be_blocked_before_switching() {
+        use tc_agent::sessions::{QuotaBucket, QuotaGroup};
+        let prof = AgentProfile { agent: AgentKind::Antigravity, ..Default::default() };
+        let mut rt = ProfileRuntime::default();
+        let empty = |at| QuotaBucket { remaining_fraction: 0.0, resets_at_unix: Some(at), ..Default::default() };
+        rt.usage.quota_fetched_at_unix = Some(1000);
+        rt.usage.quota_groups = vec![
+            QuotaGroup { buckets: vec![empty(1200), empty(1300)], ..Default::default() },
+            QuotaGroup { buckets: vec![QuotaBucket { remaining_fraction: 0.5, ..empty(1400) }], ..Default::default() },
+        ];
+        assert!(rt.quota_hit(&prof, 1000).is_none());
+        rt.usage.quota_groups[1].buckets[0].remaining_fraction = 0.0;
+        assert_eq!(rt.quota_hit(&prof, 1000).unwrap().retry_after, Some(Duration::from_secs(300)));
     }
 
     #[test]

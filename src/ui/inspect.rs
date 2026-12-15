@@ -316,7 +316,6 @@ impl App {
                 if let Some(ex) = self.explorer_mut(project) { ex.reveal(&loc.path); }
             }
             _ => {
-                self.outputs.mention(project, key.pane, loc.path.clone());
                 self.focus_pane(key.pane);
                 if action == PathAction::Beside && let Some(p) = self.project_mut(project) { p.stage_split = true; }
                 if media(&loc.path) {

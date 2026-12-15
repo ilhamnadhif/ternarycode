@@ -152,7 +152,7 @@ impl App {
                 Some((pair_url, code, endpoint, preview, loopback)) => {
                     raised(ui, 16, |ui| {
                         let card_inner_w = ui.available_width();
-                        let col_w = (card_inner_w - 176.0 - 24.0).max(160.0);
+                        let col_w = (card_inner_w - 176.0 - 24.0).clamp(160.0, 480.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 24.0;
                             let (qr, _) = ui.allocate_exact_size(vec2(176.0, 176.0), Sense::hover());

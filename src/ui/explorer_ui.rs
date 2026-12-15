@@ -20,6 +20,9 @@ const ROW_PITCH: f32 = 27.0;
 /// The foot of the column: how much changed, new file and folder.
 const FOOT_H: f32 = 24.0;
 const INDENT: f32 = 14.0;
+const CARET_SPACE: f32 = 16.0;
+const ICON_SIZE: f32 = 18.0;
+const ICON_GAP: f32 = 7.0;
 /// Room around the column's parts.
 const PAD_X: f32 = 8.0;
 
@@ -59,7 +62,7 @@ impl App {
     }
 
     /// The Files column: a filter, the tree (or the files that match the filter), and at the foot
-    /// how many files changed (and how many an agent changed) with New File / New Folder buttons.
+    /// how many files changed with New File / New Folder buttons.
     /// `embedded`: true when shown inside expanded 2-column `code_drawer` (paints right divider + hide button).
     pub fn files_column_ex(&mut self, ui: &mut Ui, area: Rect, embedded: bool) {
         let p = style::pal(ui);
@@ -80,7 +83,7 @@ impl App {
         let changed = git.as_ref().map_or(0, |g| g.changes.len());
         let head = Rect::from_min_size(pos2(area.left(), area.top() + 10.0), vec2(area.width(), 0.0));
 
-        // The foot: how many changed (and by which agent), new file, new folder.
+        // The foot: how many changed, new file, new folder.
         let foot = Rect::from_min_max(pos2(area.left() + PAD_X, area.bottom() - 8.0 - FOOT_H), pos2(area.right() - PAD_X, area.bottom() - 8.0));
         let cy = foot.center().y;
         let buttons_w = 24.0 * 2.0 + 2.0;
@@ -112,36 +115,10 @@ impl App {
             let painter = ui.painter();
             let mono = style::mono(style::DATA);
             let room = foot.right() - buttons_w - 6.0;
-            let mut job = egui::text::LayoutJob::simple_singleline(crate::i18n::tf("{} changed", &[&changed.to_string()]), mono.clone(), p.text_faint);
+            let mut job = egui::text::LayoutJob::simple_singleline(crate::i18n::tf("{} changed", &[&changed.to_string()]), mono, p.text_faint);
             job.wrap = egui::text::TextWrapping::truncate_at_width((room - foot.left()).max(0.0));
             let g = painter.layout_job(job);
-            let mut x = foot.left() + g.size().x;
             painter.galley(pos2(foot.left(), cy - g.size().y / 2.0), g, p.text_faint);
-            // How many of them an agent changed (the one that changed most of them).
-            let mut counts = [0usize; tc_core::agent::AgentKind::ALL.len()];
-            if let (Some(t), Some(g)) = (self.agent_touched.get(&pid), git.as_ref()) {
-                for (path, k) in t {
-                    if g.changes.contains_key(path)
-                        && let Some(idx) = tc_core::agent::AgentKind::ALL.iter().position(|a| a == k)
-                    {
-                        counts[idx] += 1;
-                    }
-                }
-            }
-            if let Some((idx, &n)) = counts.iter().enumerate().max_by_key(|(_, c)| **c).filter(|(_, c)| **c > 0) {
-                let k = tc_core::agent::AgentKind::ALL[idx];
-                let name = k.label().split(' ').next().unwrap_or(k.label());
-                let tg = painter.layout_no_wrap(crate::i18n::tf("{} reported by {}", &[&n.to_string(), name]), mono, p.text_faint);
-                let logo = super::agent_logo::has(k);
-                if x + 6.0 + if logo { 16.0 + 6.0 } else { 0.0 } + tg.size().x < room {
-                    x += 6.0;
-                    if logo {
-                        kit::paint_agent_badge(painter, Rect::from_min_size(pos2(x, cy - 8.0), vec2(16.0, 16.0)), k, &p);
-                        x += 16.0 + 6.0;
-                    }
-                    painter.galley(pos2(x, cy - tg.size().y / 2.0), tg, p.text_faint);
-                }
-            }
         }
         let buttons: [(&str, String, bool); 2] = [
             (icons::PLUS, t("New File…").to_string(), true),
@@ -297,7 +274,7 @@ impl App {
                         ui.painter().rect_filled(rect, CornerRadius::same(style::RADIUS), p.hover);
                     }
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    icons::paint_entry_icon(ui.painter(), pos2(rect.left() + 8.0 + 7.0, rect.center().y), 14.0, &name, false, false, false, false, &p);
+                    icons::paint_entry_icon(ui.painter(), pos2(rect.left() + 8.0 + ICON_SIZE * 0.5, rect.center().y), ICON_SIZE, &name, false, false, false, false, &p);
                     // The list's paths are the project's (`project_files`): relative to its folder.
                     let folder = path.parent().map(|d| d.strip_prefix(root).unwrap_or(d).to_string_lossy().into_owned()).unwrap_or_default();
                     let mut job = egui::text::LayoutJob::default();
@@ -307,7 +284,7 @@ impl App {
                     }
                     job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 36.0).max(10.0));
                     let g = ui.painter().layout_job(job);
-                    ui.painter().galley(pos2(rect.left() + 8.0 + 14.0 + 6.0, rect.center().y - g.size().y / 2.0), g, p.text);
+                    ui.painter().galley(pos2(rect.left() + 8.0 + ICON_SIZE + ICON_GAP, rect.center().y - g.size().y / 2.0), g, p.text);
                     if resp.double_clicked() && !mods.shift && !mods.command {
                         filtered_interacted = true;
                         click = Some(Click::Open(abs.clone()));
@@ -471,7 +448,7 @@ impl App {
                             Row::More { depth, count } => {
                                 paint_guides(&painter, depth, None);
                                 painter.text(
-                                    pos2(rect.left() + 8.0 + depth as f32 * INDENT + 16.0, rect.center().y),
+                                    pos2(rect.left() + 8.0 + depth as f32 * INDENT + CARET_SPACE, rect.center().y),
                                     Align2::LEFT_CENTER,
                                     crate::i18n::tf("… {} more", &[&count.to_string()]),
                                     egui::FontId::proportional(style::SMALL),
@@ -480,10 +457,10 @@ impl App {
                             }
                             Row::New { depth, folder } => {
                                 paint_guides(&painter, depth, None);
-                                let x = rect.left() + 8.0 + depth as f32 * INDENT;
-                                let icon = if folder { icons::FOLDER_SIMPLE } else { icons::FILE };
-                                painter.text(pos2(x + 7.0, rect.center().y), Align2::CENTER_CENTER, icon, style::icon_font(14.0), p.folder);
-                                let fl = (x + 18.0).min((rect.right() - 52.0).max(rect.left() + 8.0));
+                                let x = rect.left() + 8.0 + depth as f32 * INDENT + CARET_SPACE;
+                                icons::paint_entry_icon(&painter, pos2(x + ICON_SIZE * 0.5, rect.center().y),
+                                    ICON_SIZE, "", folder, false, false, false, &p);
+                                let fl = (x + ICON_SIZE + ICON_GAP - 2.0).min((rect.right() - 52.0).max(rect.left() + 8.0));
                                 let field = Rect::from_min_max(pos2(fl, rect.top() + 1.0), pos2((rect.right() - 4.0).max(fl + 16.0), rect.bottom() - 1.0));
                                 if let Some(o) = self.name_field(ui, pid, field, edit_id) {
                                     outcome = Some(o);
@@ -545,8 +522,7 @@ impl App {
                                 let change = git.as_ref().and_then(|g| g.changes.get(&entry.path)).copied();
                                 let dir_changed = entry.is_dir
                                     && git.as_ref().is_some_and(|g| g.changed_dirs.contains(&entry.path));
-                                // A folder: its caret, then its icon; a file: its icon where a
-                                // folder's caret would be.
+                                // Keep sibling file and directory names aligned at each depth.
                                 let mut x = rect.left() + 8.0 + depth as f32 * INDENT;
                                 if entry.is_dir {
                                     painter.text(
@@ -556,16 +532,16 @@ impl App {
                                         style::icon_font(10.0),
                                         p.text_faint,
                                     );
-                                    x += 10.0 + 6.0;
                                 }
+                                x += CARET_SPACE;
                                 let mut name_color = if is_sel { p.text } else { p.text_muted };
                                 if entry.dimmed {
                                     name_color = p.text_faint;
                                 }
                                 icons::paint_entry_icon(
                                     &painter,
-                                    pos2(x + 7.0, rect.center().y),
-                                    14.0,
+                                    pos2(x + ICON_SIZE * 0.5, rect.center().y),
+                                    ICON_SIZE,
                                     &entry.name,
                                     entry.is_dir,
                                     open,
@@ -573,7 +549,7 @@ impl App {
                                     entry.dimmed,
                                     &p,
                                 );
-                                x += 14.0 + 6.0;
+                                x += ICON_SIZE + ICON_GAP;
                                 if renaming {
                                     let fl = (x - 2.0).min((rect.right() - 52.0).max(rect.left() + 8.0));
                                     let field = Rect::from_min_max(pos2(fl, rect.top() + 1.0), pos2((rect.right() - 4.0).max(fl + 16.0), rect.bottom() - 1.0));
@@ -589,13 +565,6 @@ impl App {
                                     right -= g.size().x;
                                     painter.galley(pos2(right, rect.center().y - g.size().y / 2.0), g, change_color(c, &p));
                                     right -= 6.0;
-                                    // Changed by an agent while it worked: its logo (only when room allows).
-                                    if right - 17.0 > x + 24.0
-                                        && let Some(k) = self.agent_touched.get(&pid).and_then(|t| t.get(&entry.path).copied()).filter(|k| super::agent_logo::has(*k))
-                                    {
-                                        super::agent_logo::paint(&painter, Rect::from_min_size(pos2(right - 11.0, rect.center().y - 5.5), vec2(11.0, 11.0)), k, p.text, false);
-                                        right -= 11.0 + 6.0;
-                                    }
                                 } else if dir_changed && right - 12.0 > x + 16.0 {
                                     painter.circle_filled(pos2(right - 3.0, rect.center().y), 2.5, style::soft(p.accent_text, 0.8));
                                     right -= 6.0 + 6.0;

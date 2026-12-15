@@ -598,6 +598,7 @@ impl App {
                         keep = false;
                     }
                 }
+                Dialog::Delegate(form) => keep = self.delegate_dialog(ui, form),
                 Dialog::RunAgent { selected, session, place, wt, models } => {
                     keep = self.run_agent_dialog(ui, selected, session, place, wt, models, enter);
                 }
@@ -1327,11 +1328,20 @@ fn install_preview(ui: &mut Ui, path: &std::path::Path, before: Option<&str>, di
 const NO_HOOKS_ID: &str = "run-agent-no-hooks";
 
 impl App {
-    fn run_model_picker(&self, ui: &mut Ui, preset: &tc_core::agent::Preset, picker: &mut Picker) {
+    pub(super) fn run_model_picker(&self, ui: &mut Ui, preset: &tc_core::agent::Preset, picker: &mut Picker, account: Option<&str>, default_label: Option<&str>) {
         let p = style::pal(ui);
         if let Some(rx) = &mut picker.pending {
             match rx.try_recv() {
-                Ok(result) => { picker.catalog = Some(result); picker.pending = None; }
+                Ok(result) => {
+                    if let (Ok(catalog), Some(saved)) = (&result, &picker.selected)
+                        && let Some(found) = catalog.models.iter().find(|m| m.id == saved.id)
+                        && picker.effort.as_ref().is_none_or(|e| found.efforts.contains(e))
+                    {
+                        picker.selected = Some(found.clone());
+                    }
+                    picker.catalog = Some(result);
+                    picker.pending = None;
+                }
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                     picker.catalog = Some(Err(t("Lookup interrupted. Try again.").into()));
                     picker.pending = None;
@@ -1340,8 +1350,8 @@ impl App {
             }
         }
         let load = |picker: &mut Picker| {
-            *picker = Picker::default();
-            match self.model_target(preset.clone(), self.active, None) {
+            picker.reset_catalog();
+            match self.model_target(preset.clone(), self.active, account) {
                 Ok(target) => {
                     picker.pending = Some(self.load_models(&target, false));
                     picker.target = Some(target);
@@ -1351,7 +1361,8 @@ impl App {
         };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let current = picker.selected.as_ref().map_or(t("Preset default"), |m| &m.label);
+            let empty = default_label.unwrap_or_else(|| t("Choose model"));
+            let current = picker.selected.as_ref().map_or(empty, |m| &m.label);
             let length = current.chars().count();
             let short = if length > 31 {
                 format!("{}...{}", current.chars().take(17).collect::<String>(), current.chars().skip(length - 11).collect::<String>())
@@ -1377,7 +1388,9 @@ impl App {
                         load(picker);
                     }
                 });
-                if kit::menu_item(ui, picker.selected.is_none().then_some(icons::CHECK), t("Preset default"), None, false).clicked() {
+                if let Some(label) = default_label
+                    && kit::menu_item(ui, picker.selected.is_none().then_some(icons::CHECK), label, None, false).clicked()
+                {
                     picker.selected = None;
                     picker.effort = None;
                     ui.close();
@@ -1389,6 +1402,10 @@ impl App {
                         let account = picker.target.as_ref().and_then(|t| t.profile.as_ref()).map(|pr| &*pr.id);
                         let source = account.map_or_else(|| c.source.to_string(), |id| format!("{id} / {}", c.source));
                         ui.label(RichText::new(source).size(style::SMALL).color(p.text_muted));
+                        if picker.selected.as_ref().is_some_and(|m| !c.models.iter().any(|found| found.id == m.id
+                            && picker.effort.as_ref().is_none_or(|e| found.efforts.contains(e)))) {
+                            ui.colored_label(p.warn, t("The saved model or effort is missing from this catalog."));
+                        }
                         kit::menu_sep(ui);
                         egui::ScrollArea::vertical().id_salt("model-list").max_height(238.0).auto_shrink([false, true]).show(ui, |ui| {
                             let mut any = false;
@@ -1417,7 +1434,7 @@ impl App {
                 }
             } else if picker.pending.is_some() {
                 ui.spinner();
-            } else if picker.selected.is_none() {
+            } else if default_label.is_some() && picker.selected.is_none() {
                 ui.label(RichText::new(t("Uses saved CLI settings")).color(p.text_muted).size(style::SMALL));
             }
         });
@@ -1740,7 +1757,7 @@ impl App {
                         });
                     }
                     if (wt.on || *session == 0) && agent.is_some_and(|a| a != AgentKind::Custom) && let Some(preset) = &chosen {
-                        option_row(ui, t("Model"), &mut |ui| self.run_model_picker(ui, preset, models));
+                        option_row(ui, t("Model"), &mut |ui| self.run_model_picker(ui, preset, models, None, Some(t("Preset default"))));
                     }
                     if wt.on
                         && let Some(r) = &root

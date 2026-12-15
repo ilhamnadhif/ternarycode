@@ -1409,7 +1409,6 @@ impl App {
         let filtering = !q.is_empty();
         let shown: Vec<usize> = r.files.iter().enumerate().filter(|(_, f)| !filtering || f.path.to_lowercase().contains(&q)).map(|(i, _)| i).collect();
         let run_kind = r.run.as_ref().and_then(|(a, _, _)| tc_core::agent::AgentKind::ALL.iter().copied().find(|k| k.label() == a));
-        let touched = self.agent_touched.get(&r.project);
         // The commit box takes the files not committed yet: a box before each says in or out.
         let ship_out = self.ship.get(&r.project).map(|s| &s.out);
         let cb_col = has_box && r.files.iter().any(|f| r.uncommitted.contains(&f.path));
@@ -1472,9 +1471,7 @@ impl App {
                         Some(old) => format!("← {old}"),
                         None => folder,
                     };
-                    let agent = touched
-                        .and_then(|t| t.get(&r.root.join(&f.path)).copied())
-                        .or((base == Base::Run).then_some(run_kind).flatten())
+                    let agent = (base == Base::Run).then_some(run_kind).flatten()
                         .filter(|k| super::agent_logo::has(*k));
                     // A worktree's file not committed yet: a dot after its name.
                     let loose = base == Base::Branch && r.branch.as_ref().is_some_and(|b| b.uncommitted.contains(&f.path));

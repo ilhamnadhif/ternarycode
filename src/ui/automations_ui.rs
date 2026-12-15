@@ -1608,11 +1608,17 @@ fn draw_config_tab(ui: &mut Ui, auto: &Automation) -> bool {
             .profile_id
             .clone()
             .unwrap_or_else(|| t("Auto-failover (healthy pool)").to_string());
-        let rows: [(&str, String); 9] = [
+        let rows = [
             (t("Schedule"), auto.schedule.preview_sentence()),
             (t("Project"), format!("{}  ({})", auto.project_name, crate::paths::contract_tilde(&auto.project_path))),
             (t("Agent"), automation_agent_label(auto.agent).to_string()),
             (t("Account"), if auto.agent == AgentKind::Custom { t("N/A (shell)").to_string() } else { account_val }),
+            (t("Model"), match &auto.model {
+                Some(m) => m.effort.as_ref().map_or_else(|| m.id.clone(), |e| format!("{} · {e}", m.id)),
+                None if auto.agent == AgentKind::Custom => t("N/A (shell)").into(),
+                None if auto.execution_mode == ExecutionMode::LiveSession => t("Preset default").into(),
+                None => t("CLI default").into(),
+            }),
             (t("Execution"), match auto.execution_mode {
                 ExecutionMode::LiveSession => t("Live session — interactive terminal tab listed under Active").to_string(),
                 ExecutionMode::Background => t("Background — silent headless run off the UI thread").to_string(),
@@ -1692,9 +1698,9 @@ impl App {
         kit::paint_hints(ui.painter(), pos2(foot.left() + 18.0, foot.center().y), &hints, &p);
     }
 
-    /// Centered fixed-size Slate modal for creating or editing an automation.
+    /// Keep the actions visible while the form scrolls on smaller windows.
     pub(super) fn automation_editor_modal(&mut self, ctx: &egui::Context) {
-        let Some(mut draft) = self.automation_draft.clone() else {
+        let Some(mut draft) = self.automation_draft.take() else {
             return;
         };
         let dark = ctx.global_style().visuals.dark_mode;
@@ -1722,7 +1728,7 @@ impl App {
         let sub = if draft.nl_mode {
             t("Describe what should run and when — we'll fill the schedule, isolation, and prompt.")
         } else {
-            t("Schedule a background agent or command with isolated sessions and worktrees.")
+            t("Set a task, schedule and permissions for this project.")
         };
 
         let mut cancel = false;
@@ -1731,50 +1737,47 @@ impl App {
         let mut modal_rect = Rect::NOTHING;
 
         // Fixed body height so switching NL/Manual or cadence never jumps the modal height!
-        let body_h = (ctx.content_rect().height() - 190.0).clamp(320.0, 560.0);
+        let body_h = (ctx.content_rect().height() - 222.0).clamp(148.0, 720.0);
         let now = now_epoch_secs();
-        let sched_preview = draft.build_schedule(now);
+
 
         let modal = egui::Modal::new(egui::Id::new("automation-editor-modal"))
             .frame(dialogs::frame(ctx))
             .backdrop_color(dialogs::scrim(dark))
             .show(ctx, |ui| {
-                dialogs::begin(ui, 628.0);
+                dialogs::begin(ui, 1176.0);
                 if dialogs::header(ui, icons::CLOCK, p.accent, title, Some(sub)) {
                     cancel = true;
                 }
 
                 dialogs::body(ui, |ui| {
+                    let w = ui.available_width();
+
+                    // Mode switch (only when creating or anytime for quick prompt drafting).
+                    let modes = [
+                        kit::Seg::new(t("Configure manually"), t("Set schedule, agent, prompt, and isolation")),
+                        kit::Seg::new(t("Create with prompt"), t("Describe your automation in plain language"))
+                            .icon(icons::SPARKLE),
+                    ];
+                    let mode_on = usize::from(draft.nl_mode);
+                    let (mr, _) = ui.allocate_exact_size(vec2(w, kit::SEGMENTED_H), Sense::hover());
+                    let seg_rects = kit::segment_rects(mr, 2);
+                    #[cfg(debug_assertions)]
+                    {
+                        crate::devtest::record("auto-modal-mode:manual", seg_rects[0]);
+                        crate::devtest::record("auto-modal-mode:nl", seg_rects[1]);
+                    }
+                    let _ = seg_rects;
+                    if let Some(i) = kit::segmented_in(ui, mr, ui.id().with("auto-mode-seg"), &modes, mode_on) {
+                        draft.nl_mode = i == 1;
+                        self.automation_modal_err = None;
+                    }
                     let scroll_out = egui::ScrollArea::vertical()
-                        .id_salt(("auto-modal-scroll", self.automation_modal_seq))
+                        .id_salt(("auto-modal-scroll", self.automation_modal_seq, draft.nl_mode))
                         .min_scrolled_height(body_h)
                         .max_height(body_h)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            let w = ui.available_width();
-
-                            // Mode switch (only when creating or anytime for quick prompt drafting).
-                            let modes = [
-                                kit::Seg::new(t("Configure manually"), t("Set schedule, agent, prompt, and isolation")),
-                                kit::Seg::new(t("Create with prompt"), t("Describe your automation in plain language"))
-                                    .icon(icons::SPARKLE),
-                            ];
-                            let mode_on = usize::from(draft.nl_mode);
-                            let (mr, _) = ui.allocate_exact_size(vec2(w, kit::SEGMENTED_H), Sense::hover());
-                            let seg_rects = kit::segment_rects(mr, 2);
-                            #[cfg(debug_assertions)]
-                            {
-                                crate::devtest::record("auto-modal-mode:manual", seg_rects[0]);
-                                crate::devtest::record("auto-modal-mode:nl", seg_rects[1]);
-                            }
-                            let _ = seg_rects;
-                            if let Some(i) = kit::segmented_in(ui, mr, ui.id().with("auto-mode-seg"), &modes, mode_on) {
-                                draft.nl_mode = i == 1;
-                                self.automation_modal_err = None;
-                            }
-
-                            ui.add_space(12.0);
-
                             if draft.nl_mode {
                                 modal_card(ui, t("Describe your automation"), |ui| {
                                     ui.label(
@@ -1820,492 +1823,21 @@ impl App {
                                     });
                                 });
                             } else {
-                                // ----- Card 1: Name, Project, Agent, Account -----
-                                modal_card(ui, t("General"), |ui| {
-                                    form_row(ui, t("Name"), t("Short title shown in Automations and Inbox"), |ui| {
-                                        let r = kit::field(
-                                            ui,
-                                            egui::Id::new("auto-field-name"),
-                                            &mut draft.name,
-                                            None,
-                                            t("Nightly Bug Sweep"),
-                                            260.0,
-                                            false,
-                                        );
-                                        #[cfg(debug_assertions)]
-                                        crate::devtest::record("auto-field-name", r.rect);
-                                        let _ = r;
+                                let wide = ui.available_width() >= 1000.0;
+                                if wide {
+                                    ui.spacing_mut().item_spacing.x = 20.0;
+                                    ui.columns(2, |columns| {
+                                        self.automation_general(&mut columns[0], &mut draft, &project_choices);
+                                        automation_prompt(&mut columns[0], &mut draft, true);
+                                        automation_schedule(&mut columns[1], &mut draft, now);
+                                        automation_guardrails(&mut columns[1], &mut draft);
                                     });
-
-                                    form_divider(ui);
-                                    form_row(ui, t("Project"), t("Repository where this automation runs"), |ui| {
-                                        if project_choices.is_empty() {
-                                            ui.label(
-                                                RichText::new(t("No projects in workspace"))
-                                                    .font(FontId::proportional(style::SMALL))
-                                                    .color(p.warn),
-                                            );
-                                        } else {
-                                            let names: Vec<&str> = project_choices.iter().map(|(_, n)| n.as_str()).collect();
-                                            let cur = project_choices
-                                                .iter()
-                                                .find(|(pp, _)| *pp == draft.project_path)
-                                                .map(|(_, n)| n.as_str())
-                                                .unwrap_or(names[0]);
-                                            if let Some(ix) = kit::select(ui, "auto-proj-sel", cur, &names, 200.0) {
-                                                draft.project_path = project_choices[ix].0.clone();
-                                                draft.project_name = project_choices[ix].1.clone();
-                                            }
-                                        }
-                                    });
-
-                                    form_divider(ui);
-                                    // Agent selector as clickable segmented pills (one click, zero dropdown friction!).
-                                    ui.add_space(4.0);
-                                    ui.label(RichText::new(t("Agent")).font(style::medium(style::BODY)).color(p.text));
-                                    ui.add_space(6.0);
-                                    let agents = [
-                                        (AgentKind::Claude, "Claude", "auto-agent:claude"),
-                                        (AgentKind::Codex, "Codex", "auto-agent:codex"),
-                                        (AgentKind::Antigravity, "Antigravity", "auto-agent:antigravity"),
-                                        (AgentKind::OpenCode, "OpenCode", "auto-agent:opencode"),
-                                        (AgentKind::Devin, "Devin", "auto-agent:devin"),
-                                        (AgentKind::Custom, "Shell", "auto-agent:shell"),
-                                    ];
-                                    let agent_segs: Vec<kit::Seg> = agents
-                                        .iter()
-                                        .map(|(k, lbl, _)| {
-                                            let s = kit::Seg::new(lbl, automation_agent_label(*k));
-                                            if *k == AgentKind::Custom {
-                                                s.icon(icons::TERMINAL)
-                                            } else {
-                                                s.agent(*k)
-                                            }
-                                        })
-                                        .collect();
-                                    let cur_a = agents.iter().position(|(k, _, _)| *k == draft.agent).unwrap_or(0);
-                                    let (ar, _) = ui.allocate_exact_size(vec2(ui.available_width(), kit::SEGMENTED_H), Sense::hover());
-                                    #[cfg(debug_assertions)]
-                                    for (sr, (_, _, marker)) in kit::segment_rects(ar, agents.len()).into_iter().zip(&agents) {
-                                        crate::devtest::record(*marker, sr);
-                                    }
-                                    if let Some(ix) = kit::segmented_in(ui, ar, ui.id().with("auto-agent-seg"), &agent_segs, cur_a) {
-                                        let next_agent = agents[ix].0;
-                                        if draft.editing_id.is_none() && next_agent != draft.agent {
-                                            draft.execution_mode = if next_agent == AgentKind::Custom {
-                                                ExecutionMode::Background
-                                            } else {
-                                                ExecutionMode::LiveSession
-                                            };
-                                        }
-                                        draft.agent = next_agent;
-                                        draft.profile_id = None;
-                                    }
-                                    ui.add_space(4.0);
-
-                                    if draft.agent != AgentKind::Custom {
-                                        form_divider(ui);
-                                        let matching: Vec<String> = self
-                                            .effective_profiles()
-                                            .into_iter()
-                                            .filter(|pr| pr.agent == draft.agent && pr.enabled)
-                                            .map(|pr| pr.id)
-                                            .collect();
-                                        let mut acc_opts = vec![t("Auto-failover (recommended)").to_string()];
-                                        acc_opts.extend(matching.iter().cloned());
-                                        let acc_refs: Vec<&str> = acc_opts.iter().map(String::as_str).collect();
-                                        let cur_acc = draft
-                                            .profile_id
-                                            .as_deref()
-                                            .filter(|id| matching.iter().any(|m| m == id))
-                                            .unwrap_or(acc_refs[0])
-                                            .to_string();
-                                        form_row(
-                                            ui,
-                                            t("Account"),
-                                            t("Automatically switches on rate limit when Auto-failover is chosen"),
-                                            |ui| {
-                                                if let Some(ix) = kit::select(ui, "auto-acc-sel", &cur_acc, &acc_refs, 210.0) {
-                                                    draft.profile_id = if ix == 0 {
-                                                        None
-                                                    } else {
-                                                        matching.get(ix - 1).cloned()
-                                                    };
-                                                }
-                                            },
-                                        );
-                                    }
-                                });
-
-                                ui.add_space(12.0);
-
-                                // ----- Card 2: Schedule -----
-                                modal_card(ui, t("Schedule"), |ui| {
-                                    let cads = [
-                                        (CadenceKind::Interval, t("Interval"), "auto-cadence:interval"),
-                                        (CadenceKind::Daily, t("Daily"), "auto-cadence:daily"),
-                                        (CadenceKind::Weekdays, t("Weekdays"), "auto-cadence:weekdays"),
-                                        (CadenceKind::Weekly, t("Weekly"), "auto-cadence:weekly"),
-                                        (CadenceKind::Cron, t("Cron"), "auto-cadence:cron"),
-                                        (CadenceKind::Once, t("One-shot"), "auto-cadence:once"),
-                                    ];
-                                    let cad_segs: Vec<kit::Seg> = cads.iter().map(|(_, lbl, _)| kit::Seg::new(lbl, "")).collect();
-                                    let cur_c = cads.iter().position(|(k, _, _)| *k == draft.cadence_kind).unwrap_or(1);
-                                    let (cr, _) = ui.allocate_exact_size(vec2(ui.available_width(), kit::SEGMENTED_H), Sense::hover());
-                                    #[cfg(debug_assertions)]
-                                    for (sr, (_, _, marker)) in kit::segment_rects(cr, cads.len()).into_iter().zip(&cads) {
-                                        crate::devtest::record(*marker, sr);
-                                    }
-                                    if let Some(ix) = kit::segmented_in(ui, cr, ui.id().with("auto-cad-seg"), &cad_segs, cur_c) {
-                                        draft.cadence_kind = cads[ix].0;
-                                        match draft.cadence_kind {
-                                            CadenceKind::Interval => draft.time_text = "60".into(),
-                                            CadenceKind::Daily | CadenceKind::Weekdays | CadenceKind::Weekly => {
-                                                if !draft.time_text.contains(':') {
-                                                    draft.time_text = "09:00".into();
-                                                }
-                                            }
-                                            CadenceKind::Cron => {
-                                                if draft.time_text.split_whitespace().count() != 5 {
-                                                    draft.time_text = "0 9 * * 1-5".into();
-                                                }
-                                            }
-                                            CadenceKind::Once => draft.time_text = "30m".into(),
-                                        }
-                                    }
-                                    ui.add_space(10.0);
-
-                                    match draft.cadence_kind {
-                                        CadenceKind::Interval => {
-                                            form_row(ui, t("Repeat every"), t("Minutes or hours (e.g. 30, 60, 4h)"), |ui| {
-                                                let r = kit::field(
-                                                    ui,
-                                                    egui::Id::new("auto-field-time"),
-                                                    &mut draft.time_text,
-                                                    Some(icons::TIMER),
-                                                    "60",
-                                                    140.0,
-                                                    false,
-                                                );
-                                                #[cfg(debug_assertions)]
-                                                crate::devtest::record("auto-field-time", r.rect);
-                                                let _ = r;
-                                            });
-                                        }
-                                        CadenceKind::Daily | CadenceKind::Weekdays => {
-                                            form_row(ui, t("Time (local)"), t("24-hour HH:MM in your local timezone"), |ui| {
-                                                let r = kit::field(
-                                                    ui,
-                                                    egui::Id::new("auto-field-time"),
-                                                    &mut draft.time_text,
-                                                    Some(icons::CLOCK),
-                                                    "09:00",
-                                                    130.0,
-                                                    false,
-                                                );
-                                                #[cfg(debug_assertions)]
-                                                crate::devtest::record("auto-field-time", r.rect);
-                                                let _ = r;
-                                            });
-                                        }
-                                        CadenceKind::Weekly => {
-                                            let days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
-                                            form_row(ui, t("Day & time"), t("Local day and 24-hour HH:MM"), |ui| {
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                                    let cur_d = days[(draft.weekday as usize) % 7];
-                                                    if let Some(ix) = kit::select(ui, "auto-weekday-sel", cur_d, &days, 116.0) {
-                                                        draft.weekday = ix as u8;
-                                                    }
-                                                    let r = kit::field(
-                                                        ui,
-                                                        egui::Id::new("auto-field-time"),
-                                                        &mut draft.time_text,
-                                                        Some(icons::CLOCK),
-                                                        "08:30",
-                                                        100.0,
-                                                        false,
-                                                    );
-                                                    #[cfg(debug_assertions)]
-                                                    crate::devtest::record("auto-field-time", r.rect);
-                                                    let _ = r;
-                                                });
-                                            });
-                                        }
-                                        CadenceKind::Cron => {
-                                            form_row(ui, t("Cron expression"), t("5-field local cron: min hour dom month dow"), |ui| {
-                                                let r = kit::field(
-                                                    ui,
-                                                    egui::Id::new("auto-field-time"),
-                                                    &mut draft.time_text,
-                                                    Some(icons::CLOCK),
-                                                    "0 9 * * 1-5",
-                                                    190.0,
-                                                    false,
-                                                );
-                                                #[cfg(debug_assertions)]
-                                                crate::devtest::record("auto-field-time", r.rect);
-                                                let _ = r;
-                                            });
-                                        }
-                                        CadenceKind::Once => {
-                                            form_row(ui, t("Run once at"), t("Relative (30m, 2h) or local HH:MM"), |ui| {
-                                                let r = kit::field(
-                                                    ui,
-                                                    egui::Id::new("auto-field-time"),
-                                                    &mut draft.time_text,
-                                                    Some(icons::CLOCK),
-                                                    "30m",
-                                                    130.0,
-                                                    false,
-                                                );
-                                                #[cfg(debug_assertions)]
-                                                crate::devtest::record("auto-field-time", r.rect);
-                                                let _ = r;
-                                            });
-                                        }
-                                    }
-
-                                    ui.add_space(6.0);
-                                    match &sched_preview {
-                                        Ok(sched) => {
-                                            let next_txt = sched
-                                                .next_after(now)
-                                                .map(|n| format!("{} · {}", format_countdown(n, now), format_local_short(n)))
-                                                .unwrap_or_else(|| t("One-shot time is in the past").to_string());
-                                            egui::Frame::NONE
-                                                .fill(style::tint(p.ok, dark))
-                                                .corner_radius(CornerRadius::same(6))
-                                                .inner_margin(Margin::symmetric(10, 6))
-                                                .show(ui, |ui| {
-                                                    ui.set_width(ui.available_width());
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "{} {} · Next: {}",
-                                                            icons::CHECK_CIRCLE,
-                                                            sched.preview_sentence(),
-                                                            next_txt
-                                                        ))
-                                                        .font(FontId::proportional(style::SMALL))
-                                                        .color(p.ok),
-                                                    );
-                                                });
-                                        }
-                                        Err(err) => {
-                                            egui::Frame::NONE
-                                                .fill(style::tint(p.err, dark))
-                                                .corner_radius(CornerRadius::same(6))
-                                                .inner_margin(Margin::symmetric(10, 6))
-                                                .show(ui, |ui| {
-                                                    ui.set_width(ui.available_width());
-                                                    ui.label(
-                                                        RichText::new(format!("{} {err}", icons::WARNING_CIRCLE))
-                                                            .font(FontId::proportional(style::SMALL))
-                                                            .color(p.err),
-                                                    );
-                                                });
-                                        }
-                                    }
-                                });
-
-                                ui.add_space(12.0);
-
-                                // ----- Card 3: Prompt / Command -----
-                                let prompt_title = if draft.agent == AgentKind::Custom {
-                                    t("Shell command")
                                 } else {
-                                    t("Self-contained prompt")
-                                };
-                                modal_card(ui, prompt_title, |ui| {
-                                    let hint = if draft.agent == AgentKind::Custom {
-                                        t("cargo test --workspace && echo all-ok")
-                                    } else {
-                                        t("Write a self-contained instruction. The agent starts fresh without chat context.")
-                                    };
-                                    let pr = multiline_field(
-                                        ui,
-                                        egui::Id::new("auto-field-prompt"),
-                                        &mut draft.prompt,
-                                        hint,
-                                        76.0,
-                                        draft.agent == AgentKind::Custom,
-                                    );
-                                    #[cfg(debug_assertions)]
-                                    crate::devtest::record("auto-field-prompt", pr.rect);
-                                    let _ = pr;
-                                });
-
-                                ui.add_space(12.0);
-
-                                // ----- Card 4: Isolation, Session & Guardrails -----
-                                modal_card(ui, t("Isolation & guardrails"), |ui| {
-                                    // Execution mode: Live interactive session tab vs silent Background.
-                                    form_row(
-                                        ui,
-                                        t("Execution"),
-                                        t("Live session opens an interactive tab in Active; Background runs silently headless"),
-                                        |ui| {
-                                            let opts = [
-                                                kit::Seg::new(t("Live session"), t("Runs in a real interactive terminal tab under Active")).icon(icons::TERMINAL),
-                                                kit::Seg::new(t("Background"), t("Runs headlessly off the UI thread without a tab")),
-                                            ];
-                                            let on = usize::from(draft.execution_mode == ExecutionMode::Background);
-                                            let (er, _) = ui.allocate_exact_size(vec2(236.0, kit::SEGMENTED_H), Sense::hover());
-                                            #[cfg(debug_assertions)]
-                                            {
-                                                let segs = kit::segment_rects(er, 2);
-                                                crate::devtest::record("auto-exec:live", segs[0]);
-                                                crate::devtest::record("auto-exec:bg", segs[1]);
-                                            }
-                                            if let Some(i) = kit::segmented_in(ui, er, ui.id().with("auto-exec-seg"), &opts, on) {
-                                                draft.execution_mode = if i == 0 {
-                                                    ExecutionMode::LiveSession
-                                                } else {
-                                                    ExecutionMode::Background
-                                                };
-                                            }
-                                        },
-                                    );
-
-                                    form_divider(ui);
-
-                                    // Session mode.
-                                    form_row(
-                                        ui,
-                                        t("Session isolation"),
-                                        t("Fresh per run avoids context bloat; Continue resumes the previous thread"),
-                                        |ui| {
-                                            let opts = [
-                                                kit::Seg::new(t("Fresh per run"), t("Clean isolated session each run")),
-                                                kit::Seg::new(t("Continue last"), t("Resume prior session when supported")),
-                                            ];
-                                            let on = usize::from(draft.session_mode == SessionMode::Continue);
-                                            let (sr, _) = ui.allocate_exact_size(vec2(236.0, kit::SEGMENTED_H), Sense::hover());
-                                            #[cfg(debug_assertions)]
-                                            {
-                                                let segs = kit::segment_rects(sr, 2);
-                                                crate::devtest::record("auto-session:fresh", segs[0]);
-                                                crate::devtest::record("auto-session:continue", segs[1]);
-                                            }
-                                            if let Some(i) = kit::segmented_in(ui, sr, ui.id().with("auto-sess-seg"), &opts, on) {
-                                                draft.session_mode = if i == 0 {
-                                                    SessionMode::Fresh
-                                                } else {
-                                                    SessionMode::Continue
-                                                };
-                                                // Each worktree run is a new folder, where the
-                                                // earlier conversation cannot be found.
-                                                if draft.session_mode == SessionMode::Continue && draft.agent != AgentKind::Custom {
-                                                    draft.workspace_mode = WorkspaceMode::ProjectDir;
-                                                }
-                                            }
-                                        },
-                                    );
-
-                                    form_divider(ui);
-
-                                    // Workspace mode.
-                                    form_row(
-                                        ui,
-                                        t("Workspace"),
-                                        t("Isolated Git worktree protects your working tree and cleans up automatically when empty"),
-                                        |ui| {
-                                            let opts = [
-                                                kit::Seg::new(t("Worktree"), t("Run in an isolated Git worktree")).icon(icons::GIT_BRANCH),
-                                                kit::Seg::new(t("Project dir"), t("Run directly in the project folder")).icon(icons::FOLDER),
-                                            ];
-                                            let on = usize::from(draft.workspace_mode == WorkspaceMode::ProjectDir);
-                                            let (wr, _) = ui.allocate_exact_size(vec2(236.0, kit::SEGMENTED_H), Sense::hover());
-                                            #[cfg(debug_assertions)]
-                                            {
-                                                let segs = kit::segment_rects(wr, 2);
-                                                crate::devtest::record("auto-ws:worktree", segs[0]);
-                                                crate::devtest::record("auto-ws:project", segs[1]);
-                                            }
-                                            if let Some(i) = kit::segmented_in(ui, wr, ui.id().with("auto-ws-seg"), &opts, on) {
-                                                draft.workspace_mode = if i == 0 {
-                                                    WorkspaceMode::Worktree
-                                                } else {
-                                                    WorkspaceMode::ProjectDir
-                                                };
-                                                if draft.workspace_mode == WorkspaceMode::Worktree && draft.agent != AgentKind::Custom {
-                                                    draft.session_mode = SessionMode::Fresh;
-                                                }
-                                            }
-                                        },
-                                    );
-
-                                    form_divider(ui);
-
-                                    // Quiet when clean.
-                                    form_row(
-                                        ui,
-                                        t("Quiet when clean"),
-                                        t("Only alert Inbox when files changed or a run fails"),
-                                        |ui| {
-                                            let sw = kit::switch(ui, &mut draft.quiet_when_clean);
-                                            #[cfg(debug_assertions)]
-                                            crate::devtest::record("auto-switch-quiet", sw.rect);
-                                            let _ = sw;
-                                        },
-                                    );
-
-                                    if draft.agent != AgentKind::Custom {
-                                        form_divider(ui);
-                                        form_row(
-                                            ui,
-                                            t("Auto-approve tools"),
-                                            t("Skip permission prompts so runs can execute commands, edits, and browser actions unattended"),
-                                            |ui| {
-                                                let sw = kit::switch(ui, &mut draft.auto_approve);
-                                                #[cfg(debug_assertions)]
-                                                crate::devtest::record("auto-switch-approve", sw.rect);
-                                                let _ = sw;
-                                            },
-                                        );
-                                    }
-
-                                    form_divider(ui);
-
-                                    // Overlap & Timeout.
-                                    form_row(ui, t("If still running"), t("What happens when the next trigger fires"), |ui| {
-                                        let opts = [
-                                            OverlapPolicy::Skip.label(),
-                                            OverlapPolicy::Queue.label(),
-                                            OverlapPolicy::CancelPrevious.label(),
-                                        ];
-                                        if let Some(i) = kit::select(ui, "auto-overlap-sel", draft.overlap.label(), &opts, 190.0) {
-                                            draft.overlap = match i {
-                                                0 => OverlapPolicy::Skip,
-                                                1 => OverlapPolicy::Queue,
-                                                _ => OverlapPolicy::CancelPrevious,
-                                            };
-                                        }
-                                    });
-
-                                    form_divider(ui);
-
-                                    form_row(ui, t("Run timeout"), t("Automatically stop hung runs after this many minutes"), |ui| {
-                                        let step = kit::number_stepper(ui, &format!("{} min", draft.timeout_mins), 64.0);
-                                        if step != 0 {
-                                            let next = (draft.timeout_mins as i32 + step * 5).clamp(1, 240) as u32;
-                                            draft.timeout_mins = next;
-                                        }
-                                    });
-
-                                    form_divider(ui);
-
-                                    form_row(ui, t("If computer slept"), t("Behavior for triggers missed while asleep"), |ui| {
-                                        let opts = [MissedPolicy::Skip.label(), MissedPolicy::RunOnWake.label()];
-                                        if let Some(i) = kit::select(ui, "auto-missed-sel", draft.missed.label(), &opts, 190.0) {
-                                            draft.missed = if i == 0 {
-                                                MissedPolicy::Skip
-                                            } else {
-                                                MissedPolicy::RunOnWake
-                                            };
-                                        }
-                                    });
-                                });
+                                    self.automation_general(ui, &mut draft, &project_choices);
+                                    automation_prompt(ui, &mut draft, false);
+                                    automation_schedule(ui, &mut draft, now);
+                                    automation_guardrails(ui, &mut draft);
+                                }
                             }
 
                             if let Some(err) = &self.automation_modal_err {
@@ -2335,7 +1867,7 @@ impl App {
                     && !draft.name.trim().is_empty()
                     && !draft.prompt.trim().is_empty()
                     && !draft.project_path.as_os_str().is_empty()
-                    && sched_preview.is_ok();
+                    && draft.build_schedule(now).is_ok();
                 let save_label = if draft.editing_id.is_some() {
                     t("Save changes")
                 } else {
@@ -2403,7 +1935,7 @@ impl App {
         }
 
         if let Some(run_now) = save_action {
-            match self.save_automation_draft(draft.clone(), run_now) {
+            match self.save_automation_draft(&draft, run_now) {
                 Ok(_) => {
                     self.automation_draft = None;
                     self.automation_modal_err = None;
@@ -2601,6 +2133,513 @@ fn draw_templates_grid(ui: &mut Ui, width: f32, p: &style::Palette, dark: bool) 
         });
     }
     picked
+}
+
+impl App {
+    fn automation_general(&self, ui: &mut Ui, draft: &mut AutomationDraft, project_choices: &[(std::path::PathBuf, String)]) {
+        let p = style::pal(ui);
+        modal_card(ui, t("General"), |ui| {
+            form_row(ui, t("Name"), t("Short title shown in Automations and Inbox"), |ui| {
+                let r = kit::field(
+                    ui,
+                    egui::Id::new("auto-field-name"),
+                    &mut draft.name,
+                    None,
+                    t("Nightly Bug Sweep"),
+                    230.0,
+                    false,
+                );
+                #[cfg(debug_assertions)]
+                crate::devtest::record("auto-field-name", r.rect);
+                let _ = r;
+            });
+
+            form_divider(ui);
+            form_row(ui, t("Project"), t("Repository where this automation runs"), |ui| {
+                if project_choices.is_empty() {
+                    ui.label(
+                        RichText::new(t("No projects in workspace"))
+                            .font(FontId::proportional(style::SMALL))
+                            .color(p.warn),
+                    );
+                } else {
+                    let names: Vec<&str> = project_choices.iter().map(|(_, n)| n.as_str()).collect();
+                    let cur = project_choices
+                        .iter()
+                        .find(|(pp, _)| *pp == draft.project_path)
+                        .map(|(_, n)| n.as_str())
+                        .unwrap_or(names[0]);
+                    if let Some(ix) = kit::select(ui, "auto-proj-sel", cur, &names, 200.0) {
+                        draft.project_path = project_choices[ix].0.clone();
+                        draft.project_name = project_choices[ix].1.clone();
+                    }
+                }
+            });
+
+            form_divider(ui);
+            // Keep the provider visible while choosing an account and model.
+            ui.add_space(4.0);
+            ui.label(RichText::new(t("Agent")).font(style::medium(style::BODY)).color(p.text));
+            ui.add_space(6.0);
+            let agents = [
+                (AgentKind::Claude, "Claude", "auto-agent:claude"),
+                (AgentKind::Codex, "Codex", "auto-agent:codex"),
+                (AgentKind::Antigravity, "Agy", "auto-agent:antigravity"),
+                (AgentKind::OpenCode, "OpenCode", "auto-agent:opencode"),
+                (AgentKind::Devin, "Devin", "auto-agent:devin"),
+                (AgentKind::Custom, "Shell", "auto-agent:shell"),
+            ];
+            let agent_segs: Vec<kit::Seg> = agents
+                .iter()
+                .map(|(k, lbl, _)| {
+                    let s = kit::Seg::new(lbl, automation_agent_label(*k));
+                    if *k == AgentKind::Custom {
+                        s.icon(icons::TERMINAL)
+                    } else {
+                        s.agent(*k)
+                    }
+                })
+                .collect();
+            let cur_a = agents.iter().position(|(k, _, _)| *k == draft.agent).unwrap_or(0);
+            let (ar, _) = ui.allocate_exact_size(vec2(ui.available_width(), kit::SEGMENTED_H), Sense::hover());
+            #[cfg(debug_assertions)]
+            for (sr, (_, _, marker)) in kit::segment_rects(ar, agents.len()).into_iter().zip(&agents) {
+                crate::devtest::record(*marker, sr);
+            }
+            if let Some(ix) = kit::segmented_in(ui, ar, ui.id().with("auto-agent-seg"), &agent_segs, cur_a) {
+                let next_agent = agents[ix].0;
+                if draft.editing_id.is_none() && next_agent != draft.agent {
+                    draft.execution_mode = if next_agent == AgentKind::Custom {
+                        ExecutionMode::Background
+                    } else {
+                        ExecutionMode::LiveSession
+                    };
+                }
+                draft.set_agent(next_agent);
+            }
+            ui.add_space(4.0);
+
+            if draft.agent != AgentKind::Custom {
+                self.automation_model_fields(ui, draft);
+            }
+        });
+    }
+
+    fn automation_model_fields(&self, ui: &mut Ui, draft: &mut AutomationDraft) {
+        let now = std::time::Instant::now();
+        let matching: Vec<_> = self.effective_profiles().into_iter()
+            .filter(|pr| pr.agent == draft.agent && pr.enabled
+                && (pr.agent != AgentKind::Antigravity || self.is_agy_profile_active(&pr.id)))
+            .collect();
+        if crate::profiles::supports_profile(draft.agent) {
+            form_divider(ui);
+            let mut accounts = vec![if draft.agent == AgentKind::Antigravity { t("Device login") } else { t("Auto-failover") }];
+            accounts.extend(matching.iter().map(|pr| pr.id.as_str()));
+            let desc = if draft.profile_id.is_some() { t("Always use this account") }
+                else if draft.agent == AgentKind::Antigravity { t("Uses the active device login") }
+                else if draft.picker.selected.is_some() { t("Switch accounts within this provider only") }
+                else { t("Use the first available account in priority order") };
+            form_row(ui, t("Account"), desc, |ui| {
+                let current = draft.profile_id.as_deref().unwrap_or(accounts[0]);
+                if let Some(i) = kit::select(ui, "auto-acc-sel", current, &accounts, 210.0) {
+                    let next = (i > 0).then(|| accounts[i].to_owned());
+                    if next != draft.profile_id {
+                        draft.profile_id = next;
+                        draft.picker = Default::default();
+                    }
+                }
+            });
+        }
+        form_divider(ui);
+        // Match the scheduler's fallback order, independent of the foreground project's login.
+        let account = draft.profile_id.as_deref().or_else(|| matching.iter()
+            .find(|p| self.profiles_rt.get(&p.id).is_none_or(|rt| rt.is_ready(p, now)))
+            .or_else(|| matching.first())
+            .map(|p| p.id.as_str()));
+        let preset = self.preset_for_agent(draft.agent);
+        if draft.picker.target.as_ref().is_some_and(|target| target.profile.as_ref().map(|p| p.id.as_str()) != account) {
+            // A quota refresh can change the first available account while the form is open.
+            // Discard the old catalog, keeping the user's explicit model.
+            draft.picker.reset_catalog();
+        }
+        ui.label(RichText::new(t("Model")).font(style::medium(style::BODY)));
+        ui.add_space(3.0);
+        let default = if draft.execution_mode == ExecutionMode::Background { t("CLI default") } else { t("Preset default") };
+        self.run_model_picker(ui, &preset, &mut draft.picker, account, Some(default));
+        #[cfg(debug_assertions)]
+        if let Some(m) = &draft.picker.selected {
+            crate::devtest::record(format!("auto-model:{}", m.id), ui.min_rect());
+        }
+    }
+}
+
+fn automation_prompt(ui: &mut Ui, draft: &mut AutomationDraft, wide: bool) {
+    let prompt_title = if draft.agent == AgentKind::Custom {
+        t("Shell command")
+    } else {
+        t("Self-contained prompt")
+    };
+    modal_card(ui, prompt_title, |ui| {
+        let hint = if draft.agent == AgentKind::Custom {
+            t("cargo test --workspace && echo all-ok")
+        } else {
+            t("Write a self-contained instruction. The agent starts fresh without chat context.")
+        };
+        let pr = multiline_field(
+            ui,
+            egui::Id::new("auto-field-prompt"),
+            &mut draft.prompt,
+            hint,
+            if wide { 176.0 } else { 112.0 },
+            draft.agent == AgentKind::Custom,
+        );
+        #[cfg(debug_assertions)]
+        crate::devtest::record("auto-field-prompt", pr.rect);
+        let _ = pr;
+    });
+}
+
+fn automation_schedule(ui: &mut Ui, draft: &mut AutomationDraft, now: i64) {
+    let p = style::pal(ui);
+    let dark = p.is_dark();
+    modal_card(ui, t("Schedule"), |ui| {
+        let cads = [
+            (CadenceKind::Interval, t("Interval"), "auto-cadence:interval"),
+            (CadenceKind::Daily, t("Daily"), "auto-cadence:daily"),
+            (CadenceKind::Weekdays, t("Weekdays"), "auto-cadence:weekdays"),
+            (CadenceKind::Weekly, t("Weekly"), "auto-cadence:weekly"),
+            (CadenceKind::Cron, t("Cron"), "auto-cadence:cron"),
+            (CadenceKind::Once, t("One-shot"), "auto-cadence:once"),
+        ];
+        let cad_segs: Vec<kit::Seg> = cads.iter().map(|(_, lbl, _)| kit::Seg::new(lbl, "")).collect();
+        let cur_c = cads.iter().position(|(k, _, _)| *k == draft.cadence_kind).unwrap_or(1);
+        let (cr, _) = ui.allocate_exact_size(vec2(ui.available_width(), kit::SEGMENTED_H), Sense::hover());
+        #[cfg(debug_assertions)]
+        for (sr, (_, _, marker)) in kit::segment_rects(cr, cads.len()).into_iter().zip(&cads) {
+            crate::devtest::record(*marker, sr);
+        }
+        if let Some(ix) = kit::segmented_in(ui, cr, ui.id().with("auto-cad-seg"), &cad_segs, cur_c) {
+            draft.cadence_kind = cads[ix].0;
+            match draft.cadence_kind {
+                CadenceKind::Interval => draft.time_text = "60".into(),
+                CadenceKind::Daily | CadenceKind::Weekdays | CadenceKind::Weekly => {
+                    if !draft.time_text.contains(':') {
+                        draft.time_text = "09:00".into();
+                    }
+                }
+                CadenceKind::Cron => {
+                    if draft.time_text.split_whitespace().count() != 5 {
+                        draft.time_text = "0 9 * * 1-5".into();
+                    }
+                }
+                CadenceKind::Once => draft.time_text = "30m".into(),
+            }
+        }
+        ui.add_space(10.0);
+
+        match draft.cadence_kind {
+            CadenceKind::Interval => {
+                form_row(ui, t("Repeat every"), t("Minutes or hours (e.g. 30, 60, 4h)"), |ui| {
+                    let r = kit::field(
+                        ui,
+                        egui::Id::new("auto-field-time"),
+                        &mut draft.time_text,
+                        Some(icons::TIMER),
+                        "60",
+                        140.0,
+                        false,
+                    );
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("auto-field-time", r.rect);
+                    let _ = r;
+                });
+            }
+            CadenceKind::Daily | CadenceKind::Weekdays => {
+                form_row(ui, t("Time (local)"), t("24-hour HH:MM in your local timezone"), |ui| {
+                    let r = kit::field(
+                        ui,
+                        egui::Id::new("auto-field-time"),
+                        &mut draft.time_text,
+                        Some(icons::CLOCK),
+                        "09:00",
+                        130.0,
+                        false,
+                    );
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("auto-field-time", r.rect);
+                    let _ = r;
+                });
+            }
+            CadenceKind::Weekly => {
+                let days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+                form_row(ui, t("Day & time"), t("Local day and 24-hour HH:MM"), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let cur_d = days[(draft.weekday as usize) % 7];
+                        if let Some(ix) = kit::select(ui, "auto-weekday-sel", cur_d, &days, 116.0) {
+                            draft.weekday = ix as u8;
+                        }
+                        let r = kit::field(
+                            ui,
+                            egui::Id::new("auto-field-time"),
+                            &mut draft.time_text,
+                            Some(icons::CLOCK),
+                            "08:30",
+                            100.0,
+                            false,
+                        );
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record("auto-field-time", r.rect);
+                        let _ = r;
+                    });
+                });
+            }
+            CadenceKind::Cron => {
+                form_row(ui, t("Cron expression"), t("5-field local cron: min hour dom month dow"), |ui| {
+                    let r = kit::field(
+                        ui,
+                        egui::Id::new("auto-field-time"),
+                        &mut draft.time_text,
+                        Some(icons::CLOCK),
+                        "0 9 * * 1-5",
+                        190.0,
+                        false,
+                    );
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("auto-field-time", r.rect);
+                    let _ = r;
+                });
+            }
+            CadenceKind::Once => {
+                form_row(ui, t("Run once at"), t("Relative (30m, 2h) or local HH:MM"), |ui| {
+                    let r = kit::field(
+                        ui,
+                        egui::Id::new("auto-field-time"),
+                        &mut draft.time_text,
+                        Some(icons::CLOCK),
+                        "30m",
+                        130.0,
+                        false,
+                    );
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("auto-field-time", r.rect);
+                    let _ = r;
+                });
+            }
+        }
+
+        ui.add_space(6.0);
+        match draft.build_schedule(now) {
+            Ok(sched) => {
+                let next_txt = sched
+                    .next_after(now)
+                    .map(|n| format!("{} · {}", format_countdown(n, now), format_local_short(n)))
+                    .unwrap_or_else(|| t("One-shot time is in the past").to_string());
+                egui::Frame::NONE
+                    .fill(style::tint(p.ok, dark))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {} · Next: {}",
+                                icons::CHECK_CIRCLE,
+                                sched.preview_sentence(),
+                                next_txt
+                            ))
+                            .font(FontId::proportional(style::SMALL))
+                            .color(p.ok),
+                        );
+                    });
+            }
+            Err(err) => {
+                egui::Frame::NONE
+                    .fill(style::tint(p.err, dark))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(format!("{} {err}", icons::WARNING_CIRCLE))
+                                .font(FontId::proportional(style::SMALL))
+                                .color(p.err),
+                        );
+                    });
+            }
+        }
+    });
+}
+
+fn automation_guardrails(ui: &mut Ui, draft: &mut AutomationDraft) {
+    modal_card(ui, t("Isolation & guardrails"), |ui| {
+        // Execution mode: Live interactive session tab vs silent Background.
+        form_row(
+            ui,
+            t("Execution"),
+            t("Open a terminal tab or run in the background"),
+            |ui| {
+                let opts = [
+                    kit::Seg::new(t("Live session"), t("Runs in a real interactive terminal tab under Active")).icon(icons::TERMINAL),
+                    kit::Seg::new(t("Background"), t("Runs headlessly off the UI thread without a tab")),
+                ];
+                let on = usize::from(draft.execution_mode == ExecutionMode::Background);
+                let (er, _) = ui.allocate_exact_size(vec2(236.0, kit::SEGMENTED_H), Sense::hover());
+                #[cfg(debug_assertions)]
+                {
+                    let segs = kit::segment_rects(er, 2);
+                    crate::devtest::record("auto-exec:live", segs[0]);
+                    crate::devtest::record("auto-exec:bg", segs[1]);
+                }
+                if let Some(i) = kit::segmented_in(ui, er, ui.id().with("auto-exec-seg"), &opts, on) {
+                    draft.execution_mode = if i == 0 {
+                        ExecutionMode::LiveSession
+                    } else {
+                        ExecutionMode::Background
+                    };
+                }
+            },
+        );
+
+        form_divider(ui);
+
+        // Session mode.
+        form_row(
+            ui,
+            t("Session isolation"),
+            t("Start fresh or resume the last conversation"),
+            |ui| {
+                let opts = [
+                    kit::Seg::new(t("Fresh per run"), t("Clean isolated session each run")),
+                    kit::Seg::new(t("Continue last"), t("Resume prior session when supported")),
+                ];
+                let on = usize::from(draft.session_mode == SessionMode::Continue);
+                let (sr, _) = ui.allocate_exact_size(vec2(236.0, kit::SEGMENTED_H), Sense::hover());
+                #[cfg(debug_assertions)]
+                {
+                    let segs = kit::segment_rects(sr, 2);
+                    crate::devtest::record("auto-session:fresh", segs[0]);
+                    crate::devtest::record("auto-session:continue", segs[1]);
+                }
+                if let Some(i) = kit::segmented_in(ui, sr, ui.id().with("auto-sess-seg"), &opts, on) {
+                    draft.session_mode = if i == 0 {
+                        SessionMode::Fresh
+                    } else {
+                        SessionMode::Continue
+                    };
+                    // Each worktree run is a new folder, where the
+                    // earlier conversation cannot be found.
+                    if draft.session_mode == SessionMode::Continue && draft.agent != AgentKind::Custom {
+                        draft.workspace_mode = WorkspaceMode::ProjectDir;
+                    }
+                }
+            },
+        );
+
+        form_divider(ui);
+
+        // Workspace mode.
+        form_row(
+            ui,
+            t("Workspace"),
+            t("A worktree keeps changes out of the project folder"),
+            |ui| {
+                let opts = [
+                    kit::Seg::new(t("Worktree"), t("Run in an isolated Git worktree")).icon(icons::GIT_BRANCH),
+                    kit::Seg::new(t("Project dir"), t("Run directly in the project folder")).icon(icons::FOLDER),
+                ];
+                let on = usize::from(draft.workspace_mode == WorkspaceMode::ProjectDir);
+                let (wr, _) = ui.allocate_exact_size(vec2(236.0, kit::SEGMENTED_H), Sense::hover());
+                #[cfg(debug_assertions)]
+                {
+                    let segs = kit::segment_rects(wr, 2);
+                    crate::devtest::record("auto-ws:worktree", segs[0]);
+                    crate::devtest::record("auto-ws:project", segs[1]);
+                }
+                if let Some(i) = kit::segmented_in(ui, wr, ui.id().with("auto-ws-seg"), &opts, on) {
+                    draft.workspace_mode = if i == 0 {
+                        WorkspaceMode::Worktree
+                    } else {
+                        WorkspaceMode::ProjectDir
+                    };
+                    if draft.workspace_mode == WorkspaceMode::Worktree && draft.agent != AgentKind::Custom {
+                        draft.session_mode = SessionMode::Fresh;
+                    }
+                }
+            },
+        );
+
+        form_divider(ui);
+
+        // Quiet when clean.
+        form_row(
+            ui,
+            t("Quiet when clean"),
+            t("Only alert Inbox when files changed or a run fails"),
+            |ui| {
+                let sw = kit::switch(ui, &mut draft.quiet_when_clean);
+                #[cfg(debug_assertions)]
+                crate::devtest::record("auto-switch-quiet", sw.rect);
+                let _ = sw;
+            },
+        );
+
+        if draft.agent != AgentKind::Custom {
+            form_divider(ui);
+            form_row(
+                ui,
+                t("Auto-approve tools"),
+                t("Allow commands, edits and browser actions without asking"),
+                |ui| {
+                    let sw = kit::switch(ui, &mut draft.auto_approve);
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("auto-switch-approve", sw.rect);
+                    let _ = sw;
+                },
+            );
+        }
+
+        form_divider(ui);
+
+        // Overlap & Timeout.
+        form_row(ui, t("If still running"), t("What happens when the next trigger fires"), |ui| {
+            let opts = [
+                OverlapPolicy::Skip.label(),
+                OverlapPolicy::Queue.label(),
+                OverlapPolicy::CancelPrevious.label(),
+            ];
+            if let Some(i) = kit::select(ui, "auto-overlap-sel", draft.overlap.label(), &opts, 190.0) {
+                draft.overlap = match i {
+                    0 => OverlapPolicy::Skip,
+                    1 => OverlapPolicy::Queue,
+                    _ => OverlapPolicy::CancelPrevious,
+                };
+            }
+        });
+
+        form_divider(ui);
+
+        form_row(ui, t("Run timeout"), t("Stop the run after this many minutes"), |ui| {
+            let step = kit::number_stepper(ui, &format!("{} min", draft.timeout_mins), 64.0);
+            if step != 0 {
+                let next = (draft.timeout_mins as i32 + step * 5).clamp(1, 240) as u32;
+                draft.timeout_mins = next;
+            }
+        });
+
+        form_divider(ui);
+
+        form_row(ui, t("If computer slept"), t("Handle missed runs after wake"), |ui| {
+            let opts = [MissedPolicy::Skip.label(), MissedPolicy::RunOnWake.label()];
+            if let Some(i) = kit::select(ui, "auto-missed-sel", draft.missed.label(), &opts, 190.0) {
+                draft.missed = if i == 0 {
+                    MissedPolicy::Skip
+                } else {
+                    MissedPolicy::RunOnWake
+                };
+            }
+        });
+    });
 }
 
 fn modal_card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {

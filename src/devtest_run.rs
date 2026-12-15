@@ -812,6 +812,8 @@ impl App {
                             "incoming" => Some(IdeCmd::Calls(true)),
                             "outgoing" => Some(IdeCmd::Calls(false)),
                             "split" => Some(IdeCmd::SplitEditor),
+                            "impact" => Some(IdeCmd::Delegate(true)),
+                            "delegate" => Some(IdeCmd::Delegate(false)),
                             "occurrences" => Some(IdeCmd::EditOccurrences),
                             "rename" => Some(IdeCmd::Rename),
                             "actions" => Some(IdeCmd::CodeActions),
@@ -1270,7 +1272,7 @@ impl App {
                         crate::automations::WorkspaceMode::Worktree
                     };
                     d.prompt = devtest::unescape(prompt);
-                    if let Err(e) = self.save_automation_draft(d, true) {
+                    if let Err(e) = self.save_automation_draft(&d, true) {
                         self.devtest.check(false, &format!("automation-add {name}: {e}"));
                     }
                 } else {

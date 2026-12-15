@@ -493,6 +493,44 @@ fn default_true() -> bool {
     true
 }
 
+/// Persist only the selected ID and reasoning level, never the catalog or account credentials.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationModel {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+impl AutomationModel {
+    // Definitions can also be loaded from disk. Never interpolate unchecked text in a live PTY.
+    fn valid_for(&self, agent: AgentKind) -> bool {
+        agent != AgentKind::Custom && crate::model_catalog::valid_id(&self.id)
+            && self.effort.as_deref().is_none_or(|e| {
+                crate::model_catalog::valid_level(e) && match agent {
+                    AgentKind::Claude | AgentKind::Codex => true,
+                    AgentKind::OpenCode => self.id.contains('/'),
+                    _ => false,
+                }
+            })
+    }
+
+    pub(crate) fn command(&self, agent: AgentKind, base: &str) -> String {
+        tc_agent::integrate::model_command(agent, base, Some(&self.id), self.effort.as_deref())
+    }
+
+    fn configure(&self, cmd: &mut Command, agent: AgentKind) {
+        cmd.args(["--model", &self.id]);
+        if let Some(level) = &self.effort {
+            match agent {
+                AgentKind::Claude => { cmd.args(["--effort", level]); }
+                AgentKind::Codex => { cmd.args(["-c", &format!("model_reasoning_effort={level}")]); }
+                AgentKind::OpenCode => { cmd.args(["--variant", level]); }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Saved automation definition + bounded run history.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -505,6 +543,8 @@ pub struct Automation {
     /// `None` = Auto-failover across enabled profiles for `agent`; `Some(id)` = pinned profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<AutomationModel>,
     pub schedule: ScheduleKind,
     pub prompt: String,
     pub enabled: bool,
@@ -537,6 +577,7 @@ impl Default for Automation {
             project_name: String::new(),
             agent: AgentKind::Claude,
             profile_id: None,
+            model: None,
             schedule: ScheduleKind::default(),
             prompt: String::new(),
             enabled: false,
@@ -726,7 +767,6 @@ pub const STARTER_TEMPLATES: &[AutomationTemplate] = &[
 ];
 
 /// Modal form draft for creating or editing an automation.
-#[derive(Clone, Debug)]
 pub struct AutomationDraft {
     pub editing_id: Option<String>,
     pub nl_mode: bool,
@@ -736,6 +776,7 @@ pub struct AutomationDraft {
     pub project_name: String,
     pub agent: AgentKind,
     pub profile_id: Option<String>,
+    pub picker: crate::model_catalog::Picker,
     pub cadence_kind: CadenceKind,
     /// `HH:MM` for Daily/Weekdays/Weekly, minutes (e.g. `"240"`) for Interval, cron string for
     /// Cron, or minutes-from-now / `HH:MM` for Once.
@@ -767,6 +808,7 @@ impl AutomationDraft {
             project_name,
             agent: AgentKind::Claude,
             profile_id: None,
+            picker: Default::default(),
             cadence_kind: CadenceKind::Daily,
             time_text: "02:00".into(),
             weekday: 0,
@@ -784,9 +826,21 @@ impl AutomationDraft {
         }
     }
 
+    pub fn set_agent(&mut self, agent: AgentKind) {
+        if self.agent != agent {
+            self.agent = agent;
+            self.profile_id = None;
+            self.picker = Default::default();
+        }
+    }
+
+    fn model(&self) -> Option<AutomationModel> {
+        Some(AutomationModel { id: self.picker.selected.as_ref()?.id.clone(), effort: self.picker.effort.clone() })
+    }
+
     pub fn apply_template(&mut self, tpl: &AutomationTemplate) {
         self.name = tpl.name.into();
-        self.agent = tpl.agent;
+        self.set_agent(tpl.agent);
         self.cadence_kind = tpl.cadence_kind;
         self.time_text = tpl.time_text.into();
         self.execution_mode = if tpl.agent == AgentKind::Custom {
@@ -818,6 +872,7 @@ impl AutomationDraft {
             project_name: a.project_name.clone(),
             agent: a.agent,
             profile_id: a.profile_id.clone(),
+            picker: a.model.as_ref().map(|m| crate::model_catalog::Picker::saved(&m.id, m.effort.clone())).unwrap_or_default(),
             cadence_kind,
             time_text,
             weekday,
@@ -878,6 +933,7 @@ impl AutomationDraft {
             return;
         }
         let lower = raw.to_ascii_lowercase();
+        let previous_agent = self.agent;
         // Agent hint, by whole words ("TypeScript" is not a shell script; "agy" not "agyle").
         let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
         let has = |keys: &[&str]| words.iter().any(|w| keys.contains(w));
@@ -893,6 +949,10 @@ impl AutomationDraft {
             self.agent = AgentKind::Devin;
         } else if has(&["shell", "bash", "zsh", "script", "powershell"]) {
             self.agent = AgentKind::Custom;
+        }
+        if self.agent != previous_agent {
+            self.profile_id = None;
+            self.picker = Default::default();
         }
         // Cadence & time
         if let Some(mins) = extract_nl_interval(&lower) {
@@ -1303,6 +1363,7 @@ struct RunSpec {
     quiet_when_clean: bool,
     auto_approve: bool,
     auto_failover: bool,
+    model: Option<(String, AutomationModel)>,
     candidates: Vec<Option<AgentProfile>>,
     secrets: Vec<String>,
     path_env: Option<std::ffi::OsString>,
@@ -1441,7 +1502,7 @@ fn provision_worktree(
         }
     }
     if !setup.run.trim().is_empty() && !cancel.load(Ordering::SeqCst) {
-        let mut sc = build_command(AgentKind::Custom, setup.run.trim(), SessionArg::Fresh, true, None, None, None);
+        let mut sc = build_command(AgentKind::Custom, setup.run.trim(), SessionArg::Fresh, true, None, None, None, None);
         sc.current_dir(&dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         if let Some(p) = path_env {
             sc.env("PATH", p);
@@ -1536,6 +1597,7 @@ fn conversation_since(agent: AgentKind, dir: &Path, roots: &tc_agent::sessions::
     tc_agent::sessions::begun_with(agent, dir, roots, prompt, since, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_command(
     agent: AgentKind,
     prompt: &str,
@@ -1544,7 +1606,16 @@ fn build_command(
     claude_mcp: Option<&(String, Option<String>)>,
     codex_mcp: Option<&(String, Option<String>)>,
     path_env: Option<&std::ffi::OsString>,
+    model: Option<&(String, AutomationModel)>,
 ) -> Command {
+    let agent_command = |default: &str| {
+        let name = model.map_or(default, |(name, _)| name.as_str());
+        let (program, prompt) = agent_program(name, prompt, path_env);
+        let mut cmd = crate::platform::command(program);
+        if agent == AgentKind::OpenCode { cmd.arg("run"); }
+        if let Some((_, selection)) = model { selection.configure(&mut cmd, agent); }
+        (cmd, prompt)
+    };
     #[allow(unused_mut)]
     let mut cmd = match agent {
         AgentKind::Custom => {
@@ -1567,9 +1638,9 @@ fn build_command(
             }
         }
         AgentKind::Claude => {
-            let (program, prompt) = agent_program("claude", prompt, path_env);
+            let (mut c, prompt) = agent_command("claude");
             let prompt = prompt.as_str();
-            let mut c = crate::platform::command(program);
+
             if let Some((mcp, settings)) = claude_mcp {
                 c.args(["--mcp-config", mcp]);
                 if let Some(s) = settings {
@@ -1595,9 +1666,9 @@ fn build_command(
             c
         }
         AgentKind::Codex => {
-            let (program, prompt) = agent_program("codex", prompt, path_env);
+            let (mut c, prompt) = agent_command("codex");
             let prompt = prompt.as_str();
-            let mut c = crate::platform::command(program);
+
             if let Some((mcp, guide)) = codex_mcp {
                 c.args(["-c", mcp]);
                 if let Some(g) = guide {
@@ -1621,9 +1692,9 @@ fn build_command(
             c
         }
         AgentKind::Antigravity => {
-            let (program, prompt) = agent_program("agy", prompt, path_env);
+            let (mut c, prompt) = agent_command("agy");
             let prompt = prompt.as_str();
-            let mut c = crate::platform::command(program);
+
             match session {
                 SessionArg::Fresh => {}
                 // agy has no `--resume`: a conversation is picked with `--conversation <id>`.
@@ -1643,8 +1714,8 @@ fn build_command(
             c
         }
         AgentKind::Devin => {
-            let (program, prompt) = agent_program("devin", prompt, path_env);
-            let mut c = crate::platform::command(program);
+            let (mut c, prompt) = agent_command("devin");
+
             c.args(["--process-model", "in-process"]);
             match session {
                 SessionArg::Resume(id) => { c.args(["--resume", id]); }
@@ -1658,16 +1729,16 @@ fn build_command(
             c
         }
         AgentKind::OpenCode => {
-            let (program, prompt) = agent_program("opencode", prompt, path_env);
+            let (mut c, prompt) = agent_command("opencode");
             let prompt = prompt.as_str();
-            let mut c = crate::platform::command(program);
-            c.args(["run", prompt]);
+
+            c.arg(prompt);
             c
         }
         AgentKind::Gemini => {
-            let (program, prompt) = agent_program("gemini", prompt, path_env);
+            let (mut c, prompt) = agent_command("gemini");
             let prompt = prompt.as_str();
-            let mut c = crate::platform::command(program);
+
             if let SessionArg::Resume(id) = session {
                 c.args(["--resume", id]);
             }
@@ -2093,6 +2164,7 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
             spec.claude_mcp.as_ref().filter(|_| agent == AgentKind::Claude),
             spec.codex_mcp.as_ref().filter(|_| agent == AgentKind::Codex),
             spec.path_env.as_ref(),
+            spec.model.as_ref(),
         );
         cmd.current_dir(&work_dir)
             .stdin(Stdio::null())
@@ -2747,6 +2819,16 @@ impl App {
         // Validate before cancelling a previous run. A pinned profile must not silently
         // execute with the default login if it has since been disabled or removed.
         let agent = self.automations[idx].agent;
+        if self.automations[idx].model.as_ref().is_some_and(|m| !m.valid_for(agent)) {
+            self.toast_err(t("Invalid automation model or effort. Choose a model again.").into());
+            return;
+        }
+        let program = if self.automations[idx].model.is_some() {
+            match crate::model_catalog::direct_cli(agent, &self.preset_for_agent(agent).command) {
+                Ok((program, _)) => Some(program),
+                Err(e) => { self.toast_err(e); return; }
+            }
+        } else { None };
         let pinned = self.automations[idx].profile_id.clone();
         if profiles::supports_profile(agent) && !self.launch_account_available(agent, pinned.as_deref()) {
             return;
@@ -2817,7 +2899,7 @@ impl App {
                 if !all_profiles.iter().any(|p| p.agent == auto.agent) {
                     candidates.push(None);
                 }
-                let mut cross: Vec<AgentProfile> = if self.settings.failover.cross_provider {
+                let mut cross: Vec<AgentProfile> = if auto.model.is_none() && self.settings.failover.cross_provider {
                     all_profiles
                         .iter()
                         .filter(|p| p.enabled && p.agent != auto.agent && self.profiles_rt.get(&p.id).is_none_or(|rt| rt.is_ready(p, now_inst)))
@@ -2841,6 +2923,10 @@ impl App {
             candidates.retain(|c| c.as_ref().is_none_or(|p| p.agent == auto.agent));
         }
         if candidates.is_empty() {
+            if auto.model.is_some() && all_profiles.iter().any(|p| p.agent == auto.agent) {
+                self.toast_err(t("No available account for the selected automation model. Check Accounts.").into());
+                return;
+            }
             candidates.push(None);
         }
 
@@ -3042,6 +3128,7 @@ impl App {
             quiet_when_clean: auto.quiet_when_clean,
             auto_approve: auto.auto_approve,
             auto_failover,
+            model: program.zip(auto.model),
             candidates,
             secrets,
             path_env: automation_path_env(self.lsp.path_env.clone()),
@@ -3399,15 +3486,28 @@ impl App {
             .then(new_uuid)
             .flatten();
             let session = SessionArg::of(auto.agent, auto.session_mode, auto.last_session_id.as_deref(), new_session.as_deref());
+            let command = auto.model.as_ref().map(|m| m.command(auto.agent, &preset.command));
             let base_cmd = build_live_base_command(
                 auto.agent,
-                &preset.command,
+                command.as_deref().unwrap_or(&preset.command),
                 &prompt_expr,
                 &auto.prompt,
                 session,
                 auto.auto_approve,
             );
             let typed = self.launch_command_for_profile_ex(&preset, &base_cmd, profile.as_ref(), false);
+            let typed = if auto.agent == AgentKind::OpenCode
+                && let Some(m) = &auto.model && let Some(e) = &m.effort
+            {
+                match crate::model_catalog::opencode_variant(pane_id, &m.id, e, &typed) {
+                    Ok(command) => command,
+                    Err(error) => {
+                        self.finalize_live_run(auto_id, false, false, Some(error));
+                        discard(&work_dir);
+                        return;
+                    }
+                }
+            } else { typed };
             (Some(preset.id), typed)
         };
 
@@ -4241,7 +4341,7 @@ impl App {
         }
     }
 
-    pub fn save_automation_draft(&mut self, draft: AutomationDraft, run_now: bool) -> Result<String, String> {
+    pub fn save_automation_draft(&mut self, draft: &AutomationDraft, run_now: bool) -> Result<String, String> {
         let now = now_epoch_secs();
         let name = draft.name.trim();
         if name.is_empty() {
@@ -4252,6 +4352,10 @@ impl App {
         }
         if draft.project_path.as_os_str().is_empty() {
             return Err("Choose a project folder first.".into());
+        }
+        let model = draft.model();
+        if model.as_ref().is_some_and(|m| !m.valid_for(draft.agent)) {
+            return Err(t("Invalid automation model or effort. Choose a model again.").into());
         }
         let schedule = draft.build_schedule(now)?;
         schedule.validate()?;
@@ -4265,14 +4369,16 @@ impl App {
         let id = if let Some(edit_id) = draft.editing_id.clone() {
             if let Some(slot) = self.automations.iter_mut().find(|a| a.id == edit_id) {
                 // Another agent or folder cannot resume this one's conversation.
-                if slot.agent != draft.agent || slot.project_path != draft.project_path {
+                if slot.agent != draft.agent || slot.project_path != draft.project_path
+                    || slot.profile_id != draft.profile_id || slot.model != model {
                     slot.last_session_id = None;
                 }
                 slot.name = name.to_string();
-                slot.project_path = draft.project_path;
-                slot.project_name = draft.project_name;
+                slot.project_path = draft.project_path.clone();
+                slot.project_name = draft.project_name.clone();
                 slot.agent = draft.agent;
-                slot.profile_id = draft.profile_id;
+                slot.profile_id = draft.profile_id.clone();
+                slot.model = model;
                 slot.schedule = schedule;
                 slot.prompt = draft.prompt.trim().to_string();
                 slot.execution_mode = draft.execution_mode;
@@ -4301,10 +4407,11 @@ impl App {
             let mut item = Automation {
                 id: new_id.clone(),
                 name: name.to_string(),
-                project_path: draft.project_path,
-                project_name: draft.project_name,
+                project_path: draft.project_path.clone(),
+                project_name: draft.project_name.clone(),
                 agent: draft.agent,
-                profile_id: draft.profile_id,
+                profile_id: draft.profile_id.clone(),
+                model,
                 schedule,
                 prompt: draft.prompt.trim().to_string(),
                 enabled: run_now || draft.enabled,
@@ -4459,6 +4566,7 @@ mod tests {
                 quiet_when_clean: true,
                 auto_approve: true,
                 auto_failover: false,
+                model: None,
                 candidates: vec![None],
                 secrets: Vec::new(),
                 path_env: std::env::var_os("PATH"),
@@ -4507,6 +4615,7 @@ mod tests {
                 quiet_when_clean: true,
                 auto_approve: true,
                 auto_failover: false,
+                model: None,
                 candidates: vec![None],
                 secrets: Vec::new(),
                 path_env: std::env::var_os("PATH"),
@@ -4549,33 +4658,83 @@ mod tests {
     }
 
     #[test]
+    fn automation_model_round_trip_and_provider_changes() {
+        let legacy: Automation = serde_json::from_str(r#"{"name":"existing","agent":"codex"}"#).unwrap();
+        assert!(legacy.model.is_none());
+        let model = AutomationModel { id: "example".into(), effort: Some("high".into()) };
+        let saved = Automation { model: Some(model.clone()), profile_id: Some("work".into()), ..legacy };
+        let restored = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        let mut draft = AutomationDraft::from_automation(&restored);
+        draft.set_agent(AgentKind::Codex);
+        assert_eq!(draft.model(), Some(model));
+        assert_eq!(draft.profile_id.as_deref(), Some("work"));
+        draft.nl_input = "Every day at 16:00 use Claude to check changes".into();
+        draft.apply_natural_language();
+        assert_eq!(draft.agent, AgentKind::Claude);
+        assert!(draft.model().is_none() && draft.profile_id.is_none());
+    }
+
+    #[test]
+    fn scheduled_models_use_explicit_cli_flags_and_reject_invalid_saved_options() {
+        for (agent, id, effort, expected) in [
+            (AgentKind::Claude, "sonnet", Some("high"), "--model sonnet --effort high"),
+            (AgentKind::Codex, "example", Some("low"), "--model example -c model_reasoning_effort=low"),
+            (AgentKind::OpenCode, "provider/model", Some("high"), "run --model provider/model --variant high"),
+            (AgentKind::Antigravity, "example-high", None, "--model example-high"),
+            (AgentKind::Devin, "sample-high", None, "--model sample-high"),
+            (AgentKind::Gemini, "sample", None, "--model sample"),
+        ] {
+            let selection = AutomationModel { id: id.into(), effort: effort.map(String::from) };
+            assert!(selection.valid_for(agent));
+            let base = profiles::default_command(agent);
+            let live = selection.command(agent, &format!("{base} --model old"));
+            assert_eq!(live.matches("--model").count(), 1);
+            assert!(live.contains(&format!("--model {id}")) && !live.contains("old"));
+            let model = (base.to_owned(), selection);
+            for session in [SessionArg::Fresh, SessionArg::Resume("session-1")] {
+                let cmd = build_command(agent, "run test", session, false, None, None, None, Some(&model));
+                let args = cmd.get_args().map(|v| v.to_string_lossy()).collect::<Vec<_>>().join(" ");
+                assert!(args.contains(expected), "{args}");
+            }
+        }
+        let mut model = AutomationModel { id: "foo; echo test".into(), effort: None };
+        assert!(!model.valid_for(AgentKind::Claude));
+        model.id = "valid-id".into();
+        assert!(!model.valid_for(AgentKind::Custom));
+        model.effort = Some("high --other".into());
+        assert!(!model.valid_for(AgentKind::Codex));
+        model.effort = Some("high".into());
+        assert!(!model.valid_for(AgentKind::Devin));
+    }
+
+    #[test]
     fn headless_command_flags_auto_approve_and_permission_deny_detection() {
         let args_of = |c: &Command| -> Vec<String> {
             c.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
         };
 
-        let devin = build_command(AgentKind::Devin, "check repo", SessionArg::Resume("s1"), false, None, None, None);
+        let devin = build_command(AgentKind::Devin, "check repo", SessionArg::Resume("s1"), false, None, None, None, None);
         assert_eq!(args_of(&devin), ["--process-model", "in-process", "--resume", "s1", "--print", "check repo"]);
 
         // Antigravity with auto_approve passes --dangerously-skip-permissions and never passes --mode auto.
-        let agy_on = build_command(AgentKind::Antigravity, "check repo", SessionArg::Fresh, true, None, None, None);
+        let agy_on = build_command(AgentKind::Antigravity, "check repo", SessionArg::Fresh, true, None, None, None, None);
         let a_on = args_of(&agy_on);
         assert!(a_on.contains(&"--dangerously-skip-permissions".to_string()), "{a_on:?}");
         assert!(!a_on.contains(&"auto".to_string()), "must not emit --mode auto: {a_on:?}");
 
-        let agy_off = build_command(AgentKind::Antigravity, "check repo", SessionArg::Latest, false, None, None, None);
+        let agy_off = build_command(AgentKind::Antigravity, "check repo", SessionArg::Latest, false, None, None, None, None);
         let a_off = args_of(&agy_off);
         assert!(!a_off.contains(&"--dangerously-skip-permissions".to_string()));
         assert!(a_off.contains(&"--continue".to_string()));
 
         // Claude & Codex auto-approve + Built-in Browser MCP flags.
         let cmcp = ("/tmp/claude-mcp.json".to_string(), Some("/tmp/claude-settings.json".to_string()));
-        let claude_on = args_of(&build_command(AgentKind::Claude, "hi", SessionArg::Fresh, true, Some(&cmcp), None, None));
+        let claude_on = args_of(&build_command(AgentKind::Claude, "hi", SessionArg::Fresh, true, Some(&cmcp), None, None, None));
         assert!(claude_on.contains(&"--dangerously-skip-permissions".to_string()));
         assert!(claude_on.contains(&"--mcp-config".to_string()));
         assert!(claude_on.contains(&"/tmp/claude-mcp.json".to_string()));
         let xm = ("mcp_servers.ternarycode={}".to_string(), Some("developer_instructions=\"use browser\"".to_string()));
-        let codex_on = args_of(&build_command(AgentKind::Codex, "hi", SessionArg::Fresh, true, None, Some(&xm), None));
+        let codex_on = args_of(&build_command(AgentKind::Codex, "hi", SessionArg::Fresh, true, None, Some(&xm), None, None));
         assert!(codex_on.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
         assert!(codex_on.contains(&"mcp_servers.ternarycode={}".to_string()));
 
@@ -4840,12 +4999,12 @@ mod tests {
     #[test]
     fn background_agy_continue_uses_conversation_flag() {
         let args_of = |c: &Command| -> Vec<String> { c.get_args().map(|a| a.to_string_lossy().into_owned()).collect() };
-        let a = args_of(&build_command(AgentKind::Antigravity, "- next step", SessionArg::Resume("conv-42"), true, None, None, None));
+        let a = args_of(&build_command(AgentKind::Antigravity, "- next step", SessionArg::Resume("conv-42"), true, None, None, None, None));
         assert_eq!(&a[..2], ["--conversation", "conv-42"], "{a:?}");
         assert!(!a.iter().any(|x| x == "--resume"), "{a:?}");
         // A prompt starting with `-` gets a leading space so it is never read as a flag.
         assert!(a.iter().any(|x| x == " - next step"), "{a:?}");
-        let c = args_of(&build_command(AgentKind::Claude, "-v please", SessionArg::Fresh, false, None, None, None));
+        let c = args_of(&build_command(AgentKind::Claude, "-v please", SessionArg::Fresh, false, None, None, None, None));
         assert!(c.iter().any(|x| x == " -v please"), "{c:?}");
     }
 
@@ -4862,15 +5021,15 @@ mod tests {
         let id = new_uuid().unwrap();
         assert_eq!(id.len(), 36);
         assert_eq!(&id[14..15], "4", "v4 uuid: {id}");
-        let c = args_of(&build_command(AgentKind::Claude, "hi", SessionArg::New(&id), false, None, None, None));
+        let c = args_of(&build_command(AgentKind::Claude, "hi", SessionArg::New(&id), false, None, None, None, None));
         assert_eq!(&c[..2], ["--session-id", id.as_str()]);
-        let c = args_of(&build_command(AgentKind::Claude, "hi", SessionArg::Latest, false, None, None, None));
+        let c = args_of(&build_command(AgentKind::Claude, "hi", SessionArg::Latest, false, None, None, None, None));
         assert_eq!(c[0], "--continue");
-        let x = args_of(&build_command(AgentKind::Codex, "hi", SessionArg::Resume("s-1"), true, None, None, None));
+        let x = args_of(&build_command(AgentKind::Codex, "hi", SessionArg::Resume("s-1"), true, None, None, None, None));
         assert_eq!(x, ["exec", "--dangerously-bypass-approvals-and-sandbox", "resume", "s-1", "hi"]);
-        let x = args_of(&build_command(AgentKind::Codex, "hi", SessionArg::Latest, false, None, None, None));
+        let x = args_of(&build_command(AgentKind::Codex, "hi", SessionArg::Latest, false, None, None, None, None));
         assert_eq!(x, ["exec", "resume", "--last", "hi"]);
-        let a = args_of(&build_command(AgentKind::Antigravity, "hi", SessionArg::Latest, false, None, None, None));
+        let a = args_of(&build_command(AgentKind::Antigravity, "hi", SessionArg::Latest, false, None, None, None, None));
         assert_eq!(a, ["--continue", "-p", "hi", "--output-format", "text"]);
 
         // Live: Claude starts a new conversation under a chosen id instead of `--continue`.

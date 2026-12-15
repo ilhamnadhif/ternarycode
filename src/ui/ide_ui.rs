@@ -104,11 +104,11 @@ pub fn overlay(
     diags: Option<&(Encoding, Vec<lt::Diagnostic>)>,
     ide: &mut Ide,
     p: &style::Palette,
-    features: (bool, bool),
+    features: (bool, bool, bool),
     triggers: &[char],
     cmds: &mut Vec<IdeCmd>,
 ) -> Geom {
-    let (lsp_on, auto) = features;
+    let (lsp_on, auto, server_ready) = features;
     let resp = &out.response.response;
     let galley: &Arc<egui::Galley> = &out.galley;
     let origin = out.galley_pos;
@@ -131,7 +131,7 @@ pub fn overlay(
         let mut marks: Vec<(usize, u32, Color32)> = Vec::new();
         for d in list[from..].iter().take_while(|d| (d.range.start.line as usize) < last) {
             let line = d.range.start.line as usize;
-            let Some(row) = galley.rows.get(line) else { continue };
+            let Some(row) = galley.rows.get(line).filter(|row| row.size.y > 0.0) else { continue };
             let start = ix.char_index(text, d.range.start, *enc) - ix.line_start(line);
             let end = if d.range.end.line == d.range.start.line {
                 ix.char_index(text, d.range.end, *enc) - ix.line_start(line)
@@ -280,8 +280,12 @@ pub fn overlay(
                 cmds.push(IdeCmd::DefinitionAt(start));
             }
             ide.hover_wait = None;
+            ide.hover_asked = None;
+            ide.hover = None;
         }
-        Some((start, _)) if lsp_on && !over_popup && !ui.input(|i| i.pointer.any_down()) => {
+        // A quiet hover cannot start an on-demand server. Recording it before
+        // the server is ready would suppress the first real hover after Back.
+        Some((start, _)) if lsp_on && server_ready && !over_popup && !ui.input(|i| i.pointer.any_down()) => {
             let key = (file.path.clone(), start);
             let waiting = ide.hover_wait.as_ref().is_some_and(|(p, s, _)| *p == key.0 && *s == start);
             if !waiting {
@@ -338,11 +342,16 @@ pub fn overlay(
             geom.ask_agent = true;
             ui.close();
         }
+        for (label, impact) in [(t("Analyze impact…"), true), (t("Delegate to agent…"), false)] {
+            if kit::menu_item(ui, Some(icons::SPARKLE), label, None, false).clicked() {
+                cmds.push(IdeCmd::Delegate(impact));
+                ui.close();
+            }
+        }
         ui.menu_button(t("Ask Agent About Symbol"), |ui| {
             for label in [
-                "Explain this function", "Find bugs in this function", "Analyze impact on callers and tests",
+                "Explain this function", "Find bugs in this function",
                 "Generate unit tests", "Refactor this function", "Optimize this function", "Generate documentation",
-                "Delegate this task to a sub-session after checking providers and models:",
             ] {
                 if kit::menu_item(ui, None, t(label), None, false).clicked() {
                     cmds.push(IdeCmd::AskSymbol(label));

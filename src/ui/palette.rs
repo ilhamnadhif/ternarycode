@@ -535,7 +535,6 @@ impl App {
             add(icons::MAGNIFYING_GLASS, t("Find in Pane…"), Action::Find);
             add(icons::MAGNIFYING_GLASS, t("Find in All Panes…"), Action::FindAll);
             add(icons::FILE, t("Open File…"), Action::QuickOpen);
-            add(icons::PACKAGE, t("Session Outputs"), Action::Outputs);
             add(icons::FUNCTION, t("Show References Panel"), Action::ReferencesPanel);
             add(icons::CODE, t("Show/Hide Code"), Action::ToggleEditor);
             add(icons::ROWS, t("Show/Hide Panel"), Action::ToggleDrawer);

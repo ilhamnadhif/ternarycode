@@ -223,7 +223,6 @@ fn question_text(s: &str) -> bool {
 
 struct Worker {
     link: WorkerLink,
-    artifacts: Vec<crate::ui::outputs::Artifact>,
     profile: Option<String>,
     state: &'static str,
     report: Option<String>,
@@ -245,7 +244,7 @@ struct Worker {
 
 impl Worker {
     fn new(link: WorkerLink, state: &'static str) -> Self {
-        Self { link, artifacts: Vec::new(), profile: None, state, report: None, error: None, mcp_observed: false, last_status: None, started: false,
+        Self { link, profile: None, state, report: None, error: None, mcp_observed: false, last_status: None, started: false,
             empty: false, initial: None, submit: None, observed: None, pending_model: None, scanned: 0,
             question: None, native: None, native_scan: None }
     }
@@ -455,10 +454,6 @@ impl Team {
         self.workers.get(&id).map(|w| &w.link)
     }
 
-    pub(crate) fn report_text(&self, id: PaneId) -> Option<&str> {
-        self.workers.get(&id)?.report.as_deref()
-    }
-
     pub fn state(&self, id: PaneId) -> Option<&'static str> {
         self.workers.get(&id).map(|w| if w.question.as_ref().is_some_and(|q| q.answer.is_none()) { "asking_parent" } else { w.state })
     }
@@ -531,7 +526,6 @@ impl Team {
         if let Some(worker) = self.workers.get_mut(&id) {
             worker.empty = false;
             worker.report = None;
-            worker.artifacts.clear();
             self.update(id, "working", None, None);
         }
     }
@@ -561,7 +555,6 @@ impl Team {
             w.link.effort = None;
         }
         w.report = None;
-        w.artifacts.clear();
         w.error = None;
         w.mcp_observed = false;
         w.observed = None;
@@ -609,7 +602,6 @@ impl Team {
                 "observed_model":w.observed, "model_mismatch":w.mismatch(), "mcp_observed":w.mcp_observed,
                 "can_send":matches!(input, Some(Ok(_))), "input_blocked":input.and_then(Result::err),
                 "state":self.state(id), "question":w.pending_question(), "report":w.report, "error":w.error, "exit_code":pane.last_cmd_exit,
-                "artifacts":w.artifacts,
                 "switched_to":pane.rate_limit.as_ref().and_then(|b| b.auto_switched_to.as_deref())
             }))
         }).collect();
@@ -676,7 +668,6 @@ impl Team {
                     w.state = "working";
                     w.empty = false;
                     w.report = None;
-                    w.artifacts.clear();
                     w.error = None;
                     if let Some(reply) = pending.reply { send(reply, Ok(json!({"submitted":id,"state":"working"}))); }
                 } else {
@@ -724,7 +715,7 @@ fn send(reply: Reply, result: Result<Value, String>) {
 }
 
 fn assignment(prompt: &str) -> String {
-    format!("Task: {}\n\nYou are a TernaryCode worker. Work only on this assignment. For clarification call agent_ask with a question for your parent. If pending, repeat with question_id until answered. Report blockers and the final result via agent_report. Include project-relative paths of deliverables you created or updated in artifacts, not files you only read. Without MCP use ternarycode call TOOL JSON. Never send secrets.", prompt.trim())
+    format!("Task: {}\n\nYou are a TernaryCode worker. Work only on this assignment. For clarification call agent_ask with a question for your parent. If pending, repeat with question_id until answered. Report blockers and the final result via agent_report. Without MCP use ternarycode call TOOL JSON. Never send secrets.", prompt.trim())
 }
 
 impl App {
@@ -1038,29 +1029,6 @@ impl App {
                 let message = args["message"].as_str().map(str::trim).filter(|s| !s.is_empty() && s.chars().count() <= 4000);
                 if let (Some(state), Some(message)) = (state, message) {
                     let secrets = self.known_profile_secrets();
-                    if let Some(items) = args.get("artifacts") {
-                        let Some(root) = self.project(pane.project).map(|p| p.path.clone()) else {
-                            return send(reply, Err("Project unavailable.".into()));
-                        };
-                        let Ok(files) = crate::ui::outputs::artifacts(items, &root) else {
-                            return send(reply, Err("Use at most 32 project-relative artifact paths without traversal.".into()));
-                        };
-                        if files.iter().any(|f| [&f.path, &f.title, &f.kind].iter().any(|s| profiles::redact_secrets(s, &secrets) != **s)) {
-                            return send(reply, Err("Do not include secrets in artifact metadata.".into()));
-                        }
-                        let worker = self.team.workers.get_mut(&id).unwrap();
-                        for file in files {
-                            let path = root.join(&file.path);
-                            self.outputs.report(pane, path.clone(), &file.title);
-                            self.agent_touched.entry(pane.project).or_default().insert(path.clone(), worker.link.provider);
-                            if let Some(f) = self.editors.get_mut(&pane.project).and_then(|e| e.files.iter_mut().find(|f| f.path == path)) {
-                                f.changed_by = Some((pane.label(), Instant::now()));
-                            }
-                            worker.artifacts.retain(|a| a.path != file.path);
-                            worker.artifacts.push(file);
-                            if worker.artifacts.len() > 32 { worker.artifacts.remove(0); }
-                        }
-                    }
                     self.team.update(id, state, Some(profiles::redact_secrets(message, &secrets)), retry);
                     if matches!(state, "rate_limited" | "failed" | "blocked") {
                         let label = pane.name();
@@ -1151,7 +1119,34 @@ impl App {
             link.model = Some(id);
             link.effort = level;
         }
+        // Only a validated MCP launch consumes this parent's discovery.
+        self.launch_batch(ctx, batch, link, catalog, target, true)
+    }
+
+    /// A user-selected model from the editor dialog. This path does not grant an
+    /// MCP caller discovery credit or consume another in-flight lookup.
+    pub(crate) fn delegate_from_editor(&mut self, ctx: &egui::Context, form: &crate::ui::delegate::Form, prompt: String) -> Result<(), String> {
+        let parent = form.parent;
+        let owner = self.panes.get(&parent).filter(|p| p.project == form.draft.project && p.alive() && p.generation == form.generation)
+            .ok_or(t("The original terminal changed. Reopen the dialog."))?;
+        let target = self.worker_target(form.agent.slug(), owner.project, form.account.as_deref())?;
+        if form.picker.target.as_ref() != Some(&target) { return Err(t("Account changed. Select the model again.").into()); }
+        let catalog = form.picker.catalog.as_ref().and_then(|c| c.as_ref().ok()).ok_or(t("Refresh the model list."))?;
+        let selected = form.picker.selection().ok_or(t("Select a model."))?;
+        let (model, effort) = catalog.resolve(&selected.id, selected.effort.as_deref())?;
+        let args = json!({"provider":form.agent.slug(), "model":model, "effort":effort, "profile":selected.profile,
+            "tasks":[{"title":form.title,"prompt":prompt}]});
+        let (batch, link) = self.worker_batch(parent, &args)?;
+        self.launch_batch(ctx, batch, link, catalog, target, false)?;
+        Ok(())
+    }
+
+    fn launch_batch(&mut self, ctx: &egui::Context, batch: Batch, link: WorkerLink, catalog: &Catalog, target: Target,
+        consume_discovery: bool) -> Result<Value, String> {
         validate_options(&link)?;
+        let parent = link.parent;
+        let owner = &self.panes[&parent];
+        let parent_generation = owner.generation;
         let project = owner.project;
         let cwd = owner.cwd.clone();
         if !cwd.is_dir() || self.project(project).is_none() {
@@ -1219,7 +1214,7 @@ impl App {
         }
         // Consume discovery once per accepted batch. A rejected request
         // starts nothing and can still be corrected using the same catalog.
-        self.team.inboxes.entry(parent).or_default().inspected.remove(&provider_id);
+        if consume_discovery { self.team.inboxes.entry(parent).or_default().inspected.remove(&provider_id); }
         for (id, task, empty, command) in launches {
             let mut spawn = self.spawn_ctx(ctx, Some(id));
             // Keep prompts and account values out of the shell's command line and history.

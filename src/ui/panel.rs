@@ -21,7 +21,6 @@ const MIN_STAGE: f32 = 220.0;
 /// What the right panel shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelTab {
-    Outputs,
     References,
     Changes,
     Files,
@@ -31,12 +30,11 @@ pub enum PanelTab {
 }
 
 impl PanelTab {
-    pub const ALL: [PanelTab; 6] = [PanelTab::Files, PanelTab::Changes, PanelTab::Outputs, PanelTab::History, PanelTab::Services, PanelTab::Browser];
+    pub const ALL: [PanelTab; 5] = [PanelTab::Files, PanelTab::Changes, PanelTab::History, PanelTab::Services, PanelTab::Browser];
 
     pub fn icon(self) -> &'static str {
         match self {
             PanelTab::Changes => icons::GIT_DIFF,
-            PanelTab::Outputs => icons::PACKAGE,
             PanelTab::References => icons::FUNCTION,
             PanelTab::Files => icons::FOLDER_SIMPLE,
             PanelTab::History => icons::CLOCK_COUNTER_CLOCKWISE,
@@ -48,7 +46,6 @@ impl PanelTab {
     pub fn label(self) -> &'static str {
         match self {
             PanelTab::Changes => t("Changes"),
-            PanelTab::Outputs => t("Outputs"),
             PanelTab::References => t("References"),
             PanelTab::Files => t("Files"),
             PanelTab::History => t("History"),
@@ -60,7 +57,6 @@ impl PanelTab {
     pub fn action(self) -> Action {
         match self {
             PanelTab::Changes => Action::Review,
-            PanelTab::Outputs => Action::Outputs,
             PanelTab::References => Action::ReferencesPanel,
             PanelTab::Files => Action::ToggleEditor,
             PanelTab::History => Action::History,
@@ -74,7 +70,6 @@ impl From<crate::project::RightRail> for PanelTab {
     fn from(r: crate::project::RightRail) -> Self {
         match r {
             crate::project::RightRail::Changes => PanelTab::Changes,
-            crate::project::RightRail::Outputs => PanelTab::Outputs,
             crate::project::RightRail::References => PanelTab::References,
             crate::project::RightRail::Files => PanelTab::Files,
             crate::project::RightRail::History => PanelTab::History,
@@ -134,15 +129,10 @@ impl App {
             PanelTab::History => {
                 self.open_history();
             }
-            PanelTab::Outputs | PanelTab::References => {
+            PanelTab::References => {
                 self.exit_zen_mode();
-                if tab == PanelTab::Outputs { self.collect_mentions(pid); }
                 if let Some(p) = self.project_mut(pid) {
-                    p.panel.rail = Some(if tab == PanelTab::Outputs {
-                        crate::project::RightRail::Outputs
-                    } else {
-                        crate::project::RightRail::References
-                    });
+                    p.panel.rail = Some(crate::project::RightRail::References);
                 }
                 self.show_focus();
             }
@@ -251,7 +241,6 @@ impl App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
             ui.set_clip_rect(body.intersect(ui.clip_rect()));
             match tab {
-                PanelTab::Outputs => self.outputs_panel(ui, project),
                 PanelTab::References => self.references_panel(ui, project),
                 PanelTab::Changes => {
                     if expanded {

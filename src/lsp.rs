@@ -91,7 +91,8 @@ pub enum Goto {
 enum Pending {
     Goto(Goto),
     Navigate(crate::ui::navigation::Request),
-    PrepareCalls(crate::ui::navigation::Request, bool),
+    PrepareCalls(crate::ui::navigation::Request),
+    Calls(crate::ui::navigation::Request, Vec<usize>),
     Lens { path: PathBuf, rev: u64, at: usize },
     Hints { path: PathBuf, rev: u64, start: usize },
     Hover { path: PathBuf, at: usize },
@@ -125,6 +126,7 @@ pub enum IdeCmd {
     Lens(usize),
     Hints(usize),
     AskSymbol(&'static str),
+    Delegate(bool),
     SplitEditor,
     EditOccurrences,
     Rename,
@@ -808,6 +810,7 @@ impl App {
                             if let Pending::Navigate(req) = p { self.text_matches(req); }
                         }
                         Err(e) => {
+                            if let Pending::Calls(req, branch) = &p { self.lsp.navigation.call_failed(req, branch); }
                             self.toast(tf("{}: {}", &[key.name, &e.message]));
                             // Format on save that failed still saves (unformatted).
                             if let Pending::Format { path, then_save: true, .. } = p {
@@ -991,6 +994,14 @@ impl App {
         true
     }
 
+    pub(crate) fn expand_calls(&mut self, key: &ServerKey, req: crate::ui::navigation::Request, branch: Vec<usize>, item: Value) {
+        let method = if req.kind == crate::ui::navigation::Kind::Incoming { "callHierarchy/incomingCalls" } else { "callHierarchy/outgoingCalls" };
+        if !self.lsp_request(key, method, json!({"item": item}), Pending::Calls(req.clone(), branch.clone())) {
+            self.lsp.navigation.call_failed(&req, &branch);
+            self.toast(t("Language server unavailable. Repeat the search.").into());
+        }
+    }
+
     /// Why an IDE command can't run for a file: no server for its language, or not ready.
     fn no_server(&mut self, path: &Path) {
         let msg = match self.lsp.server_for(path).map(|s| (&s.state, s.spec)) {
@@ -1008,6 +1019,7 @@ impl App {
         use crate::ui::navigation::Kind;
         match cmd {
             IdeCmd::AskSymbol(question) => return self.ask_symbol(question),
+            IdeCmd::Delegate(impact) => return self.prepare_delegation(ctx, impact),
             IdeCmd::SplitEditor => return self.split_editor(),
             IdeCmd::EditOccurrences => {
                 if let Some(e) = self.editor_mut() {
@@ -1111,12 +1123,12 @@ impl App {
                 self.lsp_request(&key, method, pos, Pending::Goto(kind))
             }
             IdeCmd::Peek => self.lsp_request(&key, "textDocument/definition", pos, Pending::Navigate(request.unwrap())),
-            IdeCmd::Calls(incoming) => {
+            IdeCmd::Calls(_) => {
                 let server = &self.lsp.servers[&key];
                 if server.state == ServerState::Ready && server.caps.call_hierarchy_provider.is_none() {
                     return self.toast(t("Call hierarchy is unavailable. Use Find References instead.").into());
                 }
-                self.lsp_request(&key, "textDocument/prepareCallHierarchy", pos, Pending::PrepareCalls(request.unwrap(), incoming))
+                self.lsp_request(&key, "textDocument/prepareCallHierarchy", pos, Pending::PrepareCalls(request.unwrap()))
             }
             IdeCmd::Hints(start) => {
                 let Some(file) = self.active.and_then(|id| self.editors.get(&id)).and_then(|e| e.file()) else { return };
@@ -1298,23 +1310,19 @@ impl App {
             Pending::Hints { path, rev, start } => {
                 self.lsp.navigation.hints_answer(path, rev, start, v);
             }
-            Pending::PrepareCalls(req, incoming) => {
+            Pending::PrepareCalls(req) => {
                 if !self.navigation_current(&req) { return; }
                 let Some(item) = v.get(0) else { return self.toast(t("No call hierarchy for this symbol.").into()) };
-                let method = if incoming { "callHierarchy/incomingCalls" } else { "callHierarchy/outgoingCalls" };
-                self.lsp_request(key, method, json!({"item": item}), Pending::Navigate(req));
+                self.expand_calls(key, req, Vec::new(), item.clone());
             }
+            Pending::Calls(req, branch) => self.call_results(key, req, branch, v, enc),
             Pending::Navigate(req) => {
                 if !self.navigation_current(&req) { return; }
                 let locs = match req.kind {
                     crate::ui::navigation::Kind::Peek => goto_locations(v),
                     crate::ui::navigation::Kind::References => serde_json::from_value::<Vec<lt::Location>>(v)
                         .unwrap_or_default().into_iter().filter_map(|l| Some((tc_lsp::pos::path(&l.uri)?, l.range))).collect(),
-                    _ => v.as_array().into_iter().flatten().filter_map(|call| {
-                        let item = call.get("from").or_else(|| call.get("to"))?;
-                        let uri: lt::Uri = serde_json::from_value(item["uri"].clone()).ok()?;
-                        Some((tc_lsp::pos::path(&uri)?, serde_json::from_value(item["selectionRange"].clone()).ok()?))
-                    }).collect(),
+                    _ => return,
                 };
                 self.semantic_locations(req, locs, enc);
             }
@@ -1612,7 +1620,7 @@ impl App {
     // ----- moving around ---------------------------------------------------------------------
 
     /// Opens `path` at an LSP position, remembering where the caret was (for Back).
-    fn goto_range(&mut self, path: &Path, pos: lt::Position, enc: Encoding, remember: bool) {
+    pub(crate) fn goto_range(&mut self, path: &Path, pos: lt::Position, enc: Encoding, remember: bool) {
         let text = open_text(&self.editors, path)
             .map(|(t, _)| t.to_string())
             .unwrap_or_else(|| std::fs::read_to_string(path).unwrap_or_default());

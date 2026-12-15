@@ -558,6 +558,19 @@ pub struct Picker {
 }
 
 impl Picker {
+    pub fn reset_catalog(&mut self) {
+        self.pending = None;
+        self.catalog = None;
+        self.target = None;
+        self.filter.clear();
+    }
+
+    pub fn saved(id: &str, effort: Option<String>) -> Self {
+        let mut model = Model::new(id, None);
+        model.efforts.extend(effort.iter().cloned());
+        Self { selected: Some(model), effort, ..Default::default() }
+    }
+
     pub fn selection(&self) -> Option<crate::actions::ModelSelection> {
         Some(crate::actions::ModelSelection {
             id: self.selected.as_ref()?.id.clone(), effort: self.effort.clone(),
@@ -607,6 +620,17 @@ impl App {
     }
 }
 
+/// Keep catalog discovery and scheduled model launches on the same direct CLI.
+pub(crate) fn direct_cli(agent: AgentKind, command: &str) -> Result<(String, String), String> {
+    let (program, _) = split_command_line(command).ok_or("Empty preset")?;
+    let base = program.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+    let name = base.strip_suffix(".exe").or_else(|| base.strip_suffix(".cmd")).or_else(|| base.strip_suffix(".bat")).unwrap_or(&base);
+    if agent != AgentKind::Custom && name != profiles::default_command(agent) && !(agent == AgentKind::Devin && name == "devin-cli") {
+        return Err(t("Model discovery needs a direct CLI preset, not a shell wrapper.").into());
+    }
+    Ok((program, name.to_owned()))
+}
+
 impl Target {
     pub(crate) fn external(preset: Preset) -> Self {
         Self { preset, profile: None, switched_at: None }
@@ -633,15 +657,9 @@ impl Target {
 
     async fn read(self, path: Option<OsString>, inspect_cli: bool) -> Result<Catalog, String> {
         let agent = self.preset.agent.ok_or("Missing provider")?;
-        let (program, _) = split_command_line(&self.preset.command).ok_or("Empty preset")?;
+        let (program, name) = direct_cli(agent, &self.preset.command)?;
         let home = paths::home_dir();
         let roots = self.config_roots();
-        // Never run a user-supplied shell string, wrapper or task as a catalog probe.
-        let base = program.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
-        let name = base.strip_suffix(".exe").or_else(|| base.strip_suffix(".cmd")).or_else(|| base.strip_suffix(".bat")).unwrap_or(&base);
-        if agent != AgentKind::Custom && name != profiles::default_command(agent) && !(agent == AgentKind::Devin && name == "devin-cli") {
-            return Err(t("Model discovery needs a direct CLI preset, not a shell wrapper.").into());
-        }
         let path = match path {
             Some(p) => p,
             None => tokio::task::spawn_blocking(tc_lsp::servers::user_path).await.map_err(|_| "Could not read PATH.")?,
@@ -670,7 +688,7 @@ impl Target {
             cmd
         };
         let cli = if inspect_cli {
-            cli_help(command(&["--help"])).await.map(|help| cli_capabilities(&help, name))
+            cli_help(command(&["--help"])).await.map(|help| cli_capabilities(&help, &name))
         } else { None };
         let args: &[&str] = match agent {
             AgentKind::Claude | AgentKind::Gemini => {

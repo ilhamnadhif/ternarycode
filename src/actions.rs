@@ -214,7 +214,6 @@ pub enum Action {
     ToggleEditor,
     /// Shows or folds the Files section of the sidebar.
     ToggleFiles,
-    Outputs,
     ReferencesPanel,
     /// Types a file's path (quoted, relative to the pane's folder when inside it) into the
     /// focused pane.

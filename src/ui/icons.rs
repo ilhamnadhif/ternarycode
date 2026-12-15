@@ -8,7 +8,7 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Stroke, pos2
 pub use super::icon_codes::*;
 use super::style::{self, Palette};
 
-/// Custom vector file artwork painted at 14px with crisp Material Icon Theme aesthetics.
+/// Custom vector file artwork painted at small sizes with crisp Material Icon Theme aesthetics.
 #[derive(Clone, Copy)]
 enum VectorFileIcon {
     Rust,
@@ -59,28 +59,33 @@ const fn tone(dark: bool, d: u32, l: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-/// Resolves a single cohesive monochrome folder color (recessed slightly for build/ignored dirs)
-/// so the colorful Material file icons stand out cleanly without visual rainbow clutter.
-fn folder_color(name: &str, dark: bool) -> Color32 {
-    let low = name.to_ascii_lowercase();
-    match low.as_str() {
+/// The mark also distinguishes common directories without relying on color.
+fn folder_visual(name: &str, dark: bool) -> (Color32, Option<&'static str>) {
+    match name.to_ascii_lowercase().as_str() {
+        "src" | "lib" | "app" | "source" => (tone(dark, 0x75B4FF, 0x4085D4), Some(CODE)),
+        "crates" | "packages" | "packaging" => (tone(dark, 0xEBAE78, 0xC58145), Some(PACKAGE)),
+        "test" | "tests" | "spec" | "__tests__" => (tone(dark, 0x65C8A3, 0x309D78), Some(CHECK)),
+        "doc" | "docs" => (tone(dark, 0x70C7DA, 0x309BB4), Some(BOOK_OPEN)),
+        "scripts" | "bin" => (tone(dark, 0xA2ACF5, 0x727FD6), Some(TERMINAL)),
+        "site" | "web" | "public" => (tone(dark, 0x75B4FF, 0x4085D4), Some(GLOBE_SIMPLE)),
+        "assets" | "images" | "img" | "icons" | "design" => (tone(dark, 0xB8A1EE, 0x9070CA), Some(IMAGE)),
         "dist" | "build" | "out" | "target" | "node_modules" | ".git" | ".next" | ".nuxt"
-        | ".output" | ".cache" | "vendor" | "coverage" => tone(dark, 0x5A6270, 0x9198A4),
-        _ => tone(dark, 0x7E899B, 0x6D788A),
+        | ".output" | ".cache" | "vendor" | "coverage" => (tone(dark, 0x78869C, 0x8490A3), None),
+        _ => (tone(dark, 0x94A9C8, 0x6884AB), None),
     }
 }
 
 /// Resolves the Material Icon Theme visual for a file name (filename rules first, then extension).
 fn resolve_file_visual(name: &str, is_link: bool, p: &Palette) -> FileVisual {
     let dark = is_dark(p);
-    let rust = tone(dark, 0xFF7043, 0xD84315);
+    let rust = tone(dark, 0xF6926C, 0xD84315);
     let orange = tone(dark, 0xF57C00, 0xD86000);
     let html_orange = tone(dark, 0xE44D26, 0xD13A17);
     let blue = tone(dark, 0x42A5F5, 0x1976D2);
     let ts_blue = tone(dark, 0x3178C6, 0x2563A8);
     let react_cyan = tone(dark, 0x4DD0E1, 0x0097A7);
     let go_cyan = tone(dark, 0x00ADD8, 0x0089AD);
-    let js_yellow = tone(dark, 0xF7DF1E, 0xE2C400);
+    let js_yellow = tone(dark, 0xFFDA59, 0xF3C538);
     let gold = tone(dark, 0xFBC02D, 0xC68B00);
     let green = tone(dark, 0x66BB6A, 0x2E7D32);
     let teal = tone(dark, 0x26A69A, 0x00897B);
@@ -99,6 +104,7 @@ fn resolve_file_visual(name: &str, is_link: bool, p: &Palette) -> FileVisual {
 
     // Special filenames (matched before generic extension rules).
     match low.as_str() {
+        "agents.md" | "claude.md" | "gemini.md" => return FileVisual::Glyph(SPARKLE, tone(dark, 0xC0A2FC, 0x8752CF)),
         ".ternarycode.toml" => return FileVisual::Glyph(LIGHTNING, blue),
         "cargo.toml" => return FileVisual::Vector(VectorFileIcon::Cargo, orange),
         "cargo.lock" => return FileVisual::Vector(VectorFileIcon::Lock, gold),
@@ -123,7 +129,7 @@ fn resolve_file_visual(name: &str, is_link: bool, p: &Palette) -> FileVisual {
         _ => {}
     }
     if low.starts_with("readme") {
-        return FileVisual::Vector(VectorFileIcon::Markdown, blue);
+        return FileVisual::Glyph(BOOK_OPEN, blue);
     }
     if low.starts_with("docker-compose") || low.starts_with("dockerfile.") {
         return FileVisual::Vector(VectorFileIcon::Docker, tone(dark, 0x2496ED, 0x1577C4));
@@ -192,57 +198,25 @@ fn resolve_file_visual(name: &str, is_link: bool, p: &Palette) -> FileVisual {
     }
 }
 
-/// Paints a clean single-color Material folder silhouette (closed or open) centered at `center`.
-fn paint_material_folder(
-    painter: &egui::Painter,
-    center: Pos2,
-    size: f32,
-    color: Color32,
-    open: bool,
-    dark: bool,
-) {
-    let w = (size * 1.02).round();
-    let h = (size * 0.78).round();
-    let r = Rect::from_center_size(center + vec2(0.0, 0.7), vec2(w, h));
-    let tab_w = (w * 0.45).round();
-    let tab_h = (h * 0.27).max(2.5);
-    let tab = Rect::from_min_size(pos2(r.left(), r.top() - tab_h * 0.58), vec2(tab_w, tab_h + 2.0));
-    let back_col = if open {
-        style::over(color, Color32::BLACK, if dark { 0.30 } else { 0.16 })
-    } else {
-        color
-    };
-    painter.rect_filled(tab, CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 }, back_col);
-    painter.rect_filled(r, CornerRadius::same(2), back_col);
-
+/// Draw a tabbed back and a separate cover. Opening reveals a sheet of paper.
+fn paint_folder(painter: &egui::Painter, center: Pos2, size: f32, color: Color32, mark: Option<&str>, open: bool, dark: bool) {
+    let point = |x, y| center + vec2(x, y) * (size / 18.0);
+    let back = color.gamma_multiply(0.68);
+    let tab = Rect::from_min_max(point(-8.5, -7.0), point(-1.0, -2.0));
+    let body = Rect::from_min_max(point(-8.5, -5.0), point(8.0, 7.0));
+    painter.rect_filled(tab, 1.5, back);
+    painter.rect_filled(body, 1.5, back);
     if open {
-        let sheet = Rect::from_min_max(pos2(r.left() + 2.0, r.top() + 1.0), pos2(r.right() - 2.0, r.top() + h * 0.42));
-        painter.rect_filled(sheet, CornerRadius::same(1), style::soft(Color32::WHITE, if dark { 0.18 } else { 0.48 }));
-        let front_col = style::over(color, Color32::WHITE, if dark { 0.10 } else { 0.06 });
-        let pts = vec![
-            pos2(r.left() + 0.8, r.top() + h * 0.30),
-            pos2(r.right() - 0.8, r.top() + h * 0.30),
-            pos2(r.right(), r.bottom()),
-            pos2(r.left(), r.bottom()),
-        ];
-        painter.add(egui::Shape::convex_polygon(pts, front_col, Stroke::NONE));
-        painter.hline(
-            (r.left() + 1.2)..=(r.right() - 1.2),
-            r.top() + h * 0.30 + 0.4,
-            Stroke::new(0.75, style::soft(Color32::WHITE, if dark { 0.20 } else { 0.30 })),
-        );
-    } else {
-        let shadow_bot = style::over(color, Color32::BLACK, if dark { 0.22 } else { 0.12 });
-        painter.hline(
-            (r.left() + 1.0)..=(r.right() - 1.0),
-            r.bottom() - 0.5,
-            Stroke::new(0.9, shadow_bot),
-        );
-        painter.hline(
-            (r.left() + 1.0)..=(r.right() - 1.0),
-            r.top() + 0.8,
-            Stroke::new(0.75, style::soft(Color32::WHITE, if dark { 0.14 } else { 0.24 })),
-        );
+        let paper = Rect::from_min_max(point(-7.0, -3.8), point(6.5, 2.0));
+        painter.rect_filled(paper, 1.0, style::soft(Color32::WHITE, 0.65));
+    }
+    let y = if open { -2.0 } else { -4.0 };
+    let cover = Rect::from_min_max(point(if open { -7.5 } else { -8.5 }, y), point(8.5, 7.0));
+    painter.rect_filled(cover, 1.5, color);
+    painter.hline(cover.x_range().shrink(1.5), cover.top() + 0.5, Stroke::new(0.8, style::soft(Color32::WHITE, 0.25)));
+    if let Some(mark) = mark {
+        let ink = if dark { Color32::from_rgb(21, 31, 52) } else { Color32::WHITE };
+        painter.text(cover.center(), Align2::CENTER_CENTER, mark, style::icon_font(size * 0.55), ink);
     }
 }
 
@@ -292,8 +266,20 @@ fn paint_vector_file_icon(
                 pos2(cx - hw * 0.82, mid_y),
             ];
             painter.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
-            let glyph = if matches!(kind, VectorFileIcon::Html) { "5" } else { "3" };
-            painter.text(pos2(cx, cy - 0.1), Align2::CENTER_CENTER, glyph, style::semibold((size * 0.62).max(8.0)), white);
+            let pt = |x, y| center + vec2(x, y) * r;
+            painter.add(egui::Shape::convex_polygon(vec![
+                pt(0.0, -0.82), pt(0.73, -0.82), pt(0.58, 0.48), pt(0.0, 0.80),
+            ], style::soft(white, 0.17), Stroke::NONE));
+            let stroke = Stroke::new(size * 0.085, white);
+            let top = if matches!(kind, VectorFileIcon::Html) {
+                vec![pt(0.48, -0.54), pt(-0.43, -0.54), pt(-0.38, -0.08)]
+            } else {
+                vec![pt(-0.48, -0.54), pt(0.43, -0.54), pt(0.38, -0.08)]
+            };
+            painter.add(egui::Shape::line(top, stroke));
+            painter.add(egui::Shape::line(vec![
+                pt(-0.47, -0.08), pt(0.38, -0.08), pt(0.32, 0.36), pt(0.0, 0.53), pt(-0.32, 0.36), pt(-0.34, 0.19),
+            ], stroke));
         }
         VectorFileIcon::Scss => {
             let rect = Rect::from_center_size(center, vec2(size * 0.90, size * 0.90));
@@ -521,7 +507,7 @@ fn paint_vector_file_icon(
     }
 }
 
-/// Paints a Material Icon Theme file or folder icon centered at `center` (`size` typically 13–14 px).
+/// Paints a Material Icon Theme file or folder icon centered at `center` (`size` typically 16–18 px).
 #[allow(clippy::too_many_arguments)]
 pub fn paint_entry_icon(
     painter: &egui::Painter,
@@ -537,8 +523,10 @@ pub fn paint_entry_icon(
     let dark = is_dark(p);
     let fade = |c: Color32| if dimmed { style::soft(c, 0.50) } else { c };
     if is_dir {
-        let col = fade(folder_color(name, dark));
-        paint_material_folder(painter, center, size, col, open, dark);
+        let (col, mark) = folder_visual(name, dark);
+        let mut folder = painter.clone();
+        if dimmed { folder.multiply_opacity(0.55); }
+        paint_folder(&folder, center, size, col, mark, open, dark);
         return;
     }
     match resolve_file_visual(name, is_link, p) {
@@ -552,10 +540,10 @@ pub fn paint_entry_icon(
             let font_sz = if label.len() == 1 {
                 (size * 0.64).max(8.5)
             } else {
-                (size * 0.52).max(7.0)
+                (size * 0.60).max(7.0)
             };
             painter.text(
-                rect.center() + vec2(0.4, 0.6),
+                rect.center(),
                 Align2::CENTER_CENTER,
                 label,
                 style::mono_semibold(font_sz),
@@ -581,7 +569,7 @@ pub fn paint_entry_icon(
 pub fn file_icon(name: &str, is_dir: bool, is_link: bool, p: &Palette) -> (&'static str, Color32) {
     let dark = is_dark(p);
     if is_dir {
-        return (FOLDER, folder_color(name, dark));
+        return (FOLDER, folder_visual(name, dark).0);
     }
     match resolve_file_visual(name, is_link, p) {
         FileVisual::Glyph(g, c) => (g, c),
@@ -619,9 +607,9 @@ mod tests {
     fn refined_file_and_folder_icons_differentiate_types() {
         let dark = style::palette(true);
         let light = style::palette(false);
-        // Normal folders share one calm monochrome tone; build/ignored dirs are recessed.
-        assert_eq!(folder_color("src", true), folder_color("docs", true));
-        assert_ne!(folder_color("src", true), folder_color("target", true));
+        assert_eq!(folder_visual("SRC", true), folder_visual("src", true));
+        assert_ne!(folder_visual("src", true).1, folder_visual("docs", true).1);
+        assert_ne!(folder_visual("src", true), folder_visual("target", true));
         assert_ne!(file_icon("main.rs", false, false, &dark).1, file_icon("app.ts", false, false, &dark).1);
         assert_eq!(file_icon(".gitignore", false, false, &dark).0, GIT_BRANCH);
         assert_eq!(file_icon("Cargo.lock", false, false, &dark).0, LOCK_SIMPLE);

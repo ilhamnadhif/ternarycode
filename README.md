@@ -96,7 +96,7 @@ Use **Run agent → Model** or `agent_models` to find the provider's model IDs. 
 
 ![Changes beside the terminals: the files this run touched, a hunk diff, and a commit message written from the agent's task](docs/screenshots/changes.png)
 
-- **Sidebar**: Search (`⌘K` searches everything), Inbox, Overview, then your projects in the order you choose (`⌥⌘↑` / `⌥⌘↓`, `⌘1`–`⌘9`). The selected project opens its sessions and worktrees; the account in use sits at the foot as one meter.
+- **Sidebar**: Search (`⌘K` searches everything), Inbox, Overview, then your projects in the order you choose (`⌥⌘↑` / `⌥⌘↓`, `⌘1`–`⌘9`). The selected project opens its sessions and worktrees.
 - **Panes** show the agent, status, timer and account. Questions and completions appear in the sidebar and Inbox without resizing the terminal. Usage limits, errors and resume controls stay in the pane.
 - **The right panel**: **Changes** (this run, the branch, the last commit), **Files** (tree and editor with language servers), **History** (commits, pull requests, fetch), **Browser**. `⇧⌘E` fills the window; `⌥⌘Z` (Zen) shows only the terminals.
 - **Command palette** (`⌘K`): projects, sessions (live and resumable), files, output of every pane, and every command.
@@ -105,9 +105,11 @@ Use **Run agent → Model** or `agent_models` to find the provider's model IDs. 
 
 - Hover over a path for an image or code preview. `Cmd+click` opens it; `Cmd+Option+click` opens it beside the terminal. Use `Ctrl` and `Alt` on Windows and Linux. Right-click for more actions; hold Shift when a terminal application captures the mouse.
 - Try `src/app.rs:120:15`, `src/app.rs#L120-L145` or `[Preview](assets/hero banner.png)`. Quote paths with spaces inside prose. In the image viewer choose **Set before**, switch images, then **Compare**.
-- **Outputs** separates worker reports, terminal mentions and workspace changes. Workers can include `artifacts: [{"path":"result.png","title":"Draft"}]` in `agent_report`, relative to the project.
 - Use `Shift+F12` for usages, `F12` for a definition, `Option+F12` (`Alt+F12`) for a peek. Click a reference count or right-click for incoming and outgoing calls. **Text matches** are names, not semantic references. On-demand servers start when you invoke a language command.
-- The editor menu offers a split view, outline, folded reading view, Git Blame and in-memory save history. Restoring changes the buffer, not the file on disk. `Alt+Shift+L` edits all occurrences; `Esc` stops. Read-only SQLite previews require `sqlite3` and display up to 100 rows per table.
+- **Split Editor** shows two files side by side. Click either pane to edit it. Each file keeps its cursor and undo history. Use **Fold code** and **Git Blame** while editing. Expand incoming or outgoing calls to follow the next level.
+- **Analyze impact…** summarizes references, test files and known errors. **Delegate to agent…** opens a task form. Choose the provider, account, model and optional effort level. Review the prompt before starting a child terminal.
+- **Local History** stores previous file contents in `local-history.json` in the app data folder. It keeps up to 48 versions or 4 MiB across all projects, with a 512 KiB limit per version. Unsaved drafts stay in memory. **Restore to editor** loads a version into the buffer. Save to write it to disk or use **Clear file history** to remove that file’s snapshots.
+- `Alt+Shift+L` edits all occurrences and `Esc` stops. Read-only SQLite previews require `sqlite3` and display up to 100 rows per table.
 
 ### Inbox and Overview
 
@@ -120,8 +122,15 @@ Use **Run agent → Model** or `agent_models` to find the provider's model IDs. 
 ![Settings → Accounts: accounts in failover order with their 5-hour and weekly usage, the limit policy, and recent events](docs/screenshots/accounts.png)
 
 - Register several **Claude Code** and **Codex** accounts; each keeps its own login folder (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`).
-- Real usage: 5-hour and weekly percentages, plan and reset time, as the agents report them.
+- In **Settings → Accounts**, choose a provider tab to see and reorder its accounts. **All** shows the global failover order. **Add account**, **Switching** and **Activity** stay above the list. With automatic switching enabled, a new provider report showing 100% usage and a future reset can switch the focused agent once it is idle and its input is empty. The app tries the same provider first.
+- The top bar shows both 5-hour and weekly usage for the active account when available. Plans with other periods keep their own labels. For multiple model groups, each period shows its highest usage percentage. Click for the breakdown and reset times.
 - When an account hits its limit, the pane says so and offers **Resume on** the next healthy account — or failover does it for you and resumes the same conversation.
+
+### Scheduled automations
+
+In **Automations → New automation**, choose the project, agent and account. Open **Model** to search the account's catalog. Pick an effort level when the model lists one. Leave the default for tasks that should follow the CLI settings. Select a model ID and a specific account for repeatable runs.
+
+Live and background runs use the saved selection. With a selected model, automatic failover stays with the same provider. Other accounts may have different access to the model. Use **Save & test run** to check that the CLI accepts it. This runs the task immediately and enables its schedule.
 
 ### Browser and documents
 

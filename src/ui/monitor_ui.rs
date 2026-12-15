@@ -21,7 +21,7 @@ use crate::i18n::{count, t, tf};
 use crate::profiles::{self, AuthStatus, ProfileRuntime, ProfileState};
 
 /// The popover's width.
-const POPOVER_W: f32 = 448.0;
+const POPOVER_W: f32 = 500.0;
 const RESET_W: f32 = 76.0;
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -69,7 +69,34 @@ struct Usage {
     cached: bool,
 }
 
+pub(super) fn provider_tab(a: AgentKind) -> kit::Seg<'static> {
+    let name = match a {
+        AgentKind::Antigravity => "Agy",
+        AgentKind::Claude => "Claude",
+        AgentKind::Devin => "Devin",
+        _ => a.label(),
+    };
+    kit::Seg::new(name, a.label()).agent(a)
+}
+
 impl Usage {
+    // Each window has its own limiting model group. The popover retains the full breakdown.
+    fn windows(&self) -> Vec<(&str, f32)> {
+        let mut windows: Vec<(&str, f32)> = Vec::new();
+        for (_, rows) in &self.groups {
+            for m in rows {
+                let Some(pct) = m.pct else { continue };
+                if let Some((_, used)) = windows.iter_mut().find(|(label, _)| *label == m.label) {
+                    *used = used.max(pct);
+                } else {
+                    windows.push((&m.label, pct));
+                }
+            }
+        }
+        windows.sort_by_key(|(label, _)| matches!(*label, "Wk" | "30d"));
+        windows
+    }
+
     fn new(pr: &AgentProfile, rt: &ProfileRuntime, saved: bool, unix: i64) -> Self {
         let groups = if !saved && rt.auth_status(pr) == AuthStatus::NotSignedIn {
             Vec::new()
@@ -152,14 +179,15 @@ impl App {
             self.monitor_pill_rect = None;
             return;
         }
-        let budget = (avail - 210.0).max(112.0).min(avail - 36.0);
-        let label = clipped(ui, name, style::mono_semibold(11.5), p.text, (budget - 45.0).clamp(10.0, 132.0));
-        let mut width = 45.0 + label.size().x;
-        let metric = if limited {
+        let budget = (avail - 140.0).max(184.0).min(avail - 16.0);
+        let windows = usage.as_ref().map(Usage::windows).unwrap_or_default();
+        let metric = if !windows.is_empty() {
+            let text = windows.iter().map(|(window, pct)| format!("{window} {pct:.0}%")).collect::<Vec<_>>().join("  ·  ");
+            let color = if limited { p.rate_limited } else if cached { p.text_muted }
+                else if let Some((_, pct)) = &peak && *pct >= 70.0 { popover_meter_color(*pct, &p) } else { p.text };
+            Some((text, color))
+        } else if limited {
             Some((t("Limited").to_string(), p.rate_limited))
-        } else if let Some((window, pct)) = peak.as_ref() {
-            let color = if cached { p.text_muted } else if *pct >= 70.0 { popover_meter_color(*pct, &p) } else { p.text };
-            Some((format!("{window}  {pct:.0}%"), color))
         } else if failed {
             Some((t("Sync failed").into(), p.warn))
         } else if saved {
@@ -173,17 +201,29 @@ impl App {
         } else {
             None
         };
-        let metric = metric.map(|(s, c)| ui.painter().layout_no_wrap(s, style::mono_semibold(style::DATA), c))
-            .filter(|g| width + 30.0 + g.size().x <= budget);
-        if let Some(g) = &metric {
-            width += 30.0 + g.size().x;
-        }
+        let metric = metric.map(|(s, c)| {
+            let full = ui.painter().layout_no_wrap(s, style::mono_semibold(style::DATA), c);
+            if windows.len() == 2 && 68.0 + full.size().x > budget {
+                let stacked = windows.iter().map(|(window, pct)| format!("{window} {pct:.0}%")).collect::<Vec<_>>().join("\n");
+                ui.painter().layout_no_wrap(stacked, style::mono_semibold(9.5), c)
+            } else { full }
+        }).filter(|g| 68.0 + g.size().x <= budget);
+        let metric_w = metric.as_ref().map_or(0.0, |g| 30.0 + g.size().x);
+        let label_room = budget - 45.0 - metric_w;
+        let label = (label_room >= 32.0 || metric.is_none()).then(||
+            clipped(ui, name, style::mono_semibold(11.5), p.text, label_room.clamp(10.0, 132.0)));
+        let width = 45.0 + label.as_ref().map_or(-7.0, |g| g.size().x) + metric_w;
         let (r, resp) = ui.allocate_exact_size(vec2(width.ceil(), style::CONTROL_H), Sense::click());
         self.monitor_pill_rect = Some(r);
         #[cfg(debug_assertions)]
         {
             crate::devtest::record("usage-meter", r);
             crate::devtest::record(format!("usage-focus:{}", focus.profile.as_deref().unwrap_or("none")), r);
+            if metric.is_some() {
+                for (window, _) in &windows {
+                    crate::devtest::record(format!("usage-window:{name}:{window}"), r);
+                }
+            }
             if let Some((_, pct)) = &peak {
                 crate::devtest::record(format!("usage-peak:{name}:{pct:.0}"), r);
             }
@@ -200,8 +240,8 @@ impl App {
             painter.text(at, Align2::CENTER_CENTER, icons::USER_CIRCLE, style::icon_font(15.0), p.text_muted);
         }
         let x = r.left() + 26.0;
-        let split = x + label.size().x + 7.0;
-        painter.galley(pos2(x, cy - label.size().y * 0.5), label, p.text);
+        let split = x + label.as_ref().map_or(0.0, |g| g.size().x + 7.0);
+        if let Some(label) = label { painter.galley(pos2(x, cy - label.size().y * 0.5), label, p.text); }
         if let Some(g) = metric {
             painter.vline(split, cy - 6.0..=cy + 6.0, Stroke::new(1.0, p.border_strong));
             let center = pos2(split + 12.0, cy);
@@ -304,7 +344,10 @@ impl App {
                                 let manage = kit::button_ex(ui, kit::Kind::Ghost, None, t("Manage"), true);
                                 #[cfg(debug_assertions)]
                                 crate::devtest::record("usage-manage", manage.rect);
-                                if manage.clicked() { self.open_settings_at(SettingsPage::Accounts); }
+                                if manage.clicked() {
+                                    super::profiles_ui::select_provider(ui.ctx(), picker.provider);
+                                    self.open_settings_at(SettingsPage::Accounts);
+                                }
                                 let agy = picker.provider == Some(AgentKind::Antigravity);
                                 let busy = if agy { self.agy_quota_refreshing || self.agy_vault_busy } else { self.usage_scan_running };
                                 if busy {
@@ -319,15 +362,7 @@ impl App {
                         });
                         if agents.len() > 1 {
                             let active = agents.iter().position(|a| Some(*a) == picker.provider).unwrap_or_default();
-                            let options: Vec<_> = agents.iter().map(|&a| {
-                                let name = match a {
-                                    AgentKind::Antigravity => "Agy",
-                                    AgentKind::Claude => "Claude",
-                                    AgentKind::Devin => "Devin",
-                                    _ => a.label(),
-                                };
-                                kit::Seg::new(name, a.label()).agent(a)
-                            }).collect();
+                            let options: Vec<_> = agents.iter().copied().map(provider_tab).collect();
                             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), kit::SEGMENTED_H), Sense::hover());
                             #[cfg(debug_assertions)]
                             for (a, rr) in agents.iter().zip(kit::segment_rects(r, options.len())) {
@@ -374,7 +409,10 @@ impl App {
                                 .on_hover_text(t("Resume on the next available account using your failover settings. Antigravity logins only change manually."));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let mut auto = self.settings.failover.mode == FailoverMode::Auto;
-                                if kit::switch(ui, &mut auto).changed() {
+                                let switch = kit::switch(ui, &mut auto);
+                                #[cfg(debug_assertions)]
+                                crate::devtest::record("auto-switch", switch.rect);
+                                if switch.changed() {
                                     self.settings.failover.mode = if auto { FailoverMode::Auto } else { FailoverMode::Manual };
                                     self.settings_changed();
                                     self.push_companion_now();
@@ -768,6 +806,34 @@ mod tests {
     use tc_agent::sessions::{QuotaBucket, QuotaGroup};
 
     #[test]
+    fn both_windows_are_visible_for_every_account_provider() {
+        let unix = profiles::now_unix_secs();
+        let mut rt = ProfileRuntime::default();
+        rt.usage.signed_in = Some(true);
+        rt.usage.window_5h.used_percent = Some(12.0);
+        rt.usage.window_weekly.used_percent = Some(2.0);
+        for agent in AgentKind::ALL.into_iter().filter(|a| profiles::supports_profile(*a)) {
+            let pr = AgentProfile { agent, ..Default::default() };
+            assert_eq!(Usage::new(&pr, &rt, false, unix).windows(), [("5h", 12.0), ("Wk", 2.0)], "{agent:?}");
+        }
+    }
+
+    #[test]
+    fn capsule_keeps_each_window_and_takes_the_highest_live_usage_per_group() {
+        let pr = AgentProfile { agent: AgentKind::Antigravity, ..Default::default() };
+        let mut rt = ProfileRuntime::default();
+        for (short, long) in [(0.25, 1.0), (0.5, 0.5)] {
+            rt.usage.quota_groups.push(QuotaGroup {
+                buckets: vec![
+                    QuotaBucket { window: "weekly".into(), remaining_fraction: long, ..Default::default() },
+                    QuotaBucket { window: "5h".into(), remaining_fraction: short, ..Default::default() },
+                ], ..Default::default()
+            });
+        }
+        assert_eq!(Usage::new(&pr, &rt, true, 100).windows(), [("5h", 75.0), ("Wk", 50.0)]);
+    }
+
+    #[test]
     fn missing_or_signed_out_quota_is_not_a_zero_and_a_limit_is_not_a_window() {
         let unix = profiles::now_unix_secs();
         let pr = AgentProfile { agent: AgentKind::Codex, limit_weekly_tokens: Some(100), ..Default::default() };
@@ -782,6 +848,7 @@ mod tests {
         let card = Usage::new(&pr, &rt, false, unix);
         assert_eq!(rt.quota_remaining_pct(&pr), Some(35.0));
         assert_eq!(card.peak(), Some(("30d".into(), 65.0)));
+        assert_eq!(card.windows(), [("30d", 65.0)]);
         assert!(card.cached);
         rt.usage.signed_in = Some(false);
         assert!(Usage::new(&pr, &rt, false, unix).groups.is_empty());
@@ -807,6 +874,7 @@ mod tests {
         assert!(saved.cached);
         assert_eq!(saved.groups[0].1[0].pct, None);
         assert_eq!(saved.peak(), Some(("Gem Wk".into(), 0.0)));
+        assert_eq!(saved.windows(), [("Wk", 0.0)]);
         assert!(!Usage::new(&pr, &rt, false, unix).cached);
     }
 }

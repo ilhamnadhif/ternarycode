@@ -685,6 +685,7 @@ impl App {
         for (pane_id, hit) in detected {
             self.handle_rate_limit(ctx, pane_id, hit);
         }
+        self.check_account_limit(ctx, &profiles, now);
         let mut any_trust = false;
         for (pane_id, msg) in trust_detected {
             if let Some(pane) = self.panes.get_mut(&pane_id)
@@ -1030,6 +1031,71 @@ impl App {
         secrets
     }
 
+    /// Quota is account-wide. Only the foreground tab may infer a pause from
+    /// usage alone. Other tabs keep running until their own CLI reports a limit.
+    fn check_account_limit(&mut self, ctx: &egui::Context, profiles: &[AgentProfile], now: Instant) {
+        if self.settings.failover.mode != FailoverMode::Auto { return; }
+        let Some(id) = self.target_pane() else { return };
+        let Some(pane) = self.panes.get(&id) else { return };
+        let Some(agent) = pane.tracker.agent.filter(|a| profiles::supports_profile(*a)) else { return };
+        if !pane.alive() || pane.has_pending_command() || pane.input_draft || pane.rate_limit_dismissed
+            || pane.limit_ignore_until.is_some_and(|at| at > now)
+            || !matches!(pane.tracker.fg, tc_core::status::Foreground::Program { .. })
+            || pane.tracker.status == Status::Running
+        {
+            return;
+        }
+        let Some(current) = pane.active_profile.as_deref() else { return };
+        let Some(profile) = profiles.iter().find(|p| p.id == current && p.agent == agent && p.enabled) else { return };
+        if let Some(banner) = &pane.rate_limit {
+            // A manual pause may already be visible when Auto is enabled, or
+            // another account may have since become available.
+            if banner.auto_switched_to.is_none() && banner.from_profile == current
+                && banner.reset_at > now
+                && (agent != AgentKind::Devin || pane.agent_foreground_group(agent).is_some())
+                && let Some(next) = self.failover_target(id, profiles, current, agent, now)
+            {
+                self.auto_resume(ctx, id, &next, now);
+            }
+            return;
+        }
+        if pane.tracker.status == Status::NeedsInput || self.team.link(id).is_some() { return; }
+        let Some(hit) = self.profiles_rt.get(current).and_then(|rt| rt.quota_hit(profile, profiles::now_unix_secs())) else { return };
+        let (screen, cols) = pane.screen_and_cols();
+        if crate::agent_prompt::parse(Some(agent), &screen, cols).is_some()
+            || crate::agent_prompt::activity(Some(agent), &screen).working { return; }
+        self.handle_rate_limit(ctx, id, hit);
+    }
+
+    fn live_automation(&self, id: PaneId) -> Option<&crate::automations::Automation> {
+        self.active_automation_runs.values().find(|run| run.live_pane == Some(id))
+            .and_then(|run| run.live.as_ref()).map(|live| &live.auto)
+    }
+
+    fn failover_target(&self, id: PaneId, profiles: &[AgentProfile], current: &str, agent: AgentKind, now: Instant) -> Option<String> {
+        let automation = self.live_automation(id);
+        if automation.is_some_and(|a| a.profile_id.is_some()) { return None; }
+        let same_provider = automation.is_some_and(|a| a.model.is_some());
+        let device = self.active_agy_profile_id();
+        let candidates = profiles.iter().filter(|p| {
+            (!same_provider || p.agent == agent)
+                && (p.agent != AgentKind::Antigravity || (!self.agy_vault_busy && self.agy_login_pending.is_none()
+                && device.as_deref() == Some(p.id.as_str())))
+                && self.profiles_rt.get(&p.id).is_some_and(|rt| matches!(self.effective_profile_auth(p, rt),
+                    profiles::AuthStatus::SignedIn | profiles::AuthStatus::ApiKey))
+        });
+        profiles::pick_failover_profile(candidates, &self.profiles_rt, current, agent, &self.settings.failover, now)
+            .map(|pr| pr.id.clone())
+    }
+
+    fn auto_resume(&mut self, ctx: &egui::Context, id: PaneId, next: &str, now: Instant) {
+        if let Some(banner) = self.panes.get_mut(&id).and_then(|pane| pane.rate_limit.as_mut()) {
+            banner.auto_switched_to = Some(next.to_owned());
+            banner.created_at = now;
+        }
+        self.switch_pane_profile_and_resume(ctx, id, next, true);
+    }
+
     /// Handles a newly detected rate-limit pause on `pane_id`.
     pub fn handle_rate_limit(&mut self, ctx: &egui::Context, pane_id: PaneId, hit: RateLimitHit) {
         self.team.limit(pane_id, hit.retry_after);
@@ -1065,41 +1131,9 @@ impl App {
             format!("Rate limit detected on {from_profile}: {}", hit.reason),
         );
 
-        let active_agy = self.active_agy_profile_id();
-        let failover_profiles: Vec<AgentProfile> = profiles
-            .iter()
-            .filter(|p| p.agent != AgentKind::Antigravity || (!self.agy_vault_busy && self.agy_login_pending.is_none()
-                && active_agy.as_deref() == Some(p.id.as_str())))
-            .cloned()
-            .collect();
-        if self.settings.failover.mode == FailoverMode::Auto
-            && let Some(next) = profiles::pick_failover_profile(
-                &failover_profiles,
-                &self.profiles_rt,
-                &from_profile,
-                agent,
-                &self.settings.failover,
-                now,
-            )
-        {
-            let next_id = next.id.clone();
-            if let Some(pane) = self.panes.get_mut(&pane_id) {
-                pane.rate_limit = Some(RateLimitBanner {
-                    from_profile: from_profile.clone(),
-                    agent,
-                    reason: hit.reason.clone(),
-                    reset_at,
-                    created_at: now,
-                    session_id,
-                    auto_switched_to: Some(next_id.clone()),
-                });
-            }
-            self.switch_pane_profile_and_resume(ctx, pane_id, &next_id, true);
-            return;
-        }
-
-        // Manual Resume mode (or no healthy fallback profile left): pause cleanly with inline banner
-        // and force NeedsInput even when hooks are active so desktop & mobile alerts fire.
+        let next = (self.settings.failover.mode == FailoverMode::Auto
+            && self.panes.get(&pane_id).is_some_and(|p| !p.input_draft && !p.has_pending_command()))
+            .then(|| self.failover_target(pane_id, &profiles, &from_profile, agent, now)).flatten();
         if let Some(pane) = self.panes.get_mut(&pane_id) {
             pane.rate_limit_dismissed = false;
             pane.rate_limit = Some(RateLimitBanner {
@@ -1111,6 +1145,10 @@ impl App {
                 session_id,
                 auto_switched_to: None,
             });
+            if let Some(next) = next {
+                self.auto_resume(ctx, pane_id, &next, now);
+                return;
+            }
             let _ = pane.tracker.apply(
                 tc_core::status::Event::RateLimited {
                     message: Some(format!("{from_profile} hit usage limit")),
@@ -1216,6 +1254,11 @@ impl App {
         }
 
         let mut preset = self.preset_for_agent(target.agent);
+        if let Some(a) = self.live_automation(pane_id).filter(|a| a.agent == target.agent)
+            && let Some(model) = &a.model
+        {
+            preset.command = model.command(target.agent, &preset.command);
+        }
         let worker = self.team.link(pane_id).is_some();
         if worker {
             preset.command = crate::orchestration::worker_options(target.agent, &preset.command, &pane_cwd);
@@ -2307,6 +2350,7 @@ impl App {
         let mut total_out = 0u64;
         let mut total_5h = 0u64;
         let mut total_weekly = 0u64;
+        self.provider_windows.clear();
         for p in self.effective_profiles() {
             if !p.enabled || (p.agent == AgentKind::Antigravity && !self.is_agy_profile_active(&p.id)) {
                 continue;
@@ -2319,11 +2363,16 @@ impl App {
             if let Some(rt) = self.profiles_rt.get(&p.id) {
                 total_in = total_in.saturating_add(rt.tokens_in);
                 total_out = total_out.saturating_add(rt.tokens_out);
+                let windows = self.provider_windows.entry(p.agent).or_default();
                 if rt.has_window_5h(&p) {
-                    total_5h = total_5h.saturating_add(rt.usage.window_5h.tokens.total());
+                    let n = rt.usage.window_5h.tokens.total();
+                    windows.0 = windows.0.saturating_add(n);
+                    total_5h = total_5h.saturating_add(n);
                 }
                 if rt.has_window_weekly(&p) {
-                    total_weekly = total_weekly.saturating_add(rt.usage.window_weekly.tokens.total());
+                    let n = rt.usage.window_weekly.tokens.total();
+                    windows.1 = windows.1.saturating_add(n);
+                    total_weekly = total_weekly.saturating_add(n);
                 }
             }
         }
@@ -2340,25 +2389,23 @@ impl App {
         (self.cached_usage_totals.2, self.cached_usage_totals.3)
     }
 
-    /// Convenience summary metrics for the top-bar Usage & Status telemetry pill.
-    pub fn telemetry_summary(&self) -> (usize, usize, usize, u64) {
+    /// Status counts for the provider selected in Settings → Accounts.
+    pub fn telemetry_summary(&self, provider: Option<AgentKind>) -> (usize, usize) {
         let now = Instant::now();
         let now_unix = profiles::now_unix_secs();
         let profiles = self.effective_profiles();
         let mut running = 0usize;
         let mut limited = 0usize;
-        let mut errors = 0usize;
         for p in &profiles {
-            if !p.enabled {
+            if !p.enabled || provider.is_some_and(|a| p.agent != a) {
                 continue;
             }
             if let Some(rt) = self.profiles_rt.get(&p.id) {
                 match rt.effective_state(now) {
                     ProfileState::Running => running += 1,
                     ProfileState::RateLimited | ProfileState::Cooldown => limited += 1,
-                    ProfileState::Error => errors += 1,
                     ProfileState::Idle if rt.is_quota_exhausted(p, now_unix) => limited += 1,
-                    ProfileState::Idle => {}
+                    ProfileState::Idle | ProfileState::Error => {}
                 }
             }
         }
@@ -2366,13 +2413,12 @@ impl App {
         let active_panes = self
             .panes
             .values()
-            .filter(|p| p.alive() && matches!(p.tracker.status, Status::Running | Status::NeedsInput) && p.tracker.agent.is_some())
+            .filter(|p| p.alive() && matches!(p.tracker.status, Status::Running | Status::NeedsInput)
+                && p.tracker.agent.is_some_and(|a| provider.is_none_or(|selected| a == selected)))
             .count();
-        let (win_5h, _) = self.deduped_window_totals();
-        let (tin, tout) = self.deduped_token_totals();
-        let tokens = if win_5h > 0 { win_5h } else { tin.saturating_add(tout) };
-        (running.max(active_panes), limited, errors, tokens)
+        (running.max(active_panes), limited)
     }
+
     /// Canonical ID of the Antigravity profile currently holding `agy`'s live OS keyring login.
     /// Scans `settings.profiles` directly without cloning/sorting the full profile list per frame.
     pub fn active_agy_profile_id(&self) -> Option<String> {

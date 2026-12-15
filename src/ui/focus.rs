@@ -209,12 +209,6 @@ impl App {
         if run.on_hover_text(kit::tip(t("Start an agent in a new pane"), Action::PickPreset)).clicked() {
             self.actions.push(Action::PickPreset);
         }
-        let profiles = kit::icon_button_ex(ui, icons::USER_CIRCLE, t("Agent profiles"), false, 28.0);
-        #[cfg(debug_assertions)]
-        crate::devtest::record("agent-profiles", profiles.rect);
-        if profiles.clicked() {
-            self.actions.push(Action::OpenProfiles);
-        }
         ui.add_space(8.0);
         self.top_bar_usage_capsule(ui);
         ui.add_space(6.0);
@@ -444,7 +438,7 @@ impl App {
             if let Some(e) = self.editors.get_mut(&pid)
                 && let Some(idx) = e.files.iter().position(|f| f.path == *path)
             {
-                e.active = idx;
+                e.select_file(idx);
             } else {
                 let fallback = self
                     .editors
@@ -509,162 +503,153 @@ impl App {
         };
         let tabs_row = Rect::from_min_max(strip_row.min, pos2((right_used - 8.0).max(strip_row.left()), strip_row.bottom()));
         let mut tab_rects: Vec<Rect> = Vec::with_capacity(tabs.len());
-        let mut last_tab_right: Option<f32> = None;
         // The part of the strip in view (tabs scrolled out of it are no place to drop on).
         let mut strip_shown: Option<Rect> = None;
         let total_tabs = tabs.len() + editor_files.len() + stage_tools.len();
         let active_key = (stage_view.clone(), active_tab, total_tabs);
         ui.scope_builder(egui::UiBuilder::new().max_rect(tabs_row).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
             ui.set_clip_rect(tabs_row.intersect(ui.clip_rect()));
-            let plus_w = 26.0 + 4.0;
-            let strip = Rect::from_min_max(pos2(tabs_row.left(), tabs_row.center().y - 14.0), pos2((tabs_row.right() - plus_w).max(tabs_row.left()), tabs_row.center().y + 14.0));
+            let strip = Rect::from_min_max(pos2(tabs_row.left(), tabs_row.center().y - 14.0), pos2(tabs_row.right(), tabs_row.center().y + 14.0));
             let seen_id = egui::Id::new(("tab-strip-active", pid));
             let scroll_to_active = ui.data(|d| d.get_temp::<(crate::project::StageView, usize, usize)>(seen_id)).as_ref() != Some(&active_key);
             ui.data_mut(|d| d.insert_temp(seen_id, active_key));
-            let strip_used = ui
-                .scope_builder(egui::UiBuilder::new().max_rect(strip).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-                    ui.style_mut().always_scroll_the_only_direction = true;
-                    ui.spacing_mut().scroll.fade.strength = 0.0;
-                    let out = egui::ScrollArea::horizontal()
-                        .id_salt(("tab-strip", pid))
-                        .auto_shrink([true, true])
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL)
-                        .show(ui, |ui| {
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                // 1) Terminal tabs
-                                for (i, label, waiting, doing, focused, progress, web, agent) in &tabs {
-                                    let dragging = self.tab_drag == Some(*i);
-                                    let on = on_terminal && *i == active_tab;
-                                    let (r, close) = terminal_tab(ui, label, waiting.as_ref().map(|w| w.0), on, dragging, *progress, *web, *agent);
-                                    if close.clicked() || close.middle_clicked() || r.middle_clicked() {
-                                        self.actions.push(Action::CloseTab(*i));
-                                    }
-                                    #[cfg(debug_assertions)]
-                                    crate::devtest::record(format!("tab-close:{i}"), close.rect);
-                                    if on && scroll_to_active {
-                                        r.scroll_to_me(None);
-                                    }
-                                    #[cfg(debug_assertions)]
-                                    crate::devtest::record(format!("tab:{i}"), r.rect);
-                                    tab_rects.push(r.rect);
-                                    last_tab_right = Some(r.rect.right());
-                                    if r.hovered() || r.is_pointer_button_down_on() {
-                                        self.tabs_hot = true;
-                                    }
-                                    if r.clicked() && !close.clicked() {
-                                        self.actions.push(Action::SelectTab(*i));
-                                    }
-                                    // Dragged: along the strip to reorder, onto a pane to split it.
-                                    if r.drag_started() && tabs.len() > 1 {
-                                        self.tab_drag = Some(*i);
-                                    }
-                                    let hint = if tabs.len() > 1 {
-                                        t("Drag to reorder, or onto a pane to split it").to_string()
-                                    } else {
-                                        t("Closing the last tab opens a fresh terminal").to_string()
-                                    };
-                                    let mut tip = match waiting {
-                                        Some((_, said)) => format!("{said}\n{hint}"),
-                                        None => hint,
-                                    };
-                                    if let Some(id) = self.panes.get(focused).and_then(|p| p.active_profile.as_deref()) {
-                                        tip = format!("{}\n{tip}", tf("Session account: {}", &[id]));
-                                    }
-                                    if let Some(doing) = doing {
-                                        tip = format!("{doing}\n{tip}");
-                                    }
-                                    let r = r.on_hover_text(tip);
-                                    if r.double_clicked() {
-                                        let current = self.panes.get(focused).and_then(|p| p.title.clone()).unwrap_or_default();
-                                        self.dialog = Some(crate::app::Dialog::RenamePane(*focused, current));
-                                    }
-                                    if on && single_term_pane == Some(*focused) {
-                                        r.context_menu(|ui| self.pane_menu(ui, *focused));
-                                    }
+            ui.scope_builder(egui::UiBuilder::new().max_rect(strip).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                ui.style_mut().always_scroll_the_only_direction = true;
+                ui.spacing_mut().scroll.fade.strength = 0.0;
+                let out = egui::ScrollArea::horizontal()
+                    .id_salt(("tab-strip", pid))
+                    .auto_shrink([true, true])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL)
+                    .show(ui, |ui| {
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            // 1) Terminal tabs
+                            for (i, label, waiting, doing, focused, progress, web, agent) in &tabs {
+                                let dragging = self.tab_drag == Some(*i);
+                                let on = on_terminal && *i == active_tab;
+                                let (r, close) = terminal_tab(ui, label, waiting.as_ref().map(|w| w.0), on, dragging, *progress, *web, *agent);
+                                if close.clicked() || close.middle_clicked() || r.middle_clicked() {
+                                    self.actions.push(Action::CloseTab(*i));
                                 }
+                                #[cfg(debug_assertions)]
+                                crate::devtest::record(format!("tab-close:{i}"), close.rect);
+                                if on && scroll_to_active {
+                                    r.scroll_to_me(None);
+                                }
+                                #[cfg(debug_assertions)]
+                                crate::devtest::record(format!("tab:{i}"), r.rect);
+                                tab_rects.push(r.rect);
+                                if r.hovered() || r.is_pointer_button_down_on() {
+                                    self.tabs_hot = true;
+                                }
+                                if r.clicked() && !close.clicked() {
+                                    self.actions.push(Action::SelectTab(*i));
+                                }
+                                // Dragged: along the strip to reorder, onto a pane to split it.
+                                if r.drag_started() && tabs.len() > 1 {
+                                    self.tab_drag = Some(*i);
+                                }
+                                let hint = if tabs.len() > 1 {
+                                    t("Drag to reorder, or onto a pane to split it").to_string()
+                                } else {
+                                    t("Closing the last tab opens a fresh terminal").to_string()
+                                };
+                                let mut tip = match waiting {
+                                    Some((_, said)) => format!("{said}\n{hint}"),
+                                    None => hint,
+                                };
+                                if let Some(id) = self.panes.get(focused).and_then(|p| p.active_profile.as_deref()) {
+                                    tip = format!("{}\n{tip}", tf("Session account: {}", &[id]));
+                                }
+                                if let Some(doing) = doing {
+                                    tip = format!("{doing}\n{tip}");
+                                }
+                                let r = r.on_hover_text(tip);
+                                if r.double_clicked() {
+                                    let current = self.panes.get(focused).and_then(|p| p.title.clone()).unwrap_or_default();
+                                    self.dialog = Some(crate::app::Dialog::RenamePane(*focused, current));
+                                }
+                                if on && single_term_pane == Some(*focused) {
+                                    r.context_menu(|ui| self.pane_menu(ui, *focused));
+                                }
+                            }
 
-                                // Subtle divider between live terminal tabs and opened code/tool tabs.
-                                if !editor_files.is_empty() || !stage_tools.is_empty() {
-                                    let (sep_r, _) = ui.allocate_exact_size(vec2(9.0, 28.0), Sense::hover());
-                                    ui.painter().vline(
-                                        sep_r.center().x,
-                                        (sep_r.center().y - 7.0)..=(sep_r.center().y + 7.0),
-                                        Stroke::new(1.0, p.border_strong),
-                                    );
-                                    last_tab_right = Some(sep_r.right());
-                                }
+                            let add = kit::icon_button_ex(ui, icons::PLUS, &kit::tip(t("New terminal tab"), Action::NewTab), false, 26.0);
+                            #[cfg(debug_assertions)]
+                            crate::devtest::record("new-tab", add.rect);
+                            if add.clicked() { self.actions.push(Action::NewTab); }
+                            if on_terminal && scroll_to_active && active_tab + 1 == tabs.len() {
+                                add.scroll_to_me(None);
+                            }
 
-                                // 2) Open Code Editor file tabs
-                                for (idx, fname, dirty, preview, fpath, fchange) in &editor_files {
-                                    let on = matches!(&stage_view, crate::project::StageView::File(p) if p == fpath);
-                                    let (r, close) = stage_file_tab(ui, pid, *idx, fname, *dirty, *preview, *fchange, on);
-                                    #[cfg(debug_assertions)]
-                                    crate::devtest::record(format!("editor-tab:{idx}"), r.rect);
-                                    if on && scroll_to_active {
-                                        r.scroll_to_me(None);
-                                    }
-                                    last_tab_right = Some(r.rect.right());
-                                    if close || r.middle_clicked() {
-                                        self.actions.push(Action::CloseFile(*idx));
-                                    } else if r.double_clicked() {
-                                        self.actions.push(Action::SelectStageFile(fpath.clone()));
-                                        self.actions.push(Action::PinEditorFile(*idx));
-                                    } else if r.clicked() {
-                                        self.actions.push(Action::SelectStageFile(fpath.clone()));
-                                    }
-                                    let mut tip = crate::paths::contract_tilde(fpath);
-                                    if *preview {
-                                        tip.push('\n');
-                                        tip.push_str(t("Preview — double-click or edit to keep open"));
-                                    }
-                                    r.on_hover_text(tip);
-                                }
+                            // Subtle divider between live terminal tabs and opened code/tool tabs.
+                            if !editor_files.is_empty() || !stage_tools.is_empty() {
+                                let (sep_r, _) = ui.allocate_exact_size(vec2(9.0, 28.0), Sense::hover());
+                                ui.painter().vline(
+                                    sep_r.center().x,
+                                    (sep_r.center().y - 7.0)..=(sep_r.center().y + 7.0),
+                                    Stroke::new(1.0, p.border_strong),
+                                );
+                            }
 
-                                // 3) Open Stage Tool tabs (Diff, History detail, Service logs)
-                                for (ti, tool) in stage_tools.iter().enumerate() {
-                                    let on = stage_view == tool.view();
-                                    let (icon, icon_col, label, tip, dev_id) = self.stage_tool_meta(pid, tool, &p);
-                                    let (r, close) = stage_tool_tab(ui, pid, ti, icon, icon_col, &label, on);
-                                    #[cfg(debug_assertions)]
-                                    crate::devtest::record(dev_id, r.rect);
-                                    #[cfg(not(debug_assertions))]
-                                    let _ = dev_id;
-                                    if on && scroll_to_active {
-                                        r.scroll_to_me(None);
-                                    }
-                                    last_tab_right = Some(r.rect.right());
-                                    if close || r.middle_clicked() {
-                                        self.actions.push(Action::CloseStageTool(tool.clone()));
-                                    } else if r.clicked() {
-                                        self.actions.push(Action::SelectStageTool(tool.clone()));
-                                    }
-                                    r.on_hover_text(tip);
+                            // 2) Open Code Editor file tabs
+                            for (idx, fname, dirty, preview, fpath, fchange) in &editor_files {
+                                let on = matches!(&stage_view, crate::project::StageView::File(p) if p == fpath);
+                                let (r, close) = stage_file_tab(ui, pid, *idx, fname, *dirty, *preview, *fchange, on);
+                                #[cfg(debug_assertions)]
+                                crate::devtest::record(format!("editor-tab:{idx}"), r.rect);
+                                if on && scroll_to_active {
+                                    r.scroll_to_me(None);
                                 }
-                            });
+                                if close || r.middle_clicked() {
+                                    self.actions.push(Action::CloseFile(*idx));
+                                } else if r.double_clicked() {
+                                    self.actions.push(Action::SelectStageFile(fpath.clone()));
+                                    self.actions.push(Action::PinEditorFile(*idx));
+                                } else if r.clicked() {
+                                    self.actions.push(Action::SelectStageFile(fpath.clone()));
+                                }
+                                let mut tip = crate::paths::contract_tilde(fpath);
+                                if *preview {
+                                    tip.push('\n');
+                                    tip.push_str(t("Preview — double-click or edit to keep open"));
+                                }
+                                r.on_hover_text(tip);
+                            }
+
+                            // 3) Open Stage Tool tabs (Diff, History detail, Service logs)
+                            for (ti, tool) in stage_tools.iter().enumerate() {
+                                let on = stage_view == tool.view();
+                                let (icon, icon_col, label, tip, dev_id) = self.stage_tool_meta(pid, tool, &p);
+                                let (r, close) = stage_tool_tab(ui, pid, ti, icon, icon_col, &label, on);
+                                #[cfg(debug_assertions)]
+                                crate::devtest::record(dev_id, r.rect);
+                                #[cfg(not(debug_assertions))]
+                                let _ = dev_id;
+                                if on && scroll_to_active {
+                                    r.scroll_to_me(None);
+                                }
+                                if close || r.middle_clicked() {
+                                    self.actions.push(Action::CloseStageTool(tool.clone()));
+                                } else if r.clicked() {
+                                    self.actions.push(Action::SelectStageTool(tool.clone()));
+                                }
+                                r.on_hover_text(tip);
+                            }
                         });
-                    let shown = out.inner_rect;
-                    strip_shown = Some(shown);
-                    let offset = out.state.offset.x;
-                    let fade_w = 24.0_f32.min(shown.width() / 2.0);
-                    if offset > 0.5 {
-                        kit::fade(ui.painter(), Rect::from_min_max(shown.min, pos2(shown.left() + fade_w, shown.bottom())), strip_bg, false);
-                    }
-                    if offset + shown.width() < out.content_size.x - 0.5 {
-                        kit::fade(ui.painter(), Rect::from_min_max(pos2(shown.right() - fade_w, shown.top()), shown.max), strip_bg, true);
-                    }
-                    // Just after the last tab (the strip is only as wide as the tabs need).
-                    last_tab_right.unwrap_or(shown.left()).min(shown.right())
-                })
-                .inner;
-            let plus = Rect::from_center_size(pos2(strip_used + 4.0 + 13.0, tabs_row.center().y), vec2(26.0, 26.0));
-            let r = ui.scope_builder(egui::UiBuilder::new().max_rect(plus), |ui| kit::icon_button_ex(ui, icons::PLUS, &kit::tip(t("New Tab"), Action::NewTab), false, 26.0)).inner;
-            #[cfg(debug_assertions)]
-            crate::devtest::record("new-tab", r.rect);
-            if r.clicked() {
-                self.actions.push(Action::NewTab);
-            }
+                    });
+                let shown = out.inner_rect;
+                strip_shown = Some(shown);
+                let offset = out.state.offset.x;
+                let fade_w = 24.0_f32.min(shown.width() / 2.0);
+                if offset > 0.5 {
+                    kit::fade(ui.painter(), Rect::from_min_max(shown.min, pos2(shown.left() + fade_w, shown.bottom())), strip_bg, false);
+                }
+                if offset + shown.width() < out.content_size.x - 0.5 {
+                    kit::fade(ui.painter(), Rect::from_min_max(pos2(shown.right() - fade_w, shown.top()), shown.max), strip_bg, true);
+                }
+            });
         });
         let line_y = stage.top() + TAB_STRIP_H;
         ui.painter().hline((stage.left() + 1.0)..=(stage.right() - 1.0), line_y + 0.5, Stroke::new(1.0, p.border));
@@ -2428,8 +2413,8 @@ fn stage_file_tab(
     }
     icons::paint_entry_icon(
         &painter,
-        pos2(rect.left() + 10.0 + 6.5, rect.center().y),
-        13.5,
+        pos2(rect.left() + 10.0 + 7.5, rect.center().y),
+        16.0,
         name,
         false,
         false,

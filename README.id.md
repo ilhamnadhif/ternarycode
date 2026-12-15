@@ -94,7 +94,7 @@ Cari ID model lewat **Run agent → Model** atau `agent_models`. Untuk membuka s
 
 ![Changes di samping terminal: file yang diubah run ini, diff per hunk, dan pesan commit yang ditulis dari tugas agent](docs/screenshots/changes.png)
 
-- **Sidebar**: Search (`⌘K` mencari apa saja), Inbox, Overview, lalu project Anda dengan urutan yang Anda pilih (`⌥⌘↑` / `⌥⌘↓`, `⌘1`–`⌘9`). Project terpilih menampilkan sesi dan worktree-nya; akun yang dipakai tampil di bawah sebagai satu meter.
+- **Sidebar**: Search (`⌘K` mencari apa saja), Inbox, Overview, lalu project Anda dengan urutan yang Anda pilih (`⌥⌘↑` / `⌥⌘↓`, `⌘1`–`⌘9`). Project terpilih menampilkan sesi dan worktree-nya.
 - **Pane** menampilkan agent, status, timer, dan akun. Pertanyaan dan hasil agent muncul di sidebar dan Inbox tanpa mengubah ukuran terminal. Batas pemakaian, error, dan tombol melanjutkan sesi tetap di pane.
 - **Panel kanan**: **Changes** (run ini, branch, commit terakhir), **Files** (tree dan editor dengan language server), **History** (commit, pull request, fetch), **Browser**. `⇧⌘E` memenuhi jendela; `⌥⌘Z` (Zen) hanya menampilkan terminal.
 - **Command palette** (`⌘K`): project, sesi (live dan yang bisa dilanjutkan), file, output setiap pane, dan semua perintah.
@@ -103,9 +103,11 @@ Cari ID model lewat **Run agent → Model** atau `agent_models`. Untuk membuka s
 
 - Arahkan mouse ke path untuk melihat gambar atau cuplikan kode. `Cmd+klik` membuka file, `Cmd+Option+klik` membukanya di samping terminal. Di Windows dan Linux gunakan `Ctrl` dan `Alt`. Klik kanan untuk melihat aksi lain; tahan Shift jika aplikasi terminal menangkap mouse.
 - Gunakan `src/app.rs:120:15`, `src/app.rs#L120-L145`, atau `[Preview](assets/hero banner.png)`. Untuk nama dengan spasi di tengah kalimat, pakai tanda kutip. Di viewer gambar, pilih **Set before**, pindah gambar, lalu **Compare**.
-- Panel **Outputs** membedakan file yang dilaporkan agent, path yang disebut di terminal, dan perubahan workspace. Worker dapat mengirim `artifacts: [{"path":"hasil.png","title":"Draft"}]` bersama `agent_report`. Path relatif terhadap project.
 - Tekan `Shift+F12` untuk mencari pemakaian, `F12` untuk definisi, `Option+F12` (`Alt+F12`) untuk preview. Klik jumlah referensi di samping fungsi, atau klik kanan untuk melihat pemanggil dan fungsi yang dipanggil. **Text matches** hanya mencocokkan nama. Pada mode on-demand, gunakan satu perintah bahasa untuk memulai server.
-- Menu editor menyediakan Split Editor, outline, tampilan kode terlipat, Git Blame, dan riwayat simpan sementara. Pemulihan mengubah buffer, bukan file di disk. `Alt+Shift+L` mengedit semua kemunculan; `Esc` untuk berhenti. Preview SQLite memerlukan `sqlite3` dan hanya membaca hingga 100 baris per tabel.
+- **Split Editor** membuka dua file berdampingan. Klik panel yang ingin diedit. Setiap file punya posisi kursor dan riwayat undo sendiri. Gunakan **Fold code** dan **Git Blame** sambil mengedit. Buka panah pada hasil panggilan masuk atau keluar untuk menelusuri tingkat berikutnya.
+- **Analyze impact…** merangkum referensi, file tes, dan error yang diketahui. **Delegate to agent…** membuka formulir tugas. Pilih provider, akun, model, dan tingkat penalaran jika tersedia. Tinjau prompt sebelum membuka sesi terminal anak.
+- **Local History** menyimpan salinan versi sebelumnya di `local-history.json` dalam folder data aplikasi. Batasnya 48 versi atau 4 MiB untuk seluruh project, maksimum 512 KiB per versi. Draf yang belum disimpan hanya ada di memori. **Restore to editor** memuat versi ke editor, lalu Anda dapat menyimpannya ke disk. Gunakan **Clear file history** untuk menghapus riwayat file.
+- `Alt+Shift+L` mengedit semua kemunculan dan `Esc` menghentikan pengeditan serentak. Preview SQLite memerlukan `sqlite3` dan hanya membaca hingga 100 baris per tabel.
 
 ### Inbox dan Overview
 
@@ -118,8 +120,15 @@ Cari ID model lewat **Run agent → Model** atau `agent_models`. Untuk membuka s
 ![Settings → Accounts: akun sesuai urutan failover dengan pemakaian 5 jam dan mingguan, kebijakan batas, dan kejadian terbaru](docs/screenshots/accounts.png)
 
 - Daftarkan beberapa akun **Claude Code** dan **Codex**; masing-masing punya folder login sendiri (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`).
-- Pemakaian asli: persentase 5 jam dan mingguan, paket, dan waktu reset, sesuai laporan agent.
+- Di **Settings → Accounts**, pilih tab provider untuk melihat dan mengurutkan akunnya. **All** menampilkan urutan failover lintas provider. **Add account**, **Switching**, dan **Activity** tetap di atas daftar. Jika perpindahan otomatis aktif, laporan baru dari provider yang menunjukkan pemakaian 100% dan waktu reset yang akan datang bisa memicu perpindahan saat agent di tab aktif sudah berhenti bekerja dan kolom input kosong. Aplikasi memprioritaskan akun dari provider yang sama.
+- Bilah atas menampilkan pemakaian 5 jam dan mingguan untuk akun aktif jika datanya tersedia. Paket dengan periode lain tetap memakai periode aslinya. Untuk beberapa kelompok model, setiap periode menampilkan persentase tertinggi. Klik indikator untuk melihat rincian dan waktu reset.
 - Saat sebuah akun kena batas, pane memberi tahu dan menawarkan **Resume on** akun sehat berikutnya — atau failover melakukannya untuk Anda dan melanjutkan percakapan yang sama.
+
+### Automation terjadwal
+
+Di **Automations → New automation**, pilih project, agent, dan akun. Buka **Model** untuk mencari model di katalog akun itu. Pilih tingkat penalaran jika model menyediakannya. Gunakan pilihan default untuk tugas yang mengikuti konfigurasi CLI. Pilih ID model dan akun tertentu jika ingin konfigurasi yang konsisten.
+
+Mode Live dan Background memakai pilihan yang tersimpan. Jika model dipilih, perpindahan akun otomatis tetap di provider yang sama. Hak akses model bisa berbeda antar-akun. **Save & test run** langsung menjalankan tugas sekaligus mengaktifkan jadwalnya.
 
 ### Browser dan dokumen
 

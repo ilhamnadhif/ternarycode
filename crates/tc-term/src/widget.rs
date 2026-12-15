@@ -776,27 +776,6 @@ fn path_span(chars: &[char], at: usize) -> Option<(usize, usize, String)> {
     Some((a, b, candidate(a, b)?))
 }
 
-/// A bounded sample of file mentions from a plain terminal snapshot.
-pub fn mentioned_paths(text: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    for line in text.lines().rev().take(120) {
-        if line.len() > 1024 || !line.contains('.') { continue; }
-        let chars: Vec<_> = line.chars().collect();
-        let mut end = 0;
-        for (i, &ch) in chars.iter().enumerate() {
-            if ch != '.' || i < end { continue; }
-            if let Some((_, stop, path)) = path_span(&chars, i) {
-                end = stop;
-                if !path.contains("://") && !found.contains(&path) {
-                    found.push(path);
-                    if found.len() == 24 { return found; }
-                }
-            }
-        }
-    }
-    found
-}
-
 /// What a link under the pointer is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkKind {

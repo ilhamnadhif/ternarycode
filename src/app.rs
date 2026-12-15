@@ -169,6 +169,7 @@ pub struct Busy {
 }
 
 pub enum Dialog {
+    Delegate(Box<ui::delegate::Form>),
     /// The folder typed, a name, the preset to run once it is added (0 = none), and what was
     /// found at the folder (the path checked, and a line about it).
     AddProject { path: String, name: String, then: usize, found: Option<(String, Option<String>)> },
@@ -569,7 +570,6 @@ pub struct App {
     pub editors: HashMap<ProjectId, crate::editor::Editor>,
     pub(crate) inspect: ui::inspect::Inspector,
     pub(crate) gallery: ui::media::Gallery,
-    pub(crate) outputs: ui::outputs::Outputs,
     pub(crate) reader: ui::reader::Reader,
     /// The file tree of each project shown so far.
     pub explorers: HashMap<ProjectId, crate::explorer::Explorer>,
@@ -592,9 +592,6 @@ pub struct App {
     pub editor_ask: Option<EditorAskDraft>,
     /// Project-level `[[prompts]]` templates cached from the active project's `.ternarycode.toml`.
     pub repo_prompts: Vec<tc_core::model::PromptTemplate>,
-    /// Files an agent changed on disk while it worked, by project (kept while git still lists
-    /// them as changed): the Files column marks them with its logo.
-    pub agent_touched: HashMap<ProjectId, HashMap<PathBuf, tc_core::agent::AgentKind>>,
     /// The Review's choices and requests between its parts (top bar, list, diff).
     pub review_split: bool,
     pub review_filter: String,
@@ -677,6 +674,7 @@ pub struct App {
     pub agy_unauthenticated: HashSet<String>,
     /// Cached deduplicated token totals `(24h_in, 24h_out, win_5h, win_weekly)` updated off-frame.
     pub cached_usage_totals: (u64, u64, u64, u64),
+    pub provider_windows: HashMap<AgentKind, (u64, u64)>,
     /// Structured chronological event log (hooks, tools, rate limits, failovers) for the Logs drawer.
     pub agent_logs: std::collections::VecDeque<crate::profiles::AgentLogEntry>,
     /// Active tab in the secondary workspace drawer (`Terminals` | `Logs` | `Problems`).
@@ -1015,7 +1013,6 @@ impl App {
             editors: HashMap::new(),
             inspect: Default::default(),
             gallery: Default::default(),
-            outputs: Default::default(),
             reader: Default::default(),
             project_files: HashMap::new(),
             files_rev: 0,
@@ -1028,7 +1025,6 @@ impl App {
             services_view: None,
             editor_ask: None,
             repo_prompts: Vec::new(),
-            agent_touched: HashMap::new(),
             review_split: false,
             review_filter: String::new(),
             review_hunk: 0,
@@ -1089,6 +1085,7 @@ impl App {
             agy_login_probe_at: None,
             agy_unauthenticated: HashSet::new(),
             cached_usage_totals: (0, 0, 0, 0),
+            provider_windows: HashMap::new(),
             agent_logs: std::collections::VecDeque::with_capacity(64),
             drawer_tab: tc_core::model::DrawerTab::Terminals,
             drawer_maximized: false,
@@ -2419,13 +2416,6 @@ impl App {
                     }
                 }
                 AppMsg::Git(id, info, kind) => {
-                    // An agent's file that git no longer lists as changed is no longer marked.
-                    if let Some(t) = self.agent_touched.get_mut(&id) {
-                        match &info {
-                            Some(g) => t.retain(|path, _| g.changes.contains_key(path)),
-                            None => t.clear(),
-                        }
-                    }
                     if let Some(p) = self.project_mut(id) {
                         p.git = info.map(std::sync::Arc::new);
                         p.git_rev = p.git_rev.wrapping_add(1);
@@ -2939,21 +2929,13 @@ impl App {
     /// Files changed in a project: open files follow (FR-E3), the git summary is refreshed soon,
     /// and two agents editing the same tree get a warning (FR-A6).
     fn on_files_changed(&mut self, project: ProjectId, paths: Vec<PathBuf>, now: Instant) {
-        self.outputs.workspace_changes(project, &paths);
         if let Some(explorer) = self.explorers.get_mut(&project) {
             explorer.invalidate(&paths);
-        }
-        // A filesystem notification cannot identify its writer, even with one active CLI.
-        if let Some(touched) = self.agent_touched.get_mut(&project) {
-            for path in &paths { touched.remove(path); }
         }
         if let Some(editor) = self.editors.get_mut(&project) {
             for f in editor.files.iter_mut() {
                 if paths.contains(&f.path) {
-                    let rev = f.rev;
-                    if crate::editor::on_disk_change(f) && (f.rev != rev || f.conflict) {
-                        f.changed_by = None;
-                    }
+                    crate::editor::on_disk_change(f);
                 }
             }
         }
@@ -3116,7 +3098,7 @@ impl App {
         match existing {
             Some(i) => {
                 if let Some(e) = self.editor_mut() {
-                    e.active = i;
+                    e.select_file(i);
                     if !preview {
                         e.files[i].preview = false;
                     }
@@ -3364,8 +3346,6 @@ impl App {
         self.tab_history.remove(&id);
         self.sidebar_active_until.remove(&id);
         self.grid_pick.remove(&id);
-        self.agent_touched.remove(&id);
-        self.outputs.forget(id);
         self.lsp.navigation.forget(id);
         self.session_lists.retain(|(_, p), _| *p != project.path);
         self.worktree_facts.remove(&project.path);
@@ -4602,7 +4582,7 @@ impl App {
                     if let Some(e) = self.editors.get_mut(&pid)
                         && let Some(idx) = e.files.iter().position(|f| f.path == path)
                     {
-                        e.active = idx;
+                        e.select_file(idx);
                         if let Some(p) = self.project_mut(pid) {
                             p.stage_view = crate::project::StageView::File(path);
                             p.prune_inactive_stage_tools();
@@ -5104,7 +5084,7 @@ impl App {
                     .filter(|e| i < e.files.len())
                     .and_then(|e| {
                         if e.files[i].dirty() {
-                            e.active = i;
+                            e.select_file(i);
                             Some((e.files[i].name(), e.files[i].path.clone()))
                         } else {
                             None
@@ -5132,15 +5112,17 @@ impl App {
                 }
                 let Some(e) = self.editor_mut() else { return };
                 let Some(i) = e.files.iter().position(|f| f.path == path) else { return };
-                e.active = i;
+                e.select_file(i);
                 // Closed by `file_saved` once it is saved (not saved: it stays open, edits kept).
                 self.close_after_save.retain(|(_, p, _)| *p != path);
                 self.close_after_save.push((project, path, Instant::now()));
                 self.dispatch(ctx, Action::SaveFile);
             }
             Action::SaveFile | Action::ForceSave => {
-                if let Some(f) = self.active.and_then(|id| self.editors.get(&id)).and_then(|e| e.file()).filter(|f| f.dirty()) {
-                    self.reader.remember(&f.path, &f.saved);
+                if let Some(f) = self.active.and_then(|id| self.editors.get(&id)).and_then(|e| e.file()).filter(|f| f.dirty())
+                    && self.reader.remember(&f.path, &f.saved, false)
+                {
+                    self.reader.persist(&self.saver, &self.rt);
                 }
                 // A document view has nothing to save.
                 if self.editor_mut().and_then(|e| e.file_mut()).is_some_and(|f| f.doc.is_some()) {
@@ -5176,7 +5158,6 @@ impl App {
                 self.exit_zen_mode();
                 self.switch_panel(crate::ui::panel::PanelTab::Files, true);
             }
-            Action::Outputs => self.switch_panel(ui::panel::PanelTab::Outputs, true),
             Action::ReferencesPanel => self.switch_panel(ui::panel::PanelTab::References, true),
             Action::ToggleFiles => {
                 // Toggles the far-right Files tree navigator panel.

@@ -40,10 +40,10 @@ pub enum SettingsPage {
     Integrations,
 }
 
-/// The modal: fixed 960 × 640 (clamped cleanly on smaller windows) so switching tabs never
+/// The modal: up to 1160 × 800 (clamped cleanly on smaller windows) so switching tabs never
 /// jumps or stretches the dialog; each page scrolls inside its body.
-const W: f32 = 960.0;
-const H: f32 = 640.0;
+const W: f32 = 1160.0;
+const H: f32 = 800.0;
 const NAV_W: f32 = 232.0;
 /// The page's padding: 32 at the sides, 26 above, 30 below.
 const PAD_X: f32 = 32.0;
@@ -436,7 +436,7 @@ fn page_head_text(page: SettingsPage) -> (&'static str, String) {
         SettingsPage::Agents | SettingsPage::Integrations => {
             (t("Agents"), tf("Presets you start with {}, and how each agent tells TernaryCode it needs you.", &[kit::keys(&Action::PickPreset).unwrap_or("")]))
         }
-        SettingsPage::Accounts => (t("Accounts & usage"), t("Several sign-ins per agent, their limits, and what happens when one runs out.").into()),
+        SettingsPage::Accounts => (t("Accounts & usage"), t("Manage sign-ins, usage limits and automatic switching.").into()),
         SettingsPage::Browser => (t("Browser"), t("Web pages beside your terminals, for you and your agents.").into()),
         SettingsPage::Editor => (t("Editor"), t("For reading code, and small edits.").into()),
         SettingsPage::Prompts => (t("Prompt library"), t("Reusable prompts surfaced in ⌘K (or type / in the palette). Repos can also define [[prompts]] in .ternarycode.toml.").into()),
@@ -459,6 +459,7 @@ impl App {
         self.attention_open = false;
         self.palette = None;
         if page == SettingsPage::Accounts {
+            super::profiles_ui::reset_view(&self.ctx);
             // Fresh usage numbers for the page.
             self.usage_scan_at = None;
         }
@@ -597,6 +598,7 @@ impl App {
                         if resp.clicked() && !on {
                             *page = pg;
                             if pg == SettingsPage::Accounts {
+                                super::profiles_ui::reset_view(ui.ctx());
                                 self.usage_scan_at = None;
                             }
                         }
@@ -633,7 +635,20 @@ impl App {
         let lg = galley(ui, &lead, FontId::proportional(style::BODY), p.text_muted, Some((saved_x - hx).max(120.0)), 18.0);
         let lead_h = lg.size().y;
         ui.painter().galley(pos2(hx, body.top() + PAD_TOP + title_h + 4.0), lg, p.text_muted);
-        let head_h = title_h + 4.0 + lead_h;
+        let mut head_h = title_h + 4.0 + lead_h;
+        let mut account_view = super::profiles_ui::AccountView::Accounts;
+        if *page == SettingsPage::Accounts && search.trim().is_empty() {
+            let width = body.right() - PAD_X - hx;
+            let row = Rect::from_min_size(pos2(hx, body.top() + PAD_TOP + head_h + 8.0), vec2(width, 34.0));
+            account_view = self.account_navigation(ui, row);
+            head_h += 42.0;
+            if account_view != super::profiles_ui::AccountView::Switching {
+                let tabs = Rect::from_min_size(pos2(hx, row.bottom() + 14.0), vec2(width, kit::SEGMENTED_H));
+                if self.account_tabs(ui, tabs) { head_h += kit::SEGMENTED_H + 14.0; }
+            }
+        }
+        let account_scroll = (*page == SettingsPage::Accounts && search.trim().is_empty())
+            .then(|| (account_view, super::profiles_ui::account_filter(ui.ctx())));
 
         // ----- the page -----------------------------------------------------------------------
         let main = Rect::from_min_max(pos2(body.left(), body.top() + PAD_TOP + head_h + GAP), body.max);
@@ -644,7 +659,7 @@ impl App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(main), |ui| {
             ui.set_clip_rect(main.intersect(ui.clip_rect()));
             egui::ScrollArea::vertical()
-                .id_salt(("settings-page", *page as u8))
+                .id_salt(("settings-page", *page as u8, account_scroll))
                 .max_height(main.height())
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -657,7 +672,7 @@ impl App {
                             SettingsPage::Appearance => self.appearance_page(ui, &search),
                             SettingsPage::Terminal => self.terminal_page(ui, &search),
                             SettingsPage::Agents | SettingsPage::Integrations => self.agents_page(ui, &search),
-                            SettingsPage::Accounts => self.accounts_page(ui, &search),
+                            SettingsPage::Accounts => self.accounts_page(ui, &search, account_view),
                             SettingsPage::Browser => self.browser_page(ui, &search),
                             SettingsPage::Editor => self.editor_page(ui, &search),
                             SettingsPage::Prompts => self.prompts_page(ui, &search),
