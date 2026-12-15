@@ -52,6 +52,7 @@ pub struct TermStyle<'a> {
 #[derive(Default)]
 pub struct TermView {
     pub id: Option<Id>,
+    pub single_click_paths: bool,
     preedit: String,
     scroll_accum: f32,
     reported_button: Option<MouseButton>,
@@ -288,9 +289,28 @@ pub struct TermResponse {
     /// ⌘-click (Ctrl-click elsewhere) on a link: what it opens (a web address, an OSC 8
     /// hyperlink's address, or a word that may be a path).
     pub link: Option<String>,
+    pub path_action: PathAction,
+    pub hover_path: Option<String>,
     /// The paste shortcut was pressed with no text on the clipboard (an image, say): the bytes
     /// Ctrl+V sends, for an agent that reads the clipboard itself.
     pub paste_without_text: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PathAction {
+    #[default]
+    Open,
+    Beside,
+    Preview,
+    Reveal,
+    Files,
+    Absolute,
+    Relative,
+    Attach,
+    Ask,
+    Changes,
+    History,
+    External,
 }
 
 /// The modifier held to open links: ⌘ or Ctrl on macOS, Ctrl elsewhere.
@@ -627,32 +647,161 @@ fn cell_at(pos: Pos2, origin: Pos2, cell: Vec2, size: GridSize) -> (usize, usize
     (col, row, side)
 }
 
-/// The run of non-blank cells around a viewport cell: its first and end columns and its text.
-fn word_at<T>(term: &term::Term<T>, offset: usize, col: usize, row: usize) -> Option<(usize, usize, String)> {
-    let point = grid_point(offset, col, row);
-    let cols = term.columns();
-    if cols == 0 || col >= cols {
-        return None;
+/// Keep a mapping to the original cells: a wide glyph occupies two columns and a
+/// soft wrap is not a separator. Never join unrelated lines of shell output.
+fn path_at<T>(term: &term::Term<T>, offset: usize, point: Point) -> Option<Link> {
+    let mut first = point.line;
+    for _ in 0..LINK_ROWS {
+        if first <= term.topmost_line() || !wraps(term, first - 1) { break; }
+        first -= 1;
     }
-    let line = &term.grid()[point.line];
-    let chars: Vec<char> = (0..cols).map(|c| line[Column(c)].c).collect();
-    let word = |c: char| !c.is_whitespace() && c != '\0';
-    if !word(chars[col]) {
-        return None;
+    let mut chars = Vec::new();
+    let mut positions = Vec::new();
+    let mut at = None;
+    for n in 0..=LINK_ROWS * 2 {
+        let line = first + n;
+        let row = &term.grid()[line];
+        for c in 0..term.columns() {
+            let cell = &row[Column(c)];
+            let spacer = cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+            if line == point.line && c == point.column.0 {
+                at = Some(chars.len().saturating_sub(usize::from(spacer)));
+            }
+            if !spacer {
+                positions.push((line, c, c + 1 + usize::from(cell.flags.contains(Flags::WIDE_CHAR))));
+                chars.push(cell.c);
+            }
+        }
+        if line >= term.bottommost_line() || !wraps(term, line) { break; }
     }
-    let (mut s, mut e) = (col, col);
-    while s > 0 && word(chars[s - 1]) {
-        s -= 1;
+    let (start, end, target) = path_span(&chars, at?)?;
+    let mut cells: Vec<(Line, usize, usize)> = Vec::new();
+    for &(line, s, e) in &positions[start..end] {
+        if let Some(last) = cells.last_mut().filter(|p| p.0 == line) {
+            last.2 = e;
+        } else {
+            cells.push((line, s, e));
+        }
     }
-    while e < cols && word(chars[e]) {
-        e += 1;
+    let kind = if target.starts_with("http://") || target.starts_with("https://") { LinkKind::Web }
+        else if target.starts_with("commit:") || target.starts_with("issue:") { LinkKind::Repository }
+        else { LinkKind::Path };
+    Some(Link { target, kind, cells: in_view(term, offset, cells) })
+}
+
+fn path_span(chars: &[char], at: usize) -> Option<(usize, usize, String)> {
+    let candidate = |s: usize, e: usize| {
+        let raw = chars.get(s..e)?.iter().collect::<String>();
+        let path = raw.trim_matches(PATH_PUNCT).trim_end_matches(['.', ':']).replace("\\ ", " ");
+        if path.starts_with("file://") {
+            return Some(path);
+        }
+        if path.contains("://") { return None; }
+        if let Some((host, rest)) = path.split_once(':')
+            && matches!(host, "localhost" | "127.0.0.1" | "0.0.0.0")
+            && rest.split('/').next()?.parse::<u16>().is_ok()
+        {
+            return Some(format!("http://{path}"));
+        }
+        looks_like_link(&path).then_some(path)
+    };
+    // A Markdown label and its destination open the same file.
+    for (i, pair) in chars.windows(2).enumerate() {
+        if pair != [']', '('] { continue; }
+        let Some(a) = chars[..i].iter().rposition(|&c| c == '[') else { continue };
+        let mut depth = 1;
+        for (j, c) in chars.iter().enumerate().skip(i + 2) {
+            if *c == '(' { depth += 1; }
+            if *c == ')' { depth -= 1; }
+            if depth == 0 {
+                if (a..=j).contains(&at) {
+                    return Some((a, j + 1, candidate(i + 2, j)?));
+                }
+                break;
+            }
+        }
     }
-    Some((s, e, chars[s..e].iter().collect()))
+    let c = *chars.get(at)?;
+    for q in ['`', '"', '\''] {
+        if let Some(a) = chars[..at].iter().rposition(|&ch| ch == q)
+            && (a == 0 || blank(chars[a - 1]) || "([=,:".contains(chars[a - 1]))
+            && let Some(b) = chars[at..].iter().position(|&ch| ch == q).map(|i| i + at)
+            && let Some(target) = candidate(a + 1, b)
+        {
+            return Some((a + 1, b, target));
+        }
+    }
+    if blank(c) { return None; }
+    let boundary = |i: usize| blank(chars[i]) && (i == 0 || chars[i - 1] != '\\');
+    let mut a = (0..at).rfind(|&i| boundary(i)).map_or(0, |i| i + 1);
+    let b = (at..chars.len()).find(|&i| boundary(i)).unwrap_or(chars.len());
+    let token = chars[a..b].iter().collect::<String>();
+    let token = token.trim_matches(PATH_PUNCT).trim_end_matches(['.', ':']);
+    let prev = &chars[a.saturating_sub(24)..a];
+    let prefix = prev.iter().collect::<String>();
+    let prefix = prefix.split_whitespace().next_back().unwrap_or("");
+    if (7..=64).contains(&token.len()) && token.bytes().all(|c| c.is_ascii_hexdigit())
+        && matches!(prefix, "commit" | "show" | "sha" | "Commit")
+    {
+        return Some((a, b, format!("commit:{token}")));
+    }
+    if let Some(n) = token.strip_prefix('#').filter(|s| s.parse::<u32>().is_ok_and(|i| i > 0))
+        && !matches!(prefix, "color" | "background" | "color:" | "background:")
+    {
+        return Some((a, b, format!("issue:{n}")));
+    }
+    if let Some(path) = token.strip_prefix("a/").or_else(|| token.strip_prefix("b/"))
+        && matches!(prefix, "+++" | "---")
+    {
+        return Some((a, b, path.to_string()));
+    }
+    // An unquoted filename on its own line (including a bullet in an agent's list).
+    // Don't swallow prose surrounding an ordinary link.
+    let start = chars.iter().position(|c| !blank(*c) && !matches!(*c, '-' | '*' | '\u{2022}'))?;
+    let end = chars.iter().rposition(|c| !blank(*c))? + 1;
+    if (start..end).contains(&at) && end - start <= 512 {
+        let full = chars[start..end].iter().collect::<String>();
+        if let Some((folder, file)) = full.rsplit_once('/')
+            && !folder.contains(char::is_whitespace) && !folder.contains("://") && !folder.contains(['(', '[', '"', '\''])
+            && file.contains(' ') && !file.contains(['(', ')', '"', '\'', '`', '\\'])
+            && file.split_whitespace().next().is_some_and(|word| !looks_like_link(word))
+            && file.rsplit_once('.').is_some_and(|(_, ext)| !ext.is_empty() && ext.len() <= 8 && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+        {
+            return Some((start, end, full));
+        }
+    }
+    if let Some(i) = (a..at).rfind(|&i| chars[i] == '(' && !chars[a..i].contains(&'/')) {
+        a = i + 1;
+    }
+    Some((a, b, candidate(a, b)?))
+}
+
+/// A bounded sample of file mentions from a plain terminal snapshot.
+pub fn mentioned_paths(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in text.lines().rev().take(120) {
+        if line.len() > 1024 || !line.contains('.') { continue; }
+        let chars: Vec<_> = line.chars().collect();
+        let mut end = 0;
+        for (i, &ch) in chars.iter().enumerate() {
+            if ch != '.' || i < end { continue; }
+            if let Some((_, stop, path)) = path_span(&chars, i) {
+                end = stop;
+                if !path.contains("://") && !found.contains(&path) {
+                    found.push(path);
+                    if found.len() == 24 { return found; }
+                }
+            }
+        }
+    }
+    found
 }
 
 /// What a link under the pointer is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkKind {
+    /// A commit or issue, resolved by the owning project, never by the OS.
+    Repository,
     /// A web address in the text.
     Web,
     /// An OSC 8 hyperlink: the text shown is not the address.
@@ -692,13 +841,7 @@ pub fn link_at<T>(term: &term::Term<T>, offset: usize, col: usize, row: usize) -
     if let Some(link) = web_link(term, offset, point) {
         return Some(link);
     }
-    let (s, e, word) = word_at(term, offset, col, row)?;
-    // Next to a web address but not on it (its bracket, text glued to it): nothing.
-    (!word.contains("://") && looks_like_link(&word)).then(|| Link {
-        target: word.trim_matches(PATH_PUNCT).to_string(),
-        kind: LinkKind::Path,
-        cells: vec![(row, s, e)],
-    })
+    path_at(term, offset, point)
 }
 
 /// Rows an OSC 8 hyperlink or a wrapped address is followed over, each way.
@@ -958,11 +1101,15 @@ pub fn looks_like_link(word: &str) -> bool {
     if w.starts_with("http://") || w.starts_with("https://") {
         return w.len() > "https://".len();
     }
-    let path = w.split(':').next().unwrap_or("");
+    let w = w.strip_prefix("package:").unwrap_or(w);
+    if w.as_bytes().get(1) == Some(&b':') && matches!(w.as_bytes().get(2), Some(b'/' | b'\\')) {
+        return true;
+    }
+    let path = w.split([':', '#']).next().unwrap_or("");
     if path.is_empty() || path.chars().all(|c| c == '.' || c == '/') {
         return false;
     }
-    if path.contains('/') {
+    if path.contains(['/', '\\']) || matches!(path, "Dockerfile" | "Makefile" | "LICENSE" | "README" | "Gemfile") {
         return true;
     }
     // A file name: letters before a dot and an extension after it (not a number like 1.5).
@@ -1621,14 +1768,21 @@ fn show_inner(
     });
     let link_mod = ui.input(|i| link_modifier(i.modifiers));
     let mut link_hover: Vec<(usize, usize, usize)> = Vec::new();
-    if link_mod && let Some(link) = &pointer_link {
-        link_hover = link.cells.clone();
-        if response.clicked_by(PointerButton::Primary) {
-            out.link = Some(link.target.clone());
+    if let Some(link) = &pointer_link {
+        let local = link.kind == LinkKind::Path || link.target.starts_with("file://");
+        if local && !view.menu_open && !ui.input(|i| i.pointer.any_down()) {
+            out.hover_path = Some(link.target.clone());
+        }
+        if link_mod || (local && view.single_click_paths && !mouse_mode && !shift_held) {
+            link_hover = link.cells.clone();
+            if response.clicked_by(PointerButton::Primary) {
+                out.link = Some(link.target.clone());
+                if local && ui.input(|i| i.modifiers.alt) { out.path_action = PathAction::Beside; }
+            }
         }
     }
     if response.secondary_clicked() {
-        view.menu_link = pointer_link.clone().filter(|l| l.kind != LinkKind::Path);
+        view.menu_link = pointer_link.clone();
     }
     if !mouse_mode || !input_enabled {
         view.reported_button = None;
@@ -1874,7 +2028,7 @@ fn show_inner(
         .then(|| {
             pointer_link
                 .as_ref()
-                .filter(|l| l.kind != LinkKind::Path)
+                .filter(|l| l.kind != LinkKind::Path && !l.target.starts_with("file://"))
                 .map(|link| {
                     let hint = if cfg!(target_os = "macos") {
                         crate::tr("⌘-click to open")
@@ -2529,6 +2683,22 @@ fn show_inner(
     let mut open_link = None;
     let menu = response.context_menu(|ui| {
         if let Some(link) = &menu_link {
+            if link.kind == LinkKind::Path || link.target.starts_with("file://") {
+                for (label, action) in [
+                    ("Quick Preview", PathAction::Preview), ("Open to Side", PathAction::Beside),
+                    ("Reveal in Files", PathAction::Files), ("Show in Folder", PathAction::Reveal),
+                    ("Copy Absolute Path", PathAction::Absolute), ("Copy Relative Path", PathAction::Relative),
+                    ("Attach to Agent", PathAction::Attach), ("Ask Agent About File", PathAction::Ask),
+                    ("Show Changes", PathAction::Changes), ("File History", PathAction::History),
+                    ("Open in default app", PathAction::External),
+                ] {
+                    if ui.button(crate::tr(label)).clicked() {
+                        out.path_action = action;
+                        open_link = Some(link.target.clone());
+                        ui.close();
+                    }
+                }
+            }
             if ui.button(crate::tr("Open Link")).clicked() {
                 open_link = Some(link.target.clone());
                 ui.close();
@@ -2707,6 +2877,26 @@ mod tests {
         let t = term_with(40, 4, b"error at (src/app.rs:120), see");
         let l = link(&t, 12, 0).unwrap();
         assert_eq!((l.target.as_str(), l.kind), ("src/app.rs:120", LinkKind::Path));
+    }
+
+    #[test]
+    fn terminal_targets_keep_the_path_and_original_columns() {
+        let t = term_with(60, 6, b"commit abc12ef\r\nfixes #123\r\n+++ b/src/lib.rs\r\n- assets/hero banner.png");
+        assert_eq!(link(&t, 9, 0).unwrap().target, "commit:abc12ef");
+        assert_eq!(link(&t, 8, 1).unwrap().target, "issue:123");
+        assert_eq!(link(&t, 11, 2).unwrap().target, "src/lib.rs");
+        assert_eq!(link(&t, 18, 3).unwrap().target, "assets/hero banner.png");
+        let t = term_with(20, 5, b"see [Preview](out/hero shot.png) now");
+        let label = link(&t, 6, 0).unwrap();
+        assert_eq!(label.target, "out/hero shot.png");
+        assert_eq!(label, link(&t, 4, 1).unwrap());
+        assert_eq!(label.cells, vec![(0, 4, 20), (1, 0, 12)]);
+        let t = term_with(60, 4, b"  at login (package:demo/login.dart:12:8)\r\n\"a b.png\" localhost:5173/test");
+        assert_eq!(link(&t, 22, 0).unwrap().target, "package:demo/login.dart:12:8");
+        assert_eq!(link(&t, 4, 1).unwrap().target, "a b.png");
+        assert_eq!(link(&t, 12, 1).unwrap().target, "http://localhost:5173/test");
+        let t = term_with(40, 4, b"C:\\src\\main.rs:14:12");
+        assert_eq!(link(&t, 8, 0).unwrap().target, "C:\\src\\main.rs:14:12");
     }
 
     #[test]

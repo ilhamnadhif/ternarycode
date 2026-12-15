@@ -143,6 +143,20 @@ struct Package {
     left: u64,
 }
 
+/// APK inspection uses only the ZIP directory. Never extract or run a package.
+pub fn apk_info(path: &Path) -> Option<(usize, Vec<String>)> {
+    if path.metadata().ok()?.len() > crate::MAX_BYTES { return None; }
+    let pkg = Package::open(path).ok()?;
+    let mut abis = Vec::new();
+    for entry in pkg.zip.file_names().take(10_000).flatten() {
+        if let Some((abi, name)) = entry.strip_prefix("lib/").and_then(|p| p.split_once('/'))
+            && name.ends_with(".so") && matches!(abi, "armeabi" | "armeabi-v7a" | "arm64-v8a" | "x86" | "x86_64" | "riscv64")
+            && !abis.iter().any(|v| v == abi)
+        { abis.push(abi.to_owned()); }
+    }
+    Some((pkg.zip.len(), abis))
+}
+
 /// A part bigger than this is not text a person wrote (or it is a zip bomb).
 const PART_MAX: u64 = 256 * 1024 * 1024;
 /// A picture bigger than this is not shown (a 50-megapixel photo is some 20 MB).

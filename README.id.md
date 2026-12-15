@@ -99,6 +99,14 @@ Cari ID model lewat **Run agent → Model** atau `agent_models`. Untuk membuka s
 - **Panel kanan**: **Changes** (run ini, branch, commit terakhir), **Files** (tree dan editor dengan language server), **History** (commit, pull request, fetch), **Browser**. `⇧⌘E` memenuhi jendela; `⌥⌘Z` (Zen) hanya menampilkan terminal.
 - **Command palette** (`⌘K`): project, sesi (live dan yang bisa dilanjutkan), file, output setiap pane, dan semua perintah.
 
+### Dari terminal ke editor
+
+- Arahkan mouse ke path untuk melihat gambar atau cuplikan kode. `Cmd+klik` membuka file, `Cmd+Option+klik` membukanya di samping terminal. Di Windows dan Linux gunakan `Ctrl` dan `Alt`. Klik kanan untuk melihat aksi lain; tahan Shift jika aplikasi terminal menangkap mouse.
+- Gunakan `src/app.rs:120:15`, `src/app.rs#L120-L145`, atau `[Preview](assets/hero banner.png)`. Untuk nama dengan spasi di tengah kalimat, pakai tanda kutip. Di viewer gambar, pilih **Set before**, pindah gambar, lalu **Compare**.
+- Panel **Outputs** membedakan file yang dilaporkan agent, path yang disebut di terminal, dan perubahan workspace. Worker dapat mengirim `artifacts: [{"path":"hasil.png","title":"Draft"}]` bersama `agent_report`. Path relatif terhadap project.
+- Tekan `Shift+F12` untuk mencari pemakaian, `F12` untuk definisi, `Option+F12` (`Alt+F12`) untuk preview. Klik jumlah referensi di samping fungsi, atau klik kanan untuk melihat pemanggil dan fungsi yang dipanggil. **Text matches** hanya mencocokkan nama. Pada mode on-demand, gunakan satu perintah bahasa untuk memulai server.
+- Menu editor menyediakan Split Editor, outline, tampilan kode terlipat, Git Blame, dan riwayat simpan sementara. Pemulihan mengubah buffer, bukan file di disk. `Alt+Shift+L` mengedit semua kemunculan; `Esc` untuk berhenti. Preview SQLite memerlukan `sqlite3` dan hanya membaca hingga 100 baris per tabel.
+
 ### Inbox dan Overview
 
 ![Inbox: semua yang menunggu Anda, dengan pertanyaan agent, baris terakhir terminalnya, serta Approve, Reject, Open pane](docs/screenshots/inbox.png)

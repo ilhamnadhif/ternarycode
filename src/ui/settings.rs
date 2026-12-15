@@ -106,7 +106,7 @@ fn page_rows(page: SettingsPage) -> &'static [&'static str] {
         SettingsPage::Agents | SettingsPage::Integrations => &["Command", "Resume", "Environment", "Status signals", "Browser tools", "Add preset", "Hook program"],
         SettingsPage::Accounts => &["Agents running", "Healthy accounts", "Rate-limited", "When an account hits its limit", "Switch", "Fall back to another provider", "Retry a limited account after", "Accounts, in failover order", "Add account", "Active sessions", "Recent events"],
         SettingsPage::Browser => &["Open web pages in TernaryCode", "When an agent opens a page", "Put pages to sleep after", "Pages in Grid tiles", "Profiles", "Global profile", "New profile", "Logins & cookies", "Agents can use the browser", "Ask before agents open a site", "Sites agents may open without asking", "Agents may run JavaScript in pages", "Sites added for a project"],
-        SettingsPage::Editor => &["Language features", "Start servers only when needed", "Completion while typing", "Format on save", "Found on this computer"],
+        SettingsPage::Editor => &["Language features", "Start servers only when needed", "Completion while typing", "Format on save", "Found on this computer", "CodeLens", "Inlay hints", "Minimap", "Language server"],
         SettingsPage::Prompts => &["Saved prompts", "Built-in prompts", "New prompt", "Prompt library", ".ternarycode.toml"],
         SettingsPage::Notifications => {
             if cfg!(target_os = "macos") {
@@ -1205,6 +1205,7 @@ impl App {
             (t("Scrollback per pane"), t("Applies to new panes.")),
             (t("Scrollback memory for all panes"), t("Older lines are dropped first when it fills.")),
             (t("Copy on select"), ""),
+            (t("Single-click file paths"), ""),
             (t("Programs may copy to the clipboard"), t("vim, tmux and agents copy through OSC 52. They can never read it.")),
             (t("Shell integration"), t("Marks prompts and commands (zsh, bash, fish, PowerShell) so failures and long commands are noticed.")),
         ];
@@ -1235,6 +1236,9 @@ impl App {
             }
             c.row(t("Copy on select"), "", |ui| {
                 kit::switch(ui, &mut self.settings.copy_on_select);
+            });
+            c.row(t("Single-click file paths"), t("Only outside programs that take the mouse. Dragging still selects text."), |ui| {
+                kit::switch(ui, &mut self.settings.single_click_paths);
             });
             c.row(t("Programs may copy to the clipboard"), t("vim, tmux and agents copy through OSC 52. They can never read it."), |ui| {
                 kit::switch(ui, &mut self.settings.program_copy);
@@ -1548,6 +1552,9 @@ impl App {
             (t("Start servers only when needed"), t("A file you only read costs nothing.")),
             (t("Completion while typing"), ""),
             (t("Format on save"), ""),
+            (t("CodeLens"), ""),
+            (t("Inlay hints"), ""),
+            (t("Minimap"), ""),
         ];
         section(ui, search, None, None, &labels, |c| {
             c.row(labels[0].0, labels[0].1, |ui| {
@@ -1563,6 +1570,13 @@ impl App {
             c.row(labels[3].0, "", |ui| {
                 ui.add_enabled_ui(on, |ui| kit::switch(ui, &mut self.settings.format_on_save));
             });
+            c.row(labels[4].0, t("Reference counts for visible functions when the server is running."), |ui| {
+                kit::switch(ui, &mut self.settings.code_lens);
+            });
+            c.row(labels[5].0, t("Show parameter and type hints at the end of a line."), |ui| {
+                kit::switch(ui, &mut self.settings.inlay_hints);
+            });
+            c.row(labels[6].0, "", |ui| { kit::switch(ui, &mut self.settings.minimap); });
         });
 
         let path = self.lsp.path_env.clone().or_else(|| std::env::var_os("PATH")).unwrap_or_default();
@@ -1578,7 +1592,7 @@ impl App {
                     .iter()
                     .map(|spec| tc_lsp::servers::resolve(spec.program, &path).is_some())
                     .collect();
-                ui.data_mut(|d| d.insert_temp(lsp_cache_id, (std::time::Instant::now(), path, list.clone())));
+                ui.data_mut(|d| d.insert_temp(lsp_cache_id, (std::time::Instant::now(), path.clone(), list.clone())));
                 list
             }
         };
@@ -1618,7 +1632,13 @@ impl App {
                     ui.painter().galley(pos2(nx, cy - 9.0), ng, p.text);
                     let sg = galley(ui, note, FontId::proportional(style::SMALL), p.text_faint, None, 16.0);
                     ui.painter().galley(pos2(nx + nw + 10.0, cy - 8.0), sg, p.text_faint);
-                    if !found {
+                    if !found && !spec.install.starts_with("https://") && !spec.install.contains('(') {
+                        let label = t("Install...");
+                        let r = Rect::from_min_size(pos2(r.right() - 90.0, cy - 12.0), vec2(82.0, 24.0));
+                        if ui.put(r, egui::Button::new(label)).on_hover_text(spec.install).clicked() {
+                            self.lsp.install = Some(spec.install);
+                        }
+                    } else if !found {
                         let g = galley(ui, t("Copy install command"), style::medium(style::SMALL), p.accent_text, None, 16.0);
                         let lr = Rect::from_min_size(pos2(r.right() - 16.0 - g.size().x, cy - 8.0), g.size());
                         ui.painter().galley(lr.min, g, p.accent_text);
@@ -1636,6 +1656,75 @@ impl App {
         });
         if copied {
             self.toast_ok(t("Install command copied.").into());
+        }
+        if let Some(cmd) = self.lsp.install {
+            ui.label(t("Run this install command in a terminal? This changes your computer."));
+            ui.monospace(cmd);
+            ui.horizontal(|ui| {
+                if ui.button(t("Run in terminal")).clicked() {
+                    self.lsp.install = None;
+                    self.actions.push(Action::TypeInTerminal(cmd.into()));
+                }
+                if ui.button(t("Cancel")).clicked() { self.lsp.install = None; }
+            });
+        }
+        let Some(root) = self.active_project().map(|p| p.path.clone()) else { return };
+        let mut restart = false;
+        let open = self.active.and_then(|id| self.editors.get(&id)).and_then(|e| e.file()).map(|f| f.path.clone());
+        if let Some(file) = &open && let Some((spec, _)) = tc_lsp::servers::for_path(file) {
+            let key = crate::lsp::ServerKey { root: tc_lsp::servers::find_root(spec, file, &root), name: spec.name };
+            ui.separator();
+            ui.strong(tf("Language server / {}", &[spec.name]));
+            ui.weak(key.root.display().to_string());
+            if let Some(s) = self.lsp.servers.get(&key) {
+                ui.label(format!("{:?}  {}", s.state, s.progress.as_deref().unwrap_or("")));
+                let labels = [
+                    (s.caps.references_provider.is_some(), t("References")), (s.caps.call_hierarchy_provider.is_some(), t("Call hierarchy")),
+                    (s.caps.inlay_hint_provider.is_some(), t("Inlay hints")), (s.caps.document_symbol_provider.is_some(), t("Symbols")),
+                ];
+                ui.weak(labels.iter().filter_map(|(ok, label)| ok.then_some(*label)).collect::<Vec<_>>().join(" / "));
+                egui::CollapsingHeader::new(t("Recent server messages")).id_salt(&key).show(ui, |ui| {
+                    if s.messages.is_empty() { ui.weak(t("No messages this session.")); }
+                    egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                        for message in &s.messages { ui.monospace(message); }
+                    });
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(t("Start / Restart")).clicked() { restart = true; }
+                if ui.button(t("Configure executable...")).clicked() {
+                    let configured = self.settings.language_commands.get(key.root.to_string_lossy().as_ref()).and_then(|map| map.get(spec.name));
+                    let local = tc_lsp::servers::local_server(&key.root, spec.program).or_else(|| tc_lsp::servers::resolve(spec.program, &path));
+                    let exe = configured.and_then(|c| c.first()).cloned().unwrap_or_else(|| local.map(|p| p.display().to_string()).unwrap_or_default());
+                    let args = configured.and_then(|c| c.get(1..)).map_or_else(|| spec.args.join("\n"), |args| args.join("\n"));
+                    self.lsp.configuring = Some((key.clone(), exe, args));
+                }
+            });
+            if let Some((_, exe, args)) = self.lsp.configuring.as_mut().filter(|(k, _, _)| *k == key) {
+                ui.label(t("Trust only a verified executable. It runs automatically for this workspace."));
+                ui.add(egui::TextEdit::singleline(exe).desired_width(f32::INFINITY).hint_text(t("Absolute executable path")));
+                ui.add(egui::TextEdit::multiline(args).desired_rows(2).hint_text(t("One argument per line")));
+                let valid = std::path::Path::new(exe).is_absolute() && tc_lsp::servers::resolve(exe, &path).is_some();
+                let map = &mut self.settings.language_commands;
+                ui.horizontal(|ui| {
+                    let root = key.root.display().to_string();
+                    if ui.add_enabled(valid, egui::Button::new(t("Trust and start"))).clicked() {
+                        let cmd = std::iter::once(exe.clone()).chain(args.lines().map(str::to_owned)).collect();
+                        map.entry(root.clone()).or_default().insert(key.name.into(), cmd);
+                        restart = true;
+                    }
+                    if ui.button(t("Use system default")).clicked() {
+                        if let Some(entries) = map.get_mut(&root) { entries.remove(key.name); }
+                        restart = true;
+                    }
+                });
+            }
+            if restart && self.settings.lsp {
+                self.lsp.configuring = None;
+                if self.lsp.server_for(file).is_some() {
+                    self.ide_cmd(ui.ctx(), crate::lsp::IdeCmd::RestartServer);
+                } else { self.lsp_open(ui.ctx(), file); }
+            }
         }
     }
 

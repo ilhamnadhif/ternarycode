@@ -725,6 +725,8 @@ pub struct Settings {
     pub cursor_blink: bool,
     pub option_as_meta: bool,
     pub copy_on_select: bool,
+    #[serde(default)]
+    pub single_click_paths: bool,
     /// Programs in the panes may put text on the clipboard (OSC 52). Reading it is never
     /// allowed: any program could take what was copied elsewhere.
     #[serde(default = "yes")]
@@ -770,6 +772,15 @@ pub struct Settings {
     /// asked for (definition, references, rename…), not when a file is only opened to be read.
     #[serde(default = "yes")]
     pub lsp_on_demand: bool,
+    /// Per language root and server name: executable then arguments, never a shell command.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub language_commands: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    #[serde(default = "yes")]
+    pub code_lens: bool,
+    #[serde(default = "yes")]
+    pub inlay_hints: bool,
+    #[serde(default)]
+    pub minimap: bool,
     /// Completion pops up while typing (else only with ⌃Space).
     #[serde(default = "yes")]
     pub auto_complete: bool,
@@ -1042,6 +1053,7 @@ impl Default for Settings {
             cursor_blink: true,
             option_as_meta: true,
             copy_on_select: false,
+            single_click_paths: false,
             program_copy: true,
             long_command_secs: 10,
             notifications: Notifications::default(),
@@ -1071,6 +1083,10 @@ impl Default for Settings {
             ui_rev: UI_REV,
             lsp: true,
             lsp_on_demand: true,
+            language_commands: BTreeMap::new(),
+            code_lens: true,
+            inlay_hints: true,
+            minimap: false,
             auto_complete: true,
             format_on_save: false,
             cursor_shape: CursorShape::Block,

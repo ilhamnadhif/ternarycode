@@ -338,6 +338,22 @@ pub fn overlay(
             geom.ask_agent = true;
             ui.close();
         }
+        ui.menu_button(t("Ask Agent About Symbol"), |ui| {
+            for label in [
+                "Explain this function", "Find bugs in this function", "Analyze impact on callers and tests",
+                "Generate unit tests", "Refactor this function", "Optimize this function", "Generate documentation",
+                "Delegate this task to a sub-session after checking providers and models:",
+            ] {
+                if kit::menu_item(ui, None, t(label), None, false).clicked() {
+                    cmds.push(IdeCmd::AskSymbol(label));
+                    ui.close();
+                }
+            }
+        });
+        if kit::menu_item(ui, Some(icons::CODE), t("Split Editor"), None, false).clicked() {
+            cmds.push(IdeCmd::SplitEditor);
+            ui.close();
+        }
         kit::menu_sep(ui);
         if kit::menu_item(ui, Some(icons::COPY), t("Copy"), kit::keys(&crate::actions::Action::Copy), false).clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestCopy);
@@ -352,7 +368,15 @@ pub fn overlay(
             kit::select_text(&ctx, resp.id, 0, len);
             ui.close();
         }
+        if kit::menu_item(ui, Some(icons::SELECTION), t("Edit All Occurrences"), Some("Alt+Shift+L"), false).clicked() {
+            cmds.push(IdeCmd::EditOccurrences);
+            ui.close();
+        }
         if !lsp_on {
+            if kit::menu_item(ui, Some(icons::LIST), t("Find Text Matches"), Some("Shift+F12"), false).clicked() {
+                cmds.push(IdeCmd::References);
+                ui.close();
+            }
             return;
         }
         kit::menu_sep(ui);
@@ -367,6 +391,9 @@ pub fn overlay(
         item(ui, icons::ARROW_SQUARE_OUT, t("Go to Type Definition"), IdeCmd::Goto(Goto::TypeDefinition));
         item(ui, icons::ARROW_SQUARE_OUT, t("Go to Implementation"), IdeCmd::Goto(Goto::Implementation));
         item(ui, icons::LIST, t("Find References"), IdeCmd::References);
+        item(ui, icons::CODE, t("Peek Definition"), IdeCmd::Peek);
+        item(ui, icons::ARROW_LEFT, t("Incoming Calls"), IdeCmd::Calls(true));
+        item(ui, icons::ARROW_RIGHT, t("Outgoing Calls"), IdeCmd::Calls(false));
         kit::menu_sep(ui);
         item(ui, icons::PENCIL_SIMPLE, t("Rename Symbol"), IdeCmd::Rename);
         item(ui, icons::LIGHTNING, t("Code Actions…"), IdeCmd::CodeActions);
@@ -398,6 +425,15 @@ impl App {
         let take = |k: Key, m: Modifiers| ctx.input_mut(|i| i.consume_key(m, k));
         let none = Modifiers::NONE;
         let caret = file.caret_index.unwrap_or(0);
+        if take(Key::L, Modifiers::ALT | Modifiers::SHIFT) {
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(_))));
+            cmds.push(IdeCmd::EditOccurrences);
+            return;
+        }
+        if !self.settings.lsp && take(Key::F12, Modifiers::SHIFT) {
+            cmds.push(IdeCmd::References);
+            return;
+        }
 
         if let Some(pop) = ide.completion.as_mut().filter(|c| c.path == file.path && !c.shown.is_empty()) {
             let n = pop.shown.len();
@@ -472,7 +508,8 @@ impl App {
         let cmd = Modifiers::COMMAND;
         // A key's most specific shortcut first: `consume_key` ignores an extra Shift or Alt,
         // so plain F12 would also take ⇧F12.
-        let shortcuts: [(Key, Modifiers, IdeCmd); 12] = [
+        let shortcuts: [(Key, Modifiers, IdeCmd); 13] = [
+            (Key::F12, Modifiers::ALT, IdeCmd::Peek),
             (Key::F12, Modifiers::SHIFT, IdeCmd::References),
             (Key::F12, cmd, IdeCmd::Goto(Goto::Implementation)),
             (Key::F12, none, IdeCmd::Goto(Goto::Definition)),

@@ -80,6 +80,7 @@ pub fn key_labels(action: &crate::actions::Action) -> Option<(&'static str, &'st
             IdeCmd::Goto(Goto::Definition) => ("F12", "F12"),
             IdeCmd::Goto(Goto::Implementation) => ("⌘F12", "Ctrl+F12"),
             IdeCmd::References => ("⇧F12", "Shift+F12"),
+            IdeCmd::Peek => ("Option+F12", "Alt+F12"),
             IdeCmd::Rename => ("F2", "F2"),
             IdeCmd::CodeActions => ("⌘.", "Ctrl+."),
             IdeCmd::Format => ("⇧⌥F", "Shift+Alt+F"),

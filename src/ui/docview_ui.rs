@@ -36,6 +36,7 @@ impl App {
     /// workbook of several sheets: its sheets' tabs), the find bar over the document's corner.
     pub fn doc_panel(&mut self, ui: &mut Ui, project: ProjectId, body: Rect) {
         let ctx = ui.ctx().clone();
+        let body = self.image_tools(ui, project, body);
         let p = style::pal(ui);
         let root = self.project(project).map(|x| x.path.clone()).unwrap_or_default();
         let allow_keys = !self.overlay_open() && !self.updater.dialog_open;
@@ -114,7 +115,7 @@ impl App {
                 }
                 State::Ready(Content::Text(_) | Content::Slides(_)) => rich_body(ui, view, content, &p),
                 State::Ready(Content::Sheet(_)) => sheet_focused = sheet_body(ui, view, content, &p),
-                State::Ready(Content::Image) => image_body(ui, view, content, &p),
+                State::Ready(Content::Image) => image_body(ui, view, content, &p, &mut self.gallery),
             }
         });
         // The find bar floats at the document's top right (under a sheet's cell bar).
@@ -1711,7 +1712,7 @@ fn scroll_target(cell: Option<(usize, usize)>, at: egui::Vec2, xs: &[f32], row_h
 
 // ----- images --------------------------------------------------------------------------------
 
-fn image_body(ui: &mut Ui, view: &mut DocView, rect: Rect, p: &style::Palette) {
+fn image_body(ui: &mut Ui, view: &mut DocView, rect: Rect, p: &style::Palette, gallery: &mut super::media::Gallery) {
     let Some((iw, ih)) = view.image_size else { return };
     let Some(Pic::Ready(tex)) = view.pictures.get(&0) else { return };
     let ppp = ui.ctx().pixels_per_point();
@@ -1721,6 +1722,10 @@ fn image_body(ui: &mut Ui, view: &mut DocView, rect: Rect, p: &style::Palette) {
     let fit = ((rect.width() - margin * 2.0).max(0.0) / natural.x.max(1.0))
         .min((rect.height() - margin * 2.0).max(0.0) / natural.y.max(1.0))
         .min(1.0);
+    if gallery.actual_size && fit > 0.0 {
+        view.zoom = 1.0 / fit;
+        gallery.actual_size = false;
+    }
     let size = natural * fit * view.zoom;
     let size = vec2(size.x.max(1.0), size.y.max(1.0));
     let tex = tex.id();
@@ -1740,6 +1745,7 @@ fn image_body(ui: &mut Ui, view: &mut DocView, rect: Rect, p: &style::Palette) {
             let uv_max = pos2(img.width() / (cell * 2.0), img.height() / (cell * 2.0));
             painter.image(checker.id(), img, Rect::from_min_max(pos2(0.0, 0.0), uv_max), Color32::WHITE);
             painter.image(tex, img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            gallery.overlay(ui, img);
             ui.painter().rect_stroke(img, CornerRadius::ZERO, Stroke::new(1.0, p.border), egui::StrokeKind::Outside);
         });
 }

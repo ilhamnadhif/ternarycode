@@ -7,7 +7,7 @@
 //! file was closed. Its messages reach the UI thread as `AppMsg::Lsp`. Servers are installed by
 //! the user: a missing one shows its install command in the editor's status line.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -57,6 +57,7 @@ pub struct Server {
     docs: HashMap<PathBuf, Doc>,
     /// What it is busy with (`$/progress`), e.g. "Indexing".
     pub progress: Option<String>,
+    pub messages: VecDeque<String>,
     tokens: HashMap<String, String>,
     idle_since: Option<Instant>,
     init: Option<i64>,
@@ -89,7 +90,10 @@ pub enum Goto {
 #[derive(Clone, Debug)]
 enum Pending {
     Goto(Goto),
-    References,
+    Navigate(crate::ui::navigation::Request),
+    PrepareCalls(crate::ui::navigation::Request, bool),
+    Lens { path: PathBuf, rev: u64, at: usize },
+    Hints { path: PathBuf, rev: u64, start: usize },
     Hover { path: PathBuf, at: usize },
     /// `seq`: which completion request (only the latest one's answer is shown); `rev`: the
     /// file's revision it was asked at.
@@ -116,6 +120,13 @@ pub enum IdeCmd {
     References,
     /// Hover link: find references of what is at this char.
     ReferencesAt(usize),
+    Peek,
+    Calls(bool),
+    Lens(usize),
+    Hints(usize),
+    AskSymbol(&'static str),
+    SplitEditor,
+    EditOccurrences,
     Rename,
     /// Rename to this name (the rename field was confirmed).
     RenameTo(String),
@@ -144,6 +155,7 @@ pub enum IdeCmd {
 #[derive(Clone, Debug)]
 pub struct OutlineItem {
     pub name: String,
+    pub position: lt::Position,
     pub kind: lt::SymbolKind,
     pub start: u32,
     pub end: u32,
@@ -250,9 +262,27 @@ pub struct Lsp {
     /// when they were last asked for (asked again for a newer text a moment later).
     pub outline: HashMap<PathBuf, (u64, Vec<OutlineItem>)>,
     pub outline_asked: HashMap<PathBuf, (u64, Instant)>,
+    pub(crate) navigation: crate::ui::navigation::Navigation,
+    pub(crate) configuring: Option<(ServerKey, String, String)>,
+    pub(crate) install: Option<&'static str>,
 }
 
 impl Lsp {
+    pub(crate) fn lens_slots(&self) -> usize {
+        4usize.saturating_sub(self.pending.values().filter(|p| matches!(p, Pending::Lens { .. })).count())
+    }
+
+    pub(crate) fn refresh_annotations(&mut self, root: &Path) {
+        // An indexing pass or another file can change the answer without
+        // changing the revision of the declaration itself.
+        self.pending.retain(|_, p| !matches!(p, Pending::Lens { path, .. } | Pending::Hints { path, .. } if path.starts_with(root)));
+        self.navigation.lenses.retain(|(p, _, _), _| !p.starts_with(root));
+        if self.navigation.hints_for.as_ref().is_some_and(|(p, _, _)| p.starts_with(root)) {
+            self.navigation.hints_for = None;
+            self.navigation.hints.clear();
+        }
+    }
+
     /// The server a file is open with.
     fn key_of(&self, path: &Path) -> Option<ServerKey> {
         self.servers
@@ -327,6 +357,8 @@ fn init_params(root: &Path) -> Value {
                 "typeDefinition": {"linkSupport": true},
                 "implementation": {"linkSupport": true},
                 "references": {},
+                "callHierarchy": {"dynamicRegistration": false},
+                "inlayHint": {"dynamicRegistration": false},
                 "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
                 "codeAction": {
                     "codeActionLiteralSupport": {"codeActionKind": {"valueSet": [
@@ -452,7 +484,15 @@ impl App {
             .clone()
             .or_else(|| std::env::var_os("PATH"))
             .unwrap_or_default();
-        let (program, args) = program_for(spec);
+        let (mut program, mut args) = program_for(spec);
+        if let Some(cmd) = self.settings.language_commands.get(key.root.to_string_lossy().as_ref())
+            .and_then(|items| items.get(key.name))
+            && let Some((exe, argv)) = cmd.split_first()
+            && Path::new(exe).is_absolute()
+        {
+            program = exe.clone();
+            args = argv.iter().map(String::as_str).collect();
+        }
         let mut server = Server {
             spec,
             state: ServerState::Starting,
@@ -461,6 +501,7 @@ impl App {
             enc: Encoding::Utf16,
             docs: HashMap::new(),
             progress: None,
+            messages: VecDeque::new(),
             tokens: HashMap::new(),
             idle_since: None,
             init: None,
@@ -527,6 +568,7 @@ impl App {
     /// A server stops (idle, restarted, exited): what it was asked gets no answer, so a file
     /// waiting to be formatted on save is saved as it is; its diagnostics would never update.
     fn lsp_gone(&mut self, key: &ServerKey) {
+        self.lsp.navigation.invalidate();
         let mut unsaved = Vec::new();
         self.lsp.pending.retain(|(k, _), p| {
             if k != key {
@@ -562,7 +604,9 @@ impl App {
             .is_none_or(|s| s.state != ServerState::Starting);
         if started && let Some((path, cmd)) = self.lsp.deferred.take() {
             let ready = self.lsp.server_for(&path).is_some_and(|s| s.state == ServerState::Ready);
-            if ready && self.ide_target().is_some_and(|(p, _)| p == path) {
+            if self.ide_target().is_some_and(|(p, _)| p == path)
+                && (ready || matches!(cmd, IdeCmd::ReferencesAt(_) | IdeCmd::References))
+            {
                 self.ide_cmd(ctx, cmd);
             }
         }
@@ -686,6 +730,11 @@ impl App {
             }
             for path in closed {
                 s.docs.remove(&path);
+                self.lsp.outline.remove(&path);
+                self.lsp.outline_asked.remove(&path);
+                self.lsp.navigation.lenses.retain(|(p, _, _), _| *p != path);
+                self.lsp.pending.retain(|_, p| !matches!(p, Pending::Lens { path: p, .. } | Pending::Hints { path: p, .. }
+                    | Pending::Outline { path: p, .. } if *p == path));
                 if let Some(client) = client {
                     client.notify("textDocument/didClose", json!({"textDocument": {"uri": tc_lsp::pos::uri(&path).as_str()}}));
                 }
@@ -734,6 +783,7 @@ impl App {
             }
             if !changes.is_empty() {
                 c.notify("workspace/didChangeWatchedFiles", json!({"changes": changes}));
+                self.lsp.navigation.indexed(&key.root);
             }
         }
     }
@@ -753,7 +803,10 @@ impl App {
                     match result {
                         Ok(v) => self.lsp_answer(&key, p, v),
                         // Cancelled or not supported: nothing to show for background/typing help.
-                        Err(_) if matches!(p, Pending::Hover { .. } | Pending::Completion { .. } | Pending::Signature { .. } | Pending::Outline { .. }) => {}
+                        Err(_) if matches!(p, Pending::Hover { .. } | Pending::Completion { .. } | Pending::Signature { .. } | Pending::Outline { .. } | Pending::Lens { .. } | Pending::Hints { .. }) => {}
+                        Err(_) if matches!(&p, Pending::Navigate(r) if r.kind == crate::ui::navigation::Kind::References) => {
+                            if let Pending::Navigate(req) = p { self.text_matches(req); }
+                        }
                         Err(e) => {
                             self.toast(tf("{}: {}", &[key.name, &e.message]));
                             // Format on save that failed still saves (unformatted).
@@ -854,14 +907,22 @@ impl App {
                     lt::WorkDoneProgress::End(_) => {
                         s.tokens.remove(&token);
                         s.progress = s.tokens.values().next().cloned();
+                        if s.progress.is_none() {
+                            self.lsp.navigation.indexed(&key.root);
+                        }
                     }
                 }
             }
-            "window/showMessage" => {
+            "window/showMessage" | "window/logMessage" => {
                 if let Ok(m) = serde_json::from_value::<lt::ShowMessageParams>(params)
-                    && m.typ == lt::MessageType::ERROR
+                    && let Some(s) = self.lsp.servers.get_mut(key)
                 {
-                    self.toast(format!("{}: {}", key.name, m.message));
+                    let msg = m.message.chars().take(600).collect::<String>();
+                    s.messages.push_front(format!("{:?}: {msg}", m.typ));
+                    s.messages.truncate(40);
+                    if method == "window/showMessage" && m.typ == lt::MessageType::ERROR {
+                        self.toast(format!("{}: {msg}", key.name));
+                    }
                 }
             }
             _ => {}
@@ -910,8 +971,11 @@ impl App {
     fn text_pos(&self, path: &Path, at: usize) -> Option<(ServerKey, Value)> {
         let key = self.lsp.key_of(path)?;
         let enc = self.lsp.servers.get(&key)?.enc;
-        let (text, _) = open_text(&self.editors, path)?;
-        let pos = LineIndex::new(text).position(text, at, enc);
+        let f = self.editors.get(&self.active?)?.file().filter(|f| f.path == path)?;
+        let pos = match f.index.as_ref().filter(|(rev, _)| *rev == f.rev) {
+            Some((_, ix)) => ix.position(&f.text, at, enc),
+            None => LineIndex::new(&f.text).position(&f.text, at, enc),
+        };
         Some((key, json!({"textDocument": {"uri": tc_lsp::pos::uri(path).as_str()}, "position": pos})))
     }
 
@@ -941,7 +1005,18 @@ impl App {
     }
 
     pub fn ide_cmd(&mut self, ctx: &egui::Context, cmd: IdeCmd) {
+        use crate::ui::navigation::Kind;
         match cmd {
+            IdeCmd::AskSymbol(question) => return self.ask_symbol(question),
+            IdeCmd::SplitEditor => return self.split_editor(),
+            IdeCmd::EditOccurrences => {
+                if let Some(e) = self.editor_mut() {
+                    e.cursors = e.file().and_then(crate::editor::MultiEdit::occurrences);
+                    if e.cursors.is_some() { e.refocus = true; }
+                    else { self.toast(t("Select text with 2 to 512 matches in an editable file.").into()); }
+                }
+                return;
+            }
             IdeCmd::Back => return self.ide_history(true),
             IdeCmd::Forward => return self.ide_history(false),
             IdeCmd::UndoRefactor => return self.undo_refactor(),
@@ -985,6 +1060,7 @@ impl App {
         // (hovering and typing help never do: they follow an edit anyway).
         let serve = self.settings.lsp_on_demand && self.lsp.key_of(&path).is_none();
         if cmd == IdeCmd::Edited {
+            self.lsp.navigation.invalidate();
             // What was asked before the edit points at text that moved.
             self.lsp.deferred = None;
             if serve {
@@ -993,16 +1069,30 @@ impl App {
             return;
         }
         // Asked for while typing or hovering: quiet when no server can answer.
-        let quiet = matches!(cmd, IdeCmd::HoverAt(_) | IdeCmd::Complete(false) | IdeCmd::Signature | IdeCmd::Outline);
+        let quiet = matches!(cmd, IdeCmd::HoverAt(_) | IdeCmd::Complete(false) | IdeCmd::Signature | IdeCmd::Outline | IdeCmd::Lens(_) | IdeCmd::Hints(_));
         if serve && !quiet {
             self.lsp_open(ctx, &path);
         }
         let again = (!quiet).then(|| cmd.clone());
         let at = match cmd {
-            IdeCmd::DefinitionAt(a) | IdeCmd::ReferencesAt(a) | IdeCmd::HoverAt(a) => a,
+            IdeCmd::DefinitionAt(a) | IdeCmd::ReferencesAt(a) | IdeCmd::HoverAt(a) | IdeCmd::Lens(a) => a,
             _ => caret,
         };
+        let rev = open_text(&self.editors, &path).map_or(0, |(_, rev)| rev);
+        let request = match cmd {
+            IdeCmd::References | IdeCmd::ReferencesAt(_) => Some(Kind::References),
+            IdeCmd::Peek => Some(Kind::Peek),
+            IdeCmd::Calls(true) => Some(Kind::Incoming),
+            IdeCmd::Calls(false) => Some(Kind::Outgoing),
+            _ => None,
+        }.map(|kind| {
+            let name = word_at(&self.editors, &path, at).unwrap_or_default();
+            self.lsp.navigation.begin(self.active.unwrap_or_default(), path.clone(), rev, at, name, kind)
+        });
         let Some((key, pos)) = self.text_pos(&path, at) else {
+            if let Some(req) = request.filter(|req| req.kind == Kind::References) {
+                return self.text_matches(req);
+            }
             if !quiet {
                 self.no_server(&path);
             }
@@ -1020,10 +1110,30 @@ impl App {
                 };
                 self.lsp_request(&key, method, pos, Pending::Goto(kind))
             }
-            IdeCmd::References | IdeCmd::ReferencesAt(_) => {
+            IdeCmd::Peek => self.lsp_request(&key, "textDocument/definition", pos, Pending::Navigate(request.unwrap())),
+            IdeCmd::Calls(incoming) => {
+                let server = &self.lsp.servers[&key];
+                if server.state == ServerState::Ready && server.caps.call_hierarchy_provider.is_none() {
+                    return self.toast(t("Call hierarchy is unavailable. Use Find References instead.").into());
+                }
+                self.lsp_request(&key, "textDocument/prepareCallHierarchy", pos, Pending::PrepareCalls(request.unwrap(), incoming))
+            }
+            IdeCmd::Hints(start) => {
+                let Some(file) = self.active.and_then(|id| self.editors.get(&id)).and_then(|e| e.file()) else { return };
+                let Some((_, ix)) = file.index.as_ref().filter(|(r, _)| *r == rev) else { return };
+                let end = ix.position(&file.text, ix.line_start(start + 100), self.lsp.servers[&key].enc);
+                let params = json!({"textDocument":doc["textDocument"],"range":{"start":{"line":start,"character":0},"end":end}});
+                self.lsp_request(&key, "textDocument/inlayHint", params, Pending::Hints { path: path.clone(), rev, start })
+            }
+            IdeCmd::References | IdeCmd::ReferencesAt(_) | IdeCmd::Lens(_) => {
+                let lens = matches!(cmd, IdeCmd::Lens(_));
+                if !lens && matches!(self.lsp.servers[&key].state, ServerState::Missing | ServerState::Failed(_)) {
+                    return self.text_matches(request.unwrap());
+                }
                 let mut p = pos;
-                p["context"] = json!({"includeDeclaration": true});
-                self.lsp_request(&key, "textDocument/references", p, Pending::References)
+                p["context"] = json!({"includeDeclaration": false});
+                let pending = if lens { Pending::Lens { path: path.clone(), rev, at } } else { Pending::Navigate(request.unwrap()) };
+                self.lsp_request(&key, "textDocument/references", p, pending)
             }
             IdeCmd::HoverAt(at) => self.lsp_request(&key, "textDocument/hover", pos, Pending::Hover { path: path.clone(), at }),
             IdeCmd::Complete(_) => {
@@ -1105,7 +1215,7 @@ impl App {
             if self.lsp.server_for(&path).is_some_and(|s| s.state == ServerState::Starting)
                 && let Some(cmd) = again
             {
-                self.lsp.deferred = Some((path.clone(), cmd));
+                self.lsp.deferred = Some((path.clone(), if cmd == IdeCmd::References { IdeCmd::ReferencesAt(at) } else { cmd }));
             }
             self.no_server(&path);
         }
@@ -1176,18 +1286,37 @@ impl App {
                     }
                 }
             }
-            Pending::References => {
-                let locs: Vec<(PathBuf, lt::Range)> = serde_json::from_value::<Vec<lt::Location>>(v)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|l| Some((tc_lsp::pos::path(&l.uri)?, l.range)))
-                    .collect();
-                if locs.is_empty() {
-                    self.toast(t("No references found.").into());
-                } else {
-                    let items = self.loc_items(&locs, enc);
-                    self.show_locations(&tf("{} references", &[&items.len().to_string()]), items);
+            Pending::Lens { path, rev, at } => {
+                if open_text(&self.editors, &path).is_some_and(|(_, r)| r == rev)
+                    && let Some(items) = v.as_array()
+                    && let Some(entry) = self.lsp.navigation.lenses.get_mut(&(path, rev, at))
+                    && entry.is_none()
+                {
+                    *entry = Some(items.len());
                 }
+            }
+            Pending::Hints { path, rev, start } => {
+                self.lsp.navigation.hints_answer(path, rev, start, v);
+            }
+            Pending::PrepareCalls(req, incoming) => {
+                if !self.navigation_current(&req) { return; }
+                let Some(item) = v.get(0) else { return self.toast(t("No call hierarchy for this symbol.").into()) };
+                let method = if incoming { "callHierarchy/incomingCalls" } else { "callHierarchy/outgoingCalls" };
+                self.lsp_request(key, method, json!({"item": item}), Pending::Navigate(req));
+            }
+            Pending::Navigate(req) => {
+                if !self.navigation_current(&req) { return; }
+                let locs = match req.kind {
+                    crate::ui::navigation::Kind::Peek => goto_locations(v),
+                    crate::ui::navigation::Kind::References => serde_json::from_value::<Vec<lt::Location>>(v)
+                        .unwrap_or_default().into_iter().filter_map(|l| Some((tc_lsp::pos::path(&l.uri)?, l.range))).collect(),
+                    _ => v.as_array().into_iter().flatten().filter_map(|call| {
+                        let item = call.get("from").or_else(|| call.get("to"))?;
+                        let uri: lt::Uri = serde_json::from_value(item["uri"].clone()).ok()?;
+                        Some((tc_lsp::pos::path(&uri)?, serde_json::from_value(item["selectionRange"].clone()).ok()?))
+                    }).collect(),
+                };
+                self.semantic_locations(req, locs, enc);
             }
             Pending::Hover { path, at } => {
                 let Ok(Some(h)) = serde_json::from_value::<Option<lt::Hover>>(v) else { return };
@@ -1386,7 +1515,7 @@ impl App {
                     Ok(Some(lt::DocumentSymbolResponse::Nested(syms))) => {
                         fn walk(syms: &[lt::DocumentSymbol], out: &mut Vec<OutlineItem>) {
                             for s in syms {
-                                out.push(OutlineItem { name: s.name.clone(), kind: s.kind, start: s.range.start.line, end: s.range.end.line });
+                                out.push(OutlineItem { name: s.name.clone(), position: s.selection_range.start, kind: s.kind, start: s.range.start.line, end: s.range.end.line });
                                 if let Some(c) = &s.children {
                                     walk(c, out);
                                 }
@@ -1395,7 +1524,7 @@ impl App {
                         walk(&syms, &mut items);
                     }
                     Ok(Some(lt::DocumentSymbolResponse::Flat(syms))) => {
-                        items = syms.into_iter().map(|s| OutlineItem { name: s.name, kind: s.kind, start: s.location.range.start.line, end: s.location.range.end.line }).collect();
+                        items = syms.into_iter().map(|s| OutlineItem { name: s.name, position: s.location.range.start, kind: s.kind, start: s.location.range.start.line, end: s.location.range.end.line }).collect();
                     }
                     _ => {}
                 }

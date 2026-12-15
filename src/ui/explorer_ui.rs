@@ -131,7 +131,7 @@ impl App {
             if let Some((idx, &n)) = counts.iter().enumerate().max_by_key(|(_, c)| **c).filter(|(_, c)| **c > 0) {
                 let k = tc_core::agent::AgentKind::ALL[idx];
                 let name = k.label().split(' ').next().unwrap_or(k.label());
-                let tg = painter.layout_no_wrap(crate::i18n::tf("{} by {}", &[&n.to_string(), name]), mono, p.text_faint);
+                let tg = painter.layout_no_wrap(crate::i18n::tf("{} reported by {}", &[&n.to_string(), name]), mono, p.text_faint);
                 let logo = super::agent_logo::has(k);
                 if x + 6.0 + if logo { 16.0 + 6.0 } else { 0.0 } + tg.size().x < room {
                     x += 6.0;

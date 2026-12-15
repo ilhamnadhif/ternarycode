@@ -95,7 +95,47 @@ impl App {
     /// Renders the active open file directly inside the Center Stage (without a duplicate tab
     /// strip, since open files already live in the unified Center Stage tab bar).
     pub fn editor_stage_body(&mut self, ui: &mut Ui, project: ProjectId, root: PathBuf) {
-        let body = ui.max_rect();
+        let mut body = ui.max_rect();
+        if body.width() >= 500.0 && let Some(e) = self.editors.get_mut(&project)
+            && let Some(path) = e.side.clone()
+        {
+            if let Some(side) = e.files.iter_mut().find(|f| f.path == path && f.doc.is_none()) {
+                let mid = body.center().x;
+                let area = Rect::from_min_max(pos2(mid + 1.0, body.top()), body.max);
+                body.max.x = mid - 1.0;
+                let p = style::pal(ui);
+                ui.painter().vline(mid, body.y_range(), Stroke::new(1.0, p.border));
+                let mut close = false;
+                let mut jump = None;
+                ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+                    ui.set_clip_rect(area.intersect(ui.clip_rect()));
+                    ui.horizontal(|ui| {
+                        close = kit::icon_button_ex(ui, icons::X, t("Close split"), false, 24.0).clicked();
+                        ui.strong(side.name());
+                        ui.weak(t("Select a line to edit"));
+                    });
+                    if side.index.as_ref().is_none_or(|(rev, _)| *rev != side.rev) {
+                        side.index = Some((side.rev, tc_lsp::pos::LineIndex::new(&side.text)));
+                    }
+                    let ix = &side.index.as_ref().unwrap().1;
+                    egui::ScrollArea::both().id_salt(("side", &path)).show_rows(ui, 17.0, ix.lines(), |ui, range| {
+                        for i in range {
+                            let text = ix.line_text(&side.text, i).chars().take(600).collect::<String>();
+                            let r = ui.add(egui::Label::new(RichText::new(format!("{:4}  {text}", i + 1)).monospace())
+                                .extend().sense(Sense::click()));
+                            #[cfg(debug_assertions)]
+                            crate::devtest::record(format!("side-line:{i}"), r.rect);
+                            if r.clicked() { jump = Some(i); }
+                        }
+                    });
+                });
+                if close { e.side = None; }
+                if let Some(i) = jump {
+                    e.side = e.file().map(|f| f.path.clone());
+                    self.actions.push(Action::GotoLocation(path, i, 0));
+                }
+            } else { e.side = None; }
+        }
         self.editor_body_in(ui, project, &root, body);
     }
 
@@ -127,6 +167,7 @@ impl App {
                 ui.data_mut(|d| d.insert_temp(shown_id, shown));
             }
         }
+        if self.reader_body(ui, project, body) { return; }
         if self.editors.get(&project).and_then(|e| e.file()).is_some_and(|f| f.doc.is_some()) {
             self.doc_panel(ui, project, body);
             return;
@@ -438,13 +479,52 @@ impl App {
                 .min_by_key(|s| s.end - s.start)
                 .map(|s| (s.name.clone(), matches!(s.kind, K::FUNCTION | K::METHOD | K::CONSTRUCTOR)))
         });
-        let painter = ui.painter();
-        painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.border));
+        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.border));
         // Right-side badges first so breadcrumb + symbol clip cleanly before them.
         let mut right = rect.right() - 12.0;
+        if right - rect.left() > 126.0 {
+            let r = Rect::from_min_size(pos2(right - 28.0, rect.center().y - 12.0), vec2(28.0, 24.0));
+            ui.scope_builder(egui::UiBuilder::new().id(egui::Id::new(("editor-tools", project, &file.path))).max_rect(r), |ui| {
+                let menu = ui.menu_button(RichText::new(icons::LIST).font(style::icon_font(14.0)), |ui| {
+                    kit::menu_body(ui);
+                    for (label, mode) in super::reader::MODES {
+                        if !mode.available(&file.path) { continue; }
+                        let response = kit::menu_item(ui, None, t(label), None, false);
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record(format!("reader:{mode:?}"), response.rect);
+                        if response.clicked() {
+                            self.reader.start(file, mode);
+                            ui.close();
+                        }
+                    }
+                    if kit::menu_item(ui, None, t("Split Editor"), None, false).clicked() {
+                        self.actions.push(Action::Ide(crate::lsp::IdeCmd::SplitEditor));
+                        ui.close();
+                    }
+                    if kit::menu_item(ui, None, t("Find References"), kit::keys(&Action::Ide(crate::lsp::IdeCmd::References)), false).clicked() {
+                        self.actions.push(Action::Ide(crate::lsp::IdeCmd::References));
+                        ui.close();
+                    }
+                });
+                #[cfg(debug_assertions)]
+                crate::devtest::record("editor-tools", menu.response.rect);
+                menu.response.on_hover_text(t("Editor tools and previews"));
+            });
+            right -= 34.0;
+        }
+        if super::reader::Mode::Preview.available(&file.path) && right > rect.left() + 134.0 {
+            let r = Rect::from_min_size(pos2(right - 26.0, rect.center().y - 12.0), vec2(26.0, 24.0));
+            let preview = ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+                kit::icon_button_ex(ui, icons::EYE, t("Preview"), false, 24.0)
+            }).inner;
+            #[cfg(debug_assertions)]
+            crate::devtest::record("editor-preview", preview.rect);
+            if preview.clicked() { self.reader.start(file, super::reader::Mode::Preview); }
+            right -= 32.0;
+        }
+        let painter = ui.painter();
         if let Some((agent, at)) = file.changed_by.as_ref().filter(|(_, at)| at.elapsed().as_secs() < 600) {
-            // "Changed by Claude Code · 2m", on the accent's tint.
-            let text = crate::i18n::tf("Changed by {} · {}", &[agent, &super::status::short_age(*at)]);
+            let text = crate::i18n::tf("Reported by {} · {}", &[agent, &super::status::short_age(*at)]);
             let kind = tc_core::agent::AgentKind::ALL.iter().copied().find(|k| k.label() == agent).filter(|k| super::agent_logo::has(*k));
             let g = painter.layout_no_wrap(text, egui::FontId::proportional(style::SMALL), p.accent_text);
             let w = 8.0 + kind.map_or(0.0, |_| 16.0 + 6.0) + g.size().x + 8.0;
@@ -609,6 +689,15 @@ impl App {
             },
         );
         if let Some(submit) = send {
+            let target = self.current_pane().filter(|id| self.panes.get(id).is_some_and(|pane| {
+                let kind = pane.tracker.agent.or_else(|| self.team.link(*id).map(|l| l.provider)).or(pane.last_agent);
+                pane.project == draft.project && kind.is_some_and(|k| pane.agent_input_group(k).is_ok())
+            }));
+            let Some(target) = target else {
+                self.toast(t("Select an idle agent before inserting or sending code.").into());
+                self.editor_ask = Some(draft);
+                return;
+            };
             let prompt = crate::editor::format_editor_selection_prompt(
                 &draft.rel_path,
                 draft.start_line,
@@ -617,9 +706,12 @@ impl App {
                 &draft.snippet,
                 &draft.question,
             );
-            let title = format!("{}:{loc}", draft.rel_path);
             let ctx = ui.ctx().clone();
-            self.send_prompt_template(&ctx, &title, &prompt, submit);
+            let prompt = crate::profiles::redact_secrets(&prompt, &self.known_profile_secrets());
+            if !self.send_prompt_to_pane(&ctx, target, &prompt, submit) {
+                self.toast(t("The target terminal is not running.").into());
+                self.editor_ask = Some(draft);
+            }
         } else if !cancel {
             self.editor_ask = Some(draft);
         }
@@ -677,7 +769,7 @@ impl App {
         let features = (self.settings.lsp, self.settings.auto_complete);
         let overlay = self.overlay_open();
         let Some(editor) = self.editors.get_mut(&project) else { return };
-        let crate::editor::Editor { files, active, find, refocus, .. } = editor;
+        let crate::editor::Editor { files, active, find, refocus, cursors, .. } = editor;
         let Some(file) = files.get_mut(*active) else { return };
         let text_id = egui::Id::new(("editor-text", file.path.clone()));
         if std::mem::take(refocus) {
@@ -685,6 +777,7 @@ impl App {
         }
         // A jump to a place (a definition, a reference): the caret goes there.
         if let Some((a, b)) = file.select.take() {
+            *cursors = None;
             kit::select_text(&ctx, text_id, a, b);
             let ix = tc_lsp::pos::LineIndex::new(&file.text);
             let line = ix.line_of(a);
@@ -694,6 +787,44 @@ impl App {
             ctx.memory_mut(|m| m.request_focus(text_id));
         }
 
+        if let Some(multi) = cursors {
+            let cancel = multi.path != file.path || multi.rev != file.rev || file.read_only || overlay
+                || !ctx.memory(|m| m.has_focus(text_id)) || find.is_some()
+                || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                    || (i.pointer.any_pressed() && !i.modifiers.alt) || i.events.iter().any(|e| matches!(e,
+                        egui::Event::Key { pressed: true, key: egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight
+                        | egui::Key::ArrowUp | egui::Key::Home | egui::Key::End | egui::Key::Tab, .. }
+                        | egui::Event::Key { pressed: true, modifiers: egui::Modifiers { command: true, .. }, key: egui::Key::Z | egui::Key::A, .. }
+                        | egui::Event::Cut | egui::Event::Ime(_))));
+            if cancel {
+                *cursors = None;
+            } else {
+                let mut changed = false;
+                ctx.input_mut(|i| i.events.retain(|event| {
+                    let (value, back, del) = match event {
+                        egui::Event::Text(s) | egui::Event::Paste(s) => (s.as_str(), false, false),
+                        egui::Event::Key { pressed: true, key: egui::Key::Backspace, .. } => ("", true, false),
+                        egui::Event::Key { pressed: true, key: egui::Key::Delete, .. } => ("", false, true),
+                        egui::Event::Key { pressed: true, key: egui::Key::Enter, .. } => ("\n", false, false),
+                        _ => return true,
+                    };
+                    changed |= multi.replace(&mut file.text, value, back, del);
+                    false
+                }));
+                if changed {
+                    file.rev += 1;
+                    file.preview = false;
+                    file.lines = crate::editor::count_lines(&file.text);
+                    file.max_line_bytes = crate::editor::max_line_len(&file.text);
+                    file.refresh_dirty();
+                    file.compare_diff = None;
+                    multi.rev = file.rev;
+                    ide_cmds.push(crate::lsp::IdeCmd::Edited);
+                    let at = multi.ranges[0].0;
+                    kit::select_text(&ctx, text_id, at, at);
+                }
+            }
+        }
         // ----- find bar (⌘F with the keyboard in the editor) ---------------------------------
         let mut find_focused = false;
         if let Some(f) = find.as_mut() {
@@ -826,20 +957,17 @@ impl App {
             self.editor_seen = true;
         }
         let Some(editor) = self.editors.get_mut(&project) else { return };
-        let crate::editor::Editor { files, active, find, .. } = editor;
+        let crate::editor::Editor { files, active, find, cursors, .. } = editor;
         let Some(file) = files.get_mut(*active) else { return };
 
         if file.conflict {
             // A notice over the text: who changed it, and the ways on.
             let who = file.changed_by.as_ref().map(|(a, _)| a.clone());
             let title = match &who {
-                Some(agent) => tf("{} changed this file while you were editing it", &[agent]),
+                Some(agent) => tf("This file changed on disk. Reported by {}", &[agent]),
                 None => t("This file changed on disk while you were editing it").to_string(),
             };
-            let theirs = match &who {
-                Some(agent) => tf("Use {}’s version", &[agent]),
-                None => t("Reload from disk").to_string(),
-            };
+            let theirs = t("Reload from disk").to_string();
             let buttons = [
                 kit::NoticeButton { label: t("Keep mine"), kind: kit::Kind::Ghost, keys: None },
                 kit::NoticeButton { label: if file.compare { t("Hide differences") } else { t("Compare") }, kind: kit::Kind::Secondary, keys: None },
@@ -1002,6 +1130,15 @@ impl App {
             .map(|t| t.iter().filter_map(|s| s.chars().next()).collect())
             .unwrap_or_default();
         let diags = self.lsp.diagnostics.get(&path);
+        let ready = self.lsp.server_for(&path).filter(|s| s.state == crate::lsp::ServerState::Ready);
+        let hints = self.settings.inlay_hints && ready.is_some_and(|s| s.caps.inlay_hint_provider.is_some());
+        let enc = ready.map(|s| s.enc);
+        let outline = self.lsp.outline.get(&path).filter(|(r, _)| *r == file.rev);
+        let symbols = outline.filter(|_| self.settings.code_lens);
+        let minimap = self.settings.minimap && file.lines > 60 && ui.available_width() >= 420.0;
+        let mut scroll_to = None;
+        let lens_slots = self.lsp.lens_slots().min(2);
+        let nav = &mut self.lsp.navigation;
         let ide = &mut self.lsp.ide;
         let want_escape = find.is_some()
             || ide.completion.as_ref().is_some_and(|c| c.path == path && !c.shown.is_empty())
@@ -1065,6 +1202,23 @@ impl App {
                 }
                 file.refresh_dirty();
                 file.compare_diff = None;
+            }
+            if !read_only && !overlay && find.is_none() && resp.clicked() && ui.input(|i| i.modifiers.alt && !i.modifiers.command)
+                && let Some(prev) = file.caret_index
+                && let Some(next) = output.cursor_range.map(|r| r.primary.index.0)
+            {
+                let multi = cursors.get_or_insert_with(|| crate::editor::MultiEdit {
+                    path: file.path.clone(), rev: file.rev, ranges: vec![(prev, prev)],
+                });
+                if multi.ranges.iter().any(|(a, b)| a != b) { multi.ranges = vec![(prev, prev)]; }
+                match multi.ranges.binary_search(&(next, next)) {
+                    Ok(i) if multi.ranges.len() > 1 => { multi.ranges.remove(i); }
+                    Err(i) if multi.ranges.len() < 512 => multi.ranges.insert(i, (next, next)),
+                    _ => {}
+                }
+                let first = multi.ranges[0].0;
+                kit::select_text(&ctx, text_id, first, first);
+                if multi.ranges.len() < 2 { *cursors = None; }
             }
             // Caret position & active text selection (preserved when clicking crumb buttons).
             let caret_row = output.cursor_range.map(|c| {
@@ -1148,6 +1302,17 @@ impl App {
             // were removed.
             let mark_x = resp.rect.left() + gutter - 11.5;
             let last_row = galley.rows.partition_point(|r| origin.y + r.rect().top() <= clip.bottom());
+            if let Some(multi) = cursors.as_ref().filter(|m| m.rev == file.rev) {
+                for &(a, b) in &multi.ranges {
+                    let r = galley.pos_from_cursor(egui::text::CCursor::new(a)).translate(origin.to_vec2());
+                    if !r.intersects(clip) { continue; }
+                    let end = galley.pos_from_cursor(egui::text::CCursor::new(b)).translate(origin.to_vec2());
+                    ui.painter().rect_filled(Rect::from_min_max(r.min, end.max), 1, style::soft(p.accent, 0.30));
+                    ui.painter().vline(end.left(), r.y_range(), Stroke::new(1.5, p.accent_text));
+                }
+                ui.painter().text(clip.right_bottom() - vec2(14.0, 10.0), Align2::RIGHT_BOTTOM,
+                    tf("{} cursors / Esc", &[&multi.ranges.len().to_string()]), style::medium(style::SMALL), p.accent_text);
+            }
             for m in &file.marks {
                 let (l0, l1) = (m.line.saturating_sub(1) as usize, (m.line.saturating_sub(1) + m.count.max(1)) as usize);
                 // Out of view (a removal's notch at the edge of it still shows).
@@ -1174,7 +1339,98 @@ impl App {
             }
             // Diagnostics, ⌘-click, hover and what typing asks of the language server.
             geom = Some(super::ide_ui::overlay(ui, &output, file, diags, ide, &p, features, &triggers, &mut ide_cmds));
+            if let Some((_, ix)) = &file.index {
+                for (i, row) in galley.rows.iter().enumerate().take(last_row).skip(first) {
+                    let line = ix.line_text(&file.text, i);
+                    let indent = line.chars().take(80).take_while(|c| matches!(c, ' ' | '\t')).count();
+                    let indent = indent.min(row.char_count_excluding_newline().0);
+                    for col in (0..indent).step_by(4) {
+                        let x = origin.x + row.pos.x + row.x_offset(egui::epaint::text::CharIndex(col));
+                        let y = origin.y + row.pos.y;
+                        ui.painter().vline(x, y..=y + row.rect().height(), Stroke::new(1.0, p.border));
+                    }
+                }
+                if let Some((_, items)) = outline && let Some(s) = items.iter()
+                    .filter(|s| (s.start as usize) < first && s.end as usize > first + 1)
+                    .min_by_key(|s| s.end - s.start)
+                    && caret_row != Some(first) && caret_row != Some(first + 1)
+                {
+                    let r = Rect::from_min_size(clip.min, vec2(clip.width(), line_h));
+                    ui.painter().rect_filled(r, 0, p.chrome);
+                    ui.painter().text(pos2(r.left() + gutter, r.center().y), Align2::LEFT_CENTER,
+                        ix.line_text(&file.text, s.start as usize).trim(), font.clone(), p.text_muted);
+                    if ui.interact(r, text_id.with("sticky"), Sense::click()).clicked() { scroll_to = Some(s.start as usize); }
+                }
+                if minimap && !galley.rows.is_empty() {
+                    let area = Rect::from_min_size(pos2(clip.right() - 72.0, clip.top()), vec2(60.0, clip.height()));
+                    ui.painter().rect_filled(area, 0, style::soft(p.chrome, 0.95));
+                    let count = galley.rows.len();
+                    let dy = (area.height() / count as f32).min(2.0);
+                    let stride = (1.5 / dy.max(0.001)).ceil() as usize;
+                    for (n, row) in galley.rows.iter().enumerate().step_by(stride.max(1)).take(750) {
+                        let width = (row.rect().width() / char_w * 0.6).min(54.0);
+                        ui.painter().hline(area.left() + 3.0..=area.left() + 3.0 + width, area.top() + n as f32 * dy, Stroke::new(1.0, p.text_faint));
+                    }
+                    ui.painter().rect_filled(Rect::from_min_max(pos2(area.left(), area.top() + first as f32 * dy),
+                        pos2(area.right(), area.top() + last_row as f32 * dy)), 2, style::soft(p.accent, 0.2));
+                    let r = ui.interact(area, text_id.with("minimap"), Sense::click_and_drag());
+                    if (r.clicked() || r.dragged()) && let Some(pos) = r.interact_pointer_pos() {
+                        scroll_to = Some((((pos.y - area.top()) / dy.max(0.001)) as usize).min(count - 1));
+                    }
+                }
+            }
+            if let (Some(enc), Some((rev, ix))) = (enc, &file.index) {
+                let start = first / 50 * 50;
+                if hints && nav.hints_for.as_ref().is_none_or(|(p, r, n)| *p != path || r != rev || *n != start) {
+                    nav.hints_for = Some((path.clone(), *rev, start));
+                    nav.hints.clear();
+                    ide_cmds.push(crate::lsp::IdeCmd::Hints(start));
+                }
+                if hints {
+                    for (&line, label) in &nav.hints {
+                        if let Some(row) = galley.rows.get(line).filter(|_| (first..last_row).contains(&line)) {
+                            ui.painter().text(pos2(origin.x + row.rect().right() + 12.0, origin.y + row.rect().center().y),
+                                Align2::LEFT_CENTER, label, style::mono(style::SMALL), p.text_faint);
+                        }
+                    }
+                }
+                if let Some((_, symbols)) = symbols {
+                    if nav.lenses.len() >= 256 {
+                        nav.lenses.retain(|(p, r, at), _| *p == path && *r == *rev && (first..last_row).contains(&ix.line_of(*at)));
+                    }
+                    let mut asked = 0;
+                    for s in symbols.iter().filter(|s| matches!(s.kind, tc_lsp::types::SymbolKind::FUNCTION
+                        | tc_lsp::types::SymbolKind::METHOD | tc_lsp::types::SymbolKind::CONSTRUCTOR))
+                    {
+                        let line = s.position.line as usize;
+                        if !(first..last_row).contains(&line) { continue; }
+                        let at = ix.char_index(&file.text, s.position, enc);
+                        let key = (path.clone(), *rev, at);
+                        if !nav.lenses.contains_key(&key) && asked < lens_slots && nav.lenses.len() < 256 {
+                            nav.lenses.insert(key.clone(), None);
+                            ide_cmds.push(crate::lsp::IdeCmd::Lens(at));
+                            asked += 1;
+                        }
+                        let row = &galley.rows[line];
+                        let x = origin.x + row.rect().right() + 24.0;
+                        let y = origin.y + row.rect().center().y;
+                        if x + 76.0 > clip.right() || (hints && nav.hints.contains_key(&line)) { continue; }
+                        let label = nav.lenses.get(&key).copied().flatten().map_or_else(|| t("References").to_string(),
+                            |n| tf("{} references", &[&n.to_string()]));
+                        let rect = ui.painter().text(pos2(x, y), Align2::LEFT_CENTER, label, style::medium(style::SMALL), p.accent_text);
+                        let r = ui.interact(rect, text_id.with(("lens", at)), Sense::click());
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record(format!("lens:{line}"), rect);
+                        #[cfg(debug_assertions)]
+                        if let Some(Some(n)) = nav.lenses.get(&key) { crate::devtest::record(format!("lens-count:{line}:{n}"), rect); }
+                        if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            ide_cmds.push(crate::lsp::IdeCmd::ReferencesAt(at));
+                        }
+                    }
+                }
+            }
         });
+        if let Some(line) = scroll_to { file.goto_line = Some(line); }
         if editor_seen {
             self.editor_seen = true;
         }

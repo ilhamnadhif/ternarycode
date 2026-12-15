@@ -1,0 +1,140 @@
+"""macOS PTY, viewer, rust-analyzer and Dart SDK integration through native input.
+
+Run after cargo build. Leaves evidence under target/ and never binds a fake LSP.
+"""
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def reader(mode):
+    return ["wait-shown editor-tools", "mouse move editor-tools", "sleep 150", "mouse down editor-tools",
+            "sleep 80", "mouse up editor-tools", f"wait-shown reader:{mode}", f"click reader:{mode}"]
+
+
+def main():
+    if sys.platform != "darwin" or any(key in os.environ for key in ("TERNARYCODE_LSP_OVERRIDE", "TERNARYCODE_AGENT_HOME")):
+        raise SystemExit("Requires macOS with real language servers, without CLI or LSP overrides")
+    binary = ROOT / "target/debug/ternarycode"
+    if not binary.exists():
+        raise SystemExit("Run cargo build first")
+    folder = Path(tempfile.mkdtemp(prefix="live-editor.", dir=ROOT / "target"))
+    print("Evidence:", folder, flush=True)
+    p = folder / "workspace"
+    for name in ("src", "lib", "bin"):
+        (p / name).mkdir(parents=True)
+    for name in ("data", "keyring", "shots"):
+        (folder / name).mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=p, check=True)
+    (p / "Cargo.toml").write_text('[package]\nname="prices"\nversion="0.1.0"\nedition="2024"\n[workspace]\n')
+    (p / "src/lib.rs").write_text("pub fn add(a: u64, b: u64) -> u64 {\n    a + b\n}\n\npub mod totals;\n")
+    (p / "src/totals.rs").write_text("pub fn total(price: u64) -> u64 {\n    crate::add(price, 2)\n}\n\n"
+                                      "pub fn subtotal(price: u64) -> u64 {\n    crate::add(price, 1)\n}\n")
+    (p / "pubspec.yaml").write_text("name: prices\nenvironment:\n  sdk: ^3.9.0\n")
+    (p / "lib/prices.dart").write_text("int orderTotal(int price, int tax) => price + tax;\n")
+    (p / "lib/failure.dart").write_text("void rejectPrice() {\n  throw Exception('Invalid price');\n}\n")
+    (p / "bin/fail.dart").write_text("import 'package:prices/failure.dart';\nvoid main() => rejectPrice();\n")
+    (p / "lib/main.dart").write_text("import 'prices.dart';\n\nvoid main() {\n  print(orderTotal(70, 30));\n"
+                                      "  print(orderTotal(35, 15));\n}\n")
+    subprocess.run(["git", "add", "src", "lib"], cwd=p, check=True)
+    subprocess.run(["git", "-c", "user.name=Editor Test", "-c", "user.email=editor@example.invalid",
+                    "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Initial prices", "--no-gpg-sign"], cwd=p, check=True)
+    subprocess.run(["cargo", "check", "--offline"], cwd=p, check=True)
+    subprocess.run(["dart", "pub", "get", "--offline"], cwd=p, check=True)
+    assert subprocess.check_output(["dart", "run", "lib/main.dart"], cwd=p, text=True).splitlines() == ["100", "50"]
+    failure = subprocess.run(["dart", "run", "bin/fail.dart"], cwd=p, text=True, capture_output=True)
+    trace = re.search(r"package:prices/failure\.dart:(\d+):(\d+)", failure.stderr)
+    assert failure.returncode != 0 and trace, failure.stderr
+    shutil.copy(ROOT / "docs/screenshots/focus.png", p / "hero banner.png")
+    shutil.copy(ROOT / "docs/screenshots/changes.png", p / "changes.png")
+    (p / "report.md").write_text("# Price review\n\n- Tea: 100\n- Coffee: 50\n\n```\norderTotal(70, 30)\n```\n")
+    (p / "prices.json").write_text(json.dumps({"prices": [100, 50], "currency": "USD"}))
+    (p / "report.ipynb").write_text(json.dumps({"cells": [
+        {"cell_type": "markdown", "source": ["# Pricing"]},
+        {"cell_type": "code", "source": ["print(70 + 30)"], "outputs": [{"text": ["100"]}]}
+    ]}))
+    (p / "usage.txt").write_text("orderFee = 10\norderFee(1)\norderFees = 99\n")
+    (p / "price.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+                                 '<circle cx="50" cy="50" r="45" fill="#328779"/></svg>')
+    with sqlite3.connect(p / "prices.sqlite") as db:
+        db.executescript("CREATE TABLE prices(name, total); INSERT INTO prices VALUES ('Tea', 100), ('Coffee', 50);")
+    steps = [
+        "sleep 900", f"action add-project {p}", "sleep 1300",
+        r"keys clear; for i in 1 2 3 4 5 6 7 8; do echo '[Preview](hero banner.png)'; done\r",
+        "wait-screen Preview", "sleep 300", "mouse move pane:2@0.055,0.06", "sleep 1200", "shot hover",
+        "mouse cmd-move pane:2@0.055,0.06", "mouse cmd-down pane:2@0.055,0.06", "mouse cmd-up pane:2@0.055,0.06",
+        "wait-doc kind=image state=ready", "wait-active hero banner.png", "sleep 400", "shot opened",
+        "click panel-toggle:Outputs", "wait-shown output:0", "sleep 500", "shot outputs", "click panel-toggle:Outputs",
+        "click gallery-strip", "wait-shown gallery-item:0", "wait-shown gallery-item:1",
+        "wait-shown gallery-before", "click gallery-before", "click gallery-next", "wait-active changes.png",
+        "wait-doc kind=image state=ready", "click gallery-compare", "wait-shown gallery-divider", "sleep 400", "shot compare",
+        "focus-pane 0", "sleep 400", r"keys clear; dart run bin/fail.dart\r", "wait-screen Invalid price",
+        "wait-status idle", "click panel-toggle:Outputs", "wait-shown terminal-locations:2", "click terminal-locations:2",
+        f"wait-shown terminal-location:{trace[0]}", "sleep 350", "shot stack", f"click terminal-location:{trace[0]}",
+        "wait-active failure.dart", f"wait-caret {trace[1]}", f"wait-column {trace[2]}", "shot error-location",
+        "click panel-toggle:Outputs",
+        f"goto {p}/src/lib.rs 0 8", "sleep 300", "action ide refs", "wait-lsp ready", "wait-shown lens-count:0:2",
+        "click lens:0", "wait-locations 2", "wait-shown usage:2", "sleep 400", "shot rust-refs",
+        "click usage:2", "wait-active totals.rs", "wait-caret 2", "action ide split", "wait-shown side-line:1",
+        "sleep 300", "shot split", f"goto {p}/src/totals.rs 1 12", "sleep 300", "action ide peek",
+        "wait-shown peek-definition", "shot peek", "click peek-definition", "wait-active lib.rs", "wait-caret 1",
+        "action ide split", "sleep 300", "action ide incoming", "wait-locations 2", "wait-shown usage:5", "shot incoming",
+        *reader("Fold"), "wait-shown reader-fold:0",
+        "wait-shown reader-row:1", "click reader-fold:0", "wait-hidden reader-row:1", "expect-shown reader-row:0",
+        "shot fold", "click reader-close",
+        *reader("Outline"), "wait-shown reader-row:0", "shot outline", "click reader-close",
+        *reader("Blame"), "wait-shown blame-line:0", "shot blame", "click reader-close",
+        f"goto {p}/src/totals.rs 0 8", "sleep 300", "action ide outgoing", "wait-locations 1", "wait-shown usage:1", "shot outgoing",
+        f"goto {p}/lib/prices.dart 0 6", "sleep 300", "action ide refs", "wait-lsp ready", "wait-shown lens-count:0:2",
+        "click lens:0", "wait-locations 2", "wait-shown usage:5", "sleep 400", "shot dart-refs", "click usage:5",
+        "wait-active main.dart", "wait-caret 5", "sleep 300", "shot dart-goto",
+        f"goto {p}/usage.txt 0 4", "sleep 300", "action ide refs", "wait-locations 2", "wait-shown usage:1",
+        "sleep 400", "shot fallback", "click panel-toggle:Outputs", "click panel-toggle:Outputs",
+        f"goto {p}/usage.txt 0 4", "sleep 300", "key alt+shift+l", "sleep 200", "keys newFee",
+        r"wait-editor newFee = 10\nnewFee(1)\norderFees = 99", "shot multi", "key esc", "action save",
+        f"expect-file {p}/usage.txt newFee(1)", *reader("History"),
+        "wait-shown restore-snapshot", "click restore-snapshot", "wait-editor orderFee(1)", f"expect-file {p}/usage.txt newFee(1)",
+    ]
+    for file in ("report.md", "prices.json", "report.ipynb"):
+        steps.extend([f"open-file {p}/{file}", f"wait-active {file}", "wait-shown editor-preview", "click editor-preview",
+                      "wait-shown reader-row:2", "sleep 300", f"shot {file.split('.')[1]}", "click reader-close"])
+    steps.extend([f"open-file {p}/prices.sqlite", "wait-shown reader-row:0", "click reader-row:0",
+                  "wait-shown reader-row:4", "sleep 300", "shot sqlite", "click reader-close"])
+    steps += [f"open-file {p}/price.svg", "wait-editor <circle", "wait-shown editor-open-browser",
+              "click editor-open-browser", "wait-browser price.svg", "wait-page front awake",
+              "sleep 900", "web-shot svg", "sleep 500"]
+    media = shutil.which("ffmpeg")
+    if media:
+        for source, options, name in [
+            ("testsrc2=duration=2:size=320x180:rate=24", ["-c:v", "libx264", "-pix_fmt", "yuv420p"], "video.mp4"),
+            ("anullsrc=r=44100:cl=stereo", ["-t", "2"], "audio.wav"),
+        ]:
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", source, *options, p / name], check=True)
+            steps += [f"open-file {p}/{name}", f"wait-browser {name}", "wait-page front awake",
+                      "sleep 1000", "expect-playing", f"web-shot {name}", "sleep 900"]
+    steps.append("quit")
+    env = dict(os.environ, TERNARYCODE_DATA_DIR=str(folder / "data"), TERNARYCODE_DEV_WAIT="9",
+               TERNARYCODE_SHOT_DIR=str(folder / "shots"), TERNARYCODE_DEV_KEYRING_DIR=str(folder / "keyring"),
+               TERNARYCODE_DEV_SCRIPT=";; ".join(steps))
+    result = subprocess.run([binary], env=env, capture_output=True, timeout=225)
+    (folder / "test.log").write_bytes(result.stderr)
+    for line in result.stderr.decode(errors="replace").splitlines():
+        if re.search(r"DEVTEST (FAIL|DONE)|panicked", line):
+            print(line)
+    assert result.returncode == 0 and b"DEVTEST DONE" in result.stderr and b"DEVTEST FAIL" not in result.stderr
+    if media:
+        assert result.stderr.count(b"DEVTEST PASS: expect-playing") == 2
+
+
+if __name__ == "__main__":
+    main()

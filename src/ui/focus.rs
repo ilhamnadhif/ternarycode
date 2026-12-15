@@ -975,6 +975,7 @@ impl App {
             }
             let alive = pane.alive();
             let resize_paint = pane.resize_paint();
+            pane.view.single_click_paths = self.settings.single_click_paths;
             let resp = widget::show_deferred(ui, term_rect, &mut pane.view, &pane.shared, &style, is_focused, input_enabled, alive, resize_paint);
             let how = crate::pane::Shown::of(ui, pane_id, &pane.view, crate::pane::Shown::Visible);
             self.shown_now.insert(pane_id, how);
@@ -998,15 +999,11 @@ impl App {
             if resp.reconnect {
                 self.actions.push(Action::RestartShell(pane_id));
             }
-            if let Some(word) = resp.link
-                && let Some(open) = term_link(&word, &pane.cwd)
-            {
-                self.actions.push(open);
-            }
             if request && resp.focused {
                 self.focus_request = None;
             }
             let scrolled = widget::display_offset(&pane.shared);
+            self.terminal_target(pane_id, resp.hover_path, resp.link, resp.path_action);
             if scrolled > 0 {
                 self.scrolled_pill(ui, pane_id, term_rect, scrolled);
             }
@@ -2077,26 +2074,18 @@ impl App {
 /// the browser (nothing to do here); a `file://` hyperlink or a word that is a file, maybe with
 /// a line (`src/app.rs:120`), gives the action that opens it in the editor (a folder is shown in
 /// the file manager). Other schemes are ignored: a program must not start apps through them.
+#[cfg(test)]
 pub(super) fn term_link(target: &str, cwd: &std::path::Path) -> Option<Action> {
     // A web address: the project's browser pane (⌥ or the setting: the default browser).
     if crate::platform::openable_url(target) {
         return Some(Action::OpenWeb(target.to_string()));
     }
-    if let Some(path) = file_url_path(target) {
-        if path.is_dir() {
-            crate::platform::reveal_in_folder(&path);
-            return None;
-        }
-        return path.is_file().then_some(Action::OpenFile(path, None));
-    }
-    if target.contains("://") {
-        return None;
-    }
-    crate::editor::parse_location(target, cwd).map(|(path, line)| Action::OpenFile(path, line))
+    let loc = super::inspect::resolve(target, cwd, cwd)?;
+    Some(loc.action())
 }
 
 /// The path of a `file://host/path` address (`%20` and the like decoded).
-fn file_url_path(url: &str) -> Option<std::path::PathBuf> {
+pub(super) fn file_url_path(url: &str) -> Option<std::path::PathBuf> {
     let rest = url.strip_prefix("file://")?;
     // The host (often this machine's name) comes before the path.
     let path = &rest[rest.find('/')?..];
@@ -2576,9 +2565,10 @@ mod tests {
         std::fs::write(&file, "fn main() {}\n").unwrap();
         // `file://host/Users/…` here, `file:///C:/Users/…` on Windows.
         let path = file.to_string_lossy().replace('\\', "/").replace(' ', "%20");
-        let url = if path.starts_with('/') { format!("file://host{path}") } else { format!("file:///{path}") };
+        let url = if path.starts_with('/') { format!("file://localhost{path}") } else { format!("file:///{path}") };
         assert_eq!(file_url_path(&url).as_deref(), Some(file.as_path()));
-        assert!(matches!(term_link(&url, dir.path()), Some(Action::OpenFile(p, None)) if p == file));
+        // macOS temporary directories are under /var, an alias of /private/var.
+        assert!(matches!(term_link(&url, dir.path()), Some(Action::OpenFile(p, None)) if p == crate::paths::canonical(&file)));
         // Schemes that could start other apps, and files that are not there: nothing.
         for target in ["javascript:alert(1)", "smb://server/share", "ssh://host", "file:///nonexistent/x.rs", "missing.rs:3"] {
             assert!(term_link(target, dir.path()).is_none(), "{target}");

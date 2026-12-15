@@ -101,6 +101,14 @@ Use **Run agent → Model** or `agent_models` to find the provider's model IDs. 
 - **The right panel**: **Changes** (this run, the branch, the last commit), **Files** (tree and editor with language servers), **History** (commits, pull requests, fetch), **Browser**. `⇧⌘E` fills the window; `⌥⌘Z` (Zen) shows only the terminals.
 - **Command palette** (`⌘K`): projects, sessions (live and resumable), files, output of every pane, and every command.
 
+### From terminal to editor
+
+- Hover over a path for an image or code preview. `Cmd+click` opens it; `Cmd+Option+click` opens it beside the terminal. Use `Ctrl` and `Alt` on Windows and Linux. Right-click for more actions; hold Shift when a terminal application captures the mouse.
+- Try `src/app.rs:120:15`, `src/app.rs#L120-L145` or `[Preview](assets/hero banner.png)`. Quote paths with spaces inside prose. In the image viewer choose **Set before**, switch images, then **Compare**.
+- **Outputs** separates worker reports, terminal mentions and workspace changes. Workers can include `artifacts: [{"path":"result.png","title":"Draft"}]` in `agent_report`, relative to the project.
+- Use `Shift+F12` for usages, `F12` for a definition, `Option+F12` (`Alt+F12`) for a peek. Click a reference count or right-click for incoming and outgoing calls. **Text matches** are names, not semantic references. On-demand servers start when you invoke a language command.
+- The editor menu offers a split view, outline, folded reading view, Git Blame and in-memory save history. Restoring changes the buffer, not the file on disk. `Alt+Shift+L` edits all occurrences; `Esc` stops. Read-only SQLite previews require `sqlite3` and display up to 100 rows per table.
+
 ### Inbox and Overview
 
 ![The Inbox: everything that waits for you, with the agent's question, the last lines of its terminal, and Approve, Reject, Open pane](docs/screenshots/inbox.png)

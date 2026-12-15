@@ -157,9 +157,12 @@ fn team_tools() -> Value {
         },
         {
             "name":"agent_report",
-            "description":"Send a progress update, blocker or final result to your parent session. Child sessions only. Summarize deliverables and paths, never include secrets.",
+            "description":"Send a progress update, blocker or final result to your parent session. Child sessions only. List files you actually delivered in artifacts, with paths relative to the project. Never include secrets.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["state","message"],"properties":{
                 "state":{"type":"string","enum":["working","blocked","done","failed","rate_limited"]},"message":{"type":"string","maxLength":4000},
+                "artifacts":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["path"],"properties":{
+                    "path":{"type":"string","minLength":1,"maxLength":1024},"title":{"type":"string","maxLength":120},"type":{"type":"string","maxLength":48}
+                }}},
                 "retry_after_seconds":{"type":"integer","minimum":0,"description":"For rate_limited only, if the provider gives a retry delay."}
             }}
         },

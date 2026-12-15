@@ -15,6 +15,7 @@ use super::{icons, kit, status, style};
 use crate::actions::Action;
 use crate::app::{App, PaletteMode};
 use crate::i18n::{t, tf};
+use crate::lsp::{Goto, IdeCmd};
 use crate::profiles::ProjectSessionItem;
 
 /// Results kept for the list (the rest by typing more).
@@ -492,6 +493,9 @@ impl App {
             add(icons::BOOK_OPEN, t("Prompt Library…"), Action::OpenPrompts);
             if has_open_file {
                 add(icons::SPARKLE, t("Ask Agent about Selection…"), Action::AskAgentSelection);
+                add(icons::SELECTION, t("Edit All Occurrences"), Action::Ide(IdeCmd::EditOccurrences));
+                add(icons::CODE, t("Split Editor"), Action::Ide(IdeCmd::SplitEditor));
+                add(icons::LIST, t("Find References"), Action::Ide(IdeCmd::References));
             }
             add(icons::GIT_DIFF, t("Review Changes…"), Action::Review);
             add(icons::CLOCK_COUNTER_CLOCKWISE, t("Commit History"), Action::History);
@@ -531,6 +535,8 @@ impl App {
             add(icons::MAGNIFYING_GLASS, t("Find in Pane…"), Action::Find);
             add(icons::MAGNIFYING_GLASS, t("Find in All Panes…"), Action::FindAll);
             add(icons::FILE, t("Open File…"), Action::QuickOpen);
+            add(icons::PACKAGE, t("Session Outputs"), Action::Outputs);
+            add(icons::FUNCTION, t("Show References Panel"), Action::ReferencesPanel);
             add(icons::CODE, t("Show/Hide Code"), Action::ToggleEditor);
             add(icons::ROWS, t("Show/Hide Panel"), Action::ToggleDrawer);
             add(icons::USER, t("Accounts & Usage…"), Action::OpenProfiles);
@@ -578,11 +584,12 @@ impl App {
             add(icons::GEAR_SIX, t("Settings…"), Action::Settings);
             add(icons::ARROW_CIRCLE_UP, t("Check for Updates…"), Action::CheckForUpdates);
             if code {
-                use crate::lsp::{Goto, IdeCmd};
                 add(icons::ARROW_SQUARE_OUT, t("Go to Definition"), Action::Ide(IdeCmd::Goto(Goto::Definition)));
                 add(icons::ARROW_SQUARE_OUT, t("Go to Type Definition"), Action::Ide(IdeCmd::Goto(Goto::TypeDefinition)));
                 add(icons::ARROW_SQUARE_OUT, t("Go to Implementation"), Action::Ide(IdeCmd::Goto(Goto::Implementation)));
-                add(icons::LIST, t("Find References"), Action::Ide(IdeCmd::References));
+                add(icons::CODE, t("Peek Definition"), Action::Ide(IdeCmd::Peek));
+                add(icons::ARROW_LEFT, t("Incoming Calls"), Action::Ide(IdeCmd::Calls(true)));
+                add(icons::ARROW_RIGHT, t("Outgoing Calls"), Action::Ide(IdeCmd::Calls(false)));
                 add(icons::PENCIL_SIMPLE, t("Rename Symbol"), Action::Ide(IdeCmd::Rename));
                 add(icons::LIGHTNING, t("Code Actions…"), Action::Ide(IdeCmd::CodeActions));
                 add(icons::TEXT_AA, t("Format Document"), Action::Ide(IdeCmd::Format));

@@ -105,6 +105,7 @@ impl App {
         self.editor_keyboard = self.editor_seen;
         let ctx = ui.ctx().clone();
         self.monitor_popover_ui(&ctx);
+        self.peek_ui(&ctx);
         self.palette_ui(&ctx);
         self.dialogs(&ctx);
         self.automation_editor_modal(&ctx);
@@ -121,6 +122,7 @@ impl App {
                 p.stage_view != crate::project::StageView::Terminal && !p.stage_split
             });
         !stage_blocks_term
+            && !self.inspect.preview_open()
             && self.dialog.is_none()
             && self.automation_draft.is_none()
             && self.palette.is_none()

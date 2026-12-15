@@ -508,7 +508,8 @@ impl App {
             // `wait-locations 2`: places listed in the palette (references, symbols…).
             "wait-locations" => {
                 let n: usize = arg.trim().parse().ok()?;
-                Some(self.palette.as_ref().is_some_and(|p| p.locations.len() == n)).filter(|ok| *ok)
+                Some(self.palette.as_ref().is_some_and(|p| p.locations.len() == n)
+                    || self.lsp.navigation.count(self.active?) == Some(n)).filter(|ok| *ok)
             }
             // `wait-lsp ready|starting|missing|failed`: the active file's language server.
             "wait-lsp" => {
@@ -522,11 +523,13 @@ impl App {
                 Some(state == arg.trim()).filter(|ok| *ok)
             }
             // `wait-find 3`: matches of the editor's find bar; `wait-caret 2`: the caret's line.
-            "wait-find" | "wait-caret" => {
+            "wait-find" | "wait-caret" | "wait-column" => {
                 let e = self.editors.get(&self.active?)?;
                 let n: usize = arg.trim().parse().ok()?;
                 let ok = if cmd == "wait-find" {
                     e.find.as_ref().is_some_and(|f| f.matches.len() == n)
+                } else if cmd == "wait-column" {
+                    e.file().is_some_and(|f| f.caret.1 == n)
                 } else {
                     e.file().is_some_and(|f| f.caret.0 == n)
                 };
@@ -805,6 +808,11 @@ impl App {
                             "typedef" => Some(IdeCmd::Goto(Goto::TypeDefinition)),
                             "impl" => Some(IdeCmd::Goto(Goto::Implementation)),
                             "refs" => Some(IdeCmd::References),
+                            "peek" => Some(IdeCmd::Peek),
+                            "incoming" => Some(IdeCmd::Calls(true)),
+                            "outgoing" => Some(IdeCmd::Calls(false)),
+                            "split" => Some(IdeCmd::SplitEditor),
+                            "occurrences" => Some(IdeCmd::EditOccurrences),
                             "rename" => Some(IdeCmd::Rename),
                             "actions" => Some(IdeCmd::CodeActions),
                             "run-action" => Some(IdeCmd::RunAction(0)),
@@ -955,7 +963,7 @@ impl App {
                 let want = devtest::unescape(content);
                 self.devtest.check(!disk.contains(&want), &format!("expect-not-file {path} lacks {want:?}"));
             }
-            "wait-screen" | "wait-status" | "wait-agent" | "wait-queue" | "wait-automation" | "wait-run-tab-shell" | "wait-session-title" | "wait-automation-run" | "wait-file" | "wait-automation-live-pane" | "wait-relay" | "wait-editor" | "wait-conflict" | "wait-browser"
+            "wait-screen" | "wait-status" | "wait-agent" | "wait-queue" | "wait-automation" | "wait-run-tab-shell" | "wait-session-title" | "wait-automation-run" | "wait-file" | "wait-automation-live-pane" | "wait-relay" | "wait-editor" | "wait-conflict" | "wait-browser" | "wait-column"
             | "wait-review" | "wait-snapshot" | "wait-tree" | "wait-git" | "wait-open" | "wait-tabs" | "wait-pages" | "wait-page" | "wait-page-count" | "wait-panel" | "wait-popups" | "wait-popup" | "wait-popup-title" | "wait-dialog" | "wait-download" | "wait-page-find" | "wait-inspector" | "wait-find" | "wait-caret"
             | "wait-active" | "wait-diag" | "wait-completion" | "wait-hover" | "wait-signature" | "wait-rename" | "wait-locations"
             | "wait-lsp" | "wait-doc" | "wait-toast" | "wait-shown" | "wait-hidden" | "wait-project" | "wait-page-focus" | "wait-web" | "wait-store" | "wait-doomed"
@@ -1497,13 +1505,29 @@ impl App {
             "free-editor" => self.free_editor_memory(),
             // Drawn (or not) in the last frame.
             "expect-shown" => self.devtest.check(devtest::shown(arg.trim()), &format!("expect-shown {arg}")),
+            #[cfg(target_os = "macos")]
+            "expect-playing" => {
+                let front = self.active_project().and_then(|p| p.panel.front);
+                if let Some(view) = front.and_then(|id| self.browsers.get(&id)).and_then(|b| b.view.as_ref()) {
+                    let body = "const m = document.querySelector('video,audio'); \
+                        if (!m || m.error || m.readyState < 2) return 'not ready'; \
+                        const t = m.currentTime; await new Promise(r => setTimeout(r, 200)); \
+                        return m.currentTime > t && m.duration > 0 ? 'playing' : 'stopped';";
+                    crate::browser::run_js(view, body, |result| {
+                        let status = if result.as_deref() == Ok("playing") { "PASS" } else { "FAIL" };
+                        eprintln!("DEVTEST {status}: expect-playing {result:?}");
+                    });
+                } else {
+                    self.devtest.check(false, "expect-playing: no front page");
+                }
+            }
             // `web-shot NAME`: the open project's browser page as it shows (its own picture:
             // web views are not in egui's screenshot), into the shot folder.
             "web-shot" => {
                 let dir = std::env::var("TERNARYCODE_SHOT_DIR").unwrap_or_else(|_| ".".into());
                 let path = format!("{dir}/{}.png", arg.trim());
-                let pid = self.active;
-                match self.browsers.values().filter(|b| Some(b.project) == pid).find_map(|b| b.view.as_ref()) {
+                let front = self.active_project().and_then(|p| p.panel.front);
+                match front.and_then(|id| self.browsers.get(&id)).and_then(|b| b.view.as_ref()) {
                     Some(v) => {
                         crate::browser::snapshot_at(v, None, move |png| {
                             let ok = png.is_some_and(|d| std::fs::write(&path, d).is_ok());

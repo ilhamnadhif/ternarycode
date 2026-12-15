@@ -107,7 +107,44 @@ pub const SERVERS: &[Spec] = &[
         outermost: false,
         install: "xcode-select --install",
     },
+    Spec {
+        name: "intelephense", program: "intelephense", args: &["--stdio"],
+        languages: &[("php", "php"), ("phtml", "php")], root_markers: &["composer.json"],
+        outermost: false, install: "npm install -g intelephense",
+    },
+    Spec {
+        name: "vue-language-server", program: "vue-language-server", args: &["--stdio"],
+        languages: &[("vue", "vue")], root_markers: &["tsconfig.json", "package.json"],
+        outermost: false, install: "npm install -g @vue/language-server typescript",
+    },
+    Spec {
+        name: "kotlin-language-server", program: "kotlin-language-server", args: &[],
+        languages: &[("kt", "kotlin"), ("kts", "kotlin")], root_markers: &["settings.gradle.kts", "settings.gradle", "pom.xml"],
+        outermost: true, install: "https://github.com/fwcd/kotlin-language-server/releases",
+    },
+    Spec {
+        name: "ruby-lsp", program: "ruby-lsp", args: &[],
+        languages: &[("rb", "ruby")], root_markers: &["Gemfile"],
+        outermost: false, install: "gem install ruby-lsp",
+    },
+    Spec {
+        name: "lua-language-server", program: "lua-language-server", args: &[],
+        languages: &[("lua", "lua")], root_markers: &[".luarc.json"],
+        outermost: false, install: "https://github.com/LuaLS/lua-language-server/releases",
+    },
+    Spec {
+        name: "bash-language-server", program: "bash-language-server", args: &["start"],
+        languages: &[("bash", "shellscript"), ("sh", "shellscript")], root_markers: &[".git"],
+        outermost: false, install: "npm install -g bash-language-server",
+    },
 ];
+
+/// These candidates are offered in Settings, never executed by opening a repository.
+pub fn local_server(root: &Path, program: &str) -> Option<PathBuf> {
+    let dirs = ["node_modules/.bin", ".venv/bin", ".venv/Scripts", ".fvm/flutter_sdk/bin", "flutter/bin", "vendor/bin"];
+    let path = std::env::join_paths(dirs.iter().map(|d| root.join(d))).ok()?;
+    resolve(program, &path)
+}
 
 /// The server for a file and the file's language id.
 pub fn for_path(path: &Path) -> Option<(&'static Spec, &'static str)> {

@@ -504,6 +504,13 @@ impl Pane {
         pane
     }
 
+    /// The local PTY's cwd is not the working directory of a remote shell.
+    pub(crate) fn remote_program(&self) -> bool {
+        let Foreground::Program { name, .. } = &self.tracker.fg else { return false };
+        let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        matches!(base.trim_end_matches(".exe"), "ssh" | "mosh" | "mosh-client" | "docker" | "podman" | "kubectl" | "wsl")
+    }
+
     /// The whole screen's text and its width in columns (to read an agent's question from it).
     pub fn screen_and_cols(&self) -> (String, usize) {
         let (text, _, cols) = terminal_text_with_cols(&self.shared, usize::MAX, false);

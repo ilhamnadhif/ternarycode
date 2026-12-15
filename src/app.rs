@@ -120,7 +120,7 @@ pub enum AppMsg {
     /// Cropped element-picker screenshot finished saving off the UI thread.
     PickerShot(PaneId, u64, Result<PathBuf, String>),
     /// Delayed carriage return submitted after a bracketed paste to an agent TUI.
-    DelayedSubmit(PaneId),
+    DelayedSubmit(PaneId, u64, Option<(AgentKind, i32)>),
     /// Working-tree snapshot captured at the start of an agent turn.
     TurnBefore(PaneId, Result<tc_git::Snapshot, String>),
     /// Per-turn checkpoint recorded at the end of an agent turn.
@@ -567,6 +567,10 @@ pub struct App {
     /// The scrollback setting the panes were last given.
     scrollback_applied: usize,
     pub editors: HashMap<ProjectId, crate::editor::Editor>,
+    pub(crate) inspect: ui::inspect::Inspector,
+    pub(crate) gallery: ui::media::Gallery,
+    pub(crate) outputs: ui::outputs::Outputs,
+    pub(crate) reader: ui::reader::Reader,
     /// The file tree of each project shown so far.
     pub explorers: HashMap<ProjectId, crate::explorer::Explorer>,
     /// Every file of a project (`git ls-files`, else a walk), for the Files filter; listed off
@@ -1009,6 +1013,10 @@ impl App {
             backdrop: crate::backdrop::BackdropState::default(),
             backdrop_window_key: None,
             editors: HashMap::new(),
+            inspect: Default::default(),
+            gallery: Default::default(),
+            outputs: Default::default(),
+            reader: Default::default(),
             project_files: HashMap::new(),
             files_rev: 0,
             project_files_at: HashMap::new(),
@@ -1802,11 +1810,14 @@ impl App {
         let bytes = tc_term::widget::paste_bytes(&p.shared, text);
         p.input(bytes);
         if submit {
+            let generation = p.generation;
+            let agent = p.tracker.agent.or(p.last_agent)
+                .and_then(|kind| p.agent_foreground_group(kind).map(|group| (kind, group)));
             let tx = self.app_tx.clone();
             let ctx_c = ctx.clone();
             self.rt.spawn(async move {
                 tokio::time::sleep(Duration::from_millis(220)).await;
-                let _ = tx.send(AppMsg::DelayedSubmit(target));
+                let _ = tx.send(AppMsg::DelayedSubmit(target, generation, agent));
                 ctx_c.request_repaint();
             });
         }
@@ -2754,10 +2765,14 @@ impl App {
                         }
                     }
                 }
-                AppMsg::DelayedSubmit(pane) => {
-                    if let Some(p) = self.panes.get_mut(&pane).filter(|p| p.alive()) {
+                AppMsg::DelayedSubmit(pane, generation, agent) => {
+                    if let Some(p) = self.panes.get_mut(&pane).filter(|p| p.alive() && p.generation == generation)
+                        && agent.is_none_or(|(kind, pgid)| p.agent_foreground_group(kind) == Some(pgid))
+                    {
                         p.input(b"\r".to_vec());
                         p.entered(now);
+                    } else {
+                        self.toast(t("The terminal changed. The prompt was not submitted.").into());
                     }
                 }
                 AppMsg::TurnBefore(pane, result) => {
@@ -2924,37 +2939,22 @@ impl App {
     /// Files changed in a project: open files follow (FR-E3), the git summary is refreshed soon,
     /// and two agents editing the same tree get a warning (FR-A6).
     fn on_files_changed(&mut self, project: ProjectId, paths: Vec<PathBuf>, now: Instant) {
+        self.outputs.workspace_changes(project, &paths);
         if let Some(explorer) = self.explorers.get_mut(&project) {
             explorer.invalidate(&paths);
         }
-        // The agent at work in the project, if one: the editor says it changed the file.
-        let agent = self
-            .project(project)
-            .map(|p| p.panes())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|id| self.panes.get(id))
-            .filter(|p| p.tracker.agent.is_some() && matches!(p.tracker.status, Status::Running | Status::Unknown | Status::NeedsInput))
-            .map(|p| (p.label(), p.tracker.agent))
-            .next();
-        // Files the editor itself saved are not the agent's.
-        let mut ours: Vec<PathBuf> = Vec::new();
+        // A filesystem notification cannot identify its writer, even with one active CLI.
+        if let Some(touched) = self.agent_touched.get_mut(&project) {
+            for path in &paths { touched.remove(path); }
+        }
         if let Some(editor) = self.editors.get_mut(&project) {
             for f in editor.files.iter_mut() {
                 if paths.contains(&f.path) {
                     let rev = f.rev;
                     if crate::editor::on_disk_change(f) && (f.rev != rev || f.conflict) {
-                        f.changed_by = agent.clone().map(|(a, _)| (a, now));
-                    } else {
-                        ours.push(f.path.clone());
+                        f.changed_by = None;
                     }
                 }
-            }
-        }
-        if let Some((_, Some(kind))) = &agent {
-            let touched = self.agent_touched.entry(project).or_default();
-            for path in paths.iter().filter(|p| !ours.contains(p)) {
-                touched.insert(path.clone(), *kind);
             }
         }
         self.git_due.entry(project).or_insert(now + Duration::from_millis(800));
@@ -3076,7 +3076,7 @@ impl App {
             && let Some(f) = e.files.iter_mut().find(|f| f.path == path)
         {
             let ix = tc_lsp::pos::LineIndex::new(&f.text);
-            let at = (ix.line_start(line) + col).min(ix.line_start(line + 1).max(ix.line_start(line)));
+            let at = ix.line_start(line) + col.min(ix.line_text(&f.text, line).chars().count());
             f.select = Some((at, at));
             e.refocus = true;
         }
@@ -3365,6 +3365,8 @@ impl App {
         self.sidebar_active_until.remove(&id);
         self.grid_pick.remove(&id);
         self.agent_touched.remove(&id);
+        self.outputs.forget(id);
+        self.lsp.navigation.forget(id);
         self.session_lists.retain(|(_, p), _| *p != project.path);
         self.worktree_facts.remove(&project.path);
         self.watch_later.retain(|(pid, _)| *pid != id);
@@ -5066,10 +5068,18 @@ impl App {
                 self.settings_changed();
             }
             Action::OpenFile(path, line) => {
+                if ui::inspect::media(&path) {
+                    self.open_web_here(&crate::browser::file_url(&path));
+                    return;
+                }
                 self.open_file_inner(path.clone(), line, false);
                 self.lsp_file_opened(ctx, &path);
             }
             Action::OpenFilePreview(path) => {
+                if ui::inspect::media(&path) {
+                    self.open_web_here(&crate::browser::file_url(&path));
+                    return;
+                }
                 self.open_file_inner(path.clone(), None, true);
                 self.lsp_file_opened(ctx, &path);
             }
@@ -5129,6 +5139,9 @@ impl App {
                 self.dispatch(ctx, Action::SaveFile);
             }
             Action::SaveFile | Action::ForceSave => {
+                if let Some(f) = self.active.and_then(|id| self.editors.get(&id)).and_then(|e| e.file()).filter(|f| f.dirty()) {
+                    self.reader.remember(&f.path, &f.saved);
+                }
                 // A document view has nothing to save.
                 if self.editor_mut().and_then(|e| e.file_mut()).is_some_and(|f| f.doc.is_some()) {
                     return;
@@ -5163,6 +5176,8 @@ impl App {
                 self.exit_zen_mode();
                 self.switch_panel(crate::ui::panel::PanelTab::Files, true);
             }
+            Action::Outputs => self.switch_panel(ui::panel::PanelTab::Outputs, true),
+            Action::ReferencesPanel => self.switch_panel(ui::panel::PanelTab::References, true),
             Action::ToggleFiles => {
                 // Toggles the far-right Files tree navigator panel.
                 self.exit_zen_mode();
@@ -6283,6 +6298,7 @@ impl App {
         self.automations_tick(ctx);
         self.take_run_snapshots();
         self.lsp_tick(ctx);
+        self.navigation_tick();
         if let Some(d) = self.lsp_repaint_after.take() {
             ctx.request_repaint_after(d);
         }
@@ -6657,7 +6673,9 @@ impl App {
             self.tab_spring = None;
             self.end_tab_drag_view();
         }
+        self.inspect.hovered = None;
         self.draw(ui);
+        self.inspect_ui(&ctx);
         // Release Files tree focus whenever the tree is no longer shown, the active project
         // changed, or the user clicked outside the tree on non-focusable window chrome.
         if let Some(fid) = ctx.memory(|m| m.focused())

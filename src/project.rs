@@ -72,6 +72,8 @@ pub struct Project {
 /// Which slim contextual navigator is open in the far-right panel (Browser uses `Panel::open`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RightRail {
+    Outputs,
+    References,
     Changes,
     Files,
     History,

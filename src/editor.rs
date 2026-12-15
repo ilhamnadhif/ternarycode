@@ -138,7 +138,7 @@ pub struct OpenFile {
     pub highlight: Highlight,
     /// A document (PDF, Word, sheet, image…) shown instead of text.
     pub doc: Option<Box<crate::docview::DocView>>,
-    /// The agent at work when the file last changed on disk under a clean buffer, and when.
+    /// A worker explicitly reported this path, and when.
     pub changed_by: Option<(String, std::time::Instant)>,
     /// Lines on disk that differ from the agent's start (or the last commit), marked beside
     /// the line numbers; and what they were worked out for (asked again when that changes).
@@ -178,6 +178,8 @@ impl OpenFile {
 #[derive(Default)]
 pub struct Editor {
     pub visible: bool,
+    pub side: Option<PathBuf>,
+    pub cursors: Option<MultiEdit>,
     pub files: Vec<OpenFile>,
     pub active: usize,
     pub width: f32,
@@ -253,6 +255,66 @@ impl Find {
     /// The line a `:N` query asks for (0-based).
     pub fn goto_line(&self) -> Option<usize> {
         self.query.strip_prefix(':')?.trim().parse::<usize>().ok().map(|n| n.saturating_sub(1))
+    }
+}
+
+/// Char ranges in a specific buffer revision. The original text remains the
+/// sole source for undo, saves, LSP sync and the clipboard.
+pub struct MultiEdit {
+    pub path: PathBuf,
+    pub rev: u64,
+    pub ranges: Vec<(usize, usize)>,
+}
+
+impl MultiEdit {
+    pub fn occurrences(file: &OpenFile) -> Option<Self> {
+        if file.read_only || file.doc.is_some() || file.use_virtual_viewer() { return None; }
+        let (a, b) = file.selection.or_else(|| crate::lsp::word_range(&file.text, file.caret_index?))?;
+        let query = file.text.chars().skip(a).take(b.checked_sub(a)?).collect::<String>();
+        if query.is_empty() || query.contains('\n') { return None; }
+        let mut ranges = Vec::new();
+        let (mut last, mut start) = (0, 0);
+        let ident = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+        for (at, _) in file.text.match_indices(&query) {
+            if file.selection.is_none() && (file.text[..at].chars().next_back().is_some_and(ident)
+                || file.text[at + query.len()..].chars().next().is_some_and(ident)) { continue; }
+            start += file.text[last..at].chars().count();
+            last = at;
+            ranges.push((start, start + (b - a)));
+            if ranges.len() > 512 { return None; }
+        }
+        if !(2..=512).contains(&ranges.len()) { return None; }
+        Some(Self { path: file.path.clone(), rev: file.rev, ranges })
+    }
+
+    /// A single forward pass, including when a pasted string has multibyte characters.
+    pub fn replace(&mut self, text: &mut String, insert: &str, backspace: bool, delete: bool) -> bool {
+        if insert.len().saturating_mul(self.ranges.len()) > MAX_TEXTEDIT_BYTES { return false; }
+        let mut result = String::with_capacity(text.len());
+        let mut chars = text.chars();
+        let mut positions = Vec::with_capacity(self.ranges.len());
+        let mut last = 0;
+        let mut cursor = 0;
+        let added = insert.chars().count();
+        for &(mut a, mut b) in &self.ranges {
+            if a == b {
+                if backspace { a = a.saturating_sub(1); }
+                if delete { b += 1; }
+            }
+            if a < last { return false; }
+            result.extend(chars.by_ref().take(a - last));
+            if b > a { chars.by_ref().nth(b - a - 1); }
+            result.push_str(insert);
+            cursor += a - last + added;
+            positions.push((cursor, cursor));
+            last = b;
+        }
+        result.extend(chars);
+        if result.len() > MAX_TEXTEDIT_BYTES || max_line_len(&result) > MAX_HIGHLIGHT_LINE_LEN { return false; }
+        *text = result;
+        positions.dedup();
+        self.ranges = positions;
+        true
     }
 }
 
@@ -718,6 +780,9 @@ pub fn language_for(path: &Path, syntax: &str) -> String {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     let own = match ext.as_str() {
+        "dart" => Some("Dart"),
+        "kt" | "kts" => Some("Kotlin"),
+        "vue" => Some("Vue"),
         "ts" | "mts" | "cts" => Some("TypeScript"),
         "tsx" => Some("TypeScript React"),
         "jsx" => Some("JavaScript React"),
@@ -754,6 +819,8 @@ pub fn syntax_for(path: &Path) -> String {
     // Extensions the default syntax set lacks map to the closest one it has.
     match ext.as_str() {
         "ts" | "tsx" | "mts" | "cts" | "jsx" | "mjs" | "cjs" => "js".to_string(),
+        "dart" | "kt" | "kts" => "java".to_string(),
+        "vue" => "html".to_string(),
         "zsh" | "fish" => "sh".to_string(),
         "jsonc" => "json".to_string(),
         "toml" | "lock" | "ini" | "cfg" | "conf" => "ini".to_string(),
@@ -1198,6 +1265,21 @@ pub fn parse_location(word: &str, cwd: &Path) -> Option<(PathBuf, Option<usize>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multi_edit_tracks_unicode_and_keeps_longer_identifiers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("test.rs");
+        std::fs::write(&path, "foo + foo + food").unwrap();
+        let mut f = load(&path).ok().unwrap();
+        f.caret_index = Some(1);
+        let mut edits = MultiEdit::occurrences(&f).unwrap();
+        assert!(edits.replace(&mut f.text, "\u{03bb}", false, false));
+        assert!(edits.replace(&mut f.text, "x", false, false));
+        assert_eq!(f.text, "\u{03bb}x + \u{03bb}x + food");
+        assert!(edits.replace(&mut f.text, "", true, false));
+        assert_eq!(f.text, "\u{03bb} + \u{03bb} + food");
+    }
 
     #[test]
     fn edits_survive_outside_changes_and_saves_never_clobber() {

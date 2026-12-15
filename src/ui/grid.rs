@@ -963,6 +963,7 @@ impl App {
         }
         self.term_rects.push((pane_id, rect.intersect(ui.clip_rect())));
         let alive = pane.alive();
+        pane.view.single_click_paths = self.settings.single_click_paths;
         let resp = widget::show_readable(ui, rect, &mut pane.view, &pane.shared, style, input_enabled, alive, min_scale, wheel);
         let how = crate::pane::Shown::of(ui, pane_id, &pane.view, crate::pane::Shown::Preview);
         self.shown_now.insert(pane_id, how);
@@ -974,13 +975,7 @@ impl App {
         if resp.reconnect {
             self.actions.push(Action::RestartShell(pane_id));
         }
-        // ⌘-click on a file: it opens beside this terminal, in its project's Focus view.
-        if let Some(word) = resp.link
-            && let Some(open) = super::focus::term_link(&word, &pane.cwd)
-        {
-            self.actions.push(Action::FocusPane(pane_id));
-            self.actions.push(open);
-        }
+        self.terminal_target(pane_id, resp.hover_path, resp.link, resp.path_action);
         if resp.activated || typed {
             ui.ctx().plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
         }
