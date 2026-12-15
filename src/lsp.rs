@@ -89,7 +89,7 @@ pub enum Goto {
 /// What a request was for.
 #[derive(Clone, Debug)]
 enum Pending {
-    Goto(Goto),
+    Goto(Goto, Option<(crate::ui::navigation::Request, lt::Position)>),
     Navigate(crate::ui::navigation::Request),
     PrepareCalls(crate::ui::navigation::Request),
     Calls(crate::ui::navigation::Request, Vec<usize>),
@@ -116,11 +116,12 @@ enum Pending {
 #[derive(Clone, Debug, PartialEq)]
 pub enum IdeCmd {
     Goto(Goto),
-    /// ⌘-click: go to the definition of what is at this char.
+    /// ⌘-click: follow a usage, or show references when already at its definition.
     DefinitionAt(usize),
     References,
     /// Hover link: find references of what is at this char.
     ReferencesAt(usize),
+    PeekReferencesAt(usize),
     Peek,
     Calls(bool),
     Lens(usize),
@@ -607,7 +608,7 @@ impl App {
         if started && let Some((path, cmd)) = self.lsp.deferred.take() {
             let ready = self.lsp.server_for(&path).is_some_and(|s| s.state == ServerState::Ready);
             if self.ide_target().is_some_and(|(p, _)| p == path)
-                && (ready || matches!(cmd, IdeCmd::ReferencesAt(_) | IdeCmd::References))
+                && (ready || matches!(cmd, IdeCmd::DefinitionAt(_) | IdeCmd::ReferencesAt(_) | IdeCmd::PeekReferencesAt(_) | IdeCmd::References))
             {
                 self.ide_cmd(ctx, cmd);
             }
@@ -971,7 +972,7 @@ impl App {
     }
 
     /// `textDocument` + `position` of a char in an open file, in the server's encoding.
-    fn text_pos(&self, path: &Path, at: usize) -> Option<(ServerKey, Value)> {
+    fn text_pos(&self, path: &Path, at: usize) -> Option<(ServerKey, lt::Position, Value)> {
         let key = self.lsp.key_of(path)?;
         let enc = self.lsp.servers.get(&key)?.enc;
         let f = self.editors.get(&self.active?)?.file().filter(|f| f.path == path)?;
@@ -979,7 +980,7 @@ impl App {
             Some((_, ix)) => ix.position(&f.text, at, enc),
             None => LineIndex::new(&f.text).position(&f.text, at, enc),
         };
-        Some((key, json!({"textDocument": {"uri": tc_lsp::pos::uri(path).as_str()}, "position": pos})))
+        Some((key, pos, json!({"textDocument": {"uri": tc_lsp::pos::uri(path).as_str()}, "position": pos})))
     }
 
     /// Sends a request to a ready server (the latest buffer first). False when there is none.
@@ -1087,21 +1088,22 @@ impl App {
         }
         let again = (!quiet).then(|| cmd.clone());
         let at = match cmd {
-            IdeCmd::DefinitionAt(a) | IdeCmd::ReferencesAt(a) | IdeCmd::HoverAt(a) | IdeCmd::Lens(a) => a,
+            IdeCmd::DefinitionAt(a) | IdeCmd::ReferencesAt(a) | IdeCmd::PeekReferencesAt(a) | IdeCmd::HoverAt(a) | IdeCmd::Lens(a) => a,
             _ => caret,
         };
         let rev = open_text(&self.editors, &path).map_or(0, |(_, rev)| rev);
         let request = match cmd {
-            IdeCmd::References | IdeCmd::ReferencesAt(_) => Some(Kind::References),
+            IdeCmd::DefinitionAt(_) | IdeCmd::References | IdeCmd::ReferencesAt(_) | IdeCmd::PeekReferencesAt(_) => Some(Kind::References),
             IdeCmd::Peek => Some(Kind::Peek),
             IdeCmd::Calls(true) => Some(Kind::Incoming),
             IdeCmd::Calls(false) => Some(Kind::Outgoing),
             _ => None,
         }.map(|kind| {
             let name = word_at(&self.editors, &path, at).unwrap_or_default();
-            self.lsp.navigation.begin(self.active.unwrap_or_default(), path.clone(), rev, at, name, kind)
+            let popup = matches!(cmd, IdeCmd::DefinitionAt(_) | IdeCmd::PeekReferencesAt(_) | IdeCmd::Peek);
+            self.lsp.navigation.begin(self.active.unwrap_or_default(), path.clone(), rev, at, name, kind, popup)
         });
-        let Some((key, pos)) = self.text_pos(&path, at) else {
+        let Some((key, origin, pos)) = self.text_pos(&path, at) else {
             if let Some(req) = request.filter(|req| req.kind == Kind::References) {
                 return self.text_matches(req);
             }
@@ -1110,6 +1112,11 @@ impl App {
             }
             return;
         };
+        if let Some(req) = &request && req.kind == Kind::References
+            && matches!(self.lsp.servers[&key].state, ServerState::Missing | ServerState::Failed(_))
+        {
+            return self.text_matches(req.clone());
+        }
         let uri = tc_lsp::pos::uri(&path);
         let doc = json!({"textDocument": {"uri": uri.as_str()}});
         let sent = match cmd {
@@ -1120,7 +1127,7 @@ impl App {
                     Goto::TypeDefinition => "textDocument/typeDefinition",
                     Goto::Implementation => "textDocument/implementation",
                 };
-                self.lsp_request(&key, method, pos, Pending::Goto(kind))
+                self.lsp_request(&key, method, pos, Pending::Goto(kind, request.map(|req| (req, origin))))
             }
             IdeCmd::Peek => self.lsp_request(&key, "textDocument/definition", pos, Pending::Navigate(request.unwrap())),
             IdeCmd::Calls(_) => {
@@ -1137,11 +1144,8 @@ impl App {
                 let params = json!({"textDocument":doc["textDocument"],"range":{"start":{"line":start,"character":0},"end":end}});
                 self.lsp_request(&key, "textDocument/inlayHint", params, Pending::Hints { path: path.clone(), rev, start })
             }
-            IdeCmd::References | IdeCmd::ReferencesAt(_) | IdeCmd::Lens(_) => {
+            IdeCmd::References | IdeCmd::ReferencesAt(_) | IdeCmd::PeekReferencesAt(_) | IdeCmd::Lens(_) => {
                 let lens = matches!(cmd, IdeCmd::Lens(_));
-                if !lens && matches!(self.lsp.servers[&key].state, ServerState::Missing | ServerState::Failed(_)) {
-                    return self.text_matches(request.unwrap());
-                }
                 let mut p = pos;
                 p["context"] = json!({"includeDeclaration": false});
                 let pending = if lens { Pending::Lens { path: path.clone(), rev, at } } else { Pending::Navigate(request.unwrap()) };
@@ -1187,7 +1191,7 @@ impl App {
             }
             IdeCmd::RenameTo(name) => {
                 let at = self.lsp.ide.rename.take().map_or(at, |r| r.at);
-                let Some((key, mut p)) = self.text_pos(&path, at) else { return };
+                let Some((key, _, mut p)) = self.text_pos(&path, at) else { return };
                 p["newName"] = json!(name);
                 let revs = self.open_revs();
                 self.lsp_request(&key, "textDocument/rename", p, Pending::Rename { revs })
@@ -1280,8 +1284,14 @@ impl App {
     fn lsp_answer(&mut self, key: &ServerKey, pending: Pending, v: Value) {
         let enc = self.lsp.servers.get(key).map_or(Encoding::Utf16, |s| s.enc);
         match pending {
-            Pending::Goto(kind) => {
+            Pending::Goto(kind, click) => {
                 let locs = goto_locations(v);
+                if let Some((req, origin)) = click {
+                    if !self.navigation_current(&req) { return; }
+                    if let [(path, range)] = locs.as_slice() && req.definition_here(origin, path, range) {
+                        return self.ide_cmd(&self.ctx.clone(), IdeCmd::PeekReferencesAt(req.at));
+                    }
+                }
                 match locs.len() {
                     0 => self.toast(match kind {
                         Goto::Definition => t("No definition found.").into(),

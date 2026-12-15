@@ -15,6 +15,7 @@
 //!   `wait-completion`, `wait-hover`, `wait-signature`, `wait-rename`, `wait-locations N`,
 //!   `wait-lsp STATE`, `wait-doc FACTS`;
 //! - checks: `expect-project NAME`, `expect-alive N`, `expect-started N`, `expect-fill PANE`,
+//!   `remember-rects NAME ...`, `expect-same-rects NAME ...`,
 //!   `expect-resizes PANE N`, `expect-width NAME MIN MAX`, `expect-rect NAME`,
 //!   `expect-typing PROJECT`, `expect-screen-count TEXT N`, `expect-no-line TEXT`,
 //!   `expect-shown NAME`, `expect-hidden NAME`, `expect-dialog open|closed`;
@@ -716,8 +717,8 @@ impl App {
                     None => self.devtest.check(false, &format!("scroll: no widget named {name}")),
                 }
             }
-            "click" => match devtest::rect_of(arg) {
-                Some(r) => devtest::click(r.center(), 1, false),
+            "click" | "double-click" => match devtest::rect_of(arg) {
+                Some(r) => devtest::click(r.center(), if cmd == "double-click" { 2 } else { 1 }, false),
                 None => self.devtest.check(false, &format!("click: no widget named {arg}")),
             },
             // `click-web-profile NAME`: the profile's row in an open profiles list ("global",
@@ -783,7 +784,7 @@ impl App {
                     "back-attention" => Some(Action::BackAttention),
                     "run" => Some(Action::RunPreset(rest.trim().to_string())),
                     // As Run Agent's "This Tab" / "New Tab" (its first choice).
-                    "run-agent" => Some(Action::RunAgent(rest.trim().to_string(), crate::actions::Launch::New, 0)),
+                    "run-agent" => Some(Action::RunAgent(rest.trim().to_string(), crate::actions::Launch::New, 0, None)),
                     "select" => rest.trim().parse().ok().map(Action::SelectProjectIndex),
                     "palette" => Some(Action::Palette),
                     "prompts" => Some(Action::OpenPrompts),
@@ -902,7 +903,7 @@ impl App {
                         let mut words = rest.split_whitespace();
                         match (words.next(), words.next(), words.next()) {
                             (Some(preset), Some(name), Some(base)) => {
-                                Some(Action::NewWorktree { preset: preset.into(), name: name.into(), base: base.into(), model: None })
+                                Some(Action::NewWorktree { preset: preset.into(), name: name.into(), base: base.into(), model: None, profile: None })
                             }
                             _ => None,
                         }
@@ -1186,6 +1187,19 @@ impl App {
                     w.is_some_and(|w| (lo..=hi).contains(&w)),
                     &format!("expect-width {name} in {lo}..{hi}: {w:?}"),
                 );
+            }
+            // Compare the actual on-screen bounds across changes to a dialog.
+            "remember-rects" | "expect-same-rects" => {
+                for name in arg.split_whitespace() {
+                    let id = egui::Id::new(("devtest-rect", name));
+                    let current = devtest::rect_of(name).filter(|_| devtest::shown(name));
+                    if cmd == "remember-rects" && let Some(rect) = current {
+                        ctx.data_mut(|d| d.insert_temp(id, rect));
+                    }
+                    let saved = ctx.data(|d| d.get_temp::<egui::Rect>(id));
+                    self.devtest.check(current.is_some() && current == saved,
+                        &format!("{cmd} {name}: {current:?} (baseline {saved:?})"));
+                }
             }
             "expect-rect" => {
                 let found = devtest::rect_of(arg.trim()).is_some();

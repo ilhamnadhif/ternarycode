@@ -267,6 +267,8 @@ pub struct Pane {
     pub(crate) worker_exe: Option<PathBuf>,
     /// Typed into the shell once it waits at its prompt (`type_pending`).
     pending_command: Option<String>,
+    /// Watch explicit launches until the requested CLI appears or the command exits.
+    pub launch_watch: Option<(AgentKind, Instant)>,
     /// Monotonic counter incremented on every shell `CommandFinished` mark (OSC 133;D).
     pub cmd_done_seq: u64,
     /// Snapshot of `cmd_done_seq` at the instant `type_pending` wrote the command to the PTY.
@@ -433,6 +435,7 @@ impl Pane {
             preset: None,
             worker_exe: None,
             pending_command: None,
+            launch_watch: None,
             cmd_done_seq: 0,
             typed_cmd_seq: 0,
             last_cmd_exit: None,
@@ -539,6 +542,7 @@ impl Pane {
             old.pty.hang_up(Duration::from_millis(1500));
         }
         self.generation += 1;
+        self.launch_watch = None;
         self.start_error = None;
         let size = {
             let term = self.shared.term.lock();
@@ -1008,6 +1012,7 @@ impl Pane {
         // A command typed in for the user (an agent, a resume, a merge) is the pane in use.
         self.typed = true;
         self.input_draft = false;
+        self.launch_watch = None;
         self.pending_command = Some(command);
         self.type_pending(Instant::now());
     }
@@ -1017,6 +1022,7 @@ impl Pane {
     }
 
     pub fn clear_pending_command(&mut self) {
+        self.launch_watch = None;
         self.pending_command = None;
     }
 
@@ -1051,6 +1057,30 @@ impl Pane {
         self.write(format!("{command}\r").into_bytes());
         self.schedule_fg_check(now + Duration::from_millis(500));
         None
+    }
+
+    /// No terminal contents or command arguments belong in launch notifications.
+    pub fn check_launch(&mut self, now: Instant) -> Option<String> {
+        let (agent, started) = self.launch_watch?;
+        let waiting = self.has_pending_command();
+        let message = if self.start_error.is_some() || self.exit.is_some() {
+            Some(tf("Could not start the shell for {}. Check the terminal.", &[agent.label()]))
+        } else if !waiting && self.cmd_done_seq != self.typed_cmd_seq {
+            self.last_cmd_exit.filter(|code| *code != 0).map(|code| {
+                tf("{} exited with code {}. Check the terminal for details.", &[agent.label(), &code.to_string()])
+            })
+        } else if self.tracker.agent == Some(agent) {
+            None
+        } else if now.saturating_duration_since(started) < Duration::from_secs(8) {
+            self.schedule_fg_check(now + Duration::from_millis(400));
+            return None;
+        } else if waiting {
+            Some(tf("{} is waiting for the shell prompt. Check the terminal.", &[agent.label()]))
+        } else {
+            Some(tf("Could not confirm that {} started. Check the terminal.", &[agent.label()]))
+        };
+        self.launch_watch = None;
+        message
     }
 
     /// The user pressed Enter in this pane.
@@ -1283,7 +1313,10 @@ impl Pane {
         let Some(pgid) = session.pty.foreground_pgid() else {
             return false;
         };
-        if Some(pgid) == self.last_pgid {
+        // A launcher (env, a shell wrapper or node) can exec the CLI without
+        // changing process group. Re-read it during the short launch watch.
+        let launching = self.launch_watch.is_some() && self.pending_command.is_none();
+        if Some(pgid) == self.last_pgid && !launching {
             // A command was just entered: keep looking for a little while (shell hooks such
             // as `preexec` can delay its start, and a quiet command prints nothing).
             if self.enter_at.is_some_and(|t| now.duration_since(t) < ENTER_WATCH) {
@@ -2348,6 +2381,18 @@ mod place_tests {
         pane.widget_input(b"\r\x1b[<35;12;2M".to_vec(), 0..1, now);
         assert!(!pane.input_draft);
         assert_eq!(pane.last_prompt, Some(now));
+    }
+
+    #[test]
+    fn explicit_launch_reports_early_exit_once_and_ignores_previous_exit() {
+        let mut pane = test_pane(80, 24);
+        let now = Instant::now();
+        pane.launch_watch = Some((AgentKind::Codex, now));
+        pane.last_cmd_exit = Some(127);
+        assert!(pane.check_launch(now).is_none());
+        pane.cmd_done_seq += 1;
+        assert!(pane.check_launch(now).unwrap().contains("127"));
+        assert!(pane.check_launch(now).is_none());
     }
 
     #[test]

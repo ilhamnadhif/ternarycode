@@ -38,7 +38,7 @@ pub struct Session {
 }
 
 /// Where each agent keeps its files.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Roots {
     /// Only for live lookups. Never invoke an installed CLI for synthetic/test roots.
     pub devin: Option<PathBuf>,

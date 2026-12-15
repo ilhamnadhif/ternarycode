@@ -176,7 +176,62 @@ run run-here-adopted 50 "sleep 1000;; action add-project $P1;; sleep 1500;; keys
 # status and an agent's hook token carry over; a program reading its input (cat) still gets the
 # keys; the screen is as it was. Twice, so a run taken over can hand over again.
 run restart-in-place 60 "sleep 1000;; action add-project $P1;; sleep 1500;; keys echo marker-one\\r;; wait-screen marker-one;; hook 2 claude PermissionRequest;; wait-status needs-input;; restart-in-place;; sleep 2500;; wait-screen marker-one;; wait-status needs-input;; hook 2 claude Stop;; wait-status idle|done;; keys echo \$\$ > $WORK/pid-before; cat\\r;; sleep 500;; keys typed-before\\r;; wait-screen typed-before;; restart-in-place;; sleep 2500;; wait-screen typed-before;; keys typed-after\\r;; sleep 400;; key ctrl+d;; sleep 400;; keys [ \"\$(cat $WORK/pid-before)\" = \"\$\$\" ] && echo same-shell-\$((40+2))\\r;; wait-screen same-shell-42;; quit"
-run run-agent-sessions 40 "sleep 1000;; action add-project $P1;; sleep 1200;; action pick;; sleep 1000;; expect-dialog open;; expect-shown session:0;; expect-shown session:1;; expect-hidden session:2;; key down;; sleep 300;; shot e2e-run-agent-sessions;; key esc;; sleep 300;; expect-dialog closed;; quit"
+run run-agent-sessions 40 "sleep 1000;; action add-project $P1;; sleep 1200;; action pick;; sleep 1000;; expect-dialog open;; expect-hidden session:0;; key down;; sleep 300;; click run-session;; wait-shown session:1;; expect-shown session:0;; expect-hidden session:2;; sleep 300;; shot e2e-run-agent-sessions;; click session:0;; wait-hidden session:0;; expect-dialog open;; key esc;; sleep 300;; expect-dialog closed;; quit"
+
+# A single Claude login, two Codex logins and providers without profiles must
+# leave the shell of the dialog and the action targets in exactly the same place.
+if [ -z "$ONLY" ] || [[ "run-agent-layout run-agent-layout-small" == *"$ONLY"* ]]; then
+    for scenario in run-agent-layout run-agent-layout-small; do
+        size="1280,800"
+        if [ "$scenario" = run-agent-layout-small ]; then size="720,440"; fi
+        mkdir -p "$WORK/data-$scenario"
+        cat > "$WORK/data-$scenario/settings.json" <<JSON
+{"window":[40,60,$size],"profiles":[{"id":"personal","agent":"claude","use_default_auth":true},{"id":"first","agent":"codex","use_default_auth":true},{"id":"second","agent":"codex","config_dir":"$WORK/second"}],"browser_agents":false}
+JSON
+        fixed="run-dialog run-options run-command dialog-ok agent:claude"
+        rows="$fixed run-model run-session"
+        steps="sleep 1000;; action add-project $R;; sleep 1200;; action pick;; wait-shown run-agent-this-folder;; sleep 400;; remember-rects $rows;; expect-hidden select:run-account"
+        steps="$steps;; click agent:codex;; wait-shown select:run-account;; sleep 300;; expect-same-rects $rows;; shot e2e-$scenario-codex"
+        if [ "$scenario" = run-agent-layout ]; then
+            steps="$steps;; click skip-permissions;; sleep 300;; expect-same-rects $rows;; click skip-permissions"
+            for provider in opencode antigravity devin; do
+                steps="$steps;; click agent:$provider;; sleep 350;; expect-same-rects $rows"
+            done
+        else
+            steps="$steps;; expect-hidden skip-permissions;; scroll run-options -600;; wait-shown skip-permissions;; sleep 350;; expect-same-rects $fixed"
+        fi
+        steps="$steps;; click agent:claude;; sleep 350;; expect-same-rects $rows;; shot e2e-$scenario-claude"
+        steps="$steps;; click run-agent-new-wt;; sleep 450;; expect-hidden run-session;; expect-same-rects $fixed;; click run-agent-this-folder;; sleep 350;; expect-same-rects $rows;; key esc;; quit"
+        run "$scenario" 60 "$steps"
+    done
+fi
+
+# Start an agent from the editor, then resume from another account while the first
+# terminal is busy. Only the second account owns the searchable session history.
+if [ -z "$ONLY" ] || [[ run-agent-codex == *"$ONLY"* ]]; then
+    ACC="$WORK/Agent Homes"
+    mkdir -p "$WORK/data-run-agent-codex" "$ACC/first" "$ACC/second/sessions/2026/12/01"
+    cat > "$WORK/bin/codex" <<'SH'
+#!/bin/sh
+echo "ROOT=${CODEX_HOME##*/}"
+case "$*" in *"resume abc123"*) echo FOUND-SESSION ;; esac
+sleep 120
+SH
+    chmod +x "$WORK/bin/codex"
+    printf '{"access_token":"fixture"}\n' > "$ACC/first/auth.json"
+    echo 'cli_auth_credentials_store = "keyring"' > "$ACC/second/config.toml"
+    for i in {101..130}; do
+        cat > "$ACC/second/sessions/2026/12/01/rollout-$i.jsonl" <<JSON
+{"type":"session_meta","payload":{"id":"abc$i","cwd":"$P1","git":{"branch":"dev"}}}
+{"type":"event_msg","payload":{"type":"user_message","message":"Review $i"}}
+JSON
+    done
+    cat > "$WORK/data-run-agent-codex/settings.json" <<JSON
+{"profiles":[{"id":"first","agent":"codex","config_dir":"$ACC/first"},{"id":"second","agent":"codex","config_dir":"$ACC/second"}],
+ "presets":[{"id":"codex","name":"Codex","agent":"codex","command":"$WORK/bin/codex"}],"browser_agents":false}
+JSON
+    run run-agent-codex 80 "sleep 1000;; action add-project $P1;; sleep 1200;; goto $P1/src/main.rs 0 3;; wait-active main.rs;; action pick;; wait-shown agent:codex;; click agent:codex;; sleep 350;; click dialog-ok;; wait-agent codex;; wait-screen ROOT=first;; wait-shown usage-focus:first;; sleep 350;; click usage-meter;; wait-shown usage-action:second;; click usage-action:second;; wait-shown usage-confirm;; click usage-cancel;; key esc;; sleep 350;; action pick;; wait-shown select:run-account;; click run-session;; sleep 400;; expect-hidden session:1;; click session:0;; sleep 300;; click select:run-account;; wait-shown select-opt:run-account:1;; click select-opt:run-account:1;; sleep 500;; click run-session;; wait-shown session:1;; sleep 300;; click run-session-filter;; keys abc123;; wait-shown session-id:abc123;; sleep 300;; shot e2e-run-many;; click session-id:abc123;; wait-hidden session:0;; sleep 400;; click dialog-ok;; wait-tabs 0:2 1:3;; expect-tab 1;; wait-screen ROOT=second;; wait-screen FOUND-SESSION;; wait-agent codex;; wait-shown usage-focus:second;; sleep 350;; click usage-meter;; wait-shown usage-manage;; click usage-manage;; wait-shown profile-switch:first;; sleep 300;; click profile-switch:first;; wait-shown usage-confirm;; sleep 300;; click usage-confirm;; wait-screen ROOT=first;; wait-shown usage-focus:first;; expect-dialog closed;; quit"
+fi
 
 # The sidebar's project search: it narrows the list, Enter opens the chosen project and empties
 # it, ↓ moves the choice, Esc empties it.

@@ -545,7 +545,7 @@ impl App {
             .or_else(|| facts.as_ref().and_then(|f| f.current.clone()))
             .or_else(|| self.project(root_id).and_then(|p| p.git.as_ref()).map(|g| g.branch.clone()).filter(|b| !b.is_empty()))
             .unwrap_or_else(|| "HEAD".to_string());
-        self.create_worktree(root_id, preset_id, name, base, None, Some(prompt));
+        self.create_worktree(root_id, preset_id, name, base, None, None, Some(prompt));
     }
 
     /// Handles background messages from [`HistoryMsg`].

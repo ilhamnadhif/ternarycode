@@ -889,7 +889,7 @@ impl App {
     /// immediately reflects newly created or renamed sessions.
     pub fn invalidate_project_session_cache(&mut self, project_id: ProjectId) {
         if let Some(path) = self.project(project_id).map(|p| p.path.clone()) {
-            self.session_lists.retain(|(_, p), _| p != &path);
+            self.session_lists.retain(|(_, p, _), _| p != &path);
         }
     }
 

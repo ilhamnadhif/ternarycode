@@ -22,6 +22,10 @@ def reader(mode):
             "sleep 80", "mouse up editor-tools", f"wait-shown reader:{mode}", f"click reader:{mode}"]
 
 
+def command_click(target):
+    return [f"mouse cmd-{event} {target}" for event in ("move", "down", "up")]
+
+
 def main():
     if sys.platform != "darwin" or any(key in os.environ for key in ("TERNARYCODE_LSP_OVERRIDE", "TERNARYCODE_AGENT_HOME")):
         raise SystemExit("Requires macOS with real language servers, without CLI or LSP overrides")
@@ -64,6 +68,20 @@ def main():
         {"cell_type": "code", "source": ["print(70 + 30)"], "outputs": [{"text": ["100"]}]}
     ]}))
     (p / "usage.txt").write_text("orderFee = 10\norderFee(1)\norderFees = 99\n")
+    go_steps = []
+    if shutil.which("gopls") or (Path.home() / "go/bin/gopls").is_file():
+        (p / "go.mod").write_text("module example.test/routes\n\ngo 1.22\n")
+        (p / "routes.go").write_text("package routes\n\nfunc Route(ctx string) string { return ctx }\n")
+        (p / "server.go").write_text('package routes\n\nfunc service() string { return Route("one") }\n'
+                                     'func server() string { return Route("two") }\n')
+        # Start with no outline. Then follow a usage back to the declaration.
+        go_steps = [
+            f"goto {p}/routes.go 2 7", "wait-active routes.go", "wait-caret 3", "sleep 400",
+            *command_click("editor-caret"), "wait-lsp ready", "wait-shown peek-usage:3", "wait-shown peek-usage:4",
+            "sleep 350", "shot go-references", "click peek-usage:4", "wait-active server.go", "wait-caret 4",
+            "wait-column 31", "sleep 400", *command_click("editor-caret"),
+            "wait-active routes.go", "wait-caret 3", "wait-column 6",
+        ]
     (p / "price.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
                                  '<circle cx="50" cy="50" r="45" fill="#328779"/></svg>')
     with sqlite3.connect(p / "prices.sqlite") as db:
@@ -81,7 +99,14 @@ def main():
         "wait-status idle", "shot stack",
         f"goto {p}/lib/failure.dart {int(trace[1]) - 1} {int(trace[2]) - 1}",
         "wait-active failure.dart", f"wait-caret {trace[1]}", f"wait-column {trace[2]}", "shot error-location",
+        *go_steps,
         f"goto {p}/src/lib.rs 0 8", "sleep 300", "action ide refs", "wait-lsp ready", "wait-shown lens-count:0:2",
+        "double-click function:0", "wait-shown peek-usage:2", "wait-shown peek-usage:6", "sleep 300", "shot rust-peek-refs",
+        "click peek-usage:2", "wait-active totals.rs", "wait-caret 2", "wait-hidden peek-usage:2",
+        "sleep 350", *command_click("editor-caret"), "wait-active lib.rs", "wait-shown function:0",
+        "sleep 350", *command_click("function:0"), "wait-shown peek-usage:2", "wait-shown peek-usage:6",
+        "key esc", "wait-hidden peek-usage:2",
+        f"goto {p}/src/lib.rs 0 8", "wait-shown lens:0", "sleep 300",
         "click lens:0", "wait-locations 2", "wait-shown usage:2", "sleep 400", "shot rust-refs",
         "click usage:2", "wait-active totals.rs", "wait-caret 2", "action ide split", "wait-shown side-line:1",
         "sleep 300", "shot split", "click side-text", "wait-active lib.rs",

@@ -51,6 +51,17 @@ enum Choice {
     NewTab,
 }
 
+// Codex keyring logins cannot always be verified from disk. A failed turn also
+// doesn't imply a bad login. Let the user retry explicitly, without changing failover.
+fn manual_target(pr: &AgentProfile, rt: &ProfileRuntime, auth: AuthStatus, now: Instant, unix: i64) -> bool {
+    if pr.agent == AgentKind::Codex {
+        return pr.enabled && auth != AuthStatus::NotSignedIn
+            && !matches!(rt.effective_state(now), ProfileState::RateLimited | ProfileState::Cooldown)
+            && !rt.is_quota_exhausted(pr, unix);
+    }
+    pr.enabled && rt.is_ready(pr, now) && auth != AuthStatus::Unknown
+}
+
 impl Choice {
     fn label(self) -> &'static str {
         match self {
@@ -442,14 +453,14 @@ impl App {
         let saved = is_agy && !device && self.is_agy_profile_saved(&pr.id);
         let current = picker.focus.profile.as_ref() == Some(&pr.id);
         let usage = Usage::new(pr, &rt, is_agy && !device, unix);
-        let ready = rt.is_ready(pr, now) && auth != AuthStatus::Unknown;
+        let ready = manual_target(pr, &rt, auth, now, unix);
         let choice = if !pr.enabled || (is_agy && (self.agy_vault_busy || self.agy_login_pending.is_some())) {
             None
         } else if auth == AuthStatus::NotSignedIn {
             Some(Choice::SignIn)
         } else if saved && (current || !picker.focus.live || picker.focus.agent != Some(pr.agent)) {
             Some(Choice::Device)
-        } else if current || (!ready && !saved) {
+        } else if current || (!ready && !saved && pr.agent != AgentKind::Codex) {
             None
         } else if picker.focus.live {
             Some(if picker.focus.agent == Some(pr.agent) { Choice::Switch } else { Choice::Handoff })
@@ -458,6 +469,7 @@ impl App {
         } else {
             None
         };
+        let blocked = !ready && !saved && choice.is_some_and(|c| c != Choice::SignIn);
         let fill = if current { style::over(p.menu, p.accent, if dark { 0.10 } else { 0.065 }) } else { Color32::TRANSPARENT };
         let outline = if current { Stroke::new(1.0, style::soft(p.accent, 0.38)) } else { Stroke::NONE };
         egui::Frame::NONE.fill(fill).stroke(outline).corner_radius(CornerRadius::same(9))
@@ -472,8 +484,12 @@ impl App {
                     let w = kit::button_width(ui, None, label, None, true);
                     let br = Rect::from_min_size(pos2(right - w, r.top()), vec2(w, 24.0));
                     let b = ui.scope_builder(egui::UiBuilder::new().max_rect(br), |ui| {
+                        if blocked { ui.disable(); }
                         kit::button_ex(ui, kit::Kind::Secondary, None, label, true)
                     }).inner;
+                    if blocked {
+                        b.clone().on_disabled_hover_text(t("This account is limited. Wait for the quota to reset."));
+                    }
                     #[cfg(debug_assertions)]
                     if ui.is_rect_visible(b.rect) { crate::devtest::record(format!("usage-action:{}", pr.id), b.rect); }
                     right = br.left() - 9.0;
@@ -550,7 +566,10 @@ impl App {
                     resp.on_hover_text(format!("{left}\n{source}"));
                 }
                 if let Some((id, intended)) = &picker.confirm && id == &pr.id {
-                    if choice == Some(*intended) {
+                    if !blocked && choice == Some(*intended) {
+                        if pr.agent == AgentKind::Codex && auth == AuthStatus::Unknown {
+                            ui.colored_label(p.warn, t("Login unverified. Codex may ask you to sign in."));
+                        }
                         self.confirm_usage_change(ui, pr, *intended, picker);
                     } else {
                         picker.confirm = None;
@@ -591,6 +610,38 @@ impl App {
                     line(ui, if !pr.enabled { t("Account disabled") } else { t("Quota exhausted") }, p.warn, style::medium(style::SMALL), 16.0);
                 }
             });
+    }
+
+    /// Settings and the usage menu both confirm against the tab that is live now.
+    pub(super) fn settings_codex_switch(&mut self, ui: &mut Ui, profiles: &[AgentProfile],
+        pr: &AgentProfile, rt: &ProfileRuntime, edge: egui::Pos2) -> Option<f32>
+    {
+        if pr.agent != AgentKind::Codex || !pr.enabled { return None; }
+        let focus = self.usage_focus(profiles);
+        if !focus.live || focus.agent != Some(pr.agent) || focus.profile.as_ref() == Some(&pr.id) { return None; }
+        let auth = self.effective_profile_auth(pr, rt);
+        let enabled = manual_target(pr, rt, auth, Instant::now(), profiles::now_unix_secs());
+        let w = kit::button_width(ui, Some(icons::USER_SWITCH), t("Switch"), None, true);
+        let br = Rect::from_min_size(edge - vec2(w, 12.0), vec2(w, 24.0));
+        let button = ui.scope_builder(egui::UiBuilder::new().max_rect(br), |ui| {
+            if !enabled { ui.disable(); }
+            kit::button_ex(ui, kit::Kind::Secondary, Some(icons::USER_SWITCH), t("Switch"), true)
+        }).inner.on_disabled_hover_text(t("This account is limited. Wait for the quota to reset."));
+        #[cfg(debug_assertions)]
+        crate::devtest::record(format!("profile-switch:{}", pr.id), button.rect);
+        if enabled {
+            let id = egui::Id::new(("confirm-codex", &pr.id, focus.pane, focus.generation, &focus.session, &focus.profile));
+            egui::Popup::menu(&button).id(id).width(340.0).show(|ui| {
+                ui.ctx().move_to_top(ui.layer_id());
+                ui.strong(tf("Switch this tab to {}?", &[&pr.id]));
+                if auth == AuthStatus::Unknown {
+                    ui.colored_label(style::pal(ui).warn, t("Login unverified. Codex may ask you to sign in."));
+                }
+                let mut picker = Picker { focus, ..Default::default() };
+                self.confirm_usage_change(ui, pr, Choice::Switch, &mut picker);
+            });
+        }
+        Some(br.left() - 10.0)
     }
 
     fn confirm_usage_change(&mut self, ui: &mut Ui, pr: &AgentProfile, choice: Choice, picker: &mut Picker) {
@@ -804,6 +855,26 @@ fn paint_usage_ring(
 mod tests {
     use super::*;
     use tc_agent::sessions::{QuotaBucket, QuotaGroup};
+
+    #[test]
+    fn manual_codex_retry_keeps_quota_and_sign_in_guards() {
+        let pr = AgentProfile { agent: AgentKind::Codex, enabled: true, ..Default::default() };
+        let now = Instant::now();
+        let mut rt = ProfileRuntime::default();
+        let allowed = |rt: &ProfileRuntime| manual_target(&pr, rt, rt.auth_status(&pr), now, profiles::now_unix_secs());
+        assert!(allowed(&rt));
+        rt.usage.signed_in = Some(false);
+        assert!(!allowed(&rt));
+        rt.usage.signed_in = Some(true);
+        rt.state = ProfileState::Error;
+        assert!(allowed(&rt));
+        assert!(!rt.is_ready(&pr, now));
+        rt.state = ProfileState::RateLimited;
+        assert!(!allowed(&rt));
+        rt.state = ProfileState::Idle;
+        rt.usage.window_5h.used_percent = Some(100.0);
+        assert!(!allowed(&rt));
+    }
 
     #[test]
     fn both_windows_are_visible_for_every_account_provider() {

@@ -39,17 +39,27 @@ impl Kind {
 #[derive(Clone, Debug)]
 pub(crate) struct Request {
     pub kind: Kind,
+    popup: bool,
     project: ProjectId,
     path: PathBuf,
     revision: u64,
-    at: usize,
+    pub(crate) at: usize,
     name: String,
     seq: u64,
 }
 
+impl Request {
+    // Some servers return the name, others the whole declaration. Restrict
+    // broad ranges to their first line so a recursive call still goes to its definition.
+    pub(crate) fn definition_here(&self, origin: lt::Position, path: &Path, range: &lt::Range) -> bool {
+        origin.line == range.start.line && (origin == range.start || range.start < origin && origin < range.end)
+            && (path == self.path || crate::paths::canonical(path) == crate::paths::canonical(&self.path))
+    }
+}
+
 struct Results {
     req: Request,
-    items: Vec<LocItem>,
+    items: Arc<[LocItem]>,
     query: String,
     filter: usize,
     limited: bool,
@@ -188,6 +198,8 @@ pub(crate) struct Navigation {
 }
 
 impl Navigation {
+    pub(super) fn peek_open(&self) -> bool { self.peek.is_some() }
+
     pub(crate) fn call_failed(&mut self, req: &Request, branch: &[usize]) {
         if let Some(res) = self.results.get_mut(&req.project).filter(|r| r.req.seq == req.seq)
             && let Some(tree) = &mut res.calls && let Some(node) = branch_mut(&mut tree.nodes, branch)
@@ -202,14 +214,15 @@ impl Navigation {
         self.invalidate();
     }
 
-    pub fn begin(&mut self, project: ProjectId, path: PathBuf, revision: u64, at: usize, name: String, kind: Kind) -> Request {
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin(&mut self, project: ProjectId, path: PathBuf, revision: u64, at: usize, name: String, kind: Kind, popup: bool) -> Request {
         self.seq += 1;
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::default();
         self.pending = None;
         self.peek = None;
-        if kind != Kind::Peek { self.results.remove(&project); }
-        Request { project, path, revision, at, name, kind, seq: self.seq }
+        if !popup { self.results.remove(&project); }
+        Request { project, path, revision, at, name, kind, popup, seq: self.seq }
     }
 
     pub fn invalidate(&mut self) {
@@ -258,7 +271,7 @@ impl Results {
     fn new(req: Request, mut items: Vec<LocItem>, limited: bool) -> Self {
         items.sort_by(|a, b| (&a.path, a.line, a.col).cmp(&(&b.path, b.line, b.col)));
         items.dedup_by(|a, b| a.path == b.path && a.line == b.line && a.col == b.col);
-        Self { req, items, limited, query: String::new(), filter: 0, calls: None }
+        Self { req, items: items.into(), limited, query: String::new(), filter: 0, calls: None }
     }
 }
 
@@ -266,6 +279,52 @@ fn is_test(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
     name.starts_with("test_") || [".test.", ".spec.", "_test."].iter().any(|s| name.contains(s))
         || path.iter().any(|p| matches!(p.to_str(), Some("test" | "tests" | "__tests__")))
+}
+
+fn reference_rows(ui: &mut Ui, root: &Path, res: &mut Results) -> Option<(Action, bool)> {
+    let p = style::pal(ui);
+    let mut jump = None;
+    let mut beside = false;
+    if res.limited { ui.weak(t("Partial results: search limit reached.")); }
+    result_filters(ui, &mut res.query, &mut res.filter);
+    ui.separator();
+    if res.items.is_empty() { ui.weak(t("No references found.")); }
+    let query = res.query.to_lowercase();
+    egui::ScrollArea::vertical().id_salt(("references", res.req.seq)).show(ui, |ui| {
+        for group in res.items.chunk_by(|a,b| a.path == b.path) {
+            let path = &group[0].path;
+            let name = path.strip_prefix(root).unwrap_or(path);
+            if res.filter != 0 && is_test(name) != (res.filter == 2) { continue; }
+            let show_all = query.is_empty() || name.to_string_lossy().to_lowercase().contains(&query);
+            let matches = |item: &&LocItem| show_all || item.label.to_lowercase().contains(&query);
+            let count = group.iter().filter(matches).count();
+            if count == 0 { continue; }
+            egui::CollapsingHeader::new(format!("{}  ({count})", name.display())).default_open(true).id_salt(path).show(ui, |ui| {
+                for item in group.iter().filter(matches) {
+                    ui.horizontal(|ui| {
+                        let split = kit::icon_button_ex(ui, icons::ARROW_SQUARE_OUT, t("Open to Side"), false, 20.0).clicked();
+                        let mut job = egui::text::LayoutJob::default();
+                        let normal = egui::TextFormat::simple(style::mono(style::DATA), p.text);
+                        job.append(&format!("{}   ", item.line + 1), 0.0, egui::TextFormat::simple(style::mono(style::DATA), p.text_faint));
+                        if !res.req.name.is_empty() && let Some((left, right)) = item.label.split_once(&res.req.name) {
+                            job.append(left, 0.0, normal.clone());
+                            job.append(&res.req.name, 0.0, egui::TextFormat::simple(style::mono_semibold(style::DATA), p.accent_text));
+                            job.append(right, 0.0, normal);
+                        } else { job.append(&item.label, 0.0, normal); }
+                        let r = ui.add(egui::Label::new(job).truncate().sense(egui::Sense::click()));
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record(format!("{}:{}", if res.req.popup { "peek-usage" } else { "usage" }, item.line + 1), r.rect);
+                        if split || r.clicked() {
+                            jump = Some(Action::GotoLocation(item.path.clone(), item.line, item.col));
+                            beside = split;
+                        }
+                        r.on_hover_ui(|ui| { ui.strong(t("Open in editor tab")); ui.monospace(&item.detail); });
+                    });
+                }
+            });
+        }
+    });
+    jump.map(|action| (action, beside))
 }
 
 impl App {
@@ -331,7 +390,9 @@ impl App {
                 for (n, line) in text.lines().enumerate() {
                     for (at, _) in line.match_indices(&req.name) {
                         if line[..at].chars().next_back().is_some_and(ident) || line[at + req.name.len()..].chars().next().is_some_and(ident) { continue; }
-                        rows.push(line_item(&path, &text, &ix, n, line[..at].chars().count()));
+                        let col = line[..at].chars().count();
+                        if req.popup && path == req.path && ix.line_start(n) + col == req.at { continue; }
+                        rows.push(line_item(&path, &text, &ix, n, col));
                         if rows.len() == 1000 { limited = true; break 'files; }
                     }
                 }
@@ -347,28 +408,43 @@ impl App {
                 self.lsp.navigation.refresh = Some((root, due));
             } else {
                 self.lsp.refresh_annotations(&root);
-                let retry = self.active.and_then(|id| self.lsp.navigation.results.get(&id))
+                // A server can answer before its workspace index is ready. Retry only
+                // the still-visible search, preserving the surface the user chose.
+                let nav = &self.lsp.navigation;
+                let retry = nav.peek.as_ref().or_else(|| self.active.and_then(|id| nav.results.get(&id)))
                     .filter(|res| res.req.kind == Kind::References && res.items.is_empty() && res.req.path.starts_with(&root)
-                        && self.navigation_current(&res.req) && self.panel_tab(res.req.project) == Some(PanelTab::References))
-                    .map(|res| res.req.at);
-                if let Some(at) = retry {
-                    self.ide_cmd(&self.ctx.clone(), crate::lsp::IdeCmd::ReferencesAt(at));
+                        && self.navigation_current(&res.req) && (res.req.popup || self.panel_tab(res.req.project) == Some(PanelTab::References)))
+                    .map(|res| if res.req.popup { crate::lsp::IdeCmd::PeekReferencesAt(res.req.at) }
+                        else { crate::lsp::IdeCmd::ReferencesAt(res.req.at) });
+                if let Some(cmd) = retry {
+                    self.ide_cmd(&self.ctx.clone(), cmd);
                 }
             }
         }
         if let Some(rx) = &self.lsp.navigation.pending && let Ok(result) = rx.try_recv() {
             self.lsp.navigation.pending = None;
             if !self.navigation_current(&result.req) { return; }
-            if result.req.kind == Kind::Peek {
-                self.lsp.navigation.peek = Some(result);
-            } else {
-                if result.req.kind == Kind::References && !result.limited
-                    && let Some(f) = self.editors.get(&result.req.project).and_then(|e| e.file())
-                    && let Some((start, _)) = crate::lsp::word_range(&f.text, result.req.at)
-                    && let Some(count) = self.lsp.navigation.lenses.get_mut(&(f.path.clone(), f.rev, start))
-                {
+            let req = &result.req;
+            if req.kind == Kind::References && !result.limited
+                && let Some(f) = self.editors.get(&req.project).and_then(|e| e.file())
+                && let Some((start, end)) = crate::lsp::word_range(&f.text, req.at)
+            {
+                if let Some(count) = self.lsp.navigation.lenses.get_mut(&(f.path.clone(), f.rev, start)) {
                     *count = Some(result.items.len());
                 }
+                // The panel may still show an earlier answer for this declaration.
+                if req.popup && let Some(panel) = self.lsp.navigation.results.get_mut(&req.project)
+                    && matches!(panel.req.kind, Kind::References | Kind::Text) && panel.req.path == req.path
+                    && panel.req.revision == req.revision && (start..=end).contains(&panel.req.at)
+                {
+                    panel.req.kind = Kind::References;
+                    panel.items = result.items.clone();
+                    panel.limited = false;
+                }
+            }
+            if result.req.popup {
+                self.lsp.navigation.peek = Some(result);
+            } else {
                 self.lsp.navigation.results.insert(result.req.project, result);
                 if !matches!(self.dialog, Some(crate::app::Dialog::Delegate(_))) {
                     self.switch_panel(PanelTab::References, false);
@@ -460,45 +536,10 @@ impl App {
             if origin.is_some_and(|f| f.rev != res.req.revision) {
                 ui.colored_label(p.warn, t("Source changed. Repeat the search to refresh results."));
             }
-            if res.limited { ui.weak(t("Partial results: search limit reached.")); }
-            result_filters(ui, &mut res.query, &mut res.filter);
-            ui.separator();
-            if res.items.is_empty() { ui.weak(t("No references found.")); }
-            let query = res.query.to_lowercase();
-            egui::ScrollArea::vertical().id_salt(("references", res.req.seq)).show(ui, |ui| {
-                for group in res.items.chunk_by(|a,b| a.path == b.path) {
-                    let path = &group[0].path;
-                    let name = path.strip_prefix(&root).unwrap_or(path);
-                    if res.filter != 0 && is_test(name) != (res.filter == 2) { continue; }
-                    let show_all = query.is_empty() || name.to_string_lossy().to_lowercase().contains(&query);
-                    let matches = |item: &&LocItem| show_all || item.label.to_lowercase().contains(&query);
-                    let count = group.iter().filter(matches).count();
-                    if count == 0 { continue; }
-                    egui::CollapsingHeader::new(format!("{}  ({count})", name.display())).default_open(true).id_salt(path).show(ui, |ui| {
-                        for item in group.iter().filter(matches) {
-                            ui.horizontal(|ui| {
-                                let split = kit::icon_button_ex(ui, icons::ARROW_SQUARE_OUT, t("Open to Side"), false, 20.0).clicked();
-                                let mut job = egui::text::LayoutJob::default();
-                                let normal = egui::TextFormat::simple(style::mono(style::DATA), p.text);
-                                job.append(&format!("{}   ", item.line + 1), 0.0, egui::TextFormat::simple(style::mono(style::DATA), p.text_faint));
-                                if !res.req.name.is_empty() && let Some((left, right)) = item.label.split_once(&res.req.name) {
-                                    job.append(left, 0.0, normal.clone());
-                                    job.append(&res.req.name, 0.0, egui::TextFormat::simple(style::mono_semibold(style::DATA), p.accent_text));
-                                    job.append(right, 0.0, normal);
-                                } else { job.append(&item.label, 0.0, normal); }
-                                let r = ui.add(egui::Label::new(job).truncate().sense(egui::Sense::click()));
-                                #[cfg(debug_assertions)]
-                                crate::devtest::record(format!("usage:{}", item.line + 1), r.rect);
-                                if split || r.clicked() {
-                                    jump = Some(Action::GotoLocation(item.path.clone(), item.line, item.col));
-                                    beside = split;
-                                }
-                                r.on_hover_ui(|ui| { ui.monospace(&item.detail); });
-                            });
-                        }
-                    });
-                }
-            });
+            if let Some((action, split)) = reference_rows(ui, &root, res) {
+                jump = Some(action);
+                beside = split;
+            }
         });
         if let Some(jump) = jump {
             self.remember_place();
@@ -512,14 +553,46 @@ impl App {
 
     pub(super) fn peek_ui(&mut self, ctx: &egui::Context) {
         if self.overlay_open() { return; }
-        let Some(result) = self.lsp.navigation.peek.take() else { return };
+        let Some(mut result) = self.lsp.navigation.peek.take() else { return };
         if !self.navigation_current(&result.req) { return; }
         let mut open = !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if result.req.kind != Kind::Peek {
+            let Some(root) = self.project(result.req.project).map(|p| p.path.clone()) else { return };
+            let mut chosen = None;
+            let title = format!("{}   ·   {} ({})", result.req.name, result.req.kind.label(), result.items.len());
+            let size = ctx.content_rect().size();
+            let extent = egui::vec2(590.0, 320.0).min(size * 0.8);
+            let mut pos = ctx.pointer_hover_pos().unwrap_or(ctx.content_rect().center());
+            pos.x -= 30.0;
+            pos.y += if pos.y + extent.y + 72.0 < ctx.content_rect().bottom() { 22.0 } else { -extent.y - 72.0 };
+            let window = egui::Window::new(title).id(egui::Id::new("peek-references"))
+                .open(&mut open).collapsible(false).default_pos(pos).default_size(extent)
+                .show(ctx, |ui| {
+                    if result.req.kind == Kind::Text {
+                        ui.colored_label(style::pal(ui).warn, t("Server unavailable. Names may refer to different symbols."));
+                    }
+                    chosen = reference_rows(ui, &root, &mut result);
+                });
+            if let Some((action, split)) = chosen {
+                self.remember_place();
+                if let Some(e) = self.editors.get_mut(&result.req.project) && let Some(f) = e.file_mut() {
+                    f.preview = false;
+                    if split {
+                        e.side = Some(f.path.clone());
+                        e.side_left = true;
+                    }
+                }
+                self.actions.push(action);
+            } else if open && !window.is_some_and(|w| w.response.clicked_elsewhere()) {
+                self.lsp.navigation.peek = Some(result);
+            }
+            return;
+        }
         let mut jump = None;
         egui::Window::new(format!("{} / {}", result.req.kind.label(), result.req.name)).id(egui::Id::new("peek"))
             .open(&mut open).default_width(540.0).vscroll(true).show(ctx, |ui| {
                 if result.items.is_empty() { ui.weak(t("No definition found.")); }
-                for item in &result.items {
+                for item in result.items.iter() {
                     let r = ui.link(format!("{}:{}", item.path.display(), item.line + 1));
                     #[cfg(debug_assertions)]
                     crate::devtest::record("peek-definition", r.rect);
@@ -611,6 +684,21 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_click_distinguishes_definition_from_calls() {
+        let path = Path::new("routes.go");
+        let req = Navigation::default().begin(1, path.into(), 0, 5, "Route".into(), Kind::References, true);
+        let name = lt::Position::new(0, 5);
+        let range = lt::Range::new(name, lt::Position::new(0, 10));
+        assert!(req.definition_here(name, path, &range));
+        assert!(req.definition_here(name, path, &lt::Range::new(name, name)));
+        assert!(!req.definition_here(name, Path::new("server.go"), &range));
+        assert!(!req.definition_here(range.end, path, &range));
+        let body = lt::Range::new(lt::Position::new(0, 0), lt::Position::new(3, 1));
+        assert!(req.definition_here(name, path, &body));
+        assert!(!req.definition_here(lt::Position::new(1, 8), path, &body));
+    }
 
     #[test]
     fn recursive_branches_keep_opaque_server_data_and_direction() {

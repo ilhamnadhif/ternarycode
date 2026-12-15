@@ -1423,7 +1423,8 @@ impl App {
             if !resp.changed() { file.structure.guides(ui, galley, origin, file.caret, &p); }
             if !primary { return; }
             // Diagnostics, ⌘-click, hover and what typing asks of the language server.
-            geom = Some(super::ide_ui::overlay(ui, &output, file, diags, ide, &p, features, &triggers, &mut ide_cmds));
+            geom = Some(super::ide_ui::overlay(ui, &output, file, diags, ide, &p, features, &triggers,
+                outline.zip(enc).map(|((_, items), encoding)| (items.as_slice(), encoding)), &mut ide_cmds));
             if let Some((_, ix)) = &file.index {
                 if let Some((_, items)) = outline && let Some(s) = items.iter()
                     .filter(|s| (s.start as usize) < first && s.end as usize > first + 1)
@@ -1480,6 +1481,12 @@ impl App {
                         let line = s.position.line as usize;
                         if !(first..last_row).contains(&line) || galley.rows[line].size.y == 0.0 { continue; }
                         let at = ix.char_index(&file.text, s.position, enc);
+                        #[cfg(debug_assertions)]
+                        {
+                            let start = galley.pos_from_cursor(egui::text::CCursor::new(at));
+                            let end = galley.pos_from_cursor(egui::text::CCursor::new(at + s.name.chars().count()));
+                            crate::devtest::record(format!("function:{line}"), start.union(end).translate(origin.to_vec2()));
+                        }
                         let key = (path.clone(), *rev, at);
                         if !nav.lenses.contains_key(&key) && asked < lens_slots && nav.lenses.len() < 256 {
                             nav.lenses.insert(key.clone(), None);

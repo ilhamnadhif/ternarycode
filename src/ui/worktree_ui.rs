@@ -82,7 +82,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = 10.0;
             let r = ui.add_enabled_ui(flag.is_some(), |ui| kit::switch(ui, &mut skip)).inner;
             #[cfg(debug_assertions)]
-            crate::devtest::record("skip-permissions", r.rect);
+            if ui.is_rect_visible(r.rect) { crate::devtest::record("skip-permissions", r.rect); }
             if r.on_hover_text(t("The agent runs every tool without asking you.")).changed()
                 && let Some(a) = agent
             {

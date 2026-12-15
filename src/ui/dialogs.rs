@@ -569,7 +569,7 @@ impl App {
                         if *then > 0
                             && let Some(preset) = presets.get(*then - 1)
                         {
-                            self.actions.push(Action::RunAgent(preset.id.clone(), crate::actions::Launch::New, 0));
+                            self.actions.push(Action::RunAgent(preset.id.clone(), crate::actions::Launch::New, 0, None));
                         }
                         keep = false;
                     }
@@ -599,8 +599,8 @@ impl App {
                     }
                 }
                 Dialog::Delegate(form) => keep = self.delegate_dialog(ui, form),
-                Dialog::RunAgent { selected, session, place, wt, models } => {
-                    keep = self.run_agent_dialog(ui, selected, session, place, wt, models, enter);
+                Dialog::RunAgent { selected, place, wt, options } => {
+                    keep = self.run_agent_dialog(ui, selected, place, wt, options, enter);
                 }
                 Dialog::MergeWorktree { id, commit_first, message, message_init, committing, error } => {
                     keep = self.merge_worktree_dialog(ui, *id, commit_first, message, message_init, committing, error, enter);
@@ -1062,6 +1062,10 @@ impl App {
                     }
                 }
             });
+        #[cfg(debug_assertions)]
+        if matches!(dialog, Dialog::RunAgent { .. }) {
+            crate::devtest::record("run-dialog", modal.response.rect);
+        }
         if !account_popup_was_open && modal.should_close() {
             keep = false;
             // As its Cancel: back to the integrations it was asked from.
@@ -1443,7 +1447,8 @@ impl App {
     /// The Run Agent dialog: which agent, whether to continue its last session,
     /// and where it runs. Returns whether it stays open.
     #[allow(clippy::too_many_arguments)]
-    fn run_agent_dialog(&mut self, ui: &mut Ui, selected: &mut usize, session: &mut usize, place: &mut usize, wt: &mut crate::worktree::Form, models: &mut Picker, enter: bool) -> bool {
+    fn run_agent_dialog(&mut self, ui: &mut Ui, selected: &mut usize, place: &mut usize, wt: &mut crate::worktree::Form, options: &mut crate::app::RunOptions, enter: bool) -> bool {
+        let crate::app::RunOptions { session, models, account, filter } = options;
         use crate::actions::Launch;
         let p = style::pal(ui);
         let dark = ui.visuals().dark_mode;
@@ -1480,6 +1485,8 @@ impl App {
         });
         *selected = (*selected).min(n.saturating_sub(1));
         if *selected != before {
+            *account = None;
+            filter.clear();
             *session = 0;
             *models = Picker::default();
         }
@@ -1508,9 +1515,20 @@ impl App {
         }
         let chosen = presets.get(*selected).cloned();
         let agent = chosen.as_ref().and_then(|x| x.agent);
+        // Pin the account while this dialog is open. A quota refresh must not silently
+        // redirect a selected session or a model to another profile.
+        let target = chosen.clone().and_then(|pr| self.model_target(pr, self.active, account.as_deref()).ok());
+        if account.is_none() {
+            *account = target.as_ref().and_then(|t| t.profile.as_ref()).map(|p| p.id.clone());
+        }
+        let accounts: Vec<_> = self.effective_profiles().into_iter()
+            .filter(|p| p.enabled && Some(p.agent) == agent && p.agent != AgentKind::Antigravity)
+            .map(|p| p.id).collect();
+        let mut next_account = None;
+        let mut next_agent = None;
         let resume_cmd = chosen.as_ref().and_then(|x| x.resume.clone()).filter(|r| !r.trim().is_empty());
-        let rows = match (agent, project.as_ref()) {
-            (Some(a), Some(x)) if tc_agent::sessions::listable(a) => match self.sessions(a, &x.2) {
+        let rows = match (agent, project.as_ref(), target.as_ref()) {
+            (Some(a), Some(x), Some(target)) if tc_agent::sessions::listable(a) => match self.sessions(a, &x.2, target.config_roots()) {
                 None => Rows::Listing,
                 Some(list) => Rows::Sessions(list.to_vec()),
             },
@@ -1525,7 +1543,6 @@ impl App {
             _ => 0,
         };
         // ↑ ↓ choose the session.
-        let mut moved = false;
         let sessions_shown = !wt.on;
         ui.input(|i| {
             if !sessions_shown || menu_open {
@@ -1533,18 +1550,13 @@ impl App {
             }
             if i.key_pressed(Key::ArrowDown) {
                 *session = (*session + 1) % (count + 1);
-                moved = true;
             }
             if i.key_pressed(Key::ArrowUp) {
                 *session = (*session + count) % (count + 1);
-                moved = true;
             }
         });
         *session = (*session).min(count);
-        if models.target.is_some() {
-            let current = chosen.clone().and_then(|pr| self.model_target(pr, self.active, None).ok());
-            if current != models.target { *models = Picker::default(); }
-        }
+        if models.target.is_some() && models.target != target { *models = Picker::default(); }
         let new_command = |preset: &tc_core::agent::Preset| models.selection()
             .map_or_else(|| preset.command.clone(), |m| m.command(preset));
 
@@ -1632,6 +1644,13 @@ impl App {
             .unwrap_or_default();
 
         let mut run = enter && !menu_open;
+        // Reserve the same viewport for every preset. Only the two columns scroll,
+        // leaving the command preview and footer in place as options change.
+        let header_h = ui.min_rect().height();
+        let footer_h = style::CONTROL_H + 24.0;
+        let body_chrome = 10.0 + 12.0 + RUN_COMMAND_H + 18.0;
+        let available = ui.ctx().content_rect().height() - 34.0 - header_h - body_chrome - footer_h;
+        let column_h = available.clamp(100.0, 400.0);
         body(ui, |ui| {
             let inner_w = ui.available_width();
             let list_w = RUN_AGENT_LIST_W.min((inner_w * 0.32).round());
@@ -1640,14 +1659,18 @@ impl App {
                 // ----- the agents, in an inset well -------------------------------------------
                 egui::Frame::NONE.fill(p.inset).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(6)).show(ui, |ui| ui.vertical(|ui| {
                     ui.set_width(list_w - 12.0);
-                    egui::ScrollArea::vertical().id_salt("run-agent-presets").max_height(420.0).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let presets_h = column_h - 12.0 - 36.0 - 2.0;
+                    let list_scroll = egui::ScrollArea::vertical().id_salt("run-agent-presets")
+                        .min_scrolled_height(presets_h).max_height(presets_h).auto_shrink([false, false]);
+                    list_scroll.show(ui, |ui| {
                         ui.set_width(list_w - 12.0);
-                        ui.spacing_mut().item_spacing.y = 2.0;
                         for (i, preset) in presets.iter().enumerate() {
                             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
                             #[cfg(debug_assertions)]
                             crate::devtest::record(format!("agent:{}", preset.id), rect);
                             let on = i == *selected;
+                            if on && before != *selected { ui.scroll_to_rect(rect, None); }
                             let painter = ui.painter();
                             if on {
                                 painter.rect_filled(rect.translate(vec2(0.0, 1.0)), CornerRadius::same(9), Color32::from_black_alpha(if dark { 64 } else { 18 }));
@@ -1666,7 +1689,7 @@ impl App {
                                 kit::paint_kbd_text(painter, pos2(right - kw, cy), &key, &p);
                                 right -= kw + 12.0;
                             }
-                            if no_hooks.get(i).copied().unwrap_or(false) {
+                            if list_w >= 240.0 && no_hooks.get(i).copied().unwrap_or(false) {
                                 let g = painter.layout_no_wrap(t("no hooks").to_string(), FontId::proportional(style::SMALL), p.warn);
                                 right -= g.size().x;
                                 painter.galley(pos2(right, cy - g.size().y / 2.0), g, p.warn);
@@ -1684,32 +1707,36 @@ impl App {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
                             if resp.clicked() && *selected != i {
-                                *selected = i;
-                                *session = 0;
-                                *models = Picker::default();
+                                next_agent = Some(i);
                             }
                             if resp.double_clicked() {
                                 run = true;
                             }
                         }
-                        // A preset of your own: Settings → Agents.
-                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
-                        if resp.hovered() {
-                            ui.painter().rect_filled(rect, CornerRadius::same(9), p.hover);
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        let c = if resp.hovered() { p.text } else { p.text_muted };
-                        ui.painter().text(pos2(rect.left() + 12.0 + 7.0, rect.center().y), Align2::CENTER_CENTER, icons::PLUS, style::icon_font(14.0), p.text_faint);
-                        ui.painter().text(pos2(rect.left() + 12.0 + 14.0 + 8.0, rect.center().y), Align2::LEFT_CENTER, t("Add a preset…"), FontId::proportional(style::SMALL), c);
-                        if resp.clicked() {
-                            self.actions.push(Action::Integrations);
-                            keep = false;
-                        }
                     });
+                    // Keep Add a preset reachable even when the list overflows.
+                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(rect, CornerRadius::same(9), p.hover);
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let c = if resp.hovered() { p.text } else { p.text_muted };
+                    ui.painter().text(pos2(rect.left() + 12.0 + 7.0, rect.center().y), Align2::CENTER_CENTER, icons::PLUS, style::icon_font(14.0), p.text_faint);
+                    ui.painter().text(pos2(rect.left() + 12.0 + 14.0 + 8.0, rect.center().y), Align2::LEFT_CENTER, t("Add a preset…"), FontId::proportional(style::SMALL), c);
+                    if resp.clicked() {
+                        self.actions.push(Action::Integrations);
+                        keep = false;
+                    }
                 }));
                 // ----- what to run --------------------------------------------------------------
-                ui.vertical(|ui| {
-                    let w = (inner_w - list_w - 20.0).max(200.0);
+                let w = inner_w - list_w - 20.0;
+                let (options_rect, _) = ui.allocate_exact_size(vec2(w, column_h), Sense::hover());
+                #[cfg(debug_assertions)]
+                crate::devtest::record("run-options", options_rect);
+                let mut options_ui = ui.new_child(egui::UiBuilder::new().max_rect(options_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)));
+                let options_scroll = egui::ScrollArea::both().id_salt(("run-agent-options", *selected)).auto_shrink([false, false]);
+                options_scroll.show(&mut options_ui, |ui| {
                     ui.set_width(w);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let mut first_row = true;
@@ -1720,11 +1747,11 @@ impl App {
                             ui.painter().hline(ui.max_rect().x_range(), y + 0.5, Stroke::new(1.0, p.border));
                         }
                         first_row = false;
-                        egui::Frame::NONE.inner_margin(Margin::symmetric(0, 12)).show(ui, |ui| {
+                        egui::Frame::NONE.inner_margin(Margin::symmetric(0, 10)).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal_top(|ui| {
                                 ui.spacing_mut().item_spacing.x = 12.0;
-                                let (r, _) = ui.allocate_exact_size(vec2(96.0, 16.0), Sense::hover());
+                                let (r, _) = ui.allocate_exact_size(vec2(96.0, style::CONTROL_H), Sense::hover());
                                 ui.painter().text(r.left_center(), Align2::LEFT_CENTER, label, FontId::proportional(style::SMALL), p.text_muted);
                                 ui.vertical(|ui| {
                                     ui.set_width(ui.available_width());
@@ -1756,9 +1783,36 @@ impl App {
                             }
                         });
                     }
-                    if (wt.on || *session == 0) && agent.is_some_and(|a| a != AgentKind::Custom) && let Some(preset) = &chosen {
-                        option_row(ui, t("Model"), &mut |ui| self.run_model_picker(ui, preset, models, None, Some(t("Preset default"))));
-                    }
+                    // Preserve the row positions for single-account providers and resumed sessions.
+                    let value = |ui: &mut Ui, text: &str| {
+                        ui.horizontal(|ui| {
+                            ui.set_height(style::CONTROL_H);
+                            ui.add_space(10.0);
+                            ui.add(egui::Label::new(RichText::new(text).size(style::BODY).color(p.text_muted))
+                                .truncate()).on_hover_text(text);
+                        });
+                    };
+                    option_row(ui, t("Account"), &mut |ui| {
+                        if let Some(id) = account.as_deref() && accounts.len() > 1 {
+                            let names: Vec<_> = accounts.iter().map(String::as_str).collect();
+                            if let Some(i) = kit::select(ui, "run-account", id, &names, 186.0)
+                                && accounts[i] != id
+                            {
+                                next_account = Some(accounts[i].clone());
+                            }
+                        } else {
+                            value(ui, account.as_deref().unwrap_or_else(|| t("CLI default")));
+                        }
+                    });
+                    option_row(ui, t("Model"), &mut |ui| {
+                        if !wt.on && *session != 0 {
+                            value(ui, t("Uses the resumed session’s settings"));
+                        } else if agent.is_some_and(|a| a != AgentKind::Custom) && let Some(preset) = &chosen {
+                            self.run_model_picker(ui, preset, models, account.as_deref(), Some(t("Preset default")));
+                        } else {
+                            value(ui, t("Preset default"));
+                        }
+                    });
                     if wt.on
                         && let Some(r) = &root
                     {
@@ -1769,82 +1823,119 @@ impl App {
                     } else {
                         // The session: a new one, or one to continue.
                         option_row(ui, t("Session"), &mut |ui: &mut Ui| {
-                            egui::ScrollArea::vertical().id_salt("run-agent-sessions").max_height(226.0).auto_shrink([false, true]).show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                // One row: a radio, two lines, and a pill at the right.
-                                let mut row = |ui: &mut Ui, index: usize, title: &str, sub: &str, pill: bool| {
-                                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
-                                    #[cfg(debug_assertions)]
-                                    crate::devtest::record(format!("session:{index}"), rect);
-                                    let on = index == *session;
-                                    if on && moved {
-                                        ui.scroll_to_rect(rect, None);
-                                    }
-                                    let painter = ui.painter_at(rect);
-                                    if on {
-                                        painter.rect_filled(rect, CornerRadius::same(8), p.accent_tint);
-                                    } else if resp.hovered() {
-                                        painter.rect_filled(rect, CornerRadius::same(8), p.hover);
-                                    }
-                                    let cy = rect.center().y;
-                                    // The radio (14).
-                                    let rc = pos2(rect.left() + 12.0 + 7.0, cy);
-                                    if on {
-                                        painter.circle_filled(rc, 7.0, p.accent);
-                                        painter.circle_filled(rc, 3.0, Color32::WHITE);
-                                    } else {
-                                        painter.circle_stroke(rc, 6.25, Stroke::new(1.5, p.border_heavy));
-                                    }
-                                    let x = rect.left() + 12.0 + 14.0 + 12.0;
-                                    let mut right = rect.right() - 12.0;
-                                    if pill {
-                                        let text = t("Open in a pane");
-                                        let w = kit::state_pill_width(&painter, tc_core::status::Status::Running, text);
-                                        kit::paint_state_pill(&painter, pos2(right - w, cy), tc_core::status::Status::Running, text, &p, dark);
-                                        right -= w + 12.0;
-                                    }
-                                    let font = if on { style::medium(style::BODY) } else { FontId::proportional(style::BODY) };
-                                    let mut job = egui::text::LayoutJob::simple_singleline(title.to_string(), font, p.text);
-                                    job.wrap = egui::text::TextWrapping::truncate_at_width((right - x).max(20.0));
-                                    let g = painter.layout_job(job);
-                                    painter.galley(pos2(x, cy - 17.0 + (18.0 - g.size().y) / 2.0), g, p.text);
-                                    let mut job = egui::text::LayoutJob::simple_singleline(sub.to_string(), style::mono(style::DATA), p.text_faint);
-                                    job.wrap = egui::text::TextWrapping::truncate_at_width((right - x).max(20.0));
-                                    let g = painter.layout_job(job);
-                                    painter.galley(pos2(x, cy + 3.0 + (14.0 - g.size().y) / 2.0), g, p.text_faint);
-                                    if resp.hovered() && !on {
-                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    }
-                                    if resp.clicked() {
-                                        *session = index;
-                                    }
-                                    if resp.double_clicked() {
-                                        run = true;
-                                    }
-                                };
-                                row(ui, 0, t("New session"), &new_session_line, false);
-                                let quiet = |ui: &mut Ui, text: &str| {
-                                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-                                    ui.painter().text(pos2(r.left() + 12.0 + 14.0 + 12.0, r.center().y), Align2::LEFT_CENTER, text, FontId::proportional(style::SMALL), p.text_faint);
-                                };
-                                match &rows {
-                                    Rows::Listing => quiet(ui, t("Looking for sessions…")),
-                                    Rows::Sessions(v) if v.is_empty() => quiet(ui, t("No earlier sessions in this project.")),
-                                    Rows::Sessions(v) => {
-                                        for (k, s) in v.iter().enumerate() {
-                                            let mut sub = vec![tf("{} ago", &[&ago(s.updated)])];
-                                            if let Some(b) = &s.branch {
-                                                sub.push(b.clone());
+                            let label = match (&rows, *session) {
+                                (Rows::Sessions(list), i) if i > 0 => list[i - 1].title.as_str(),
+                                (Rows::Last(_), 1) => t("Last session"),
+                                _ => t("New session"),
+                            };
+                            let width = ui.available_width();
+                            let (rect, button) = ui.allocate_exact_size(vec2(width, style::CONTROL_H), Sense::click());
+                            let button = button.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label);
+                            #[cfg(debug_assertions)]
+                            crate::devtest::record("run-session", rect);
+                            let painter = ui.painter_at(rect);
+                            painter.rect(rect, 7, if button.hovered() { p.hover } else { p.surface },
+                                Stroke::new(1.0, p.border_strong), egui::StrokeKind::Inside);
+                            let mut job = egui::text::LayoutJob::simple_singleline(label.into(), style::medium(style::BODY), p.text);
+                            job.wrap = egui::text::TextWrapping::truncate_at_width((width - 40.0).max(1.0));
+                            let g = painter.layout_job(job);
+                            painter.galley(pos2(rect.left() + 10.0, rect.center().y - g.size().y / 2.0), g, p.text);
+                            painter.text(rect.right_center() - vec2(11.0, 0.0), Align2::RIGHT_CENTER, icons::CARET_DOWN, style::icon_font(12.0), p.text_muted);
+                            if button.clicked() { filter.clear(); }
+                            egui::Popup::menu(&button).width(width).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                                ui.ctx().move_to_top(ui.layer_id());
+                                ui.set_width(width - 16.0);
+                                kit::menu_body(ui);
+                                let field = kit::filter_field(ui, egui::Id::new("run-session-filter"), filter,
+                                    Some(icons::MAGNIFYING_GLASS), t("Search sessions, branches or IDs"), ui.available_width());
+                                if button.clicked() || ui.memory(|m| m.focused().is_none()) { field.request_focus(); }
+                                #[cfg(debug_assertions)]
+                                crate::devtest::record("run-session-filter", field.rect);
+                                let query = filter.trim().to_lowercase();
+                                egui::ScrollArea::vertical().id_salt(("run-agent-sessions", &query, &account))
+                                    .max_height(238.0).auto_shrink([false, true]).show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    // One row: a radio, two lines, and a pill at the right.
+                                    let mut row = |ui: &mut Ui, index: usize, title: &str, sub: &str, pill: bool| {
+                                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
+                                        #[cfg(debug_assertions)]
+                                        if ui.is_rect_visible(rect) {
+                                            crate::devtest::record(format!("session:{index}"), rect);
+                                            if let Rows::Sessions(list) = &rows && index > 0 {
+                                                crate::devtest::record(format!("session-id:{}", list[index - 1].id), rect);
                                             }
-                                            sub.push(s.id.chars().take(8).collect());
-                                            // Already open in a pane: choosing it goes there.
-                                            let open = self.panes.values().any(|x| x.agent_session.as_deref() == Some(s.id.as_str()));
-                                            row(ui, k + 1, &s.title, &sub.join(" · "), open);
                                         }
+                                        let on = index == *session;
+                                        let painter = ui.painter_at(rect);
+                                        if on {
+                                            painter.rect_filled(rect, CornerRadius::same(8), p.accent_tint);
+                                        } else if resp.hovered() {
+                                            painter.rect_filled(rect, CornerRadius::same(8), p.hover);
+                                        }
+                                        let cy = rect.center().y;
+                                        // The radio (14).
+                                        let rc = pos2(rect.left() + 12.0 + 7.0, cy);
+                                        if on {
+                                            painter.circle_filled(rc, 7.0, p.accent);
+                                            painter.circle_filled(rc, 3.0, Color32::WHITE);
+                                        } else {
+                                            painter.circle_stroke(rc, 6.25, Stroke::new(1.5, p.border_heavy));
+                                        }
+                                        let x = rect.left() + 12.0 + 14.0 + 12.0;
+                                        let mut right = rect.right() - 12.0;
+                                        if pill {
+                                            let text = t("Open in a pane");
+                                            let w = kit::state_pill_width(&painter, tc_core::status::Status::Running, text);
+                                            kit::paint_state_pill(&painter, pos2(right - w, cy), tc_core::status::Status::Running, text, &p, dark);
+                                            right -= w + 12.0;
+                                        }
+                                        let font = if on { style::medium(style::BODY) } else { FontId::proportional(style::BODY) };
+                                        let mut job = egui::text::LayoutJob::simple_singleline(title.to_string(), font, p.text);
+                                        job.wrap = egui::text::TextWrapping::truncate_at_width((right - x).max(20.0));
+                                        let g = painter.layout_job(job);
+                                        painter.galley(pos2(x, cy - 17.0 + (18.0 - g.size().y) / 2.0), g, p.text);
+                                        let mut job = egui::text::LayoutJob::simple_singleline(sub.to_string(), style::mono(style::DATA), p.text_faint);
+                                        job.wrap = egui::text::TextWrapping::truncate_at_width((right - x).max(20.0));
+                                        let g = painter.layout_job(job);
+                                        painter.galley(pos2(x, cy + 3.0 + (14.0 - g.size().y) / 2.0), g, p.text_faint);
+                                        if resp.hovered() && !on {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if resp.clicked() {
+                                            *session = index;
+                                            ui.close();
+                                        }
+                                    };
+                                    row(ui, 0, t("New session"), &new_session_line, false);
+                                    let quiet = |ui: &mut Ui, text: &str| {
+                                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+                                        ui.painter().text(pos2(r.left() + 12.0 + 14.0 + 12.0, r.center().y), Align2::LEFT_CENTER, text, FontId::proportional(style::SMALL), p.text_faint);
+                                    };
+                                    match &rows {
+                                        Rows::Listing => quiet(ui, t("Looking for sessions…")),
+                                        Rows::Sessions(v) if v.is_empty() => quiet(ui, t("No earlier sessions in this project.")),
+                                        Rows::Sessions(v) => {
+                                            let mut found = false;
+                                            for (k, s) in v.iter().enumerate() {
+                                                if !query.is_empty() && !s.title.to_lowercase().contains(&query)
+                                                    && !s.id.to_lowercase().contains(&query)
+                                                    && !s.branch.as_ref().is_some_and(|b| b.to_lowercase().contains(&query)) { continue; }
+                                                found = true;
+                                                let mut sub = vec![tf("{} ago", &[&ago(s.updated)])];
+                                                if let Some(b) = &s.branch {
+                                                    sub.push(b.clone());
+                                                }
+                                                sub.push(s.id.chars().take(8).collect());
+                                                // Already open in a pane: choosing it goes there.
+                                                let open = self.panes.values().any(|x| x.agent_session.as_deref() == Some(s.id.as_str()));
+                                                row(ui, k + 1, &s.title, &sub.join(" · "), open);
+                                            }
+                                            if !found { quiet(ui, t("No matching sessions.")); }
+                                        }
+                                        Rows::Last(cmd) => row(ui, 1, t("Last session"), cmd, false),
+                                        Rows::Nothing => quiet(ui, t("This agent has no command that resumes a session.")),
                                     }
-                                    Rows::Last(cmd) => row(ui, 1, t("Last session"), cmd, false),
-                                    Rows::Nothing => quiet(ui, t("This agent has no command that resumes a session.")),
-                                }
+                                });
                             });
                         });
                         option_row(ui, t("Open in"), &mut |ui: &mut Ui| {
@@ -1935,7 +2026,7 @@ impl App {
         };
         let enabled = (!wt.on || wt_ready) && ((!wt.on && *session != 0) || models.pending.is_none());
         footer_with(ui, Some(&hint), |ui| {
-            let r = ui.add_enabled_ui(enabled, |ui| kit::button_keys(ui, kit::Kind::Primary, None, &label, Some("↵"), false)).inner;
+            let r = ui.add_enabled_ui(enabled, |ui| kit::primary_keys_width(ui, &label, "↵", 196.0)).inner;
             #[cfg(debug_assertions)]
             crate::devtest::record("dialog-ok", r.rect);
             run |= r.clicked();
@@ -1943,10 +2034,15 @@ impl App {
                 keep = false;
             }
         });
+        if next_agent.is_some() || next_account.is_some() {
+            if let Some(i) = next_agent { *selected = i; }
+            *options = crate::app::RunOptions { account: next_account, ..Default::default() };
+            return keep;
+        }
         if run && !enabled { return keep; }
         if run && wt.on {
             if wt_ready && let Some(preset) = &chosen {
-                self.actions.push(Action::NewWorktree { preset: preset.id.clone(), name: wt.name.trim().to_string(), base, model: models.selection() });
+                self.actions.push(Action::NewWorktree { preset: preset.id.clone(), name: wt.name.trim().to_string(), base, model: models.selection(), profile: account.clone() });
                 keep = false;
             }
             return keep;
@@ -1963,7 +2059,7 @@ impl App {
             } else {
                 *place
             };
-            self.actions.push(Action::RunAgent(preset.id.clone(), launch, dispatch_place));
+            self.actions.push(Action::RunAgent(preset.id.clone(), launch, dispatch_place, account.clone()));
             keep = false;
         }
         keep
@@ -1972,11 +2068,14 @@ impl App {
 
 /// Run Agent's agents' well.
 const RUN_AGENT_LIST_W: f32 = 260.0;
+const RUN_COMMAND_H: f32 = 36.0;
 
 /// The bar under Run Agent's columns: what will be typed (`$ claude --settings …`) and where.
 fn run_command_bar(ui: &mut Ui, line: &str, whereto: &str) {
     let p = style::pal(ui);
-    let (bar, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+    let (bar, resp) = ui.allocate_exact_size(vec2(ui.available_width(), RUN_COMMAND_H), Sense::hover());
+    #[cfg(debug_assertions)]
+    crate::devtest::record("run-command", bar);
     let painter = ui.painter_at(bar);
     painter.rect_filled(bar, CornerRadius::same(8), p.inset);
     let cy = bar.center().y;

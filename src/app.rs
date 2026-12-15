@@ -61,7 +61,7 @@ pub enum AppMsg {
     /// The user's PATH (read from their login shell), for finding language servers.
     LspPath(std::ffi::OsString),
     /// An agent's earlier sessions in a project folder (Run Agent).
-    Sessions(AgentKind, PathBuf, Vec<tc_agent::sessions::Session>),
+    Sessions(Box<SessionKey>, Vec<tc_agent::sessions::Session>),
     /// What Run Agent needs to know about a repository to make a worktree of it.
     WorktreeFacts(PathBuf, crate::worktree::Facts),
     /// A worktree was made for an agent run (or why not).
@@ -168,6 +168,16 @@ pub struct Busy {
     pub file: bool,
 }
 
+type SessionKey = (AgentKind, PathBuf, tc_agent::sessions::Roots);
+
+#[derive(Default)]
+pub struct RunOptions {
+    pub account: Option<String>,
+    pub session: usize,
+    pub filter: String,
+    pub models: crate::model_catalog::Picker,
+}
+
 pub enum Dialog {
     Delegate(Box<ui::delegate::Form>),
     /// The folder typed, a name, the preset to run once it is added (0 = none), and what was
@@ -176,7 +186,7 @@ pub enum Dialog {
     /// The agent picker: the preset chosen, the session row chosen (0 a new session, then the
     /// earlier ones, or its last), where it runs (0 new tab, 1 split right, 2 split down), and
     /// the new worktree it may run in.
-    RunAgent { selected: usize, session: usize, place: usize, wt: crate::worktree::Form, models: Box<crate::model_catalog::Picker> },
+    RunAgent { selected: usize, place: usize, wt: crate::worktree::Form, options: Box<RunOptions> },
     /// Merging a worktree's branch into its base (optionally committing uncommitted files first,
     /// then typing `git merge` in a terminal of its project).
     MergeWorktree {
@@ -435,7 +445,7 @@ pub struct App {
     /// saves when the server's answer comes), and when that was asked.
     pub close_after_save: Vec<(ProjectId, PathBuf, Instant)>,
     /// Each agent's earlier sessions in a project folder, for Run Agent (`None` while listed).
-    pub session_lists: HashMap<(AgentKind, PathBuf), Option<Vec<tc_agent::sessions::Session>>>,
+    pub session_lists: HashMap<SessionKey, Option<Vec<tc_agent::sessions::Session>>>,
     /// Branches and ignored files of a repository, for a new worktree (`None` while read).
     pub worktree_facts: HashMap<PathBuf, Option<crate::worktree::Facts>>,
     /// A dialog to go back to when the one open closes (Run Agent under its worktree setup).
@@ -1923,23 +1933,18 @@ impl App {
 
     /// The agent's earlier sessions in `path`: listed in the background the first time they are
     /// asked for (until the Run Agent dialog opens again). `None` while they are being listed.
-    pub fn sessions(&mut self, agent: AgentKind, path: &Path) -> Option<&[tc_agent::sessions::Session]> {
-        let key = (agent, path.to_path_buf());
+    pub fn sessions(&mut self, agent: AgentKind, path: &Path, roots: tc_agent::sessions::Roots) -> Option<&[tc_agent::sessions::Session]> {
+        let key = (agent, path.to_path_buf(), roots);
         if !self.session_lists.contains_key(&key) {
             self.session_lists.insert(key.clone(), None);
-            let (tx, ctx) = (self.app_tx.clone(), self.ctx.clone());
-            // Development: the agents' folders under another home (end-to-end tests).
-            let roots = match std::env::var_os("TERNARYCODE_AGENT_HOME").filter(|_| cfg!(debug_assertions)) {
-                Some(home) => tc_agent::sessions::Roots::under(Path::new(&home)),
-                None => tc_agent::sessions::Roots::from_env(&paths::home_dir()),
-            };
+            let (tx, ctx, lookup) = (self.app_tx.clone(), self.ctx.clone(), key.clone());
             self.rt.spawn_blocking(move || {
-                let list = tc_agent::sessions::list(agent, &key.1, &roots, 20);
-                let _ = tx.send(AppMsg::Sessions(agent, key.1, list));
+                let list = tc_agent::sessions::list(agent, &lookup.1, &lookup.2, 100);
+                let _ = tx.send(AppMsg::Sessions(Box::new(lookup), list));
                 ctx.request_repaint();
             });
         }
-        self.session_lists.get(&(agent, path.to_path_buf())).and_then(|x| x.as_deref())
+        self.session_lists.get(&key).and_then(|x| x.as_deref())
     }
 
     /// Asks the local servers panes named whether they answer (a connection to their port on
@@ -2469,8 +2474,8 @@ impl App {
                 AppMsg::Ship(msg) => self.on_ship_msg(msg),
                 AppMsg::History(msg) => self.on_history_msg(msg),
                 AppMsg::Service(msg) => self.on_service_msg(msg),
-                AppMsg::Sessions(agent, path, list) => {
-                    self.session_lists.insert((agent, path), Some(list));
+                AppMsg::Sessions(key, list) => {
+                    if let Some(slot @ None) = self.session_lists.get_mut(&*key) { *slot = Some(list); }
                 }
                 AppMsg::ServerProbe(pane, port, answers) => {
                     if let Some(p) = self.panes.get_mut(&pane) {
@@ -2853,6 +2858,7 @@ impl App {
         }
         // Foreground checks that are due; wake up for the next one.
         let mut next_due: Option<Instant> = None;
+        let mut launch_warnings = Vec::new();
         let mut sessions_refresh: Vec<ProjectId> = Vec::new();
         let mut finish_agy_login: Option<String> = None;
         for pane in self.panes.values_mut() {
@@ -2894,6 +2900,9 @@ impl App {
                     pane.schedule_fg_check(now + Duration::from_millis(300));
                 }
             }
+            if let Some(message) = pane.check_launch(now) {
+                launch_warnings.push((pane.id, message));
+            }
             if let Some(d) = pane.fg_due {
                 next_due = Some(next_due.map_or(d, |n| n.min(d)));
             }
@@ -2906,6 +2915,9 @@ impl App {
             if let Some(d) = pane.tracker.deadline() {
                 next_due = Some(next_due.map_or(d, |n| n.min(d)));
             }
+        }
+        for (id, message) in launch_warnings {
+            self.toast_with(ToastKind::Warn, message, Some((t("Show terminal").into(), Action::FocusPane(id))));
         }
         if let Some(profile_id) = finish_agy_login {
             self.finalize_agy_profile_login(ctx, &profile_id, true);
@@ -3347,7 +3359,7 @@ impl App {
         self.sidebar_active_until.remove(&id);
         self.grid_pick.remove(&id);
         self.lsp.navigation.forget(id);
-        self.session_lists.retain(|(_, p), _| *p != project.path);
+        self.session_lists.retain(|(_, p, _), _| *p != project.path);
         self.worktree_facts.remove(&project.path);
         self.watch_later.retain(|(pid, _)| *pid != id);
         if self.review.as_ref().is_some_and(|r| r.project == id) {
@@ -3664,8 +3676,12 @@ impl App {
             (None, None) if crowded => self.new_tab(ctx),
             (None, None) => self.split(ctx, SplitDir::Horizontal),
         };
-        let Some(pane) = pane else { return };
-        self.ensure_terminals_visible();
+        let Some(pane) = pane else {
+            self.toast_err(t("Could not open a terminal for this agent.").into());
+            return;
+        };
+        // An explicit launch must reveal its destination even from Overview or the editor.
+        if place.is_some() { self.focus_pane(pane); } else { self.ensure_terminals_visible(); }
         let base = match &launch {
             crate::actions::Launch::Model(m) => Some(m.command(&preset)),
             crate::actions::Launch::Last => preset.resume.clone().filter(|r| !r.trim().is_empty()),
@@ -3744,6 +3760,9 @@ impl App {
                 p.limit_wait_new_turn = false;
             }
             p.type_command(command);
+            if place.is_some() && let Some(agent) = preset.agent.filter(|a| *a != AgentKind::Custom) {
+                p.launch_watch = Some((agent, Instant::now()));
+            }
             project = Some(p.project);
         }
         if let Some(project) = project {
@@ -3752,7 +3771,7 @@ impl App {
                 Some(project),
                 Some(pane),
                 profile.as_ref().map(|x| x.id.clone()),
-                format!("Started {}", preset.name),
+                tf("Requested launch of {}", &[&preset.name]),
             );
             self.actions
                 .push(Action::SetProjectPreset(project, Some(preset.id)));
@@ -4763,7 +4782,7 @@ impl App {
                 }
             }
             Action::RunPreset(id) => self.run_preset(ctx, &id, crate::actions::Launch::New, None),
-            Action::RunAgent(id, launch, place) => self.run_preset(ctx, &id, launch, Some(place)),
+            Action::RunAgent(id, launch, place, profile) => self.run_preset_with_profile(ctx, &id, launch, Some(place), profile),
             Action::RunPresetAnyway(id, launch, place, profile) => {
                 self.skip_agent_check = true;
                 self.run_preset_with_profile(ctx, &id, launch, place, profile);
@@ -4865,7 +4884,7 @@ impl App {
                     } else {
                         self.last_agent_place
                     };
-                    self.dialog = Some(Dialog::RunAgent { selected, session: 0, place, wt, models: Default::default() });
+                    self.dialog = Some(Dialog::RunAgent { selected, place, wt, options: Default::default() });
                 }
             }
             Action::SetView(v) => {
@@ -5432,9 +5451,9 @@ impl App {
                 }
             }
             Action::OpenInDefaultBrowser(path) => platform::open_in_browser(&path),
-            Action::NewWorktree { preset, name, base, model } => {
+            Action::NewWorktree { preset, name, base, model, profile } => {
                 if let Some(root) = self.active.and_then(|id| self.root_project(id)).map(|p| p.id) {
-                    self.create_worktree(root, preset, name, base, model, None);
+                    self.create_worktree(root, preset, name, base, model, profile, None);
                 }
             }
             Action::ToggleWorktrees(id) => {
@@ -5714,6 +5733,7 @@ impl App {
                 }
             }
             Action::ResumeWithProfile { pane, profile_id } => {
+                if matches!(self.dialog, Some(Dialog::Settings(_))) { self.dialog = None; }
                 self.switch_pane_profile_and_resume(ctx, pane, &profile_id, false);
             }
             Action::DismissRateLimit(pane) => {

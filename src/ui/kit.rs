@@ -146,12 +146,17 @@ pub fn button_full(
     small: bool,
     on: bool,
 ) -> Response {
-    button_impl(ui, kind, icon, text, None, if small { Size::Small } else { Size::Normal }, on)
+    button_impl(ui, kind, icon, text, None, if small { Size::Small } else { Size::Normal }, on, None)
 }
 
 /// A button followed by its key hint, quieter (`Run Agent ⇧⌘A`, `Open in Editor ↵`).
 pub fn button_keys(ui: &mut Ui, kind: Kind, icon: Option<&str>, text: &str, keys: Option<&str>, small: bool) -> Response {
-    button_impl(ui, kind, icon, text, keys.filter(|k| !k.is_empty()), if small { Size::Small } else { Size::Normal }, false)
+    button_impl(ui, kind, icon, text, keys.filter(|k| !k.is_empty()), if small { Size::Small } else { Size::Normal }, false, None)
+}
+
+/// A stable click target for actions whose label changes with the selection.
+pub fn primary_keys_width(ui: &mut Ui, text: &str, keys: &str, width: f32) -> Response {
+    button_impl(ui, Kind::Primary, None, text, Some(keys), Size::Normal, false, Some(width))
 }
 
 /// A button's two sizes: 24 and 28 high.
@@ -240,6 +245,7 @@ pub fn paint_highlight(painter: &egui::Painter, rect: Rect, radius: u8, p: &styl
     painter.hline((rect.left() + r * 0.7)..=(rect.right() - r * 0.7), rect.top() + 0.5, Stroke::new(1.0, p.highlight));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn button_impl(
     ui: &mut Ui,
     kind: Kind,
@@ -248,6 +254,7 @@ fn button_impl(
     keys: Option<&str>,
     size: Size,
     on: bool,
+    fixed_width: Option<f32>,
 ) -> Response {
     let p = style::pal(ui);
     let dark = ui.visuals().dark_mode;
@@ -261,10 +268,6 @@ fn button_impl(
         Kind::Secondary => p.text,
         Kind::Ghost => p.text_muted,
     };
-    let galley = (!text.is_empty()).then(|| {
-        ui.painter()
-            .layout_no_wrap(text.to_string(), style::medium(size.font()), Color32::PLACEHOLDER)
-    });
     let icon_galley = icon.map(|i| {
         ui.painter().layout_no_wrap(
             i.to_string(),
@@ -278,8 +281,19 @@ fn button_impl(
         Kind::Danger | Kind::DangerFilled => style::soft(p.err, 0.7),
         _ => p.text_faint,
     };
-    let gap = if galley.is_some() && icon_galley.is_some() { size.gap() } else { 0.0 };
+    let gap = if !text.is_empty() && icon_galley.is_some() { size.gap() } else { 0.0 };
     let keys_w = keys_galley.as_ref().map_or(0.0, |g| g.size().x + size.gap());
+    let galley = (!text.is_empty()).then(|| {
+        let font = style::medium(size.font());
+        if let Some(width) = fixed_width {
+            let reserved = pad * 2.0 + keys_w + gap + icon_galley.as_ref().map_or(0.0, |g| g.size().x);
+            let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, Color32::PLACEHOLDER);
+            job.wrap = egui::text::TextWrapping::truncate_at_width((width - reserved).max(1.0));
+            ui.painter().layout_job(job)
+        } else {
+            ui.painter().layout_no_wrap(text.to_string(), font, Color32::PLACEHOLDER)
+        }
+    });
     let content_w = galley.as_ref().map_or(0.0, |g| g.size().x)
         + icon_galley.as_ref().map_or(0.0, |g| g.size().x)
         + gap
@@ -289,7 +303,8 @@ fn button_impl(
     } else {
         content_w + pad * 2.0
     };
-    let (rect, resp) = ui.allocate_exact_size(vec2(width.max(height), height), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(fixed_width.unwrap_or(width).max(height), height), Sense::click());
+    let resp = if galley.as_ref().is_some_and(|g| g.elided) { resp.on_hover_text(text) } else { resp };
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }

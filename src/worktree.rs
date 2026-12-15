@@ -55,6 +55,7 @@ pub struct Made {
     pub base: String,
     pub preset: String,
     pub model: Option<crate::actions::ModelSelection>,
+    pub profile: Option<String>,
     /// Optional initial prompt to pass directly into the newly launched agent (e.g. GitHub Issue / PR review).
     pub initial_prompt: Option<String>,
     /// The commit it started at and the files copied into it.
@@ -480,6 +481,7 @@ impl App {
 
     /// Makes the worktree off the UI thread (`git worktree add`, then CoW-cloning the setup's
     /// ignored files); [`App::on_worktree_made`] lists it and starts the agent in it.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_worktree(
         &mut self,
         root: ProjectId,
@@ -487,6 +489,7 @@ impl App {
         name: String,
         base: String,
         model: Option<crate::actions::ModelSelection>,
+        profile: Option<String>,
         initial_prompt: Option<String>,
     ) {
         let Some(p) = self.project(root) else { return };
@@ -540,6 +543,7 @@ impl App {
                 base,
                 preset,
                 model,
+                profile,
                 initial_prompt,
                 result,
             })));
@@ -584,7 +588,7 @@ impl App {
         self.dispatch(ctx, Action::SelectProject(id));
         // The trusted setup command (if any), then the agent (optionally with an initial prompt).
         if let Some(mut preset) = self.presets().into_iter().find(|p| p.id == made.preset) {
-            let selected = made.model.as_ref().and_then(|m| m.profile.as_deref());
+            let selected = made.model.as_ref().and_then(|m| m.profile.as_deref()).or(made.profile.as_deref());
             if let Some(agent) = preset.agent && !self.launch_account_available(agent, selected) {
                 self.mark_dirty();
                 return;

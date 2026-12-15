@@ -648,6 +648,8 @@ impl App {
                             row_action = Some((prof.id.clone(), RowAction::SignIn));
                         }
                         right = br.left() - 10.0;
+                    } else if let Some(left) = self.settings_codex_switch(ui, &profiles, prof, &rt, pos2(right, cy)) {
+                        right = left;
                     } else {
                         let (auth_text, auth_c) = if is_active_agy && agy_count > 1 {
                             if agy_busy {

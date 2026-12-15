@@ -30,7 +30,7 @@ impl App {
         for (i, toast) in self.toasts.iter().enumerate() {
             let shown = egui::Area::new(egui::Id::new(("toast", i)))
                 // A previous save or delete must not intercept clicks in the next editor.
-                .order(if self.automation_draft.is_some() { egui::Order::Middle } else { egui::Order::Tooltip })
+                .order(if self.automation_draft.is_some() || self.dialog.is_some() { egui::Order::Middle } else { egui::Order::Tooltip })
                 .pivot(Align2::RIGHT_BOTTOM)
                 .fixed_pos(pos2(right, bottom))
                 .show(ctx, |ui| {

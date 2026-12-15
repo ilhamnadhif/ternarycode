@@ -120,8 +120,8 @@ pub enum Action {
     /// Starts a preset in a new pane of the active project.
     RunPreset(String),
     /// From the Run Agent dialog: the preset, which session (a new one, its last, or one chosen),
-    /// where (0 new tab, 1 split right, 2 split down).
-    RunAgent(String, Launch, usize),
+    /// where (0 idle tab, 1 right, 2 down, 3 new tab, 4 adopted shell), and account.
+    RunAgent(String, Launch, usize, Option<String>),
     /// Starts a preset although its program was not found on the PATH (an alias or a shell
     /// function the check can't see): as `RunAgent` with a place, else as `RunPreset`.
     RunPresetAnyway(String, Launch, Option<usize>, Option<String>),
@@ -130,7 +130,7 @@ pub enum Action {
     TypeInTerminal(String),
     /// Run Agent → New worktree: makes a worktree of the project in view (called `name`,
     /// starting at the branch `base`) and starts the preset in it.
-    NewWorktree { preset: String, name: String, base: String, model: Option<ModelSelection> },
+    NewWorktree { preset: String, name: String, base: String, model: Option<ModelSelection>, profile: Option<String> },
     /// Folds or unfolds a project's worktrees in the sidebar.
     ToggleWorktrees(ProjectId),
     /// Asks how to remove a worktree (and its branch).

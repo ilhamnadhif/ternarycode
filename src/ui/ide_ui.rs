@@ -54,6 +54,18 @@ fn word_in(line: &str, col: usize) -> Option<(usize, usize)> {
     (a < b).then_some((a, b))
 }
 
+// When the server has no outline yet, recognize ordinary declarations and calls.
+// Avoid taking over double-click selection on prose, control flow or quoted names.
+fn callable(line: &str, start: usize, end: usize) -> bool {
+    let prefix: String = line.chars().take(start).collect();
+    let word: String = line.chars().skip(start).take(end - start).collect();
+    if matches!(word.as_str(), "if" | "while" | "switch" | "for" | "catch" | "return" | "match" | "func" | "fn")
+        || prefix.contains("//") || prefix.trim_start().starts_with(['#', '*'])
+        || ['"', '\'', '`'].iter().any(|q| prefix.matches(*q).count() % 2 != 0)
+    { return false; }
+    line.chars().skip(end).find(|c| !c.is_whitespace()) == Some('(')
+}
+
 fn severity_color(s: Option<lt::DiagnosticSeverity>, p: &style::Palette) -> Color32 {
     match s {
         Some(lt::DiagnosticSeverity::ERROR) | None => p.err,
@@ -106,6 +118,7 @@ pub fn overlay(
     p: &style::Palette,
     features: (bool, bool, bool),
     triggers: &[char],
+    outline: Option<(&[crate::lsp::OutlineItem], Encoding)>,
     cmds: &mut Vec<IdeCmd>,
 ) -> Geom {
     let (lsp_on, auto, server_ready) = features;
@@ -228,6 +241,8 @@ pub fn overlay(
     let mut geom = Geom { caret: caret_rect, word: None, diag_rect: None, diags: Vec::new(), ask_agent: false };
     let pointer = resp.hover_pos().filter(|p| clip.contains(*p));
     let mut on_word = None;
+    let command = ui.input(|i| i.modifiers.command);
+    let double_click = resp.double_clicked() && ui.input(|i| i.modifiers.is_none());
     if let Some(pos) = pointer {
         let row_i = galley.rows.partition_point(|r| origin.y + r.rect().bottom() < pos.y);
         if let Some(row) = galley.rows.get(row_i)
@@ -245,6 +260,22 @@ pub fn overlay(
                 let rect = Rect::from_min_max(pos2(x0, y), pos2(x1, y + row.rect().height()));
                 on_word = Some((ix.line_start(line) + a, rect));
                 geom.word = Some(rect);
+                if (double_click || command && resp.clicked()) && rect.contains(pos) {
+                    let start = ix.line_start(line) + a;
+                    let declared = outline.is_some_and(|(items, enc)| items.iter().any(|s| {
+                        s.position.line as usize == line && matches!(s.kind,
+                            lt::SymbolKind::FUNCTION | lt::SymbolKind::METHOD | lt::SymbolKind::CONSTRUCTOR)
+                            && ix.char_index(text, s.position, enc) == start
+                    }));
+                    // A known declaration is already the destination. For other links
+                    // let the server distinguish a call from a declaration (cold outline).
+                    if declared || (double_click || !lsp_on) && callable(ix.line_text(text, line), a, b) {
+                        cmds.push(IdeCmd::PeekReferencesAt(start));
+                        ide.hover = None;
+                        ide.hover_asked = None;
+                        on_word = None;
+                    }
+                }
             }
             if let Some((enc, list)) = diags {
                 let here = ix.line_start(line) + col;
@@ -267,7 +298,6 @@ pub fn overlay(
             }
         }
     }
-    let command = ui.input(|i| i.modifiers.command);
     // The hover popup stays while the pointer is on it, or in the gap on the way to it (over
     // the next line's words), so a long one can be scrolled.
     let over_popup = ide.hover_rect.zip(ui.ctx().pointer_hover_pos()).is_some_and(|(r, p)| r.expand(6.0).contains(p));
@@ -553,6 +583,14 @@ impl App {
             .corner_radius(CornerRadius::same(8));
         let mono = egui::FontId::monospace((self.settings.font_size - 1.0).max(9.0));
 
+        // The hover uses the same anchor and would cover the reference list.
+        if self.lsp.navigation.peek_open() {
+            ide.hover = None;
+            ide.hover_rect = None;
+            ide.hover_wait = None;
+            ide.hover_asked = None;
+            return;
+        }
         // Completion, under the caret.
         let editor_focused = ctx.memory(|m| m.has_focus(egui::Id::new(("editor-text", path.to_path_buf()))));
         if let (Some(pop), Some(caret)) = (ide.completion.as_mut().filter(|c| c.path == path), geom.caret) {
@@ -1049,7 +1087,19 @@ fn kind_badge(k: Option<lt::CompletionItemKind>, p: &style::Palette) -> (&'stati
 
 #[cfg(test)]
 mod tests {
-    use super::word_in;
+    use super::{callable, word_in};
+
+    #[test]
+    fn double_click_targets_calls_and_declarations() {
+        for (line, at, expected) in [
+            ("func Route(ctx context.Context)", 7, true), ("α.Route ()", 3, true),
+            ("// Route()", 4, false), ("if (ready)", 1, false), ("let Route = 1", 5, false),
+            ("print(\"Route()\")", 8, false),
+        ] {
+            let (a, b) = word_in(line, at).unwrap();
+            assert_eq!(callable(line, a, b), expected, "{line}");
+        }
+    }
 
     #[test]
     fn words_in_a_line() {
