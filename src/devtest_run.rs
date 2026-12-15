@@ -996,7 +996,7 @@ impl App {
                             None => r#"{"message":"devtest"}"#.to_string(),
                         };
                         let started = Instant::now();
-                        let result = std::process::Command::new(&self.hook_bin.bin)
+                        let result = crate::platform::command(&self.hook_bin.bin)
                             .args([agent, event, &payload])
                             .env(tc_agent::ENV_SOCK, sock)
                             .env(tc_agent::ENV_PANE, pane.to_string())
@@ -1035,12 +1035,13 @@ impl App {
                 };
                 self.toast_with(kind, text, action);
             }
-            "hook" => {
+            "hook" | "hook-session" => {
                 // `hook PANE AGENT EVENT [KIND [MESSAGE…]]`: the real hook program, for any pane
                 // (`.`: the one in view).
+                let session = cmd == "hook-session";
                 let mut parts = arg.split_whitespace();
                 // `.` is the pane in view.
-                let pane: u64 = match parts.next() {
+                let pane: u64 = match if session { Some(".") } else { parts.next() } {
                     Some(".") => self.current_pane().unwrap_or(0),
                     p => p.and_then(|p| p.parse().ok()).unwrap_or(0),
                 };
@@ -1051,12 +1052,14 @@ impl App {
                     self.devtest.check(false, &format!("hook: no pane {pane}"));
                     return;
                 };
-                let payload = match kind {
+                let (event, payload) = if session {
+                    ("SessionStart", serde_json::json!({"thread_id": event}).to_string())
+                } else { (event, match kind {
                     // The message also as a prompt (UserPromptSubmit) and as last words (Stop).
                     Some(k) => serde_json::json!({"notification_type": k, "message": message, "prompt": message, "last_assistant_message": message}).to_string(),
                     None => r#"{"message":"devtest"}"#.to_string(),
-                };
-                let _ = std::process::Command::new(&self.hook_bin.bin)
+                }) };
+                let _ = crate::platform::command(&self.hook_bin.bin)
                     .args([agent, event, &payload])
                     .env(tc_agent::ENV_SOCK, sock)
                     .env(tc_agent::ENV_PANE, pane.to_string())

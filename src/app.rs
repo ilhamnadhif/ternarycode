@@ -2250,7 +2250,8 @@ impl App {
                                 && self.panes.get(&msg.pane).is_some_and(|p| p.tracker.status != Status::Running));
                     let session_end = matches!(msg.event.as_str(), "SessionEnd" | "session.end");
                     if (session_end || turn_done) && self.panes.get(&msg.pane).is_some_and(|p| {
-                        p.limit_ignore_until.is_some_and(|u| now < u) && p.last_agent.is_some() && p.last_agent != hook_agent
+                        p.limit_ignore_until.is_some_and(|u| now < u) && p.last_agent.is_some()
+                            && (p.last_agent != hook_agent || (p.has_pending_command() && p.limit_wait_new_turn))
                     }) {
                         // A trailing Stop/SessionEnd from the provider we just interrupted.
                         continue;

@@ -299,6 +299,8 @@ pub struct RateLimitBanner {
     pub session_id: Option<String>,
     /// Populated when Auto-Resume already failed over to another profile (brief notice).
     pub auto_switched_to: Option<String>,
+    /// A failed transfer must wait for a manual retry, not retry on every UI tick.
+    pub transfer_blocked: bool,
     /// Timestamp when the banner was created (for auto-dismissing auto-switched notices).
     pub created_at: Instant,
 }

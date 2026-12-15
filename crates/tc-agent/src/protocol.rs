@@ -294,6 +294,7 @@ pub fn extract(
     .map(shorten);
     let session = text(&payload["session_id"])
         .or_else(|| text(&payload["thread-id"]))
+        .or_else(|| (agent == AgentKind::Codex).then(|| text(&payload["thread_id"])).flatten())
         .or_else(|| text(&payload["sessionID"]))
         .or_else(|| text(&payload["conversationId"]));
     let cwd = text(&payload["cwd"]);

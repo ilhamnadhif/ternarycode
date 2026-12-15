@@ -649,7 +649,7 @@ impl App {
         let note = match choice {
             Choice::Device | Choice::SignIn => t("Changes the shared Antigravity login on this device. Open sessions keep their launch labels."),
             Choice::Switch if pr.agent == AgentKind::Antigravity => t("Restart this tab with the selected device login. Antigravity shares one login; other running tabs may need to restart."),
-            Choice::Switch => t("Restart this tab with the selected account. If native resume is unavailable, share a summary of the task and recent output instead."),
+            Choice::Switch => t("Resume this session with the selected account. If the history cannot be transferred, this tab stays on its current account."),
             Choice::Handoff => t("Interrupt this tab and share a summary of its task and recent terminal output with the new provider."),
             Choice::NewTab => return,
         };

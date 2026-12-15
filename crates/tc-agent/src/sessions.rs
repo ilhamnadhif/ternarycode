@@ -1434,8 +1434,8 @@ fn record_import(tmp: &Path, dst: &Path) -> std::io::Result<bool> {
             }
             new.read_exact(&mut other[..n])?;
             if buf[..n] != other[..n] {
-                // Independent edits on both accounts: use a handoff instead of overwriting
-                // either conversation or charging its previous turns to the other account.
+                // Independent edits on both accounts: refuse to overwrite
+                // either conversation or charge its previous turns to the other account.
                 return Err(std::io::Error::other("Session histories have diverged"));
             }
             start += n as u64;
@@ -1481,6 +1481,62 @@ fn copy_if_newer(src: &Path, dst: &Path) -> bool {
     }
 }
 
+fn codex_files(root: &Path) -> impl Iterator<Item = PathBuf> {
+    names_desc(&root.join("sessions")).into_iter()
+        .flat_map(|year| names_desc(&year))
+        .flat_map(|month| names_desc(&month))
+        .flat_map(|day| names_desc(&day))
+        .filter(|file| file.extension().is_some_and(|ext| ext == "jsonl"))
+}
+
+fn codex_metadata(file: &Path) -> Option<Value> {
+    let mut line = String::new();
+    BufReader::new(File::open(file).ok()?).take(4 << 20).read_line(&mut line).ok()?;
+    serde_json::from_str(&line).ok()
+}
+
+fn codex_id(meta: &Value) -> Option<&str> {
+    let p = &meta["payload"];
+    p["id"].as_str().or_else(|| p["session_id"].as_str()).filter(|id| valid_session_id(id))
+}
+
+/// The CLI may not have sent a hook yet. Only recover an unambiguous interactive
+/// conversation created in this directory during this launch, never "resume --last".
+pub fn unique_codex_session(root: &Path, project: &Path, since: SystemTime) -> Option<String> {
+    let canonical = fs::canonicalize(project).ok();
+    let mut found = None;
+    for file in codex_files(root).take(2000).filter(|p| modified(p) >= since) {
+        let Some(meta) = codex_metadata(&file) else { continue };
+        let payload = &meta["payload"];
+        if !(payload["source"].is_null() || payload["source"] == "cli")
+            || !payload["cwd"].as_str().is_some_and(|cwd| same_folder_canon(Path::new(cwd), project, canonical.as_deref()))
+            || payload["timestamp"].as_str().or_else(|| meta["timestamp"].as_str())
+                .and_then(parse_iso_unix).is_none_or(|ts| ts < unix_secs(since) || ts > unix_secs(SystemTime::now()) + 1)
+        { continue; }
+        let id = codex_id(&meta)?;
+        if found.as_deref().is_some_and(|other| other != id) { return None; }
+        found = Some(id.to_owned());
+    }
+    found
+}
+
+fn codex_rollout(root: &Path, id: &str) -> Option<PathBuf> {
+    // The standard name includes the ID. A long-running session can be older than
+    // hundreds of other threads. Verify the header even for a matching filename.
+    let suffix = format!("-{id}.jsonl");
+    let mut other = Vec::new();
+    let matches = |p: &Path| codex_metadata(p).is_some_and(|m| codex_id(&m) == Some(id));
+    for file in codex_files(root) {
+        if file.file_name().and_then(|s| s.to_str()).is_some_and(|name| name.ends_with(&suffix)) {
+            if matches(&file) { return Some(file); }
+        } else if other.len() < 2000 {
+            other.push(file);
+        }
+    }
+    // Older clients can use arbitrary filenames. Match the history picker's depth.
+    other.into_iter().find(|file| matches(file))
+}
+
 /// Copies a session file between two isolated profile roots of the same provider (e.g. `claude1`
 /// -> `claude2`) so `--resume <id>` preserves full conversation history on failover. Returns
 /// whether the target now has the up-to-date session file.
@@ -1511,38 +1567,7 @@ pub fn copy_session_between_roots(agent: AgentKind, project: &Path, from_root: &
             copy_if_newer(&src, &dst)
         }
         AgentKind::Codex => {
-            let matches_codex_id = |file: &Path| -> bool {
-                let Ok(f) = File::open(file) else { return false };
-                let mut line = String::new();
-                if BufReader::new(f).read_line(&mut line).is_err() {
-                    return false;
-                }
-                let Ok(meta) = serde_json::from_str::<Value>(&line) else { return false };
-                let payload = &meta["payload"];
-                text(&payload["id"]).or_else(|| text(&payload["session_id"])).as_deref() == Some(id)
-            };
-            let mut found = None;
-            let mut checked = 0usize;
-            'search: for year in names_desc(&from_root.join("sessions")) {
-                for month in names_desc(&year) {
-                    for day in names_desc(&month) {
-                        for file in names_desc(&day) {
-                            if file.extension().is_none_or(|x| x != "jsonl") {
-                                continue;
-                            }
-                            checked += 1;
-                            if checked > 400 {
-                                break 'search;
-                            }
-                            if matches_codex_id(&file) {
-                                found = Some(file);
-                                break 'search;
-                            }
-                        }
-                    }
-                }
-            }
-            let Some(src) = found else { return false };
+            let Some(src) = codex_rollout(from_root, id) else { return false };
             if same_root {
                 return true;
             }
@@ -1581,7 +1606,7 @@ pub fn copy_session_between_roots(agent: AgentKind, project: &Path, from_root: &
             let Some(fname) = src.file_name() else { return false };
             copy_if_newer(&src, &dst_proj.join("chats").join(fname))
         }
-        AgentKind::Antigravity => same_root,
+        AgentKind::Antigravity | AgentKind::Devin => same_root,
         _ => false,
     }
 }
@@ -3188,6 +3213,48 @@ mod tests {
         );
         assert!(copy_session_between_roots(AgentKind::Gemini, proj, &gfrom, &gto, "g123-abcd"));
         assert!(gto.join(".gemini/tmp/app/chats/session-2026-11-23-g123.jsonl").is_file());
+    }
+
+    #[test]
+    fn codex_switch_finds_old_rollouts_and_rejects_unrelated_or_divergent_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let from = tmp.path().join("a");
+        let to = tmp.path().join("b");
+        let day = "sessions/2026/01/02";
+        let file = Path::new(day).join("rollout-0000-topic.jsonl");
+        let header = |id| format!("{}\n", serde_json::json!({"payload":{"id":id}}));
+        write(&from.join(&file), &header("topic"));
+        for i in 1..=405 {
+            write(&from.join(day).join(format!("rollout-{i:04}-other.jsonl")), &header("other"));
+        }
+        write(&from.join(day).join("rollout-9999-topic.jsonl"), &header("wrong"));
+        let transfer = || copy_session_between_roots(AgentKind::Codex, tmp.path(), &from, &to, "topic");
+        assert!(transfer());
+        assert_eq!(fs::read_to_string(to.join(&file)).unwrap(), header("topic"));
+        assert!(!to.join(day).join("rollout-9999-topic.jsonl").exists());
+        let conflict = header("topic") + "different turn\n";
+        write(&to.join(&file), &conflict);
+        assert!(!transfer());
+        assert_eq!(fs::read_to_string(to.join(file)).unwrap(), conflict);
+    }
+
+    #[test]
+    fn codex_recovery_rejects_old_ambiguous_and_child_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let since = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let put = |id: &str, source: Value, timestamp: &str| {
+            let meta = serde_json::json!({"payload":{"id":id,"cwd":root,"timestamp":timestamp,"source":source}});
+            write(&root.join(format!("sessions/2024/01/02/rollout-{id}.jsonl")), &meta.to_string());
+        };
+        let recent = "2024-01-02T09:03:01Z";
+        put("old", Value::Null, "2020-01-02T09:03:01Z");
+        put("child", serde_json::json!({"subagent":"review"}), recent);
+        assert!(unique_codex_session(root, root, since).is_none());
+        put("one", Value::from("cli"), recent);
+        assert_eq!(unique_codex_session(root, root, since).as_deref(), Some("one"));
+        put("two", Value::from("cli"), recent);
+        assert!(unique_codex_session(root, root, since).is_none());
     }
 
     #[test]

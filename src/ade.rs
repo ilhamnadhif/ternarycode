@@ -1050,7 +1050,7 @@ impl App {
         if let Some(banner) = &pane.rate_limit {
             // A manual pause may already be visible when Auto is enabled, or
             // another account may have since become available.
-            if banner.auto_switched_to.is_none() && banner.from_profile == current
+            if !banner.transfer_blocked && banner.auto_switched_to.is_none() && banner.from_profile == current
                 && banner.reset_at > now
                 && (agent != AgentKind::Devin || pane.agent_foreground_group(agent).is_some())
                 && let Some(next) = self.failover_target(id, profiles, current, agent, now)
@@ -1089,11 +1089,18 @@ impl App {
     }
 
     fn auto_resume(&mut self, ctx: &egui::Context, id: PaneId, next: &str, now: Instant) {
-        if let Some(banner) = self.panes.get_mut(&id).and_then(|pane| pane.rate_limit.as_mut()) {
-            banner.auto_switched_to = Some(next.to_owned());
-            banner.created_at = now;
-        }
         self.switch_pane_profile_and_resume(ctx, id, next, true);
+        if let Some(pane) = self.panes.get_mut(&id) && let Some(banner) = pane.rate_limit.as_mut() {
+            if pane.active_profile.as_deref() == Some(next) {
+                banner.auto_switched_to = Some(next.to_owned());
+                banner.created_at = now;
+            } else {
+                banner.transfer_blocked = true;
+                pane.tracker.apply(tc_core::status::Event::RateLimited {
+                    message: Some(banner.reason.clone()),
+                }, now);
+            }
+        }
     }
 
     /// Handles a newly detected rate-limit pause on `pane_id`.
@@ -1144,6 +1151,7 @@ impl App {
                 created_at: now,
                 session_id,
                 auto_switched_to: None,
+                transfer_blocked: false,
             });
             if let Some(next) = next {
                 self.auto_resume(ctx, pane_id, &next, now);
@@ -1191,7 +1199,7 @@ impl App {
         }
         self.wake(ctx, pane_id);
         let profiles = self.effective_profiles();
-        let Some((project_id, pane_cwd, from_profile_id, from_agent, session_id, task, tail, running)) =
+        let Some((project_id, pane_cwd, from_profile_id, from_agent, mut session_id, task, tail, running)) =
             self.panes.get(&pane_id).map(|p| {
                 let cwd = if !p.cwd.as_os_str().is_empty() {
                     p.cwd.clone()
@@ -1205,7 +1213,8 @@ impl App {
                 let sid = p
                     .agent_session
                     .clone()
-                    .or_else(|| p.rate_limit.as_ref().and_then(|b| b.session_id.clone()));
+                    .or_else(|| p.rate_limit.as_ref().filter(|b| b.agent == from_agent && b.from_profile == from_id)
+                        .and_then(|b| b.session_id.clone()));
                 (
                     p.project,
                     cwd,
@@ -1213,7 +1222,7 @@ impl App {
                     from_agent,
                     sid,
                     p.task.clone(),
-                    p.screen_tail(50),
+                    if from_agent == target.agent { String::new() } else { p.screen_tail(50) },
                     !matches!(p.tracker.fg, tc_core::status::Foreground::Shell),
                 )
             })
@@ -1225,32 +1234,41 @@ impl App {
         let data = paths::data_dir();
         let to_root = profiles::resolved_config_dir(&target, &home, data);
 
-        // If switching between two accounts of the same provider (e.g. claude1 -> claude2), copy
-        // the session file across isolated config roots so native `--resume <id>` keeps full history.
-        let mut copied_session = false;
-        if let Some(sid) = session_id.as_deref()
-            && from_agent == target.agent
-        {
-            let from_root = self
-                .profile_by_id(&from_profile_id)
-                .map(|p| profiles::resolved_config_dir(&p, &home, data))
-                .unwrap_or_else(|| {
-                    let default_roots = profiles::session_roots(None, &home, data);
-                    match from_agent {
-                        AgentKind::Claude => default_roots.claude,
-                        AgentKind::Codex => default_roots.codex,
-                        AgentKind::Antigravity => default_roots.antigravity,
-                        AgentKind::Gemini => default_roots.gemini,
-                        _ => to_root.clone(),
-                    }
-                });
-            copied_session = tc_agent::sessions::copy_session_between_roots(
-                target.agent,
-                &pane_cwd,
-                &from_root,
-                &to_root,
-                sid,
-            );
+        let same_provider = from_agent == target.agent;
+        if same_provider {
+            let source = profiles.iter().find(|p| p.id == from_profile_id && p.agent == from_agent);
+            let roots = profiles::session_roots(source, &home, data);
+            let from_root = match from_agent {
+                AgentKind::Claude => roots.claude,
+                AgentKind::Codex => roots.codex,
+                AgentKind::Antigravity => roots.antigravity,
+                AgentKind::Gemini => roots.gemini,
+                _ => source.map(|p| profiles::resolved_config_dir(p, &home, data)).unwrap_or_else(|| to_root.clone()),
+            };
+            let pane = &self.panes[&pane_id];
+            let has_turn = task.is_some() || pane.first_task.is_some() || pane.session_title.is_some()
+                || pane.last_prompt.zip(pane.agent_started_at).is_some_and(|(prompt, start)| prompt >= start)
+                || pane.tracker.status == Status::Running;
+            if session_id.is_none() && has_turn && from_agent == AgentKind::Codex
+                && let Some(start) = pane.agent_started_at
+                && let Some(since) = SystemTime::now().checked_sub(start.elapsed() + Duration::from_secs(2))
+                && !self.panes.values().any(|other| other.id != pane_id && other.alive()
+                    && other.tracker.agent == Some(from_agent) && other.cwd == pane_cwd
+                    && self.resolved_pane_profile_id(other, from_agent, &profiles) == Some(from_profile_id.clone()))
+            {
+                session_id = tc_agent::sessions::unique_codex_session(&from_root, &pane_cwd, since);
+            }
+            // Keep the old CLI and account intact until the new account can resume.
+            // A genuinely empty tab can just start the same agent on the new account.
+            if let Some(sid) = &session_id {
+                if !tc_agent::sessions::copy_session_between_roots(target.agent, &pane_cwd, &from_root, &to_root, sid) {
+                    self.toast_err(t("Switch paused. Session history is missing, locked or has conflicting changes. The original tab is still active.").into());
+                    return;
+                }
+            } else if has_turn {
+                self.toast_err(t("Switch paused. Could not identify this session yet. Retry after the agent saves it.").into());
+                return;
+            }
         }
 
         let mut preset = self.preset_for_agent(target.agent);
@@ -1267,14 +1285,16 @@ impl App {
             preset.command = crate::orchestration::worker_program(link, &preset.command);
         }
 
-        let native_resume = session_id
-            .as_deref()
-            .filter(|_| from_agent == target.agent && copied_session)
-            .and_then(|sid| tc_agent::sessions::resume_command(target.agent, &preset.command, sid));
-
-        // Write a redacted handoff summary only when native same-provider resume is unavailable.
-        let base_cmd = if let Some(rc) = native_resume {
-            rc
+        let base_cmd = if same_provider {
+            if let Some(sid) = &session_id {
+                let Some(cmd) = tc_agent::sessions::resume_command(target.agent, &preset.command, sid) else {
+                    self.toast_err(t("Switch paused. This session cannot be resumed.").into());
+                    return;
+                };
+                cmd
+            } else {
+                preset.command.clone()
+            }
         } else {
             let secrets = self.known_profile_secrets();
             let safe_tail = profiles::redact_secrets(&tail, &secrets);
@@ -1299,7 +1319,8 @@ impl App {
                     _ => preset.command.clone(),
                 }
             } else {
-                preset.command.clone()
+                self.toast_err(t("Switch paused. Could not save the handoff for the new provider.").into());
+                return;
             }
         };
 
@@ -1338,7 +1359,8 @@ impl App {
             // or pre-switch limit text never cascades onto the newly switched account.
             pane.snapshot_historical_limits();
             pane.limit_ignore_until = Some(now + Duration::from_secs(6));
-            if copied_session {
+            if same_provider && session_id.is_some() {
+                pane.agent_session = session_id;
                 pane.limit_wait_new_turn = true;
             } else {
                 pane.agent_session = None;

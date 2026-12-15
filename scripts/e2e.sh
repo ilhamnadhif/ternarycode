@@ -214,7 +214,10 @@ if [ -z "$ONLY" ] || [[ run-agent-codex == *"$ONLY"* ]]; then
     cat > "$WORK/bin/codex" <<'SH'
 #!/bin/sh
 echo "ROOT=${CODEX_HOME##*/}"
-case "$*" in *"resume abc123"*) echo FOUND-SESSION ;; esac
+case "$*" in
+    *"handoff context"*) echo WRONG-HANDOFF ;;
+    *"resume abc123"*) echo "FOUND-SESSION-${CODEX_HOME##*/}" ;;
+esac
 sleep 120
 SH
     chmod +x "$WORK/bin/codex"
@@ -230,7 +233,11 @@ JSON
 {"profiles":[{"id":"first","agent":"codex","config_dir":"$ACC/first"},{"id":"second","agent":"codex","config_dir":"$ACC/second"}],
  "presets":[{"id":"codex","name":"Codex","agent":"codex","command":"$WORK/bin/codex"}],"browser_agents":false}
 JSON
-    run run-agent-codex 80 "sleep 1000;; action add-project $P1;; sleep 1200;; goto $P1/src/main.rs 0 3;; wait-active main.rs;; action pick;; wait-shown agent:codex;; click agent:codex;; sleep 350;; click dialog-ok;; wait-agent codex;; wait-screen ROOT=first;; wait-shown usage-focus:first;; sleep 350;; click usage-meter;; wait-shown usage-action:second;; click usage-action:second;; wait-shown usage-confirm;; click usage-cancel;; key esc;; sleep 350;; action pick;; wait-shown select:run-account;; click run-session;; sleep 400;; expect-hidden session:1;; click session:0;; sleep 300;; click select:run-account;; wait-shown select-opt:run-account:1;; click select-opt:run-account:1;; sleep 500;; click run-session;; wait-shown session:1;; sleep 300;; click run-session-filter;; keys abc123;; wait-shown session-id:abc123;; sleep 300;; shot e2e-run-many;; click session-id:abc123;; wait-hidden session:0;; sleep 400;; click dialog-ok;; wait-tabs 0:2 1:3;; expect-tab 1;; wait-screen ROOT=second;; wait-screen FOUND-SESSION;; wait-agent codex;; wait-shown usage-focus:second;; sleep 350;; click usage-meter;; wait-shown usage-manage;; click usage-manage;; wait-shown profile-switch:first;; sleep 300;; click profile-switch:first;; wait-shown usage-confirm;; sleep 300;; click usage-confirm;; wait-screen ROOT=first;; wait-shown usage-focus:first;; expect-dialog closed;; quit"
+    run run-agent-codex 80 "sleep 1000;; action add-project $P1;; sleep 1200;; goto $P1/src/main.rs 0 3;; wait-active main.rs;; action pick;; wait-shown agent:codex;; click agent:codex;; sleep 350;; click dialog-ok;; wait-agent codex;; wait-screen ROOT=first;; wait-shown usage-focus:first;; hook-session codex missing-session;; sleep 350;; click usage-meter;; wait-shown usage-action:second;; click usage-action:second;; wait-shown usage-confirm;; click usage-confirm;; wait-toast Switch paused;; wait-shown usage-focus:first;; expect-no-line WRONG-HANDOFF;; key esc;; sleep 350;; action pick;; wait-shown select:run-account;; click run-session;; sleep 400;; expect-hidden session:1;; click session:0;; sleep 300;; click select:run-account;; wait-shown select-opt:run-account:1;; click select-opt:run-account:1;; sleep 500;; click run-session;; wait-shown session:1;; sleep 300;; click run-session-filter;; keys abc123;; wait-shown session-id:abc123;; sleep 300;; shot e2e-run-many;; click session-id:abc123;; wait-hidden session:0;; sleep 400;; click dialog-ok;; wait-tabs 0:2 1:3;; expect-tab 1;; wait-screen ROOT=second;; wait-screen FOUND-SESSION;; wait-agent codex;; wait-shown usage-focus:second;; sleep 350;; click usage-meter;; wait-shown usage-manage;; click usage-manage;; wait-shown profile-switch:first;; sleep 300;; click profile-switch:first;; wait-shown usage-confirm;; sleep 300;; click usage-confirm;; wait-screen ROOT=first;; wait-screen FOUND-SESSION-first;; expect-no-line WRONG-HANDOFF;; wait-shown usage-focus:first;; expect-dialog closed;; quit"
+    if [ -d "$WORK/data-run-agent-codex/handoffs" ]; then
+        echo "FAIL  same-provider switch created a handoff"
+        FAIL=$((FAIL + 1))
+    fi
 fi
 
 # The sidebar's project search: it narrows the list, Enter opens the chosen project and empties
@@ -868,6 +875,10 @@ JSON
     cat > "$USAGE/mock/codex" <<'SH'
 #!/bin/sh
 echo "CODEX-ROOT:${CODEX_HOME##*/}"
+case "$*" in
+    *"handoff context"*) echo WRONG-HANDOFF ;;
+    *"resume auto-test"*) echo "RESUMED-${CODEX_HOME##*/}" ;;
+esac
 sleep 180
 exit 0
 SH
@@ -885,7 +896,8 @@ SH
  "presets":[{"id":"codex","name":"Codex","agent":"codex","command":"$USAGE/mock/codex"}],"integrations":{"codex":"off"},"browser_agents":false,"failover":{"mode":"$mode","cross_provider":false}}
 JSON
         codex_team_usage "$((NOW + 14400))" "$((NOW + 604800))" > "$USAGE/codex2/$ROLLOUT"
-        TERNARYCODE_AGENT_HOME="$USAGE" run "$scenario" 60 "sleep 1000;; action add-project $P1;; sleep 1000;; action run-agent codex;; wait-agent codex;; wait-screen CODEX-ROOT:codex2;; wait-shown usage-peak:chatgpt2:12;; write-file $USAGE/codex2/$ROLLOUT $(codex_team_usage $((NOW + 14400)) $((NOW + 604800)) 100);; ${enable}wait-screen CODEX-ROOT:codex3;; wait-shown usage-focus:chatgpt3;; quit"
+        printf '{"type":"session_meta","payload":{"id":"auto-test","cwd":"%s"}}\n' "$P1" > "$USAGE/codex2/${ROLLOUT%/*}/rollout-auto-test.jsonl"
+        TERNARYCODE_AGENT_HOME="$USAGE" run "$scenario" 60 "sleep 1000;; action add-project $P1;; sleep 1000;; action run-agent codex;; wait-agent codex;; wait-screen CODEX-ROOT:codex2;; wait-shown usage-peak:chatgpt2:12;; hook-session codex auto-test;; sleep 350;; write-file $USAGE/codex2/$ROLLOUT $(codex_team_usage $((NOW + 14400)) $((NOW + 604800)) 100);; ${enable}wait-screen CODEX-ROOT:codex3;; wait-screen RESUMED-codex3;; expect-no-line WRONG-HANDOFF;; wait-shown usage-focus:chatgpt3;; quit"
     done
 
     cat > "$WORK/data-usage-antigravity/settings.json" <<JSON
@@ -943,7 +955,7 @@ mkdir -p "$WORK/data-ade-profiles-monitor" "$TERNARYCODE_AGENT_HOME/.codex"
 printf '{"access_token":"fixture"}\n' > "$TERNARYCODE_AGENT_HOME/.codex/auth.json"
 printf '{"presets":[{"id":"claude","name":"Claude Code","agent":"claude","command":"%s"},{"id":"codex","name":"Codex","agent":"codex","command":"%s"},{"id":"antigravity","name":"Antigravity CLI","agent":"antigravity","command":"%s"}]}\n' \
     "$WORK/bin/stand-in-agent" "$WORK/bin/stand-in-agent" "$WORK/bin/stand-in-agent" > "$WORK/data-ade-profiles-monitor/settings.json"
-run ade-profiles-monitor 60 "sleep 1000;; action add-project $P1;; sleep 1200;; set-failover manual;; trigger-limit claude1;; sleep 500;; expect-shown rate-limit-banner:2;; shot e2e-ade-failover;; set-failover auto;; trigger-limit claude1;; sleep 500;; wait-toast Switching to chatgpt1;; wait-shown usage-focus:chatgpt1;; hook 2 claude SessionEnd;; sleep 200;; expect-shown usage-focus:chatgpt1;; action profiles;; sleep 600;; expect-dialog open;; expect-shown settings-body;; shot e2e-ade-profiles;; scroll settings-body@0.5,0.5 -260;; sleep 300;; click profiles-add;; sleep 400;; expect-shown profile-editor-modal;; shot e2e-ade-account-popup;; key esc;; sleep 400;; expect-hidden profile-editor-modal;; expect-dialog open;; key esc;; sleep 500;; expect-dialog closed;; action monitor;; sleep 600;; expect-dialog open;; key esc;; sleep 500;; expect-dialog closed;; wait-shown usage-meter;; click usage-meter;; sleep 400;; expect-shown monitor-popover;; expect-shown usage-selected:chatgpt1;; shot e2e-ade-popover;; click usage-meter;; sleep 300;; expect-hidden monitor-popover;; quit"
+run ade-profiles-monitor 60 "sleep 1000;; action add-project $P1;; sleep 1200;; set-failover manual;; trigger-limit claude1;; sleep 500;; expect-shown rate-limit-banner:2;; shot e2e-ade-failover;; set-failover auto;; trigger-limit claude1;; sleep 500;; wait-toast Switching to chatgpt1;; wait-file $WORK/data-ade-profiles-monitor/handoffs/pane-2.md;; wait-shown usage-focus:chatgpt1;; hook 2 claude SessionEnd;; sleep 200;; expect-shown usage-focus:chatgpt1;; action profiles;; sleep 600;; expect-dialog open;; expect-shown settings-body;; shot e2e-ade-profiles;; scroll settings-body@0.5,0.5 -260;; sleep 300;; click profiles-add;; sleep 400;; expect-shown profile-editor-modal;; shot e2e-ade-account-popup;; key esc;; sleep 400;; expect-hidden profile-editor-modal;; expect-dialog open;; key esc;; sleep 500;; expect-dialog closed;; action monitor;; sleep 600;; expect-dialog open;; key esc;; sleep 500;; expect-dialog closed;; wait-shown usage-meter;; click usage-meter;; sleep 400;; expect-shown monitor-popover;; expect-shown usage-selected:chatgpt1;; shot e2e-ade-popover;; click usage-meter;; sleep 300;; expect-hidden monitor-popover;; quit"
 
 # 4. Phone Pairing view, QR code rendering, and real Mobile Companion HTTP/SSE/Input API handshake.
 PAIRPORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
