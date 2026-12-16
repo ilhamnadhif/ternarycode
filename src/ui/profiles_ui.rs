@@ -223,6 +223,7 @@ fn meter_rest(painter: &egui::Painter, m: &Meter, pct_w: f32) -> f32 {
 /// An account's usage windows (5h and the week, or what the provider has), as meters.
 pub(super) fn profile_meters(prof: &AgentProfile, rt: &profiles::ProfileRuntime, now_unix: i64) -> Vec<Meter> {
     let mut out = Vec::new();
+    let fresh = rt.fresh_quota(now_unix);
     if rt.has_window_5h(prof) {
         let pct = rt.quota_5h_used_pct(prof);
         let tok = rt.usage.window_5h.tokens.total();
@@ -244,6 +245,13 @@ pub(super) fn profile_meters(prof: &AgentProfile, rt: &profiles::ProfileRuntime,
             tokens: (tok > 0).then(|| tf("{} tok", &[&profiles::format_tokens(tok)])),
             turns: rt.usage.window_weekly.turns,
             reset: rt.window_weekly_reset_secs(now_unix).map(short_countdown),
+        });
+    }
+    if !fresh {
+        out.retain_mut(|m| {
+            m.pct = None;
+            m.reset = None;
+            m.tokens.is_some() || m.turns > 0
         });
     }
     out
@@ -683,7 +691,7 @@ impl App {
                     let id_tip = if is_active_agy {
                         t("Active in OS keyring (gemini / antigravity)").to_string()
                     } else if is_inactive_saved_agy {
-                        t("Saved account. Quota is from the last device sync.").to_string()
+                        t("Use this device login to read its current quota.").to_string()
                     } else if is_agy {
                         t("Not signed in yet (click Sign in to add this account)").to_string()
                     } else {
@@ -779,7 +787,7 @@ impl App {
                     // Row 2: the usage windows (including native multi-group quotas), under the avatar.
                     let indent = 56.0;
                     let room = w - indent;
-                    if auth != AuthStatus::NotSignedIn && !rt.usage.quota_groups.is_empty() {
+                    if auth != AuthStatus::NotSignedIn && is_active_agy && rt.fresh_quota(now_unix) && !rt.usage.quota_groups.is_empty() {
                         for grp in &rt.usage.quota_groups {
                             let group_meters = group_meters(grp, now_unix);
                             if group_meters.is_empty() {
@@ -802,9 +810,13 @@ impl App {
                     } else if meters.is_empty() {
                         let (r2, _) = ui.allocate_exact_size(vec2(w, 14.0), Sense::hover());
                         let msg = if is_inactive_saved_agy {
-                            t("Saved in OS keyring — switch once to sync usage")
+                            t("Use this device login to read its current quota.")
                         } else if auth == AuthStatus::NotSignedIn {
                             t("Sign in to use this account")
+                        } else if self.codex_polling.contains(&prof.id) {
+                            t("Checking usage…")
+                        } else if !rt.fresh_quota(now_unix) {
+                            t("Live quota unavailable")
                         } else {
                             t("No usage reported yet")
                         };

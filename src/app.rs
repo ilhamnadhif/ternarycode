@@ -90,6 +90,7 @@ pub enum AppMsg {
     },
     /// Multi-window (5h + weekly + 24h) token usage & server quota telemetry parsed from a profile batch.
     ProfileUsages(u64, Vec<(String, tc_agent::sessions::ProfileUsageReport)>),
+    CodexLimits(Box<crate::codex_usage::Reading>),
     /// Dedicated non-blocking live Antigravity quota refresh (`agy usage --json`) for the active account.
     AgyQuotaUpdated {
         scan_gen: u64,
@@ -669,6 +670,8 @@ pub struct App {
     pub usage_focus: Option<PaneId>,
     pub usage_scan_running: bool,
     pub usage_scan_gen: u64,
+    pub(crate) codex_poll_at: Option<Instant>,
+    pub(crate) codex_polling: std::collections::HashSet<String>,
     pub usage_scan_pending: bool,
     pub agy_quota_scan_gen: u64,
     pub agy_quota_refreshing: bool,
@@ -1081,6 +1084,8 @@ impl App {
             usage_focus: None,
             usage_scan_running: false,
             usage_scan_gen: 1,
+            codex_poll_at: None,
+            codex_polling: Default::default(),
             usage_scan_pending: false,
             agy_quota_scan_gen: 1,
             agy_quota_refreshing: false,
@@ -1145,7 +1150,6 @@ impl App {
         }
         #[cfg(not(unix))]
         let _ = handoff;
-        app.load_agy_quota_snapshots();
         app.lsp_find_path();
         for path in open {
             app.actions.push(Action::OpenTarget(path.to_string_lossy().into_owned()));
@@ -2545,6 +2549,7 @@ impl App {
                         self.finalize_agy_profile_login(ctx, &profile_id, false);
                     }
                 }
+                AppMsg::CodexLimits(result) => self.receive_codex_usage(*result, now),
                 AppMsg::ProfileUsages(scan_gen, reports) => {
                     self.usage_scan_running = false;
                     if scan_gen != self.usage_scan_gen {
@@ -2556,11 +2561,10 @@ impl App {
                     let valid = self.effective_profiles();
                     let mut auto_clear_limits: Vec<String> = Vec::new();
                     let mut cached_meta_changed = false;
-                    let mut agy_snapshots_to_save: Vec<String> = Vec::new();
                     for (id, mut report) in reports {
                         if let Some(prof_agent) = valid.iter().find(|p| p.id == id).map(|p| p.agent) {
                             // Never let an in-flight pre-switch scan overwrite the newly active
-                            // Antigravity account's quota, email, or persisted snapshot.
+                            // Antigravity account's quota or email.
                             if prof_agent == AgentKind::Antigravity
                                 && (self.agy_vault_busy || active_agy.as_deref() != Some(id.as_str()))
                             {
@@ -2572,6 +2576,27 @@ impl App {
                                 .is_some_and(|p| p.profile_id == id)
                                 || self.agy_unauthenticated.contains(&id);
                             let rt = self.profiles_rt.entry(id.clone()).or_default();
+                            if prof_agent == AgentKind::Codex {
+                                if rt.usage_updated.is_none() || rt.usage.signed_in == Some(false) && report.signed_in != Some(false) {
+                                    self.codex_poll_at = None;
+                                }
+                                if report.quota_fetched_at_unix > rt.usage.quota_fetched_at_unix {
+                                    rt.quota_check_failed = false;
+                                }
+                                if rt.usage.account_email == report.account_email && report.signed_in != Some(false) {
+                                    // Keyring logins have no local auth file. Trust a recent
+                                    // successful quota request until it expires or fails.
+                                    if report.signed_in.is_none() && rt.usage.signed_in == Some(true)
+                                        && rt.usage.quota_fetched_at_unix.is_some() && rt.fresh_quota(crate::profiles::now_unix_secs())
+                                    {
+                                        report.signed_in = Some(true);
+                                    }
+                                    crate::codex_usage::merge(&mut report, &rt.usage);
+                                } else {
+                                    rt.quota_check_failed = false;
+                                    if report.signed_in == Some(true) { self.codex_poll_at = None; }
+                                }
+                            }
                             if prof_agent == AgentKind::Antigravity {
                                 if unauth_pending {
                                     // Do not let leftover `~/.gemini/antigravity-cli/settings.json`
@@ -2613,13 +2638,7 @@ impl App {
                             if meta.clear_limit {
                                 auto_clear_limits.push(id.clone());
                             }
-                            if prof_agent == AgentKind::Antigravity {
-                                agy_snapshots_to_save.push(id);
-                            }
                         }
-                    }
-                    for agy_id in agy_snapshots_to_save {
-                        self.save_agy_quota_snapshot(&agy_id);
                     }
                     if cached_meta_changed {
                         self.settings_changed();
@@ -2652,7 +2671,7 @@ impl App {
                             Ok(snap) => {
                                 self.agy_quota_fail_streak = 0;
                                 self.agy_quota_retry_at = None;
-                                crate::ade::update_agy_quota_cache(snap.clone());
+                                crate::ade::mark_agy_polled(now);
                                 let mut report = self
                                     .profiles_rt
                                     .get(&profile_id)
@@ -2663,8 +2682,8 @@ impl App {
                                     report.account_email = Some(em);
                                 }
                                 tc_agent::sessions::apply_agy_quota(&mut report, &snap);
+                                self.profiles_rt.entry(profile_id.clone()).or_default().quota_check_failed = false;
                                 let meta = self.apply_profile_usage_report(&profile_id, report, now);
-                                self.save_agy_quota_snapshot(&profile_id);
                                 if meta.meta_changed {
                                     self.settings_changed();
                                 }
@@ -2675,6 +2694,7 @@ impl App {
                                 companion_dirty = true;
                             }
                             Err(err) => {
+                                self.profiles_rt.entry(profile_id.clone()).or_default().quota_check_failed = true;
                                 self.agy_quota_fail_streak = self.agy_quota_fail_streak.saturating_add(1);
                                 let backoff_secs = match self.agy_quota_fail_streak {
                                     1 => 60,

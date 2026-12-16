@@ -1662,7 +1662,7 @@ function renderAccountsScreen() {
         </div>
         ${statusPill(acc[0], acc[1])}
       </div>
-      ${p.state === "saved" ? `<div class="acct-hint">Cached usage · Change device login on desktop</div>` : ""}
+      ${p.state === "saved" ? `<div class="acct-hint">Change device login on desktop to check usage</div>` : ""}
       ${renderQuotaMeter(p.window_5h)}
       ${renderQuotaMeter(p.window_weekly)}
       ${!p.window_5h && !p.window_weekly && p.state !== "saved" ? `<div class="acct-hint">${tokens ? `Local activity: ${fmtTokens(tokens)} tokens` : "No usage reported yet"}</div>` : ""}

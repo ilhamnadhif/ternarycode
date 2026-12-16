@@ -70,9 +70,22 @@ pub struct ProfileRuntime {
     pub active_panes: Vec<(PaneId, ProjectId)>,
     pub connection: Option<ConnectionTest>,
     pub usage_updated: Option<Instant>,
+    pub quota_check_failed: bool,
 }
 
 impl ProfileRuntime {
+    /// Keep evidence of a limit for failover, but never present an old
+    /// provider reading as the current balance.
+    pub fn fresh_quota(&self, unix: i64) -> bool {
+        if self.quota_check_failed { return false; }
+        match self.usage.quota_fetched_at_unix {
+            Some(at) => (0..=90).contains(&unix.saturating_sub(at)),
+            // A local token budget needs no server timestamp.
+            None => self.usage.window_5h.used_percent.is_none()
+                && self.usage.window_weekly.used_percent.is_none() && self.usage.quota_groups.is_empty(),
+        }
+    }
+
     /// Starting a CLI or refreshing its quota does not confirm that billing has recovered.
     pub fn workspace_out_of_credits(&self) -> bool {
         self.reset_reason.as_deref() == Some(tc_agent::protocol::CODEX_WORKSPACE_CREDITS)
@@ -124,8 +137,7 @@ impl ProfileRuntime {
     /// A live provider report can arrive without a corresponding CLI error.
     /// Cached reports, local token budgets and rounded percentages are display-only.
     pub(crate) fn quota_hit(&self, prof: &AgentProfile, unix: i64) -> Option<RateLimitHit> {
-        let fetched = self.usage.quota_fetched_at_unix?;
-        if !(0..300).contains(&unix.saturating_sub(fetched))
+        if self.usage.quota_fetched_at_unix.is_none() || !self.fresh_quota(unix)
             || self.auth_status(prof) == AuthStatus::NotSignedIn
             || !self.is_quota_exhausted(prof, unix)
         {
@@ -1541,7 +1553,10 @@ Enter to confirm · Esc to cancel";
         assert!(rt.quota_hit(&prof, 1000).is_none());
         rt.usage.quota_fetched_at_unix = Some(1000);
         assert_eq!(rt.quota_hit(&prof, 1000).unwrap().retry_after, Some(Duration::from_secs(1000)));
-        assert!(rt.quota_hit(&prof, 1300).is_none());
+        assert!(rt.quota_hit(&prof, 1091).is_none());
+        rt.quota_check_failed = true;
+        assert!(rt.quota_hit(&prof, 1001).is_none());
+        rt.quota_check_failed = false;
         rt.usage.window_5h.used_percent = Some(99.9);
         assert!(rt.quota_hit(&prof, 1000).is_none());
         rt.usage.window_weekly.used_percent = Some(100.0);

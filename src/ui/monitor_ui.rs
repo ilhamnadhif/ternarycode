@@ -109,25 +109,24 @@ impl Usage {
     }
 
     fn new(pr: &AgentProfile, rt: &ProfileRuntime, saved: bool, unix: i64) -> Self {
-        let groups = if !saved && rt.auth_status(pr) == AuthStatus::NotSignedIn {
+        let stale = saved || !rt.fresh_quota(unix);
+        let groups = if saved || rt.auth_status(pr) == AuthStatus::NotSignedIn {
             Vec::new()
-        } else if !rt.usage.quota_groups.is_empty() {
+        } else if !stale && !rt.usage.quota_groups.is_empty() {
             rt.usage.quota_groups.iter().map(|g| (g.name.clone(), group_meters(g, unix))).collect()
-        } else if saved {
-            Vec::new()
         } else {
             let meters = profile_meters(pr, rt, unix);
             if meters.is_empty() { Vec::new() } else { vec![(String::new(), meters)] }
         };
         let age = rt.usage.quota_fetched_at_unix.filter(|&ts| ts > 0 && !groups.is_empty()).map(|ts| unix.saturating_sub(ts).max(0) as u64);
-        let cached = saved || age.is_some_and(|secs| secs >= 300);
-        let source = if let Some(age) = age {
-            let ago = short_countdown(age);
-            if cached { tf("Cached {} ago", &[&ago]) }
-            else if age < 5 { t("Just updated").into() }
-            else { tf("Updated {} ago", &[&ago]) }
-        } else if saved {
+        let source = if saved {
             t("Saved").into()
+        } else if stale {
+            t("Live quota unavailable").into()
+        } else if let Some(age) = age {
+            let ago = short_countdown(age);
+            if age < 5 { t("Just updated").into() }
+            else { tf("Updated {} ago", &[&ago]) }
         } else if groups.iter().flat_map(|(_, rows)| rows).any(|m| m.pct.is_some()) {
             if rt.usage.window_5h.used_percent.is_some() || rt.usage.window_weekly.used_percent.is_some() {
                 t("CLI report").into()
@@ -139,7 +138,7 @@ impl Usage {
         } else {
             String::new()
         };
-        Self { groups, source, cached }
+        Self { groups, source, cached: stale }
     }
 
     fn peak(&self) -> Option<(String, f32)> {
@@ -272,8 +271,11 @@ impl App {
             if self.monitor_popover {
                 ui.data_mut(|d| d.remove::<Picker>(egui::Id::new("usage-picker")));
                 self.request_usage_refresh(now);
+                if self.codex_poll_at.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(5)) {
+                    self.codex_poll_at = None;
+                }
                 if !self.agy_quota_refreshing && self.agy_quota_retry_at.is_none_or(|at| at <= now)
-                    && self.agy_login_pending.is_none() && !crate::ade::has_fresh_agy_quota_cache(Duration::from_secs(15))
+                    && self.agy_login_pending.is_none() && !crate::ade::recently_polled_agy(Duration::from_secs(15))
                     && self.active_agy_profile_id().is_some_and(|id| !self.agy_unauthenticated.contains(&id))
                 {
                     self.refresh_agy_usage_now(ui.ctx());
@@ -360,7 +362,9 @@ impl App {
                                     self.open_settings_at(SettingsPage::Accounts);
                                 }
                                 let agy = picker.provider == Some(AgentKind::Antigravity);
-                                let busy = if agy { self.agy_quota_refreshing || self.agy_vault_busy } else { self.usage_scan_running };
+                                let busy = if agy { self.agy_quota_refreshing || self.agy_vault_busy } else {
+                                    self.usage_scan_running || picker.provider == Some(AgentKind::Codex) && !self.codex_polling.is_empty()
+                                };
                                 if busy {
                                     ui.add(egui::Spinner::new().size(16.0)).on_hover_text(t("Refreshing usage…"));
                                 } else {
@@ -394,7 +398,7 @@ impl App {
                         } else if agent == AgentKind::Antigravity && self.agy_vault_busy {
                             t("Updating the shared device login…").to_string()
                         } else if agent == AgentKind::Antigravity {
-                            tf("Device login: {}  ·  Saved accounts show cached usage", &[device.as_deref().unwrap_or("—")])
+                            tf("Device login: {}  ·  Only this login reports live quota", &[device.as_deref().unwrap_or("—")])
                         } else if let Some(id) = picker.focus.pane.filter(|_| picker.focus.agent.is_some()) {
                             let label = self.panes[&id].name();
                             tf("Current tab: {}  ·  {}", &[&label, picker.focus.profile.as_deref().unwrap_or(t("No account"))])
@@ -477,6 +481,10 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 5.0;
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                #[cfg(debug_assertions)]
+                if let Some((_, pct)) = usage.peak() {
+                    crate::devtest::record(format!("usage-row:{}:{}", pr.id, profiles::quota_percent(pct)), r);
+                }
                 let cy = r.center().y;
                 let mut right = r.right();
                 if let Some(choice) = choice {
@@ -543,7 +551,7 @@ impl App {
                 if let Some(identity) = self.profile_display_identity(pr, &rt) {
                     meta.push(identity);
                 }
-                let source = if device && self.agy_quota_refreshing {
+                let source = if device && self.agy_quota_refreshing || self.codex_polling.contains(&pr.id) {
                     t("Syncing…").into()
                 } else if device && self.agy_quota_fail_streak > 0 {
                     #[cfg(debug_assertions)]
@@ -881,6 +889,7 @@ mod tests {
         let unix = profiles::now_unix_secs();
         let mut rt = ProfileRuntime::default();
         rt.usage.signed_in = Some(true);
+        rt.usage.quota_fetched_at_unix = Some(unix);
         rt.usage.window_5h.used_percent = Some(12.0);
         rt.usage.window_weekly.used_percent = Some(2.0);
         for agent in AgentKind::ALL.into_iter().filter(|a| profiles::supports_profile(*a)) {
@@ -893,6 +902,7 @@ mod tests {
     fn capsule_keeps_each_window_and_takes_the_highest_live_usage_per_group() {
         let pr = AgentProfile { agent: AgentKind::Antigravity, ..Default::default() };
         let mut rt = ProfileRuntime::default();
+        rt.usage.quota_fetched_at_unix = Some(100);
         for (short, long) in [(0.25, 1.0), (0.5, 0.5)] {
             rt.usage.quota_groups.push(QuotaGroup {
                 buckets: vec![
@@ -901,7 +911,7 @@ mod tests {
                 ], ..Default::default()
             });
         }
-        assert_eq!(Usage::new(&pr, &rt, true, 100).windows(), [("5h", 75.0), ("Wk", 50.0)]);
+        assert_eq!(Usage::new(&pr, &rt, false, 100).windows(), [("5h", 75.0), ("Wk", 50.0)]);
     }
 
     #[test]
@@ -918,8 +928,8 @@ mod tests {
         rt.usage.quota_fetched_at_unix = Some(unix - 600);
         let card = Usage::new(&pr, &rt, false, unix);
         assert_eq!(rt.quota_remaining_pct(&pr), Some(35.0));
-        assert_eq!(card.peak(), Some(("30d".into(), 65.0)));
-        assert_eq!(card.windows(), [("30d", 65.0)]);
+        assert!(card.peak().is_none());
+        assert!(card.windows().is_empty());
         assert!(card.cached);
         rt.usage.signed_in = Some(false);
         assert!(Usage::new(&pr, &rt, false, unix).groups.is_empty());
@@ -943,9 +953,11 @@ mod tests {
         });
         let saved = Usage::new(&pr, &rt, true, unix);
         assert!(saved.cached);
-        assert_eq!(saved.groups[0].1[0].pct, None);
-        assert_eq!(saved.peak(), Some(("Gem Wk".into(), 0.0)));
-        assert_eq!(saved.windows(), [("Wk", 0.0)]);
+        assert!(saved.groups.is_empty());
+        let live = Usage::new(&pr, &rt, false, unix);
+        assert_eq!(live.groups[0].1[0].pct, None);
+        assert_eq!(live.peak(), Some(("Gem Wk".into(), 0.0)));
+        assert_eq!(live.windows(), [("Wk", 0.0)]);
         assert!(!Usage::new(&pr, &rt, false, unix).cached);
     }
 }

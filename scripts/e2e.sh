@@ -823,7 +823,7 @@ SCROLL_SCRIPT="$SCROLL_SCRIPT;; sleep 1000;; action select-name proj-01;; sleep 
 run ade-sidebar-scroll 90 "$SCROLL_SCRIPT"
 
 # 3. Multi-account Profiles view, Account popup modal, Rate-Limit Manual & Auto Failover, and All-Agent Usage Monitor.
-if [ -z "$ONLY" ] || [[ "usage-accounts usage-antigravity usage-codex usage-auto usage-auto-enable usage-auto-weekly usage-auto-monthly usage-auto-hook usage-auto-credits usage-switch usage-manage usage-last-tab" == *"$ONLY"* ]]; then
+if [ -z "$ONLY" ] || [[ "usage-accounts usage-antigravity usage-codex usage-live usage-auto usage-auto-enable usage-auto-weekly usage-auto-monthly usage-auto-hook usage-auto-credits usage-switch usage-manage usage-last-tab" == *"$ONLY"* ]]; then
     USAGE="$WORK/usage"
     mkdir -p "$USAGE/bin" "$USAGE/personal" "$USAGE/work" "$USAGE/.gemini/antigravity-cli" \
         "$WORK/data-usage-accounts" "$WORK/data-usage-antigravity" "$WORK/keyring"
@@ -941,7 +941,7 @@ JSON
     }
     agy_usage 0.89 > "$USAGE/agy1.usage.json"
     agy_usage 0.27 > "$USAGE/agy2.usage.json"
-    TERNARYCODE_AGENT_HOME="$USAGE" run usage-antigravity 90 "sleep 1000;; action add-project $P1;; sleep 1000;; keys $USAGE/bin/agy 180\\r;; wait-agent antigravity;; wait-shown usage-peak:agy1:11;; expect-shown usage-window:agy1:5h;; expect-shown usage-window:agy1:Wk;; action new-tab;; wait-tabs 0:2 1:3;; wait-shown usage-focus:none;; click usage-meter;; wait-shown usage-action:agy2;; click usage-action:agy2;; wait-shown usage-confirm;; click usage-confirm;; wait-agy-synced agy2;; keys $USAGE/bin/agy 180\\r;; wait-agent antigravity;; wait-shown usage-peak:agy2:73;; click tab:0;; wait-shown usage-peak:agy1:11;; click usage-meter;; wait-shown usage-selected:agy1;; shot e2e-usage-agy-saved;; key esc;; sleep 300;; click tab:1;; wait-shown usage-peak:agy2:73;; click usage-meter;; wait-shown usage-selected:agy2;; write-file $USAGE/agy2.usage.json {};; click usage-refresh;; wait-shown usage-sync-failed:agy2;; expect-shown usage-peak:agy2:73;; write-file $USAGE/agy2.usage.json $(agy_usage 0.12);; click usage-refresh;; wait-shown usage-peak:agy2:88;; expect-hidden usage-sync-failed:agy2;; key esc;; sleep 300;; click tab:0;; wait-shown usage-peak:agy1:11;; restart-in-place;; sleep 2300;; wait-shown usage-peak:agy1:11;; wait-agy-synced agy2;; click tab:1;; wait-shown usage-peak:agy2:88;; quit"
+    TERNARYCODE_AGENT_HOME="$USAGE" run usage-antigravity 90 "sleep 1000;; action add-project $P1;; sleep 1000;; keys $USAGE/bin/agy 180\\r;; wait-agent antigravity;; wait-shown usage-peak:agy1:11;; expect-shown usage-window:agy1:5h;; expect-shown usage-window:agy1:Wk;; action new-tab;; wait-tabs 0:2 1:3;; wait-shown usage-focus:none;; click usage-meter;; wait-shown usage-action:agy2;; click usage-action:agy2;; wait-shown usage-confirm;; click usage-confirm;; wait-agy-synced agy2;; keys $USAGE/bin/agy 180\\r;; wait-agent antigravity;; wait-shown usage-peak:agy2:73;; click tab:0;; wait-shown usage-focus:agy1;; expect-hidden usage-peak:agy1:11;; click usage-meter;; wait-shown usage-selected:agy1;; shot e2e-usage-agy-saved;; key esc;; sleep 300;; click tab:1;; wait-shown usage-peak:agy2:73;; click usage-meter;; wait-shown usage-selected:agy2;; write-file $USAGE/agy2.usage.json {};; click usage-refresh;; wait-shown usage-sync-failed:agy2;; expect-hidden usage-peak:agy2:73;; write-file $USAGE/agy2.usage.json $(agy_usage 0.12);; click usage-refresh;; wait-shown usage-peak:agy2:88;; expect-hidden usage-sync-failed:agy2;; key esc;; sleep 300;; click tab:0;; wait-shown usage-focus:agy1;; expect-hidden usage-peak:agy1:11;; restart-in-place;; sleep 2300;; wait-shown usage-focus:agy1;; expect-hidden usage-peak:agy1:11;; wait-agy-synced agy2;; click tab:1;; wait-shown usage-peak:agy2:88;; quit"
 
     # Edits must not move an open tab to an unrelated login, even when the vault rejects
     # a rename or delete. A directory instead of a file simulates a failed vault deletion.
@@ -975,6 +975,35 @@ JSON
     TERNARYCODE_AGENT_HOME="$USAGE" run usage-switch 85 "sleep 1000;; action add-project $P1;; sleep 1000;; keys $USAGE/bin/agy --conversation switch-test\\r;; wait-agent antigravity;; wait-shown usage-peak:first:32;; $CHANGE;; wait-toast was not found;; wait-agy-synced first;; expect-shown usage-peak:first:32;; expect-screen-count AGY-STARTED 1;; write-file $WORK/keyring/com.ternarycode.agy-accounts__second.bin {\"fixture\":2};; $CHANGE;; wait-agy-synced second;; wait-shown usage-peak:second:83;; sleep 1200;; wait-agent antigravity;; expect-screen-count AGY-STARTED 2;; expect-screen-count RESUMED: 2;; expect-agy-profile first active=false saved=true groups=2;; expect-agy-profile second active=true saved=true groups=2;; stale-usage second;; sleep 300;; expect-shown usage-peak:second:83;; expect-agy-profile second groups=2;; wait-tabs 0:2;; quit"
 
     run usage-last-tab 55 "sleep 1000;; action add-project $P1;; sleep 1200;; wait-tabs 0:2;; click tab-close:0;; wait-tabs 0:3;; wait-shown usage-focus:none;; expect-project alpha;; sleep 1000;; keys echo fresh-shell-ok\\r;; wait-screen fresh-shell-ok;; action split-right;; wait-tabs 0:3,4;; sleep 1000;; keys $USAGE/bin/claude 90\\r;; wait-agent claude;; click tab-close:0;; wait-shown dialog-ok;; expect-dialog open;; key esc;; wait-hidden dialog-ok;; expect-dialog closed;; wait-tabs 0:3,4;; click tab-close:0;; wait-shown dialog-ok;; click dialog-ok;; wait-tabs 0:5;; wait-shown usage-focus:none;; click new-tab;; wait-tabs 0:5 1:6;; quit"
+
+    # An idle Codex profile has no rollout. Read its quota with its own home,
+    # then refresh it without changing the foreground account.
+    USAGE="$WORK/usage-live"
+    mkdir -p "$WORK/data-usage-live" "$USAGE/quota-test" "$USAGE/bin"
+    ln -s /bin/sleep "$USAGE/bin/codex"
+    cat > "$USAGE/quota-test/codex" <<'SH'
+#!/bin/sh
+[ "$1" = app-server ] || exit 1
+read -r init
+echo '{"id":1,"result":{}}'
+read -r initialized
+read -r request
+case "$request" in *account/rateLimits/read*) cat "$CODEX_HOME/limits.json" ;; esac
+SH
+    chmod +x "$USAGE/quota-test/codex"
+    cat > "$WORK/data-usage-live/settings.json" <<JSON
+{"profiles":[{"id":"chatgpt1","agent":"codex","use_default_auth":true},{"id":"chatgpt2","agent":"codex","config_dir":"$USAGE/codex2"},{"id":"chatgpt3","agent":"codex","config_dir":"$USAGE/codex3"}],
+ "presets":[{"id":"codex","name":"Codex","agent":"codex","command":"$USAGE/quota-test/codex"}],"integrations":{"codex":"off"},"browser_agents":false}
+JSON
+    live_limits() { printf '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":%s,"windowDurationMins":300}}}}' "$1"; }
+    for root in .codex codex2 codex3; do
+        mkdir -p "$USAGE/$root"
+        printf '{"access_token":"fixture"}\n' > "$USAGE/$root/auth.json"
+    done
+    live_limits 11 > "$USAGE/.codex/limits.json"
+    live_limits 22 > "$USAGE/codex2/limits.json"
+    echo '{"id":2,"error":{"code":-1}}' > "$USAGE/codex3/limits.json"
+    TERNARYCODE_AGENT_HOME="$USAGE" run usage-live 60 "sleep 1000;; action add-project $P1;; sleep 1000;; keys $USAGE/bin/codex 180\\r;; wait-agent codex;; wait-shown usage-peak:chatgpt1:11;; click usage-meter;; wait-shown usage-selected:chatgpt1;; wait-shown usage-row:chatgpt2:22;; expect-hidden usage-row:chatgpt3:0;; write-file $USAGE/codex2/limits.json $(live_limits 46);; write-file $USAGE/codex3/limits.json $(live_limits 33);; wait-shown usage-refresh;; click usage-refresh;; wait-shown usage-row:chatgpt2:46;; wait-shown usage-row:chatgpt3:33;; expect-shown usage-selected:chatgpt1;; expect-shown usage-peak:chatgpt1:11;; quit"
 fi
 
 # The failover types the next account's agent in the pane: here a stand-in that only says so, not

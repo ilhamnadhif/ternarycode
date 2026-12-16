@@ -8,45 +8,33 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 static AGY_QUOTA_CACHE_GEN: AtomicU64 = AtomicU64::new(1);
-static AGY_QUOTA_CACHE: OnceLock<Mutex<Option<(u64, Instant, tc_agent::sessions::AgyQuotaSnapshot)>>> =
-    OnceLock::new();
+static AGY_LAST_POLL: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Current Antigravity quota cache generation (bumped on every account switch / forced refresh).
+/// Current Antigravity quota request generation (bumped on every account switch / forced refresh).
 pub(crate) fn agy_quota_cache_gen() -> u64 {
     AGY_QUOTA_CACHE_GEN.load(Ordering::SeqCst)
 }
 
-/// True when an active in-memory `agy usage --json` cache entry exists within `max_age`.
-pub(crate) fn has_fresh_agy_quota_cache(max_age: Duration) -> bool {
-    let cache_gen = AGY_QUOTA_CACHE_GEN.load(Ordering::SeqCst);
-    AGY_QUOTA_CACHE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|(g_gen, at, _)| *g_gen == cache_gen && at.elapsed() < max_age))
-        .unwrap_or(false)
+/// Throttle CLI launches. Quota values live only on the active profile.
+pub(crate) fn recently_polled_agy(max_age: Duration) -> bool {
+    AGY_LAST_POLL.lock().is_ok_and(|at| at.is_some_and(|t| t.elapsed() < max_age))
 }
 
-/// Stores a fresh `agy usage --json` snapshot so background scans immediately reuse it.
-pub(crate) fn update_agy_quota_cache(snap: tc_agent::sessions::AgyQuotaSnapshot) {
-    let cache_gen = AGY_QUOTA_CACHE_GEN.load(Ordering::SeqCst);
-    let lock = AGY_QUOTA_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(mut g) = lock.lock() {
-        *g = Some((cache_gen, Instant::now(), snap));
+pub(crate) fn mark_agy_polled(at: Instant) {
+    if let Ok(mut last) = AGY_LAST_POLL.lock() {
+        *last = Some(at);
     }
 }
 
-/// Clears the `agy usage` TTL cache and bumps its generation so any in-flight scan started before
-/// an account switch can NEVER poison the newly switched account's cache.
+/// Ignore in-flight reads after a device login change or forced refresh.
 pub(crate) fn invalidate_agy_quota_cache() {
     AGY_QUOTA_CACHE_GEN.fetch_add(1, Ordering::SeqCst);
-    let lock = AGY_QUOTA_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(mut g) = lock.lock() {
-        *g = None;
+    if let Ok(mut last) = AGY_LAST_POLL.lock() {
+        *last = None;
     }
 }
 
@@ -680,7 +668,6 @@ impl App {
                 slot.cached_plan = Some(plan);
                 self.settings_changed();
             }
-            self.save_agy_quota_snapshot(&active_id);
         }
         for (pane_id, hit) in detected {
             self.handle_rate_limit(ctx, pane_id, hit);
@@ -712,6 +699,9 @@ impl App {
             self.request_usage_refresh(now);
         }
         let interval = usage_interval(timer_visible, any_agent_open || any_profile_limited, self.usage_scan_pending);
+        if !cfg!(windows) || self.window_focused {
+            self.poll_codex_usage(&profiles, timer_visible, now);
+        }
         let due = self.usage_scan_at.map_or(Duration::ZERO, |at| interval.saturating_sub(now.saturating_duration_since(at)));
         if !self.usage_scan_running && !due.is_zero() {
             wake_at(due);
@@ -735,7 +725,6 @@ impl App {
             self.usage_scan_running = true;
             self.usage_scan_pending = false;
             let scan_gen = self.usage_scan_gen;
-            let agy_cache_gen = AGY_QUOTA_CACHE_GEN.load(Ordering::SeqCst);
             let agy_switched_at = self.agy_switched_at;
             let home = paths::home_dir();
             let data = paths::data_dir().to_path_buf();
@@ -758,7 +747,7 @@ impl App {
                 && self.agy_login_pending.is_none()
                 && !self.agy_quota_refreshing
                 && self.agy_quota_retry_at.is_none_or(|t| now >= t)
-                && !has_fresh_agy_quota_cache(Duration::from_secs(if timer_visible
+                && !recently_polled_agy(Duration::from_secs(if timer_visible
                     || active_agy_id.as_ref().is_some_and(|id| active_by_profile.contains_key(id))
                 { 15 } else { 45 }));
             if trigger_agy_live {
@@ -770,7 +759,7 @@ impl App {
                 .filter(|p| p.agent != AgentKind::Devin || poll_cli && self.profiles_rt.get(&p.id)
                     .and_then(|rt| rt.usage_updated).is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(60)))
                 // Only scan the currently active Antigravity profile against the live OS keyring;
-                // inactive Antigravity profiles keep their own last-known quota snapshot.
+                // inactive Antigravity profiles have no independently queryable device login.
                 .filter(|p| {
                     p.agent != AgentKind::Antigravity
                         || active_agy_id.as_deref() == Some(p.id.as_str())
@@ -807,16 +796,6 @@ impl App {
                                 // AFTER the switch so the outgoing account's log never bleeds in.
                                 if let Some(since) = agy_switched_at {
                                     rep.account_email = tc_agent::sessions::antigravity_auth_email_since(&root, Some(since));
-                                }
-                                // Reuse the fast in-memory live quota cache here without blocking
-                                // Claude/Codex scans behind a 2–10s `agy usage --json` subprocess.
-                                let lock = AGY_QUOTA_CACHE.get_or_init(|| Mutex::new(None));
-                                let cached = lock.lock().ok().and_then(|g| g.clone());
-                                if let Some((cgen, at, snap)) = cached
-                                    && cgen == agy_cache_gen
-                                    && at.elapsed() < Duration::from_secs(600)
-                                {
-                                    tc_agent::sessions::apply_agy_quota(&mut rep, &snap);
                                 }
                             }
                             rep
@@ -1803,6 +1782,7 @@ impl App {
     /// launching live Antigravity quota refresh in parallel without blocking on other agents).
     pub fn force_usage_refresh_now(&mut self, ctx: &egui::Context, invalidate_agy: bool) {
         self.usage_scan_gen = self.usage_scan_gen.wrapping_add(1);
+        self.codex_poll_at = None;
         for pr in self.effective_profiles().iter().filter(|p| p.agent == AgentKind::Devin) {
             if let Some(rt) = self.profiles_rt.get_mut(&pr.id) {
                 rt.usage_updated = None;
@@ -2334,7 +2314,7 @@ impl App {
                 let active_session = rt.active_panes.first().map(|(_, pid)| self.project_label(*pid));
                 let reset_unix_5h = rt.usage.window_5h.resets_at_unix.filter(|&r| r > now_unix);
                 let reset_unix_wk = rt.usage.window_weekly.resets_at_unix.filter(|&r| r > now_unix);
-                let show_quota = auth != profiles::AuthStatus::NotSignedIn && (!inactive || !rt.usage.quota_groups.is_empty());
+                let show_quota = auth != profiles::AuthStatus::NotSignedIn && !inactive && rt.fresh_quota(now_unix);
                 let window_5h = (show_quota && rt.has_window_5h(prof)).then(|| crate::companion::CompanionWindowQuota {
                     label: rt.window_5h_label(),
                     used_pct: rt.quota_5h_used_pct(prof),
@@ -2657,110 +2637,8 @@ impl App {
         }
     }
 
-    /// Path to the non-secret per-profile Antigravity quota snapshot cache (`agy_quota_snapshots.json`).
-    fn agy_quota_snapshots_path() -> std::path::PathBuf {
-        paths::data_dir().join("agy_quota_snapshots.json")
-    }
-
-    /// Loads last-known non-secret Antigravity quota snapshots (groups, reset timestamps, email,
-    /// plan) from disk so inactive vault accounts retain their usage bars and countdowns across
-    /// app restarts without touching OS Keychain.
-    pub fn load_agy_quota_snapshots(&mut self) {
-        let path = Self::agy_quota_snapshots_path();
-        let map: BTreeMap<String, CachedAgyQuota> = tc_core::persist::load_json(&path);
-        if map.is_empty() {
-            return;
-        }
-        let agy_ids: Vec<String> = self
-            .effective_profiles()
-            .into_iter()
-            .filter(|p| p.agent == AgentKind::Antigravity)
-            .map(|p| p.id)
-            .collect();
-        for id in agy_ids {
-            let Some(cached) = map.get(&id) else {
-                continue;
-            };
-            let rt = self.profiles_rt.entry(id).or_default();
-            if !cached.groups.is_empty() && rt.usage.quota_groups.is_empty() {
-                let snap = tc_agent::sessions::AgyQuotaSnapshot {
-                    description: None,
-                    groups: cached.groups.clone(),
-                    fetched_at_unix: cached.fetched_at_unix,
-                };
-                tc_agent::sessions::apply_agy_quota(&mut rt.usage, &snap);
-            }
-            if rt.usage.account_email.is_none()
-                && let Some(email) = &cached.email
-            {
-                rt.usage.account_email = Some(email.clone());
-            }
-            if rt.live_plan_type.is_none()
-                && rt.usage.plan_type.is_none()
-                && let Some(plan) = &cached.plan
-            {
-                rt.live_plan_type = Some(plan.clone());
-            }
-        }
-    }
-
-    /// Persists the current non-secret Antigravity quota snapshot for `id` into
-    /// `agy_quota_snapshots.json` whenever its groups, email, or plan changed.
-    pub fn save_agy_quota_snapshot(&self, id: &str) {
-        let Some(rt) = self.profiles_rt.get(id) else {
-            return;
-        };
-        let prof = self.profile_by_id(id);
-        let email = rt
-            .usage
-            .account_email
-            .clone()
-            .or_else(|| prof.as_ref().and_then(|p| p.cached_email.clone()));
-        let plan = rt
-            .effective_plan()
-            .map(str::to_string)
-            .or_else(|| prof.as_ref().and_then(|p| p.cached_plan.clone()));
-        if rt.usage.quota_groups.is_empty() && email.is_none() && plan.is_none() {
-            return;
-        }
-        let next = CachedAgyQuota {
-            email,
-            plan,
-            fetched_at_unix: rt
-                .usage
-                .quota_fetched_at_unix
-                .unwrap_or_default(),
-            groups: rt.usage.quota_groups.clone(),
-        };
-        let path = Self::agy_quota_snapshots_path();
-        let mut map: BTreeMap<String, CachedAgyQuota> = tc_core::persist::load_json(&path);
-        if map.get(id) == Some(&next) {
-            return;
-        }
-        map.insert(id.to_string(), next);
-        let _ = tc_core::persist::save_json(&path, &map);
-    }
-
-    fn delete_agy_quota_snapshot(id: &str) {
-        let path = Self::agy_quota_snapshots_path();
-        let mut map: BTreeMap<String, CachedAgyQuota> = tc_core::persist::load_json(&path);
-        if map.remove(id).is_some() {
-            let _ = tc_core::persist::save_json(&path, &map);
-        }
-    }
-
-    fn rename_agy_quota_snapshot(old_id: &str, new_id: &str) {
-        let path = Self::agy_quota_snapshots_path();
-        let mut map: BTreeMap<String, CachedAgyQuota> = tc_core::persist::load_json(&path);
-        if let Some(val) = map.remove(old_id) {
-            map.insert(new_id.to_string(), val);
-            let _ = tc_core::persist::save_json(&path, &map);
-        }
-    }
-
     /// Snapshots the currently active `agy` OS keyring login into vault slot `profile_id`.
     pub fn agy_save_profile_snapshot(&mut self, profile_id: String) {
-        self.save_agy_quota_snapshot(&profile_id);
         if self.agy_vault_busy {
             self.toast(crate::i18n::t("An Antigravity keyring operation is already in progress.").into());
             return;
@@ -2802,9 +2680,6 @@ impl App {
         if current_active.as_deref() == Some(target_id.as_str()) {
             return;
         }
-        if let Some(cur) = current_active.as_deref() {
-            self.save_agy_quota_snapshot(cur);
-        }
         self.agy_vault_busy = true;
         let tx = self.app_tx.clone();
         let ctx = self.ctx.clone();
@@ -2839,9 +2714,6 @@ impl App {
         }
         let target = target_id.to_string();
         let current_active = self.active_agy_profile_id();
-        if let Some(cur) = current_active.as_deref() {
-            self.save_agy_quota_snapshot(cur);
-        }
         self.agy_vault_busy = true;
         let tx = self.app_tx.clone();
         let ctx = self.ctx.clone();
@@ -3096,7 +2968,6 @@ impl App {
                 self.agy_repair_attempted_for = None;
                 self.agy_live_acl_migration_attempted = false;
                 self.settings.agy_active_account = Some(target_id.clone());
-                Self::delete_agy_quota_snapshot(&target_id);
                 if let Some(slot) = self.settings.profiles.iter_mut().find(|p| p.id == target_id) {
                     slot.cached_email = None;
                     slot.cached_plan = None;
@@ -3181,7 +3052,7 @@ impl App {
                 self.toast_ok(format!("Restored {id} credential into OS keyring."));
             }
             crate::agy_vault::AgyVaultOutcome::LiveAclMigrated { migrated } => {
-                if migrated || !has_fresh_agy_quota_cache(Duration::from_secs(45)) {
+                if migrated || !recently_polled_agy(Duration::from_secs(45)) {
                     self.force_usage_refresh_now(ctx, true);
                 }
             }
@@ -3193,7 +3064,6 @@ impl App {
                     self.agy_switched_at = None;
                     invalidate_agy_quota_cache();
                 }
-                Self::delete_agy_quota_snapshot(&id);
                 self.finish_profile_delete(&id);
             }
             crate::agy_vault::AgyVaultOutcome::Renamed { old_id, new_id } => {
@@ -3210,7 +3080,6 @@ impl App {
                     for id in &mut self.settings.agy_saved_profiles {
                         if *id == old_id { id.clone_from(&new_id); }
                     }
-                    Self::rename_agy_quota_snapshot(&old_id, &new_id);
                     self.rename_profile_refs(&old_id, &new_id);
                     self.finish_profile_save(ctx);
                 }
@@ -3248,20 +3117,6 @@ fn latest_sessions(items: &mut Vec<ProjectSessionItem>) {
 
 fn usage_interval(visible: bool, working: bool, pending: bool) -> Duration {
     Duration::from_secs(if pending { 2 } else if visible { 4 } else if working { 8 } else { 60 })
-}
-
-/// Non-secret cached quota snapshot persisted in `<data_dir>/agy_quota_snapshots.json` so
-/// inactive Antigravity vault accounts keep showing their last-known email, plan, quota bars, and
-/// live reset countdowns across app restarts.
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-struct CachedAgyQuota {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    email: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    plan: Option<String>,
-    fetched_at_unix: i64,
-    groups: Vec<tc_agent::sessions::QuotaGroup>,
 }
 
 /// Returns a zero-allocation slice covering at most the last `max` lines of `s`.
@@ -3330,34 +3185,6 @@ mod status_slug_tests {
         assert_eq!(status_slug(Status::Running), "running");
         assert_eq!(status_slug(Status::Idle), "idle");
         assert_eq!(status_slug(Status::NeedsInput), "needs_input");
-    }
-
-    #[test]
-    fn cached_agy_quota_roundtrips_json_cleanly() {
-        let mut map = BTreeMap::new();
-        map.insert(
-            "agy1".to_string(),
-            CachedAgyQuota {
-                email: Some("user@example.com".into()),
-                plan: Some("AI PRO".into()),
-                fetched_at_unix: 1_796_700_000,
-                groups: vec![tc_agent::sessions::QuotaGroup {
-                    name: "Gemini Models".into(),
-                    description: None,
-                    buckets: vec![tc_agent::sessions::QuotaBucket {
-                        id: "g-5h".into(),
-                        name: "5h".into(),
-                        description: None,
-                        window: "5h".into(),
-                        remaining_fraction: 0.72,
-                        resets_at_unix: Some(1_796_718_000),
-                    }],
-                }],
-            },
-        );
-        let raw = serde_json::to_string(&map).unwrap();
-        let dec: BTreeMap<String, CachedAgyQuota> = serde_json::from_str(&raw).unwrap();
-        assert_eq!(dec, map);
     }
 
     #[test]
