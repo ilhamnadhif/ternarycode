@@ -2599,6 +2599,12 @@ mod place_tests {
         }
         let root = PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());
         assert_eq!(root.file_name().unwrap(), "second");
+        let mut roots = tc_agent::sessions::Roots::under(&root);
+        roots.codex = root.clone();
+        let found = tc_agent::sessions::list(AgentKind::Codex, &std::env::current_dir().unwrap(), &roots, 10);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "session42");
+        assert_eq!(found[0].title, "Shared project");
         std::fs::write(root.join("started"), b"ok").unwrap();
         std::thread::sleep(Duration::from_secs(15));
     }
@@ -2652,6 +2658,14 @@ mod place_tests {
             id: "second".into(), agent: AgentKind::Codex, ..Default::default()
         };
         let vars = crate::profiles::profile_env(&profile, dir.path(), &data);
+        let source = data.join("profiles/first");
+        let day = source.join("sessions/2026/12/16");
+        std::fs::create_dir_all(&day).unwrap();
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":"session42","cwd":dir.path()}});
+        std::fs::write(day.join("rollout-2026-12-16T08-02-01-session42.jsonl"), format!("{meta}\n")).unwrap();
+        std::fs::write(source.join("session_index.jsonl"), r#"{"id":"session42","thread_name":"Shared project"}"#).unwrap();
+        assert!(tc_agent::sessions::copy_codex_project_session(dir.path(), &source,
+            Path::new(&vars["CODEX_HOME"]), "session42"));
         let unset = crate::profiles::profile_unset_env(&profile);
         let resume = tc_agent::sessions::resume_command(AgentKind::Codex, "codex", "session42").unwrap();
         let command = tc_agent::integrate::with_env_and_unset(&resume, &vars, &unset);

@@ -1527,7 +1527,33 @@ impl App {
         let mut next_account = None;
         let mut next_agent = None;
         let resume_cmd = chosen.as_ref().and_then(|x| x.resume.clone()).filter(|r| !r.trim().is_empty());
+        // The selected account is the destination. Wait for all the enabled
+        // Codex homes before assigning row numbers so late results cannot move
+        // the selection to a different conversation.
+        let mut sources = std::collections::HashMap::new();
         let rows = match (agent, project.as_ref(), target.as_ref()) {
+            (Some(AgentKind::Codex), Some(x), Some(target)) if accounts.len() > 1 => {
+                let mut history = Vec::new();
+                let mut loading = false;
+                for id in &accounts {
+                    let Ok(origin) = self.model_target(target.preset.clone(), self.active, Some(id)) else { continue };
+                    match self.sessions(AgentKind::Codex, &x.2, origin.config_roots()) {
+                        Some(list) => history.extend(list.iter().cloned().map(|s| (s, id.clone()))),
+                        None => loading = true,
+                    }
+                }
+                if loading {
+                    Rows::Listing
+                } else {
+                    // Prefer the latest copy. On a tie, use the local one.
+                    history.sort_by_key(|(s, id)| (std::cmp::Reverse(s.updated), Some(id) != account.as_ref()));
+                    Rows::Sessions(history.into_iter().filter_map(|(s, id)| {
+                        if sources.contains_key(&s.id) { return None; }
+                        sources.insert(s.id.clone(), id);
+                        Some(s)
+                    }).collect())
+                }
+            }
             (Some(a), Some(x), Some(target)) if tc_agent::sessions::listable(a) => match self.sessions(a, &x.2, target.config_roots()) {
                 None => Rows::Listing,
                 Some(list) => Rows::Sessions(list.to_vec()),
@@ -1917,11 +1943,14 @@ impl App {
                                         Rows::Sessions(v) => {
                                             let mut found = false;
                                             for (k, s) in v.iter().enumerate() {
+                                                let source = sources.get(&s.id);
                                                 if !query.is_empty() && !s.title.to_lowercase().contains(&query)
+                                                    && !source.is_some_and(|id| id.to_lowercase().contains(&query))
                                                     && !s.id.to_lowercase().contains(&query)
                                                     && !s.branch.as_ref().is_some_and(|b| b.to_lowercase().contains(&query)) { continue; }
                                                 found = true;
-                                                let mut sub = vec![tf("{} ago", &[&ago(s.updated)])];
+                                                let mut sub: Vec<_> = source.cloned().into_iter().collect();
+                                                sub.push(tf("{} ago", &[&ago(s.updated)]));
                                                 if let Some(b) = &s.branch {
                                                     sub.push(b.clone());
                                                 }
@@ -2019,8 +2048,15 @@ impl App {
         }
         let name = chosen.as_ref().map(|x| x.name.clone()).unwrap_or_default();
         let digits = n.clamp(1, 9).to_string();
+        let transfer = match (&rows, *session, account.as_ref()) {
+            (Rows::Sessions(v), k, Some(dest)) if k > 0 && !wt.on =>
+                sources.get(&v[k - 1].id).filter(|src| *src != dest).map(|src| (src, dest)),
+            _ => None,
+        };
         let (hint, label) = if wt.on {
             (tf("1–{} agent · ↵ create and run", &[&digits]), t("Create worktree and run").to_string())
+        } else if let Some((src, dest)) = transfer {
+            (tf("Resume this conversation from {} on {}.", &[src, dest]), t("Resume Codex").into())
         } else {
             (tf("1–{} agent · ↑↓ session · ↵ run", &[&digits]), if *session > 0 { tf("Resume {}", &[&name]) } else { tf("Run {}", &[&name]) })
         };
@@ -2059,6 +2095,11 @@ impl App {
             } else {
                 *place
             };
+            if let Some((source, dest)) = transfer && let Launch::Session(id) = &launch
+                && !self.prepare_codex_resume(preset, id, source, dest)
+            {
+                return keep;
+            }
             self.actions.push(Action::RunAgent(preset.id.clone(), launch, dispatch_place, account.clone()));
             keep = false;
         }

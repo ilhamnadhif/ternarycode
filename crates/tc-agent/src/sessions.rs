@@ -1459,11 +1459,8 @@ fn copy_if_newer(src: &Path, dst: &Path) -> bool {
     }
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(
-        ".tc-copy-{}-{seq}-{}.tmp",
-        std::process::id(),
-        dst.file_name().and_then(|n| n.to_str()).unwrap_or("session")
-    ));
+    // Keep the temporary name short even for deep Windows profile paths.
+    let tmp = dir.join(format!(".tc-copy-{}-{seq}.tmp", std::process::id()));
     let copy = fs::copy(src, &tmp).and_then(|_| record_import(&tmp, dst));
     if !matches!(copy, Ok(true)) {
         let _ = fs::remove_file(&tmp);
@@ -1537,6 +1534,65 @@ fn codex_rollout(root: &Path, id: &str) -> Option<PathBuf> {
     other.into_iter().find(|file| matches(file))
 }
 
+/// The index is an append-only list of titles. Never replace another account's
+/// index, existing local name, SQLite database, configuration or credentials.
+fn import_codex_title(from: &Path, to: &Path, id: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let lookup = |root: &Path| -> std::io::Result<Option<Value>> {
+        let file = File::open(root.join("session_index.jsonl"))?;
+        let mut last = None;
+        for line in BufReader::new(file).lines() {
+            let line = line?;
+            if !line.contains(id) { continue; }
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && v["id"].as_str() == Some(id) && text(&v["thread_name"]).is_some()
+            {
+                last = Some(v);
+            }
+        }
+        Ok(last)
+    };
+    let Some(v) = lookup(from)? else { return Ok(()) };
+    match lookup(to) {
+        Ok(None) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Ok(()),
+    }
+    let mut row = serde_json::json!({"id":id, "thread_name":v["thread_name"]});
+    if let Some(ts) = v["updated_at"].as_str() { row["updated_at"] = ts.into(); }
+    let index = to.join("session_index.jsonl");
+    let mut f = fs::OpenOptions::new().create(true).read(true).append(true).open(index)?;
+    let mut bytes = Vec::new();
+    if f.metadata()?.len() > 0 {
+        f.seek(SeekFrom::End(-1))?;
+        let mut end = [0];
+        f.read_exact(&mut end)?;
+        if end[0] != b'\n' { bytes.push(b'\n'); }
+    }
+    serde_json::to_writer(&mut bytes, &row)?;
+    bytes.push(b'\n');
+    f.write_all(&bytes)
+}
+
+/// Re-check the selected project at dispatch, even if the cached list is stale.
+pub fn copy_codex_project_session(project: &Path, from: &Path, to: &Path, id: &str) -> bool {
+    valid_session_id(id) && transfer_codex(from, to, id, Some(project))
+}
+
+fn transfer_codex(from: &Path, to: &Path, id: &str, project: Option<&Path>) -> bool {
+    let Some(src) = codex_rollout(from, id) else { return false };
+    if let Some(project) = project && !codex_metadata(&src).is_some_and(|m| {
+        m["payload"]["cwd"].as_str().is_some_and(|cwd| same_folder(Path::new(cwd), project))
+    }) { return false; }
+    if same_folder(from, to) { return true; }
+    let Ok(rel) = src.strip_prefix(from) else { return false };
+    let dst = to.join(rel);
+    if !copy_if_newer(&src, &dst) { return false; }
+    // An unnamed session or locked index can still resume by ID.
+    let _ = import_codex_title(from, to, id);
+    true
+}
+
 /// Copies a session file between two isolated profile roots of the same provider (e.g. `claude1`
 /// -> `claude2`) so `--resume <id>` preserves full conversation history on failover. Returns
 /// whether the target now has the up-to-date session file.
@@ -1566,14 +1622,7 @@ pub fn copy_session_between_roots(agent: AgentKind, project: &Path, from_root: &
             let dst = to_root.join("projects").join(rel_dir).join(format!("{id}.jsonl"));
             copy_if_newer(&src, &dst)
         }
-        AgentKind::Codex => {
-            let Some(src) = codex_rollout(from_root, id) else { return false };
-            if same_root {
-                return true;
-            }
-            let Ok(rel) = src.strip_prefix(from_root) else { return false };
-            copy_if_newer(&src, &to_root.join(rel))
-        }
+        AgentKind::Codex => transfer_codex(from_root, to_root, id, None),
         AgentKind::Gemini => {
             let Some(src_dir) = gemini_dir(project, from_root) else { return false };
             let src = names_desc(&src_dir.join("chats")).into_iter().find(|p| {
@@ -3213,6 +3262,38 @@ mod tests {
         );
         assert!(copy_session_between_roots(AgentKind::Gemini, proj, &gfrom, &gto, "g123-abcd"));
         assert!(gto.join(".gemini/tmp/app/chats/session-2026-11-23-g123.jsonl").is_file());
+    }
+
+    #[test]
+    fn codex_project_import_keeps_the_selected_title_and_isolates_logins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("My Project");
+        let a = tmp.path().join("Account A");
+        let b = tmp.path().join("Account B");
+        fs::create_dir(&project).unwrap();
+        let path = "sessions/2026/12/16/rollout-2026-12-16T08-02-01-demo.jsonl";
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":"demo","cwd":project}});
+        write(&a.join(path), &format!("{meta}\n"));
+        write(&a.join("auth.json"), "source");
+        write(&b.join("auth.json"), "destination");
+        write(&a.join("session_index.jsonl"), concat!(
+            "{\"id\":\"demo\",\"thread_name\":\"Old\"}\n",
+            "{\"id\":\"private\",\"thread_name\":\"Other\"}\n",
+            "{\"id\":\"demo\",\"thread_name\":\"Selected\",\"extra\":\"private\"}\n"
+        ));
+        let index = b.join("session_index.jsonl");
+        write(&index, "{\"id\":\"local\",\"thread_name\":\"Existing\"}");
+        assert!(!copy_codex_project_session(tmp.path(), &a, &b, "demo"));
+        assert!(!b.join(path).exists());
+        for _ in 0..2 {
+            assert!(copy_codex_project_session(&project, &a, &b, "demo"));
+        }
+        let names = fs::read_to_string(index).unwrap();
+        assert_eq!(names.lines().count(), 2);
+        assert!(names.contains("Existing") && !names.contains("private"));
+        assert_eq!(codex(&project, &b, 10)[0].title, "Selected");
+        assert_eq!(fs::read_to_string(b.join("auth.json")).unwrap(), "destination");
+        assert_eq!(fs::read_to_string(a.join("auth.json")).unwrap(), "source");
     }
 
     #[test]

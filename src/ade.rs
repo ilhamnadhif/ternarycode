@@ -1240,7 +1240,14 @@ impl App {
 
         let home = paths::home_dir();
         let data = paths::data_dir();
-        let to_root = profiles::resolved_config_dir(&target, &home, data);
+        let mut preset = self.preset_for_agent(target.agent);
+        let codex_root = |profile: &AgentProfile| {
+            self.model_target(preset.clone(), Some(project_id), Some(&profile.id)).ok()
+                .map(|t| t.config_roots().codex)
+                .unwrap_or_else(|| profiles::resolved_config_dir(profile, &home, data))
+        };
+        let to_root = if target.agent == AgentKind::Codex { codex_root(&target) }
+            else { profiles::resolved_config_dir(&target, &home, data) };
 
         if self.panes[&pane_id].has_pending_command() || self.panes[&pane_id].switch_launch.is_some() {
             self.toast_err(t("A command is still waiting for the shell. Try again after it starts.").into());
@@ -1252,7 +1259,7 @@ impl App {
             let roots = profiles::session_roots(source, &home, data);
             let from_root = match from_agent {
                 AgentKind::Claude => roots.claude,
-                AgentKind::Codex => roots.codex,
+                AgentKind::Codex => source.map(codex_root).unwrap_or(roots.codex),
                 AgentKind::Antigravity => roots.antigravity,
                 AgentKind::Gemini => roots.gemini,
                 _ => source.map(|p| profiles::resolved_config_dir(p, &home, data)).unwrap_or_else(|| to_root.clone()),
@@ -1283,7 +1290,6 @@ impl App {
             }
         }
 
-        let mut preset = self.preset_for_agent(target.agent);
         if let Some(a) = self.live_automation(pane_id).filter(|a| a.agent == target.agent)
             && let Some(model) = &a.model
         {
@@ -1414,6 +1420,27 @@ impl App {
         self.push_companion_now();
     }
 
+    /// Copy only the explicitly selected project conversation. A live CLI is
+    /// handled by the normal switch path, which owns the original terminal.
+    pub(crate) fn prepare_codex_resume(&mut self, preset: &Preset, id: &str, source: &str, dest: &str) -> bool {
+        let Some(project) = self.active_project() else { return false };
+        if self.panes.values().any(|p| p.alive() && p.agent_session.as_deref() == Some(id)
+            && p.tracker.agent.or(p.last_agent) == Some(AgentKind::Codex)) {
+            return true;
+        }
+        let roots = |account| self.model_target(preset.clone(), self.active, Some(account)).map(|t| t.config_roots().codex);
+        let (Ok(from), Ok(to)) = (roots(source), roots(dest)) else {
+            self.toast_err(t("Check that both Codex accounts are still enabled.").into());
+            return false;
+        };
+        if !tc_agent::sessions::copy_codex_project_session(&project.path, &from, &to, id) {
+            self.toast_err(t("Could not copy this session. Check the project, file locks and conflicting changes on the two accounts.").into());
+            return false;
+        }
+        self.invalidate_project_session_cache(project.id);
+        true
+    }
+
     /// Resumes a session directly from the project-nested sidebar tree (or Mobile Companion) in
     /// one click without a pre-launch modal.
     pub fn resume_project_session(
@@ -1427,15 +1454,22 @@ impl App {
         if self.project(project).is_none() || session_id.starts_with("pane-") {
             return;
         }
-        // Focus live pane immediately if already open.
+        // A live thread must switch in its existing tab before changing the
+        // project's account, so a failed transfer leaves the source selected.
         if let Some(live) = self
             .panes
             .values()
             .find(|p| p.alive() && p.project == project && p.tracker.agent == Some(agent) && p.agent_session.as_deref() == Some(session_id.as_str()))
             .map(|p| p.id)
         {
-            self.ensure_terminals_visible();
-            self.focus_pane(live);
+            if agent == AgentKind::Codex && let Some(dest) = &profile_id
+                && self.resolved_pane_profile_id(&self.panes[&live], agent, &self.effective_profiles()).as_ref() != Some(dest)
+            {
+                self.switch_pane_profile_and_resume(ctx, live, dest, false);
+            } else {
+                self.ensure_terminals_visible();
+                self.focus_pane(live);
+            }
             return;
         }
         self.active = Some(project);

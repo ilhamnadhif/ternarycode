@@ -3664,9 +3664,16 @@ impl App {
             && let Some(pane) = self
                 .panes
                 .values()
-                .find(|p| p.alive() && p.agent_session.as_deref() == Some(id.as_str()))
+                .find(|p| p.alive() && p.tracker.agent.or(p.last_agent) == preset.agent
+                    && p.agent_session.as_deref() == Some(id.as_str()))
                 .map(|p| p.id)
         {
+            if preset.agent == Some(AgentKind::Codex) && let Some(dest) = &explicit_profile
+                && self.resolved_pane_profile_id(&self.panes[&pane], AgentKind::Codex, &self.effective_profiles()).as_ref() != Some(dest)
+            {
+                self.switch_pane_profile_and_resume(ctx, pane, dest, false);
+                return;
+            }
             self.ensure_terminals_visible();
             self.focus_pane(pane);
             return;
