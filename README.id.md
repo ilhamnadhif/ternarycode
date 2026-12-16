@@ -39,7 +39,7 @@ Tanpa Electron dan tanpa server perantara: terbuka ~0,2 detik, CPU 0% saat diam,
 - **Semua project sekaligus.** **Overview** (`⌘0`) menampilkan terminal live (dan halaman web) setiap project dalam ubin; ketik langsung di ubin mana pun.
 - **Akun tanpa repot logout.** Beberapa akun Claude Code dan Codex dengan login terpisah, pemakaian 5 jam dan mingguan asli dari server, dan failover 1-klik (atau otomatis) yang melanjutkan percakapan yang sama di akun berikutnya.
 - **Browser yang bisa dikendalikan agent** — WebKit, WebView2, atau WebKitGTK — sementara Anda menonton, plus PDF, Word, PowerPoint, Excel, CSV, dan gambar di tempat.
-- **Review lalu kirim.** Diff per run, per branch, atau per commit, pesan commit ditulis dari tugas agent, dan Commit & Push / pull request dengan satu tombol. Worktree memberi tiap agent branch sendiri.
+- **Review lalu kirim.** Diff per run, per branch, atau per commit, draf pesan commit dari file yang dipilih, dan Commit & Push / pull request dengan satu tombol. Worktree memberi tiap agent branch sendiri.
 - **Ponsel Anda** mengikuti agent lewat Wi-Fi: output live, setiap pertanyaan agent sebagai kartu dengan tombol, instruksi lanjutan, dan pindah akun.
 
 ## Instalasi
@@ -92,7 +92,7 @@ Cari ID model lewat **Run agent → Model** atau `agent_models`. Untuk membuka s
 
 ### Workspace
 
-![Changes di samping terminal: file yang diubah run ini, diff per hunk, dan pesan commit yang ditulis dari tugas agent](docs/screenshots/changes.png)
+![Changes di samping terminal: file yang diubah run ini, diff per hunk, dan draf pesan commit dari file yang dipilih](docs/screenshots/changes.png)
 
 - **Sidebar**: Search (`⌘K` mencari apa saja), Inbox, Overview, lalu project Anda dengan urutan yang Anda pilih (`⌥⌘↑` / `⌥⌘↓`, `⌘1`–`⌘9`). Project terpilih menampilkan sesi dan worktree-nya.
 - **Pane** menampilkan agent, status, timer, dan akun. Pertanyaan dan hasil agent muncul di sidebar dan Inbox tanpa mengubah ukuran terminal. Batas pemakaian, error, dan tombol melanjutkan sesi tetap di pane.
@@ -122,7 +122,9 @@ Cari ID model lewat **Run agent → Model** atau `agent_models`. Untuk membuka s
 - Daftarkan beberapa akun **Claude Code** dan **Codex**; masing-masing punya folder login sendiri (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`).
 - Di **Settings → Accounts**, pilih tab provider untuk melihat dan mengurutkan akunnya. **All** menampilkan urutan failover lintas provider. **Add account**, **Switching**, dan **Activity** tetap di atas daftar. Jika perpindahan otomatis aktif, laporan baru dari provider yang menunjukkan pemakaian 100% dan waktu reset yang akan datang bisa memicu perpindahan saat agent di tab aktif sudah berhenti bekerja dan kolom input kosong. Aplikasi memprioritaskan akun dari provider yang sama.
 - Bilah atas menampilkan pemakaian 5 jam dan mingguan untuk akun aktif jika datanya tersedia. Paket dengan periode lain tetap memakai periode aslinya. Untuk beberapa kelompok model, setiap periode menampilkan persentase tertinggi. Klik indikator untuk melihat rincian dan waktu reset.
-- Saat sebuah akun kena batas, pane memberi tahu dan menawarkan **Resume on** akun sehat berikutnya — atau failover melakukannya untuk Anda dan melanjutkan percakapan yang sama.
+- **Resume on** melanjutkan sesi Claude Code atau Codex dengan akun lain dari provider yang sama. Jika riwayat sesi hilang atau bertentangan, perpindahan dijeda agar riwayat yang ada tetap utuh. CLI yang dibuka kembali mungkin menunggu instruksi berikutnya.
+- **Hand off to** memulai sesi baru di provider lain. Di **Switching**, opsi **Fall back to another provider** mengizinkan aplikasi mengirim tugas dan cuplikan terminal terbaru melalui berkas Markdown ketika tidak ada akun cadangan yang siap di provider yang sama. Antigravity dan Devin menggunakan login perangkat yang aktif.
+- Periksa **Activity → Recent events** untuk melihat deteksi limit, permintaan pindah, dan apakah CLI tujuan sudah berjalan. Kredit workspace Codex bisa habis meski kuota 5 jam atau mingguan masih tersedia.
 
 ### Automation terjadwal
 

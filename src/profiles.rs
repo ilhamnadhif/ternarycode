@@ -73,6 +73,11 @@ pub struct ProfileRuntime {
 }
 
 impl ProfileRuntime {
+    /// Starting a CLI or refreshing its quota does not confirm that billing has recovered.
+    pub fn workspace_out_of_credits(&self) -> bool {
+        self.reset_reason.as_deref() == Some(tc_agent::protocol::CODEX_WORKSPACE_CREDITS)
+    }
+
     /// Effective runtime state at `now`: automatically treats an expired `RateLimited` or
     /// `Cooldown` (`reset_at <= now`) as `Idle` so badges, counts, and meters never lag behind
     /// `is_healthy(now)`.
@@ -100,7 +105,7 @@ impl ProfileRuntime {
                 any_group = true;
                 let group_depleted = grp.buckets.iter().any(|b| {
                     let expired = b.resets_at_unix.is_some_and(|ts| ts <= now_unix);
-                    !expired && b.remaining_fraction <= 0.001
+                    !expired && b.remaining_fraction <= 0.0
                 });
                 if !group_depleted {
                     return false;
@@ -109,11 +114,11 @@ impl ProfileRuntime {
             return any_group;
         }
         let w5_expired = self.usage.window_5h.resets_at_unix.is_some_and(|ts| ts <= now_unix);
-        if !w5_expired && self.usage.window_5h.used_percent.is_some_and(|u| u >= 99.5) {
+        if !w5_expired && self.usage.window_5h.used_percent.is_some_and(|u| u >= 100.0) {
             return true;
         }
         let wk_expired = self.usage.window_weekly.resets_at_unix.is_some_and(|ts| ts <= now_unix);
-        !wk_expired && self.usage.window_weekly.used_percent.is_some_and(|u| u >= 99.5)
+        !wk_expired && self.usage.window_weekly.used_percent.is_some_and(|u| u >= 100.0)
     }
 
     /// A live provider report can arrive without a corresponding CLI error.
@@ -297,7 +302,9 @@ pub struct RateLimitBanner {
     pub reason: String,
     pub reset_at: Instant,
     pub session_id: Option<String>,
-    /// Populated when Auto-Resume already failed over to another profile (brief notice).
+    /// A local cooldown is not a reset time promised by the provider.
+    pub estimated_reset: bool,
+    /// Destination requested by auto-switch. Launch confirmation is tracked separately.
     pub auto_switched_to: Option<String>,
     /// A failed transfer must wait for a manual retry, not retry on every UI tick.
     pub transfer_blocked: bool,
@@ -695,6 +702,10 @@ pub fn redact_secrets(text: &str, known_secrets: &[String]) -> String {
             "SECRET_KEY=",
             "ACCESS_TOKEN=",
             "AUTH_TOKEN=",
+            "CLAUDE_CODE_OAUTH_TOKEN=",
+            "TERNARYCODE_TOKEN=",
+            "GITHUB_TOKEN=",
+            "PASSWORD=",
         ] {
             let mut search_from = 0;
             while let Some(rel) = s[search_from..].find(key_prefix) {
@@ -783,6 +794,8 @@ pub struct RateLimitHit {
     pub retry_after: Option<Duration>,
 }
 
+const WORKSPACE_CREDITS_PATTERN: &str = "your workspace is out of credits";
+
 /// Canonical rate-limit / quota-exhaustion phrases matched across Claude Code, Codex / ChatGPT,
 /// and Antigravity CLI terminal output.
 const RATE_LIMIT_PATTERNS: &[&str] = &[
@@ -811,6 +824,7 @@ const RATE_LIMIT_PATTERNS: &[&str] = &[
     "spending cap reached",
     "hit your spending cap",
     "credit balance is too low",
+    WORKSPACE_CREDITS_PATTERN,
     "overloaded_error",
     "limit reached · resets",
     "limit reached. resets",
@@ -922,6 +936,15 @@ fn match_rate_limit_pattern(trimmed: &str) -> Option<&'static str> {
         .filter_map(|p| lower.find(p).map(|pos| (p, pos)))
         .min_by_key(|(_, pos)| *pos)?;
 
+    // A pasted banner in the Codex composer is user input. Require a complete
+    // billing message, so a discussion of credits does not interrupt the session.
+    if pattern == WORKSPACE_CREDITS_PATTERN {
+        let suffix = &lower[pos + pattern.len()..];
+        if trimmed.starts_with(['›', '❯']) || !(suffix.is_empty() || suffix.starts_with(['.', '!', '"'])) {
+            return None;
+        }
+    }
+
     // Structured JSON API error payloads (e.g. `API Error: 429 {"type":"error","error":{"type":"rate_limit_error"...}}`).
     let is_json_error = lower.contains('{')
         && (lower.contains("\"error\"")
@@ -949,14 +972,32 @@ fn match_rate_limit_pattern(trimmed: &str) -> Option<&'static str> {
     Some(pattern)
 }
 
-/// Counts how many non-code lines in the recent scan window (last 10 non-empty lines) contain
+/// Read physical rows newest first. A narrow Codex pane may wrap the billing error
+/// itself. Use the same row and pattern for detection, counting and replay suppression.
+fn limit_rows(tail: &str) -> impl Iterator<Item = &str> {
+    let mut following = "";
+    tail.lines().rev().map(str::trim).map(move |row| {
+        let next = std::mem::replace(&mut following, row);
+        if let Some(start) = row.strip_prefix('■') {
+            let start = start.trim();
+            let message = tc_agent::protocol::CODEX_WORKSPACE_CREDITS;
+            if !start.is_empty() && start.len() < message.len()
+                && let Some(rest) = message.strip_prefix(start)
+                && next.starts_with(rest.trim_start())
+            {
+                return message;
+            }
+        }
+        row
+    })
+}
+
+/// Counts how many non-code lines in the recent scan window (last 10 rows) contain
 /// a rate-limit error pattern. Used to distinguish stale historical errors already visible
 /// before a turn started from a genuinely new rate-limit message appended during the turn.
 pub fn count_rate_limit_lines(tail: &str) -> usize {
-    tail.lines()
-        .rev()
+    limit_rows(tail)
         .take(10)
-        .map(str::trim)
         .filter(|l| !l.is_empty() && !looks_like_code_or_test(l))
         .filter(|l| match_rate_limit_pattern(l).is_some())
         .count()
@@ -965,8 +1006,7 @@ pub fn count_rate_limit_lines(tail: &str) -> usize {
 /// Returns `(pattern, reason)` for every rate-limit line visible anywhere in `tail`, so a pane
 /// can snapshot pre-existing historical lines on resume / account switch / turn start.
 pub fn collect_rate_limit_lines(tail: &str) -> Vec<(&'static str, String)> {
-    tail.lines()
-        .map(str::trim)
+    limit_rows(tail)
         .filter(|l| !l.is_empty() && !looks_like_code_or_test(l))
         .filter_map(|trimmed| {
             let pattern = match_rate_limit_pattern(trimmed)?;
@@ -979,15 +1019,20 @@ pub fn collect_rate_limit_lines(tail: &str) -> Vec<(&'static str, String)> {
 /// Code, Codex / ChatGPT, and Antigravity CLI, supporting 2-line wrapped error messages while skipping
 /// source code, diffs, tests, and conversational prose false positives.
 pub fn detect_rate_limit(tail: &str) -> Option<RateLimitHit> {
-    let lines: Vec<&str> = tail
-        .lines()
-        .rev()
+    let lines: Vec<&str> = limit_rows(tail)
         .take(10)
-        .map(str::trim)
         .filter(|l| !l.is_empty() && !looks_like_code_or_test(l))
         .collect();
     for (idx, trimmed) in lines.iter().enumerate() {
         if let Some(pattern) = match_rate_limit_pattern(trimmed) {
+            if pattern == WORKSPACE_CREDITS_PATTERN {
+                // No reset time is promised. In particular, ignore unrelated timers in the footer.
+                return Some(RateLimitHit {
+                    reason: tc_agent::protocol::CODEX_WORKSPACE_CREDITS.into(),
+                    pattern,
+                    retry_after: None,
+                });
+            }
             let lower = trimmed.to_ascii_lowercase();
             // Check both the matched line and the following line (idx - 1 in reversed order) in
             // case the reset timer wrapped across a narrow terminal width.
@@ -1180,16 +1225,28 @@ pub fn pick_failover_profile<'a>(
     now: Instant,
 ) -> Option<&'a AgentProfile> {
     profiles.into_iter()
-        .filter(|p| p.enabled && p.id != current_id)
-        .filter(|p| policy.cross_provider || p.agent == current_agent)
-        // Antigravity accounts share one device login. Changing it is manual.
-        .filter(|p| !(current_agent == AgentKind::Antigravity && p.agent == AgentKind::Antigravity))
+        .filter(|p| p.enabled && p.id != current_id && supports_profile(p.agent))
+        .filter(|p| if p.agent == current_agent { supports_multi_profile(current_agent) } else { policy.cross_provider })
         .filter(|p| runtime.get(&p.id).is_none_or(|rt| rt.is_ready(p, now)))
         .min_by_key(|p| (p.agent != current_agent, p.fallback_order, p.id.as_str()))
 }
 
-/// Writes a concise handoff note containing the interrupted task, recent terminal output, and
-/// git state so a cross-account or cross-provider failover continues cleanly from the exact spot.
+/// Two profile labels can still refer to the same credentials. Never rotate between aliases.
+pub fn same_login(a: &AgentProfile, b: &AgentProfile) -> bool {
+    if a.agent != b.agent { return false; }
+    let key_a = a.api_key.as_deref().unwrap_or_default().trim();
+    let key_b = b.api_key.as_deref().unwrap_or_default().trim();
+    if !key_a.is_empty() || !key_b.is_empty() {
+        return key_a == key_b;
+    }
+    if a.extra_env != b.extra_env { return false; }
+    if has_custom_config_dir(a) || has_custom_config_dir(b) {
+        return a.config_dir == b.config_dir;
+    }
+    a.use_default_auth && b.use_default_auth
+}
+
+/// Writes the interrupted task and sanitized recent terminal output for a different provider.
 pub fn write_handoff_context(
     data_dir: &Path,
     pane: PaneId,
@@ -1198,7 +1255,7 @@ pub fn write_handoff_context(
     tail: &str,
 ) -> Option<PathBuf> {
     let dir = data_dir.join("handoffs");
-    std::fs::create_dir_all(&dir).ok()?;
+    tc_core::persist::ensure_private_dir(&dir).ok()?;
     let path = dir.join(format!("pane-{pane}.md"));
     let mut out = format!("# Failover Context Handoff\n\nPrevious profile: `{from_profile}`\n");
     if let Some(task) = task {
@@ -1212,6 +1269,11 @@ pub fn write_handoff_context(
     out.push_str("```\n");
     tc_core::persist::write_private(&path, out.as_bytes()).ok()?;
     Some(path)
+}
+
+/// A rounded label must not imply a hard limit when the provider still allows requests.
+pub fn quota_percent(pct: f32) -> u8 {
+    if pct >= 100.0 { 100 } else { (pct.round() as u8).min(99) }
 }
 
 /// Formats a compact human-readable token count (`12.4k`, `1.8M`, `840`).
@@ -1349,6 +1411,34 @@ mod tests {
     }
 
     #[test]
+    fn codex_workspace_credits_are_independent_of_usage_windows() {
+        let banner = "■ Your workspace is out of credits. Ask your workspace owner to refill in order to\ncontinue.";
+        let screen = format!("{banner}\n\n› Ask Codex to do anything\n\n  ? for shortcuts");
+        let hit = detect_rate_limit(&screen).unwrap();
+        assert_eq!(hit.pattern, "your workspace is out of credits");
+        assert_eq!(hit.retry_after, None);
+        let runtime = ProfileRuntime { reset_reason: Some(hit.reason), ..Default::default() };
+        assert!(runtime.workspace_out_of_credits());
+        for tail in [&screen[..], "■ Your workspace is out\n  of credits.", "■ Your workspace is out of cre\ndits."] {
+            assert_eq!(detect_rate_limit(tail).unwrap().pattern, hit.pattern);
+            assert_eq!(count_rate_limit_lines(tail), 1);
+            assert_eq!(collect_rate_limit_lines(tail)[0].0, hit.pattern);
+        }
+        assert_eq!(count_rate_limit_lines(&format!("{banner}\n{banner}")), 2);
+        for text in [
+            "› Your workspace is out of credits.",
+            "› ■ Your workspace is out of credits.",
+            "• Your workspace is out of credits.",
+            "If your workspace is out of credits, contact support.",
+            "Your workspace is out of credits is an example message.",
+            "Your workspace is out of storage.",
+            "out of credits",
+        ] {
+            assert!(detect_rate_limit(text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
     fn rate_limit_detector_parses_limits_and_reset_timers() {
         let hit = detect_rate_limit("Working...\nYou've hit your limit · resets in 1h 25m\n").unwrap();
         assert_eq!(hit.retry_after, Some(Duration::from_secs(3600 + 25 * 60)));
@@ -1476,6 +1566,57 @@ Enter to confirm · Esc to cancel";
         assert!(rt.quota_hit(&prof, 1000).is_none());
         rt.usage.quota_groups[1].buckets[0].remaining_fraction = 0.0;
         assert_eq!(rt.quota_hit(&prof, 1000).unwrap().retry_after, Some(Duration::from_secs(300)));
+    }
+
+    #[test]
+    fn fallback_matrix_respects_capabilities_policy_and_account_state() {
+        let now = Instant::now();
+        for from in AgentKind::ALL.into_iter().filter(|a| supports_profile(*a)) {
+            for to in AgentKind::ALL {
+                let target = AgentProfile { id: "second".into(), agent: to, enabled: true, ..Default::default() };
+                let mut rt = ProfileRuntime::default();
+                rt.usage.signed_in = Some(true);
+                for cross_provider in [false, true] {
+                    let policy = FailoverSettings { cross_provider, ..Default::default() };
+                    let eligible = |pr: &AgentProfile, runtime: ProfileRuntime| {
+                        let states = std::collections::HashMap::from([(pr.id.clone(), runtime)]);
+                        pick_failover_profile([pr], &states, "first", from, &policy, now).is_some()
+                    };
+                    let expected = if from == to { supports_multi_profile(from) } else { supports_profile(to) && cross_provider };
+                    assert_eq!(eligible(&target, rt.clone()), expected, "{from:?} to {to:?}, cross={cross_provider}");
+                    assert!(!eligible(&AgentProfile { enabled: false, ..target.clone() }, rt.clone()));
+                    for state in [ProfileState::RateLimited, ProfileState::Cooldown, ProfileState::Error] {
+                        assert!(!eligible(&target, ProfileRuntime { state, ..rt.clone() }));
+                    }
+                    let mut unavailable = rt.clone();
+                    unavailable.usage.signed_in = Some(false);
+                    assert!(!eligible(&target, unavailable));
+                    let mut exhausted = rt.clone();
+                    exhausted.usage.window_weekly.used_percent = Some(100.0);
+                    exhausted.usage.window_weekly.resets_at_unix = Some(now_unix_secs() + 600);
+                    assert!(!eligible(&target, exhausted));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn avoid_duplicate_logins_and_do_not_round_a_nearly_full_window_to_a_limit() {
+        assert_eq!(quota_percent(99.99), 99);
+        assert_eq!(quota_percent(100.0), 100);
+        assert_eq!(quota_percent(71.8), 72);
+        let first = AgentProfile { agent: AgentKind::Codex, id: "one".into(), use_default_auth: true, ..Default::default() };
+        let mut second = AgentProfile { id: "two".into(), ..first.clone() };
+        assert!(same_login(&first, &second));
+        second.use_default_auth = false;
+        assert!(!same_login(&first, &second));
+        second.api_key = Some("fixture".into());
+        let duplicate = AgentProfile { api_key: second.api_key.clone(), ..first.clone() };
+        assert!(same_login(&duplicate, &second));
+        let mut rt = ProfileRuntime::default();
+        rt.usage.window_5h.used_percent = Some(99.99);
+        rt.usage.window_5h.resets_at_unix = Some(now_unix_secs() + 60);
+        assert!(rt.is_ready(&first, Instant::now()));
     }
 
     #[test]

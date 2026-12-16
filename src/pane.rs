@@ -243,6 +243,16 @@ fn probed(servers: &mut Vec<Server>, port: u16, answers: bool) -> bool {
 /// Files a run changed, and the lines it added and removed.
 pub type DiffStat = (usize, u32, u32);
 
+/// A switch can wait several seconds for the old CLI to leave. Keep the
+/// original account and session attached until the shell accepts the command.
+pub struct SwitchLaunch {
+    pub agent: AgentKind,
+    pub profile: String,
+    pub preset: String,
+    pub resume: Option<String>,
+    pub automatic: bool,
+}
+
 pub struct Pane {
     pub id: PaneId,
     pub project: ProjectId,
@@ -269,6 +279,7 @@ pub struct Pane {
     pending_command: Option<String>,
     /// Watch explicit launches until the requested CLI appears or the command exits.
     pub launch_watch: Option<(AgentKind, Instant)>,
+    pub switch_launch: Option<SwitchLaunch>,
     /// Monotonic counter incremented on every shell `CommandFinished` mark (OSC 133;D).
     pub cmd_done_seq: u64,
     /// Snapshot of `cmd_done_seq` at the instant `type_pending` wrote the command to the PTY.
@@ -294,8 +305,7 @@ pub struct Pane {
     /// starting the same session twice).
     pub agent_session: Option<String>,
     /// The task the user last gave the agent here (its prompt's first line) and the agent's
-    /// last words when it finished that turn: a commit message is made from them. In memory
-    /// only.
+    /// last words when it finished that turn. In memory only.
     pub task: Option<String>,
     pub last_words: Option<String>,
     /// What the conversation here is called: the name the agent gives it (its own list of
@@ -436,6 +446,7 @@ impl Pane {
             worker_exe: None,
             pending_command: None,
             launch_watch: None,
+            switch_launch: None,
             cmd_done_seq: 0,
             typed_cmd_seq: 0,
             last_cmd_exit: None,
@@ -542,6 +553,7 @@ impl Pane {
             old.pty.hang_up(Duration::from_millis(1500));
         }
         self.generation += 1;
+        self.switch_launch = None;
         self.launch_watch = None;
         self.start_error = None;
         let size = {
@@ -921,7 +933,7 @@ impl Pane {
         self.exit = None;
         self.adopted = false;
         self.resume = None;
-        self.pending_command = None;
+        self.clear_pending_command();
     }
 
     /// Keys typed or text pasted by the user.
@@ -1012,9 +1024,19 @@ impl Pane {
         // A command typed in for the user (an agent, a resume, a merge) is the pane in use.
         self.typed = true;
         self.input_draft = false;
+        self.switch_launch = None;
         self.launch_watch = None;
         self.pending_command = Some(command);
         self.type_pending(Instant::now());
+    }
+
+    pub fn queue_switch(&mut self, command: String, target: SwitchLaunch, now: Instant) {
+        self.typed = true;
+        self.input_draft = false;
+        self.launch_watch = Some((target.agent, now));
+        self.switch_launch = Some(target);
+        self.pending_command = Some(command);
+        self.type_pending(now);
     }
 
     pub fn has_pending_command(&self) -> bool {
@@ -1022,6 +1044,7 @@ impl Pane {
     }
 
     pub fn clear_pending_command(&mut self) {
+        self.switch_launch = None;
         self.launch_watch = None;
         self.pending_command = None;
     }
@@ -1053,6 +1076,25 @@ impl Pane {
             return Some(due);
         }
         let command = self.pending_command.take()?;
+        if let Some(target) = &self.switch_launch {
+            self.last_agent = Some(target.agent);
+            self.active_profile = Some(target.profile.clone());
+            self.preset = Some(target.preset.clone());
+            self.agent_session.clone_from(&target.resume);
+            self.limit_wait_new_turn = target.resume.is_some();
+            self.turn_started_output_seq = self.output_seq;
+            self.rate_limit_dismissed = false;
+            if !target.automatic {
+                self.rate_limit = None;
+            }
+            self.tracker.agent = None;
+            self.tracker.hooks_active = false;
+            self.agent_started_at = None;
+            self.snapshot_historical_limits();
+            self.limit_ignore_until = Some(now + Duration::from_secs(6));
+            // Waiting for the previous CLI must not use up the new CLI's launch timeout.
+            if let Some((_, start)) = &mut self.launch_watch { *start = now; }
+        }
         self.typed_cmd_seq = self.cmd_done_seq;
         self.write(format!("{command}\r").into_bytes());
         self.schedule_fg_check(now + Duration::from_millis(500));
@@ -1068,18 +1110,35 @@ impl Pane {
         } else if !waiting && self.cmd_done_seq != self.typed_cmd_seq {
             self.last_cmd_exit.filter(|code| *code != 0).map(|code| {
                 tf("{} exited with code {}. Check the terminal for details.", &[agent.label(), &code.to_string()])
-            })
-        } else if self.tracker.agent == Some(agent) {
+            }).or_else(|| self.switch_launch.as_ref().map(|_| {
+                tf("{} exited before the switch could be confirmed. Check the terminal.", &[agent.label()])
+            }))
+        } else if !waiting && self.tracker.agent == Some(agent) {
             None
         } else if now.saturating_duration_since(started) < Duration::from_secs(8) {
             self.schedule_fg_check(now + Duration::from_millis(400));
             return None;
+        } else if waiting && self.switch_launch.is_some() {
+            Some(tf("Switch cancelled. The shell was not ready to start {}.", &[agent.label()]))
         } else if waiting {
             Some(tf("{} is waiting for the shell prompt. Check the terminal.", &[agent.label()]))
         } else {
             Some(tf("Could not confirm that {} started. Check the terminal.", &[agent.label()]))
         };
         self.launch_watch = None;
+        if self.switch_launch.take().is_some() && message.is_some() {
+            if waiting {
+                // Never launch a cancelled switch at a later unrelated shell prompt.
+                self.pending_command = None;
+                if let Some(banner) = &mut self.rate_limit {
+                    banner.auto_switched_to = None;
+                    banner.transfer_blocked = true;
+                }
+            } else {
+                // The source is no longer running. Its notice cannot describe this shell.
+                self.rate_limit = None;
+            }
+        }
         message
     }
 
@@ -1635,6 +1694,10 @@ impl Pane {
     /// Arms rate-limit detection for a genuinely new agent turn, snapshotting any historical
     /// rate-limit lines already on screen so only newly emitted errors can trigger a notice.
     pub fn arm_new_limit_turn(&mut self) {
+        self.rate_limit_dismissed = false;
+        if self.rate_limit.as_ref().is_some_and(|b| b.auto_switched_to.is_some()) {
+            self.rate_limit = None;
+        }
         let tail = self.screen_tail(24);
         let existing = crate::profiles::collect_rate_limit_lines(&tail);
         if existing.is_empty() {
@@ -2257,6 +2320,31 @@ mod place_tests {
     }
 
     #[test]
+    fn codex_credit_banner_only_switches_on_a_new_error() {
+        let mut pane = test_pane(28, 18);
+        let now = Instant::now();
+        let banner = "■ Your workspace is out of credits.\r\n";
+        let codex = |event| HookMsg { agent: "codex".into(), ..hook(event, None) };
+        let suppressed = |p: &Pane| {
+            let tail = p.screen_tail(24);
+            let hit = crate::profiles::detect_rate_limit(&tail).unwrap();
+            p.is_limit_suppressed(&hit, crate::profiles::count_rate_limit_lines(&tail))
+        };
+        pane.on_hook(&codex("SessionStart"), now);
+        pane.feeder.lock().feed(banner.as_bytes());
+        pane.output_seq += 1;
+        assert!(suppressed(&pane));
+        pane.on_hook(&codex("UserPromptSubmit"), now);
+        pane.feeder.lock().feed(b"Working...\r\n");
+        pane.output_seq += 1;
+        assert!(suppressed(&pane));
+        pane.feeder.lock().feed(banner.as_bytes());
+        pane.output_seq += 1;
+        pane.on_hook(&codex("Stop"), now);
+        assert!(!suppressed(&pane));
+    }
+
+    #[test]
     fn resumed_session_suppresses_replayed_rate_limit_and_detects_new_ones() {
         let mut pane = test_pane(80, 20);
         let now = Instant::now();
@@ -2381,6 +2469,27 @@ mod place_tests {
         pane.widget_input(b"\r\x1b[<35;12;2M".to_vec(), 0..1, now);
         assert!(!pane.input_draft);
         assert_eq!(pane.last_prompt, Some(now));
+    }
+
+    #[test]
+    fn a_switch_timeout_cancels_the_command_without_relabelling_the_old_session() {
+        let mut pane = test_pane(80, 24);
+        let now = Instant::now();
+        pane.active_profile = Some("original".into());
+        pane.last_agent = Some(AgentKind::Codex);
+        pane.tracker.agent = Some(AgentKind::Codex);
+        pane.agent_session = Some("sid".into());
+        pane.queue_switch("codex resume sid".into(), SwitchLaunch {
+            agent: AgentKind::Codex, profile: "next".into(), preset: "codex".into(),
+            resume: Some("sid".into()), automatic: true,
+        }, now);
+        assert!(pane.check_launch(now).is_none());
+        assert!(pane.has_pending_command());
+        assert!(pane.check_launch(now + Duration::from_secs(9)).is_some());
+        assert!(pane.switch_launch.is_none() && !pane.has_pending_command());
+        assert_eq!(pane.active_profile.as_deref(), Some("original"));
+        assert_eq!(pane.agent_session.as_deref(), Some("sid"));
+        assert!(pane.check_launch(now + Duration::from_secs(10)).is_none());
     }
 
     #[test]

@@ -159,7 +159,7 @@ pub(super) fn paint_meter(painter: &egui::Painter, left_center: egui::Pos2, m: &
             painter.rect_filled(Rect::from_min_size(bar.min, vec2((bar_w * f).max(bar_h), bar_h)), r, meter_color(pct, amber, p));
         }
         x += bar_w + 8.0;
-        let g = painter.layout_no_wrap(format!("{pct:.0}%"), font.clone(), p.text_muted);
+        let g = painter.layout_no_wrap(format!("{}%", crate::profiles::quota_percent(pct)), font.clone(), p.text_muted);
         let gw = g.size().x;
         painter.galley(pos2(x, cy - g.size().y / 2.0), g, p.text_muted);
         x += if pct_w > 0.0 { pct_w.max(gw) } else { gw } + 8.0;
@@ -200,7 +200,7 @@ fn meter_rest(painter: &egui::Painter, m: &Meter, pct_w: f32) -> f32 {
     let w = |s: &str| painter.layout_no_wrap(s.to_string(), font.clone(), Color32::PLACEHOLDER).size().x;
     let mut x = 24.0 + 8.0;
     if let Some(pct) = m.pct {
-        let pw = w(&format!("{pct:.0}%"));
+        let pw = w(&format!("{}%", crate::profiles::quota_percent(pct)));
         x += 8.0 + if pct_w > 0.0 { pct_w.max(pw) } else { pw };
         if let Some(tok) = &m.tokens {
             x += 8.0 + w(tok).max(60.0);
@@ -448,12 +448,12 @@ impl App {
     /// provider, and how long a limited account rests.
     fn failover_policy(&mut self, ui: &mut Ui, search: &str) {
         let labels = [
-            (t("Switch"), t("Auto resumes the session on the next healthy account; Ask pauses with a Notice.")),
-            (t("Fall back to another provider"), t("Only when every account of this agent is limited.")),
+            (t("Switch"), t("Claude and Codex can resume the same session on another account.")),
+            (t("Fall back to another provider"), t("If no account is ready, share the task and recent terminal output with another provider.")),
             (t("Retry a limited account after"), ""),
         ];
         let mut changed = false;
-        section(ui, search, Some(t("When an account hits its limit")), Some(t("Applies to all providers")), &labels, |c| {
+        section(ui, search, Some(t("When an account hits its limit")), Some(t("Claude, Codex, Antigravity and Devin")), &labels, |c| {
             c.row(labels[0].0, labels[0].1, |ui| {
                 let modes = [kit::Seg::new(t("Automatically"), "").icon(icons::LIGHTNING), kit::Seg::new(t("Ask me"), "").icon(icons::HAND)];
                 let current = usize::from(self.settings.failover.mode == FailoverMode::Manual);

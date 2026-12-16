@@ -103,11 +103,26 @@ The toolbar follows the focused terminal, including a split pane or a worker. A 
 
 - **Claude and Codex:** Use **Switch** to restart only this tab. TernaryCode resumes the conversation by ID when possible. For isolated accounts it copies the transcript, not the login. New copies include a `.tc-imports` sidecar so inherited turns and quota reports do not count against the receiving account. If the histories diverged, neither is overwritten.
 - **Antigravity:** There is one shared device login. **Use login** changes it without restarting an existing tab. **Switch** changes the login if necessary and restarts the selected tab. Other running processes may retain their original login. **At launch** identifies that original account, not a guarantee about billing. Saved accounts show their last sync, never the device's current usage.
-- **Hand off:** Changing providers, or switching without a usable native resume, can share a redacted summary of the task and recent terminal output with the destination. Review the destination before confirming.
+- **Hand off** starts a new conversation with a different provider. The new agent gets a path to a local Markdown file with the interrupted task and recent terminal output. Redaction covers known secrets, but the file can still contain project details. Disable **Fall back to another provider** in **Settings → Accounts → Switching** to keep automatic retries with the original provider.
+- **Auto-switch on limit** prefers another ready account on the same provider. If an existing Claude or Codex session cannot be identified or copied safely, the app pauses the transfer and leaves the original tab in place. Antigravity and Devin use the active device login. Gemini CLI and OpenCode are outside this account switcher.
+- **Activity → Recent events** distinguishes a switch request from the destination CLI starting. The provider may still ask for input after opening the conversation. An exhausted Codex workspace credit balance can block a turn even with quota left. A retry countdown in this case is a local cooldown.
 
-Percentages are **used**, not remaining. The toolbar shows the highest reported window for that account. Local activity, configured budgets and cached reports are labeled separately. TernaryCode rescans on activity, focus changes and periodically while open. A refresh can only show what the CLI has reported; a reset without a new reading is not a measured 0%.
+Percentages are **used**, not remaining. The toolbar shows the available short and long windows. For grouped model quotas it shows the highest usage in each window. Local activity, configured budgets and cached reports are labeled separately. TernaryCode rescans on activity, focus changes and periodically while open. A refresh can only show what the CLI has reported; a reset without a new reading is not a measured 0%.
 
 Closing the last terminal tab leaves a new shell in the project. If a program is still running, confirm or cancel before closing it.
+
+### Testing account switches on macOS
+
+Run these scenarios from the repository root. They open debug windows and use temporary projects, test logins and stand-in CLI programs.
+
+| Command | What the test verifies |
+| --- | --- |
+| `bash scripts/e2e.sh usage-` | Usage windows, sign-in state, manual switching, automatic switching on fresh quota data and Codex credit errors from either terminal output or a hook |
+| `bash scripts/e2e.sh failover-` | Claude and Codex native resume with identical history, all 12 directed handoffs among the four managed providers, conflicting history and disabled cross-provider switching |
+| `bash scripts/e2e.sh ade-resumed-limit` | Replayed limit messages after a resume and resize |
+| `bash scripts/e2e.sh ship` | The selected file determines the message stored in a local test remote even when the agent's last conversation is unrelated |
+
+The stand-ins check the actual profile, resume arguments and handoff contents received by the new process. They cannot verify a provider's billing response, account permissions or whether a remote model follows the handoff.
 
 ## Monitoring and closing
 

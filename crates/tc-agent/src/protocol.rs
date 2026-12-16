@@ -9,6 +9,9 @@ use tc_core::status::HookSignal;
 /// Longest message kept from a payload.
 pub const MAX_MESSAGE: usize = 240;
 
+/// Codex workspace billing can block a turn even with quota left in every usage window.
+pub const CODEX_WORKSPACE_CREDITS: &str = "Your workspace is out of credits";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookMsg {
     pub pane: u64,
@@ -26,7 +29,7 @@ pub struct HookMsg {
     pub session: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
-    /// The first line of the task the user gave the agent (for a commit message), shortened.
+    /// The first line of the task the user gave the agent, shortened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
 }
@@ -182,7 +185,7 @@ pub fn opencode_failure(kind: Option<&str>) -> &'static str {
 /// How long the task's line kept from a prompt may be.
 pub const MAX_PROMPT: usize = 160;
 
-/// The task the user gave the agent, for a commit message: the first line of their prompt
+/// The first line of the prompt for the current task
 /// (`UserPromptSubmit`; Codex's `notify` names the turn's input), shortened. It goes only to
 /// the app on this machine and is never saved. A slash command (`/clear`) is not a task.
 pub fn prompt(agent: AgentKind, event: &str, payload: &Value) -> Option<String> {
@@ -274,6 +277,12 @@ pub fn extract(
         (AgentKind::Claude | AgentKind::Codex, "StopFailure")
             if matches!(payload["error"].as_str().or_else(|| payload["error"]["type"].as_str()),
                 Some("rate_limit" | "rate_limit_error" | "usage_limit_reached")) => Some("Rate limit exceeded".into()),
+        (AgentKind::Codex, "StopFailure")
+            if [payload["error"].as_str(), payload["error"]["message"].as_str(), payload["message"].as_str()]
+                .into_iter().flatten().any(|s| s.trim().split('.').next() == Some(CODEX_WORKSPACE_CREDITS)) =>
+        {
+            Some(CODEX_WORKSPACE_CREDITS.into())
+        }
         (AgentKind::Codex, "notify") => text(&payload["last-assistant-message"]),
         // A finished turn: the agent's last words, when the payload has them (a notification
         // that it is idle says nothing worth showing).
@@ -318,6 +327,11 @@ mod tests {
         }
         let (_, message, _, _) = extract(AgentKind::Claude, "StopFailure", &json!({"error":"authentication_failed"}));
         assert!(message.is_none());
+        let error = json!({"error":{"message":"Your workspace is out of credits. Private details"}});
+        let (_, message, _, _) = extract(AgentKind::Codex, "StopFailure", &error);
+        assert_eq!(message.as_deref(), Some(CODEX_WORKSPACE_CREDITS));
+        let (_, message, _, _) = extract(AgentKind::Codex, "StopFailure", &json!({"message":"Invalid credits"}));
+        assert_eq!(message.as_deref(), Some("Invalid credits"));
     }
 
     #[test]

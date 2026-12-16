@@ -1776,17 +1776,19 @@ impl App {
         let Some(banner) = self.panes.get(&pane_id).and_then(|x| x.rate_limit.clone()) else { return };
         let profiles = self.effective_profiles();
         let cross = self.settings.failover.cross_provider;
+        let source = profiles.iter().find(|p| p.id == banner.from_profile);
         let mut candidates: Vec<&tc_core::model::AgentProfile> = profiles
             .iter()
             .filter(|pr| {
                 pr.enabled
                     && pr.id != banner.from_profile
-                    && !(pr.agent == tc_core::agent::AgentKind::Antigravity
-                        && banner.agent == tc_core::agent::AgentKind::Antigravity)
+                    && (pr.agent != banner.agent || crate::profiles::supports_multi_profile(pr.agent))
+                    && !source.is_some_and(|s| crate::profiles::same_login(s, pr))
                     && (pr.agent != tc_core::agent::AgentKind::Antigravity
                         || self.is_agy_profile_active(&pr.id))
                     && (cross || pr.agent == banner.agent)
-                    && self.profiles_rt.get(&pr.id).is_none_or(|rt| rt.is_ready(pr, now))
+                    && self.profiles_rt.get(&pr.id).is_some_and(|rt| rt.is_ready(pr, now)
+                        && self.effective_profile_auth(pr, rt) != crate::profiles::AuthStatus::Unknown)
             })
             .collect();
         candidates.sort_by_key(|pr| (pr.agent != banner.agent, pr.fallback_order, pr.id.as_str()));
@@ -1794,13 +1796,25 @@ impl App {
         let out = ui
             .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                 if let Some(to) = &banner.auto_switched_to {
+                    let pending = self.panes.get(&pane_id).is_some_and(|p| p.switch_launch.is_some());
+                    let title = if pending {
+                        tf("{} hit its limit. Switching to {}", &[&banner.from_profile, to])
+                    } else {
+                        tf("{} started after {} hit its limit", &[to, &banner.from_profile])
+                    };
                     kit::notice(
                         ui,
                         rect.width(),
-                        kit::Tone::Done,
+                        kit::Tone::Info,
                         Some(icons::LIGHTNING),
-                        &tf("{} hit its limit — resumed on {}", &[&banner.from_profile, to]),
-                        Some(t("Switched automatically")),
+                        &title,
+                        Some(if profiles.iter().any(|p| p.id == *to && p.agent != banner.agent) {
+                            if pending { t("Passing context to the new provider") } else { t("Handoff file sent") }
+                        } else if banner.session_id.is_some() {
+                            if pending { t("Resuming the same session") } else { t("Session resume requested") }
+                        } else {
+                            t("Automatic account switch")
+                        }),
                         None,
                         None,
                         true,
@@ -1811,21 +1825,40 @@ impl App {
                     if rem > 0 {
                         ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
                     }
-                    let mut body = if rem > 0 { tf("Resets in {}", &[&crate::profiles::format_countdown(rem)]) } else { String::new() };
+                    let mut body = if banner.transfer_blocked {
+                        t("Switch paused. Check the terminal before retrying.").to_string()
+                    } else if rem == 0 {
+                        String::new()
+                    } else if banner.estimated_reset {
+                        tf("Retry in {}", &[&crate::profiles::format_countdown(rem)])
+                    } else {
+                        tf("Resets in {}", &[&crate::profiles::format_countdown(rem)])
+                    };
                     if let Some(first) = next.first() {
                         if !body.is_empty() {
                             body.push_str(" · ");
                         }
                         body.push_str(&tf("{} is ready", &[first]));
                     }
-                    let primary = next.first().map(|id| tf("Resume on {}", &[id]));
-                    let secondary = next.get(1).map(|id| tf("Resume on {}", &[id]));
+                    let label = |id: &String| {
+                        if profiles.iter().any(|p| p.id == *id && p.agent != banner.agent) {
+                            tf("Hand off to {}", &[id])
+                        } else {
+                            tf("Resume on {}", &[id])
+                        }
+                    };
+                    let primary = next.first().map(label);
+                    let secondary = next.get(1).map(label);
                     kit::notice(
                         ui,
                         rect.width(),
                         kit::Tone::Limited,
                         None,
-                        &tf("{} hit its usage limit", &[&banner.from_profile]),
+                        &if banner.reason == tc_agent::protocol::CODEX_WORKSPACE_CREDITS {
+                            tf("{} is out of workspace credits", &[&banner.from_profile])
+                        } else {
+                            tf("{} hit its usage limit", &[&banner.from_profile])
+                        },
                         (!body.is_empty()).then_some(body.as_str()),
                         primary.as_deref().map(|p| (p, Some("↵"))),
                         secondary.as_deref(),

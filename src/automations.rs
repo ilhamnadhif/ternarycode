@@ -1301,6 +1301,7 @@ pub enum AutomationMsg {
         run_id: String,
         account_used: String,
         limited_profile: String,
+        workspace_credits: bool,
         retry_after: Option<Duration>,
     },
     Finished {
@@ -1992,6 +1993,40 @@ fn live_shell_line(script: &str, file: &Path, powershell: bool, fish: bool) -> S
     }
 }
 
+/// None means the local CLI login. Only use it for an unmanaged provider or
+/// an older configuration without any entry for this provider.
+fn automation_accounts(
+    auto: &Automation, profiles: &[AgentProfile], device: Option<&str>, cross: bool,
+    ready: impl Fn(&AgentProfile) -> bool,
+) -> Vec<Option<AgentProfile>> {
+    if !profiles::supports_profile(auto.agent) { return vec![None]; }
+    let mut result: Vec<Option<AgentProfile>> = Vec::new();
+    if auto.profile_id.is_none() && !profiles.iter().any(|p| p.agent == auto.agent) {
+        result.push(None);
+    }
+    let allow_cross = cross && auto.model.is_none() && auto.execution_mode == ExecutionMode::Background;
+    let mut accounts: Vec<_> = profiles.iter().filter(|p| {
+        if !p.enabled || !profiles::supports_profile(p.agent)
+            || (p.agent == AgentKind::Antigravity && device != Some(p.id.as_str()))
+        {
+            return false;
+        }
+        if let Some(id) = &auto.profile_id {
+            return p.agent == auto.agent && p.id == *id;
+        }
+        (p.agent == auto.agent || allow_cross) && ready(p)
+    }).collect();
+    accounts.sort_by_key(|p| (p.agent != auto.agent, p.fallback_order, p.id.as_str()));
+    for p in accounts {
+        if !result.iter().flatten().any(|other| profiles::same_login(p, other)
+            || (other.agent == p.agent && !profiles::supports_multi_profile(p.agent)))
+        {
+            result.push(Some(p.clone()));
+        }
+    }
+    result
+}
+
 /// Detects headless agent failures where the CLI exited with code 0 despite blocking/denying tools
 /// (for example `agy` printing `jetski: no output produced — a tool required ... so it was auto-denied`).
 fn detect_headless_failure(lines: &[String]) -> Option<String> {
@@ -2309,6 +2344,7 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
                         run_id: spec.run_id.clone(),
                         account_used: format!("{acc_name} → {next_name}"),
                         limited_profile: acc_name,
+                        workspace_credits: hit.reason == tc_agent::protocol::CODEX_WORKSPACE_CREDITS,
                         retry_after: hit.retry_after,
                     }));
                     ctx.request_repaint();
@@ -2878,56 +2914,16 @@ impl App {
         // Build candidate profiles (pinned or auto-failover sorted by fallback order, healthy first).
         let now_inst = Instant::now();
         let all_profiles = self.effective_profiles();
-        let device = self.active_agy_profile_id();
-        let mut candidates: Vec<Option<AgentProfile>> = Vec::new();
-        let mut auto_failover = false;
-        if profiles::supports_profile(auto.agent) {
-            if let Some(pid) = &auto.profile_id {
-                if let Some(p) = all_profiles.iter().find(|p| p.id == *pid && p.enabled && p.agent == auto.agent) {
-                    candidates.push(Some(p.clone()));
-                }
-            } else {
-                auto_failover = true;
-                let mut healthy: Vec<AgentProfile> = all_profiles
-                    .iter()
-                    .filter(|p| p.enabled && p.agent == auto.agent && self.profiles_rt.get(&p.id).is_none_or(|rt| rt.is_ready(p, now_inst)))
-                    .cloned()
-                    .collect();
-                healthy.sort_by_key(|p| p.fallback_order);
-                // Older customized account lists may have no entry for a newly added CLI.
-                // Try that CLI's local sign-in before considering a different provider.
-                if !all_profiles.iter().any(|p| p.agent == auto.agent) {
-                    candidates.push(None);
-                }
-                let mut cross: Vec<AgentProfile> = if auto.model.is_none() && self.settings.failover.cross_provider {
-                    all_profiles
-                        .iter()
-                        .filter(|p| p.enabled && p.agent != auto.agent && self.profiles_rt.get(&p.id).is_none_or(|rt| rt.is_ready(p, now_inst)))
-                        .cloned()
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                cross.sort_by_key(|p| p.fallback_order);
-                for p in healthy.into_iter().chain(cross) {
-                    candidates.push(Some(p));
-                }
-            }
-        }
-        // A vault snapshot is not an independent login. Never bill a saved account by name
-        // when the CLI would use the device login instead.
-        candidates.retain(|c| c.as_ref().is_none_or(|p| p.agent != AgentKind::Antigravity ||
-            (!self.agy_vault_busy && self.agy_login_pending.is_none() && device.as_ref() == Some(&p.id))));
-        // A live run types its own agent's command: only that agent's accounts can be used.
-        if auto.execution_mode == ExecutionMode::LiveSession {
-            candidates.retain(|c| c.as_ref().is_none_or(|p| p.agent == auto.agent));
-        }
+        let device = self.active_agy_profile_id().filter(|_| !self.agy_vault_busy && self.agy_login_pending.is_none());
+        let auto_failover = profiles::supports_profile(auto.agent) && auto.profile_id.is_none();
+        let candidates = automation_accounts(&auto, &all_profiles, device.as_deref(), self.settings.failover.cross_provider,
+            |p| self.profiles_rt.get(&p.id).map_or(p.agent == auto.agent, |rt| {
+                rt.is_ready(p, now_inst) && (p.agent == auto.agent || matches!(self.effective_profile_auth(p, rt),
+                    profiles::AuthStatus::SignedIn | profiles::AuthStatus::ApiKey))
+            }));
         if candidates.is_empty() {
-            if auto.model.is_some() && all_profiles.iter().any(|p| p.agent == auto.agent) {
-                self.toast_err(t("No available account for the selected automation model. Check Accounts.").into());
-                return;
-            }
-            candidates.push(None);
+            self.toast_err(t("No available account for this automation. Check Accounts.").into());
+            return;
         }
 
         let account_used = candidates[0]
@@ -4012,14 +4008,18 @@ impl App {
             } => {
                 self.launch_live_pane(&auto_id, &run_id, work_dir, repo, branch, base_commit, base_snap, error);
             }
-            AutomationMsg::AccountSwitched { auto_id, run_id, account_used, limited_profile, retry_after } => {
+            AutomationMsg::AccountSwitched { auto_id, run_id, account_used, limited_profile, workspace_credits, retry_after } => {
                 let now = Instant::now();
                 let cooldown = retry_after.unwrap_or_else(|| Duration::from_secs(u64::from(self.settings.failover.default_cooldown_mins) * 60));
                 let rt = self.profiles_rt.entry(limited_profile.clone()).or_default();
                 rt.state = profiles::ProfileState::RateLimited;
                 rt.reset_at = Some(now + cooldown);
                 rt.rate_limited_at_unix = Some(profiles::now_unix_secs());
-                rt.reset_reason = Some("Usage limit hit during automation".into());
+                rt.reset_reason = Some(if workspace_credits {
+                    tc_agent::protocol::CODEX_WORKSPACE_CREDITS.into()
+                } else {
+                    "Usage limit hit during automation".into()
+                });
                 if let Some(a) = self.automations.iter_mut().find(|x| x.id == auto_id)
                     && let Some(r) = a.runs.iter_mut().find(|r| r.id == run_id)
                 {
@@ -4450,6 +4450,30 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automation_respects_pins_and_never_retries_a_disabled_or_duplicate_login() {
+        let profile = |id: &str, agent, key: &str| AgentProfile {
+            id: id.into(), agent, api_key: Some(key.into()), ..Default::default()
+        };
+        let mut all = vec![
+            profile("first", AgentKind::Codex, "key1"), profile("second", AgentKind::Codex, "key1"),
+            profile("third", AgentKind::Codex, "key2"), profile("other", AgentKind::Claude, "key3"),
+            profile("saved", AgentKind::Antigravity, "key4"),
+        ];
+        all[2].enabled = false;
+        let mut auto = Automation { agent: AgentKind::Codex, ..Default::default() };
+        let ids = |a: &Automation| automation_accounts(a, &all, None, true, |_| true)
+            .into_iter().flatten().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids(&auto), ["first"]);
+        assert!(automation_accounts(&auto, &all, None, true, |_| false).is_empty());
+        auto.execution_mode = ExecutionMode::Background;
+        assert_eq!(ids(&auto), ["first", "other"]);
+        auto.profile_id = Some("second".into());
+        assert_eq!(ids(&auto), ["second"]);
+        auto.profile_id = Some("third".into());
+        assert!(automation_accounts(&auto, &all, None, true, |_| true).is_empty());
+    }
 
     #[test]
     fn cron_parser_handles_ranges_steps_lists_and_rejects_invalid() {

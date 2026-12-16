@@ -347,9 +347,19 @@ foreach ($sh in $shells) {
     Remove-Item (Join-Path $AgyDir "agy-args.txt"), $out, $multi -ErrorAction SilentlyContinue
     $d = Join-Path $Work "data-$name"; New-Item -ItemType Directory -Force $d | Out-Null
     Write-Text (Join-Path $d "settings.json") ('{"presets":[{"id":"antigravity","name":"Antigravity CLI","agent":"antigravity","command":"' + ($AgyExe -replace '\\', '\\') + '"}]}')
-    $before = $env:Path; $env:Path = $sh.Path
-    Run $name 240 "sleep 1000;; action add-project $Auto;; sleep 1500;; wait-screen PS C:;; action automations;; sleep 800;; automation-add Quoted Prompt|antigravity|live|project|$q1\n$q2;; wait-automation Quoted Prompt|clean;; automation-add Quoted Shell|shell|bg|project|echo `"quoted words`" > out.txt;; wait-automation Quoted Shell|clean;; expect-file $out `"quoted words`";; automation-add Two Lines|shell|live|project|Start-Sleep 2\nSet-Content multi.txt done-two;; wait-automation Two Lines|clean;; expect-file $multi done-two;; quit"
-    $env:Path = $before
+    $cache = Join-Path $AgyDir ".gemini\antigravity-cli\cache"
+    New-Item -ItemType Directory -Force $cache | Out-Null
+    Write-Text (Join-Path $cache "onboarding.json") '{"onboardingComplete":true}'
+    $before = $env:Path
+    $beforeHome = $env:TERNARYCODE_AGENT_HOME
+    try {
+        $env:Path = $sh.Path
+        $env:TERNARYCODE_AGENT_HOME = $AgyDir
+        Run $name 240 "sleep 1000;; action add-project $Auto;; sleep 1500;; wait-screen PS C:;; action automations;; sleep 800;; automation-add Quoted Prompt|antigravity|live|project|$q1\n$q2;; wait-automation Quoted Prompt|clean;; automation-add Quoted Shell|shell|bg|project|echo `"quoted words`" > out.txt;; wait-automation Quoted Shell|clean;; expect-file $out `"quoted words`";; automation-add Two Lines|shell|live|project|Start-Sleep 2\nSet-Content multi.txt done-two;; wait-automation Two Lines|clean;; expect-file $multi done-two;; quit"
+    } finally {
+        $env:Path = $before
+        $env:TERNARYCODE_AGENT_HOME = $beforeHome
+    }
     $got = Join-Path $AgyDir "agy-args.txt"
     $want = (@("--dangerously-skip-permissions", "--prompt-interactive", "$q1`n$q2") -join [char]1)
     $have = if (Test-Path $got) { [IO.File]::ReadAllText($got, [Text.Encoding]::UTF8) } else { "<none>" }

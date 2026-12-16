@@ -98,8 +98,10 @@ impl App {
         let root = r.root.clone();
         let to_tree = r.to.clone();
         let base_hint = r.worktree.as_ref().map(|(_, b)| b.clone());
+        if !review_loading && let Some(tree) = &to_tree {
+            self.ship.entry(project).or_default().sync_selection(tree, &paths, &r.files, &r.uncommitted);
+        }
         self.ship_want_facts(project);
-        self.ship_prefill(project);
         let agent = self.ship_agent_pane(project).map(|(_, a)| a);
         let prefs = self.project(project).map(|x| x.ship).unwrap_or_default();
         let Some(s) = self.ship.get(&project) else { return area.bottom() };
@@ -119,8 +121,7 @@ impl App {
             })
         });
         let run = s.run.clone();
-        let message = s.message.clone();
-        let auto = s.auto;
+        let mut message = s.message.clone();
         let written_by = s.written_by;
         let writing = s.writing;
         let write_error = s.write_error.clone();
@@ -248,10 +249,10 @@ impl App {
         } else if let Some(plan) = &plan {
             let commits = plan.has(&StepKind::Commit) || plan.pr_step().is_some() || plan.blocked.is_some() || n_files > 0;
             if commits {
-                let can_write = agent.is_some_and(ship::can_write);
+                let can_write = !paths.is_empty() && agent.is_some_and(ship::can_write);
                 let h = if writing.is_some() { MSG_WRITING_H } else { message_height(ui, &message, w - 22.0 - if can_write { 34.0 } else { 0.0 }) };
                 parts.push(Part::Message(h));
-                if writing.is_some() || written_by.is_some() || write_error.is_some() || (auto && agent.is_some()) {
+                if writing.is_some() || written_by.is_some() || write_error.is_some() {
                     parts.push(Part::Source);
                 }
             }
@@ -319,6 +320,10 @@ impl App {
                 }
             }
         }
+        // Give the destination its own line before a narrow panel hides the push or PR action.
+        let plan_label = plan.as_ref().map(ship::label).unwrap_or_default();
+        let label_w = ui.painter().layout_no_wrap(plan_label.clone(), style::medium(style::BODY), p.text).size().x;
+        let stacked = w < label_w + 240.0;
         let height = |part: &Part| -> f32 {
             match part {
                 Part::Title | Part::Source | Part::Loading => LINE_H,
@@ -330,7 +335,7 @@ impl App {
                 Part::Output(g) => g.size().y.min(8.0 * 15.0) + 24.0,
                 Part::PrCard => 56.0,
                 Part::Acts => ACTS_H,
-                Part::Go => GO_H,
+                Part::Go => GO_H + if stacked { LINE_H + 6.0 } else { 0.0 },
                 Part::Commands(c) => c.len() as f32 * 15.0 + 14.0,
             }
         };
@@ -365,7 +370,6 @@ impl App {
         }
 
         // ----- drawn top-down (scrolling when the panel is short) ----------------------------
-        let plan_label = plan.as_ref().map(ship::label).unwrap_or_default();
         let inner = Rect::from_min_max(pos2(rect.left() + PAD_X - 4.0, rect.top() + header_h + 1.0), pos2(rect.right() - PAD_X + 4.0, rect.bottom()));
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
@@ -431,7 +435,7 @@ impl App {
                                 Part::Message(_) => {
                                     let id = App::ship_message_id(project);
                                     let focused = ui.memory(|m| m.has_focus(id));
-                                    let can_write = agent.filter(|a| ship::can_write(*a));
+                                    let can_write = agent.filter(|a| !paths.is_empty() && ship::can_write(*a));
                                     if focused && writing.is_none() {
                                         painter.rect_stroke(row.expand(3.0), CornerRadius::same(12), Stroke::new(3.0, style::soft(p.accent, 0.25)), egui::StrokeKind::Inside);
                                     }
@@ -479,8 +483,11 @@ impl App {
                                         }
                                         if resp.changed() {
                                             let s = self.ship_mut(project);
+                                            message.clone_from(&text);
+                                            req_for_go = None;
                                             s.message = text;
-                                            s.auto = false;
+                                            s.edited = true;
+                                            s.write_error = None;
                                             s.written_by = None;
                                             s.undo = None;
                                         }
@@ -506,20 +513,20 @@ impl App {
                                         if writing.is_none() && resp.hovered() {
                                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                         }
-                                        if resp.on_hover_text(tf("Write it with {} (from the diff, with your plan)", &[a.label()])).clicked() && writing.is_none() {
+                                        if resp.on_hover_text(tf("Write with {} from the selected changes", &[a.label()])).clicked() && writing.is_none() {
                                             asks.push(Ask::Write);
                                         }
                                     }
                                 }
                                 Part::Source => {
                                     let (text, link, color) = if let Some(a) = writing {
-                                        (tf("{} is writing it from the diff and your plan…", &[a.label()]), None, p.text_muted)
+                                        (tf("{} is reading the selected changes…", &[a.label()]), None, p.text_muted)
                                     } else if let Some(e) = &write_error {
                                         (e.clone(), None, p.err)
                                     } else if let Some(a) = written_by {
                                         (tf("Written by {} from the diff", &[a.label()]), has_undo.then_some(t("Undo")), p.text_faint)
                                     } else {
-                                        (tf("From {}’s task and its last words", &[agent.map(|a| a.label()).unwrap_or("")]), None, p.text_faint)
+                                        continue;
                                     };
                                     let mut lx = row.left();
                                     if let Some(a) = agent.filter(|_| write_error.is_none() || writing.is_some()).filter(|a| super::agent_logo::has(*a)) {
@@ -528,6 +535,9 @@ impl App {
                                     }
                                     let font = egui::FontId::proportional(style::SMALL);
                                     let link_w = link.map_or(0.0, |l| painter.layout_no_wrap(l.to_string(), font.clone(), p.accent_text).size().x + 8.0);
+                                    if write_error.is_some() {
+                                        ui.interact(row, egui::Id::new(("ship-write-error", project)), Sense::hover()).on_hover_text(&text);
+                                    }
                                     let mut job = egui::text::LayoutJob::simple_singleline(text, font.clone(), color);
                                     job.wrap = egui::text::TextWrapping::truncate_at_width(row.right() - lx - link_w);
                                     let g = painter.layout_job(job);
@@ -699,12 +709,13 @@ impl App {
                                     if main.clicked() && enabled {
                                         asks.push(Ask::Go);
                                     }
-                                    // Where the branch goes, at the left of the button.
+                                    // The branch sits above the action when they cannot fit side by side.
+                                    let row = if stacked { Rect::from_min_size(row.min, vec2(row.width(), LINE_H)) } else { row };
                                     let to = to_line(plan, prefs.action, is_gitlab);
                                     let font = style::mono(style::DATA);
                                     let link = plan.can_branch.then_some(if is_gitlab { t("Branch & MR…") } else { t("Branch & PR…") });
                                     let link_g = link.map(|l| painter.layout_no_wrap(l.to_string(), egui::FontId::proportional(style::SMALL), p.text_faint));
-                                    let room = button_left - 12.0 - (row.left() + 18.0);
+                                    let room = (if stacked { row.right() } else { button_left - 12.0 }) - (row.left() + 18.0);
                                     let link_w = link_g.as_ref().map_or(0.0, |g| g.size().x + 10.0);
                                     let show_link = link_w > 0.0 && room - link_w > 90.0;
                                     painter.text(pos2(row.left() + 6.0, row.center().y), Align2::CENTER_CENTER, icons::GIT_BRANCH, style::icon_font(12.0), p.text_faint);
@@ -867,8 +878,9 @@ impl App {
                 }
                 Ask::Undo => {
                     let s = self.ship_mut(project);
-                    if let Some(before) = s.undo.take() {
+                    if let Some((before, edited)) = s.undo.take() {
                         s.message = before;
+                        s.edited = edited;
                         s.written_by = None;
                     }
                 }
@@ -1058,16 +1070,24 @@ fn ship_button(ui: &mut Ui, row: Rect, project: ProjectId, icon: &str, label: &s
     let on = p.on_accent;
     let icon_g = painter.layout_no_wrap(icon.to_string(), style::icon_font(14.0), on);
     let keys = if cfg!(target_os = "macos") { "⌘↵" } else { "Ctrl+↵" };
-    let keys_g = with_menu.then(|| painter.layout_no_wrap(keys.to_string(), style::mono(style::DATA), on));
+    let stacked = row.height() > GO_H + 0.5;
     let pad = if with_menu { 12.0 } else { 14.0 };
     let caret_w = if with_menu { 30.0 } else { 0.0 };
-    let fixed = pad * 2.0 + icon_g.size().x + 7.0 + keys_g.as_ref().map_or(0.0, |g| g.size().x + 7.0) + caret_w;
-    let max_label = (row.width() * 0.72 - fixed).max(40.0);
-    let mut job = egui::text::LayoutJob::simple_singleline(label.to_string(), style::medium(style::BODY), on);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(max_label);
-    let text_g = painter.layout_job(job);
-    let width = fixed + text_g.size().x;
-    let rect = Rect::from_min_max(pos2(row.right() - width, row.top()), row.max);
+    let available = (row.width() - pad * 2.0 - caret_w).max(1.0);
+    let icon_w = icon_g.size().x + 7.0;
+    let mut text_g = painter.layout_no_wrap(label.to_string(), style::medium(style::BODY), on);
+    if text_g.size().x > available {
+        let mut job = egui::text::LayoutJob::simple_singleline(label.to_string(), style::medium(style::SMALL), on);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(available);
+        text_g = painter.layout_job(job);
+    }
+    let show_icon = text_g.size().x + icon_w <= available;
+    let content = text_g.size().x + if show_icon { icon_w } else { 0.0 };
+    let keys_g = with_menu.then(|| painter.layout_no_wrap(keys.to_string(), style::mono(style::DATA), on))
+        .filter(|g| content + g.size().x + 7.0 <= available);
+    let content = content + keys_g.as_ref().map_or(0.0, |g| g.size().x + 7.0);
+    let width = if stacked { row.width() } else { content + pad * 2.0 + caret_w };
+    let rect = Rect::from_min_max(pos2(row.right() - width, row.bottom() - GO_H), row.max);
     let main_r = Rect::from_min_max(rect.min, pos2(rect.right() - caret_w, rect.bottom()));
     let main = ui.interact(main_r, egui::Id::new(("ship-go", project)), if enabled { Sense::click() } else { Sense::hover() });
     let caret = with_menu.then(|| ui.interact(Rect::from_min_max(pos2(main_r.right(), rect.top()), rect.max), egui::Id::new(("ship-more", project)), Sense::click()));
@@ -1085,11 +1105,13 @@ fn ship_button(ui: &mut Ui, row: Rect, project: ProjectId, icon: &str, label: &s
         painter.rect_filled(main_r, CornerRadius::same(r), fill(false, enabled));
     }
     let ink = if enabled { on } else { on.gamma_multiply(0.75) };
-    let mut x = main_r.left() + pad;
+    let mut x = main_r.center().x - content * 0.5;
     let cy = main_r.center().y;
-    let iw = icon_g.size().x;
-    painter.galley(pos2(x, cy - icon_g.size().y / 2.0), icon_g, ink);
-    x += iw + 7.0;
+    if show_icon {
+        painter.galley(pos2(x, cy - icon_g.size().y / 2.0), icon_g, ink);
+        x += icon_w;
+    }
+    let main = if text_g.elided { main.on_hover_text(label) } else { main };
     let tw = text_g.size().x;
     painter.galley(pos2(x, cy - text_g.size().y / 2.0), text_g, ink);
     x += tw + 7.0;

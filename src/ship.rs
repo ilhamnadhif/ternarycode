@@ -6,8 +6,8 @@
 //! `tc_git::ship`): a step that needs a password stops at once, and the box offers a terminal.
 //! What is done stays done: a failed push never undoes the commit.
 //!
-//! The message starts from the task the user gave the agent (its prompt's first line) and the
-//! agent's last words; ✦ asks that agent (Claude Code, Codex) to write it from the diff.
+//! The default subject describes the selected changes. ✦ uses their diff and the agent's account.
+//! Never send the conversation or use its last reply as a commit message.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -106,13 +106,10 @@ pub struct Ship {
     pub pr: Option<Pr>,
     /// The message (subject, blank line, body).
     pub message: String,
-    /// The message was made by TernaryCode (from the task, or by ✦) and not edited since: it
-    /// may be made again when its source changes.
-    pub auto: bool,
-    /// What an automatic message was made from (the task and the last words).
-    pub auto_from: Option<(Option<String>, Option<String>)>,
-    /// ✦ wrote the message: the one before, for Undo.
-    pub undo: Option<String>,
+    /// Manual drafts, including a deliberately cleared field, survive review refreshes.
+    pub edited: bool,
+    selection: Option<(String, Vec<String>)>,
+    pub undo: Option<(String, bool)>,
     /// ✦ is writing (the agent that does it).
     pub writing: Option<AgentKind>,
     /// Generation counter for in-flight ✦ write requests (drops stale answers after commit).
@@ -309,52 +306,50 @@ pub fn label(p: &Plan) -> String {
     }
 }
 
-/// A subject made from the task the user gave the agent: its first clause, at most 72
-/// characters, starting with a capital.
-pub fn title_from_task(task: &str) -> String {
-    let mut s = task.trim().trim_start_matches(['-', '*', '>', '#', ' ']).to_string();
-    let lower = s.to_ascii_lowercase();
-    let mut end = s.len();
-    for sep in [", then ", " then ", ", and then ", "; ", ". ", "? ", "! ", ": "] {
-        if let Some(i) = lower.find(sep)
-            && i >= 8
-        {
-            end = end.min(i);
-        }
+/// A local fallback for the selection, independent of any agent's conversation.
+fn selection_title(files: &[tc_git::FileChange], selected: &HashSet<String>, out: &HashSet<String>) -> String {
+    use tc_git::ChangeKind;
+    let mut changes = files.iter().filter(|f| selected.contains(&f.path) && !out.contains(&f.path));
+    let Some(first) = changes.next() else { return String::new() };
+    let name = first.path.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = changes.count() + 1;
+    if count > 1 {
+        let first = name.rsplit('/').next().unwrap_or(&name);
+        let others = crate::i18n::count(count - 1, t("1 other file"), t("{} other files"));
+        let title = tf("Update {} and {}", &[first, &others]);
+        return if title.chars().count() <= 72 { title } else { tf("Update {} files", &[&count.to_string()]) };
     }
-    s.truncate(end);
-    let s = s.trim().trim_end_matches(['.', ',', ';', ':', '!', '?']).trim().to_string();
-    let s = if s.chars().count() > 72 {
-        let cut: String = s.chars().take(72).collect();
-        match cut.rfind(' ') {
-            Some(i) if i >= 30 => cut[..i].trim_end_matches([',', ';', ':']).to_string(),
-            _ => cut,
-        }
-    } else {
-        s
+    let title = match first.kind {
+        ChangeKind::Added => tf("Add {}", &[&name]),
+        ChangeKind::Deleted => tf("Remove {}", &[&name]),
+        ChangeKind::Renamed => tf("Rename file to {}", &[&name]),
+        ChangeKind::Modified => tf("Update {}", &[&name]),
     };
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
+    if title.chars().count() > 72 {
+        format!("{}…", title.chars().take(71).collect::<String>())
+    } else {
+        title
     }
 }
 
-/// The message made from an agent's task and last words (either may be missing).
-pub fn message_from(task: Option<&str>, words: Option<&str>) -> String {
-    let title = task.map(title_from_task).filter(|t| !t.is_empty());
-    let words = words.map(str::trim).filter(|w| !w.is_empty() && !w.ends_with('?'));
-    match (title, words) {
-        (Some(t), Some(w)) => format!("{t}\n\n{w}"),
-        (Some(t), None) => t,
-        (None, Some(w)) => {
-            // No task: the first sentence of what the agent said.
-            let first = w.split_inclusive(['.', '!']).next().unwrap_or(w).trim().trim_end_matches('.');
-            let rest = w[first.len().min(w.len())..].trim_start_matches('.').trim();
-            let t = title_from_task(first);
-            if rest.is_empty() { t } else { format!("{t}\n\n{rest}") }
+impl Ship {
+    pub fn sync_selection(&mut self, tree: &str, paths: &[String], files: &[tc_git::FileChange], selected: &HashSet<String>) {
+        if self.selection.as_ref().is_some_and(|(t, p)| t == tree && p == paths) {
+            return;
         }
-        (None, None) => String::new(),
+        self.selection = Some((tree.to_owned(), paths.to_vec()));
+        // A delayed response must never describe a different selection.
+        self.write_load = next_work();
+        self.writing = None;
+        self.write_error = None;
+        self.written_by = None;
+        if let Some((before, true)) = self.undo.take() {
+            self.message = before;
+            self.edited = true;
+        }
+        if !self.edited {
+            self.message = selection_title(files, selected, &self.out);
+        }
     }
 }
 
@@ -367,7 +362,7 @@ pub fn can_write(agent: AgentKind) -> bool {
 }
 
 /// Asks `agent` (its program found on `path`) to write a commit message from `diff`. Blocking.
-pub fn write_message(agent: AgentKind, root: &Path, diff: &str, path: Option<&OsString>) -> Result<String, String> {
+fn write_message(agent: AgentKind, profile: Option<&tc_core::model::AgentProfile>, root: &Path, data: &Path, diff: &str, path: Option<&OsString>) -> Result<String, String> {
     let path = tc_git::ship::path_or_env(path);
     let program = match agent {
         AgentKind::Claude => "claude",
@@ -385,12 +380,20 @@ pub fn write_message(agent: AgentKind, root: &Path, diff: &str, path: Option<&Os
     if let Some(p) = &path {
         cmd.env("PATH", p);
     }
+    if let Some(prof) = profile {
+        for key in crate::profiles::profile_unset_env(prof) {
+            cmd.env_remove(key);
+        }
+        cmd.envs(crate::profiles::profile_env(prof, &crate::paths::home_dir(), data));
+    }
     // Not a pane's agent: no hook of TernaryCode's reports it.
     for var in [tc_agent::ENV_SOCK, tc_agent::ENV_PANE, tc_agent::ENV_TOKEN] {
         cmd.env_remove(var);
     }
-    let out_dir = crate::paths::data_dir();
-    let _ = crate::paths::ensure_private_dir(out_dir);
+    let out_dir = data;
+    if agent == AgentKind::Codex {
+        crate::paths::ensure_private_dir(out_dir).map_err(|e| e.to_string())?;
+    }
     let out_file = out_dir.join(format!("tc-message-{}-{}.txt", std::process::id(), next_work()));
     match agent {
         AgentKind::Claude => {
@@ -415,9 +418,22 @@ pub fn write_message(agent: AgentKind, root: &Path, diff: &str, path: Option<&Os
             return Err(e);
         }
     };
-    let message = clean_message(&text);
-    if message.is_empty() {
-        return Err(tf("{} answered nothing.", &[agent.label()]));
+    validate_message(&text)
+}
+
+fn validate_message(text: &str) -> Result<String, String> {
+    let message = clean_message(text);
+    let title = message.lines().next().unwrap_or_default();
+    let is_diff = |line: &str| {
+        ["diff --git ", "@@ ", "+++ ", "--- ", "<stdin>", "</stdin>"]
+            .iter().any(|prefix| line.trim_start().starts_with(prefix))
+    };
+    if title.is_empty() || title.chars().count() > 72 || message.chars().count() > 2000
+        || message.chars().any(|c| c.is_control() && c != '\n')
+        || message.lines().any(is_diff)
+        || title.starts_with(['+', '-']) || crate::profiles::detect_rate_limit(&message).is_some()
+    {
+        return Err(t("Invalid commit message. Edit the draft or try again.").to_string());
     }
     Ok(message)
 }
@@ -432,6 +448,20 @@ pub fn clean_message(text: &str) -> String {
     let (title, body) = tc_git::ship::split_message(&out);
     let title = title.trim_start_matches(['#', '*', ' ']).trim_end_matches('.').trim().to_string();
     if body.is_empty() { title } else { format!("{title}\n\n{body}") }
+}
+
+fn writer_failure(stderr: &str) -> String {
+    let diagnostic = stderr.rsplit("</stdin>").next().unwrap_or_default();
+    if crate::profiles::detect_rate_limit(diagnostic).is_some() {
+        return t("Account limit reached. Switch accounts and retry.").into();
+    }
+    let lower = diagnostic.to_ascii_lowercase();
+    if ["unauthorized", "not logged in", "authentication failed", "401 unauthorized", "please log in"]
+        .iter().any(|s| lower.contains(s))
+    {
+        return t("Sign in to the agent and try again.").into();
+    }
+    t("Could not generate a message. Edit the draft or retry.").into()
 }
 
 fn run_with_input(cmd: &mut std::process::Command, input: &[u8], timeout: Duration) -> Result<String, String> {
@@ -467,7 +497,11 @@ fn run_with_input(cmd: &mut std::process::Command, input: &[u8], timeout: Durati
             Ok(Some(status)) => {
                 let stdout = out_t.join().unwrap_or_default();
                 let stderr = err_t.join().unwrap_or_default();
-                return if status.success() { Ok(stdout) } else { Err(last_lines(&format!("{stdout}\n{stderr}"), 6)) };
+                if status.success() {
+                    return Ok(stdout);
+                }
+                // Codex stderr can include the entire prompt, diff and terminal control codes.
+                return Err(writer_failure(&stderr));
             }
             Ok(None) if started.elapsed() > timeout => {
                 let _ = child.kill();
@@ -833,8 +867,9 @@ impl App {
                     if ok {
                         // The message went into the commit: the next one starts again.
                         s.message.clear();
-                        s.auto = false;
-                        s.auto_from = None;
+                        s.edited = false;
+                        s.selection = None;
+                        s.write_error = None;
                         s.undo = None;
                         s.writing = None;
                         s.write_load = next_work();
@@ -870,9 +905,11 @@ impl App {
                 s.writing = None;
                 match result {
                     Ok(message) => {
-                        s.undo = Some(std::mem::take(&mut s.message));
+                        if s.undo.is_none() {
+                            s.undo = Some((std::mem::take(&mut s.message), s.edited));
+                        }
                         s.message = message;
-                        s.auto = false;
+                        s.edited = false;
                         s.written_by = Some(agent);
                         s.write_error = None;
                     }
@@ -1049,8 +1086,13 @@ impl App {
     /// files (the last commit against the working tree `to`).
     pub fn ship_write(&mut self, project: ProjectId, agent: AgentKind, root: PathBuf, to: String, paths: Vec<String>) {
         let path = self.lsp.path_env.clone();
+        let profiles = self.effective_profiles();
+        let profile = self.ship_agent_pane(project)
+            .and_then(|(id, _)| self.panes.get(&id))
+            .and_then(|pane| self.resolved_pane_profile_id(pane, agent, &profiles))
+            .and_then(|id| profiles.into_iter().find(|p| p.id == id));
         let s = self.ship_mut(project);
-        if s.writing.is_some() {
+        if s.writing.is_some() || paths.is_empty() {
             return;
         }
         let load = next_work();
@@ -1067,7 +1109,12 @@ impl App {
             };
             let result = from
                 .and_then(|from| tc_git::ship::diff_text(&root, &from, &to, &paths, 60_000))
-                .and_then(|diff| write_message(agent, &root, &diff, path.as_ref()));
+                .and_then(|diff| {
+                    if diff.trim().is_empty() {
+                        return Err(t("No changes in the selected files.").into());
+                    }
+                    write_message(agent, profile.as_ref(), &root, crate::paths::data_dir(), &diff, path.as_ref())
+                });
             let _ = tx.send(AppMsg::Ship(ShipMsg::Written { project, load, agent, result }));
             ctx.request_repaint();
         });
@@ -1160,23 +1207,6 @@ impl App {
         let mut panes: Vec<(&PaneId, &crate::pane::Pane)> = self.panes.iter().filter(|(_, p)| p.project == project && (p.task.is_some() || p.last_words.is_some())).collect();
         panes.sort_by_key(|(_, p)| std::cmp::Reverse(p.tracker.since));
         panes.first().and_then(|(id, _)| with_agent(id))
-    }
-
-    /// Fills the message from the agent's task and last words while the user has not written
-    /// one of their own.
-    pub fn ship_prefill(&mut self, project: ProjectId) {
-        let source = self.ship_agent_pane(project).and_then(|(id, _)| self.panes.get(&id)).map(|p| (p.task.clone(), p.last_words.clone()));
-        let s = self.ship_mut(project);
-        if !(s.message.trim().is_empty() || s.auto) || s.writing.is_some() || s.written_by.is_some() {
-            return;
-        }
-        let Some(source) = source.filter(|(a, b)| a.is_some() || b.is_some()) else { return };
-        if s.auto_from.as_ref() == Some(&source) {
-            return;
-        }
-        s.message = message_from(source.0.as_deref(), source.1.as_deref());
-        s.auto = !s.message.is_empty();
-        s.auto_from = Some(source);
     }
 
     /// Sends what stopped the commit to the agent that wrote the code, as its next prompt.
@@ -1512,19 +1542,54 @@ mod tests {
     }
 
     #[test]
-    fn titles_from_tasks() {
-        assert_eq!(title_from_task("add a cart badge to the header, then check it in the browser"), "Add a cart badge to the header");
-        assert_eq!(title_from_task("The checkout total is a cent off. Fix it and run the tests"), "The checkout total is a cent off");
-        assert_eq!(title_from_task("- fix: the parser closes on the first >"), "Fix: the parser closes on the first >");
-        let long = title_from_task(&"word ".repeat(30));
-        assert!(long.chars().count() <= 72, "{long}");
-        assert_eq!(message_from(Some("Fix the rounding"), Some("Round once, after the discount.")), "Fix the rounding\n\nRound once, after the discount.");
-        assert_eq!(message_from(None, Some("Added idempotency keys. Repeated requests now get the first response.")), "Added idempotency keys\n\nRepeated requests now get the first response.");
-        // A question is not a summary.
-        assert_eq!(message_from(Some("Fix it"), Some("Should I also update the tests?")), "Fix it");
-        assert_eq!(message_from(None, None), "");
-        // Non-ASCII uppercase characters whose Unicode lowercase changes byte length (e.g. 'İ').
-        assert_eq!(title_from_task("İzmir, İstanbul, İzmit: öö"), "İzmir, İstanbul, İzmit");
+    fn writer_keeps_diff_and_terminal_noise_out_of_the_message() {
+        let leaked = "\x1b[31m+ PRIVATE_SOURCE + CHIP_WIDTH\n</stdin>\nERROR: unauthorized";
+        assert!(!writer_failure(leaked).contains("PRIVATE_SOURCE"));
+        assert!(validate_message(leaked).is_err());
+        assert!(validate_message("diff --git a/a b/b\n+++ b/b").is_err());
+        assert!(validate_message("Your workspace is out of credits.").is_err());
+        assert!(validate_message("Fix account switching\n\nResume the existing conversation.").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn message_writer_uses_profile_and_diff_and_does_not_echo_failures() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("tc-writer-{}-{}", std::process::id(), next_work()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.as_os_str().to_owned();
+        for (agent, exe) in [(AgentKind::Codex, "codex"), (AgentKind::Claude, "claude")] {
+            let bin = root.join(exe);
+            let prof = tc_core::model::AgentProfile {
+                id: "fixture".into(), agent, config_dir: Some(root.join("isolated")), ..Default::default()
+            };
+            let script = r#"#!/bin/sh
+[ "$TC_AGENT_PROFILE" = fixture ] || exit 1
+[ -z "$TERNARYCODE_TOKEN" ] || exit 2
+case "$0" in
+    */codex) test "${CODEX_HOME##*/}" = isolated || exit 3 ;;
+    */claude) test "${CLAUDE_CONFIG_DIR##*/}" = isolated || exit 4 ;;
+esac
+read -r line
+if [ "$line" != expected-change ]; then
+    echo "$line" >&2
+    echo '</stdin>' >&2
+    exit 5
+fi
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = -o ]; then echo 'Describe selected changes' > "$2"; exit 0; fi
+    shift
+done
+echo 'Describe selected changes'
+"#;
+            std::fs::write(&bin, script).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let run = |diff| write_message(agent, Some(&prof), &root, &root, diff, Some(&path));
+            assert_eq!(run("expected-change\n").unwrap(), "Describe selected changes");
+            let err = run("+ PRIVATE_DIFF\n").unwrap_err();
+            assert!(!err.contains("PRIVATE_DIFF") && !err.contains("stdin"));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1561,7 +1626,25 @@ mod tests {
         let files = vec![f("a", None), f("b", Some("old-b")), f("c", None)];
         let uncommitted: HashSet<String> = ["a", "b"].iter().map(|s| s.to_string()).collect();
         let out: HashSet<String> = ["a"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(checked(&files, &uncommitted, &out), vec!["b".to_string(), "old-b".to_string()]);
+        let paths = checked(&files, &uncommitted, &out);
+        assert_eq!(paths, vec!["b".to_string(), "old-b".to_string()]);
+        let mut state = Ship { out, ..Default::default() };
+        state.sync_selection("tree", &paths, &files, &uncommitted);
+        assert_eq!(state.message, "Update b");
+        let generation = state.write_load;
+        state.writing = Some(AgentKind::Codex);
+        state.out.clear();
+        state.sync_selection("tree", &checked(&files, &uncommitted, &state.out), &files, &uncommitted);
+        assert_ne!(state.write_load, generation);
+        assert!(state.writing.is_none());
+        assert_eq!(state.message, "Update a and 1 other file");
+        state.message = "Handwritten draft".into();
+        state.edited = true;
+        state.sync_selection("new-tree", &paths, &files, &uncommitted);
+        assert_eq!(state.message, "Handwritten draft");
+        state.message.clear();
+        state.sync_selection("after-refresh", &paths, &files, &uncommitted);
+        assert!(state.message.is_empty());
     }
 
     #[test]

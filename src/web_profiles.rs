@@ -24,6 +24,13 @@ use crate::ui::{icons, kit, style};
 /// How many profiles colours there are (`WebProfile::color`); 0 is Default's grey.
 pub const COLORS: u8 = 7;
 
+// The compact and named buttons share the same avatar and caret positions.
+const CHIP_INSET: f32 = 4.0;
+const CHIP_AVATAR: f32 = 16.0;
+const CHIP_GAP: f32 = 6.0;
+const CHIP_CARET: f32 = 12.0;
+const CHIP_WIDTH: f32 = CHIP_INSET + CHIP_AVATAR + CHIP_GAP + CHIP_CARET + 6.0;
+
 /// A profile's colour: 0 grey (Default's), then blue, green, amber, red, purple, cyan.
 pub fn color(i: u8, p: &style::Palette, dark: bool) -> Color32 {
     match i % COLORS {
@@ -380,18 +387,29 @@ impl App {
         let p = style::pal(ui);
         let dark = ui.visuals().dark_mode;
         let painter = ui.painter();
-        let fill = if resp.hovered() || open { p.hover } else { p.surface };
-        painter.rect(r, CornerRadius::same((r.height() / 2.0) as u8), fill, Stroke::new(1.0, p.border_strong), egui::StrokeKind::Inside);
+        let (fill, border, ink) = if open || resp.has_focus() {
+            (p.accent_soft, p.accent, p.accent_text)
+        } else if resp.hovered() {
+            (p.hover, p.border_strong, p.text)
+        } else {
+            (p.surface, p.border, p.text_muted)
+        };
+        painter.rect(r, CornerRadius::same(style::RADIUS), fill, Stroke::new(1.0, border), egui::StrokeKind::Inside);
         let cy = r.center().y;
-        paint_avatar(painter, pos2(r.left() + 5.0 + 9.0, cy), 9.0, &name, color(c, &p, dark), dark);
-        let caret_x = r.right() - 8.0 - 4.5;
+        let avatar = egui::Rect::from_min_size(pos2(r.left() + CHIP_INSET, cy - CHIP_AVATAR / 2.0), egui::Vec2::splat(CHIP_AVATAR));
+        let tint = if c == 0 { p.accent_text } else { color(c, &p, dark) };
+        painter.rect_filled(avatar, CornerRadius::same(5), style::tint(tint, dark));
+        let letter = name.trim().chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+        painter.text(avatar.center(), Align2::CENTER_CENTER, letter, style::semibold(10.5), tint);
+        let caret_x = r.right() - 6.0 - CHIP_CARET / 2.0;
         if full {
             let mut job = egui::text::LayoutJob::simple_singleline(name.clone(), style::medium(12.5), p.text);
-            job.wrap = egui::text::TextWrapping::truncate_at_width((caret_x - 6.0 - (r.left() + 5.0 + 18.0 + 6.0)).max(10.0));
+            job.wrap = egui::text::TextWrapping::truncate_at_width((r.width() - CHIP_WIDTH - CHIP_GAP).max(1.0));
             let g = painter.layout_job(job);
-            painter.galley(pos2(r.left() + 5.0 + 18.0 + 6.0, cy - g.size().y / 2.0), g, p.text);
+            painter.galley(pos2(avatar.right() + CHIP_GAP, cy - g.size().y / 2.0), g, p.text);
         }
-        painter.text(pos2(caret_x, cy), Align2::CENTER_CENTER, icons::CARET_DOWN, style::icon_font(10.0), p.text_faint);
+        let caret = if open { icons::CARET_UP } else { icons::CARET_DOWN };
+        painter.text(pos2(caret_x, cy), Align2::CENTER_CENTER, caret, style::icon_font(CHIP_CARET), ink);
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tf("Browser profile: {}", &[&name]));
         egui::Popup::menu(&resp).align(egui::RectAlign::BOTTOM_END).width(280.0).show(|ui| self.web_profile_menu(ui, project, true));
     }
@@ -399,12 +417,12 @@ impl App {
     /// The chip's width (`full`: with the profile's name) for a page's project.
     pub fn web_profile_chip_width(&self, ui: &Ui, id: PaneId, full: bool) -> f32 {
         if !full {
-            return 5.0 + 18.0 + 4.0 + 9.0 + 6.0;
+            return CHIP_WIDTH;
         }
         let store = self.browsers.get(&id).and_then(|b| self.web_store_of(b.project));
         let name = self.web_profile_name(store.as_deref());
         let w = ui.painter().layout_no_wrap(name, style::medium(12.5), Color32::PLACEHOLDER).size().x.min(140.0);
-        5.0 + 18.0 + 6.0 + w + 6.0 + 9.0 + 8.0
+        CHIP_WIDTH + CHIP_GAP + w
     }
 }
 

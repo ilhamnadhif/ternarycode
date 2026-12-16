@@ -617,7 +617,7 @@ impl App {
             } else {
                 true
             };
-            let need_limit = supports_prof && !ignore_limit && pane.output_seq != pane.last_limit_scan_seq;
+            let need_limit = supports_prof && !pane.has_pending_command() && !ignore_limit && pane.output_seq != pane.last_limit_scan_seq;
             let check_trust = (!pane.tracker.hooks_active || pane.tracker.agent == Some(AgentKind::Codex))
                 && (had_new_output || pane.last_trust_sig.is_some());
             if !need_limit && !check_trust {
@@ -1077,8 +1077,10 @@ impl App {
         if automation.is_some_and(|a| a.profile_id.is_some()) { return None; }
         let same_provider = automation.is_some_and(|a| a.model.is_some());
         let device = self.active_agy_profile_id();
+        let source = profiles.iter().find(|p| p.id == current && p.agent == agent)?;
         let candidates = profiles.iter().filter(|p| {
-            (!same_provider || p.agent == agent)
+            !profiles::same_login(source, p)
+                && (!same_provider || p.agent == agent)
                 && (p.agent != AgentKind::Antigravity || (!self.agy_vault_busy && self.agy_login_pending.is_none()
                 && device.as_deref() == Some(p.id.as_str())))
                 && self.profiles_rt.get(&p.id).is_some_and(|rt| matches!(self.effective_profile_auth(p, rt),
@@ -1091,7 +1093,8 @@ impl App {
     fn auto_resume(&mut self, ctx: &egui::Context, id: PaneId, next: &str, now: Instant) {
         self.switch_pane_profile_and_resume(ctx, id, next, true);
         if let Some(pane) = self.panes.get_mut(&id) && let Some(banner) = pane.rate_limit.as_mut() {
-            if pane.active_profile.as_deref() == Some(next) {
+            if let Some(target) = pane.switch_launch.as_ref().filter(|s| s.profile == next) {
+                if target.agent == banner.agent { banner.session_id.clone_from(&target.resume); }
                 banner.auto_switched_to = Some(next.to_owned());
                 banner.created_at = now;
             } else {
@@ -1147,6 +1150,7 @@ impl App {
                 from_profile: from_profile.clone(),
                 agent,
                 reason: hit.reason.clone(),
+                estimated_reset: hit.retry_after.is_none(),
                 reset_at,
                 created_at: now,
                 session_id,
@@ -1234,6 +1238,10 @@ impl App {
         let data = paths::data_dir();
         let to_root = profiles::resolved_config_dir(&target, &home, data);
 
+        if self.panes[&pane_id].has_pending_command() || self.panes[&pane_id].switch_launch.is_some() {
+            self.toast_err(t("A command is still waiting for the shell. Try again after it starts.").into());
+            return;
+        }
         let same_provider = from_agent == target.agent;
         if same_provider {
             let source = profiles.iter().find(|p| p.id == from_profile_id && p.agent == from_agent);
@@ -1346,40 +1354,16 @@ impl App {
                 }
                 pane.last_output = now;
             }
-            pane.active_profile = Some(target.id.clone());
-            pane.preset = Some(preset.id.clone());
-            // Foreground polling can see only a wrapper (or the old process until it exits).
-            // Its stale provider must not win over the account we are launching.
-            if from_agent != target.agent {
-                pane.tracker.agent = None;
-                pane.tracker.hooks_active = false;
-            }
-            pane.rate_limit_dismissed = false;
-            // Snapshot stale 429 output currently on screen and hold scanning for 6s so replayed
-            // or pre-switch limit text never cascades onto the newly switched account.
-            pane.snapshot_historical_limits();
-            pane.limit_ignore_until = Some(now + Duration::from_secs(6));
-            if same_provider && session_id.is_some() {
-                pane.agent_session = session_id;
-                pane.limit_wait_new_turn = true;
-            } else {
-                pane.agent_session = None;
-                pane.last_agent = Some(target.agent);
-                pane.turn_started_output_seq = pane.output_seq;
-                pane.limit_wait_new_turn = false;
-            }
-            if !auto {
-                pane.rate_limit = None;
-            }
             if pane.tracker.status == Status::NeedsInput {
                 pane.tracker.dismiss_notice(now);
             }
-            pane.type_command(typed);
-        }
-        if self.team.link(pane_id).is_some() {
-            self.team.switching(pane_id, &target.id, target.agent);
-        } else if let Some(proj) = self.project_mut(project_id) {
-            proj.active_profile = Some(target.id.clone());
+            pane.queue_switch(typed, crate::pane::SwitchLaunch {
+                agent: target.agent,
+                profile: target.id.clone(),
+                preset: preset.id.clone(),
+                resume: if same_provider { session_id } else { None },
+                automatic: auto,
+            }, now);
         }
 
         let msg = if auto {
@@ -1388,16 +1372,16 @@ impl App {
             tf("Switching session to {}.", &[&target.id])
         };
         self.push_agent_log(
-            LogLevel::Failover,
+            LogLevel::Info,
             Some(project_id),
             Some(pane_id),
             Some(target.id.clone()),
             msg.clone(),
         );
         if auto {
-            self.toast_with(ToastKind::Ok, msg, Some((t("Show").into(), Action::FocusPane(pane_id))));
+            self.toast_with(ToastKind::Info, msg, Some((t("Show").into(), Action::FocusPane(pane_id))));
         } else {
-            self.toast_with(ToastKind::Ok, msg, None);
+            self.toast_with(ToastKind::Info, msg, None);
             self.ensure_terminals_visible();
             self.focus_pane(pane_id);
         }
@@ -1712,6 +1696,9 @@ impl App {
         });
         if let Some(p) = self.panes.get_mut(&pane_id) {
             if let Some(banner) = p.rate_limit.take() {
+                // Closing a switch notification must not erase the source account's
+                // cooldown or disable limit detection on the destination.
+                if banner.auto_switched_to.is_some() { return; }
                 p.remember_dismissed_limit(banner.reason);
             }
             if let Some(sig) = p.last_limit_sig.clone() {
@@ -1807,11 +1794,11 @@ impl App {
         };
         let auth_changed = rt.usage.signed_in == Some(false)
             && report.signed_in == Some(true);
-        let fresh_quota_ok = report.quota_fetched_at_unix.is_some_and(|t| {
+        let fresh_quota_ok = !rt.workspace_out_of_credits() && report.quota_fetched_at_unix.is_some_and(|t| {
             rt.rate_limited_at_unix.is_some_and(|lim| t > lim)
         }) && (report.window_5h.used_percent.is_some() || report.window_weekly.used_percent.is_some())
-            && report.window_5h.used_percent.is_none_or(|u| u < 99.0)
-            && report.window_weekly.used_percent.is_none_or(|u| u < 99.0);
+            && report.window_5h.used_percent.is_none_or(|u| u < 100.0)
+            && report.window_weekly.used_percent.is_none_or(|u| u < 100.0);
         if email_changed || report.signed_in == Some(false) {
             rt.live_plan_type = None;
         }

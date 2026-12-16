@@ -706,21 +706,13 @@ impl App {
     }
 
     /// Suggests a clean default commit message when committing worktree changes before a merge:
-    /// prefers any drafted Ship message, then the worktree agent's task/summary, else the
+    /// prefers an explicit Ship draft, else the
     /// worktree's name humanized (e.g. `update-readme-2` → `Update readme 2`).
     pub fn default_merge_commit_message(&self, id: ProjectId) -> String {
-        if let Some(draft) = self.ship.get(&id).map(|s| s.message.trim()).filter(|m| !m.is_empty())
+        if let Some(draft) = self.ship.get(&id).filter(|s| s.edited || s.written_by.is_some()).map(|s| s.message.trim()).filter(|m| !m.is_empty())
             && let Some(first) = draft.lines().next().map(str::trim).filter(|l| !l.is_empty())
         {
             return first.to_string();
-        }
-        if let Some((pane_id, _)) = self.ship_agent_pane(id)
-            && let Some(pane) = self.panes.get(&pane_id)
-        {
-            let drafted = crate::ship::message_from(pane.task.as_deref(), pane.last_words.as_deref());
-            if let Some(first) = drafted.lines().next().map(str::trim).filter(|l| !l.is_empty()) {
-                return first.to_string();
-            }
         }
         let name = self.project(id).map(|p| p.name.as_str()).unwrap_or("worktree");
         humanize_worktree_name(name)

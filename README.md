@@ -39,7 +39,7 @@ No Electron, no cloud middleman: it launches in ~0.2 s, idles at 0% CPU, and kee
 - **Every project at once.** The **Overview** (`⌘0`) shows each project's live terminal (and its page) in tiles; type into any of them.
 - **Accounts without the logout dance.** Several Claude Code and Codex accounts with isolated logins, real server-reported 5-hour and weekly usage, and one-click (or automatic) failover that resumes the same conversation on the next account.
 - **A browser your agents can drive** — WebKit, WebView2 or WebKitGTK — while you watch, plus PDF, Word, PowerPoint, Excel, CSV and images in place.
-- **Review and ship.** Diffs per run, branch or commit, a commit message written from the agent's task, and Commit & Push / pull request in one button. Worktrees give each agent its own branch.
+- **Review and ship.** Diffs per run, branch or commit, a commit draft based on selected files, and Commit & Push / pull request in one button. Worktrees give each agent its own branch.
 - **Your phone** follows the agents over your Wi-Fi: live output, every question an agent asks as a card with buttons, follow-ups, account switches.
 
 ## Install
@@ -94,7 +94,7 @@ Use **Run agent → Model** or `agent_models` to find the provider's model IDs. 
 
 ### The workspace
 
-![Changes beside the terminals: the files this run touched, a hunk diff, and a commit message written from the agent's task](docs/screenshots/changes.png)
+![Changes beside the terminals: the files this run touched, a hunk diff, and a commit draft based on selected files](docs/screenshots/changes.png)
 
 - **Sidebar**: Search (`⌘K` searches everything), Inbox, Overview, then your projects in the order you choose (`⌥⌘↑` / `⌥⌘↓`, `⌘1`–`⌘9`). The selected project opens its sessions and worktrees.
 - **Panes** show the agent, status, timer and account. Questions and completions appear in the sidebar and Inbox without resizing the terminal. Usage limits, errors and resume controls stay in the pane.
@@ -124,7 +124,9 @@ Use **Run agent → Model** or `agent_models` to find the provider's model IDs. 
 - Register several **Claude Code** and **Codex** accounts; each keeps its own login folder (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`).
 - In **Settings → Accounts**, choose a provider tab to see and reorder its accounts. **All** shows the global failover order. **Add account**, **Switching** and **Activity** stay above the list. With automatic switching enabled, a new provider report showing 100% usage and a future reset can switch the focused agent once it is idle and its input is empty. The app tries the same provider first.
 - The top bar shows both 5-hour and weekly usage for the active account when available. Plans with other periods keep their own labels. For multiple model groups, each period shows its highest usage percentage. Click for the breakdown and reset times.
-- When an account hits its limit, the pane says so and offers **Resume on** the next healthy account — or failover does it for you and resumes the same conversation.
+- **Resume on** opens the same Claude Code or Codex session under another account with that provider. Missing or conflicting history pauses the switch to protect both copies. The resumed CLI may wait for your next instruction.
+- **Hand off to** starts a new session with another provider. Under **Switching**, **Fall back to another provider** lets the app share the task and recent terminal output in a Markdown file when no other account is ready on the same provider. Antigravity and Devin use the active device login.
+- Check **Activity → Recent events** for limit detection, the switch request and whether the target CLI started. A Codex workspace can run out of credits even when both quota windows have capacity.
 
 ### Scheduled automations
 

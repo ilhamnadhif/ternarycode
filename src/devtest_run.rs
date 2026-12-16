@@ -1057,10 +1057,11 @@ impl App {
                     return;
                 };
                 let (event, payload) = if session {
-                    ("SessionStart", serde_json::json!({"thread_id": event}).to_string())
+                    let payload = if agent == "codex" { serde_json::json!({"thread_id": event}) } else { serde_json::json!({"session_id": event}) };
+                    ("SessionStart", payload.to_string())
                 } else { (event, match kind {
                     // The message also as a prompt (UserPromptSubmit) and as last words (Stop).
-                    Some(k) => serde_json::json!({"notification_type": k, "message": message, "prompt": message, "last_assistant_message": message}).to_string(),
+                    Some(k) => serde_json::json!({"notification_type": k, "message": message, "prompt": message, "lastUserInput": message, "last_assistant_message": message}).to_string(),
                     None => r#"{"message":"devtest"}"#.to_string(),
                 }) };
                 let _ = crate::platform::command(&self.hook_bin.bin)

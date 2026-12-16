@@ -623,8 +623,9 @@ printf 'fn main() {\n    let x = helper(1);\n    println!("{x}");\n}\n' > "$S/sr
 printf 'pub fn helper(a: i32) -> i32 {\n    a + 1\n}\n' > "$S/src/util.rs"
 TC_FAKE_LSP_DELAY_MS=1500 run lsp-stale 60 "sleep 1000;; action add-project $S;; sleep 1200;; open-file $S/src/main.rs;; goto $S/src/main.rs 1 14;; sleep 400;; action ide rename;; wait-lsp ready;; wait-rename;; sleep 300;; keys helper2\\r;; sleep 300;; keys zz;; wait-editor zz;; wait-toast nothing was applied|tidak ada yang diterapkan;; expect-file $S/src/util.rs fn helper(;; expect-not-file $S/src/util.rs helper2;; quit"
 # ⌘-click on a symbol goes to its definition (starting the server: hovering alone starts none);
-# then the pointer resting on one shows its hover.
-run lsp-click 60 "sleep 1000;; action add-project $L;; sleep 1200;; open-file $L/src/main.rs;; goto $L/src/main.rs 1 14;; sleep 500;; mouse move editor-caret;; sleep 1200;; expect-no-lsp;; mouse cmd-move editor-caret;; sleep 200;; mouse cmd-down editor-caret;; mouse cmd-up editor-caret;; wait-active util.rs;; wait-caret 1;; action ide back;; wait-active main.rs;; goto $L/src/main.rs 1 14;; sleep 500;; mouse move editor-caret;; wait-hover;; shot e2e-lsp-click;; quit"
+# After Back the pointer is still on the old caret. A jump pauses hover until
+# the pointer moves, so leave the symbol before returning to it.
+run lsp-click 60 "sleep 1000;; action add-project $L;; sleep 1200;; open-file $L/src/main.rs;; goto $L/src/main.rs 1 14;; sleep 500;; mouse move editor-caret;; sleep 1200;; expect-no-lsp;; mouse cmd-move editor-caret;; sleep 200;; mouse cmd-down editor-caret;; mouse cmd-up editor-caret;; wait-active util.rs;; wait-caret 1;; action ide back;; wait-active main.rs;; goto $L/src/main.rs 1 14;; sleep 500;; mouse move stage;; sleep 150;; mouse move editor-caret;; wait-hover;; shot e2e-lsp-click;; quit"
 # Without the server installed: the status line says so, with how to install it.
 LSP=/nonexistent/tc-no-lsp run lsp-missing 40 "sleep 1000;; action add-project $L;; sleep 1200;; open-file $L/src/util.rs;; action ide def;; wait-lsp missing;; expect-rect ide-status;; quit"
 
@@ -774,7 +775,11 @@ run worktree-merge-ux 90 "sleep 1000;; action add-project $WM;; sleep 1400;; act
 # no pages, so no pull request).
 SH="$WORK/ship"; mkdir -p "$SH"
 (cd "$SH" && git init -q -b main && git config user.name t && git config user.email t@t && printf 'one\n' > a.txt && printf 'keep\n' > b.txt && git add -A && git commit -qm init && git init -q --bare -b main "$WORK/ship-remote.git" && git remote add origin "$WORK/ship-remote.git" && git push -q -u origin main && printf 'two\n' > a.txt && printf 'not this\n' > b.txt)
-run ship 60 "sleep 1000;; action add-project $SH;; sleep 1500;; hook 2 claude UserPromptSubmit - ship it from the e2e, then stop;; sleep 300;; hook 2 claude Stop - Changed a.txt only.;; sleep 300;; action review;; wait-review Modified:a.txt,Modified:b.txt;; wait-shown ship-go;; click review-in:b.txt;; sleep 400;; shot e2e-ship;; click ship-go;; wait-shown ship-act-done;; focus-pane 0;; keys git -C $WORK/ship-remote.git log -1 --format=MSG:%s/%b main; git diff --quiet -- b.txt || echo B-LEFT-OUT\\r;; wait-screen MSG:Ship it from the e2e/Changed a.txt only.;; wait-screen B-LEFT-OUT;; quit"
+run ship 60 "sleep 1000;; action add-project $SH;; sleep 1500;; hook 2 claude UserPromptSubmit - Discuss unrelated roadmap ideas;; sleep 300;; hook 2 claude Stop - This conversation does not describe a commit.;; sleep 300;; action review;; wait-review Modified:a.txt,Modified:b.txt;; wait-shown ship-go;; click review-in:b.txt;; sleep 400;; shot e2e-ship;; click ship-go;; wait-shown ship-act-done;; focus-pane 0;; keys git -C $WORK/ship-remote.git log -1 --format=MSG:%s/%b main; git diff --quiet -- b.txt || echo B-LEFT-OUT\\r;; wait-screen MSG:Update a.txt/;; wait-screen B-LEFT-OUT;; quit"
+if { [ -z "$ONLY" ] || [[ ship == *"$ONLY"* ]]; } && [ "$(git --git-dir="$WORK/ship-remote.git" log -1 --format=%B main)" != "Update a.txt" ]; then
+    echo "FAIL  ship used unrelated conversation text in the commit"
+    FAIL=$((FAIL + 1))
+fi
 
 # A Grid tile of a project with two tabs (alpha: the agent's tab 0, a shell in tab 1, the one
 # last open; the keyboard is in beta's tile): it shows the tab last open while nothing happens;
@@ -813,7 +818,7 @@ SCROLL_SCRIPT="$SCROLL_SCRIPT;; sleep 1000;; action select-name proj-01;; sleep 
 run ade-sidebar-scroll 90 "$SCROLL_SCRIPT"
 
 # 3. Multi-account Profiles view, Account popup modal, Rate-Limit Manual & Auto Failover, and All-Agent Usage Monitor.
-if [ -z "$ONLY" ] || [[ "usage-accounts usage-antigravity usage-codex usage-auto usage-auto-enable usage-switch usage-manage usage-last-tab" == *"$ONLY"* ]]; then
+if [ -z "$ONLY" ] || [[ "usage-accounts usage-antigravity usage-codex usage-auto usage-auto-enable usage-auto-weekly usage-auto-monthly usage-auto-hook usage-auto-credits usage-switch usage-manage usage-last-tab" == *"$ONLY"* ]]; then
     USAGE="$WORK/usage"
     mkdir -p "$USAGE/bin" "$USAGE/personal" "$USAGE/work" "$USAGE/.gemini/antigravity-cli" \
         "$WORK/data-usage-accounts" "$WORK/data-usage-antigravity" "$WORK/keyring"
@@ -852,7 +857,7 @@ JSON
         printf '{"payload":{"rate_limits":{"plan_type":"free","primary":{"used_percent":%s,"window_minutes":43200,"resets_at":%s}}}}' "$1" "$2"
     }
     codex_team_usage() {
-        printf '{"payload":{"rate_limits":{"plan_type":"team","primary":{"used_percent":%s,"window_minutes":300,"resets_at":%s},"secondary":{"used_percent":2,"window_minutes":10080,"resets_at":%s}}}}' "${3:-12}" "$1" "$2"
+        printf '{"payload":{"rate_limits":{"plan_type":"team","primary":{"used_percent":%s,"window_minutes":300,"resets_at":%s},"secondary":{"used_percent":%s,"window_minutes":10080,"resets_at":%s}}}}' "${3:-12}" "$1" "${4:-2}" "$2"
     }
     ROLLOUT=sessions/2026/12/01/rollout.jsonl
     for root in .codex codex2 codex3; do
@@ -878,12 +883,18 @@ echo "CODEX-ROOT:${CODEX_HOME##*/}"
 case "$*" in
     *"handoff context"*) echo WRONG-HANDOFF ;;
     *"resume auto-test"*) echo "RESUMED-${CODEX_HOME##*/}" ;;
+    *)
+        if [ -f "$CODEX_HOME/credit-test" ]; then
+            while [ ! -f "$CODEX_HOME/emit-error" ]; do sleep 0.1; done
+            printf '%s\n' '■ Your workspace is out of credits. Ask your workspace owner to refill in order to' 'continue.' '' '› Ask Codex to do anything' '' '  ? for shortcuts'
+        fi
+        ;;
 esac
 sleep 180
 exit 0
 SH
     chmod +x "$USAGE/mock/codex"
-    for scenario in usage-auto usage-auto-enable; do
+    for scenario in usage-auto usage-auto-enable usage-auto-weekly usage-auto-monthly usage-auto-hook usage-auto-credits; do
         mode=auto
         enable=""
         if [ "$scenario" = usage-auto-enable ]; then
@@ -897,7 +908,20 @@ SH
 JSON
         codex_team_usage "$((NOW + 14400))" "$((NOW + 604800))" > "$USAGE/codex2/$ROLLOUT"
         printf '{"type":"session_meta","payload":{"id":"auto-test","cwd":"%s"}}\n' "$P1" > "$USAGE/codex2/${ROLLOUT%/*}/rollout-auto-test.jsonl"
-        TERNARYCODE_AGENT_HOME="$USAGE" run "$scenario" 60 "sleep 1000;; action add-project $P1;; sleep 1000;; action run-agent codex;; wait-agent codex;; wait-screen CODEX-ROOT:codex2;; wait-shown usage-peak:chatgpt2:12;; hook-session codex auto-test;; sleep 350;; write-file $USAGE/codex2/$ROLLOUT $(codex_team_usage $((NOW + 14400)) $((NOW + 604800)) 100);; ${enable}wait-screen CODEX-ROOT:codex3;; wait-screen RESUMED-codex3;; expect-no-line WRONG-HANDOFF;; wait-shown usage-focus:chatgpt3;; quit"
+        trigger="write-file $USAGE/codex2/$ROLLOUT $(codex_team_usage $((NOW + 14400)) $((NOW + 604800)) 100)"
+        if [ "$scenario" = usage-auto-weekly ]; then
+            trigger="write-file $USAGE/codex2/$ROLLOUT $(codex_team_usage $((NOW + 14400)) $((NOW + 604800)) 12 100)"
+        elif [ "$scenario" = usage-auto-monthly ]; then
+            trigger="write-file $USAGE/codex2/$ROLLOUT $(codex_usage 100 $((NOW + 200000)))"
+        elif [ "$scenario" = usage-auto-hook ]; then
+            # Only the hook sees the error. No billing message in the terminal.
+            trigger="hook . codex UserPromptSubmit prompt continue;; wait-status running;; hook . codex StopFailure failure Your workspace is out of credits. Please refill."
+        elif [ "$scenario" = usage-auto-credits ]; then
+            # A new turn fails on workspace billing with both quota windows still healthy.
+            touch "$USAGE/codex2/credit-test"
+            trigger="hook . codex UserPromptSubmit prompt continue;; wait-status running;; write-file $USAGE/codex2/emit-error now"
+        fi
+        TERNARYCODE_AGENT_HOME="$USAGE" run "$scenario" 60 "sleep 1000;; action add-project $P1;; sleep 1000;; action run-agent codex;; wait-agent codex;; wait-screen CODEX-ROOT:codex2;; wait-shown usage-peak:chatgpt2:12;; hook-session codex auto-test;; sleep 350;; ${trigger};; ${enable}wait-screen CODEX-ROOT:codex3;; wait-screen RESUMED-codex3;; expect-no-line WRONG-HANDOFF;; wait-shown usage-focus:chatgpt3;; quit"
     done
 
     cat > "$WORK/data-usage-antigravity/settings.json" <<JSON
@@ -956,6 +980,8 @@ printf '{"access_token":"fixture"}\n' > "$TERNARYCODE_AGENT_HOME/.codex/auth.jso
 printf '{"presets":[{"id":"claude","name":"Claude Code","agent":"claude","command":"%s"},{"id":"codex","name":"Codex","agent":"codex","command":"%s"},{"id":"antigravity","name":"Antigravity CLI","agent":"antigravity","command":"%s"}]}\n' \
     "$WORK/bin/stand-in-agent" "$WORK/bin/stand-in-agent" "$WORK/bin/stand-in-agent" > "$WORK/data-ade-profiles-monitor/settings.json"
 run ade-profiles-monitor 60 "sleep 1000;; action add-project $P1;; sleep 1200;; set-failover manual;; trigger-limit claude1;; sleep 500;; expect-shown rate-limit-banner:2;; shot e2e-ade-failover;; set-failover auto;; trigger-limit claude1;; sleep 500;; wait-toast Switching to chatgpt1;; wait-file $WORK/data-ade-profiles-monitor/handoffs/pane-2.md;; wait-shown usage-focus:chatgpt1;; hook 2 claude SessionEnd;; sleep 200;; expect-shown usage-focus:chatgpt1;; action profiles;; sleep 600;; expect-dialog open;; expect-shown settings-body;; shot e2e-ade-profiles;; scroll settings-body@0.5,0.5 -260;; sleep 300;; click profiles-add;; sleep 400;; expect-shown profile-editor-modal;; shot e2e-ade-account-popup;; key esc;; sleep 400;; expect-hidden profile-editor-modal;; expect-dialog open;; key esc;; sleep 500;; expect-dialog closed;; action monitor;; sleep 600;; expect-dialog open;; key esc;; sleep 500;; expect-dialog closed;; wait-shown usage-meter;; click usage-meter;; sleep 400;; expect-shown monitor-popover;; expect-shown usage-selected:chatgpt1;; shot e2e-ade-popover;; click usage-meter;; sleep 300;; expect-hidden monitor-popover;; quit"
+
+source "$ROOT/scripts/e2e-failover.sh"
 
 # 4. Phone Pairing view, QR code rendering, and real Mobile Companion HTTP/SSE/Input API handshake.
 PAIRPORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
@@ -1218,11 +1244,14 @@ mkdir -p "$ARGS_REPO" "$WORK/fakeagy"
 AGY_ARGS="$WORK/agy-args.bin"
 printf '#!/bin/sh\n: > "%s"\nfor a in "$@"; do printf "%%s\\0" "$a" >> "%s"; done\necho FAKE_AGY_DONE\n' "$AGY_ARGS" "$AGY_ARGS" > "$WORK/fakeagy/agy"
 chmod +x "$WORK/fakeagy/agy"
-mkdir -p "$WORK/data-automations-live-args"
+# Give the stand-in a signed-in device profile. The scheduler must not
+# substitute an unconfigured login when every configured account is unavailable.
+mkdir -p "$WORK/data-automations-live-args" "$WORK/fakeagy/.gemini/antigravity-cli/cache"
+printf '{"onboardingComplete":true}\n' > "$WORK/fakeagy/.gemini/antigravity-cli/cache/onboarding.json"
 printf '{"presets":[{"id":"antigravity","name":"Antigravity CLI","agent":"antigravity","command":"%s"}]}\n' "$WORK/fakeagy/agy" > "$WORK/data-automations-live-args/settings.json"
 Q_LINE1='- Buat video "Tutorial di Remotion" pendek $HOME `whoami` '"'"'q'"'"' \x'
 Q_LINE2='lalu "upload" ke fb'
-run automations-live-args 90 "sleep 1000;; action add-project $ARGS_REPO;; sleep 1200;; click nav:automations;; sleep 400;; click auto-empty-new;; wait-shown auto-modal;; click auto-field-name;; sleep 100;; keys Quoted Prompt;; sleep 100;; click auto-agent:antigravity;; sleep 150;; scroll auto-modal-scroll -150;; sleep 150;; click auto-field-prompt;; sleep 100;; keys ${Q_LINE1}\\r${Q_LINE2};; sleep 150;; scroll auto-modal-scroll -260;; sleep 200;; click auto-ws:project;; sleep 150;; click auto-modal-save-run;; wait-hidden auto-modal;; wait-automation Quoted Prompt|clean;; click auto-new;; wait-shown auto-modal;; click auto-field-name;; sleep 100;; keys Multi Line Script;; sleep 100;; click auto-agent:shell;; sleep 150;; scroll auto-modal-scroll -120;; sleep 150;; click auto-field-prompt;; sleep 100;; keys sleep 2\\recho second-line >> app.txt && echo MULTI_LINE_DONE;; sleep 150;; scroll auto-modal-scroll -260;; sleep 200;; click auto-exec:live;; sleep 150;; click auto-modal-save-run;; wait-hidden auto-modal;; wait-automation-live-pane Multi Line Script;; wait-automation Multi Line Script|needs-review;; expect-automation-files Multi Line Script|1;; expect-not-file $ARGS_REPO/app.txt second-line;; quit"
+TERNARYCODE_AGENT_HOME="$WORK/fakeagy" run automations-live-args 90 "sleep 1000;; action add-project $ARGS_REPO;; sleep 1200;; click nav:automations;; sleep 400;; click auto-empty-new;; wait-shown auto-modal;; click auto-field-name;; sleep 100;; keys Quoted Prompt;; sleep 100;; click auto-agent:antigravity;; sleep 150;; scroll auto-modal-scroll -150;; sleep 150;; click auto-field-prompt;; sleep 100;; keys ${Q_LINE1}\\r${Q_LINE2};; sleep 150;; scroll auto-modal-scroll -260;; sleep 200;; click auto-ws:project;; sleep 150;; click auto-modal-save-run;; wait-hidden auto-modal;; wait-automation Quoted Prompt|clean;; click auto-new;; wait-shown auto-modal;; click auto-field-name;; sleep 100;; keys Multi Line Script;; sleep 100;; click auto-agent:shell;; sleep 150;; scroll auto-modal-scroll -120;; sleep 150;; click auto-field-prompt;; sleep 100;; keys sleep 2\\recho second-line >> app.txt && echo MULTI_LINE_DONE;; sleep 150;; scroll auto-modal-scroll -260;; sleep 200;; click auto-exec:live;; sleep 150;; click auto-modal-save-run;; wait-hidden auto-modal;; wait-automation-live-pane Multi Line Script;; wait-automation Multi Line Script|needs-review;; expect-automation-files Multi Line Script|1;; expect-not-file $ARGS_REPO/app.txt second-line;; quit"
 # The stand-in agy got exactly: the flag, the option, and the prompt as one argument (a space in
 # front of a prompt that starts with `-`, so no CLI reads it as an option).
 if [ -z "$ONLY" ] || [[ "automations-live-args" == *"$ONLY"* ]]; then

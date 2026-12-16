@@ -2249,11 +2249,12 @@ impl App {
                             || (msg.event == "PreInvocation" || opencode && msg.kind.as_deref() == Some("busy"))
                                 && self.panes.get(&msg.pane).is_some_and(|p| p.tracker.status != Status::Running));
                     let session_end = matches!(msg.event.as_str(), "SessionEnd" | "session.end");
-                    if (session_end || turn_done) && self.panes.get(&msg.pane).is_some_and(|p| {
-                        p.limit_ignore_until.is_some_and(|u| now < u) && p.last_agent.is_some()
-                            && (p.last_agent != hook_agent || (p.has_pending_command() && p.limit_wait_new_turn))
+                    if self.panes.get(&msg.pane).is_some_and(|p| {
+                        (p.switch_launch.is_some() && p.has_pending_command())
+                            || (p.limit_ignore_until.is_some_and(|u| now < u) && p.last_agent.is_some()
+                                && p.last_agent != hook_agent)
                     }) {
-                        // A trailing Stop/SessionEnd from the provider we just interrupted.
+                        // A late hook from the old CLI must never rebind a switching pane.
                         continue;
                     }
                     let session_start = matches!(msg.event.as_str(), "SessionStart" | "start");
@@ -2274,9 +2275,8 @@ impl App {
                             pane.turn_before_pending = true;
                             want_turn_before = Some((msg.pane, pane.project));
                         }
-                        // A live tool invocation or fresh session start proves the current account
-                        // is not stuck on a stale cooldown (even if an older resumed transcript
-                        // still shows a previous account's error line in scrollback).
+                        // A session can start even when billing will reject the first turn.
+                        // Check that exception on the resolved profile before clearing it.
                         if tool_progress || session_start || (turn_done && !failed && stop_limit.is_none() && pane.rate_limit.is_none()) {
                             clear_prof_for_pane = Some(msg.pane);
                         }
@@ -2333,9 +2333,7 @@ impl App {
                     if let Some((pane_id, proj_id, cp_agent, cp_label, before)) = want_turn_checkpoint {
                         self.spawn_turn_checkpoint(pane_id, proj_id, cp_agent, cp_label, before);
                     }
-                    // A completed turn or clean session start proves the active account has quota
-                    // again (e.g. after switching Google/Claude/Codex accounts or model): auto-clear
-                    // any stale profile-level rate-limit cooldown immediately.
+                    // Successful work can clear a stale cooldown on the active account.
                     if let Some(pid) = clear_prof_for_pane {
                         let profiles = self.effective_profiles();
                         let prof_id = self.panes.get(&pid).and_then(|p| {
@@ -2346,7 +2344,7 @@ impl App {
                         });
                         if let Some(prof_id) = prof_id
                             && self.profiles_rt.get(&prof_id).is_some_and(|rt| {
-                                matches!(
+                                !(session_start && rt.workspace_out_of_credits()) && matches!(
                                     rt.state,
                                     crate::profiles::ProfileState::RateLimited
                                         | crate::profiles::ProfileState::Cooldown
@@ -2371,7 +2369,9 @@ impl App {
                     if turn_done || session_end {
                         if let Some(hit) = stop_limit {
                             // A Stop hook may be the only visible limit signal in a background PTY.
-                            if self.panes.get(&msg.pane).is_some_and(|p| p.rate_limit.is_none() && p.limit_ignore_until.is_none_or(|t| now >= t)) {
+                            if self.panes.get(&msg.pane).is_some_and(|p| p.rate_limit.is_none()
+                                && (p.limit_ignore_until.is_none_or(|t| now >= t)
+                                    || (!p.limit_wait_new_turn && p.last_agent == hook_agent && p.tracker.hooks_active))) {
                                 self.handle_rate_limit(ctx, msg.pane, hit);
                             }
                         } else if turn_done {
@@ -2860,6 +2860,7 @@ impl App {
         // Foreground checks that are due; wake up for the next one.
         let mut next_due: Option<Instant> = None;
         let mut launch_warnings = Vec::new();
+        let mut switched = Vec::new();
         let mut sessions_refresh: Vec<ProjectId> = Vec::new();
         let mut finish_agy_login: Option<String> = None;
         for pane in self.panes.values_mut() {
@@ -2901,8 +2902,13 @@ impl App {
                     pane.schedule_fg_check(now + Duration::from_millis(300));
                 }
             }
+            let switching = pane.switch_launch.is_some();
             if let Some(message) = pane.check_launch(now) {
                 launch_warnings.push((pane.id, message));
+            } else if switching && pane.switch_launch.is_none()
+                && let (Some(profile), Some(agent)) = (pane.active_profile.clone(), pane.tracker.agent)
+            {
+                switched.push((pane.id, pane.project, profile, agent));
             }
             if let Some(d) = pane.fg_due {
                 next_due = Some(next_due.map_or(d, |n| n.min(d)));
@@ -2917,7 +2923,20 @@ impl App {
                 next_due = Some(next_due.map_or(d, |n| n.min(d)));
             }
         }
+        for (id, project, profile, agent) in switched {
+            if self.team.link(id).is_some() {
+                self.team.switching(id, &profile, agent);
+            } else if let Some(proj) = self.project_mut(project) {
+                proj.active_profile = Some(profile.clone());
+            }
+            resume_changed = true;
+            self.push_agent_log(crate::profiles::LogLevel::Failover, Some(project), Some(id), Some(profile.clone()),
+                tf("{} started on {}.", &[agent.label(), &profile]));
+        }
         for (id, message) in launch_warnings {
+            if let Some(pane) = self.panes.get(&id) {
+                self.push_agent_log(crate::profiles::LogLevel::Err, Some(pane.project), Some(id), pane.active_profile.clone(), message.clone());
+            }
             self.toast_with(ToastKind::Warn, message, Some((t("Show terminal").into(), Action::FocusPane(id))));
         }
         if let Some(profile_id) = finish_agy_login {

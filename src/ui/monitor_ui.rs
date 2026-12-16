@@ -193,7 +193,7 @@ impl App {
         let budget = (avail - 140.0).max(184.0).min(avail - 16.0);
         let windows = usage.as_ref().map(Usage::windows).unwrap_or_default();
         let metric = if !windows.is_empty() {
-            let text = windows.iter().map(|(window, pct)| format!("{window} {pct:.0}%")).collect::<Vec<_>>().join("  ·  ");
+            let text = windows.iter().map(|(window, pct)| format!("{window} {}%", crate::profiles::quota_percent(*pct))).collect::<Vec<_>>().join("  ·  ");
             let color = if limited { p.rate_limited } else if cached { p.text_muted }
                 else if let Some((_, pct)) = &peak && *pct >= 70.0 { popover_meter_color(*pct, &p) } else { p.text };
             Some((text, color))
@@ -215,7 +215,7 @@ impl App {
         let metric = metric.map(|(s, c)| {
             let full = ui.painter().layout_no_wrap(s, style::mono_semibold(style::DATA), c);
             if windows.len() == 2 && 68.0 + full.size().x > budget {
-                let stacked = windows.iter().map(|(window, pct)| format!("{window} {pct:.0}%")).collect::<Vec<_>>().join("\n");
+                let stacked = windows.iter().map(|(window, pct)| format!("{window} {}%", crate::profiles::quota_percent(*pct))).collect::<Vec<_>>().join("\n");
                 ui.painter().layout_no_wrap(stacked, style::mono_semibold(9.5), c)
             } else { full }
         }).filter(|g| 68.0 + g.size().x <= budget);
@@ -236,7 +236,7 @@ impl App {
                 }
             }
             if let Some((_, pct)) = &peak {
-                crate::devtest::record(format!("usage-peak:{name}:{pct:.0}"), r);
+                crate::devtest::record(format!("usage-peak:{name}:{}", crate::profiles::quota_percent(*pct)), r);
             }
         }
         let painter = ui.painter();
@@ -417,7 +417,7 @@ impl App {
                             let (r, _) = ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover());
                             ui.painter().text(r.center(), Align2::CENTER_CENTER, icons::LIGHTNING, style::icon_font(14.0), p.text_muted);
                             ui.label(egui::RichText::new(t("Auto-switch on limit")).font(style::medium(style::SMALL)).color(p.text_muted))
-                                .on_hover_text(t("Resume on the next available account using your failover settings. Antigravity logins only change manually."));
+                                .on_hover_text(t("Claude and Codex can switch accounts. Antigravity and Devin use the device login. See Accounts → Switching for cross-provider handoffs."));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let mut auto = self.settings.failover.mode == FailoverMode::Auto;
                                 let switch = kit::switch(ui, &mut auto);
@@ -748,7 +748,7 @@ fn paint_popover_meter(
     if let Some(pct) = m.pct {
         // Measure flush-right metadata (`10%  ↻ 38m`) so every bar ends cleanly on a consistent edge.
         let pct_color = if pct >= 70.0 { popover_meter_color(pct, p) } else { p.text };
-        let pct_galley = painter.layout_no_wrap(format!("{pct:.0}%"), font.clone(), pct_color);
+        let pct_galley = painter.layout_no_wrap(format!("{}%", crate::profiles::quota_percent(pct)), font.clone(), pct_color);
         let reset_galley = m.reset.as_ref().map(|r| painter.layout_no_wrap(r.clone(), font.clone(), p.text_faint));
         let right_w = 34.0 + RESET_W;
 
