@@ -2177,7 +2177,7 @@ impl App {
                         if was_program && pane.exit.is_some() {
                             git_refresh.push(pane.project);
                         }
-                        if exited && pane.ended_by_user(now) {
+                        if exited && pane.switch_launch.is_none() && pane.ended_by_user(now) {
                             ended.push(id);
                         }
                         if let Some(pending) = self.agy_login_pending.as_mut()
@@ -2903,7 +2903,12 @@ impl App {
                 }
             }
             let switching = pane.switch_launch.is_some();
-            if let Some(message) = pane.check_launch(now) {
+            let warning = pane.check_launch(now);
+            #[cfg(windows)]
+            if switching && pane.switch_launch.is_none() && pane.finish_replacement(warning.is_none()) {
+                pane.restore_hook(self.hooks.as_ref());
+            }
+            if let Some(message) = warning {
                 launch_warnings.push((pane.id, message));
             } else if switching && pane.switch_launch.is_none()
                 && let (Some(profile), Some(agent)) = (pane.active_profile.clone(), pane.tracker.agent)

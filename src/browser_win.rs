@@ -41,6 +41,17 @@ impl Deref for View {
 }
 
 impl View {
+    /// Wry uses SW_SHOW, which can activate the owner when a background page
+    /// is restored or moved off screen for an agent. Leave focus to clicks.
+    pub fn set_visible(&self, visible: bool) -> windows::core::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWNA};
+        // SAFETY: this view owns the child HWND on the UI thread.
+        unsafe {
+            let _ = ShowWindow(self.web.hwnd(), if visible { SW_SHOWNA } else { SW_HIDE });
+            self.page.controller.SetIsVisible(visible)
+        }
+    }
+
     /// Opens the Web Inspector (Edge's DevTools, a window of its own).
     pub fn open_devtools(&self) {
         self.devtools.set(true);
@@ -149,6 +160,7 @@ pub fn build_view(window: &impl raw_window_handle::HasWindowHandle, url: &str, b
         };
         builder
             .with_url(url)
+            .with_focused(false)
             .with_bounds(bounds)
             .with_initialization_script(crate::browser::FOCUS_SCRIPT)
             .with_initialization_script(crate::browser::AGENT_JS)
@@ -621,7 +633,7 @@ pub fn run_pending(window: &impl raw_window_handle::HasWindowHandle) {
                 None => WebViewBuilder::new_with_web_context(ctx),
             };
             let tiny = wry::Rect { position: wry::dpi::PhysicalPosition::new(0, 0).into(), size: wry::dpi::PhysicalSize::new(1, 1).into() };
-            builder.with_url("about:blank").with_visible(false).with_bounds(tiny).build_as_child(window).ok()
+            builder.with_url("about:blank").with_focused(false).with_visible(false).with_bounds(tiny).build_as_child(window).ok()
         });
         if let Some(web) = built {
             let done = Rc::new(Cell::new(false));
@@ -1054,7 +1066,10 @@ fn new_popup(owner: HWND, opener: PaneId, env: &ICoreWebView2Environment, profil
             let _ = GetWindowRect(owner, &mut r);
             let (x, y) = (r.left + ((r.right - r.left) - w) / 2, r.top + ((r.bottom - r.top) - h) / 2);
             let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, windows::core::w!(""), WS_OVERLAPPEDWINDOW, x, y, w, h, Some(owner), None, Some(module.into()), None).ok()?;
-            let _ = ShowWindow(hwnd, if agent { SW_SHOWNOACTIVATE } else { SW_SHOW });
+            let mut user = windows::core::BOOL::default();
+            let activate = !agent && args.IsUserInitiated(&mut user).is_ok()
+                && user.as_bool() && GetForegroundWindow() == owner;
+            let _ = ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
             Some(hwnd)
         })();
         match made {

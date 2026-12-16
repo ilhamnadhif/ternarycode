@@ -41,7 +41,7 @@ use windows_sys::Win32::System::Threading::{
     EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, GetProcessTimes, INFINITE,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
     PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+    PROCESS_SYNCHRONIZE, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
     UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
@@ -353,7 +353,8 @@ impl LocalPty {
         si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
         // Standard handles set, to nothing: the program uses the pseudoconsole's, never ours
         // (redirected ones, such as a test run's pipes, would otherwise be inherited).
-        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        si.StartupInfo.wShowWindow = 0; // SW_HIDE, including background automation shells
         si.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
         si.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
         si.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
@@ -430,7 +431,8 @@ impl LocalPty {
     }
 
     /// The program in the foreground: the shell's newest running child (followed through
-    /// `cmd.exe`), or the shell's own pid when it runs none. A pid, not a process group: the
+    /// `cmd.exe` and the PowerShell integration's launch helper), or the shell's own pid
+    /// when it runs none. A pid, not a process group: the
     /// app only compares it with [`pid`](Self::pid) and reads the process it names.
     pub fn foreground_pgid(&self) -> Option<i32> {
         if self.poll_exit().is_some() {
@@ -451,7 +453,7 @@ impl LocalPty {
                 break;
             };
             found = child;
-            if !name.eq_ignore_ascii_case("cmd.exe") {
+            if !name.eq_ignore_ascii_case("cmd.exe") && !name.eq_ignore_ascii_case("ternarycode-hook.exe") {
                 break;
             }
             current = (child, started);

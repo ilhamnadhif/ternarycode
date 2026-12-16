@@ -280,6 +280,9 @@ pub struct Pane {
     /// Watch explicit launches until the requested CLI appears or the command exits.
     pub launch_watch: Option<(AgentKind, Instant)>,
     pub switch_launch: Option<SwitchLaunch>,
+    /// Keep the original ConPTY alive until Codex starts in the new one.
+    #[cfg(windows)]
+    previous_shell: Option<Box<Pane>>,
     /// Monotonic counter incremented on every shell `CommandFinished` mark (OSC 133;D).
     pub cmd_done_seq: u64,
     /// Snapshot of `cmd_done_seq` at the instant `type_pending` wrote the command to the PTY.
@@ -447,6 +450,8 @@ impl Pane {
             pending_command: None,
             launch_watch: None,
             switch_launch: None,
+            #[cfg(windows)]
+            previous_shell: None,
             cmd_done_seq: 0,
             typed_cmd_seq: 0,
             last_cmd_exit: None,
@@ -552,7 +557,17 @@ impl Pane {
         if let Some(old) = self.session.take() {
             old.pty.hang_up(Duration::from_millis(1500));
         }
-        self.generation += 1;
+        // Failed replacements can restore an older generation. Never reuse
+        // the discarded shell's id for the next attempt.
+        #[cfg(windows)]
+        {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let order = std::sync::atomic::Ordering::Relaxed;
+            NEXT.fetch_max(self.generation + 1, order);
+            self.generation = NEXT.fetch_add(1, order);
+        }
+        #[cfg(not(windows))]
+        { self.generation += 1; }
         self.switch_launch = None;
         self.launch_watch = None;
         self.start_error = None;
@@ -1021,6 +1036,8 @@ impl Pane {
     /// Types `command` and Enter into the shell, as the user would, once it waits at its prompt
     /// (`type_pending`).
     pub fn type_command(&mut self, command: String) {
+        #[cfg(windows)]
+        if self.previous_shell.is_some() { return; }
         // A command typed in for the user (an agent, a resume, a merge) is the pane in use.
         self.typed = true;
         self.input_draft = false;
@@ -1028,6 +1045,85 @@ impl Pane {
         self.launch_watch = None;
         self.pending_command = Some(command);
         self.type_pending(Instant::now());
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn codex_in_foreground(&self) -> bool {
+        let Some(pty) = self.session.as_ref().map(|s| &s.pty) else { return false };
+        let Some(pid) = pty.foreground_pgid() else { return false };
+        pid != pty.pid() as i32 && Some(pid) == self.last_pgid
+            && (matches!(self.tracker.fg, Foreground::Program { agent: Some(AgentKind::Codex), .. })
+                || self.tracker.hooks_active && self.tracker.agent == Some(AgentKind::Codex)
+                    && matches!(self.tracker.fg, Foreground::Program { agent: None, .. }))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn restore_hook(&self, hooks: Option<&tc_agent::server::HookServer>) {
+        if let Some(hooks) = hooks {
+            if let Some((_, token)) = &self.hook_env {
+                hooks.keep_token(self.id, token.clone());
+            } else {
+                hooks.unregister(self.id);
+            }
+        }
+    }
+
+    /// A pair of Ctrl+C bytes can be coalesced by ConPTY or consumed by an
+    /// npm launcher. Never type a resume command into the old Codex TUI.
+    #[cfg(windows)]
+    pub(crate) fn codex_replacement(&self, spawn: SpawnCtx<'_>, command: String, target: SwitchLaunch) -> Option<Self> {
+        let size = self.pty_grid?;
+        if tc_agent::shell::windows_shell_args(pty::default_shell(), false).is_empty() {
+            return None;
+        }
+        let mut env = spawn.env.to_vec();
+        env.push(("TERNARYCODE_RESUME_COMMAND".into(), command));
+        let spawn = SpawnCtx { env: &env, ..spawn };
+        let mut next = Self::new(self.id, self.project, self.cwd.clone(), size, &spawn, false);
+        next.generation = self.generation;
+        next.start_shell(&spawn);
+        if !next.alive() { return None; }
+        next.title.clone_from(&self.title);
+        next.worker_exe.clone_from(&self.worker_exe);
+        next.remote_opened = self.remote_opened;
+        next.input_seq = self.input_seq;
+        next.task.clone_from(&self.task);
+        next.last_words.clone_from(&self.last_words);
+        next.session_title.clone_from(&self.session_title);
+        next.first_task.clone_from(&self.first_task);
+        next.turn_seq = self.turn_seq;
+        next.rate_limit.clone_from(&self.rate_limit);
+        let now = Instant::now();
+        next.typed = true;
+        next.switch_launch = Some(target);
+        next.launch_watch = Some((AgentKind::Codex, now));
+        next.begin_switch(now);
+        next.schedule_fg_check(now);
+        Some(next)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn stage_replacement(&mut self, next: Self) {
+        let original = std::mem::replace(self, next);
+        self.previous_shell = Some(Box::new(original));
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn finish_replacement(&mut self, success: bool) -> bool {
+        let Some(mut old) = self.previous_shell.take() else { return false };
+        if success {
+            self.checkpoints = std::mem::take(&mut old.checkpoints);
+            old.hang_up();
+            return false;
+        }
+        self.hang_up();
+        *self = *old;
+        if let Some(limit) = self.rate_limit.as_mut() {
+            limit.transfer_blocked = true;
+            limit.auto_switched_to = None;
+        }
+        self.schedule_fg_check(Instant::now());
+        true
     }
 
     pub fn queue_switch(&mut self, command: String, target: SwitchLaunch, now: Instant) {
@@ -1044,6 +1140,8 @@ impl Pane {
     }
 
     pub fn clear_pending_command(&mut self) {
+        #[cfg(windows)]
+        if self.previous_shell.is_some() { return; }
         self.switch_launch = None;
         self.launch_watch = None;
         self.pending_command = None;
@@ -1076,6 +1174,14 @@ impl Pane {
             return Some(due);
         }
         let command = self.pending_command.take()?;
+        self.begin_switch(now);
+        self.typed_cmd_seq = self.cmd_done_seq;
+        self.write(format!("{command}\r").into_bytes());
+        self.schedule_fg_check(now + Duration::from_millis(500));
+        None
+    }
+
+    fn begin_switch(&mut self, now: Instant) {
         if let Some(target) = &self.switch_launch {
             self.last_agent = Some(target.agent);
             self.active_profile = Some(target.profile.clone());
@@ -1095,16 +1201,20 @@ impl Pane {
             // Waiting for the previous CLI must not use up the new CLI's launch timeout.
             if let Some((_, start)) = &mut self.launch_watch { *start = now; }
         }
-        self.typed_cmd_seq = self.cmd_done_seq;
-        self.write(format!("{command}\r").into_bytes());
-        self.schedule_fg_check(now + Duration::from_millis(500));
-        None
     }
 
     /// No terminal contents or command arguments belong in launch notifications.
     pub fn check_launch(&mut self, now: Instant) -> Option<String> {
         let (agent, started) = self.launch_watch?;
         let waiting = self.has_pending_command();
+        let confirmed = !waiting && self.tracker.agent == Some(agent);
+        #[cfg(windows)]
+        let confirmed = confirmed && (self.previous_shell.is_none() || {
+            // Startup hooks can arrive before a launcher exits with an error.
+            // Require a live CLI after startup before releasing the source.
+            now.saturating_duration_since(self.agent_started_at.unwrap_or(started)) >= Duration::from_secs(1)
+                && self.codex_in_foreground()
+        });
         let message = if self.start_error.is_some() || self.exit.is_some() {
             Some(tf("Could not start the shell for {}. Check the terminal.", &[agent.label()]))
         } else if !waiting && self.cmd_done_seq != self.typed_cmd_seq {
@@ -1113,7 +1223,7 @@ impl Pane {
             }).or_else(|| self.switch_launch.as_ref().map(|_| {
                 tf("{} exited before the switch could be confirmed. Check the terminal.", &[agent.label()])
             }))
-        } else if !waiting && self.tracker.agent == Some(agent) {
+        } else if confirmed {
             None
         } else if now.saturating_duration_since(started) < Duration::from_secs(8) {
             self.schedule_fg_check(now + Duration::from_millis(400));
@@ -1794,6 +1904,8 @@ impl Pane {
 
     /// Ends the shell (closing the pane or quitting).
     pub fn hang_up(&mut self) {
+        #[cfg(windows)]
+        if let Some(mut old) = self.previous_shell.take() { old.hang_up(); }
         self.closing = true;
         if let Some(s) = self.session.take() {
             s.pty.hang_up(Duration::from_millis(1500));
@@ -1803,6 +1915,8 @@ impl Pane {
     /// The pane's program, taken to be ended with the others as the app quits
     /// (`pty::hang_up_all`).
     pub fn take_for_quit(&mut self) -> Option<Arc<tc_term::pty::LocalPty>> {
+        #[cfg(windows)]
+        if let Some(mut old) = self.previous_shell.take() { old.hang_up(); }
         self.closing = true;
         self.session.take().map(|s| s.pty)
     }
@@ -2002,7 +2116,8 @@ fn login_shell(_env: &HashMap<String, String>) -> Option<(String, Vec<String>)> 
 #[cfg(windows)]
 fn login_shell(env: &HashMap<String, String>) -> Option<(String, Vec<String>)> {
     let shell = tc_term::pty::default_shell().to_string();
-    let args = tc_agent::shell::windows_shell_args(&shell, env.contains_key(tc_agent::shell::ENV_PWSH));
+    let args = tc_agent::shell::powershell_args(&shell, env.contains_key(tc_agent::shell::ENV_PWSH),
+        env.contains_key("TERNARYCODE_RESUME_COMMAND"));
     Some((shell, args))
 }
 
@@ -2469,6 +2584,96 @@ mod place_tests {
         pane.widget_input(b"\r\x1b[<35;12;2M".to_vec(), 0..1, now);
         assert!(!pane.input_draft);
         assert_eq!(pane.last_prompt, Some(now));
+    }
+
+    // Re-execute just this test as a stand-in codex.exe. The marker is
+    // written by the actual child, independently of the UI's profile label.
+    #[cfg(windows)]
+    #[test]
+    fn codex_switch_probe() {
+        if std::env::current_exe().unwrap().file_name().unwrap() != "codex.exe" { return; }
+        assert_eq!(std::env::var("TC_PROBE_ARGS").unwrap(), "resume session42");
+        assert_eq!(std::env::var("TC_AGENT_PROFILE").unwrap(), "second");
+        for key in ["TERNARYCODE_RESUME_COMMAND", "OPENAI_API_KEY", "CODEX_API_KEY"] {
+            assert!(std::env::var_os(key).is_none());
+        }
+        let root = PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());
+        assert_eq!(root.file_name().unwrap(), "second");
+        std::fs::write(root.join("started"), b"ok").unwrap();
+        std::thread::sleep(Duration::from_secs(15));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_switch_rolls_back_then_resumes_on_target_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("Owner's data");
+        std::fs::copy(std::env::current_exe().unwrap(), dir.path().join("codex.exe")).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let env = [
+            (tc_agent::shell::ENV_PWSH.to_owned(), "1".to_owned()),
+            ("CODEX_HOME".into(), "previous".into()),
+            ("OPENAI_API_KEY".into(), "fixture".into()),
+            ("CODEX_API_KEY".into(), "fixture".into()),
+        ];
+        let spawn = || SpawnCtx {
+            rt: rt.handle(), tx: &tx, ctx: &ctx, env: &env, hook: None, scrollback: 200,
+            palette: QueryPalette::from(&tc_term::scheme::SCHEMES[0]),
+            cursor: tc_term::prefs::CursorStyle::Block, blink: false, long_command: Duration::from_secs(10),
+        };
+        let mut pane = Pane::new(1, 1, dir.path().into(), GridSize { cols: 100, rows: 24 }, &spawn(), true);
+        pane.active_profile = Some("first".into());
+        pane.agent_session = Some("session42".into());
+        let original = pane.session.as_ref().unwrap().pty.clone();
+        let launch = |automatic| SwitchLaunch {
+            agent: AgentKind::Codex, profile: "second".into(), preset: "codex".into(),
+            resume: Some("session42".into()), automatic,
+        };
+        let failed = pane.codex_replacement(spawn(), "exit 1".into(), launch(false)).unwrap();
+        let discarded = failed.generation;
+        pane.stage_replacement(failed);
+        let wait = |pane: &mut Pane| {
+            let now = Instant::now();
+            if let Ok(UiMsg::Pane(_, generation, event)) = rx.recv_timeout(Duration::from_millis(50))
+                && generation == pane.generation
+            {
+                pane.on_session_event(event, now);
+            }
+            pane.check_foreground(now);
+            pane.check_launch(now)
+        };
+        while wait(&mut pane).is_none() { assert!(pane.switch_launch.is_some()); }
+        assert!(pane.finish_replacement(false));
+        assert!(original.is_alive());
+        assert_eq!(pane.active_profile.as_deref(), Some("first"));
+        let profile = tc_core::model::AgentProfile {
+            id: "second".into(), agent: AgentKind::Codex, ..Default::default()
+        };
+        let vars = crate::profiles::profile_env(&profile, dir.path(), &data);
+        let unset = crate::profiles::profile_unset_env(&profile);
+        let resume = tc_agent::sessions::resume_command(AgentKind::Codex, "codex", "session42").unwrap();
+        let command = tc_agent::integrate::with_env_and_unset(&resume, &vars, &unset);
+        let stub = r"function codex { $env:TC_PROBE_ARGS = $args -join ' '; & .\codex.exe --exact pane::place_tests::codex_switch_probe }";
+        let next = pane.codex_replacement(spawn(), format!("{stub}; {command}"), launch(true)).unwrap();
+        assert_ne!(next.generation, discarded);
+        pane.stage_replacement(next);
+        while pane.switch_launch.is_some() {
+            assert_eq!(wait(&mut pane), None);
+        }
+        assert!(pane.codex_in_foreground());
+        let marker = data.join("profiles/second/started");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(marker.exists());
+        assert!(original.is_alive());
+        assert!(!pane.finish_replacement(true));
+        assert_eq!(pane.active_profile.as_deref(), Some("second"));
+        assert_eq!(pane.agent_session.as_deref(), Some("session42"));
+        pane.hang_up();
     }
 
     #[test]

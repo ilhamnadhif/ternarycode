@@ -5,7 +5,8 @@ if ($Global:__TernaryCode) { return }
 if ($env:TERNARYCODE_HOOK -and $env:TERNARYCODE_SOCK) {
     foreach ($cli in 'claude','codex','devin') {
         $resolved = Get-Command $cli -ErrorAction Ignore
-        if ($resolved -and $resolved.CommandType -eq 'Application') {
+        # The launch helper uses CreateProcess directly. Leave npm batch shims to PowerShell.
+        if ($resolved -and $resolved.CommandType -eq 'Application' -and $resolved.Extension -eq '.exe') {
             Set-Item "Function:global:$cli" -Value { & $env:TERNARYCODE_HOOK launch $MyInvocation.MyCommand.Name @args }
         }
     }

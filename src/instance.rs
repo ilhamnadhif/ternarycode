@@ -294,7 +294,7 @@ where
                 if !accept(&mut data) {
                     continue;
                 }
-                let args: Vec<String> = serde_json::from_slice(&data).unwrap_or_default();
+                let Ok(args) = serde_json::from_slice::<Vec<String>>(&data) else { continue };
                 if tx.send(args).is_err() {
                     return;
                 }

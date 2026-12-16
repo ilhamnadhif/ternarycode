@@ -748,7 +748,11 @@ impl App {
             let agy_unauth = active_agy_id
                 .as_deref()
                 .is_some_and(|id| self.agy_unauthenticated.contains(id));
-            let trigger_agy_live = active_agy_id.is_some()
+            // Third-party CLI shims may open a console of their own even if
+            // their parent uses CREATE_NO_WINDOW. Keep reading local quotas
+            // and running failover while another Windows app has focus.
+            let poll_cli = !cfg!(windows) || self.window_focused;
+            let trigger_agy_live = poll_cli && active_agy_id.is_some()
                 && !agy_unauth
                 && !self.agy_vault_busy
                 && self.agy_login_pending.is_none()
@@ -763,7 +767,7 @@ impl App {
             let scan_list: Vec<UsageScanTarget> = profiles
                 .iter()
                 // Devin exposes login state, not per-turn usage. Avoid a CLI process every 4s.
-                .filter(|p| p.agent != AgentKind::Devin || self.profiles_rt.get(&p.id)
+                .filter(|p| p.agent != AgentKind::Devin || poll_cli && self.profiles_rt.get(&p.id)
                     .and_then(|rt| rt.usage_updated).is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(60)))
                 // Only scan the currently active Antigravity profile against the live OS keyring;
                 // inactive Antigravity profiles keep their own last-known quota snapshot.
@@ -1336,7 +1340,34 @@ impl App {
         let typed = if worker { crate::orchestration::quiet_worker(self, target.agent, typed) } else { typed };
 
         let now = Instant::now();
-        if let Some(pane) = self.panes.get_mut(&pane_id) {
+        let launch = crate::pane::SwitchLaunch {
+            agent: target.agent,
+            profile: target.id.clone(),
+            preset: preset.id.clone(),
+            resume: if same_provider { session_id } else { None },
+            automatic: auto,
+        };
+        #[cfg(windows)]
+        let replace = running && same_provider && from_agent == AgentKind::Codex;
+        #[cfg(not(windows))]
+        let replace = false;
+        if replace {
+            #[cfg(windows)]
+            {
+                let pane = &self.panes[&pane_id];
+                if pane.input_draft || !pane.codex_in_foreground() {
+                    self.toast_err(t("Switch paused. Return to an empty Codex prompt and try again.").into());
+                    return;
+                }
+                let spawn = self.spawn_ctx(ctx, Some(pane_id));
+                let Some(next) = pane.codex_replacement(spawn, typed, launch) else {
+                    pane.restore_hook(self.hooks.as_ref());
+                    self.toast_err(t("Could not start PowerShell. The original Codex tab is still active.").into());
+                    return;
+                };
+                self.panes.get_mut(&pane_id).unwrap().stage_replacement(next);
+            }
+        } else if let Some(pane) = self.panes.get_mut(&pane_id) {
             if running {
                 if from_agent == AgentKind::Devin {
                     // Ctrl+C cancels a turn, not the Devin CLI. Ctrl+D exits
@@ -1357,13 +1388,7 @@ impl App {
             if pane.tracker.status == Status::NeedsInput {
                 pane.tracker.dismiss_notice(now);
             }
-            pane.queue_switch(typed, crate::pane::SwitchLaunch {
-                agent: target.agent,
-                profile: target.id.clone(),
-                preset: preset.id.clone(),
-                resume: if same_provider { session_id } else { None },
-                automatic: auto,
-            }, now);
+            pane.queue_switch(typed, launch, now);
         }
 
         let msg = if auto {

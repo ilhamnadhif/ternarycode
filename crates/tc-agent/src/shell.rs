@@ -115,12 +115,29 @@ fn kind(shell: &str) -> Option<Kind> {
 /// The arguments for a pane's shell on Windows: PowerShell starts without its banner, and with
 /// the integration when `integrated`; other shells get none.
 pub fn windows_shell_args(shell: &str, integrated: bool) -> Vec<String> {
+    powershell_args(shell, integrated, false)
+}
+
+/// A replacement shell runs the resume command once, without entering it into
+/// PSReadLine history or passing profile values on the process command line.
+pub fn powershell_args(shell: &str, integrated: bool, resume: bool) -> Vec<String> {
     if kind(shell) != Some(Kind::PowerShell) {
         return Vec::new();
     }
     let mut args = vec!["-NoLogo".to_string()];
-    if integrated {
-        let utf16: Vec<u8> = POWERSHELL
+    if integrated || resume {
+        let mut script = if integrated { POWERSHELL.to_owned() } else { String::new() };
+        if resume {
+            script.push_str(r#"
+& {
+    $line = $env:TERNARYCODE_RESUME_COMMAND
+    Remove-Item Env:TERNARYCODE_RESUME_COMMAND -ErrorAction SilentlyContinue
+    if ($Global:__TernaryCode) { $Global:__TernaryCode.Running = $true }
+    & ([scriptblock]::Create($line))
+}
+"#);
+        }
+        let utf16: Vec<u8> = script
             .encode_utf16()
             .flat_map(|u| u.to_le_bytes())
             .collect();
