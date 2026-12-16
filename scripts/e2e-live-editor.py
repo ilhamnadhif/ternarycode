@@ -74,13 +74,23 @@ def main():
         (p / "routes.go").write_text("package routes\n\nfunc Route(ctx string) string { return ctx }\n")
         (p / "server.go").write_text('package routes\n\nfunc service() string { return Route("one") }\n'
                                      'func server() string { return Route("two") }\n')
+        (p / "main.go").write_text("package routes\n\nfunc Show() {\nPrint()\n}\n")
+        (p / "print.go").write_text("package routes\n\nfunc Print() {}\n")
         # Start with no outline. Then follow a usage back to the declaration.
         go_steps = [
             f"goto {p}/routes.go 2 7", "wait-active routes.go", "wait-caret 3", "sleep 400",
             *command_click("editor-caret"), "wait-lsp ready", "wait-shown peek-usage:3", "wait-shown peek-usage:4",
-            "sleep 350", "shot go-references", "click peek-usage:4", "wait-active server.go", "wait-caret 4",
+            "sleep 350", "shot go-references", "keys two", "wait-hidden peek-usage:3", "wait-shown peek-usage:4",
+            "key enter", "wait-active server.go", "wait-caret 4",
             "wait-column 31", "sleep 400", *command_click("editor-caret"),
             "wait-active routes.go", "wait-caret 3", "wait-column 6",
+            # Following a link keeps the original preview, even after previewing another file.
+            "action files", "wait-tree main.go", "click tree:main.go", "wait-open main.go preview",
+            "sleep 300", "click editor-text", "key cmd+up", "key down", "key down", "key down",
+            "key right", "key right", "wait-caret 4", "wait-column 3", "wait-open main.go preview",
+            *command_click("editor-caret"), "wait-open print.go pinned", "wait-caret 3", "sleep 350", "shot go-pinned",
+            "click tree:go.mod", "wait-open go.mod preview", "click tree:main.go", "wait-open main.go pinned",
+            "action files",
         ]
     (p / "price.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
                                  '<circle cx="50" cy="50" r="45" fill="#328779"/></svg>')
@@ -105,7 +115,9 @@ def main():
         "click peek-usage:2", "wait-active totals.rs", "wait-caret 2", "wait-hidden peek-usage:2",
         "sleep 350", *command_click("editor-caret"), "wait-active lib.rs", "wait-shown function:0",
         "sleep 350", *command_click("function:0"), "wait-shown peek-usage:2", "wait-shown peek-usage:6",
-        "key esc", "wait-hidden peek-usage:2",
+        "key esc", "wait-hidden peek-usage:2", "sleep 300",
+        *command_click("function:0"), "wait-shown peek-usage:2", "sleep 300", "key down", "key shift+enter",
+        "wait-active totals.rs", "wait-caret 6", "wait-shown side-line:1", "action ide split",
         f"goto {p}/src/lib.rs 0 8", "wait-shown lens:0", "sleep 300",
         "click lens:0", "wait-locations 2", "wait-shown usage:2", "sleep 400", "shot rust-refs",
         "click usage:2", "wait-active totals.rs", "wait-caret 2", "action ide split", "wait-shown side-line:1",

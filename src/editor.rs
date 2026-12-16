@@ -144,7 +144,7 @@ pub struct OpenFile {
     pub marks: Vec<tc_git::LineMark>,
     pub marks_key: Option<String>,
     /// VS Code-style preview tab: single-clicking another file replaces this tab unless pinned
-    /// by double-clicking or editing the buffer.
+    /// by double-clicking the tab, editing the buffer, or following a symbol with Ctrl/⌘-click.
     pub preview: bool,
 }
 

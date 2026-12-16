@@ -10,7 +10,7 @@
 //!   `expect-not-file PATH TEXT`;
 //! - waits (until true, or fail after a while): `wait-screen TEXT`, `wait-status STATUS`,
 //!   `wait-queue N`, `wait-toast TEXT`, `wait-editor TEXT`, `wait-conflict`, `wait-review KINDS`,
-//!   `wait-snapshot`, `wait-tree|wait-git|wait-open PATH [LETTER]`, `wait-tabs SPEC`,
+//!   `wait-snapshot`, `wait-tree|wait-git PATH [LETTER]`, `wait-open PATH [preview|pinned]`, `wait-tabs SPEC`,
 //!   `wait-find N`, `wait-caret LINE`, `wait-active NAME`, `wait-diag ERRORS WARNINGS`,
 //!   `wait-completion`, `wait-hover`, `wait-signature`, `wait-rename`, `wait-locations N`,
 //!   `wait-lsp STATE`, `wait-doc FACTS`;
@@ -566,7 +566,11 @@ impl App {
                     _ => self
                         .editors
                         .get(&id)
-                        .is_some_and(|e| e.file().is_some_and(|f| f.path == path))
+                        .is_some_and(|e| e.file().is_some_and(|f| f.path == path && match extra {
+                            "preview" => f.preview,
+                            "pinned" => !f.preview,
+                            _ => true,
+                        }))
                         && self.project(id).is_some_and(|p| {
                             p.stage_view == crate::project::StageView::File(path.clone())
                                 || (self.panel_expanded(id)

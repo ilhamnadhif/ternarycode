@@ -239,7 +239,10 @@ pub fn overlay(
 
     // ----- the pointer: ⌘-click, hover, diagnostics under it ---------------------------------
     let mut geom = Geom { caret: caret_rect, word: None, diag_rect: None, diags: Vec::new(), ask_agent: false };
-    let pointer = resp.hover_pos().filter(|p| clip.contains(*p));
+    if ide.hover_paused_at != ui.ctx().pointer_hover_pos() || ui.input(|i| i.pointer.any_pressed()) {
+        ide.hover_paused_at = None;
+    }
+    let pointer = resp.hover_pos().filter(|p| ide.hover_paused_at.is_none() && clip.contains(*p));
     let mut on_word = None;
     let command = ui.input(|i| i.modifiers.command);
     let double_click = resp.double_clicked() && ui.input(|i| i.modifiers.is_none());
@@ -270,6 +273,7 @@ pub fn overlay(
                     // A known declaration is already the destination. For other links
                     // let the server distinguish a call from a declaration (cold outline).
                     if declared || (double_click || !lsp_on) && callable(ix.line_text(text, line), a, b) {
+                        if command { file.preview = false; }
                         cmds.push(IdeCmd::PeekReferencesAt(start));
                         ide.hover = None;
                         ide.hover_asked = None;
@@ -307,6 +311,8 @@ pub fn overlay(
             ui.painter().hline(rect.x_range(), rect.bottom() - 1.0, Stroke::new(1.0, p.accent_text));
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             if resp.clicked() {
+                // Keep the source tab before the asynchronous definition lookup changes focus.
+                file.preview = false;
                 cmds.push(IdeCmd::DefinitionAt(start));
             }
             ide.hover_wait = None;

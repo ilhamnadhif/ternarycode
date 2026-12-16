@@ -242,6 +242,8 @@ pub struct Ide {
     pub accept_pending: bool,
     /// Where the hover popup was drawn (it stays while the pointer is on it).
     pub hover_rect: Option<eframe::egui::Rect>,
+    /// After navigation the text under a stationary pointer has changed.
+    pub hover_paused_at: Option<eframe::egui::Pos2>,
 }
 
 #[derive(Default)]

@@ -18,8 +18,10 @@ use super::{icons, kit, style};
 use crate::actions::Action;
 use crate::app::App;
 use crate::i18n::{t, tf};
-use crate::lsp::{LocItem, ServerKey};
+use crate::lsp::ServerKey;
 use serde_json::Value;
+
+mod references;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind { References, Text, Incoming, Outgoing, Peek }
@@ -59,7 +61,8 @@ impl Request {
 
 struct Results {
     req: Request,
-    items: Arc<[LocItem]>,
+    items: Arc<[Location]>,
+    list: references::List,
     query: String,
     filter: usize,
     limited: bool,
@@ -257,21 +260,34 @@ impl Navigation {
     }
 }
 
-fn line_item(path: &Path, text: &str, ix: &LineIndex, line: usize, col: usize) -> LocItem {
+struct Location {
+    path: PathBuf,
+    line: usize,
+    col: usize,
+    label: String,
+    // Byte offset of the match inside the bounded snippet. The editor uses character columns.
+    offset: usize,
+    detail: String,
+}
+
+fn line_item(path: &Path, text: &str, ix: &LineIndex, line: usize, col: usize) -> Location {
     let snippet = line.saturating_sub(2)..(line + 3).min(ix.lines());
-    LocItem {
-        path: path.into(), line, col, error: false,
-        label: ix.line_text(text, line).trim().chars().take(240).collect(),
+    let source = ix.line_text(text, line);
+    let start = col.saturating_sub(120);
+    let label: String = source.chars().skip(start).take(240).collect();
+    let offset = label.char_indices().nth(col - start).map_or(label.len(), |(i, _)| i);
+    Location {
+        path: path.into(), line, col, label, offset,
         detail: snippet.map(|n| format!("{:4}  {}", n + 1, ix.line_text(text, n).chars().take(120).collect::<String>()))
             .collect::<Vec<_>>().join("\n"),
     }
 }
 
 impl Results {
-    fn new(req: Request, mut items: Vec<LocItem>, limited: bool) -> Self {
+    fn new(req: Request, mut items: Vec<Location>, limited: bool) -> Self {
         items.sort_by(|a, b| (&a.path, a.line, a.col).cmp(&(&b.path, b.line, b.col)));
         items.dedup_by(|a, b| a.path == b.path && a.line == b.line && a.col == b.col);
-        Self { req, items: items.into(), limited, query: String::new(), filter: 0, calls: None }
+        Self { req, items: items.into(), list: references::List::default(), limited, query: String::new(), filter: 0, calls: None }
     }
 }
 
@@ -279,52 +295,6 @@ fn is_test(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
     name.starts_with("test_") || [".test.", ".spec.", "_test."].iter().any(|s| name.contains(s))
         || path.iter().any(|p| matches!(p.to_str(), Some("test" | "tests" | "__tests__")))
-}
-
-fn reference_rows(ui: &mut Ui, root: &Path, res: &mut Results) -> Option<(Action, bool)> {
-    let p = style::pal(ui);
-    let mut jump = None;
-    let mut beside = false;
-    if res.limited { ui.weak(t("Partial results: search limit reached.")); }
-    result_filters(ui, &mut res.query, &mut res.filter);
-    ui.separator();
-    if res.items.is_empty() { ui.weak(t("No references found.")); }
-    let query = res.query.to_lowercase();
-    egui::ScrollArea::vertical().id_salt(("references", res.req.seq)).show(ui, |ui| {
-        for group in res.items.chunk_by(|a,b| a.path == b.path) {
-            let path = &group[0].path;
-            let name = path.strip_prefix(root).unwrap_or(path);
-            if res.filter != 0 && is_test(name) != (res.filter == 2) { continue; }
-            let show_all = query.is_empty() || name.to_string_lossy().to_lowercase().contains(&query);
-            let matches = |item: &&LocItem| show_all || item.label.to_lowercase().contains(&query);
-            let count = group.iter().filter(matches).count();
-            if count == 0 { continue; }
-            egui::CollapsingHeader::new(format!("{}  ({count})", name.display())).default_open(true).id_salt(path).show(ui, |ui| {
-                for item in group.iter().filter(matches) {
-                    ui.horizontal(|ui| {
-                        let split = kit::icon_button_ex(ui, icons::ARROW_SQUARE_OUT, t("Open to Side"), false, 20.0).clicked();
-                        let mut job = egui::text::LayoutJob::default();
-                        let normal = egui::TextFormat::simple(style::mono(style::DATA), p.text);
-                        job.append(&format!("{}   ", item.line + 1), 0.0, egui::TextFormat::simple(style::mono(style::DATA), p.text_faint));
-                        if !res.req.name.is_empty() && let Some((left, right)) = item.label.split_once(&res.req.name) {
-                            job.append(left, 0.0, normal.clone());
-                            job.append(&res.req.name, 0.0, egui::TextFormat::simple(style::mono_semibold(style::DATA), p.accent_text));
-                            job.append(right, 0.0, normal);
-                        } else { job.append(&item.label, 0.0, normal); }
-                        let r = ui.add(egui::Label::new(job).truncate().sense(egui::Sense::click()));
-                        #[cfg(debug_assertions)]
-                        crate::devtest::record(format!("{}:{}", if res.req.popup { "peek-usage" } else { "usage" }, item.line + 1), r.rect);
-                        if split || r.clicked() {
-                            jump = Some(Action::GotoLocation(item.path.clone(), item.line, item.col));
-                            beside = split;
-                        }
-                        r.on_hover_ui(|ui| { ui.strong(t("Open in editor tab")); ui.monospace(&item.detail); });
-                    });
-                }
-            });
-        }
-    });
-    jump.map(|action| (action, beside))
 }
 
 impl App {
@@ -439,6 +409,7 @@ impl App {
                 {
                     panel.req.kind = Kind::References;
                     panel.items = result.items.clone();
+                    panel.list = references::List::default();
                     panel.limited = false;
                 }
             }
@@ -536,7 +507,7 @@ impl App {
             if origin.is_some_and(|f| f.rev != res.req.revision) {
                 ui.colored_label(p.warn, t("Source changed. Repeat the search to refresh results."));
             }
-            if let Some((action, split)) = reference_rows(ui, &root, res) {
+            if let Some((action, split)) = references::rows(ui, &root, res) {
                 jump = Some(action);
                 beside = split;
             }
@@ -558,21 +529,7 @@ impl App {
         let mut open = !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if result.req.kind != Kind::Peek {
             let Some(root) = self.project(result.req.project).map(|p| p.path.clone()) else { return };
-            let mut chosen = None;
-            let title = format!("{}   ·   {} ({})", result.req.name, result.req.kind.label(), result.items.len());
-            let size = ctx.content_rect().size();
-            let extent = egui::vec2(590.0, 320.0).min(size * 0.8);
-            let mut pos = ctx.pointer_hover_pos().unwrap_or(ctx.content_rect().center());
-            pos.x -= 30.0;
-            pos.y += if pos.y + extent.y + 72.0 < ctx.content_rect().bottom() { 22.0 } else { -extent.y - 72.0 };
-            let window = egui::Window::new(title).id(egui::Id::new("peek-references"))
-                .open(&mut open).collapsible(false).default_pos(pos).default_size(extent)
-                .show(ctx, |ui| {
-                    if result.req.kind == Kind::Text {
-                        ui.colored_label(style::pal(ui).warn, t("Server unavailable. Names may refer to different symbols."));
-                    }
-                    chosen = reference_rows(ui, &root, &mut result);
-                });
+            let chosen = references::popup(ctx, &root, &mut result, &mut open);
             if let Some((action, split)) = chosen {
                 self.remember_place();
                 if let Some(e) = self.editors.get_mut(&result.req.project) && let Some(f) = e.file_mut() {
@@ -583,7 +540,7 @@ impl App {
                     }
                 }
                 self.actions.push(action);
-            } else if open && !window.is_some_and(|w| w.response.clicked_elsewhere()) {
+            } else if open {
                 self.lsp.navigation.peek = Some(result);
             }
             return;

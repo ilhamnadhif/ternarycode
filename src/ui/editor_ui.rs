@@ -96,7 +96,9 @@ impl App {
     /// strip, since open files already live in the unified Center Stage tab bar).
     pub fn editor_stage_body(&mut self, ui: &mut Ui, project: ProjectId, root: PathBuf) {
         let full = ui.max_rect();
-        let Some(e) = self.editors.get_mut(&project).filter(|e| full.width() >= 500.0 && e.side.is_some()) else {
+        // Allow Open to Side at the minimum window size with the default sidebar visible.
+        const MIN_SPLIT_PANE: f32 = 220.0;
+        let Some(e) = self.editors.get_mut(&project).filter(|e| full.width() >= MIN_SPLIT_PANE * 2.0 + 2.0 && e.side.is_some()) else {
             return self.editor_body_in(ui, project, &root, full);
         };
         let Some(mut other) = e.files.iter().position(|f| Some(&f.path) == e.side.as_ref() && f.doc.is_none()) else {
@@ -840,6 +842,13 @@ impl App {
         }
         // A jump to a place (a definition, a reference): the caret goes there.
         if primary && let Some((a, b)) = file.select.take() {
+            // A hover for the symbol now under the mouse could cover the jump target.
+            let ide = &mut self.lsp.ide;
+            ide.hover_paused_at = ctx.pointer_hover_pos();
+            ide.hover = None;
+            ide.hover_rect = None;
+            ide.hover_wait = None;
+            ide.hover_asked = None;
             *cursors = None;
             kit::select_text(&ctx, text_id, a, b);
             let ix = tc_lsp::pos::LineIndex::new(&file.text);
@@ -1498,7 +1507,7 @@ impl App {
                         let y = origin.y + row.rect().center().y;
                         if x + 76.0 > clip.right() || (hints && nav.hints.contains_key(&line)) { continue; }
                         let label = nav.lenses.get(&key).copied().flatten().map_or_else(|| t("References").to_string(),
-                            |n| tf("{} references", &[&n.to_string()]));
+                            |n| crate::i18n::count(n, t("1 reference"), t("{} references")));
                         let rect = ui.painter().text(pos2(x, y), Align2::LEFT_CENTER, label, style::medium(style::SMALL), p.accent_text);
                         let r = ui.interact(rect, text_id.with(("lens", at)), Sense::click());
                         #[cfg(debug_assertions)]
