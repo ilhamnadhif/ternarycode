@@ -2646,6 +2646,7 @@ impl App {
                     for id in auto_clear_limits {
                         self.clear_profile_rate_limit(&id, now);
                     }
+                    self.check_interrupted_codex(ctx, &valid, now);
                     self.recompute_usage_totals();
                     ctx.request_repaint();
                     companion_dirty = true;

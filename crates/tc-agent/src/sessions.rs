@@ -1497,6 +1497,46 @@ fn codex_id(meta: &Value) -> Option<&str> {
     p["id"].as_str().or_else(|| p["session_id"].as_str()).filter(|id| valid_session_id(id))
 }
 
+/// Resolve a missing hook ID from the exact Codex terminal, including when
+/// several tabs share an account and project. Reject foreign or ambiguous files.
+#[cfg(target_os = "macos")]
+pub fn live_codex_session(pid: i32, root: &Path, project: &Path) -> Option<String> {
+    let sessions = fs::canonicalize(root.join("sessions")).ok()?;
+    let mut id = None;
+    for path in crate::proc::open_rollouts(pid)? {
+        if !path.starts_with(&sessions) { continue; }
+        let meta = codex_metadata(&path)?;
+        let payload = &meta["payload"];
+        if payload["source"] != "cli" || !same_folder(Path::new(payload["cwd"].as_str()?), project) {
+            continue;
+        }
+        let current = codex_id(&meta)?;
+        if id.as_deref().is_some_and(|old| old != current) { return None; }
+        id = Some(current.to_owned());
+    }
+    id
+}
+
+/// Only a provider-confirmed interrupted turn can justify submitting a
+/// continuation. A full account by itself says nothing about this task.
+pub fn codex_interrupted_at(root: &Path, id: &str) -> Option<i64> {
+    if !valid_session_id(id) { return None; }
+    let path = codex_rollout(root, id)?;
+    let end = path.metadata().ok()?.len().checked_sub(1)?;
+    if imported_ranges(&path).iter().any(|r| r.contains(&end)) { return None; }
+    let (_, tail) = edges(&path, 0, 64 * 1024);
+    let last = serde_json::from_str::<Value>(tail.last()?).ok()?;
+    let p = &last["payload"];
+    if last["type"] != "event_msg" || p["type"] != "task_complete" { return None; }
+    let error = &p["error"];
+    if error["codex_error_info"] != "usage_limit_exceeded"
+        && !error["message"].as_str().is_some_and(|s| s.split('.').next() == Some(crate::protocol::CODEX_WORKSPACE_CREDITS))
+    {
+        return None;
+    }
+    parse_iso_unix(last["timestamp"].as_str()?)
+}
+
 /// The CLI may not have sent a hook yet. Only recover an unambiguous interactive
 /// conversation created in this directory during this launch, never "resume --last".
 pub fn unique_codex_session(root: &Path, project: &Path, since: SystemTime) -> Option<String> {
@@ -3262,6 +3302,27 @@ mod tests {
         );
         assert!(copy_session_between_roots(AgentKind::Gemini, proj, &gfrom, &gto, "g123-abcd"));
         assert!(gto.join(".gemini/tmp/app/chats/session-2026-11-23-g123.jsonl").is_file());
+    }
+
+    #[test]
+    fn codex_only_continues_the_latest_local_interrupted_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let target = tmp.path().join("target");
+        let path = source.join("sessions/2026/12/18/rollout-2026-12-18T08-18-18-review.jsonl");
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":"review","cwd":tmp.path(),"source":"cli"}});
+        let stamp = "2026-12-18T08:19:56Z";
+        let failure = serde_json::json!({"type":"event_msg","timestamp":stamp,"payload":{"type":"task_complete",
+            "error":{"codex_error_info":"usage_limit_exceeded","message":"You’ve hit your usage limit."}}});
+        write(&path, &format!("{meta}\n{failure}\n"));
+        assert_eq!(codex_interrupted_at(&source, "review"), parse_iso_unix(stamp));
+        assert!(copy_codex_project_session(tmp.path(), &source, &target, "review"));
+        assert_eq!(codex_interrupted_at(&target, "review"), None);
+        for kind in ["task_started", "task_complete", "turn_aborted"] {
+            let newer = serde_json::json!({"type":"event_msg","timestamp":stamp,"payload":{"type":kind}});
+            write(&path, &format!("{meta}\n{failure}\n{newer}\n"));
+            assert_eq!(codex_interrupted_at(&source, "review"), None);
+        }
     }
 
     #[test]

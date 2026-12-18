@@ -1014,6 +1014,45 @@ impl App {
         secrets
     }
 
+    /// A Codex limit menu can obscure the terminal banner. Check the exact
+    /// failed turn also for background workers, never just their shared quota.
+    pub(crate) fn check_interrupted_codex(&mut self, ctx: &egui::Context, accounts: &[AgentProfile], now: Instant) {
+        let unix = profiles::now_unix_secs();
+        let mut failures = Vec::new();
+        for pane in self.panes.values() {
+            if pane.tracker.agent != Some(AgentKind::Codex) || !pane.alive() || pane.has_pending_command()
+                || pane.rate_limit.is_some() || pane.rate_limit_dismissed || pane.limit_wait_new_turn
+                || pane.input_draft || pane.limit_ignore_until.is_some_and(|until| until > now)
+            {
+                continue;
+            }
+            let Some(started) = pane.agent_started_at else { continue };
+            let Some(id) = self.resolved_pane_profile_id(pane, AgentKind::Codex, accounts) else { continue };
+            let Some(profile) = accounts.iter().find(|p| p.enabled && p.id == id) else { continue };
+            let Some(hit) = self.profiles_rt.get(&id).and_then(|rt| rt.quota_hit(profile, unix)) else { continue };
+            let Ok(target) = self.model_target(self.preset_for_agent(AgentKind::Codex), Some(pane.project), Some(&id)) else { continue };
+            let root = target.config_roots().codex;
+            let session = pane.agent_session.clone();
+            #[cfg(target_os = "macos")]
+            let session = session.or_else(|| {
+                let pid = pane.agent_foreground_group(AgentKind::Codex)?;
+                tc_agent::sessions::live_codex_session(pid, &root, &pane.cwd)
+            });
+            let Some(sid) = session else { continue };
+            let since = started.max(pane.last_prompt.unwrap_or(started));
+            let age = now.saturating_duration_since(since).as_secs().min(90) as i64;
+            if let Some(at) = tc_agent::sessions::codex_interrupted_at(&root, &sid)
+                && (0..=age).contains(&unix.saturating_sub(at))
+            {
+                failures.push((pane.id, sid, hit));
+            }
+        }
+        for (id, sid, hit) in failures {
+            if let Some(pane) = self.panes.get_mut(&id) { pane.agent_session = Some(sid); }
+            self.handle_rate_limit(ctx, id, hit);
+        }
+    }
+
     /// Quota is account-wide. Only the foreground tab may infer a pause from
     /// usage alone. Other tabs keep running until their own CLI reports a limit.
     fn check_account_limit(&mut self, ctx: &egui::Context, profiles: &[AgentProfile], now: Instant) {
@@ -1232,6 +1271,7 @@ impl App {
             self.toast_err(t("A command is still waiting for the shell. Try again after it starts.").into());
             return;
         }
+        let mut continue_codex = false;
         let same_provider = from_agent == target.agent;
         if same_provider {
             let source = profiles.iter().find(|p| p.id == from_profile_id && p.agent == from_agent);
@@ -1244,9 +1284,22 @@ impl App {
                 _ => source.map(|p| profiles::resolved_config_dir(p, &home, data)).unwrap_or_else(|| to_root.clone()),
             };
             let pane = &self.panes[&pane_id];
-            let has_turn = task.is_some() || pane.first_task.is_some() || pane.session_title.is_some()
-                || pane.last_prompt.zip(pane.agent_started_at).is_some_and(|(prompt, start)| prompt >= start)
-                || pane.tracker.status == Status::Running;
+            let codex = from_agent == AgentKind::Codex;
+            if codex && running && pane.input_draft {
+                self.toast_err(t("Switch paused. Return to an empty Codex prompt and try again.").into());
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            if codex && session_id.is_none() && let Some(pid) = pane.agent_foreground_group(from_agent) {
+                session_id = tc_agent::sessions::live_codex_session(pid, &from_root, &pane_cwd);
+            }
+            // Enter also accepts startup menus. It isn't evidence of a conversation
+            // when the only prompt on screen is the empty Codex welcome composer.
+            let has_history = task.is_some() || pane.first_task.is_some() || pane.session_title.is_some()
+                || pane.last_words.is_some() || pane.resolve_continue_session;
+            let has_turn = has_history || ((pane.last_prompt.zip(pane.agent_started_at).is_some_and(|(prompt, start)| prompt >= start)
+                || pane.tracker.status == Status::Running)
+                && !(codex && session_id.is_none() && empty_codex_welcome(&pane.screen_tail(100))));
             if session_id.is_none() && has_turn && from_agent == AgentKind::Codex
                 && let Some(start) = pane.agent_started_at
                 && let Some(since) = SystemTime::now().checked_sub(start.elapsed() + Duration::from_secs(2))
@@ -1259,6 +1312,10 @@ impl App {
             // Keep the old CLI and account intact until the new account can resume.
             // A genuinely empty tab can just start the same agent on the new account.
             if let Some(sid) = &session_id {
+                // A manual switch must never send a prompt. Following a restart
+                // only recover a recent interruption, not an old failure in history.
+                continue_codex = auto && codex && tc_agent::sessions::codex_interrupted_at(&from_root, sid)
+                    .is_some_and(|at| (0..=900).contains(&profiles::now_unix_secs().saturating_sub(at)));
                 if !tc_agent::sessions::copy_session_between_roots(target.agent, &pane_cwd, &from_root, &to_root, sid) {
                     self.toast_err(t("Switch paused. Session history is missing, locked or has conflicting changes. The original tab is still active.").into());
                     return;
@@ -1288,7 +1345,12 @@ impl App {
                     self.toast_err(t("Switch paused. This session cannot be resumed.").into());
                     return;
                 };
-                cmd
+                if continue_codex {
+                    let prompt = crate::platform::shell_quote("Continue the last task interrupted by the usage limit. Check what already completed and do not repeat completed actions.");
+                    format!("{cmd} {prompt}")
+                } else {
+                    cmd
+                }
             } else {
                 preset.command.clone()
             }
@@ -3115,6 +3177,15 @@ fn latest_sessions(items: &mut Vec<ProjectSessionItem>) {
     items.truncate(20);
 }
 
+fn empty_codex_welcome(screen: &str) -> bool {
+    let Some((_, body)) = screen.rsplit_once("OpenAI Codex (v") else { return false };
+    let mut prompts = body.lines().map(str::trim).filter(|l| l.starts_with('›'));
+    prompts.next().is_some_and(|l| l == "›" || l == "› Ask Codex to do anything")
+        && prompts.next().is_none()
+        && !body.lines().any(|l| l.trim_start().starts_with(['•', '■']))
+        && !crate::agent_prompt::activity(Some(AgentKind::Codex), body).working
+}
+
 fn usage_interval(visible: bool, working: bool, pending: bool) -> Duration {
     Duration::from_secs(if pending { 2 } else if visible { 4 } else if working { 8 } else { 60 })
 }
@@ -3163,6 +3234,16 @@ pub(crate) struct ProfileUsageApplyResult {
 #[cfg(test)]
 mod status_slug_tests {
     use super::*;
+
+    #[test]
+    fn codex_startup_confirmations_are_not_conversation_turns() {
+        let screen = "OpenAI Codex (v0.179.0)\npermissions: YOLO mode\n⚠ Heads up, you have less than 5% of your 5h limit left.\n› Ask Codex to do anything";
+        assert!(empty_codex_welcome(screen));
+        assert!(!empty_codex_welcome("› Ask Codex to do anything"));
+        assert!(!empty_codex_welcome(&screen.replace("› Ask", "› previous task\n› Ask")));
+        assert!(!empty_codex_welcome(&screen.replace("› Ask", "• Working\n› Ask")));
+        assert!(!empty_codex_welcome(&screen.replace("› Ask", "› draft Ask")));
+    }
 
     #[test]
     fn history_uses_newest_handoff_root_without_merging_other_providers() {

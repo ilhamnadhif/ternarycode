@@ -922,6 +922,7 @@ fn is_error_prefix_token(raw: &str) -> bool {
             | "limit"
             | "you"
             | "you've"
+            | "you’ve"
             | "you're"
             | "your"
             | "have"
@@ -941,6 +942,7 @@ fn match_rate_limit_pattern(trimmed: &str) -> Option<&'static str> {
     if cleaned.is_empty() || looks_like_code_or_test(cleaned) {
         return None;
     }
+    if trimmed.starts_with(['›', '❯']) { return None; }
     let lower = cleaned.to_ascii_lowercase();
     let (pattern, pos) = RATE_LIMIT_PATTERNS
         .iter()
@@ -952,7 +954,7 @@ fn match_rate_limit_pattern(trimmed: &str) -> Option<&'static str> {
     // billing message, so a discussion of credits does not interrupt the session.
     if pattern == WORKSPACE_CREDITS_PATTERN {
         let suffix = &lower[pos + pattern.len()..];
-        if trimmed.starts_with(['›', '❯']) || !(suffix.is_empty() || suffix.starts_with(['.', '!', '"'])) {
+        if !(suffix.is_empty() || suffix.starts_with(['.', '!', '"'])) {
             return None;
         }
     }
@@ -1009,9 +1011,9 @@ fn limit_rows(tail: &str) -> impl Iterator<Item = &str> {
 /// before a turn started from a genuinely new rate-limit message appended during the turn.
 pub fn count_rate_limit_lines(tail: &str) -> usize {
     limit_rows(tail)
+        .filter(|l| !l.is_empty())
         .take(10)
-        .filter(|l| !l.is_empty() && !looks_like_code_or_test(l))
-        .filter(|l| match_rate_limit_pattern(l).is_some())
+        .filter(|l| !looks_like_code_or_test(l) && match_rate_limit_pattern(l).is_some())
         .count()
 }
 
@@ -1032,8 +1034,9 @@ pub fn collect_rate_limit_lines(tail: &str) -> Vec<(&'static str, String)> {
 /// source code, diffs, tests, and conversational prose false positives.
 pub fn detect_rate_limit(tail: &str) -> Option<RateLimitHit> {
     let lines: Vec<&str> = limit_rows(tail)
+        .filter(|l| !l.is_empty())
         .take(10)
-        .filter(|l| !l.is_empty() && !looks_like_code_or_test(l))
+        .filter(|l| !looks_like_code_or_test(l))
         .collect();
     for (idx, trimmed) in lines.iter().enumerate() {
         if let Some(pattern) = match_rate_limit_pattern(trimmed) {
@@ -1461,6 +1464,14 @@ mod tests {
         // Wrapped 2-line error where reset duration is on the next line.
         let hit3 = detect_rate_limit("You've hit your usage limit.\nResets in 2h 10m").unwrap();
         assert_eq!(hit3.retry_after, Some(Duration::from_secs(2 * 3600 + 10 * 60)));
+
+        // The macOS Codex 0.179 banner uses a typographic apostrophe.
+        let banner = "You’ve hit your usage limit. Upgrade to Pro or try again at 5:44 PM.";
+        let screen = format!("■ {banner}{}› Ask Codex to do anything", "\n".repeat(12));
+        assert!(detect_rate_limit(&screen).is_some());
+        assert_eq!(count_rate_limit_lines(&screen), 1);
+        assert!(detect_rate_limit(&format!("› {banner}")).is_none());
+        assert!(detect_rate_limit("⚠ Heads up, you have less than 5% of your 5h limit left.").is_none());
 
         // Must NOT parse unrelated numbers like "429" or "2026" as retry durations.
         let hit4 = detect_rate_limit("HTTP 429 Too Many Requests from api.example.com").unwrap();

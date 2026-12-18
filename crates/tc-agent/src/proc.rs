@@ -155,6 +155,48 @@ pub fn cwd(pid: i32) -> Option<PathBuf> {
     (end > 0).then(|| PathBuf::from(String::from_utf8_lossy(&raw[..end]).into_owned()))
 }
 
+/// Codex keeps its JSONL rollout open even while the composer is idle.
+/// Inspect the foreground process only, without spawning a shell or lsof.
+#[cfg(target_os = "macos")]
+pub(crate) fn open_rollouts(pid: i32) -> Option<Vec<PathBuf>> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::mem::size_of;
+    // Darwin sys/proc_info.h: vnode_fdinfowithpath, proc_fileinfo.
+    #[repr(C)]
+    struct VnodePath {
+        flags: u32, status: u32, offset: i64, kind: i32, guard: u32,
+        vnode: libc::vnode_info_path,
+    }
+    const PROC_PIDFDVNODEPATHINFO: i32 = 2;
+    if pid <= 0 { return None; }
+    let mut fds = vec![libc::proc_fdinfo { proc_fd: 0, proc_fdtype: 0 }; 2048];
+    let size = std::mem::size_of_val(fds.as_slice()) as i32;
+    // SAFETY: the buffer holds exactly size writable bytes of plain proc_fdinfo records.
+    let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), size) };
+    if n <= 0 || n >= size { return None; }
+    let mut paths = Vec::new();
+    for fd in &fds[..n as usize / size_of::<libc::proc_fdinfo>()] {
+        if fd.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 { continue; }
+        // SAFETY: all fields are plain integer data. Require the complete record.
+        let mut info: VnodePath = unsafe { std::mem::zeroed() };
+        let len = size_of::<VnodePath>() as i32;
+        let got = unsafe { libc::proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO,
+            std::ptr::from_mut(&mut info).cast(), len) };
+        if got != len { continue; }
+        let path_bytes = info.vnode.vip_path.as_flattened();
+        // SAFETY: c_char and u8 have the same size and alignment.
+        let raw = unsafe { std::slice::from_raw_parts(path_bytes.as_ptr().cast::<u8>(), path_bytes.len()) };
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(&raw[..end]));
+        if path.file_name().is_some_and(|s| s.as_bytes().starts_with(b"rollout-"))
+            && path.extension().is_some_and(|e| e == "jsonl")
+        {
+            paths.push(path.to_owned());
+        }
+    }
+    Some(paths)
+}
+
 /// The parent process id.
 #[cfg(target_os = "macos")]
 pub fn ppid(pid: i32) -> Option<i32> {

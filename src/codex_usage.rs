@@ -32,12 +32,13 @@ impl App {
         }
         let preset = self.preset_for_agent(AgentKind::Codex);
         let Ok((program, _)) = crate::model_catalog::direct_cli(AgentKind::Codex, &preset.command) else { return };
-        // A scripted run must never poll a real account. Only opt into the
-        // isolated app-server fixture supplied by the usage test.
+        // Scripted runs use the isolated fixture unless a live test explicitly
+        // opts in. A fixture home must never reach the installed CLI.
         #[cfg(debug_assertions)]
         let fixture = std::env::var_os("TERNARYCODE_AGENT_HOME").map(PathBuf::from);
         #[cfg(debug_assertions)]
-        if (fixture.is_some() || std::env::var_os("TERNARYCODE_DEV_SCRIPT").is_some())
+        if (fixture.is_some() || std::env::var_os("TERNARYCODE_DEV_SCRIPT").is_some()
+            && std::env::var("TERNARYCODE_LIVE_CODEX_E2E").as_deref() != Ok("1"))
             && !fixture.as_ref().is_some_and(|root| root.join("quota-test/codex") == Path::new(&program))
         {
             self.codex_poll_at = Some(now);
