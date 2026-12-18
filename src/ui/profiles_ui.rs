@@ -456,7 +456,7 @@ impl App {
     /// provider, and how long a limited account rests.
     fn failover_policy(&mut self, ui: &mut Ui, search: &str) {
         let labels = [
-            (t("Switch"), t("Claude and Codex can resume the same session on another account.")),
+            (t("Switch"), t("Claude and Codex can resume on another account. Switching discards unsent text.")),
             (t("Fall back to another provider"), t("If no account is ready, share the task and recent terminal output with another provider.")),
             (t("Retry a limited account after"), ""),
         ];

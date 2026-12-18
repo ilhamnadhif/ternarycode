@@ -656,9 +656,9 @@ impl App {
         let p = style::pal(ui);
         let note = match choice {
             Choice::Device | Choice::SignIn => t("Changes the shared Antigravity login on this device. Open sessions keep their launch labels."),
-            Choice::Switch if pr.agent == AgentKind::Antigravity => t("Restart this tab with the selected device login. Antigravity shares one login; other running tabs may need to restart."),
-            Choice::Switch => t("Resume this session with the selected account. If the history cannot be transferred, this tab stays on its current account."),
-            Choice::Handoff => t("Interrupt this tab and share a summary of its task and recent terminal output with the new provider."),
+            Choice::Switch if pr.agent == AgentKind::Antigravity => t("Restart this tab with the selected device login and discard unsent text. Other Antigravity tabs may need to restart."),
+            Choice::Switch => t("Resume this session on the selected account. Unsent text will be discarded."),
+            Choice::Handoff => t("Share the task and recent output with the new provider. Unsent text will be discarded."),
             Choice::NewTab => return,
         };
         egui::Frame::NONE.inner_margin(9).fill(p.subtle).corner_radius(7).show(ui, |ui| {

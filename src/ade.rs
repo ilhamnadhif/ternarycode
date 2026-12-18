@@ -1022,7 +1022,7 @@ impl App {
         for pane in self.panes.values() {
             if pane.tracker.agent != Some(AgentKind::Codex) || !pane.alive() || pane.has_pending_command()
                 || pane.rate_limit.is_some() || pane.rate_limit_dismissed || pane.limit_wait_new_turn
-                || pane.input_draft || pane.limit_ignore_until.is_some_and(|until| until > now)
+                || pane.limit_ignore_until.is_some_and(|until| until > now)
             {
                 continue;
             }
@@ -1060,7 +1060,7 @@ impl App {
         let Some(id) = self.target_pane() else { return };
         let Some(pane) = self.panes.get(&id) else { return };
         let Some(agent) = pane.tracker.agent.filter(|a| profiles::supports_profile(*a)) else { return };
-        if !pane.alive() || pane.has_pending_command() || pane.input_draft || pane.rate_limit_dismissed
+        if !pane.alive() || pane.has_pending_command() || pane.draft_blocks_switch(agent) || pane.rate_limit_dismissed
             || pane.limit_ignore_until.is_some_and(|at| at > now)
             || !matches!(pane.tracker.fg, tc_core::status::Foreground::Program { .. })
             || pane.tracker.status == Status::Running
@@ -1164,7 +1164,7 @@ impl App {
         );
 
         let next = (self.settings.failover.mode == FailoverMode::Auto
-            && self.panes.get(&pane_id).is_some_and(|p| !p.input_draft && !p.has_pending_command()))
+            && self.panes.get(&pane_id).is_some_and(|p| !p.draft_blocks_switch(agent) && !p.has_pending_command()))
             .then(|| self.failover_target(pane_id, &profiles, &from_profile, agent, now)).flatten();
         if let Some(pane) = self.panes.get_mut(&pane_id) {
             pane.rate_limit_dismissed = false;
@@ -1248,7 +1248,7 @@ impl App {
                     from_agent,
                     sid,
                     p.task.clone(),
-                    if from_agent == target.agent { String::new() } else { p.screen_tail(50) },
+                    if from_agent == target.agent { String::new() } else { p.handoff_tail() },
                     !matches!(p.tracker.fg, tc_core::status::Foreground::Shell),
                 )
             })
@@ -1285,10 +1285,6 @@ impl App {
             };
             let pane = &self.panes[&pane_id];
             let codex = from_agent == AgentKind::Codex;
-            if codex && running && pane.input_draft {
-                self.toast_err(t("Switch paused. Return to an empty Codex prompt and try again.").into());
-                return;
-            }
             #[cfg(target_os = "macos")]
             if codex && session_id.is_none() && let Some(pid) = pane.agent_foreground_group(from_agent) {
                 session_id = tc_agent::sessions::live_codex_session(pid, &from_root, &pane_cwd);
@@ -1394,26 +1390,23 @@ impl App {
             resume: if same_provider { session_id } else { None },
             automatic: auto,
         };
-        #[cfg(windows)]
-        let replace = running && same_provider && from_agent == AgentKind::Codex;
-        #[cfg(not(windows))]
-        let replace = false;
+        let pane = &self.panes[&pane_id];
+        // ConPTY may coalesce interrupts. On Unix a draft or a menu may consume
+        // them. Launch in a clean PTY and retain the source for rollback.
+        let replace = running && matches!(from_agent, AgentKind::Codex | AgentKind::Claude | AgentKind::Antigravity)
+            && (cfg!(windows) || pane.input_draft);
         if replace {
-            #[cfg(windows)]
-            {
-                let pane = &self.panes[&pane_id];
-                if pane.input_draft || !pane.codex_in_foreground() {
-                    self.toast_err(t("Switch paused. Return to an empty Codex prompt and try again.").into());
-                    return;
-                }
-                let spawn = self.spawn_ctx(ctx, Some(pane_id));
-                let Some(next) = pane.codex_replacement(spawn, typed, launch) else {
-                    pane.restore_hook(self.hooks.as_ref());
-                    self.toast_err(t("Could not start PowerShell. The original Codex tab is still active.").into());
-                    return;
-                };
-                self.panes.get_mut(&pane_id).unwrap().stage_replacement(next);
+            if !pane.switch_agent_in_foreground(from_agent) {
+                self.toast_err(tf("Switch paused. Could not confirm {} is still running in this tab.", &[from_agent.label()]));
+                return;
             }
+            let spawn = self.spawn_ctx(ctx, Some(pane_id));
+            let Some(next) = pane.switch_replacement(spawn, typed, launch) else {
+                pane.restore_hook(self.hooks.as_ref());
+                self.toast_err(t("Could not start the new terminal. The original tab is still active.").into());
+                return;
+            };
+            self.panes.get_mut(&pane_id).unwrap().stage_replacement(next);
         } else if let Some(pane) = self.panes.get_mut(&pane_id) {
             if running {
                 if from_agent == AgentKind::Devin {
@@ -1428,7 +1421,7 @@ impl App {
                     }
                     pane.input(vec![0x04]);
                 } else {
-                    pane.input(vec![0x03, 0x03, b'\r']);
+                    pane.input(vec![0x03, 0x03]);
                 }
                 pane.last_output = now;
             }

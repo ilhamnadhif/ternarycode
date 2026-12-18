@@ -5,7 +5,7 @@ failover_case() {
     if [ -n "$ONLY" ] && [[ "$name" != *"$ONLY"* ]]; then return; fi
     local dir="$WORK/$name" data="$WORK/data-$name" src_bin="$src" dst_bin="$dst"
     local sid="11111111-1111-1111-1111-111111111111" prompt=UserPromptSubmit target=HANDOFF
-    local slug history preset2 cross=true after
+    local slug history preset2 cross=true after draft=""
     if [ "$guard" = no-cross ]; then cross=false; fi
     mkdir -p "$data" "$dir/bin" "$dir/first" "$dir/second"
     if [ "$src" = antigravity ]; then src_bin=agy; prompt=PreInvocation; fi
@@ -28,12 +28,14 @@ else
     # Only a launch bound to the fallback account is a transfer.
     [ "$TC_AGENT_PROFILE" = second ] || exit 11
     touch "$here/target-started"
+    if [ -f "$here/rollback" ]; then exit 17; fi
     for arg in "$@"; do
         case "$arg" in
             *"handoff context saved at "*)
                 doc=${arg#*handoff context saved at }
                 doc=${doc%%)*}
-                grep -q "Prior work: test fixture" "$doc" || exit 12
+                if [ ! -f "$here/draft" ]; then grep -q "Prior work: test fixture" "$doc" || exit 12; fi
+                if grep -q unsent-783 "$doc"; then exit 18; fi
                 grep -q "Interrupted task: fix checkout" "$doc" || exit 13
                 if grep -q private-fixture-value "$doc"; then exit 14; fi
                 echo "HANDOFF-${0##*/}"
@@ -68,6 +70,11 @@ SH
         cp "$dir/bin/$src_bin" "$dir/bin/$dst_bin"
         preset2=',{"id":"'"$dst"'","name":"Target","agent":"'"$dst"'","command":"'"$dir/bin/$dst_bin"'"}'
     fi
+    if [ "$guard" = draft ] || [ "$guard" = rollback ]; then
+        draft="pane-input unsent-783;; wait-screen unsent-783;; "
+        touch "$dir/bin/draft"
+        if [ "$guard" = rollback ]; then touch "$dir/bin/rollback"; fi
+    fi
     if [ "$guard" = conflict ]; then
         mkdir -p "$dir/second/${history%/*}"
         echo "divergent-history" > "$dir/second/$history"
@@ -81,11 +88,15 @@ SH
  "browser_agents":false,"failover":{"mode":"auto","cross_provider":$cross}}
 JSON
     after="wait-screen $target-$dst_bin;; wait-agent $dst;; wait-shown usage-focus:second"
-    if [ -n "$guard" ]; then
+    if [ "$guard" = draft ]; then
+        after+=";; sleep 1600;; expect-no-line unsent-783;; expect-shown usage-focus:second"
+    elif [ "$guard" = rollback ]; then
+        after="wait-file $dir/bin/target-started;; sleep 1800;; wait-agent $src;; wait-screen unsent-783;; expect-shown usage-focus:first"
+    elif [ -n "$guard" ]; then
         after="wait-shown rate-limit-banner:2;; sleep 1500;; expect-shown usage-focus:first;; wait-agent $src"
     fi
-    TERNARYCODE_AGENT_HOME="$dir" run "$name" 55 "sleep 1000;; action add-project $P1;; sleep 1000;; action run-agent $src;; wait-agent $src;; wait-screen STARTED-$src_bin;; hook-session $src $sid;; sleep 300;; hook . $src $prompt prompt fix checkout;; wait-status running;; write-file $dir/bin/fire now;; $after;; quit"
-    if [ -n "$guard" ]; then
+    TERNARYCODE_AGENT_HOME="$dir" run "$name" 55 "sleep 1000;; action add-project $P1;; sleep 1000;; action run-agent $src;; wait-agent $src;; wait-screen STARTED-$src_bin;; hook-session $src $sid;; sleep 300;; hook . $src $prompt prompt fix checkout;; wait-status running;; ${draft}write-file $dir/bin/fire now;; $after;; quit"
+    if [ "$guard" = no-cross ] || [ "$guard" = conflict ]; then
         if [ -d "$data/handoffs" ] || [ -f "$dir/bin/target-started" ]; then
             echo "FAIL  $name created a handoff or started the blocked target"
             FAIL=$((FAIL + 1))
@@ -115,3 +126,11 @@ done
 # A blocked transfer must leave both the old CLI and any existing history intact.
 failover_case codex codex conflict
 failover_case codex claude no-cross
+
+
+# A draft is discarded only after a successful launch. Never send it to another provider.
+failover_case claude claude draft
+failover_case codex codex draft
+failover_case antigravity codex draft
+failover_case codex claude draft
+failover_case codex codex rollback

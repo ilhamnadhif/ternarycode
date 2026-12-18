@@ -823,7 +823,7 @@ SCROLL_SCRIPT="$SCROLL_SCRIPT;; sleep 1000;; action select-name proj-01;; sleep 
 run ade-sidebar-scroll 90 "$SCROLL_SCRIPT"
 
 # 3. Multi-account Profiles view, Account popup modal, Rate-Limit Manual & Auto Failover, and All-Agent Usage Monitor.
-if [ -z "$ONLY" ] || [[ "usage-accounts usage-antigravity usage-codex usage-live usage-auto usage-auto-enable usage-auto-weekly usage-auto-monthly usage-auto-hook usage-auto-credits usage-switch usage-manage usage-last-tab" == *"$ONLY"* ]]; then
+if [ -z "$ONLY" ] || [[ "usage-accounts usage-antigravity usage-codex usage-live usage-auto usage-auto-enable usage-auto-weekly usage-auto-monthly usage-auto-hook usage-auto-credits usage-auto-draft usage-switch usage-manage usage-last-tab" == *"$ONLY"* ]]; then
     USAGE="$WORK/usage"
     mkdir -p "$USAGE/bin" "$USAGE/personal" "$USAGE/work" "$USAGE/.gemini/antigravity-cli" \
         "$WORK/data-usage-accounts" "$WORK/data-usage-antigravity" "$WORK/keyring"
@@ -854,7 +854,7 @@ SH
 {"profiles":[{"id":"personal","agent":"claude","config_dir":"$USAGE/personal"},{"id":"work","agent":"claude","config_dir":"$USAGE/work"},{"id":"devin1","agent":"devin","use_default_auth":true}],
  "presets":[{"id":"claude","name":"Claude Code","agent":"claude","command":"$USAGE/bin/claude 180"}],"integrations":{"claude":"off"},"browser_agents":false}
 JSON
-    TERNARYCODE_AGENT_HOME="$USAGE" run usage-accounts 95 "sleep 1000;; action add-project $P1;; sleep 1000;; wait-shown usage-focus:none;; action run-agent claude;; wait-agent claude;; wait-screen CLAUDE-ROOT:personal;; wait-shown usage-peak:personal:13;; expect-shown usage-window:personal:5h;; expect-shown usage-window:personal:Wk;; click usage-meter;; wait-shown usage-selected:personal;; click usage-action:work;; wait-shown usage-cancel;; click usage-cancel;; sleep 300;; expect-hidden usage-confirm;; expect-shown usage-focus:personal;; key esc;; sleep 300;; action new-tab;; wait-tabs 0:2 1:3;; wait-shown usage-focus:none;; click usage-meter;; wait-shown usage-action:work;; click usage-action:work;; wait-tabs 0:2 1:3 2:4;; wait-agent claude;; wait-screen CLAUDE-ROOT:work;; wait-shown usage-peak:work:74;; click usage-meter;; wait-shown usage-selected:work;; shot e2e-usage-accounts;; write-file $USAGE/work/.claude.json $(profile_usage work 82 42);; wait-shown usage-peak:work:82;; click usage-provider:devin;; sleep 350;; expect-shown usage-peak:work:82;; click usage-manage;; wait-shown profile-more:devin1;; expect-hidden profile-more:personal;; click accounts-provider:claude;; wait-shown profile-more:personal;; expect-hidden profile-more:devin1;; shot e2e-accounts-grouped;; click account-view:Switching;; wait-hidden profile-more:personal;; expect-hidden accounts-provider:claude;; click account-view:Activity;; wait-shown accounts-provider:claude;; click account-view:Accounts;; wait-shown profile-more:personal;; key esc;; sleep 300;; click tab:0;; wait-shown usage-peak:personal:13;; click usage-meter;; wait-shown usage-selected:personal;; click usage-action:work;; wait-shown usage-confirm;; click usage-confirm;; wait-screen CLAUDE-ROOT:work;; wait-agent claude;; wait-shown usage-peak:work:82;; sleep 1000;; click tab:1;; wait-shown usage-focus:none;; click tab:2;; wait-shown usage-peak:work:82;; restart-in-place;; sleep 2300;; wait-tabs 0:2 1:3 2:4;; wait-shown usage-peak:work:82;; quit"
+    TERNARYCODE_AGENT_HOME="$USAGE" run usage-accounts 95 "sleep 1000;; action add-project $P1;; sleep 1000;; wait-shown usage-focus:none;; action run-agent claude;; wait-agent claude;; wait-screen CLAUDE-ROOT:personal;; wait-shown usage-peak:personal:13;; expect-shown usage-window:personal:5h;; expect-shown usage-window:personal:Wk;; click usage-meter;; wait-shown usage-selected:personal;; click usage-action:work;; wait-shown usage-cancel;; click usage-cancel;; sleep 300;; expect-hidden usage-confirm;; expect-shown usage-focus:personal;; key esc;; sleep 300;; action new-tab;; wait-tabs 0:2 1:3;; wait-shown usage-focus:none;; click usage-meter;; wait-shown usage-action:work;; click usage-action:work;; wait-tabs 0:2 1:3 2:4;; wait-agent claude;; wait-screen CLAUDE-ROOT:work;; wait-shown usage-peak:work:74;; click usage-meter;; wait-shown usage-selected:work;; shot e2e-usage-accounts;; write-file $USAGE/work/.claude.json $(profile_usage work 82 42);; wait-shown usage-peak:work:82;; click usage-provider:devin;; sleep 350;; expect-shown usage-peak:work:82;; click usage-manage;; wait-shown profile-more:devin1;; expect-hidden profile-more:personal;; click accounts-provider:claude;; wait-shown profile-more:personal;; expect-hidden profile-more:devin1;; shot e2e-accounts-grouped;; click account-view:Switching;; wait-hidden profile-more:personal;; expect-hidden accounts-provider:claude;; click account-view:Activity;; wait-shown accounts-provider:claude;; click account-view:Accounts;; wait-shown profile-more:personal;; key esc;; sleep 300;; click tab:0;; wait-shown usage-peak:personal:13;; pane-input claude-unsent;; wait-screen claude-unsent;; click usage-meter;; wait-shown usage-selected:personal;; click usage-action:work;; wait-shown usage-confirm;; click usage-confirm;; wait-screen CLAUDE-ROOT:work;; wait-agent claude;; wait-shown usage-peak:work:82;; sleep 1600;; expect-no-line claude-unsent;; expect-shown usage-focus:work;; click tab:1;; wait-shown usage-focus:none;; click tab:2;; wait-shown usage-peak:work:82;; restart-in-place;; sleep 2300;; wait-tabs 0:2 1:3 2:4;; wait-shown usage-peak:work:82;; quit"
 
     mkdir -p "$WORK/data-usage-codex"
     ln -s /bin/sleep "$USAGE/bin/codex"
@@ -889,7 +889,11 @@ case "$*" in
     *"handoff context"*) echo WRONG-HANDOFF ;;
     *"resume auto-test"*) echo "RESUMED-${CODEX_HOME##*/}" ;;
     *)
-        if [ -f "$CODEX_HOME/credit-test" ]; then
+        if [ -f "$CODEX_HOME/draft-test" ]; then
+            # A draft must neither block failover nor be submitted to the source.
+            echo "Type here"
+            if read -r line; then touch "$CODEX_HOME/submitted"; fi
+        elif [ -f "$CODEX_HOME/credit-test" ]; then
             while [ ! -f "$CODEX_HOME/emit-error" ]; do sleep 0.1; done
             printf '%s\n' '■ Your workspace is out of credits. Ask your workspace owner to refill in order to' 'continue.' '' '› Ask Codex to do anything' '' '  ? for shortcuts'
         fi
@@ -899,7 +903,7 @@ sleep 180
 exit 0
 SH
     chmod +x "$USAGE/mock/codex"
-    for scenario in usage-auto usage-auto-enable usage-auto-weekly usage-auto-monthly usage-auto-hook usage-auto-credits; do
+    for scenario in usage-auto usage-auto-enable usage-auto-weekly usage-auto-monthly usage-auto-hook usage-auto-credits usage-auto-draft; do
         mode=auto
         enable=""
         if [ "$scenario" = usage-auto-enable ]; then
@@ -914,7 +918,11 @@ JSON
         codex_team_usage "$((NOW + 14400))" "$((NOW + 604800))" > "$USAGE/codex2/$ROLLOUT"
         printf '{"type":"session_meta","payload":{"id":"auto-test","cwd":"%s"}}\n' "$P1" > "$USAGE/codex2/${ROLLOUT%/*}/rollout-auto-test.jsonl"
         trigger="write-file $USAGE/codex2/$ROLLOUT $(codex_team_usage $((NOW + 14400)) $((NOW + 604800)) 100)"
-        if [ "$scenario" = usage-auto-weekly ]; then
+        if [ "$scenario" = usage-auto-draft ]; then
+            touch "$USAGE/codex2/draft-test"
+            trigger="wait-screen Type here;; pane-input codex-unsent;; wait-screen codex-unsent;; $trigger"
+
+        elif [ "$scenario" = usage-auto-weekly ]; then
             trigger="write-file $USAGE/codex2/$ROLLOUT $(codex_team_usage $((NOW + 14400)) $((NOW + 604800)) 12 100)"
         elif [ "$scenario" = usage-auto-monthly ]; then
             trigger="write-file $USAGE/codex2/$ROLLOUT $(codex_usage 100 $((NOW + 200000)))"
@@ -926,7 +934,11 @@ JSON
             touch "$USAGE/codex2/credit-test"
             trigger="hook . codex UserPromptSubmit prompt continue;; wait-status running;; write-file $USAGE/codex2/emit-error now"
         fi
-        TERNARYCODE_AGENT_HOME="$USAGE" run "$scenario" 60 "sleep 1000;; action add-project $P1;; sleep 1000;; action run-agent codex;; wait-agent codex;; wait-screen CODEX-ROOT:codex2;; wait-shown usage-peak:chatgpt2:12;; hook-session codex auto-test;; sleep 350;; ${trigger};; ${enable}wait-screen CODEX-ROOT:codex3;; wait-screen RESUMED-codex3;; expect-no-line WRONG-HANDOFF;; wait-shown usage-focus:chatgpt3;; quit"
+        TERNARYCODE_AGENT_HOME="$USAGE" run "$scenario" 60 "sleep 1000;; action add-project $P1;; sleep 1000;; action run-agent codex;; wait-agent codex;; wait-screen CODEX-ROOT:codex2;; wait-shown usage-peak:chatgpt2:12;; hook-session codex auto-test;; sleep 350;; ${trigger};; ${enable}wait-screen CODEX-ROOT:codex3;; wait-screen RESUMED-codex3;; expect-no-line WRONG-HANDOFF;; wait-shown usage-focus:chatgpt3;; sleep 1500;; expect-shown usage-focus:chatgpt3;; expect-no-line codex-unsent;; quit"
+        if [ -f "$USAGE/codex2/submitted" ]; then
+            echo "FAIL  $scenario submitted an unsent draft"
+            FAIL=$((FAIL + 1))
+        fi
     done
 
     cat > "$WORK/data-usage-antigravity/settings.json" <<JSON
@@ -972,7 +984,7 @@ JSON
     agy_usage 0.17 > "$USAGE/second.usage.json"
     echo '{"fixture":1}' > "$WORK/keyring/gemini__antigravity.bin"
     CHANGE="click usage-meter;; wait-shown usage-action:second;; click usage-action:second;; wait-shown usage-confirm;; click usage-confirm"
-    TERNARYCODE_AGENT_HOME="$USAGE" run usage-switch 85 "sleep 1000;; action add-project $P1;; sleep 1000;; keys $USAGE/bin/agy --conversation switch-test\\r;; wait-agent antigravity;; wait-shown usage-peak:first:32;; $CHANGE;; wait-toast was not found;; wait-agy-synced first;; expect-shown usage-peak:first:32;; expect-screen-count AGY-STARTED 1;; write-file $WORK/keyring/com.ternarycode.agy-accounts__second.bin {\"fixture\":2};; $CHANGE;; wait-agy-synced second;; wait-shown usage-peak:second:83;; sleep 1200;; wait-agent antigravity;; expect-screen-count AGY-STARTED 2;; expect-screen-count RESUMED: 2;; expect-agy-profile first active=false saved=true groups=2;; expect-agy-profile second active=true saved=true groups=2;; stale-usage second;; sleep 300;; expect-shown usage-peak:second:83;; expect-agy-profile second groups=2;; wait-tabs 0:2;; quit"
+    TERNARYCODE_AGENT_HOME="$USAGE" run usage-switch 85 "sleep 1000;; action add-project $P1;; sleep 1000;; keys $USAGE/bin/agy --conversation switch-test\\r;; wait-agent antigravity;; wait-shown usage-peak:first:32;; pane-input agy-unsent;; wait-screen agy-unsent;; $CHANGE;; wait-toast was not found;; wait-agy-synced first;; expect-shown usage-peak:first:32;; expect-screen-count AGY-STARTED 1;; wait-screen agy-unsent;; write-file $WORK/keyring/com.ternarycode.agy-accounts__second.bin {\"fixture\":2};; $CHANGE;; wait-agy-synced second;; wait-shown usage-peak:second:83;; wait-screen RESUMED:;; sleep 1800;; wait-agent antigravity;; expect-screen-count AGY-STARTED 1;; expect-screen-count RESUMED: 1;; expect-no-line agy-unsent;; expect-shown usage-focus:second;; expect-agy-profile first active=false saved=true groups=2;; expect-agy-profile second active=true saved=true groups=2;; stale-usage second;; sleep 300;; expect-shown usage-peak:second:83;; expect-agy-profile second groups=2;; wait-tabs 0:2;; quit"
 
     run usage-last-tab 55 "sleep 1000;; action add-project $P1;; sleep 1200;; wait-tabs 0:2;; click tab-close:0;; wait-tabs 0:3;; wait-shown usage-focus:none;; expect-project alpha;; sleep 1000;; keys echo fresh-shell-ok\\r;; wait-screen fresh-shell-ok;; action split-right;; wait-tabs 0:3,4;; sleep 1000;; keys $USAGE/bin/claude 90\\r;; wait-agent claude;; click tab-close:0;; wait-shown dialog-ok;; expect-dialog open;; key esc;; wait-hidden dialog-ok;; expect-dialog closed;; wait-tabs 0:3,4;; click tab-close:0;; wait-shown dialog-ok;; click dialog-ok;; wait-tabs 0:5;; wait-shown usage-focus:none;; click new-tab;; wait-tabs 0:5 1:6;; quit"
 

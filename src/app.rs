@@ -2925,7 +2925,6 @@ impl App {
             }
             let switching = pane.switch_launch.is_some();
             let warning = pane.check_launch(now);
-            #[cfg(windows)]
             if switching && pane.switch_launch.is_none() && pane.finish_replacement(warning.is_none()) {
                 pane.restore_hook(self.hooks.as_ref());
             }

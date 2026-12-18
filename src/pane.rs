@@ -243,6 +243,21 @@ fn probed(servers: &mut Vec<Server>, port: u16, answers: bool) -> bool {
 /// Files a run changed, and the lines it added and removed.
 pub type DiffStat = (usize, u32, u32);
 
+fn submitted_input(mut keys: &[u8]) -> bool {
+    const START: &[u8] = b"\x1b[200~";
+    const END: &[u8] = b"\x1b[201~";
+    while let Some(i) = keys.iter().position(|&b| b == b'\r' || b == 0x1b) {
+        if keys[i] == b'\r' { return true; }
+        if let Some(paste) = keys[i..].strip_prefix(START) {
+            let Some(end) = paste.windows(END.len()).position(|w| w == END) else { return false };
+            keys = &paste[end + END.len()..];
+        } else {
+            keys = &keys[i + 1..];
+        }
+    }
+    false
+}
+
 /// A switch can wait several seconds for the old CLI to leave. Keep the
 /// original account and session attached until the shell accepts the command.
 pub struct SwitchLaunch {
@@ -280,8 +295,7 @@ pub struct Pane {
     /// Watch explicit launches until the requested CLI appears or the command exits.
     pub launch_watch: Option<(AgentKind, Instant)>,
     pub switch_launch: Option<SwitchLaunch>,
-    /// Keep the original ConPTY alive until Codex starts in the new one.
-    #[cfg(windows)]
+    /// Keep the source terminal intact until the replacement CLI has started.
     previous_shell: Option<Box<Pane>>,
     /// Monotonic counter incremented on every shell `CommandFinished` mark (OSC 133;D).
     pub cmd_done_seq: u64,
@@ -450,7 +464,6 @@ impl Pane {
             pending_command: None,
             launch_watch: None,
             switch_launch: None,
-            #[cfg(windows)]
             previous_shell: None,
             cmd_done_seq: 0,
             typed_cmd_seq: 0,
@@ -559,15 +572,13 @@ impl Pane {
         }
         // Failed replacements can restore an older generation. Never reuse
         // the discarded shell's id for the next attempt.
-        #[cfg(windows)]
         {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             let order = std::sync::atomic::Ordering::Relaxed;
             NEXT.fetch_max(self.generation + 1, order);
             self.generation = NEXT.fetch_add(1, order);
         }
-        #[cfg(not(windows))]
-        { self.generation += 1; }
+
         self.switch_launch = None;
         self.launch_watch = None;
         self.start_error = None;
@@ -613,6 +624,7 @@ impl Pane {
         self.closing = false;
         self.started = Instant::now();
         self.typed = false;
+        self.input_draft = false;
         self.got_output = false;
         self.shell_pgid = None;
         self.last_pgid = None;
@@ -963,7 +975,9 @@ impl Pane {
         if bytes.is_empty() { return; }
         if !keyboard.is_empty() {
             let keys = &bytes[keyboard];
-            if keys.contains(&b'\r') {
+            // Newlines inside bracketed paste edit the composer. Counting them as
+            // submissions invents a turn (and a session to resume) on an empty tab.
+            if submitted_input(keys) {
                 self.entered(now);
             }
             self.note_input(keys);
@@ -1036,7 +1050,6 @@ impl Pane {
     /// Types `command` and Enter into the shell, as the user would, once it waits at its prompt
     /// (`type_pending`).
     pub fn type_command(&mut self, command: String) {
-        #[cfg(windows)]
         if self.previous_shell.is_some() { return; }
         // A command typed in for the user (an agent, a resume, a merge) is the pane in use.
         self.typed = true;
@@ -1047,17 +1060,15 @@ impl Pane {
         self.type_pending(Instant::now());
     }
 
-    #[cfg(windows)]
-    pub(crate) fn codex_in_foreground(&self) -> bool {
+    pub(crate) fn switch_agent_in_foreground(&self, agent: AgentKind) -> bool {
         let Some(pty) = self.session.as_ref().map(|s| &s.pty) else { return false };
         let Some(pid) = pty.foreground_pgid() else { return false };
-        pid != pty.pid() as i32 && Some(pid) == self.last_pgid
-            && (matches!(self.tracker.fg, Foreground::Program { agent: Some(AgentKind::Codex), .. })
-                || self.tracker.hooks_active && self.tracker.agent == Some(AgentKind::Codex)
+        pid != pty.pid() as i32 && Some(pid) != self.shell_pgid && Some(pid) == self.last_pgid
+            && (matches!(self.tracker.fg, Foreground::Program { agent: Some(a), .. } if a == agent)
+                || self.tracker.hooks_active && self.tracker.agent == Some(agent)
                     && matches!(self.tracker.fg, Foreground::Program { agent: None, .. }))
     }
 
-    #[cfg(windows)]
     pub(crate) fn restore_hook(&self, hooks: Option<&tc_agent::server::HookServer>) {
         if let Some(hooks) = hooks {
             if let Some((_, token)) = &self.hook_env {
@@ -1068,17 +1079,18 @@ impl Pane {
         }
     }
 
-    /// A pair of Ctrl+C bytes can be coalesced by ConPTY or consumed by an
-    /// npm launcher. Never type a resume command into the old Codex TUI.
-    #[cfg(windows)]
-    pub(crate) fn codex_replacement(&self, spawn: SpawnCtx<'_>, command: String, target: SwitchLaunch) -> Option<Self> {
+    /// Start the target separately. A draft, editor or confirmation menu can consume
+    /// interrupt keys. Never send Enter or a launch command to that UI.
+    pub(crate) fn switch_replacement(&self, spawn: SpawnCtx<'_>, command: String, target: SwitchLaunch) -> Option<Self> {
         let size = self.pty_grid?;
-        if tc_agent::shell::windows_shell_args(pty::default_shell(), false).is_empty() {
-            return None;
-        }
+        #[cfg(windows)]
         let mut env = spawn.env.to_vec();
-        env.push(("TERNARYCODE_RESUME_COMMAND".into(), command));
-        let spawn = SpawnCtx { env: &env, ..spawn };
+        #[cfg(windows)]
+        let spawn = {
+            if tc_agent::shell::windows_shell_args(pty::default_shell(), false).is_empty() { return None; }
+            env.push(("TERNARYCODE_RESUME_COMMAND".into(), command));
+            SpawnCtx { env: &env, ..spawn }
+        };
         let mut next = Self::new(self.id, self.project, self.cwd.clone(), size, &spawn, false);
         next.generation = self.generation;
         next.start_shell(&spawn);
@@ -1094,21 +1106,24 @@ impl Pane {
         next.turn_seq = self.turn_seq;
         next.rate_limit.clone_from(&self.rate_limit);
         let now = Instant::now();
-        next.typed = true;
-        next.switch_launch = Some(target);
-        next.launch_watch = Some((AgentKind::Codex, now));
-        next.begin_switch(now);
+        #[cfg(windows)]
+        {
+            next.typed = true;
+            next.launch_watch = Some((target.agent, now));
+            next.switch_launch = Some(target);
+            next.begin_switch(now);
+        }
+        #[cfg(not(windows))]
+        next.queue_switch(command, target, now);
         next.schedule_fg_check(now);
         Some(next)
     }
 
-    #[cfg(windows)]
     pub(crate) fn stage_replacement(&mut self, next: Self) {
         let original = std::mem::replace(self, next);
         self.previous_shell = Some(Box::new(original));
     }
 
-    #[cfg(windows)]
     pub(crate) fn finish_replacement(&mut self, success: bool) -> bool {
         let Some(mut old) = self.previous_shell.take() else { return false };
         if success {
@@ -1126,6 +1141,18 @@ impl Pane {
         true
     }
 
+    /// A possible draft requires a fresh PTY, not a veto on switching.
+    /// Devin still uses Ctrl+D and needs an empty input buffer.
+    pub(crate) fn draft_blocks_switch(&self, agent: AgentKind) -> bool {
+        self.input_draft && !matches!(agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity)
+    }
+
+    pub(crate) fn handoff_tail(&self) -> String {
+        // Unsubmitted text can occupy any number of rows. With a possible draft,
+        // only include the last completed answer supplied by the provider hook.
+        if self.input_draft { self.last_words.clone().unwrap_or_default() } else { self.screen_tail(50) }
+    }
+
     pub fn queue_switch(&mut self, command: String, target: SwitchLaunch, now: Instant) {
         self.typed = true;
         self.input_draft = false;
@@ -1140,7 +1167,6 @@ impl Pane {
     }
 
     pub fn clear_pending_command(&mut self) {
-        #[cfg(windows)]
         if self.previous_shell.is_some() { return; }
         self.switch_launch = None;
         self.launch_watch = None;
@@ -1208,12 +1234,11 @@ impl Pane {
         let (agent, started) = self.launch_watch?;
         let waiting = self.has_pending_command();
         let confirmed = !waiting && self.tracker.agent == Some(agent);
-        #[cfg(windows)]
         let confirmed = confirmed && (self.previous_shell.is_none() || {
             // Startup hooks can arrive before a launcher exits with an error.
             // Require a live CLI after startup before releasing the source.
             now.saturating_duration_since(self.agent_started_at.unwrap_or(started)) >= Duration::from_secs(1)
-                && self.codex_in_foreground()
+                && self.switch_agent_in_foreground(agent)
         });
         let message = if self.start_error.is_some() || self.exit.is_some() {
             Some(tf("Could not start the shell for {}. Check the terminal.", &[agent.label()]))
@@ -1904,7 +1929,6 @@ impl Pane {
 
     /// Ends the shell (closing the pane or quitting).
     pub fn hang_up(&mut self) {
-        #[cfg(windows)]
         if let Some(mut old) = self.previous_shell.take() { old.hang_up(); }
         self.closing = true;
         if let Some(s) = self.session.take() {
@@ -1915,7 +1939,6 @@ impl Pane {
     /// The pane's program, taken to be ended with the others as the app quits
     /// (`pty::hang_up_all`).
     pub fn take_for_quit(&mut self) -> Option<Arc<tc_term::pty::LocalPty>> {
-        #[cfg(windows)]
         if let Some(mut old) = self.previous_shell.take() { old.hang_up(); }
         self.closing = true;
         self.session.take().map(|s| s.pty)
@@ -2572,6 +2595,40 @@ mod place_tests {
     }
 
     #[test]
+    fn an_unsent_paste_neither_starts_a_turn_nor_prevents_switching() {
+        let mut pane = test_pane(80, 24);
+        let paste = tc_term::input::encode_paste("first\nsecond", true);
+        pane.widget_input(paste.clone(), 0..paste.len(), Instant::now());
+        assert!(pane.input_draft);
+        assert!(pane.last_prompt.is_none());
+        for agent in [AgentKind::Codex, AgentKind::Claude, AgentKind::Antigravity] {
+            assert!(!pane.draft_blocks_switch(agent));
+        }
+        assert!(pane.draft_blocks_switch(AgentKind::Devin));
+        assert!(pane.handoff_tail().is_empty());
+        pane.last_words = Some("saved answer".into());
+        assert_eq!(pane.handoff_tail(), "saved answer");
+        assert!(submitted_input(&[paste.as_slice(), b"\r"].concat()));
+        assert!(submitted_input(&[b"\r", paste.as_slice()].concat()));
+        assert!(!submitted_input(&[paste.as_slice(), paste.as_slice()].concat()));
+    }
+
+    #[test]
+    fn failed_launch_restores_the_source_draft_and_account() {
+        let mut pane = test_pane(80, 24);
+        pane.active_profile = Some("original".into());
+        pane.agent_session = Some("sid".into());
+        pane.input(b"private".to_vec());
+        pane.stage_replacement(test_pane(80, 24));
+        assert!(!pane.input_draft);
+        assert!(pane.finish_replacement(false));
+        assert!(pane.input_draft);
+        assert_eq!(pane.active_profile.as_deref(), Some("original"));
+        assert_eq!(pane.agent_session.as_deref(), Some("sid"));
+        assert!(pane.previous_shell.is_none());
+    }
+
+    #[test]
     fn focus_and_mouse_reports_do_not_change_the_worker_draft() {
         let mut pane = test_pane(80, 24);
         let now = Instant::now();
@@ -2637,7 +2694,7 @@ mod place_tests {
             agent: AgentKind::Codex, profile: "second".into(), preset: "codex".into(),
             resume: Some("session42".into()), automatic,
         };
-        let failed = pane.codex_replacement(spawn(), "exit 1".into(), launch(false)).unwrap();
+        let failed = pane.switch_replacement(spawn(), "exit 1".into(), launch(false)).unwrap();
         let discarded = failed.generation;
         pane.stage_replacement(failed);
         let wait = |pane: &mut Pane| {
@@ -2670,13 +2727,13 @@ mod place_tests {
         let resume = tc_agent::sessions::resume_command(AgentKind::Codex, "codex", "session42").unwrap();
         let command = tc_agent::integrate::with_env_and_unset(&resume, &vars, &unset);
         let stub = r"function codex { $env:TC_PROBE_ARGS = $args -join ' '; & .\codex.exe --exact pane::place_tests::codex_switch_probe }";
-        let next = pane.codex_replacement(spawn(), format!("{stub}; {command}"), launch(true)).unwrap();
+        let next = pane.switch_replacement(spawn(), format!("{stub}; {command}"), launch(true)).unwrap();
         assert_ne!(next.generation, discarded);
         pane.stage_replacement(next);
         while pane.switch_launch.is_some() {
             assert_eq!(wait(&mut pane), None);
         }
-        assert!(pane.codex_in_foreground());
+        assert!(pane.switch_agent_in_foreground(AgentKind::Codex));
         let marker = data.join("profiles/second/started");
         let deadline = Instant::now() + Duration::from_secs(5);
         while !marker.exists() && Instant::now() < deadline {
