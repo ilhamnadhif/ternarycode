@@ -913,23 +913,24 @@ impl App {
                 }
                 header.bottom() + 4.0
             };
+            let is_chat = self.pane_mode(pane_id) == tc_core::model::PaneMode::Chat;
             // Agent questions and completions stay in the sidebar and Inbox, without resizing the PTY.
             let inset = |h: f32, top: f32| Rect::from_min_size(pos2(rect.left() + 8.0, top), vec2((rect.width() - 16.0).max(40.0), h));
-            if self.panes.get(&pane_id).is_some_and(|x| x.resume.is_some() && x.rate_limit.is_none()) {
+            if !is_chat && self.panes.get(&pane_id).is_some_and(|x| x.resume.is_some() && x.rate_limit.is_none()) {
                 let n = inset(kit::NOTICE_H, notice_top);
                 self.resume_banner(ui, pane_id, n, false);
                 term_rect.min.y = n.bottom() + 4.0;
             }
             let foot = |h: f32| Rect::from_min_max(pos2(rect.left() + 8.0, rect.bottom() - 8.0 - h), pos2(rect.right() - 8.0, rect.bottom() - 8.0));
-            if self.panes.get(&pane_id).is_some_and(|x| x.rate_limit.is_some()) {
+            if !is_chat && self.panes.get(&pane_id).is_some_and(|x| x.rate_limit.is_some()) {
                 let n = foot(kit::NOTICE_H);
                 self.rate_limit_notice(ui, pane_id, n);
                 term_rect.max.y = n.top() - 4.0;
-            } else if self.panes.get(&pane_id).is_some_and(|x| x.exit.is_some() && !x.alive()) {
+            } else if !is_chat && self.panes.get(&pane_id).is_some_and(|x| x.exit.is_some() && !x.alive()) {
                 let n = foot(kit::NOTICE_H);
                 self.exit_bar(ui, pane_id, n);
                 term_rect.max.y = n.top() - 4.0;
-            } else if self.panes.get(&pane_id).is_some_and(|x| matches!(x.tracker.status, Status::Failed(_)) && x.tracker.unseen && x.alive())
+            } else if !is_chat && self.panes.get(&pane_id).is_some_and(|x| matches!(x.tracker.status, Status::Failed(_)) && x.tracker.unseen && x.alive())
                 && term_rect.height() > 140.0
             {
                 let n = foot(kit::NOTICE_H);
@@ -941,6 +942,24 @@ impl App {
             #[cfg(debug_assertions)]
             crate::devtest::record(format!("pane:{pane_id}"), term_rect);
             self.pane_rects.insert(pane_id, term_rect);
+            if is_chat {
+                if self.focus_request == Some(pane_id) {
+                    self.focus_request = None;
+                    if self.browser_focus.is_some() {
+                        self.keyboard_to_app();
+                    }
+                    if let Some(chat) = self.chats.get_mut(&pane_id) {
+                        chat.focus_composer = true;
+                    }
+                }
+                let chat_top = if single { rect.top() } else { rect.top() + PANE_HEADER_H };
+                let chat_area = Rect::from_min_max(
+                    pos2(rect.left(), chat_top),
+                    pos2(rect.right(), rect.bottom().max(chat_top)),
+                );
+                self.chat_pane_ui(ui, pane_id, chat_area, is_focused);
+                continue;
+            }
             self.term_rects.push((pane_id, term_rect.intersect(ui.clip_rect())));
             let request = self.focus_request == Some(pane_id);
             // The terminal is to take the keyboard: the page the user typed in lets go of it.
@@ -1464,32 +1483,26 @@ impl App {
         let Some(pane) = self.panes.get(&pane_id) else {
             return right;
         };
-        let unconnected = self.unconnected(pane).map(|a| (pane_id, a));
-        let session_id = pane.agent_session.clone();
-
+        let is_chat = pane.mode == tc_core::model::PaneMode::Chat;
+        let unconnected = if is_chat { None } else { self.unconnected(pane).map(|a| (pane_id, a)) };
         let sep_x = right - 6.0;
         let before_extras = right;
         right = sep_x - 7.0;
 
-        // Whisper-quiet borderless session pill: a click copies the session's id.
-        if let Some(sid) = session_id
-            && right - min_left >= 104.0
-        {
+        // Native conversations have a history menu in their own header.
+        if !is_chat && let Some(sid) = pane.agent_session.clone() && right - min_left >= 104.0 {
             let short: String = sid.chars().take(10).collect();
             let g = ui.painter().layout_no_wrap(short, style::mono(10.5), p.text_faint);
             let gw = g.size().x + 12.0;
             if right - gw >= min_left {
                 let sr = Rect::from_min_max(pos2(right - gw, cy - 10.5), pos2(right, cy + 10.5));
-                let r = ui
-                    .interact(sr, egui::Id::new(("session-micro", pane_id)), Sense::click())
+                let r = ui.interact(sr, egui::Id::new(("session-micro", pane_id)), Sense::click())
                     .on_hover_text(format!("Session {sid} · click to copy"));
                 if r.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     ui.painter().rect_filled(sr, CornerRadius::same(6), p.hover);
                 }
-                let fg = if r.hovered() { p.text_muted } else { p.text_faint };
-                let g_draw = ui.painter().layout_no_wrap(g.text().to_string(), style::mono(10.5), fg);
-                ui.painter().galley(pos2(sr.left() + 6.0, cy - g_draw.size().y * 0.5), g_draw, fg);
+                ui.painter().galley(pos2(sr.left() + 6.0, cy - g.size().y * 0.5), g, p.text_faint);
                 if r.clicked() {
                     ui.ctx().copy_text(sid.clone());
                     self.toast(format!("Copied session {sid}"));
@@ -1544,17 +1557,18 @@ impl App {
         let Some(pane) = self.panes.get(&pane_id) else {
             return;
         };
+        let is_chat = pane.mode == tc_core::model::PaneMode::Chat;
         let root = self.project(pane.project).map(|x| x.path.clone()).unwrap_or_default();
         let s = pane.tracker.status;
         let cy = rect.center().y;
-        let label = pane.name();
+        let label = if is_chat { self.leaf_label(pane_id) } else { pane.name() };
         let place = pane.place(&root);
         let message = pane.tracker.message.clone().filter(|_| s == Status::NeedsInput).map(|m| m.replacen(": ", " · ", 1));
         let doing = pane.program_title.clone();
         let tip = status::described(&pane.tracker);
-        let agent = pane.tracker.agent;
+        let agent = pane.tracker.agent.or_else(|| is_chat.then_some(pane.last_agent).flatten());
         let has_agent = agent.is_some();
-        let unconnected = self.unconnected(pane).map(|a| (pane_id, a));
+        let unconnected = if is_chat { None } else { self.unconnected(pane).map(|a| (pane_id, a)) };
         let quiet = matches!(s, Status::Idle | Status::Ended) || (s == Status::Unknown && !has_agent);
 
         // From the right: the menu, maximize/restore split pane, the account, how long, where it runs.
@@ -1966,7 +1980,10 @@ impl App {
             self.actions.push(Action::Resume(pane_id));
             ui.close();
         }
-        if kit::menu_item(ui, Some(icons::BROOM), t("Clear Scrollback"), kit::keys(&Action::ClearScrollback), false).clicked() {
+        let is_chat_pane = self.pane_mode(pane_id) == tc_core::model::PaneMode::Chat;
+        if !is_chat_pane
+            && kit::menu_item(ui, Some(icons::BROOM), t("Clear Scrollback"), kit::keys(&Action::ClearScrollback), false).clicked()
+        {
             self.actions.push(Action::FocusPane(pane_id));
             self.actions.push(Action::ClearScrollback);
             ui.close();

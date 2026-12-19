@@ -141,7 +141,7 @@ elif os.environ.get("TC_TEST_MANAGE") and cli != "e2e-team.py":
         assert {"agent_providers", "agent_models"} <= names
     if cli == "codex":
         assert sys.argv.count("check_for_update_on_startup=false") == int(worker)
-    if cli in ("agy", "claude", "opencode"):
+    if worker and cli in ("agy", "claude", "opencode"):
         name, value = {"agy": ("AGY_CLI_DISABLE_AUTO_UPDATE", "true"), "claude": ("DISABLE_AUTOUPDATER", "1"),
                        "opencode": ("OPENCODE_DISABLE_AUTOUPDATE", "true")}[cli]
         assert os.environ.get(name) == value
@@ -165,12 +165,17 @@ elif os.environ.get("TC_TEST_MANAGE") and cli != "e2e-team.py":
         print("IMPACT-OK", flush=True)
         time.sleep(90)
         sys.exit(0)
+    if cli == "agy":
+        if worker:
+            assert json.loads(sys.argv[sys.argv.index("--settings") + 1])["trustedWorkspaces"] == [os.getcwd()]
+        else:
+            # A direct Run must leave the CLI's workspace trust prompt intact.
+            assert "--settings" not in sys.argv
     tty.setraw(sys.stdin.fileno())
     print("\x1b[?2004hREADY-" + cli + "\r\n", end="", flush=True)
     if cli == "opencode":
         print("   \u2503  Ask anything\u2026\r\n   tab agents  ctrl+p commands", end="", flush=True)
     if cli == "agy":
-        assert json.loads(sys.argv[sys.argv.index("--settings") + 1])["trustedWorkspaces"] == [os.getcwd()]
         actual = "xhigh" if os.environ["TERNARYCODE_PANE"] == "9" else "high"
         print("   auto   \u00b7 Gemini 4 Hydrogen \u00b7 " + actual, end="", flush=True)
     if cli == "devin":

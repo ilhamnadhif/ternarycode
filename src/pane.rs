@@ -271,6 +271,8 @@ pub struct SwitchLaunch {
 pub struct Pane {
     pub id: PaneId,
     pub project: ProjectId,
+    /// Whether this pane displays its native PTY terminal or the structured hybrid Chat UI.
+    pub mode: tc_core::model::PaneMode,
     pub shared: SharedTerm,
     pub feeder: Arc<Mutex<Feeder>>,
     pub session: Option<Session>,
@@ -297,6 +299,8 @@ pub struct Pane {
     pub switch_launch: Option<SwitchLaunch>,
     /// Keep the source terminal intact until the replacement CLI has started.
     previous_shell: Option<Box<Pane>>,
+    /// Earliest instant `pending_command` may be typed (e.g. waiting for a headless Chat driver to exit).
+    pending_command_at: Option<Instant>,
     /// Monotonic counter incremented on every shell `CommandFinished` mark (OSC 133;D).
     pub cmd_done_seq: u64,
     /// Snapshot of `cmd_done_seq` at the instant `type_pending` wrote the command to the PTY.
@@ -449,6 +453,7 @@ impl Pane {
         let mut pane = Self {
             id,
             project,
+            mode: tc_core::model::PaneMode::Terminal,
             shared,
             feeder,
             session: None,
@@ -465,6 +470,7 @@ impl Pane {
             launch_watch: None,
             switch_launch: None,
             previous_shell: None,
+            pending_command_at: None,
             cmd_done_seq: 0,
             typed_cmd_seq: 0,
             last_cmd_exit: None,
@@ -556,8 +562,9 @@ impl Pane {
     }
 
     /// No shell has been started in this pane yet (restored, not shown since).
+    /// Pure Chat panes drive a structured agent session directly and are never dormant shells.
     pub fn dormant(&self) -> bool {
-        self.session.is_none() && self.exit.is_none()
+        self.mode != tc_core::model::PaneMode::Chat && self.session.is_none() && self.exit.is_none()
     }
 
     /// Starts (or restarts) the shell in this pane's terminal. Nothing while one runs: a second
@@ -961,6 +968,12 @@ impl Pane {
         self.adopted = false;
         self.resume = None;
         self.clear_pending_command();
+        self.pending_command_at = None;
+    }
+
+    /// Resets the terminal screen & scrollback cleanly so stale TUI frames never flash on handoff.
+    pub fn clear_screen(&mut self) {
+        tc_term::core::reset_screen(&self.shared);
     }
 
     /// Keys typed or text pasted by the user.
@@ -995,6 +1008,11 @@ impl Pane {
 
     pub fn alive(&self) -> bool {
         self.session.is_some() && self.exit.is_none()
+    }
+
+    /// True if this pane has a live runtime: either an active PTY shell or a Pure Chat session.
+    pub fn is_live(&self) -> bool {
+        self.alive() || self.mode == tc_core::model::PaneMode::Chat
     }
 
     /// A local server named in the output: listed (once per port) and probed at once.
@@ -1050,14 +1068,22 @@ impl Pane {
     /// Types `command` and Enter into the shell, as the user would, once it waits at its prompt
     /// (`type_pending`).
     pub fn type_command(&mut self, command: String) {
+        self.type_command_after(command, Duration::ZERO);
+    }
+
+    /// Like [`Self::type_command`], waiting at least `delay` before typing so a previous headless
+    /// driver sharing the same session files/DB can finish flushing and releasing locks.
+    pub fn type_command_after(&mut self, command: String, delay: Duration) {
         if self.previous_shell.is_some() { return; }
         // A command typed in for the user (an agent, a resume, a merge) is the pane in use.
         self.typed = true;
         self.input_draft = false;
         self.switch_launch = None;
         self.launch_watch = None;
+        let now = Instant::now();
         self.pending_command = Some(command);
-        self.type_pending(Instant::now());
+        self.pending_command_at = (!delay.is_zero()).then(|| now + delay);
+        self.type_pending(now);
     }
 
     pub(crate) fn switch_agent_in_foreground(&self, agent: AgentKind) -> bool {
@@ -1171,6 +1197,7 @@ impl Pane {
         self.switch_launch = None;
         self.launch_watch = None;
         self.pending_command = None;
+        self.pending_command_at = None;
     }
 
     /// Types the command waiting to be typed once the shell is ready for it, and says when to
@@ -1182,6 +1209,11 @@ impl Pane {
     /// its prompt (its startup files undo it) gets it after a long quiet.
     pub fn type_pending(&mut self, now: Instant) -> Option<Instant> {
         self.pending_command.as_ref()?;
+        if let Some(earliest) = self.pending_command_at
+            && now < earliest
+        {
+            return Some(earliest);
+        }
         if !self.got_output || self.session.is_none() {
             return None;
         }
@@ -1201,6 +1233,7 @@ impl Pane {
         }
         let command = self.pending_command.take()?;
         self.begin_switch(now);
+        self.pending_command_at = None;
         self.typed_cmd_seq = self.cmd_done_seq;
         self.write(format!("{command}\r").into_bytes());
         self.schedule_fg_check(now + Duration::from_millis(500));

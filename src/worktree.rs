@@ -58,6 +58,7 @@ pub struct Made {
     pub profile: Option<String>,
     /// Optional initial prompt to pass directly into the newly launched agent (e.g. GitHub Issue / PR review).
     pub initial_prompt: Option<String>,
+    pub chat: Option<tc_core::model::ChatPaneSave>,
     /// The commit it started at and the files copied into it.
     pub result: Result<(String, Vec<String>), String>,
 }
@@ -491,6 +492,7 @@ impl App {
         model: Option<crate::actions::ModelSelection>,
         profile: Option<String>,
         initial_prompt: Option<String>,
+        chat: Option<tc_core::model::ChatPaneSave>,
     ) {
         let Some(p) = self.project(root) else { return };
         let name = name.trim().to_string();
@@ -545,6 +547,7 @@ impl App {
                 model,
                 profile,
                 initial_prompt,
+                chat,
                 result,
             })));
             ctx.request_repaint();
@@ -586,6 +589,20 @@ impl App {
         self.sort_projects();
         self.refresh_git(id);
         self.dispatch(ctx, Action::SelectProject(id));
+        if let Some(settings) = made.chat && let Some(agent) = settings.agent {
+            let run = setup.run.trim();
+            if !run.is_empty() && let Some(shell) = self.panes.get_mut(&pane) {
+                shell.type_command(run.to_string());
+                self.toast(t("Worktree setup is running in the terminal.").into());
+            }
+            if let Some(pid) = self.create_native_tab(ctx, id, agent, made.profile, None)
+                && let Some(chat) = self.chats.get_mut(&pid)
+            {
+                *chat = crate::chat::ChatSession::new(agent, Some(&settings), None);
+            }
+            self.mark_dirty();
+            return;
+        }
         // The trusted setup command (if any), then the agent (optionally with an initial prompt).
         if let Some(mut preset) = self.presets().into_iter().find(|p| p.id == made.preset) {
             let selected = made.model.as_ref().and_then(|m| m.profile.as_deref()).or(made.profile.as_deref());

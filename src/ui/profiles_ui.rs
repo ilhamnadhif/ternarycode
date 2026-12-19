@@ -274,6 +274,7 @@ enum RowAction {
     SignIn,
     AgySwitch,
     AgySave,
+    AgyRestartChats,
     Edit,
     Delete,
 }
@@ -531,6 +532,7 @@ impl App {
         }
         let can_drag = shown.len() > 1 && search.trim().is_empty();
         let agy_count = profiles.iter().filter(|pr| pr.agent == AgentKind::Antigravity).count();
+        let open_agy_chats = self.open_agy_chat_count();
         let agy_busy = self.agy_vault_busy || self.agy_login_pending.is_some();
         let mut row_rects: Vec<Rect> = Vec::with_capacity(profiles.len());
 
@@ -744,6 +746,12 @@ impl App {
                         {
                             row_action = Some((prof.id.clone(), RowAction::AgySave));
                         }
+                        if is_active_agy
+                            && open_agy_chats > 0
+                            && kit::menu_item(ui, Some(icons::ARROWS_CLOCKWISE), t("Reconnect open Antigravity chats"), None, false).clicked()
+                        {
+                            row_action = Some((prof.id.clone(), RowAction::AgyRestartChats));
+                        }
                         if matches!(rt.state, ProfileState::RateLimited | ProfileState::Cooldown)
                             && kit::menu_item(ui, Some(icons::ARROW_COUNTER_CLOCKWISE), t("Clear cooldown"), None, false).clicked()
                         {
@@ -944,6 +952,7 @@ impl App {
                 RowAction::SignIn => self.actions.push(Action::LoginProfile(id)),
                 RowAction::AgySwitch => self.actions.push(Action::AgySwitchAccount(id)),
                 RowAction::AgySave => self.actions.push(Action::AgySaveAccount(id)),
+                RowAction::AgyRestartChats => self.actions.push(Action::AgyRestartChats),
                 RowAction::Edit => {
                     if let Some(prof) = profiles.iter().find(|x| x.id == id) {
                         self.profile_draft = Some(ProfileDraft::from_profile(prof));
@@ -1026,6 +1035,9 @@ impl App {
     }
 
     pub(crate) fn finish_profile_delete(&mut self, id: &str) {
+        if let Some(p) = self.profile_by_id(id) {
+            self.delete_profile_sdk_cache(p.agent, id);
+        }
         self.settings.profiles.retain(|x| x.id != id);
         self.profiles_rt.remove(id);
         for pane in self.panes.values_mut() {
@@ -1292,6 +1304,9 @@ impl App {
     /// An account's id changed: every pane, project and session that pointed to the old one
     /// follows.
     pub(crate) fn rename_profile_refs(&mut self, old_id: &str, new_id: &str) {
+        if let Some(p) = self.profile_by_id(new_id) {
+            self.rename_profile_sdk_cache(p.agent, old_id, new_id);
+        }
         self.team.rename_profile(old_id, new_id);
         if let Some(rt) = self.profiles_rt.remove(old_id) {
             self.profiles_rt.insert(new_id.to_string(), rt);
@@ -1341,7 +1356,7 @@ impl App {
         let mut sessions: Vec<_> = self
             .panes
             .values()
-            .filter(|x| x.alive() && (x.tracker.agent.is_some() || x.active_profile.is_some()))
+            .filter(|x| x.is_live() && (x.tracker.agent.is_some() || x.active_profile.is_some()))
             .filter(|x| provider.is_none_or(|a| x.tracker.agent.or_else(|| x.active_profile.as_deref().and_then(agent_for)) == Some(a)))
             .map(|x| {
                 let task = x.task.clone().or_else(|| x.tracker.message.clone());

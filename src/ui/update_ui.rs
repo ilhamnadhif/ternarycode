@@ -769,7 +769,7 @@ impl crate::app::App {
             let mut running: Vec<String> = self
                 .panes
                 .values()
-                .filter(|x| x.tracker.agent.is_some() && x.alive())
+                .filter(|x| x.tracker.agent.is_some() && x.is_live())
                 .map(|x| self.project_label(x.project))
                 .collect();
             let running_count = running.len();

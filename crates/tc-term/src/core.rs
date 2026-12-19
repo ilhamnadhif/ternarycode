@@ -732,6 +732,16 @@ fn clear_prompt(term: &mut Term<Listener>, prompt: &mut PromptState) -> Option<u
     Some(offset)
 }
 
+/// Resets the terminal screen, alternate-screen state, scrollback, and prompt tracking cleanly
+/// (used during `Chat <-> Terminal` handoff so no stale frozen TUI frame flashes on switch).
+pub fn reset_screen(shared: &TermShared) {
+    let mut term = shared.term.lock();
+    term.reset_state();
+    let mut prompt = shared.prompt.lock();
+    prompt.at_prompt = false;
+    prompt.cleared = None;
+}
+
 /// The PTY size settled after a resize: `same` when it ended where it was, so the shell gets no
 /// SIGWINCH and will not redraw a prompt the resize cleared: what was there is put back (the
 /// width is the same as when it was cleared, so it fits as it did).

@@ -63,6 +63,46 @@ printf '#!/bin/sh\nprintf "  Local:   http://localhost:%%s/\\n" "$1"\nexec nc -l
 # A file to drop on a terminal (a screenshot, with a space in its name).
 printf 'png' > "$WORK/drop me.png"
 
+# Native panes use isolated JSON protocol processes and never invoke installed agents.
+if [ -z "$ONLY" ] || [[ "native-chat native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-limit native-chat-ui" == *"$ONLY"* ]]; then
+    export TERNARYCODE_DEV_CHAT_BIN="$WORK/native"
+    mkdir -p "$WORK/native"
+    for cli in codex claude agy; do
+        cp scripts/e2e-native-chat.py "$WORK/native/$cli"
+        chmod +x "$WORK/native/$cli"
+    done
+    for scenario in native-chat native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-ui; do
+        mkdir -p "$WORK/data-$scenario"
+        cat > "$WORK/data-$scenario/settings.json" <<JSON
+{"presets":[
+ {"id":"codex","name":"Codex","agent":"codex","command":"$WORK/native/codex"},
+ {"id":"claude","name":"Claude","agent":"claude","command":"$WORK/native/claude"},
+ {"id":"antigravity","name":"Antigravity","agent":"antigravity","command":"$WORK/native/agy"}]}
+JSON
+    done
+    start="sleep 1000;; action add-project $P1;; sleep 1300"
+    launch="$start;; action new-chat;; wait-chat-ready;; expect-native-chat codex;; wait-shown chat-composer;; expect-dialog closed"
+    turn="$launch;; click chat-composer;; keys hello;; click chat-send;; sleep 750;; wait-chat-state idle;; expect-chat-contains Native chat reply"
+    draft="click chat-composer;; keys unsent draft;; sleep 300;; expect-chat-composer unsent draft"
+    change="click chat-trigger-model;; wait-shown chat-provider:claude"
+    auto="$WORK/native-accounts"
+    mkdir -p "$auto/one" "$auto/two" "$WORK/data-native-chat-limit"
+    for id in one two; do printf '{"access_token":"fixture"}\n' > "$auto/$id/auth.json"; done
+    cat > "$WORK/data-native-chat-limit/settings.json" <<JSON
+{"profiles":[{"id":"one","agent":"codex","config_dir":"$auto/one","fallback_order":1},{"id":"two","agent":"codex","config_dir":"$auto/two","fallback_order":2}],
+ "presets":[{"id":"codex","name":"Codex","agent":"codex","command":"$WORK/native/codex"}],
+ "integrations":{"codex":"off"},"browser_agents":false,"failover":{"mode":"auto","cross_provider":false}}
+JSON
+    TERNARYCODE_AGENT_HOME="$auto" run native-chat-limit 50 "$launch;; sleep 1400;; click chat-composer;; keys continue work;; click chat-send;; wait-chat-state running;; $draft;; sleep 2600;; wait-chat-ready;; wait-chat-state idle;; expect-native-chat codex 11111111-2222-3333-4444-555555555555;; expect-chat-contains Resumed on two;; expect-chat-composer unsent draft;; quit"
+    run native-chat-ui 65 "$launch;; sleep 400;; shot native-empty;; chat-demo review-plan;; sleep 450;; shot native-review;; wait-shown chat-plan-approve;; $draft;; click chat-plan-approve;; sleep 750;; wait-chat-state idle;; expect-chat-contains Native chat reply;; expect-chat-settings mode=on-request;; expect-chat-composer unsent draft;; chat-demo conversation;; sleep 450;; expect-chat-aligned;; shot native-feed;; chat-demo plan-and-queue;; sleep 450;; shot native-plan;; chat-demo clear-overlays;; chat-demo approval;; sleep 450;; expect-approval-unclipped;; shot native-approval;; chat-demo clear-overlays;; click chat-trigger-model;; wait-shown chat-provider:claude;; sleep 400;; shot native-model;; click chat-effort-low;; sleep 350;; expect-chat-settings effort=low;; quit"
+    run native-chat-branch 45 "$turn;; $draft;; click chat-btn-plus;; wait-shown chat-branch;; click chat-branch;; sleep 500;; wait-chat-ready;; expect-native-chat codex;; expect-chat-branch;; quit"
+    run native-chat 55 "$turn;; $draft;; $change;; shot e2e-native-model;; click chat-provider:claude;; sleep 500;; wait-chat-ready;; expect-native-chat claude;; expect-chat-composer unsent draft;; $change;; click chat-provider:antigravity;; sleep 500;; wait-chat-ready;; expect-native-chat antigravity;; expect-chat-composer unsent draft;; shot e2e-native-handoff;; quit"
+    run native-chat-worktree 45 "sleep 1000;; action add-project $R;; sleep 1600;; action new-chat;; wait-chat-ready;; click chat-btn-plus;; wait-shown chat-worktree;; click chat-worktree;; wait-shown dialog-ok;; click dialog-ok;; sleep 1800;; wait-chat-ready;; expect-native-chat codex;; expect-chat-worktree;; quit"
+    run native-chat-import 45 "$start;; action run claude;; wait-chat-ready;; expect-native-chat claude;; $draft;; click chat-btn-plus;; wait-shown chat-import;; click chat-import;; wait-shown chat-sess-item-0;; click chat-sess-item-0;; sleep 900;; wait-chat-ready;; expect-native-chat claude 11111111-1111-1111-1111-111111111111;; expect-chat-contains fix the checkout;; quit"
+    run native-chat-restore 55 "$turn;; $draft;; sleep 1000;; restart-in-place;; sleep 2400;; wait-chat-ready;; expect-native-chat codex 11111111-2222-3333-4444-555555555555;; expect-chat-composer unsent draft;; quit"
+    unset TERNARYCODE_DEV_CHAT_BIN
+fi
+
 run smoke 40 "sleep 1200;; action add-project $P1;; sleep 1500;; keys echo hello-tc\\r;; wait-screen hello-tc;; wait-status idle;; expect-project alpha;; hook-latency claude PermissionRequest needs-input;; hook-latency claude Stop idle|done;; quit"
 
 # Actual PTYs, authenticated socket, MCP and shell fallback; never start a paid CLI.
@@ -105,7 +145,7 @@ JSON
     cp "$WORK/data-team-manage/settings.json" "$WORK/data-team-questions/settings.json"
     TC_TEST_QUESTIONS=1 TERNARYCODE_AGENT_HOME="$TEAM" TERNARYCODE_DEV_WAIT=20 run team-questions 65 "sleep 1000;; action add-project $P1;; sleep 1300;; keys python3 $ROOT/scripts/e2e-team.py questions\\r;; wait-tabs 0:2 1:3 2:4;; wait-screen MESSAGES-OK;; wait-screen NATIVE-OK;; dump-pane 2;; wait-screen QUESTIONS-OK;; quit"
     TC_TEST_MANAGE=1 TERNARYCODE_AGENT_HOME="$TEAM" TERNARYCODE_DEV_WAIT=20 run team-manage 75 "sleep 1000;; action add-project $P1;; sleep 1500;; keys python3 $ROOT/scripts/e2e-team.py manage\\r;; wait-screen READY-devin;; dump-pane 2;; wait-tabs 0:2 1:3 2:4;; click session-pane:2;; wait-screen MANAGE-OK;; expect-shown session-pane:3;; expect-hidden session-pane:9;; quit"
-    TC_TEST_MANAGE=1 TERNARYCODE_AGENT_HOME="$TEAM" run team-picker 50 "sleep 1000;; action add-project $P1;; sleep 1400;; action pick;; wait-shown agent:devin;; click agent:codex;; sleep 300;; click run-model;; wait-shown run-model:gpt-luna;; expect-hidden run-model:hidden;; click run-model:gpt-luna;; wait-shown select:run-effort;; click agent:devin;; wait-hidden select:run-effort;; sleep 300;; click run-model;; wait-shown run-model:swe-2-1-high;; click run-model-filter;; keys swe 2.1 high;; sleep 400;; expect-hidden run-model:swe-2-1-xhigh;; shot e2e-model-picker;; click run-model:swe-2-1-high;; sleep 300;; click dialog-ok;; wait-screen READY-devin;; quit"
+    TC_TEST_MANAGE=1 TERNARYCODE_AGENT_HOME="$TEAM" run team-picker 50 "sleep 1000;; action add-project $P1;; sleep 1400;; action pick;; wait-shown agent:claude;; expect-shown agent:antigravity;; expect-hidden agent:opencode;; expect-hidden agent:devin;; expect-hidden agent:gemini;; click agent:codex;; sleep 300;; click run-model;; wait-shown run-model:gpt-luna;; expect-hidden run-model:hidden;; click run-model:gpt-luna;; wait-shown select:run-effort;; click agent:antigravity;; wait-hidden select:run-effort;; sleep 300;; click run-model;; wait-shown run-model:gemini-4-hydrogen-high;; click run-model-filter;; keys hydrogen high;; sleep 400;; expect-hidden run-model:gemini-4-hydrogen-xhigh;; shot e2e-model-picker;; click run-model:gemini-4-hydrogen-high;; sleep 300;; click dialog-ok;; wait-screen READY-agy;; quit"
     mkdir -p "$WORK/data-team-delegate"
     cp "$WORK/data-team-manage/settings.json" "$WORK/data-team-delegate/settings.json"
     TC_TEST_DELEGATE=1 TC_TEST_MANAGE=1 TERNARYCODE_AGENT_HOME="$TEAM" run team-delegate 55 "sleep 1000;; action add-project $P1;; sleep 1300;; goto $P1/src/main.rs 0 4;; wait-active main.rs;; action ide impact;; wait-shown select:delegate-agent;; sleep 300;; click select:delegate-agent;; wait-shown select-opt:delegate-agent:1;; click select-opt:delegate-agent:1;; sleep 300;; click run-model;; wait-shown run-model:gpt-luna;; click run-model:gpt-luna;; wait-shown select:run-effort;; click select:run-effort;; wait-shown select-opt:run-effort:1;; click select-opt:run-effort:1;; sleep 250;; shot e2e-delegate;; click dialog-ok;; wait-tabs 0:2 1:3;; wait-shown session-pane:3;; sleep 700;; click session-pane:3;; wait-screen IMPACT-OK;; quit"

@@ -443,7 +443,10 @@ impl App {
                 let mut it = Item::new(Lead::Agent(preset.agent), preset.name.clone(), Action::RunPreset(preset.id.clone()));
                 it.detail = preset.command.clone();
                 it.mono_detail = true;
-                it.right = Right::Word(self.hooks_note(preset.agent.unwrap_or(AgentKind::Custom)));
+                it.right = Right::Word(match preset.agent {
+                    Some(a) if tc_chat::supported(a) && matches!(preset.id.as_str(), "codex" | "claude" | "antigravity") => t("Chat UI").to_string(),
+                    other => self.hooks_note(other.unwrap_or(AgentKind::Custom)),
+                });
                 it.group = tf("Run agent in {}", &[&project]);
                 items.push(it);
             }
@@ -531,6 +534,7 @@ impl App {
             add(icons::CLOCK, t("Automations"), Action::ToggleAutomations);
             add(icons::PLUS_CIRCLE, t("New Automation…"), Action::NewAutomation(None));
             add(icons::PLAY, t("Run Agent…"), Action::PickPreset);
+            add(icons::TERMINAL, t("Run agent in terminal…"), Action::TerminalPreset);
             add(icons::FOLDER_PLUS, t("Add Project…"), Action::AddProject);
             add(icons::MAGNIFYING_GLASS, t("Find in Pane…"), Action::Find);
             add(icons::MAGNIFYING_GLASS, t("Find in All Panes…"), Action::FindAll);
@@ -688,6 +692,7 @@ impl App {
         // The lines: Mono Small, 14 apart, under the header.
         let lines: Vec<String> = match (file, pane) {
             (Some(f), _) => file_head(f).as_ref().clone(),
+            (None, Some(x)) if x.mode == tc_core::model::PaneMode::Chat => self.chat_preview_lines(x.id, 12),
             (None, Some(x)) => tc_term::core::tail_text(&x.shared, 12),
             _ => Vec::new(),
         };

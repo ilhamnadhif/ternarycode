@@ -973,6 +973,33 @@ impl App {
                         keep = false;
                     }
                 }
+                Dialog::ChatWorktree { source, root, name, base } => {
+                    begin(ui, W_CONFIRM);
+                    let sub = tf("New chat on a separate branch from {}", &[base]);
+                    if header(ui, icons::GIT_BRANCH, p.accent, t("New worktree"), Some(&sub)) {
+                        keep = false;
+                    }
+                    let problem = self.worktree_name_problem(*root, name);
+                    body(ui, |ui| {
+                        field_label(ui, t("Worktree name"));
+                        text_field(ui, name, "", 0.0);
+                        if let Some(problem) = &problem {
+                            ui.colored_label(p.warn, problem);
+                        } else {
+                            ui.label(self.worktree_branch(name.trim()));
+                        }
+                    });
+                    let ready = problem.is_none() && self.chats.contains_key(source);
+                    let (cancel, ok) = footer(ui, None, t("Create worktree"), Confirm::Primary, ready);
+                    if cancel { keep = false; }
+                    if ready && (ok || enter) && let Some(c) = self.chats.get(source) {
+                        let profile = self.panes.get(source).and_then(|p| p.active_profile.clone());
+                        let preset = self.preset_for_agent(c.agent);
+                        let settings = c.fresh_settings();
+                        self.create_worktree(*root, preset.id, name.clone(), base.clone(), None, profile, None, Some(settings));
+                        keep = false;
+                    }
+                }
                 Dialog::Rename(id, name) => {
                     begin(ui, W_CONFIRM);
                     if header(ui, icons::PENCIL_SIMPLE, p.accent, t("Rename project"), None) {
@@ -1452,7 +1479,7 @@ impl App {
         use crate::actions::Launch;
         let p = style::pal(ui);
         let dark = ui.visuals().dark_mode;
-        let presets = self.presets();
+        let presets = self.run_agent_presets();
         let here = self.run_dialog_idle_pane().is_some();
         let project = self.active_project().map(|x| (x.name.clone(), crate::paths::contract_tilde(&x.path), x.path.clone()));
         begin(ui, W_RUN);
@@ -1740,15 +1767,15 @@ impl App {
                             }
                         }
                     });
-                    // Keep Add a preset reachable even when the list overflows.
+                    // Keep the shortcut to preset settings outside the scrolling list.
                     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
                     if resp.hovered() {
                         ui.painter().rect_filled(rect, CornerRadius::same(9), p.hover);
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     let c = if resp.hovered() { p.text } else { p.text_muted };
-                    ui.painter().text(pos2(rect.left() + 12.0 + 7.0, rect.center().y), Align2::CENTER_CENTER, icons::PLUS, style::icon_font(14.0), p.text_faint);
-                    ui.painter().text(pos2(rect.left() + 12.0 + 14.0 + 8.0, rect.center().y), Align2::LEFT_CENTER, t("Add a preset…"), FontId::proportional(style::SMALL), c);
+                    ui.painter().text(pos2(rect.left() + 12.0 + 7.0, rect.center().y), Align2::CENTER_CENTER, icons::GEAR_SIX, style::icon_font(14.0), p.text_faint);
+                    ui.painter().text(pos2(rect.left() + 12.0 + 14.0 + 8.0, rect.center().y), Align2::LEFT_CENTER, t("Settings → Agents"), FontId::proportional(style::SMALL), c);
                     if resp.clicked() {
                         self.actions.push(Action::Integrations);
                         keep = false;

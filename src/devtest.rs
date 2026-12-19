@@ -22,6 +22,7 @@ pub struct Script {
     raised: bool,
     pub passed: usize,
     pub failed: usize,
+    pub remembered_chat: Option<u64>,
 }
 
 impl Script {
@@ -36,6 +37,7 @@ impl Script {
             .unwrap_or_default();
         Self {
             steps,
+            remembered_chat: std::env::var("TERNARYCODE_DEV_CHAT_TAG").ok().and_then(|v| v.parse().ok()),
             ..Default::default()
         }
     }

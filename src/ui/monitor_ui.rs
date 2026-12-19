@@ -161,7 +161,7 @@ impl App {
             pane: Some(pane.id),
             agent,
             profile: agent.and_then(|a| self.resolved_pane_profile_id(pane, a, profiles)),
-            live: pane.alive() && !pane.has_pending_command() && pane.tracker.agent.is_some_and(profiles::supports_profile),
+            live: pane.is_live() && !pane.has_pending_command() && pane.tracker.agent.is_some_and(profiles::supports_profile),
             generation: pane.generation,
             session: pane.agent_session.clone(),
         }
@@ -311,6 +311,9 @@ impl App {
         };
         let profiles = self.effective_profiles();
         let focus = self.usage_focus(&profiles);
+        let profiles: Vec<_> = profiles.into_iter()
+            .filter(|pr| !focus.pane.is_some_and(|id| self.chats.contains_key(&id)) || tc_chat::supported(pr.agent))
+            .collect();
         let mut agents = Vec::new();
         for pr in &profiles {
             if !agents.contains(&pr.agent) { agents.push(pr.agent); }
@@ -654,7 +657,10 @@ impl App {
 
     fn confirm_usage_change(&mut self, ui: &mut Ui, pr: &AgentProfile, choice: Choice, picker: &mut Picker) {
         let p = style::pal(ui);
+        let native = picker.focus.pane.is_some_and(|id| self.chats.contains_key(&id));
         let note = match choice {
+            Choice::Switch if native => t("Resume this conversation with the selected account. Your draft stays in this tab."),
+            Choice::Handoff if native => t("Attach recent conversation context to your next message. Your draft stays in this tab."),
             Choice::Device | Choice::SignIn => t("Changes the shared Antigravity login on this device. Open sessions keep their launch labels."),
             Choice::Switch if pr.agent == AgentKind::Antigravity => t("Restart this tab with the selected device login and discard unsent text. Other Antigravity tabs may need to restart."),
             Choice::Switch => t("Resume this session on the selected account. Unsent text will be discarded."),

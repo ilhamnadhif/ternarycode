@@ -62,7 +62,7 @@ use crate::profiles::{
 
 /// Tracks an interactive `agy acp --login` flow started for `profile_id` so TernaryCode keeps
 /// the profile clearly in `Not signed in` state during browser OAuth, auto-saves the token to OS
-/// keyring vault upon completion, and refreshes live email/quota immediately.
+/// keyring vault upon completion, refreshes live email/quota immediately, and reconnects open Chats.
 #[derive(Clone, Debug)]
 pub struct AgyLoginPending {
     pub profile_id: String,
@@ -469,7 +469,7 @@ impl App {
         let mut active_by_profile: BTreeMap<String, Vec<(PaneId, ProjectId, Status)>> = BTreeMap::new();
         let active_agy_id = self.active_agy_profile_id();
         for pane in self.panes.values_mut() {
-            if !pane.alive() {
+            if !pane.is_live() {
                 continue;
             }
             let Some(agent) = pane.tracker.agent.filter(|a| profiles::supports_profile(*a)) else {
@@ -958,7 +958,7 @@ impl App {
             let branch = proj.git.as_ref().map(|g| g.branch.clone());
             for pane_id in proj.panes() {
                 let Some(pane) = self.panes.get(&pane_id) else { continue };
-                if !pane.alive() {
+                if !pane.is_live() {
                     continue;
                 }
                 let Some(agent) = pane.tracker.agent else { continue };
@@ -1102,6 +1102,7 @@ impl App {
         let source = profiles.iter().find(|p| p.id == current && p.agent == agent)?;
         let candidates = profiles.iter().filter(|p| {
             !profiles::same_login(source, p)
+                && (self.pane_mode(id) != tc_core::model::PaneMode::Chat || tc_chat::supported(p.agent))
                 && (!same_provider || p.agent == agent)
                 && (p.agent != AgentKind::Antigravity || (!self.agy_vault_busy && self.agy_login_pending.is_none()
                 && device.as_deref() == Some(p.id.as_str())))
@@ -1115,6 +1116,9 @@ impl App {
     fn auto_resume(&mut self, ctx: &egui::Context, id: PaneId, next: &str, now: Instant) {
         self.switch_pane_profile_and_resume(ctx, id, next, true);
         if let Some(pane) = self.panes.get_mut(&id) && let Some(banner) = pane.rate_limit.as_mut() {
+            if pane.mode == tc_core::model::PaneMode::Chat && banner.auto_switched_to.as_deref() == Some(next) {
+                return;
+            }
             if let Some(target) = pane.switch_launch.as_ref().filter(|s| s.profile == next) {
                 if target.agent == banner.agent { banner.session_id.clone_from(&target.resume); }
                 banner.auto_switched_to = Some(next.to_owned());
@@ -1223,7 +1227,19 @@ impl App {
         if target.agent == AgentKind::Antigravity && !self.agy_launch_ready(Some(&target.id)) {
             return;
         }
-        self.wake(ctx, pane_id);
+        let is_chat = self.pane_mode(pane_id) == tc_core::model::PaneMode::Chat;
+        if !is_chat {
+            self.wake(ctx, pane_id);
+        }
+        if is_chat && !auto && self.chats.get(&pane_id).is_some_and(|c| c.turn_state.is_busy()
+            && c.turn_state != tc_chat::TurnState::Connecting) {
+            self.toast(t("Stop or wait for the current turn before switching accounts").into());
+            return;
+        }
+        if is_chat && !tc_chat::supported(target.agent) {
+            self.toast_err(t("This provider requires a terminal.").into());
+            return;
+        }
         let profiles = self.effective_profiles();
         let Some((project_id, pane_cwd, from_profile_id, from_agent, mut session_id, task, tail, running)) =
             self.panes.get(&pane_id).map(|p| {
@@ -1236,9 +1252,11 @@ impl App {
                 let from_id = self
                     .resolved_pane_profile_id(p, from_agent, &profiles)
                     .unwrap_or_else(|| from_agent.slug().to_string());
-                let sid = p
-                    .agent_session
-                    .clone()
+                let sid = self
+                    .chats
+                    .get(&pane_id)
+                    .and_then(|c| c.session_id.clone())
+                    .or_else(|| p.agent_session.clone())
                     .or_else(|| p.rate_limit.as_ref().filter(|b| b.agent == from_agent && b.from_profile == from_id)
                         .and_then(|b| b.session_id.clone()));
                 (
@@ -1286,17 +1304,19 @@ impl App {
             let pane = &self.panes[&pane_id];
             let codex = from_agent == AgentKind::Codex;
             #[cfg(target_os = "macos")]
-            if codex && session_id.is_none() && let Some(pid) = pane.agent_foreground_group(from_agent) {
+            if !is_chat && codex && session_id.is_none() && let Some(pid) = pane.agent_foreground_group(from_agent) {
                 session_id = tc_agent::sessions::live_codex_session(pid, &from_root, &pane_cwd);
             }
             // Enter also accepts startup menus. It isn't evidence of a conversation
             // when the only prompt on screen is the empty Codex welcome composer.
             let has_history = task.is_some() || pane.first_task.is_some() || pane.session_title.is_some()
                 || pane.last_words.is_some() || pane.resolve_continue_session;
-            let has_turn = has_history || ((pane.last_prompt.zip(pane.agent_started_at).is_some_and(|(prompt, start)| prompt >= start)
+            let has_turn = if is_chat {
+                self.chats.get(&pane_id).is_some_and(|c| c.has_turns)
+            } else { has_history || ((pane.last_prompt.zip(pane.agent_started_at).is_some_and(|(prompt, start)| prompt >= start)
                 || pane.tracker.status == Status::Running)
-                && !(codex && session_id.is_none() && empty_codex_welcome(&pane.screen_tail(100))));
-            if session_id.is_none() && has_turn && from_agent == AgentKind::Codex
+                && !(codex && session_id.is_none() && empty_codex_welcome(&pane.screen_tail(100)))) };
+            if !is_chat && session_id.is_none() && has_turn && from_agent == AgentKind::Codex
                 && let Some(start) = pane.agent_started_at
                 && let Some(since) = SystemTime::now().checked_sub(start.elapsed() + Duration::from_secs(2))
                 && !self.panes.values().any(|other| other.id != pane_id && other.alive()
@@ -1307,6 +1327,10 @@ impl App {
             }
             // Keep the old CLI and account intact until the new account can resume.
             // A genuinely empty tab can just start the same agent on the new account.
+            if is_chat && !has_turn && self.chats.get(&pane_id).is_some_and(|c| c.items.is_empty() && !c.needs_rehydrate) {
+                // Some providers allocate a provisional ID before the first turn.
+                session_id = None;
+            }
             if let Some(sid) = &session_id {
                 // A manual switch must never send a prompt. Following a restart
                 // only recover a recent interruption, not an old failure in history.
@@ -1320,6 +1344,207 @@ impl App {
                 self.toast_err(t("Switch paused. Could not identify this session yet. Retry after the agent saves it.").into());
                 return;
             }
+        }
+
+        // Pure Chat UI panes switch accounts in-place by stopping the current structured driver,
+        // migrating the session file across isolated roots when same-provider, and reconnecting.
+        if is_chat {
+            let same_agent = from_agent == target.agent;
+            let keep_sid = same_agent && session_id.is_some();
+            let now = Instant::now();
+            if let Some(pane) = self.panes.get_mut(&pane_id) {
+                pane.active_profile = Some(target.id.clone());
+                pane.preset = Some(preset.id.clone());
+                pane.last_agent = Some(target.agent);
+                pane.tracker.agent = Some(target.agent);
+                if auto {
+                    if let Some(banner) = &mut pane.rate_limit {
+                        banner.auto_switched_to = Some(target.id.clone());
+                    }
+                } else {
+                    pane.rate_limit = None;
+                }
+                pane.rate_limit_dismissed = false;
+                pane.limit_ignore_until = Some(now + Duration::from_secs(6));
+                if !keep_sid {
+                    pane.agent_session = None;
+                }
+            }
+            if let Some(proj) = self.project_mut(project_id) {
+                proj.active_profile = Some(target.id.clone());
+                proj.preset = Some(preset.id.clone());
+            }
+            let mut auto_handoff_resume = false;
+            let mut handed_over = false;
+            if same_agent {
+                self.sync_chat_pane_sdk_for_profile(pane_id, target.agent, &target.id);
+                if let Some(chat) = self.chats.get_mut(&pane_id) {
+                    chat.pending_driver_reconnect = false;
+                    chat.recent_sessions.clear();
+                    chat.sessions_loading = false;
+                    chat.stop_driver();
+                    if !keep_sid {
+                        chat.session_id = None;
+                        if !chat.items.is_empty() {
+                            chat.push_system(
+                                format!("Switched account to {} (new session)", target.id),
+                                false,
+                            );
+                        }
+                    }
+                    chat.last_error = None;
+                }
+            } else {
+                let secrets = self.known_profile_secrets();
+                let mut carried_items: Vec<tc_chat::ChatItem> = Vec::new();
+                let mut carried_next_id = 1u64;
+                let mut carried_history: Vec<String> = Vec::new();
+                let mut carried_plan: Vec<tc_chat::PlanStep> = Vec::new();
+                let mut carried_plan_exp: Option<String> = None;
+                let mut pending_handoff: Option<crate::chat::PendingChatHandoff> = None;
+
+                if let Some(old) = self.chats.get_mut(&pane_id) {
+                    old.stop_driver();
+                    let has_convo = old.items.iter().any(|it| {
+                        matches!(
+                            it,
+                            tc_chat::ChatItem::User { .. } | tc_chat::ChatItem::Assistant { .. }
+                        )
+                    });
+                    if has_convo {
+                        let full_md = crate::chat::build_chat_handoff_transcript(
+                            &old.items,
+                            &old.plan,
+                            24_000,
+                        );
+                        let inline_md = crate::chat::build_chat_handoff_transcript(
+                            &old.items,
+                            &old.plan,
+                            6_000,
+                        );
+                        let safe_full = profiles::redact_secrets(&full_md, &secrets);
+                        let safe_inline = profiles::redact_secrets(&inline_md, &secrets);
+                        let handoff_path = profiles::write_chat_handoff_context(
+                            data,
+                            pane_id,
+                            from_agent.label(),
+                            &from_profile_id,
+                            &safe_full,
+                        );
+                        pending_handoff = Some(crate::chat::PendingChatHandoff {
+                            from_agent,
+                            from_profile: from_profile_id.clone(),
+                            handoff_path,
+                            inline_context: safe_inline,
+                        });
+                        handed_over = true;
+                    }
+                    carried_items = std::mem::take(&mut old.items);
+                    for it in &mut carried_items {
+                        match it {
+                            tc_chat::ChatItem::Assistant { done, .. }
+                            | tc_chat::ChatItem::Thinking { done, .. } => *done = true,
+                            tc_chat::ChatItem::ToolCall { status, .. }
+                                if *status == tc_chat::ToolStatus::Running =>
+                            {
+                                *status = tc_chat::ToolStatus::Done;
+                            }
+                            _ => {}
+                        }
+                    }
+                    carried_next_id = old.next_item_id;
+                    carried_history = std::mem::take(&mut old.prompt_history);
+                    carried_plan = std::mem::take(&mut old.plan);
+                    carried_plan_exp = old.plan_explanation.take();
+                }
+
+                let mut fresh = crate::chat::ChatSession::new(target.agent, None, None);
+                fresh.mode = self.default_chat_mode_for(target.agent);
+                if let Some(old) = self.chats.get_mut(&pane_id) {
+                    if pending_handoff.is_none() {
+                        pending_handoff = old.pending_handoff.take();
+                    }
+                    fresh.composer_text = std::mem::take(&mut old.composer_text);
+                    fresh.attachments = std::mem::take(&mut old.attachments);
+                    fresh.queued_prompts = std::mem::take(&mut old.queued_prompts);
+                    fresh.driver_gen = old.driver_gen;
+                }
+                fresh.items = carried_items;
+                fresh.next_item_id = fresh.next_item_id.max(carried_next_id);
+                fresh.prompt_history = carried_history;
+                fresh.plan = carried_plan;
+                fresh.plan_explanation = carried_plan_exp;
+                fresh.pending_handoff = pending_handoff;
+                if handed_over {
+                    let note = if auto {
+                        format!(
+                            "Auto-handed over from {} ({}) to {} ({}) — continuing task…",
+                            from_agent.label(),
+                            from_profile_id,
+                            target.agent.label(),
+                            target.id
+                        )
+                    } else {
+                        format!(
+                            "Switched from {} ({}) to {} ({}) — conversation handed over",
+                            from_agent.label(),
+                            from_profile_id,
+                            target.agent.label(),
+                            target.id
+                        )
+                    };
+                    fresh.push_system(note, false);
+                    auto_handoff_resume = auto;
+                } else {
+                    fresh.push_system(
+                        format!("Switched to {} ({})", target.agent.label(), target.id),
+                        false,
+                    );
+                }
+                self.chats.insert(pane_id, fresh);
+            }
+            if same_agent {
+                self.ensure_chat_driver_silent(pane_id);
+            } else {
+                self.sync_chat_pane_sdk_for_profile(pane_id, target.agent, &target.id);
+                self.ensure_chat_driver(pane_id);
+            }
+            if auto && keep_sid {
+                self.continue_chat_after_limit(pane_id, t("Continue the interrupted task").into(),
+                    "Continue the last task interrupted by the usage limit. Check what already completed and do not repeat completed actions.".into());
+            } else if auto_handoff_resume {
+                let prompt = format!(
+                    "Continue the interrupted task from {} ({}). Pick up right where the previous agent stopped.",
+                    from_agent.label(),
+                    from_profile_id
+                );
+                self.continue_chat_after_limit(
+                    pane_id,
+                    format!("Continue task from {}", from_profile_id),
+                    prompt,
+                );
+            }
+            let msg = if auto && handed_over {
+                format!("Auto-handed over to {} ({})", target.agent.label(), target.id)
+            } else if auto {
+                format!("Auto-switched to {}", target.id)
+            } else if handed_over {
+                format!("Handed over to {} ({})", target.agent.label(), target.id)
+            } else {
+                format!("Switched account to {}", target.id)
+            };
+            self.push_agent_log(
+                LogLevel::Failover,
+                Some(project_id),
+                Some(pane_id),
+                Some(target.id.clone()),
+                msg.clone(),
+            );
+            self.toast_ok(msg);
+            self.force_usage_refresh_now(ctx, target.agent == AgentKind::Antigravity);
+            self.mark_dirty();
+            self.push_companion_now();
+            return;
         }
 
         if let Some(a) = self.live_automation(pane_id).filter(|a| a.agent == target.agent)
@@ -1493,7 +1718,7 @@ impl App {
         if let Some(live) = self
             .panes
             .values()
-            .find(|p| p.alive() && p.project == project && p.tracker.agent == Some(agent) && p.agent_session.as_deref() == Some(session_id.as_str()))
+            .find(|p| p.is_live() && p.project == project && p.tracker.agent == Some(agent) && p.agent_session.as_deref() == Some(session_id.as_str()))
             .map(|p| p.id)
         {
             if agent == AgentKind::Codex && let Some(dest) = &profile_id
@@ -1518,6 +1743,10 @@ impl App {
             p.active_profile = Some(prof_id.clone());
         }
         let preset = self.preset_for_agent(agent);
+        if tc_chat::supported(agent) {
+            self.create_native_tab(ctx, project, agent, profile_id, Some(session_id));
+            return;
+        }
         // A conversation opens in a tab of its own, a new session in the sidebar: never in a
         // shell in use (one whose agent quit included). Only a shell nobody used yet is taken.
         let place = if self.fresh_command_pane().is_some() { 0 } else { 3 };
@@ -1606,8 +1835,12 @@ impl App {
             .or_else(|| all.iter().find(|p| p.enabled))
             .cloned();
         let agent = profile.as_ref().map(|p| p.agent).unwrap_or(AgentKind::Claude);
-        let preset = self.preset_for_agent(agent);
-        self.run_agent_preset_with_profile(ctx, preset, Launch::New, Some(0), profile.map(|p| p.id));
+        if tc_chat::supported(agent) {
+            self.create_native_tab(ctx, project, agent, profile.map(|p| p.id), None);
+        } else {
+            let preset = self.preset_for_agent(agent);
+            self.run_agent_preset_with_profile(ctx, preset, Launch::New, Some(0), profile.map(|p| p.id));
+        }
     }
 
     fn can_open_login_terminal(&self) -> bool {
@@ -2028,6 +2261,18 @@ impl App {
     pub fn handle_companion_cmd(&mut self, ctx: &egui::Context, cmd: CompanionCmd) {
         match cmd {
             CompanionCmd::SendInput { pane, text, enter } => {
+                if self.pane_mode(pane) == tc_core::model::PaneMode::Chat {
+                    if let Some(p) = self.panes.get_mut(&pane) {
+                        p.remote_opened = true;
+                    }
+                    let clean = text.replace("\r\n", "\n");
+                    let clean = if enter { clean.trim_end_matches(['\r', '\n']) } else { clean.as_str() };
+                    if !clean.is_empty() {
+                        self.send_prompt_to_pane(ctx, pane, clean, enter);
+                    }
+                    self.push_companion_now();
+                    return;
+                }
                 self.wake(ctx, pane);
                 if let Some(p) = self.panes.get_mut(&pane) {
                     p.remote_opened = true;
@@ -2071,6 +2316,41 @@ impl App {
                     self.dismiss_pane_rate_limit(pane, Instant::now());
                     return;
                 }
+                if self.pane_mode(pane) == tc_core::model::PaneMode::Chat {
+                    match kind {
+                        QuickRemoteAction::Approve => {
+                            if let Some(app) = self.chats.get(&pane).and_then(|c| c.pending_approval.clone()) {
+                                let opt_id = app
+                                    .options
+                                    .iter()
+                                    .find(|o| o.decision == tc_chat::ApprovalDecision::AllowOnce)
+                                    .map(|o| o.id.clone());
+                                self.chat_resolve_approval(pane, app.request_id, tc_chat::ApprovalDecision::AllowOnce, opt_id);
+                            }
+                        }
+                        QuickRemoteAction::Reject => {
+                            if let Some(app) = self.chats.get(&pane).and_then(|c| c.pending_approval.clone()) {
+                                let opt_id = app
+                                    .options
+                                    .iter()
+                                    .find(|o| o.decision == tc_chat::ApprovalDecision::Deny)
+                                    .map(|o| o.id.clone());
+                                self.chat_resolve_approval(pane, app.request_id, tc_chat::ApprovalDecision::Deny, opt_id);
+                            } else if let Some(c) = self.chats.get_mut(&pane)
+                                && c.pending_question.is_some()
+                            {
+                                c.pending_question = None;
+                                c.turn_state = tc_chat::TurnState::Idle;
+                            }
+                        }
+                        QuickRemoteAction::Interrupt => {
+                            self.chat_stop(pane);
+                        }
+                        QuickRemoteAction::DismissLimit => unreachable!(),
+                    }
+                    self.push_companion_now();
+                    return;
+                }
                 // Approve and Reject on a question the screen shows pick its Yes or No line:
                 // Enter takes whichever line the cursor is on (Claude Code's trust question
                 // starts on "No, exit").
@@ -2108,6 +2388,51 @@ impl App {
                 self.push_companion_now();
             }
             CompanionCmd::Answer { pane, prompt_id, form_id, option, text, checked, cancel } => {
+                if self.pane_mode(pane) == tc_core::model::PaneMode::Chat {
+                    if let Some(app) = self.chats.get(&pane).and_then(|c| c.pending_approval.clone()) {
+                        let has_session = app.options.iter().any(|o| o.decision == tc_chat::ApprovalDecision::AllowSession);
+                        let decision = if cancel {
+                            tc_chat::ApprovalDecision::Deny
+                        } else if option == Some(0) {
+                            tc_chat::ApprovalDecision::AllowOnce
+                        } else if option == Some(1) && has_session {
+                            tc_chat::ApprovalDecision::AllowSession
+                        } else {
+                            tc_chat::ApprovalDecision::Deny
+                        };
+                        let opt_id = app.options.iter().find(|o| o.decision == decision).map(|o| o.id.clone());
+                        self.chat_resolve_approval(pane, app.request_id, decision, opt_id);
+                    } else if self.chats.get(&pane).is_some_and(|c| c.pending_question.is_some()) {
+                        if cancel {
+                            if let Some(c) = self.chats.get_mut(&pane) {
+                                c.pending_question = None;
+                                c.turn_state = tc_chat::TurnState::Idle;
+                            }
+                        } else {
+                            let answer_text = text.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or_else(|| {
+                                let c = self.chats.get(&pane)?;
+                                let q = c.pending_question.as_ref()?;
+                                let step = c.question_draft.active_step.min(q.questions.len().saturating_sub(1));
+                                let qi = q.questions.get(step).or_else(|| q.questions.first())?;
+                                if let Some(ch) = checked.as_ref().filter(|v| !v.is_empty()) {
+                                    let labels: Vec<&str> = ch.iter().filter_map(|&ix| qi.options.get(ix).map(|o| o.label.as_str())).collect();
+                                    (!labels.is_empty()).then(|| labels.join(", "))
+                                } else {
+                                    option.and_then(|ix| qi.options.get(ix).map(|o| o.label.clone()))
+                                }
+                            });
+                            if let Some(ans) = answer_text {
+                                if let Some(c) = self.chats.get_mut(&pane) {
+                                    c.pending_question = None;
+                                    c.turn_state = tc_chat::TurnState::Idle;
+                                }
+                                self.chat_send_prompt(pane, ans);
+                            }
+                        }
+                    }
+                    self.push_companion_now();
+                    return;
+                }
                 if let Err(e) = self.start_answer(ctx, pane, Some((&prompt_id, form_id.as_deref())), option, text.as_deref(), checked.as_deref(), cancel) {
                     self.push_agent_log(LogLevel::Warn, None, Some(pane), None, format!("Phone answer not sent: {e}"));
                 }
@@ -2272,7 +2597,12 @@ impl App {
                 let supports_profiles = pane_agent.is_some_and(profiles::supports_profile);
                 // The agents the phone wraps: what they ask and what they are doing.
                 let wrapped = pane_agent.filter(|a| profiles::supports_profile(*a));
-                let (output, prompt, activity) = if wrapped.is_some() || p.tracker.status == Status::NeedsInput {
+                let (output, prompt, activity) = if p.mode == tc_core::model::PaneMode::Chat {
+                    let tail = self.chat_preview_lines(p.id, 45).join("\n");
+                    let output = profiles::redact_secrets(&tail, &secrets);
+                    let (prompt, activity) = self.chat_companion_prompt_and_activity(p.id, &secrets);
+                    (output, prompt, activity)
+                } else if wrapped.is_some() || p.tracker.status == Status::NeedsInput {
                     let (screen, cols) = p.screen_and_cols();
                     let tail_slice = tail_n_lines(&screen, 45);
                     let output = profiles::redact_secrets(tail_slice, &secrets);
@@ -2516,7 +2846,7 @@ impl App {
         let active_panes = self
             .panes
             .values()
-            .filter(|p| p.alive() && matches!(p.tracker.status, Status::Running | Status::NeedsInput)
+            .filter(|p| p.is_live() && matches!(p.tracker.status, Status::Running | Status::NeedsInput)
                 && p.tracker.agent.is_some_and(|a| provider.is_none_or(|selected| a == selected)))
             .count();
         (running.max(active_panes), limited)
@@ -2663,10 +2993,11 @@ impl App {
                     if let Some(pane) = self.panes.get(pane_id)
                         && matches!(pane.tracker.status, Status::Failed(_))
                     {
-                        let msg = pane
-                            .tracker
-                            .message
-                            .as_deref()
+                        let msg = self
+                            .chats
+                            .get(pane_id)
+                            .and_then(|c| c.last_error.as_deref())
+                            .or(pane.tracker.message.as_deref())
                             .map(str::trim)
                             .filter(|s| !s.is_empty());
                         let proj = self.project_label(*pid);
@@ -2690,6 +3021,17 @@ impl App {
             }
             _ => None,
         }
+    }
+
+    /// Number of open live Antigravity Chat panes (for restart hint after manual account switch).
+    pub fn open_agy_chat_count(&self) -> usize {
+        self.panes
+            .values()
+            .filter(|p| {
+                p.mode == tc_core::model::PaneMode::Chat
+                    && self.chats.get(&p.id).is_some_and(|c| c.agent == AgentKind::Antigravity)
+            })
+            .count()
     }
 
     /// Snapshots the currently active `agy` OS keyring login into vault slot `profile_id`.
@@ -2811,7 +3153,7 @@ impl App {
     }
 
     /// Checks OS keyring after interactive `agy acp --login` completes (or when its pane closes/logs)
-    /// and automatically saves the credential to vault and refreshes quota.
+    /// and automatically saves the credential to vault, refreshes quota, and reconnects Chats.
     pub fn finalize_agy_profile_login(
         &mut self,
         ctx: &egui::Context,
@@ -2919,6 +3261,34 @@ impl App {
         true
     }
 
+    /// Starts any Antigravity chat drivers whose spawn was deferred while a vault operation or
+    /// one-time macOS Keychain ACL migration was in flight.
+    fn resume_deferred_agy_chats(&mut self) {
+        if self.agy_vault_busy || self.agy_login_pending.is_some() {
+            return;
+        }
+        let deferred: Vec<(PaneId, bool)> = self
+            .chats
+            .iter()
+            .filter(|(_, c)| {
+                c.agent == AgentKind::Antigravity
+                    && c.driver.is_none()
+                    && c.pending_driver_reconnect
+            })
+            .map(|(&pid, c)| (pid, c.turn_state == tc_chat::TurnState::Connecting))
+            .collect();
+        for (pane_id, set_connecting) in deferred {
+            if let Some(chat) = self.chats.get_mut(&pane_id) {
+                chat.pending_driver_reconnect = false;
+            }
+            if set_connecting {
+                self.ensure_chat_driver(pane_id);
+            } else {
+                self.ensure_chat_driver_silent(pane_id);
+            }
+        }
+    }
+
     /// Restores the active Antigravity profile's live OS keyring slot from TernaryCode's vault if
     /// `gemini / antigravity` is missing or corrupted (attempted at most once per active profile).
     pub fn agy_repair_active_from_vault(&mut self) {
@@ -2951,6 +3321,72 @@ impl App {
             let _ = tx.send(AppMsg::AgyVault(outcome));
             ctx.request_repaint();
         });
+    }
+
+    /// Silently reconnects open Antigravity Chat drivers under the active OS keyring account while
+    /// updating SDK model catalogs in place immediately and keeping `TurnState::Idle` (no session
+    /// restart UI). Busy panes finish their active turn cleanly and reconnect right after `TurnCompleted`.
+    fn reconnect_agy_chats_seamlessly(&mut self, target_profile_id: &str) -> (usize, usize) {
+        let agy_panes: Vec<(PaneId, bool)> = self
+            .panes
+            .values()
+            .filter_map(|p| {
+                if p.mode != tc_core::model::PaneMode::Chat {
+                    return None;
+                }
+                let chat = self.chats.get(&p.id)?;
+                if chat.agent != AgentKind::Antigravity {
+                    return None;
+                }
+                Some((p.id, chat.turn_state.is_busy()))
+            })
+            .collect();
+        let mut reconnected = 0usize;
+        let mut deferred_busy = 0usize;
+        for (pane_id, busy) in agy_panes {
+            if busy {
+                if let Some(chat) = self.chats.get_mut(&pane_id) {
+                    chat.pending_driver_reconnect = true;
+                    chat.sdk_syncing = true;
+                }
+                deferred_busy += 1;
+                continue;
+            }
+            if let Some(pane) = self.panes.get_mut(&pane_id) {
+                pane.active_profile = Some(target_profile_id.to_owned());
+            }
+            self.sync_chat_pane_sdk_for_profile(pane_id, AgentKind::Antigravity, target_profile_id);
+            if let Some(chat) = self.chats.get_mut(&pane_id) {
+                chat.pending_driver_reconnect = false;
+                chat.stop_driver();
+                chat.last_error = None;
+            }
+            self.ensure_chat_driver_silent(pane_id);
+            reconnected += 1;
+        }
+        (reconnected, deferred_busy)
+    }
+
+    /// Manually reconnects open Antigravity Chat drivers under the active OS keyring account while
+    /// preserving each pane's existing conversation session and history.
+    pub fn agy_restart_idle_chats(&mut self) {
+        let active_id = self.active_agy_profile_id().unwrap_or_else(|| "agy1".to_string());
+        let (reconnected, deferred_busy) = self.reconnect_agy_chats_seamlessly(&active_id);
+        if reconnected > 0 && deferred_busy > 0 {
+            self.toast_ok(format!(
+                "Reconnected {reconnected} Antigravity chat(s) on the same session ({deferred_busy} busy turn(s) will reconnect when done)."
+            ));
+        } else if reconnected > 0 {
+            self.toast_ok(format!(
+                "Reconnected {reconnected} Antigravity chat(s) on the active account (session preserved)."
+            ));
+        } else if deferred_busy > 0 {
+            self.toast(format!(
+                "{deferred_busy} busy Antigravity chat(s) will reconnect automatically when their turn finishes."
+            ));
+        } else {
+            self.toast("No open Antigravity chats to reconnect.".into());
+        }
     }
 
     /// Applies the outcome of a background manual Antigravity keyring vault operation.
@@ -3000,11 +3436,18 @@ impl App {
                 self.force_usage_refresh_now(ctx, true);
                 if let Some((handoff_pane, generation, session, handoff_id)) = self.pending_agy_pane_handoff.take()
                     && handoff_id == id
-                    && self.panes.get(&handoff_pane).is_some_and(|p| p.alive() && p.generation == generation
+                    && self.panes.get(&handoff_pane).is_some_and(|p| p.is_live() && p.generation == generation
                         && p.agent_session == session && p.tracker.agent.is_some() && !p.has_pending_command())
                 {
-                    self.switch_pane_profile_and_resume(ctx, handoff_pane, &handoff_id, false);
+                    let is_busy = self
+                        .chats
+                        .get(&handoff_pane)
+                        .is_some_and(|c| c.turn_state.is_busy());
+                    if !is_busy {
+                        self.switch_pane_profile_and_resume(ctx, handoff_pane, &handoff_id, false);
+                    }
                 }
+                self.reconnect_agy_chats_seamlessly(&id);
                 self.toast_ok(tf("Antigravity device login: {}. Refreshing quota…", &[&id]));
             }
             crate::agy_vault::AgyVaultOutcome::PreparedProfileLogin {
@@ -3036,6 +3479,7 @@ impl App {
                 self.agy_quota_retry_at = None;
                 self.agy_quota_fail_streak = 0;
                 self.pending_agy_pane_handoff = None;
+                self.delete_profile_sdk_cache(AgentKind::Antigravity, &target_id);
                 if let Some(rt) = self.profiles_rt.get_mut(&target_id) {
                     rt.usage = tc_agent::sessions::ProfileUsageReport { signed_in: Some(false), ..Default::default() };
                     rt.live_plan_type = None;
@@ -3079,6 +3523,7 @@ impl App {
                     rt.usage.signed_in = Some(true);
                 }
                 self.force_usage_refresh_now(ctx, true);
+                let _ = self.reconnect_agy_chats_seamlessly(&id);
                 self.toast_ok(format!("Signed in to {id} and saved to OS keyring vault."));
             }
             crate::agy_vault::AgyVaultOutcome::LoginIncomplete { id } => {
@@ -3104,9 +3549,11 @@ impl App {
                 self.agy_unauthenticated.remove(&id);
                 self.agy_live_acl_migration_attempted = false;
                 self.force_usage_refresh_now(ctx, true);
+                let _ = self.reconnect_agy_chats_seamlessly(&id);
                 self.toast_ok(format!("Restored {id} credential into OS keyring."));
             }
             crate::agy_vault::AgyVaultOutcome::LiveAclMigrated { migrated } => {
+                self.resume_deferred_agy_chats();
                 if migrated || !recently_polled_agy(Duration::from_secs(45)) {
                     self.force_usage_refresh_now(ctx, true);
                 }
@@ -3148,8 +3595,238 @@ impl App {
                 {
                     self.agy_login_pending = None;
                 }
+                self.resume_deferred_agy_chats();
                 self.toast_err(err);
             }
+        }
+    }
+}
+
+/// Non-secret cached SDK model/effort/mode catalog per account profile (`<agent>:<profile_id>`)
+/// so switching accounts (e.g. Pro <-> Free) updates selectable models in 0ms without delay.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ProfileSdkCatalog {
+    pub models: Vec<tc_chat::ModelOption>,
+    pub efforts: Vec<String>,
+    pub modes: Vec<tc_chat::ModeOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+}
+
+impl App {
+    fn profile_sdk_cache_path() -> std::path::PathBuf {
+        paths::data_dir().join("profile_sdk_cache.json")
+    }
+
+    pub(crate) fn profile_sdk_cache_key(agent: AgentKind, profile_id: &str) -> String {
+        format!("{}:{}", agent.slug(), profile_id)
+    }
+
+    pub fn load_profile_sdk_cache(&mut self) {
+        let map: BTreeMap<String, ProfileSdkCatalog> =
+            tc_core::persist::load_json(&Self::profile_sdk_cache_path());
+        if !map.is_empty() {
+            self.profile_sdk_cache = map.into_iter().collect();
+        }
+    }
+
+    fn save_profile_sdk_cache_disk(&self) {
+        let ordered: BTreeMap<String, ProfileSdkCatalog> = self
+            .profile_sdk_cache
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let _ = tc_core::persist::save_json(&Self::profile_sdk_cache_path(), &ordered);
+    }
+
+    pub(crate) fn delete_profile_sdk_cache(&mut self, agent: AgentKind, profile_id: &str) {
+        let key = Self::profile_sdk_cache_key(agent, profile_id);
+        if self.profile_sdk_cache.remove(&key).is_some() {
+            self.save_profile_sdk_cache_disk();
+        }
+    }
+
+    pub(crate) fn rename_profile_sdk_cache(&mut self, agent: AgentKind, old_id: &str, new_id: &str) {
+        let old_key = Self::profile_sdk_cache_key(agent, old_id);
+        let new_key = Self::profile_sdk_cache_key(agent, new_id);
+        if let Some(v) = self.profile_sdk_cache.remove(&old_key) {
+            self.profile_sdk_cache.insert(new_key, v);
+            self.save_profile_sdk_cache_disk();
+        }
+    }
+
+    pub(crate) fn record_chat_pane_sdk_catalog(&mut self, pane_id: PaneId) {
+        let Some((
+            agent,
+            models,
+            efforts,
+            modes,
+            model,
+            driver_ready,
+            pending_reconnect,
+            sdk_syncing,
+            driver_profile_id,
+        )) = self.chats.get(&pane_id).map(|c| {
+            (
+                c.agent,
+                c.models.clone(),
+                c.efforts.clone(),
+                c.modes.clone(),
+                c.model.clone(),
+                c.driver_ready,
+                c.pending_driver_reconnect,
+                c.sdk_syncing,
+                c.driver_profile_id.clone(),
+            )
+        }) else {
+            return;
+        };
+        // Never cache synthetic `"default"` placeholder rows as an account's real SDK catalog.
+        if !models.iter().any(|m| !m.id.eq_ignore_ascii_case("default")) {
+            return;
+        }
+        let profiles = self.effective_profiles();
+        let prof_id = self
+            .panes
+            .get(&pane_id)
+            .and_then(|pn| self.resolved_pane_profile_id(pn, agent, &profiles))
+            .or_else(|| (agent == AgentKind::Antigravity).then(|| self.active_agy_profile_id()).flatten());
+        let Some(prof_id) = prof_id else {
+            return;
+        };
+        // Never overwrite the newly active account's cache with an outgoing or unready driver's catalog.
+        if !should_record_sdk_catalog(
+            driver_ready,
+            pending_reconnect,
+            sdk_syncing,
+            driver_profile_id.as_deref(),
+            &prof_id,
+        ) {
+            return;
+        }
+        let key = Self::profile_sdk_cache_key(agent, &prof_id);
+        let selected_valid = model
+            .as_deref()
+            .and_then(|m| {
+                models
+                    .iter()
+                    .find(|opt| opt.id.eq_ignore_ascii_case(m))
+                    .map(|opt| opt.id.clone())
+                    .or_else(|| tc_chat::resolve_model_id(&models, m))
+            })
+            .or_else(|| {
+                self.profile_sdk_cache
+                    .get(&key)
+                    .and_then(|prev| prev.default_model.as_deref())
+                    .and_then(|m| tc_chat::resolve_model_id(&models, m))
+            })
+            .or_else(|| models.first().map(|m| m.id.clone()));
+        let next = ProfileSdkCatalog {
+            models,
+            efforts,
+            modes,
+            default_model: selected_valid,
+        };
+        if self.profile_sdk_cache.get(&key) != Some(&next) {
+            self.profile_sdk_cache.insert(key, next.clone());
+            self.save_profile_sdk_cache_disk();
+        }
+        // Keep any other open Chat pane bound to the same `(agent, prof_id)` that is still
+        // showing placeholders or awaiting driver completion in sync immediately.
+        let sibling_panes: Vec<PaneId> = self
+            .chats
+            .iter()
+            .filter_map(|(&other_id, c)| {
+                if other_id == pane_id
+                    || c.agent != agent
+                    || c.driver_ready
+                    || (!c.sdk_syncing && c.models.iter().any(|m| !m.id.eq_ignore_ascii_case("default")))
+                {
+                    return None;
+                }
+                let resolved = if agent == AgentKind::Antigravity {
+                    self.active_agy_profile_id()
+                } else {
+                    self.panes
+                        .get(&other_id)
+                        .and_then(|pn| self.resolved_pane_profile_id(pn, agent, &profiles))
+                };
+                (resolved.as_deref() == Some(prof_id.as_str())).then_some(other_id)
+            })
+            .collect();
+        for other_id in sibling_panes {
+            if let Some(other) = self.chats.get_mut(&other_id) {
+                other.apply_profile_sdk_catalog(&next);
+            }
+        }
+    }
+
+    /// Derives an Antigravity account's model catalog from its live/cached quota groups and any
+    /// known Antigravity `ProfileSdkCatalog` entries when the target account hasn't opened Chat yet.
+    pub(crate) fn synthesize_agy_catalog_from_quota(&self, profile_id: &str) -> Option<ProfileSdkCatalog> {
+        let rt = self.profiles_rt.get(profile_id)?;
+        synthesize_agy_catalog_from_groups(&rt.usage.quota_groups, &self.profile_sdk_cache)
+    }
+
+    /// Reconciles `profile_sdk_cache["antigravity:{profile_id}"]` against `profile_id`'s
+    /// latest `quota_groups` so a previously-poisoned or downgraded tier cache self-heals cleanly.
+    pub(crate) fn reconcile_agy_catalog_with_quota(&mut self, profile_id: &str) -> bool {
+        let Some(groups) = self.profiles_rt.get(profile_id).map(|rt| rt.usage.quota_groups.clone()) else {
+            return false;
+        };
+        if groups.is_empty() {
+            return false;
+        }
+        let key = Self::profile_sdk_cache_key(AgentKind::Antigravity, profile_id);
+        let next = if let Some(existing) = self.profile_sdk_cache.get(&key) {
+            prune_catalog_models_by_groups(existing, &groups)
+        } else {
+            synthesize_agy_catalog_from_groups(&groups, &self.profile_sdk_cache)
+        };
+        let Some(next) = next else {
+            return false;
+        };
+        if self.profile_sdk_cache.get(&key) != Some(&next) {
+            self.profile_sdk_cache.insert(key, next);
+            self.save_profile_sdk_cache_disk();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn sync_chat_pane_sdk_for_profile(
+        &mut self,
+        pane_id: PaneId,
+        agent: AgentKind,
+        profile_id: &str,
+    ) {
+        let key = Self::profile_sdk_cache_key(agent, profile_id);
+        let cached = self
+            .profile_sdk_cache
+            .get(&key)
+            .cloned()
+            .map(|cat| {
+                if agent == AgentKind::Antigravity
+                    && let Some(groups) = self.profiles_rt.get(profile_id).map(|rt| &rt.usage.quota_groups)
+                    && let Some(pruned) = prune_catalog_models_by_groups(&cat, groups)
+                {
+                    return pruned;
+                }
+                cat
+            })
+            .or_else(|| {
+                (agent == AgentKind::Antigravity)
+                    .then(|| self.synthesize_agy_catalog_from_quota(profile_id))
+                    .flatten()
+            });
+        let Some(chat) = self.chats.get_mut(&pane_id) else {
+            return;
+        };
+        if let Some(ref catalog) = cached {
+            chat.apply_profile_sdk_catalog(catalog);
+        } else {
+            chat.reset_models_for_uncached_account_switch();
         }
     }
 }
@@ -3224,6 +3901,144 @@ pub(crate) struct ProfileUsageApplyResult {
     pub clear_limit: bool,
 }
 
+fn should_record_sdk_catalog(
+    driver_ready: bool,
+    pending_reconnect: bool,
+    sdk_syncing: bool,
+    driver_profile_id: Option<&str>,
+    active_profile_id: &str,
+) -> bool {
+    driver_ready
+        && !pending_reconnect
+        && !sdk_syncing
+        && driver_profile_id == Some(active_profile_id)
+}
+
+pub(crate) fn catalog_has_disallowed_models(
+    models: &[tc_chat::ModelOption],
+    groups: &[tc_agent::sessions::QuotaGroup],
+) -> bool {
+    let allowed_names = extract_allowed_model_names(groups);
+    if allowed_names.is_empty() {
+        return false;
+    }
+    models
+        .iter()
+        .filter(|m| !m.id.eq_ignore_ascii_case("default"))
+        .any(|m| !quota_allows_model(&allowed_names, m))
+}
+
+fn extract_allowed_model_names(groups: &[tc_agent::sessions::QuotaGroup]) -> Vec<String> {
+    let mut allowed_names: Vec<String> = Vec::new();
+    for g in groups {
+        let Some(desc) = g.description.as_deref() else {
+            continue;
+        };
+        let list_part = desc.split_once(':').map(|(_, rhs)| rhs).unwrap_or(desc);
+        for raw in list_part.split(',') {
+            let norm = raw.trim().to_ascii_lowercase();
+            if !norm.is_empty() && !allowed_names.contains(&norm) {
+                allowed_names.push(norm);
+            }
+        }
+    }
+    allowed_names
+}
+
+fn quota_allows_model(allowed_names: &[String], m: &tc_chat::ModelOption) -> bool {
+    let lbl = m.label.trim().to_ascii_lowercase();
+    let id = m.id.trim().to_ascii_lowercase();
+    if allowed_names.iter().any(|a| *a == lbl || *a == id) {
+        return true;
+    }
+    // `agy usage --json` reports base Gemini/3P models (`Gemini 4 Neon`, ...) and omits
+    // `Orchestrator (<tier>)` labels, so match Orchestrator entries against their tier name.
+    if let Some(tier) = lbl
+        .strip_prefix("orchestrator (")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        return allowed_names
+            .iter()
+            .any(|a| a == tier || a.ends_with(&format!(" {tier}")));
+    }
+    false
+}
+
+fn prune_catalog_models_by_groups(
+    catalog: &ProfileSdkCatalog,
+    groups: &[tc_agent::sessions::QuotaGroup],
+) -> Option<ProfileSdkCatalog> {
+    let allowed_names = extract_allowed_model_names(groups);
+    if allowed_names.is_empty() {
+        return None;
+    }
+    let matched: Vec<tc_chat::ModelOption> = catalog
+        .models
+        .iter()
+        .filter(|m| quota_allows_model(&allowed_names, m))
+        .cloned()
+        .collect();
+    if matched.is_empty() {
+        return None;
+    }
+    let default_model = catalog
+        .default_model
+        .as_deref()
+        .and_then(|d| tc_chat::resolve_model_id(&matched, d))
+        .or_else(|| matched.first().map(|m| m.id.clone()));
+    Some(ProfileSdkCatalog {
+        models: matched,
+        efforts: catalog.efforts.clone(),
+        modes: catalog.modes.clone(),
+        default_model,
+    })
+}
+
+fn synthesize_agy_catalog_from_groups(
+    groups: &[tc_agent::sessions::QuotaGroup],
+    cache: &std::collections::HashMap<String, ProfileSdkCatalog>,
+) -> Option<ProfileSdkCatalog> {
+    let allowed_names = extract_allowed_model_names(groups);
+    if allowed_names.is_empty() {
+        return None;
+    }
+    let mut known_models: Vec<tc_chat::ModelOption> = Vec::new();
+    let mut known_efforts: Vec<String> = Vec::new();
+    let mut known_modes: Vec<tc_chat::ModeOption> = Vec::new();
+    for (k, cat) in cache {
+        if !k.starts_with("antigravity:") {
+            continue;
+        }
+        for m in &cat.models {
+            if !known_models.iter().any(|x| x.id == m.id) {
+                known_models.push(m.clone());
+            }
+        }
+        if known_efforts.is_empty() && !cat.efforts.is_empty() {
+            known_efforts = cat.efforts.clone();
+        }
+        if known_modes.is_empty() && !cat.modes.is_empty() {
+            known_modes = cat.modes.clone();
+        }
+    }
+    let matched: Vec<tc_chat::ModelOption> = known_models
+        .into_iter()
+        .filter(|m| quota_allows_model(&allowed_names, m))
+        .collect();
+    if matched.is_empty() {
+        return None;
+    }
+    let default_model = matched.first().map(|m| m.id.clone());
+    Some(ProfileSdkCatalog {
+        models: matched,
+        efforts: known_efforts,
+        modes: known_modes,
+        default_model,
+    })
+}
+
 #[cfg(test)]
 mod status_slug_tests {
     use super::*;
@@ -3286,6 +4101,110 @@ mod status_slug_tests {
         let unset = profiles::profile_unset_env(&prof);
         assert!(unset.contains(&"CLAUDE_CODE_OAUTH_TOKEN"));
         assert!(unset.contains(&"ANTHROPIC_API_KEY"));
+    }
+
+    #[test]
+    fn synthesize_agy_catalog_filters_models_strictly_by_account_quota_groups() {
+        let mut cache = std::collections::HashMap::new();
+        cache.insert(
+            "antigravity:agy1".into(),
+            ProfileSdkCatalog {
+                models: vec![
+                    tc_chat::ModelOption {
+                        id: "gemini-4-neon".into(),
+                        label: "Gemini 4 Neon".into(),
+                        tag: None,
+                        efforts: vec!["low".into(), "high".into()],
+                    },
+                    tc_chat::ModelOption {
+                        id: "gemini-4-hydrogen".into(),
+                        label: "Gemini 4 Hydrogen".into(),
+                        tag: None,
+                        efforts: vec!["low".into(), "high".into()],
+                    },
+                    tc_chat::ModelOption {
+                        id: "claude-opus-5-5".into(),
+                        label: "Claude Opus 5.5".into(),
+                        tag: None,
+                        efforts: vec![],
+                    },
+                ],
+                efforts: vec!["low".into(), "high".into()],
+                modes: tc_chat::fallback_modes(AgentKind::Antigravity),
+                default_model: Some("gemini-4-neon".into()),
+            },
+        );
+        let free_groups = vec![tc_agent::sessions::QuotaGroup {
+            name: "Gemini Models".into(),
+            description: Some("Models within this group: Gemini 4 Hydrogen".into()),
+            buckets: vec![],
+        }];
+        let synthesized = synthesize_agy_catalog_from_groups(&free_groups, &cache).unwrap();
+        assert_eq!(synthesized.models.len(), 1);
+        assert_eq!(synthesized.models[0].id, "gemini-4-hydrogen");
+        assert_eq!(synthesized.default_model.as_deref(), Some("gemini-4-hydrogen"));
+    }
+
+    #[test]
+    fn sdk_catalog_record_guard_blocks_stale_and_cross_account_writes() {
+        assert!(should_record_sdk_catalog(true, false, false, Some("agy5"), "agy5"));
+        assert!(!should_record_sdk_catalog(true, false, false, Some("agy1"), "agy5"));
+        assert!(!should_record_sdk_catalog(true, true, false, Some("agy5"), "agy5"));
+        assert!(!should_record_sdk_catalog(true, false, true, Some("agy5"), "agy5"));
+        assert!(!should_record_sdk_catalog(false, false, false, Some("agy5"), "agy5"));
+        assert!(!should_record_sdk_catalog(true, false, false, None, "agy5"));
+    }
+
+    #[test]
+    fn poisoned_agy_cache_prunes_stale_pro_and_orchestrator_models_while_preserving_pro() {
+        let mk_model = |id: &str, label: &str| tc_chat::ModelOption {
+            id: id.into(),
+            label: label.into(),
+            tag: None,
+            efforts: vec![],
+        };
+        let pro_catalog = ProfileSdkCatalog {
+            models: vec![
+                mk_model("gemini-4-neon", "Gemini 4 Neon"),
+                mk_model("gemini-4-carbon", "Gemini 4 Carbon"),
+                mk_model("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+                mk_model("orchestrator-neon", "Orchestrator (Neon)"),
+                mk_model("claude-opus-5-5", "Claude Opus 5.5"),
+            ],
+            efforts: vec!["low".into(), "high".into(), "xhigh".into()],
+            modes: tc_chat::fallback_modes(AgentKind::Antigravity),
+            default_model: Some("gemini-4-neon".into()),
+        };
+
+        let free_groups = vec![tc_agent::sessions::QuotaGroup {
+            name: "Gemini Models".into(),
+            description: Some("Models within this group: Gemini 4 Hydrogen".into()),
+            buckets: vec![],
+        }];
+        let pruned_free = prune_catalog_models_by_groups(&pro_catalog, &free_groups).unwrap();
+        let free_ids: Vec<&str> = pruned_free.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(free_ids, vec!["gemini-4-hydrogen"]);
+        assert_eq!(pruned_free.default_model.as_deref(), Some("gemini-4-hydrogen"));
+
+        // On Pro, Orchestrator (Neon) stays allowed when Gemini 4 Neon is present.
+        let pro_groups = vec![
+            tc_agent::sessions::QuotaGroup {
+                name: "Gemini Models".into(),
+                description: Some("Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen".into()),
+                buckets: vec![],
+            },
+            tc_agent::sessions::QuotaGroup {
+                name: "Claude and GPT models".into(),
+                description: Some("Models within this group: Claude Opus 5.5".into()),
+                buckets: vec![],
+            },
+        ];
+        let pruned_pro = prune_catalog_models_by_groups(&pro_catalog, &pro_groups).unwrap();
+        let pro_ids: Vec<&str> = pruned_pro.models.iter().map(|m| m.id.as_str()).collect();
+        assert!(pro_ids.contains(&"gemini-4-neon"));
+        assert!(pro_ids.contains(&"orchestrator-neon"));
+        assert!(pro_ids.contains(&"claude-opus-5-5"));
+        assert_eq!(pruned_pro.default_model.as_deref(), Some("gemini-4-neon"));
     }
 
     #[test]

@@ -18,6 +18,6 @@
 - UI strings go through `i18n::t` / `i18n::tf`.
 - A field added to `Settings` or `Workspace` (`crates/tc-core/src/model.rs`) needs a serde
   default: files written by older versions must keep loading.
-- Agents run in terminal panes only. The chat view (0.3.46 to 0.3.59) was removed;
-  `PaneSave::chat_session` only reads what those versions saved, so such a pane can resume its
-  conversation in the terminal.
+- Run Agent opens native chats for Codex, Claude Code and Antigravity. Keep shell commands,
+  explicit terminal launches, workers and automations on their PTY paths. Preserve older
+  workspace sessions. Run `bash scripts/e2e.sh native-chat` for isolated chat scenarios.
