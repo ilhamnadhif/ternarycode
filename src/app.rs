@@ -5217,7 +5217,7 @@ impl App {
                 self.dialog = Some(Dialog::ChatWorktree { source, root: root.id, name, base });
             }
             Action::ChatBranch(source) => self.branch_chat(ctx, source),
-            Action::ChatProvider(pane, agent) => {
+            Action::ChatProvider(pane, agent, model) => {
                 if !tc_chat::supported(agent) { return; }
                 let Some(c) = self.chats.get_mut(&pane) else { return };
                 c.active_popover = crate::chat::ChatPopover::None;
@@ -5229,6 +5229,20 @@ impl App {
                 let project = self.panes.get(&pane).map(|p| p.project);
                 if let Some(target) = self.preferred_profile_for(agent, project) {
                     self.switch_pane_profile_and_resume(ctx, pane, &target.id, false);
+                    if let Some(c) = self.chats.get(&pane)
+                        && c.agent == agent
+                        && self.panes.get(&pane).and_then(|pn| pn.active_profile.as_ref()) == Some(&target.id)
+                    {
+                        if let Some(model) = model {
+                            if c.models.iter().any(|m| m.id == model) {
+                                self.chat_select_model(pane, model);
+                            } else {
+                                self.toast(t("Model unavailable for this account").into());
+                            }
+                        } else if let Some(c) = self.chats.get_mut(&pane) {
+                            c.active_popover = crate::chat::ChatPopover::AgentModel;
+                        }
+                    }
                 } else {
                     self.toast(t("Enable an account for this provider in Accounts first.").into());
                 }
@@ -5921,6 +5935,21 @@ impl App {
                     self.zoom_page(id, 0);
                 }
             }
+            Action::FontBigger | Action::FontSmaller | Action::FontReset
+                if self.view == View::Focus
+                    && self.current_pane().is_some_and(|id| self.pane_mode(id) == tc_core::model::PaneMode::Chat)
+                    && (self.chat_focused(ctx)
+                        || (!self.editor_keyboard && !self.text_field_focused(ctx)
+                            && self.active.and_then(|id| self.project(id)).is_some_and(|p| p.stage_view == crate::project::StageView::Terminal))) =>
+            {
+                let size = match action {
+                    Action::FontBigger => self.settings.chat_font_size + 1.0,
+                    Action::FontSmaller => self.settings.chat_font_size - 1.0,
+                    _ => Settings::DEFAULT_CHAT_FONT_SIZE,
+                };
+                self.settings.set_chat_font_size(size);
+                self.settings_changed();
+            }
             Action::Copy if self.page_has_keys("copy") => {}
             Action::Paste if self.page_has_keys("paste") => {}
             Action::SelectAll if self.page_has_keys("selectAll") => {}
@@ -6304,13 +6333,6 @@ impl App {
             }
             Action::ChatOpenSessions(pane) => {
                 self.chat_open_sessions(pane);
-            }
-            Action::ChatSwitchSession { pane, session_id } => {
-                if let Some(p) = self.panes.get(&pane) && let Some(c) = self.chats.get_mut(&pane) {
-                    c.active_popover = crate::chat::ChatPopover::None;
-                    let agent = c.agent;
-                    self.resume_project_session(ctx, p.project, agent, session_id, p.active_profile.clone());
-                }
             }
         }
     }

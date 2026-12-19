@@ -24,7 +24,19 @@ use crate::ui::chat_autocomplete::{
 };
 use crate::ui::{agent_logo, icons, style};
 
+mod models;
+mod rich_text;
+use rich_text::render_inline_markdown_label;
+mod sessions;
+
 const MAX_COL_W: f32 = 820.0;
+
+fn truncated_label(painter: &egui::Painter, left: egui::Pos2, width: f32, text: &str, font: FontId, color: Color32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.0));
+    let galley = painter.layout_job(job);
+    painter.galley(left-vec2(0.0,galley.size().y*0.5),galley,color);
+}
 
 /// Calibrated elevated dock fill: stays legible and crisp even over textured Glass/Image wallpapers.
 fn dock_surface_fill(p: &style::Palette) -> Color32 {
@@ -69,75 +81,62 @@ fn code_surface_fill(p: &style::Palette) -> Color32 {
 }
 
 impl App {
-    fn chat_header(&mut self, ui: &mut Ui, pane: PaneId, rect: Rect) {
-        let Some(chat) = self.chats.get_mut(&pane) else { return };
+    fn chat_header(&mut self, ui: &mut Ui, pane: PaneId, rect: Rect, triggers: &mut ComposerTriggerRects) {
         let p = style::pal(ui);
         let painter = ui.painter_at(rect);
         let y = rect.center().y;
-        painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.border));
-        let button = |r: Rect, tag: &str, tip: &str| {
+        painter.hline(rect.x_range(), rect.bottom()-0.5, Stroke::new(1.0, p.border));
+        if self.chats.get(&pane).is_some_and(|c| c.search_open) {
+            self.render_chat_search_bar(ui, pane, rect);
+            return;
+        }
+        let Some(chat) = self.chats.get_mut(&pane) else { return };
+        let button = |r: Rect, tag: &str, tip: &str, raised: bool| {
             let response = ui.interact(r, Id::new((pane, tag)), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
-            if response.hovered() { painter.rect_filled(r, 7, p.hover); }
+            if response.hovered() || raised {
+                painter.rect_filled(r, 7, if raised && response.hovered() { p.border } else { p.hover });
+            }
             #[cfg(debug_assertions)]
             crate::devtest::record(tag, r);
             response.clicked()
         };
-        let mut x = rect.right() - 32.0;
-        for (tag, icon, tip) in [
-            ("chat-more", icons::DOTS_THREE, t("More actions")),
-            ("chat-new", icons::PENCIL_SIMPLE, t("New conversation")),
-            ("chat-find", icons::MAGNIFYING_GLASS, t("Search conversation")),
-        ] {
-            if x < rect.left() + 85.0 { break; }
-            let r = Rect::from_center_size(pos2(x, y), vec2(31.0, 30.0));
-            if button(r, tag, tip) {
-                match tag {
-                    "chat-new" => self.actions.push(Action::ChatNewSession(pane)),
-                    "chat-find" => {
-                        chat.search_open = !chat.search_open;
-                        chat.search_focus = chat.search_open;
-                    }
-                    _ => chat.active_popover = if chat.active_popover == ChatPopover::More {
-                        ChatPopover::None
-                    } else { ChatPopover::More },
-                }
-            }
-            painter.text(r.center(), Align2::CENTER_CENTER, icon, style::icon_font(18.0), p.text_muted);
-            x -= 35.0;
-        }
-        let show_history = rect.width() >= 470.0;
-        let history = Rect::from_center_size(pos2(x - 44.0, y), vec2(111.0, 30.0));
-        if show_history {
-            if button(history, "chat-history", t("Sessions")) {
-                self.actions.push(Action::ChatOpenSessions(pane));
-            }
-            painter.rect_stroke(history, 7, Stroke::new(1.0, p.border), StrokeKind::Inside);
-            painter.text(pos2(history.left()+17.0,y), Align2::CENTER_CENTER, icons::CLOCK_COUNTER_CLOCKWISE, style::icon_font(15.0), p.text_muted);
-            painter.text(history.center(), Align2::CENTER_CENTER, t("Sessions"), style::medium(12.0), p.text_muted);
-            painter.text(pos2(history.right()-14.0,y), Align2::CENTER_CENTER, icons::CARET_DOWN, style::icon_font(10.0), p.text_muted);
-            x = history.left() - 12.0;
-        }
-        let title = self.panes.get(&pane).and_then(|pn| pn.session_title.as_deref())
-            .or_else(|| chat.items.iter().find_map(|it| match it {
-                ChatItem::User { text, .. } => text.lines().next(),
-                _ => None,
-            })).unwrap_or(t("New chat"));
-        let mut job = egui::text::LayoutJob::simple_singleline(truncate_line(title, 110), style::semibold(14.0), p.text);
-        job.wrap = egui::text::TextWrapping::truncate_at_width((x - rect.left() - 84.0).max(0.0));
-        let title = painter.layout_job(job);
-        let r = Rect::from_min_size(pos2(rect.left()+16.0,y-15.0), vec2(title.size().x + 64.0,30.0));
-        if button(r, "chat-btn-sessions", t("Sessions")) {
+        let pad = if rect.width() < 320.0 { 4.0 } else { 12.0 };
+        let r = Rect::from_min_size(pos2(rect.left()+pad,y-14.0),vec2(if rect.width() >= 226.0 { 108.0 } else { 30.0 },28.0));
+        let open = chat.active_popover == ChatPopover::Sessions;
+        chat.session_anchor_rect = Some(r);
+        if button(r, "chat-history", t("Sessions"), open) {
             self.actions.push(Action::ChatOpenSessions(pane));
         }
-        chat.session_anchor_rect = Some(if show_history && ui.input(|i| i.pointer.hover_pos().is_some_and(|v| history.contains(v))) {
-            history
-        } else if chat.active_popover == ChatPopover::Sessions {
-            chat.session_anchor_rect.unwrap_or(r)
-        } else { r });
-        painter.text(pos2(r.left()+16.0,y), Align2::CENTER_CENTER, icons::CHAT_CENTERED_TEXT, style::icon_font(18.0), p.text_muted);
-        painter.galley(pos2(r.left()+36.0, y-title.size().y*0.5), title, p.text);
-        painter.text(pos2(r.right()-11.0,y), Align2::CENTER_CENTER, icons::CARET_DOWN, style::icon_font(11.0), p.text_faint);
+        let color = if open { p.accent_text } else { p.text };
+        painter.text(r.left_center()+vec2(15.0,0.0),Align2::CENTER_CENTER,icons::CLOCK_COUNTER_CLOCKWISE,style::icon_font(16.0),color);
+        if r.width() > 30.0 {
+            painter.text(r.left_center()+vec2(30.0,0.0),Align2::LEFT_CENTER,t("Sessions"),style::medium(13.0),color);
+            painter.text(r.right_center()-vec2(11.0,0.0),Align2::CENTER_CENTER,if open { icons::CARET_UP } else { icons::CARET_DOWN },style::icon_font(10.0),p.text_faint);
+        }
+        let mut right = rect.right()-pad;
+        for (tag, icon, tip) in [
+            ("chat-more", icons::DOTS_THREE, t("More actions")),
+            ("chat-find", icons::MAGNIFYING_GLASS, t("Search chat")),
+        ] {
+            let width = 30.0;
+            if right-width < r.right() { break; }
+            let b = Rect::from_min_size(pos2(right-width,y-14.0),vec2(width,28.0));
+            let more = tag == "chat-more";
+            if more { triggers.more = b; }
+            let open = more && chat.active_popover == ChatPopover::More;
+            if button(b, tag, tip, open) {
+                if more {
+                    chat.active_popover = if open { ChatPopover::None } else { ChatPopover::More };
+                } else {
+                    chat.active_popover = ChatPopover::None;
+                    chat.search_open = true;
+                    chat.search_focus = true;
+                }
+            }
+            painter.text(b.center(), Align2::CENTER_CENTER, icon, style::icon_font(17.0), p.text_muted);
+            right = b.left() - 4.0;
+        }
     }
 
     /// Renders a pure Agent Chat pane inside `rect` (Center Stage or split pane).
@@ -180,10 +179,11 @@ impl App {
         if dark && !style::is_translucent() {
             ui.painter().rect_filled(rect, 0, Color32::from_rgb(18, 19, 21));
         }
+        let mut triggers = ComposerTriggerRects::default();
         let mut body = rect;
-        if rect.height() >= 265.0 {
-            body.min.y += 46.0;
-            self.chat_header(ui, pane_id, Rect::from_min_max(rect.min, pos2(rect.right(), body.top())));
+        if rect.height() >= 226.0 {
+            body.min.y += 44.0;
+            self.chat_header(ui, pane_id, Rect::from_min_max(rect.min, pos2(rect.right(), body.top())), &mut triggers);
         }
 
         // Use the same pointer target for native drops and scripted UI checks.
@@ -198,6 +198,7 @@ impl App {
         let col_right = col_left + col_w;
 
         // Measure composer input height, optional attachment chip strip & optional floating Action Card.
+        const MIN_INPUT_H: f32 = 22.0;
         let (approval, question, input_height, has_attachments, has_img_attachments, has_handoff) = self
             .chats
             .get(&pane_id)
@@ -210,8 +211,9 @@ impl App {
                 };
                 let g = ui
                     .painter()
-                    .layout(text_for_measure, FontId::proportional(15.0), p.text, wrap_w);
-                let ih = (g.size().y + 6.0).clamp(39.0, 144.0);
+                    .layout(text_for_measure, FontId::proportional(self.settings.chat_font_size), p.text, wrap_w);
+                // Keep a little room for the caret without reserving a second line.
+                let ih = (g.size().y.ceil() + 4.0).clamp(MIN_INPUT_H, 144.0);
                 (
                     c.pending_approval.clone(),
                     c.pending_question.clone(),
@@ -221,11 +223,9 @@ impl App {
                     c.pending_handoff.is_some(),
                 )
             })
-            .unwrap_or((None, None, 39.0, false, false, false));
+            .unwrap_or((None, None, MIN_INPUT_H, false, false, false));
 
-        // Sleek, spacious composer framing — automatically switches toolbar to 2 tidy rows in narrow split panes!
-        let narrow_bar = (col_w - 24.0) < 365.0;
-        let bar_h = if narrow_bar { 66.0 } else { 32.0 };
+        let bar_h = 32.0;
         let chips_h = if has_img_attachments {
             50.0
         } else if has_attachments {
@@ -233,10 +233,9 @@ impl App {
         } else {
             0.0
         };
-        let min_composer_h = if narrow_bar { 141.0 } else { 107.0 };
-        let composer_h = (16.0 + chips_h + input_height + 8.0 + bar_h + 12.0)
-            .clamp(min_composer_h, (body.height() * 0.52).max(min_composer_h));
-        let bottom_margin = 40.0;
+        let fixed_h = 16.0 + chips_h + 8.0 + bar_h + 12.0;
+        let composer_h = fixed_h + input_height.min((body.height() * 0.52 - fixed_h).max(MIN_INPUT_H));
+        let bottom_margin = 16.0;
 
         let composer_rect = Rect::from_min_max(
             pos2(col_left, (body.bottom() - bottom_margin - composer_h).max(body.top() + 40.0)),
@@ -346,8 +345,8 @@ impl App {
         // 2. Editorial Message Feed (pixel-aligned to `col_left..col_right`!)
         self.render_chat_feed(ui, pane_id, feed_rect, side_pad, col_w);
 
-        // 2b. Floating Inline Search Bar (`⌘F`) at top-right of the Chat feed
-        if self.chats.get(&pane_id).is_some_and(|c| c.search_open) {
+        // Very short split panes do not have a header.
+        if body.top() == rect.top() && self.chats.get(&pane_id).is_some_and(|c| c.search_open) {
             self.render_chat_search_bar(ui, pane_id, feed_rect);
         }
 
@@ -371,10 +370,6 @@ impl App {
         }
 
         // 4. Independent Floating Composer Dock (with `@` file & `/` skill autocomplete keyboard handling)
-        let mut triggers = ComposerTriggerRects {
-            more: Rect::from_center_size(pos2(rect.right()-32.0, rect.top()+23.0), vec2(31.0, 30.0)),
-            ..Default::default()
-        };
         let active_ac = self.render_chat_dock(
             ui,
             pane_id,
@@ -575,32 +570,11 @@ impl App {
     /// Floating inline Search bar (`⌘F`) at the top-right of a Chat pane.
     fn render_chat_search_bar(&mut self, ui: &mut Ui, pane_id: PaneId, feed_rect: Rect) {
         let p = style::pal(ui);
-        let dark = p.is_dark();
-        let Some(matches) = self.chats.get_mut(&pane_id).map(|c| c.cached_search_match_ids().to_vec()) else {
-            return;
-        };
-        let bar_w = 296.0_f32.min((feed_rect.width() - 24.0).max(180.0));
-        let bar_h = 34.0;
-        let bar_rect = Rect::from_min_size(
-            pos2(feed_rect.right() - bar_w - 14.0, feed_rect.top() + 10.0),
-            vec2(bar_w, bar_h),
-        );
+        let Some(matches) = self.chats.get_mut(&pane_id).map(|c| c.cached_search_match_ids().to_vec()) else { return };
+        let bar_rect = Rect::from_min_size(feed_rect.min + vec2(2.0,5.0),vec2((feed_rect.width()-4.0).max(0.0),34.0));
         #[cfg(debug_assertions)]
         crate::devtest::record("chat-search-bar", bar_rect);
-
-        ui.painter().rect_filled(
-            bar_rect.translate(vec2(0.0, 2.0)),
-            CornerRadius::same(10),
-            Color32::from_black_alpha(if dark { 80 } else { 18 }),
-        );
-        ui.painter().rect_filled(bar_rect, CornerRadius::same(10), dock_surface_fill(&p));
-        ui.painter().rect_stroke(
-            bar_rect,
-            CornerRadius::same(10),
-            Stroke::new(1.0, p.border_strong),
-            StrokeKind::Inside,
-        );
-
+        if feed_rect.height() > 44.0 { ui.painter().rect_filled(bar_rect, 8, dock_surface_fill(&p)); }
         let search_id = Id::new(("chat-search-input", pane_id));
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return;
@@ -863,6 +837,7 @@ impl App {
                             ui,
                             chat,
                             col_w,
+                            self.settings.chat_font_size,
                             vp.min.y,
                             vp.max.y,
                             stick,
@@ -1017,6 +992,7 @@ impl App {
     ) -> Option<ActiveAutocomplete> {
         let p = style::pal(ui);
         let dark = p.is_dark();
+        let font_size = self.settings.chat_font_size;
         let composer_focused = ui.ctx().memory(|m| m.has_focus(composer_id));
 
         // Sculptural floating composer container with soft depth, hairline edge, & drag-drop highlight.
@@ -1221,8 +1197,7 @@ impl App {
             chat.attachments.remove(idx);
         }
 
-        let narrow_bar = (composer_rect.width() - 24.0) < 365.0;
-        let bar_h = if narrow_bar { 66.0 } else { 32.0 };
+        let bar_h = 32.0;
         let input_zone = Rect::from_min_max(
             pos2(composer_rect.left() + 18.0, composer_rect.top() + 16.0 + chips_h),
             pos2(
@@ -1412,13 +1387,13 @@ impl App {
                             .desired_rows(1)
                             .min_size(vec2(input_zone.width(), min_h))
                             .desired_width(input_zone.width())
-                            .font(FontId::proportional(15.0))
+                            .font(FontId::proportional(font_size))
                             .hint_text(RichText::new(if chat.mode.as_deref() == Some("plan")
                                 && (!chat.plan.is_empty() || chat.proposed_plan.is_some()) {
                                 t("Suggest a change to the plan…")
                             } else {
                                 t("Ask anything, @ for context, / for commands")
-                            }).color(p.text_faint).font(FontId::proportional(15.0)));
+                            }).color(p.text_faint).font(FontId::proportional(font_size)));
                         let resp = ui.add(edit);
                         if resp.changed() {
                             draft_changed = true;
@@ -1469,23 +1444,20 @@ impl App {
             self.actions.push(Action::ChatQueuePrompt { pane: pane_id, text: txt });
         }
 
-        // Composer bottom control strip: resolve pane account tag + informative hover tooltip
-        let (active_prof_tag, prof_tip_info) = self
+        let prof_tip_info = self
             .panes
             .get(&pane_id)
             .and_then(|pn| {
                 let agent = self.chats.get(&pane_id).map(|c| c.agent)?;
                 let profs = self.effective_profiles();
                 let pid = self.resolved_pane_profile_id(pn, agent, &profs)?;
-                let tag = Some(pid.clone());
                 let prof = profs.iter().find(|pr| pr.id == pid)?;
                 let rt = self.profiles_rt.get(&pid);
                 let ident = rt.and_then(|r| self.profile_display_identity(prof, r));
                 let plan = rt.and_then(|r| self.profile_display_plan(prof, r));
                 let detail = rt.and_then(|r| self.profile_status_detail(r, std::time::Instant::now()));
-                Some((tag, Some((pid, ident, plan, detail))))
-            })
-            .unwrap_or((None, None));
+                Some((pid, ident, plan, detail))
+            });
 
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return active_ac;
@@ -1507,7 +1479,6 @@ impl App {
         let has_mode_btn = chat.capabilities.supports_modes && !chat.modes.is_empty();
         let can_send = !chat.composer_text.trim().is_empty() || !chat.attachments.is_empty();
 
-        // Pre-compute Effort & Mode metadata once for both wide (1-row) and narrow (2-row) layouts.
         let effort_meta = has_effort_btn.then(|| {
             let cur_eff = chat
                 .effort
@@ -1540,25 +1511,72 @@ impl App {
             crate::devtest::record(tag, r);
             resp
         };
-        triggers.attach = Rect::from_center_size(pos2(left+16.0,y), vec2(30.0,30.0));
+        // Collapse labels before sacrificing controls. Queue and Stop keep their own targets.
+        let width = bar_rect.width();
+        let show_queue = is_running && can_send && width >= 220.0;
+        let budget = width - if show_queue { 66.0 } else { 0.0 };
+        triggers.attach = Rect::from_center_size(pos2(left+16.0,y), vec2(32.0,32.0));
         let plus = control(ui, "chat-btn-plus", triggers.attach, ChatPopover::Attach);
-        painter.circle_stroke(triggers.attach.center(), 14.5, Stroke::new(1.0, p.border_strong));
-        painter.text(triggers.attach.center(), Align2::CENTER_CENTER, icons::PLUS, style::icon_font(17.0), p.text);
+        let attach_highlighted = plus.hovered() || chat.active_popover == ChatPopover::Attach;
+        let fill = if attach_highlighted { p.subtle } else { p.hover };
+        let border = if attach_highlighted { p.border_strong } else { p.border };
+        painter.rect_filled(triggers.attach, 8, fill);
+        painter.rect_stroke(triggers.attach, 8, Stroke::new(1.0, border), StrokeKind::Inside);
+        let center = triggers.attach.center();
+        for size in [vec2(13.0, 1.5), vec2(1.5, 13.0)] {
+            painter.rect_filled(Rect::from_center_size(center, size), 1, p.text);
+        }
         let click_attach = plus.on_hover_text(t("Attach file, mention (@), or run skill (/)")).clicked();
 
-        let mut mode_end = left + 37.0;
+        let mut start = triggers.attach.right()+5.0;
         let mut work_clicked = false;
-        if has_mode_btn && bar_rect.width() >= 134.0 {
-            triggers.work_mode = Rect::from_center_size(pos2(left+70.0,y),vec2(66.0,30.0));
-            work_clicked = control(ui, "chat-work-mode", triggers.work_mode, ChatPopover::WorkMode).clicked();
-            let color = if plan { p.accent_text } else { p.text };
-            painter.text(pos2(left+45.0,y), Align2::LEFT_CENTER, if plan { t("Plan") } else { t("Agent") }, style::medium(13.0), color);
-            painter.text(pos2(left+93.0,y), Align2::CENTER_CENTER, icons::CARET_DOWN, style::icon_font(10.0), p.text_faint);
-            mode_end = left + 108.0;
+        let mut click_mode = false;
+        // Leave 28 px for the model picker after the attach, send and optional permission buttons.
+        if has_mode_btn && budget >= (start-left)+31.0+31.0+28.0+40.0 {
+            let work = if plan { t("Plan") } else { t("Agent") };
+            let show_label = budget >= 326.0;
+            let show_icon = budget >= 525.0 || !show_label;
+            let fg = if plan { p.accent_text } else { p.text };
+            let label = painter.layout_no_wrap(work.to_owned(), style::medium(13.0), fg);
+            let label_start = if show_icon { 23.0 } else { 7.0 };
+            let w = if show_label { label_start + label.size().x + 18.0 } else { 28.0 };
+            let r = Rect::from_min_size(pos2(start,y-15.0),vec2(w,30.0));
+            triggers.work_mode = r;
+            work_clicked = control(ui,"chat-work-mode",r,ChatPopover::WorkMode).on_hover_text(work).clicked();
+            if show_icon {
+                let x = if show_label { 12.0 } else { r.width()*0.5 };
+                painter.text(r.left_center()+vec2(x,0.0),Align2::CENTER_CENTER,
+                    if plan { icons::LIST } else { icons::SPARKLE },style::icon_font(16.0),fg);
+            }
+            if show_label {
+                let label_top = y - label.size().y * 0.5;
+                painter.galley(pos2(start + label_start, label_top), label, fg);
+                painter.text(r.right_center()-vec2(9.0,0.0),Align2::CENTER_CENTER,icons::CARET_DOWN,style::icon_font(10.0),p.text_faint);
+            }
+            start = r.right()+2.0;
+        }
+        if has_mode_btn && budget >= (start-left)+31.0+28.0+40.0 {
+            let bypass = tc_chat::is_bypass_mode(chat.agent,chat.mode.as_deref());
+            let label = match chat.mode.as_deref().or_else(|| chat.modes.first().map(|m| m.id.as_str())) {
+                Some("on-request" | "default") => t("Ask first").to_string(),
+                Some("plan") => t("Read only").to_string(),
+                _ => chat.current_mode_label(),
+            };
+            let fg = if bypass { p.warn } else { p.text_muted };
+            let g = painter.layout_no_wrap(label.clone(),style::medium(12.0),fg);
+            let w = if budget >= 392.0 && g.size().x < 84.0 { g.size().x+36.0 } else { 28.0 };
+            let r = Rect::from_min_size(pos2(start,y-15.0),vec2(w,30.0));
+            triggers.mode = r;
+            click_mode = control(ui,"chat-trigger-mode",r,ChatPopover::Mode).on_hover_text(label).clicked();
+            if bypass { painter.rect_filled(r, 8, style::soft(p.warn,0.07)); }
+            painter.text(r.left_center()+vec2(14.0,0.0),Align2::CENTER_CENTER,
+                if bypass { icons::SHIELD_WARNING } else { icons::SHIELD_CHECK },style::icon_font(16.0),fg);
+            if w > 28.0 { painter.galley(pos2(start+27.0,y-g.size().y*0.5),g,fg); }
+            start = r.right()+3.0;
         }
         let send_rect = Rect::from_center_size(pos2(right-16.0,y), vec2(32.0,32.0));
         let send = ui.scope_builder(UiBuilder::new().max_rect(send_rect), |ui| {
-            paint_send_circle(ui, is_running, can_send, &p, dark)
+            paint_send_button(ui, is_running, can_send, &p, dark)
         }).inner;
         #[cfg(debug_assertions)]
         crate::devtest::record("chat-send", send.rect);
@@ -1566,7 +1584,7 @@ impl App {
         let mut click_queue = false;
         let mut click_steer = false;
         let mut end = right-40.0;
-        if is_running && can_send && end-mode_end >= 64.0 {
+        if show_queue {
             let steer = supports_steer && chat.attachments.is_empty() && !chat.composer_text.trim().is_empty();
             let r = Rect::from_center_size(pos2(end-30.0,y), vec2(60.0,28.0));
             let resp = ui.interact(r, Id::new(("chat-queue",pane_id)), Sense::click());
@@ -1580,90 +1598,53 @@ impl App {
         }
 
         // Model and reasoning effort share one hit target, including in split panes.
-        let (start, end, cy) = if narrow_bar { (left, right, bar_rect.top()+15.0) } else { (mode_end,end,y) };
         let room = end-start;
+        let context_w = if room >= 306.0 { 64.0 } else if room >= 122.0 { 27.0 } else { 0.0 };
+        let available = room-context_w;
         let effort_w = effort_meta.map_or(0.0, |(_, _, short)| {
-            if room < 156.0 { 0.0 } else {
-                43.0 + painter.layout_no_wrap(short.to_owned(),style::medium(13.0),p.text).size().x
-            }
+            let w = 40.0 + painter.layout_no_wrap(short.to_owned(),style::medium(12.0),p.text).size().x;
+            if available >= w+140.0 { w } else if available >= 155.0 { 32.0 } else { 0.0 }
         });
-        let mut job = egui::text::LayoutJob::simple_singleline(compact_model_lbl.to_owned(), style::medium(13.0), p.text);
-        job.wrap = egui::text::TextWrapping::truncate_at_width((room - effort_w - 60.0).max(1.0));
-        let g = painter.layout_job(job);
-        let start = (end - 60.0 - effort_w - g.size().x).max(start);
-        let r = Rect::from_min_max(pos2(start,cy-15.0),pos2(end,cy+15.0));
+        let caret = available >= 104.0;
+        let trailing = if caret { 20.0 } else { 6.0 };
+        let max_title = (available-effort_w-32.0-trailing).max(0.0);
+        let title_w = painter.layout_no_wrap(compact_model_lbl.to_owned(),style::medium(13.0),p.text).size().x.min(max_title);
+        let model_w = (32.0 + title_w + trailing + effort_w).min(available.max(1.0));
+        let r = Rect::from_min_size(pos2(end-model_w,y-15.0),vec2(model_w,30.0));
         triggers.agent_model = r;
-        triggers.effort = r;
-        let resp = control(ui, "chat-trigger-model", r, ChatPopover::AgentModel);
-        let click_model = resp.on_hover_text(&model_tip).clicked();
+        let click_model = control(ui, "chat-trigger-model", r, ChatPopover::AgentModel).on_hover_text(&model_tip).clicked();
         let shift_click_effort = click_model && has_effort_btn && ui.input(|i| i.modifiers.shift);
         let click_model = click_model && !shift_click_effort;
-        agent_logo::paint(&painter, Rect::from_center_size(pos2(start+16.0,cy),vec2(17.0,17.0)), chat.agent, p.text, false);
-        painter.galley(pos2(start+32.0,cy-g.size().y*0.5),g,p.text);
+        let logo_x = r.left()+16.0_f32.min(r.width()*0.5);
+        agent_logo::paint(&painter, Rect::from_center_size(pos2(logo_x,y),vec2(17.0,17.0)),chat.agent,p.text,false);
+        if title_w >= 16.0 {
+            truncated_label(&painter, r.left_center()+vec2(30.0,0.0), title_w+1.0, compact_model_lbl,style::medium(13.0),p.text);
+        }
         if let Some((level, bars, short)) = effort_meta && effort_w > 0.0 {
-            let x = end - effort_w - 18.0;
-            painter.vline(x, cy-7.0..=cy+7.0, Stroke::new(1.0,p.border_strong));
-            paint_effort_bars(&painter, pos2(x+10.0,cy+6.0),level,bars,vec2(2.0,2.0),p.text,p.border_strong);
-            painter.text(pos2(x+32.0,cy), Align2::LEFT_CENTER, short, style::medium(13.0),p.text_muted);
+            let x = end - effort_w - trailing + 4.0;
+            painter.vline(x,y-7.0..=y+7.0,Stroke::new(1.0,p.border_strong));
+            paint_effort_bars(&painter,pos2(x+9.0,y+6.0),level,bars,vec2(2.0,2.0),p.text,p.border_strong);
+            if effort_w > 32.0 {
+                painter.text(pos2(x+33.0,y), Align2::LEFT_CENTER,short,style::medium(12.0),p.text_muted);
+            }
             #[cfg(debug_assertions)]
             crate::devtest::record("chat-trigger-effort", Rect::from_min_max(pos2(x,r.top()),r.max));
         }
-        painter.text(pos2(end-11.0,cy),Align2::CENTER_CENTER,icons::CARET_DOWN,style::icon_font(11.0),p.text_faint);
-
-        // Keep account and permission changes visually separate from sending a message.
-        let foot = Rect::from_min_max(pos2(left,dock_rect.bottom()+5.0),pos2(right,dock_rect.bottom()+37.0));
-        let mut click_account = false;
-        let mut click_mode = false;
-        ui.scope_builder(UiBuilder::new().max_rect(foot), |ui| {
-            ui.set_clip_rect(foot.intersect(ui.clip_rect()));
-            let cy = foot.center().y;
-            let mut limit = right;
-            if foot.width() > 240.0 {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let ring = paint_context_usage_ring(ui, &chat.context_usage, chat.agent, chat.capabilities.protocol_label, &p);
-                    limit = ring.rect.left() - 4.0;
-                    #[cfg(debug_assertions)]
-                    crate::devtest::record("chat-context-ring", ring.rect);
-                });
+        if caret {
+            painter.text(pos2(end-10.0,y),Align2::CENTER_CENTER,icons::CARET_DOWN,style::icon_font(11.0),p.text_faint);
+        }
+        if context_w > 0.0 {
+            let ring_area = Rect::from_min_size(pos2(r.left()-context_w,y-13.0),vec2(context_w,26.0));
+            if context_w > 30.0 {
+                painter.vline(r.left()-2.0,y-7.0..=y+7.0,Stroke::new(1.0,p.border_strong));
             }
-            let account = active_prof_tag.as_deref().unwrap_or(t("Default"));
-            let mut job = egui::text::LayoutJob::simple_singleline(account.to_owned(), FontId::proportional(12.0),p.text_faint);
-            job.wrap = egui::text::TextWrapping::truncate_at_width((limit-left-74.0).clamp(10.0,158.0));
-            let name = ui.painter().layout_job(job);
-            let x = left + name.size().x + 36.0;
-            triggers.account = Rect::from_min_max(pos2(left,cy-13.0),pos2(x,cy+13.0));
-            let acc = ui.interact(triggers.account,Id::new(("account",pane_id)),Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-            #[cfg(debug_assertions)]
-            crate::devtest::record("chat-account", triggers.account);
-            click_account = acc.clicked();
-            let dot = if chat.last_error.is_some() { p.err } else if chat.driver.is_none() || chat.turn_state == TurnState::Connecting { p.text_faint } else { Color32::from_rgb(116,216,170) };
-            let pt = ui.painter();
-            pt.circle_filled(pos2(left+4.0,cy),3.0,dot);
-            pt.galley(pos2(left+13.0,cy-name.size().y*0.5),name,p.text_faint);
-            pt.text(pos2(x-10.0,cy),Align2::CENTER_CENTER,icons::CARET_DOWN,style::icon_font(9.0),p.text_faint);
-            if has_mode_btn && limit-x >= 34.0 {
-                pt.vline(x+6.0, cy-6.0..=cy+6.0,Stroke::new(1.0,p.border_strong));
-                let bypass = tc_chat::is_bypass_mode(chat.agent,chat.mode.as_deref());
-                let label = match chat.mode.as_deref().or_else(|| chat.modes.first().map(|m| m.id.as_str())) {
-                    Some("on-request" | "default") => t("Ask before running").to_string(),
-                    Some("plan") => t("Read only").to_string(),
-                    _ => chat.current_mode_label(),
-                };
-                let col = if bypass { p.warn } else { p.text_faint };
-                let g = pt.layout_no_wrap(label.clone(),FontId::proportional(12.0),col);
-                let fits = limit-x > g.size().x + 60.0;
-                triggers.mode = Rect::from_min_max(pos2(x+10.0,cy-13.0),pos2(if fits { x+60.0+g.size().x } else { x+34.0 },cy+13.0));
-                let m = ui.interact(triggers.mode,Id::new(("permissions",pane_id)),Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            ui.scope_builder(UiBuilder::new().max_rect(ring_area), |ui| {
+                let ring = paint_context_usage_ring(ui, &chat.context_usage, chat.agent, chat.capabilities.protocol_label, &p);
                 #[cfg(debug_assertions)]
-                crate::devtest::record("chat-trigger-mode", triggers.mode);
-                click_mode = m.on_hover_text(label).clicked();
-                pt.text(pos2(x+25.0,cy),Align2::CENTER_CENTER,if bypass {icons::SHIELD_WARNING} else {icons::SHIELD_CHECK},style::icon_font(15.0),col);
-                if fits {
-                    pt.galley(pos2(x+39.0,cy-g.size().y*0.5),g,col);
-                    pt.text(pos2(triggers.mode.right()-9.0,cy),Align2::CENTER_CENTER,icons::CARET_DOWN,style::icon_font(9.0),col);
-                }
-            }
-        });
+                crate::devtest::record("chat-context-ring", ring.rect);
+                let _ = ring;
+            });
+        }
 
         if shift_tab_cycle_mode && !chat.modes.is_empty() {
             let cur = chat.mode.as_deref().unwrap_or("");
@@ -1683,7 +1664,7 @@ impl App {
                 ChatPopover::Attach
             };
         } else if click_model {
-            chat.active_popover = if chat.active_popover == ChatPopover::AgentModel {
+            chat.active_popover = if matches!(chat.active_popover,ChatPopover::AgentModel | ChatPopover::Account(_)) {
                 ChatPopover::None
             } else {
                 chat.model_filter.clear();
@@ -1698,8 +1679,8 @@ impl App {
                 .unwrap_or(0);
             let next = chat.efforts[(idx + 1) % chat.efforts.len()].clone();
             self.actions.push(Action::ChatSelectEffort { pane: pane_id, effort: next });
-        } else if click_account || work_clicked {
-            let target = if click_account { ChatPopover::Account } else { ChatPopover::WorkMode };
+        } else if work_clicked {
+            let target = ChatPopover::WorkMode;
             chat.active_popover = if chat.active_popover == target { ChatPopover::None } else { target };
         } else if click_mode {
             chat.active_popover = if chat.active_popover == ChatPopover::Mode {
@@ -3679,7 +3660,7 @@ impl App {
                                 ctx.memory_mut(|m| m.request_focus(composer_id));
                                 set_composer_cursor_end(&ctx, composer_id, new_len);
                             }
-                            if row_btn(ui, icons::COMMAND, "Commands & skills", "/", "chat-attach-slash") {
+                            if !more && row_btn(ui, icons::COMMAND, t("Commands & skills"), "/", "chat-attach-slash") {
                                 let mut new_len = 0usize;
                                 if let Some(c) = self.chats.get_mut(&pane_id) {
                                     if !c.composer_text.is_empty() && !c.composer_text.ends_with(char::is_whitespace) {
@@ -3694,7 +3675,7 @@ impl App {
                                 ctx.memory_mut(|m| m.request_focus(composer_id));
                                 set_composer_cursor_end(&ctx, composer_id, new_len);
                             }
-                            if row_btn(ui, icons::IMAGE, "Attach image or file…", "⌘V", "chat-attach-file") {
+                            if !more && row_btn(ui, icons::IMAGE, t("Attach image or file…"), "⌘V", "chat-attach-file") {
                                 if let Some(c) = self.chats.get_mut(&pane_id) {
                                     c.active_popover = ChatPopover::None;
                                 }
@@ -3702,8 +3683,12 @@ impl App {
                             }
                             let (sep, _) = ui.allocate_exact_size(vec2(inner_w, 5.0), Sense::hover());
                             ui.painter().hline(sep.x_range(), sep.center().y, Stroke::new(1.0, p.border));
-                            if row_btn(ui, icons::CLOCK_COUNTER_CLOCKWISE, t("Import session"), "", "chat-import") {
-                                self.actions.push(Action::ChatOpenSessions(pane_id));
+                            if more && let Some(sid) = self.chats.get(&pane_id).and_then(|c| c.session_id.as_ref())
+                                && row_btn(ui, icons::COPY, t("Copy session ID"), "", "chat-copy-session")
+                            {
+                                ctx.copy_text(sid.clone());
+                                self.toast(t("Session ID copied").into());
+                                close_pop = true;
                             }
                             if self.chats.get(&pane_id).is_some_and(|c| c.has_turns && !c.turn_state.is_busy())
                                 && row_btn(ui, icons::GIT_BRANCH, t("Branch with context"), "", "chat-branch")
@@ -3717,12 +3702,6 @@ impl App {
                                 close_pop = true;
                                 self.actions.push(Action::ChatWorktree(pane_id));
                             }
-                            if row_btn(ui, icons::ARROWS_CLOCKWISE, t("New conversation"), "/new", "chat-attach-new") {
-                                if let Some(c) = self.chats.get_mut(&pane_id) {
-                                    c.active_popover = ChatPopover::None;
-                                }
-                                self.actions.push(Action::ChatNewSession(pane_id));
-                            }
                         });
                     });
                 #[cfg(debug_assertions)]
@@ -3732,16 +3711,11 @@ impl App {
                 }
             }
 
-            // Provider selection stays anchored to the model trigger.
-            ChatPopover::Account | ChatPopover::WorkMode => {
-                let account = active == ChatPopover::Account;
-                let anchor = if account { triggers.account } else { triggers.work_mode };
+            ChatPopover::WorkMode => {
+                let anchor = triggers.work_mode;
                 let Some(chat) = self.chats.get(&pane_id) else { return };
                 let agent = chat.agent;
-                let profiles = self.effective_profiles();
-                let current = self.panes.get(&pane_id)
-                    .and_then(|pn| self.resolved_pane_profile_id(pn, agent, &profiles));
-                let resp = egui::Area::new(Id::new(("chat-options", pane_id, account)))
+                let resp = egui::Area::new(Id::new(("chat-options", pane_id)))
                     .order(Order::Foreground).pivot(Align2::LEFT_BOTTOM)
                     .fixed_pos(anchor.left_top() - vec2(0.0, 5.0))
                     .show(&ctx, |ui| {
@@ -3759,354 +3733,24 @@ impl App {
                                 ui.painter_at(r.shrink2(vec2(8.0,0.0))).text(r.left_center()+vec2(9.0,0.0),Align2::LEFT_CENTER,truncate_line(name,22),style::medium(13.0),p.text);
                                 response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(name).clicked()
                             };
-                            if account {
-                                ui.label(RichText::new(t("Account")).size(12.0).color(p.text_muted));
-                                ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                                    let mut count = 0;
-                                    for pr in profiles.iter().filter(|pr| pr.agent == agent && pr.enabled) {
-                                        count += 1;
-                                        let selected = current.as_ref() == Some(&pr.id);
-                                        if option(ui, selected, &pr.id) {
-                                            if !selected { self.actions.push(Action::SetPaneProfile(pane_id, pr.id.clone())); }
-                                            close_pop = true;
-                                        }
+                            let plan = chat.mode.as_deref() == Some("plan");
+                            for (name, is_plan) in [(t("Agent"),false),(t("Plan"),true)] {
+                                let mode = chat.modes.iter().find(|m| (m.id == "plan") == is_plan
+                                    && !tc_chat::is_bypass_mode(agent,Some(&m.id)));
+                                if let Some(mode) = mode && option(ui, plan == is_plan, name) {
+                                    if plan != is_plan {
+                                        self.actions.push(Action::ChatSelectMode { pane: pane_id, mode: mode.id.clone() });
                                     }
-                                    if count == 0 && option(ui,true,t("Default")) { close_pop = true; }
-                                });
-                            } else {
-                                let plan = chat.mode.as_deref() == Some("plan");
-                                for (name, is_plan) in [(t("Agent"),false),(t("Plan"),true)] {
-                                    let mode = chat.modes.iter().find(|m| (m.id == "plan") == is_plan
-                                        && !tc_chat::is_bypass_mode(agent,Some(&m.id)));
-                                    if let Some(mode) = mode && option(ui, plan == is_plan, name) {
-                                        if plan != is_plan {
-                                            self.actions.push(Action::ChatSelectMode { pane: pane_id, mode: mode.id.clone() });
-                                        }
-                                        close_pop = true;
-                                    }
+                                    close_pop = true;
                                 }
                             }
                         });
                     });
                 close_pop |= clicked_outside(&ctx,resp.response.rect,anchor);
             }
-            ChatPopover::AgentModel => {
-                let pop_w = 376.0_f32.min(screen.width()-16.0);
-                let Some(c) = self.chats.get(&pane_id) else { return };
-                let (agent, models, current_model) = (c.agent, c.models.clone(), c.model.clone());
-                let (efforts, current_effort) = if c.capabilities.supports_effort {
-                    (c.efforts.clone(), c.effort.clone())
-                } else {
-                    (Vec::new(), None)
-                };
-                let show_search = models.len() > 8;
-                let agy_busy = agent == AgentKind::Antigravity && self.agy_vault_busy;
-                let x = (triggers.agent_model.right()-pop_w)
-                    .clamp(screen.left() + 8.0, (screen.right() - pop_w - 8.0).max(screen.left()+8.0));
-                let y = (triggers.agent_model.top() - 8.0).max(screen.top() + 80.0);
-
-                let resp = egui::Area::new(Id::new(("chat-pop-model", pane_id)))
-                    .order(Order::Foreground)
-                    .pivot(Align2::LEFT_BOTTOM)
-                    .fixed_pos(pos2(x, y))
-                    .show(&ctx, |ui| {
-                        popover_frame(&p).show(ui, |ui| {
-                            ui.set_width(pop_w - 16.0);
-
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                let w = (ui.available_width() - 8.0) / 3.0;
-                                for (kind, name) in [
-                                    (AgentKind::Codex, "Codex"),
-                                    (AgentKind::Claude, "Claude Code"),
-                                    (AgentKind::Antigravity, "Agy"),
-                                ] {
-                                    let (r, response) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
-                                    let selected = agent == kind;
-                                    if selected || response.hovered() {
-                                        ui.painter().rect_filled(r, 7, if selected { p.subtle } else { p.hover });
-                                    }
-                                    let fg = if selected { p.text } else { p.text_muted };
-                                    let text_w = ui.painter().layout_no_wrap(name.to_owned(), style::medium(12.0), fg).size().x;
-                                    let logo = Rect::from_center_size(pos2(r.center().x-text_w*0.5-3.0, r.center().y), vec2(15.0, 15.0));
-                                    agent_logo::paint(ui.painter(), logo, kind, fg, false);
-                                    ui.painter().text(pos2(logo.right()+6.0, r.center().y), Align2::LEFT_CENTER, name, style::medium(12.0), fg);
-                                    #[cfg(debug_assertions)]
-                                    crate::devtest::record(format!("chat-provider:{}", kind.slug()), r);
-                                    if response.on_hover_text(kind.label()).clicked() && !selected {
-                                        self.actions.push(Action::ChatProvider(pane_id, kind));
-                                        close_pop = true;
-                                    }
-                                }
-                            });
-                            ui.add_space(6.0);
-                            // Compact model search when provider exposes many models (Claude / OpenCode)
-                            if show_search && let Some(c) = self.chats.get_mut(&pane_id) {
-                                egui::Frame::NONE
-                                    .fill(p.inset)
-                                    .corner_radius(CornerRadius::same(7))
-                                    .stroke(Stroke::new(1.0, p.border))
-                                    .inner_margin(Margin::symmetric(8, 5))
-                                    .show(ui, |ui| {
-                                        ui.visuals_mut().extreme_bg_color = Color32::TRANSPARENT;
-                                        ui.horizontal(|ui| {
-                                            ui.label(RichText::new(icons::MAGNIFYING_GLASS).font(style::icon_font(11.5)).color(p.text_faint));
-                                            ui.add(
-                                                TextEdit::singleline(&mut c.model_filter)
-                                                    .frame(egui::Frame::NONE)
-                                                    .desired_width(ui.available_width())
-                                                    .font(FontId::proportional(11.5))
-                                                    .hint_text(RichText::new("Filter models…").color(p.text_faint)),
-                                            );
-                                        });
-                                    });
-                                ui.add_space(5.0);
-                            }
-
-                            let filter = self
-                                .chats
-                                .get(&pane_id)
-                                .map(|c| c.model_filter.to_ascii_lowercase())
-                                .unwrap_or_default();
-
-                            let filtered: Vec<_> = models
-                                .iter()
-                                .filter(|m| {
-                                    filter.is_empty()
-                                        || m.label.to_ascii_lowercase().contains(&filter)
-                                        || m.id.to_ascii_lowercase().contains(&filter)
-                                })
-                                .collect();
-
-                            let mut render_model_rows = |ui: &mut Ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                for m in &filtered {
-                                    let selected = current_model.as_deref() == Some(m.id.as_str());
-                                    let (rr, r) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
-                                    #[cfg(debug_assertions)]
-                                    if ui.is_rect_visible(rr) {
-                                        crate::devtest::record(format!("chat-model:{}", m.id), rr.intersect(ui.clip_rect()));
-                                    }
-                                    if r.hovered() {
-                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                    }
-                                    if selected {
-                                        ui.painter().rect_filled(rr, CornerRadius::same(7), p.subtle);
-                                    } else if r.hovered() {
-                                        ui.painter().rect_filled(rr, CornerRadius::same(7), p.hover);
-                                    }
-                                    let mut rx = rr.right() - 8.0;
-                                    if selected {
-                                        ui.painter().text(
-                                            pos2(rx - 5.0, rr.center().y),
-                                            Align2::CENTER_CENTER,
-                                            icons::CHECK,
-                                            style::icon_font(12.0),
-                                            p.text,
-                                        );
-                                        rx -= 18.0;
-                                    }
-                                    if let Some(tag) = &m.tag {
-                                        let tg = ui.painter().layout_no_wrap(truncate_line(tag, 18), FontId::proportional(10.5), p.text_faint);
-                                        let tw = tg.size().x;
-                                        ui.painter().galley(pos2(rx - tw, rr.center().y - tg.size().y * 0.5), tg, p.text_faint);
-                                        rx -= tw + 8.0;
-                                    }
-                                    let lbl_room = (rx - (rr.left() + 8.0) - 4.0).max(40.0);
-                                    let lbl_col = if selected { p.text } else { p.text_muted };
-                                    let mut lj = egui::text::LayoutJob::simple_singleline(
-                                        m.label.clone(),
-                                        if selected { style::medium(12.0) } else { FontId::proportional(12.0) },
-                                        lbl_col,
-                                    );
-                                    lj.wrap = egui::text::TextWrapping::truncate_at_width(lbl_room);
-                                    let lg = ui.painter().layout_job(lj);
-                                    ui.painter().galley(pos2(rr.left() + 8.0, rr.center().y - lg.size().y * 0.5), lg, lbl_col);
-                                    if r.clicked() {
-                                        self.actions.push(Action::ChatSelectModel {
-                                            pane: pane_id,
-                                            model: m.id.clone(),
-                                        });
-                                    }
-                                }
-                            };
-
-                            ui.add_enabled_ui(!agy_busy, |ui| {
-                                ScrollArea::vertical()
-                                    .id_salt(("chat-models-scroll", pane_id))
-                                    .max_height((y - screen.top() - 218.0).clamp(60.0, 282.0))
-                                    .auto_shrink([false, true])
-                                    .show(ui, |ui| render_model_rows(ui));
-                            });
-
-                            ui.add_space(4.0);
-                            ui.separator();
-                            ui.label(RichText::new(t("Reasoning effort")).font(style::medium(12.0)).color(p.text_muted));
-                            if efforts.is_empty() {
-                                ui.label(RichText::new(t("Automatic for this model")).size(12.0).color(p.text_faint));
-                            } else {
-                                ui.add_enabled_ui(!agy_busy, |ui| {
-                                    for group in efforts.chunks(5) {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 3.0;
-                                            let w = (ui.available_width()+3.0) / group.len() as f32 - 3.0;
-                                            for effort in group {
-                                                let selected = current_effort.as_ref() == Some(effort);
-                                                let (r,resp) = ui.allocate_exact_size(vec2(w,30.0), Sense::click());
-                                                #[cfg(debug_assertions)]
-                                                crate::devtest::record(format!("chat-effort-{effort}"),r);
-                                                let bg = if selected { p.accent_tint } else if resp.hovered() { p.hover } else { p.inset };
-                                                ui.painter().rect_filled(r,7,bg);
-                                                let name = if w > 80.0 { effort_full_label(effort) } else { effort_short_label(effort) };
-                                                ui.painter().text(r.center(),Align2::CENTER_CENTER,name,style::medium(12.0),if selected {p.accent_text} else {p.text_muted});
-                                                if resp.on_hover_text(t(effort_description(effort))).clicked() {
-                                                    self.actions.push(Action::ChatSelectEffort { pane: pane_id, effort: effort.clone() });
-                                                    close_pop = true;
-                                                }
-                                            }
-                                        });
-                                    }
-                                });
-                            }
-                        });
-                    });
-                if clicked_outside(&ctx, resp.response.rect, triggers.agent_model) {
-                    close_pop = true;
-                }
+            ChatPopover::AgentModel | ChatPopover::Account(_) => {
+                close_pop = self.chat_model_popup(&ctx, pane_id, triggers.agent_model, &p);
             }
-
-            ChatPopover::Effort => {
-                let (efforts, current_effort) = match self.chats.get(&pane_id) {
-                    Some(c) => (c.efforts.clone(), c.effort.clone()),
-                    None => return,
-                };
-                if efforts.is_empty() {
-                    close_pop = true;
-                } else {
-                    let pop_w = 296.0;
-                    let x = triggers
-                        .effort
-                        .left()
-                        .clamp(screen.left() + 8.0, (screen.right() - pop_w - 8.0).max(8.0));
-                    let y = (triggers.effort.top() - 8.0).max(screen.top() + 80.0);
-                    let resp = egui::Area::new(Id::new(("chat-pop-effort", pane_id)))
-                        .order(Order::Foreground)
-                        .pivot(Align2::LEFT_BOTTOM)
-                        .fixed_pos(pos2(x, y))
-                        .show(&ctx, |ui| {
-                            popover_frame(&p).show(ui, |ui| {
-                                let inner_w = pop_w - 16.0;
-                                ui.set_width(inner_w);
-                                ui.horizontal(|ui| {
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new(t("Reasoning effort"))
-                                            .font(style::semibold(12.0))
-                                            .color(p.text),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            RichText::new("Shift+Click")
-                                                .font(FontId::proportional(10.5))
-                                                .color(p.text_ghost),
-                                        );
-                                    });
-                                });
-                                ui.add_space(6.0);
-
-                                let cur_idx = current_effort
-                                    .as_deref()
-                                    .and_then(|cur| efforts.iter().position(|e| e.eq_ignore_ascii_case(cur)))
-                                    .unwrap_or(0);
-
-                                ui.spacing_mut().item_spacing.y = 3.0;
-                                for (ix, ef) in efforts.iter().enumerate() {
-                                    let selected = ix == cur_idx;
-                                    let lvl = effort_meter_level(&efforts, ef);
-                                    let (rr, r) = ui.allocate_exact_size(vec2(inner_w, 46.0), Sense::click());
-                                    #[cfg(debug_assertions)]
-                                    crate::devtest::record(format!("chat-ef-opt-{ix}"), rr);
-                                    if r.hovered() {
-                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                    }
-                                    let row_rad = CornerRadius::same(9);
-                                    if selected {
-                                        ui.painter().rect_filled(rr, row_rad, p.subtle);
-                                        ui.painter().rect_stroke(
-                                            rr,
-                                            row_rad,
-                                            Stroke::new(1.0, p.border_strong),
-                                            StrokeKind::Inside,
-                                        );
-                                    } else if r.hovered() {
-                                        ui.painter().rect_filled(rr, row_rad, p.hover);
-                                    }
-
-                                    // Left: crisp 4- or 5-bar visual intensity meter (unique height per level!)
-                                    let total_bars = if efforts.len() >= 5 { 5 } else { 4 };
-                                    let active_bar_col = if selected {
-                                        p.accent_text
-                                    } else if r.hovered() {
-                                        p.text
-                                    } else {
-                                        p.text_muted
-                                    };
-                                    paint_effort_bars(
-                                        ui.painter(),
-                                        pos2(rr.left() + 10.0, rr.center().y + 6.0),
-                                        lvl,
-                                        total_bars,
-                                        if total_bars == 5 { vec2(2.0, 1.7) } else { vec2(2.3, 2.0) },
-                                        active_bar_col,
-                                        p.text_ghost,
-                                    );
-
-                                    // Middle: full unabbreviated title + concise description
-                                    let tx = rr.left() + 36.0;
-                                    ui.painter().text(
-                                        pos2(tx, rr.top() + 15.0),
-                                        Align2::LEFT_CENTER,
-                                        effort_full_label(ef),
-                                        if selected { style::semibold(12.5) } else { style::medium(12.5) },
-                                        if selected || r.hovered() { p.text } else { p.text_muted },
-                                    );
-                                    ui.painter().text(
-                                        pos2(tx, rr.top() + 32.0),
-                                        Align2::LEFT_CENTER,
-                                        effort_description(ef),
-                                        FontId::proportional(11.0),
-                                        p.text_faint,
-                                    );
-
-                                    // Right: crisp checkmark on active effort
-                                    if selected {
-                                        ui.painter().text(
-                                            pos2(rr.right() - 13.0, rr.center().y),
-                                            Align2::CENTER_CENTER,
-                                            icons::CHECK,
-                                            style::icon_font(12.5),
-                                            p.accent_text,
-                                        );
-                                    }
-
-                                    if r.clicked() {
-                                        self.actions.push(Action::ChatSelectEffort {
-                                            pane: pane_id,
-                                            effort: ef.clone(),
-                                        });
-                                    }
-                                }
-                            });
-                        });
-                    #[cfg(debug_assertions)]
-                    crate::devtest::record("chat-pop-effort", resp.response.rect);
-                    if clicked_outside(&ctx, resp.response.rect, triggers.effort) {
-                        close_pop = true;
-                    }
-                }
-            }
-
             ChatPopover::Mode => {
                 let (modes, current_mode) = match self.chats.get(&pane_id) {
                     Some(c) => (c.modes.clone(), c.mode.clone()),
@@ -4191,189 +3835,7 @@ impl App {
                     close_pop = true;
                 }
             }
-            ChatPopover::Sessions => {
-                let (agent, current_sid, sessions, loading, anchor) = match self.chats.get(&pane_id) {
-                    Some(c) => (
-                        c.agent,
-                        c.session_id.clone(),
-                        c.recent_sessions.clone(),
-                        c.sessions_loading,
-                        c.session_anchor_rect,
-                    ),
-                    None => return,
-                };
-                let pop_w = 340.0;
-                let anchor_r = anchor.unwrap_or_else(|| {
-                    Rect::from_min_size(pos2(composer_rect.right() - 120.0, screen.top() + 56.0), vec2(120.0, 22.0))
-                });
-                let right_x = anchor_r
-                    .right()
-                    .clamp(screen.left() + pop_w + 8.0, (screen.right() - 8.0).max(screen.left() + pop_w + 8.0));
-                let top_y = (anchor_r.bottom() + 6.0).clamp(screen.top() + 40.0, (screen.bottom() - 200.0).max(40.0));
-                let resp = egui::Area::new(Id::new(("chat-pop-sessions", pane_id)))
-                    .order(Order::Foreground)
-                    .pivot(Align2::RIGHT_TOP)
-                    .fixed_pos(pos2(right_x, top_y))
-                    .show(&ctx, |ui| {
-                        popover_frame(&p).show(ui, |ui| {
-                            let inner_w = pop_w - 16.0;
-                            ui.set_width(inner_w);
-                            ui.horizontal(|ui| {
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(t("Sessions"))
-                                        .font(style::semibold(12.0))
-                                        .color(p.text),
-                                );
-                                ui.label(
-                                    RichText::new(agent.label())
-                                        .font(style::mono(10.0))
-                                        .color(p.text_faint),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if let Some(ref sid) = current_sid
-                                        && quiet_pill_btn(ui, "Copy ID", p.text_muted, p.hover).clicked()
-                                    {
-                                        ui.ctx().copy_text(sid.clone());
-                                        self.toast(format!("Copied session {sid}"));
-                                        close_pop = true;
-                                    }
-                                });
-                            });
-                            ui.add_space(6.0);
-
-                            // `+ New conversation` row
-                            let (nr, nresp) = ui.allocate_exact_size(vec2(inner_w, 30.0), Sense::click());
-                            #[cfg(debug_assertions)]
-                            crate::devtest::record("chat-sess-new", nr);
-                            if nresp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                ui.painter().rect_filled(nr, CornerRadius::same(7), p.hover);
-                            }
-                            ui.painter().text(
-                                pos2(nr.left() + 14.0, nr.center().y),
-                                Align2::CENTER_CENTER,
-                                icons::PLUS,
-                                style::icon_font(12.0),
-                                p.accent_text,
-                            );
-                            ui.painter().text(
-                                pos2(nr.left() + 28.0, nr.center().y),
-                                Align2::LEFT_CENTER,
-                                t("New conversation"),
-                                style::medium(12.0),
-                                p.text,
-                            );
-                            ui.painter().text(
-                                pos2(nr.right() - 8.0, nr.center().y),
-                                Align2::RIGHT_CENTER,
-                                "/new",
-                                style::mono(10.0),
-                                p.text_ghost,
-                            );
-                            if nresp.clicked() {
-                                self.actions.push(Action::ChatNewSession(pane_id));
-                                close_pop = true;
-                            }
-
-                            ui.add_space(4.0);
-                            let (lr, _) = ui.allocate_exact_size(vec2(inner_w, 1.0), Sense::hover());
-                            ui.painter().hline(lr.x_range(), lr.center().y, Stroke::new(1.0, p.border));
-                            ui.add_space(5.0);
-
-                            if loading && sessions.is_empty() {
-                                ui.horizontal(|ui| {
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new("Loading recent sessions…")
-                                            .font(FontId::proportional(11.5))
-                                            .color(p.text_faint),
-                                    );
-                                });
-                            } else if sessions.is_empty() {
-                                ui.horizontal(|ui| {
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new("No past sessions found for this folder")
-                                            .font(FontId::proportional(11.5))
-                                            .color(p.text_faint),
-                                    );
-                                });
-                            } else {
-                                let desired_h = ((sessions.len() as f32) * 38.0).clamp(40.0, 266.0);
-                                ScrollArea::vertical()
-                                    .id_salt(("chat-sessions-scroll", pane_id))
-                                    .min_scrolled_height(desired_h)
-                                    .max_height(desired_h)
-                                    .auto_shrink([false, true])
-                                    .show(ui, |ui| {
-                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                        for (ix, sess) in sessions.iter().enumerate() {
-                                            let active = current_sid.as_deref() == Some(sess.id.as_str());
-                                            let (rr, r) = ui.allocate_exact_size(vec2(inner_w, 36.0), Sense::click());
-                                            #[cfg(debug_assertions)]
-                                            if ix < 5 {
-                                                crate::devtest::record(format!("chat-sess-item-{ix}"), rr);
-                                            }
-                                            #[cfg(not(debug_assertions))]
-                                            let _ = ix;
-                                            if r.hovered() {
-                                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                            }
-                                            let rad = CornerRadius::same(7);
-                                            if active {
-                                                ui.painter().rect_filled(rr, rad, p.subtle);
-                                            } else if r.hovered() {
-                                                ui.painter().rect_filled(rr, rad, p.hover);
-                                            }
-                                            ui.painter().text(
-                                                pos2(rr.left() + 8.0, rr.top() + 12.0),
-                                                Align2::LEFT_CENTER,
-                                                truncate_line(&sess.title, 36),
-                                                if active { style::semibold(12.0) } else { style::medium(12.0) },
-                                                if active || r.hovered() { p.text } else { p.text_muted },
-                                            );
-                                            let age = format_relative_age(sess.updated);
-                                            let short_id: String = sess.id.chars().take(12).collect();
-                                            let sub = if age.is_empty() {
-                                                short_id
-                                            } else {
-                                                format!("{short_id} · {age}")
-                                            };
-                                            ui.painter().text(
-                                                pos2(rr.left() + 8.0, rr.top() + 26.0),
-                                                Align2::LEFT_CENTER,
-                                                sub,
-                                                style::mono(10.0),
-                                                p.text_faint,
-                                            );
-                                            if active {
-                                                ui.painter().text(
-                                                    pos2(rr.right() - 12.0, rr.center().y),
-                                                    Align2::CENTER_CENTER,
-                                                    icons::CHECK,
-                                                    style::icon_font(12.0),
-                                                    p.accent_text,
-                                                );
-                                            }
-                                            if r.clicked() {
-                                                self.actions.push(Action::ChatSwitchSession {
-                                                    pane: pane_id,
-                                                    session_id: sess.id.clone(),
-                                                });
-                                                close_pop = true;
-                                            }
-                                        }
-                                    });
-                            }
-                        });
-                    });
-                #[cfg(debug_assertions)]
-                crate::devtest::record("chat-pop-sessions", resp.response.rect);
-                if clicked_outside(&ctx, resp.response.rect, anchor_r) {
-                    close_pop = true;
-                }
-            }
+            ChatPopover::Sessions => close_pop = self.chat_sessions_popup(&ctx, pane_id, &p),
             ChatPopover::None => {}
         }
 
@@ -4551,11 +4013,9 @@ impl App {
 
 struct ComposerTriggerRects {
     more: Rect,
-    account: Rect,
     work_mode: Rect,
     attach: Rect,
     agent_model: Rect,
-    effort: Rect,
     mode: Rect,
 }
 
@@ -4563,11 +4023,9 @@ impl Default for ComposerTriggerRects {
     fn default() -> Self {
         Self {
             more: Rect::NOTHING,
-            account: Rect::NOTHING,
             work_mode: Rect::NOTHING,
             attach: Rect::NOTHING,
             agent_model: Rect::NOTHING,
-            effort: Rect::NOTHING,
             mode: Rect::NOTHING,
         }
     }
@@ -5179,6 +4637,10 @@ fn quota_action_pill(
     resp
 }
 
+fn user_bubble_width(col_w: f32) -> f32 {
+    (col_w * 0.78).clamp(80.0, 510.0)
+}
+
 struct FeedRow {
     start: usize,
     end: usize,
@@ -5188,10 +4650,11 @@ struct FeedRow {
     has_search_target: bool,
 }
 
-fn build_feed_rows(chat: &ChatSession, col_w: f32, width_key: u32) -> Vec<FeedRow> {
+fn build_feed_rows(chat: &ChatSession, col_w: f32, width_key: u32, font_size: f32) -> Vec<FeedRow> {
     let items_len = chat.items.len();
     let mut rows = Vec::with_capacity(items_len);
-    let chars_per_line = (col_w / 7.8).max(16.0);
+    let chars_per_line = (col_w / (font_size * 0.52)).max(16.0);
+    let user_chars = ((user_bubble_width(col_w) - 32.0) / (font_size * 0.52)).max(6.0);
     let mut i = 0;
     while i < items_len {
         let start = i;
@@ -5240,14 +4703,14 @@ fn build_feed_rows(chat: &ChatSession, col_w: f32, width_key: u32) -> Vec<FeedRo
             }
             ChatItem::User { id, text, attachments } => {
                 let sig = (text.len() as u64) ^ ((attachments.len() as u64) << 32);
-                let lines = (text.len() as f32 / (chars_per_line * 0.78).max(12.0)).ceil().max(1.0);
-                let h = 24.0 + lines * 20.0 + attachments.len() as f32 * 48.0;
+                let lines = (text.len() as f32 / user_chars).ceil().max(1.0);
+                let h = 20.0 + lines * font_size * 1.5 + attachments.len() as f32 * 48.0;
                 (i + 1, *id, sig, h)
             }
             ChatItem::Assistant { id, text, done, .. } => {
                 let sig = (text.len() as u64) ^ (if *done { 1 << 63 } else { 0 });
                 let lines = (text.len() as f32 / chars_per_line).ceil().max(1.0);
-                let h = 36.0 + lines * 22.0;
+                let h = 36.0 + lines * font_size * 1.6;
                 (i + 1, *id, sig, h)
             }
             ChatItem::ResolvedTrace { id, label, detail, .. } => {
@@ -5265,6 +4728,12 @@ fn build_feed_rows(chat: &ChatSession, col_w: f32, width_key: u32) -> Vec<FeedRo
             }
         };
 
+        // Text wrapping and line heights also depend on the chat point size.
+        let sig = if matches!(chat.items[start], ChatItem::User { .. } | ChatItem::Assistant { .. }) {
+            sig ^ (u64::from(font_size.to_bits()) << 16)
+        } else {
+            sig
+        };
         let est_h = match chat.row_heights.get(&key) {
             Some(&(cw, csig, ch)) if cw == width_key && csig == sig => ch,
             Some(&(cw, csig, ch)) if csig == sig && cw > 0 => {
@@ -5293,6 +4762,7 @@ fn render_chat_items(
     ui: &mut Ui,
     chat: &mut ChatSession,
     col_w: f32,
+    font_size: f32,
     vp_min_y: f32,
     vp_max_y: f32,
     stick: bool,
@@ -5323,7 +4793,7 @@ fn render_chat_items(
         && chat.items.iter().any(|it| matches!(it, ChatItem::User { .. }));
 
     let width_key = col_w.round() as u32;
-    let rows = build_feed_rows(chat, col_w, width_key);
+    let rows = build_feed_rows(chat, col_w, width_key, font_size);
     let rows_len = rows.len();
     let mut y = 24.0_f32;
     let mut skip_h = 0.0_f32;
@@ -5361,6 +4831,7 @@ fn render_chat_items(
                     end,
                     items_len,
                     col_w,
+                    font_size,
                     dark,
                     active_search_id,
                     last_assistant_idx,
@@ -5446,6 +4917,7 @@ fn render_single_chat_row(
     row_end: usize,
     items_len: usize,
     col_w: f32,
+    font_size: f32,
     dark: bool,
     active_search_id: Option<u64>,
     last_assistant_idx: Option<usize>,
@@ -5478,7 +4950,7 @@ fn render_single_chat_row(
                 // the text bubble directly underneath (tight 5px internal gap, pixel-flush right edge!).
                 let text = text.clone();
                 let attachments: Vec<ChatAttachment> = attachments.clone();
-                let max_bubble_w = (col_w * 0.78).clamp(80.0, 510.0);
+                let max_bubble_w = user_bubble_width(col_w);
 
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
@@ -5643,43 +5115,30 @@ fn render_single_chat_row(
                     }
 
                     if !text.is_empty() {
-                        let pad_x = 16.0;
-                        let pad_y = 12.0;
-                        let max_text_w = (max_bubble_w - pad_x * 2.0).max(48.0);
-                        let mut job = egui::text::LayoutJob::default();
-                        job.wrap.max_width = max_text_w;
-                        job.append(
-                            &text,
-                            0.0,
-                            egui::TextFormat {
-                                font_id: FontId::proportional(15.0),
-                                color: p.text,
-                                line_height: Some(23.0),
-                                ..Default::default()
-                            },
-                        );
-                        let galley = ui.painter().layout_job(job);
-                        let bubble_w = (galley.size().x.ceil() + pad_x * 2.0 + 4.0).clamp(48.0, max_bubble_w);
-                        let bubble_h = (galley.size().y.ceil() + pad_y * 2.0).max(36.0);
-
-                        let (row_r, _) = ui.allocate_exact_size(vec2(col_w, bubble_h), Sense::hover());
-                        let bubble_r = Rect::from_min_size(
-                            pos2(row_r.right() - bubble_w, row_r.top()),
-                            vec2(bubble_w, bubble_h),
-                        );
+                        let (row_r, bubble_r) = if rich_text::has_blocks(&text) {
+                            let row = ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.add_space(col_w - max_bubble_w);
+                                egui::Frame::NONE
+                                    .fill(user_bubble_fill(p))
+                                    .corner_radius(CornerRadius { se: 5, ..CornerRadius::same(19) })
+                                    .inner_margin(Margin::symmetric(16, 12))
+                                    .show(ui, |ui| {
+                                        ui.set_width(max_bubble_w - 32.0);
+                                        render_markdown_prose(
+                                            ui, item_id, &text, font_size, p,
+                                            &mut chat.copied_code_key, &mut actions_out.clicked_link,
+                                        );
+                                    }).response.rect
+                            });
+                            (row.response.rect, row.inner)
+                        } else {
+                            rich_text::user_bubble(ui, &text, col_w, font_size, p, &mut actions_out.clicked_link)
+                        };
                         #[cfg(debug_assertions)]
                         if i == 0 {
                             crate::devtest::record("chat-user-bubble-0", bubble_r);
                         }
-                        let r_rad = CornerRadius { se: 5, ..CornerRadius::same(19) };
-                        ui.painter().rect_filled(bubble_r, r_rad, user_bubble_fill(p));
-                        if style::is_translucent() {
-                            ui.painter().rect_stroke(bubble_r, r_rad, Stroke::new(1.0, p.border), StrokeKind::Inside);
-                        }
-                        let text_r = bubble_r.shrink2(vec2(pad_x, pad_y));
-                        ui.scope_builder(UiBuilder::new().max_rect(text_r), |ui| {
-                            ui.add(egui::Label::new(std::sync::Arc::clone(&galley)).selectable(true));
-                        });
                         let just_copied = chat
                             .copied_item
                             .is_some_and(|(cid, at)| cid == item_id && at.elapsed().as_secs_f32() < 1.6);
@@ -6185,6 +5644,7 @@ fn render_single_chat_row(
                             ui,
                             item_id,
                             &text,
+                            font_size,
                             p,
                             &mut chat.copied_code_key,
                             &mut actions_out.clicked_link,
@@ -6849,6 +6309,7 @@ fn render_markdown_table(
     ui: &mut Ui,
     block_key: (u64, usize),
     tbl: &MdTable<'_>,
+    cell_size: f32,
     p: &style::Palette,
     copied_code_key: &mut Option<(u64, std::time::Instant)>,
     clicked_link_out: &mut Option<String>,
@@ -6877,8 +6338,8 @@ fn render_markdown_table(
             weights[c] = weights[c].max(cell.chars().count().clamp(6, 48) as f32);
         }
     }
-    let avail_w = ui.available_width().clamp(120.0, 2000.0);
-    let min_col_w = 88.0_f32;
+    let avail_w = (ui.available_width() - 4.0).max(1.0);
+    let min_col_w = (cell_size * 7.0).max(88.0);
     let total_w = avail_w.max(col_count as f32 * min_col_w);
     let sum_w: f32 = weights.iter().sum::<f32>().max(1.0);
     let mut col_ws: Vec<f32> = weights
@@ -6900,12 +6361,6 @@ fn render_markdown_table(
         raw_markdown.hash(&mut h);
         h.finish()
     };
-    let just_copied = copied_code_key
-        .is_some_and(|(k, at)| k == tbl_hash && at.elapsed().as_secs_f32() < 1.6);
-    if just_copied {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
-    }
-
     let needs_hscroll = total_w > avail_w + 1.0;
     let draw_table = |ui: &mut Ui, link_out: &mut Option<String>| {
         let frame_resp = egui::Frame::new()
@@ -6939,7 +6394,7 @@ fn render_markdown_table(
                                     egui::Frame::new()
                                         .inner_margin(Margin::symmetric(10, 7))
                                         .show(ui, |ui| {
-                                            render_inline_markdown_label(ui, txt, 12.5, true, p, link_out);
+                                            render_inline_markdown_label(ui, txt, cell_size, true, p, link_out);
                                         });
                                 });
                             }
@@ -6974,7 +6429,7 @@ fn render_markdown_table(
                                         egui::Frame::new()
                                             .inner_margin(Margin::symmetric(10, 7))
                                             .show(ui, |ui| {
-                                                render_inline_markdown_label(ui, txt, 12.5, false, p, link_out);
+                                                render_inline_markdown_label(ui, txt, cell_size, false, p, link_out);
                                             });
                                     });
                                 }
@@ -7003,29 +6458,8 @@ fn render_markdown_table(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
-            // Slim table bar (matching code block framing) so Copy never overlaps header columns
-            // and stays visible even when wide tables scroll horizontally.
-            egui::Frame::NONE
-                .inner_margin(Margin::symmetric(10, 4))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let meta = format!("table · {}×{}", col_count, rows.len());
-                        ui.label(RichText::new(meta).font(style::mono(10.0)).color(p.text_faint));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let (lbl, fg) = if just_copied {
-                                ("✓ Copied", p.ok)
-                            } else {
-                                ("Copy", p.text_faint)
-                            };
-                            if quiet_text_btn(ui, lbl, fg, p.hover).clicked() {
-                                ui.ctx().copy_text(raw_markdown.to_string());
-                                *copied_code_key = Some((tbl_hash, std::time::Instant::now()));
-                            }
-                        });
-                    });
-                });
-            let (sep, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-            ui.painter().hline(sep.x_range(), sep.center().y, Stroke::new(1.0, p.border));
+            let title = crate::i18n::tf("Table · {} × {}", &[&col_count.to_string(), &rows.len().to_string()]);
+            rich_text::block_header(ui, icons::TABLE, &title, raw_markdown, tbl_hash, copied_code_key, p);
             if needs_hscroll {
                 ScrollArea::horizontal()
                     .id_salt(("md-tbl-scroll", block_key))
@@ -7036,27 +6470,57 @@ fn render_markdown_table(
         });
 }
 
-/// Renders clean borderless editorial Markdown: headings (`#`/`##`/`###`), GFM tables, blockquotes,
-/// task checkboxes, bullet & numbered lists, horizontal rules, inline bold/italic/strikethrough/code/
-/// clickable links, and sleek fenced code blocks with `Copied` confirmation feedback.
+fn code_fence(s: &str) -> Option<(&str, &str)> {
+    let marker = s.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let rest = s.trim_start_matches(marker);
+    let length = s.len() - rest.len();
+    (length >= 3 && (marker != '`' || !rest.contains('`'))).then(|| (&s[..length], rest.trim()))
+}
+
+fn heading(s: &str) -> Option<(usize, &str)> {
+    let title = s.trim_start_matches('#');
+    let level = s.len() - title.len();
+    ((1..=6).contains(&level) && title.starts_with(' ')).then(|| (level, title.trim()))
+}
+
+#[derive(Debug, PartialEq)]
+enum ListMarker<'a> {
+    Bullet,
+    Task(bool),
+    Number(&'a str),
+}
+
+fn list_item(s: &str) -> Option<(ListMarker<'_>, &str)> {
+    if let Some((num, item)) = split_numbered_list_item(s) {
+        return Some((ListMarker::Number(num), item));
+    }
+    let item = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")).or_else(|| s.strip_prefix("+ "))?;
+    if let Some(body) = item.strip_prefix("[x] ").or_else(|| item.strip_prefix("[X] ")) {
+        Some((ListMarker::Task(true), body))
+    } else if let Some(body) = item.strip_prefix("[ ] ") {
+        Some((ListMarker::Task(false), body))
+    } else {
+        Some((ListMarker::Bullet, item))
+    }
+}
+
 fn render_markdown_prose(
     ui: &mut Ui,
     item_id: u64,
     text: &str,
+    font_size: f32,
     p: &style::Palette,
     copied_code_key: &mut Option<(u64, std::time::Instant)>,
     clicked_link_out: &mut Option<String>,
 ) {
-    let mut in_code = false;
-    let mut code_lang = String::new();
-    let mut code_buf = String::new();
+    let small_size = (font_size - 1.5).max(11.0);
     let mut para_buf = String::new();
     let mut block_idx = 0usize;
 
     let flush_para = |ui: &mut Ui, buf: &mut String, link_out: &mut Option<String>| {
         let trimmed = buf.trim();
         if !trimmed.is_empty() {
-            render_inline_markdown_label(ui, trimmed, 15.0, false, p, link_out);
+            render_inline_markdown_label(ui, trimmed, font_size, false, p, link_out);
         }
         buf.clear();
     };
@@ -7068,26 +6532,20 @@ fn render_markdown_prose(
         while idx < lines.len() {
             let line = lines[idx];
             let trimmed = line.trim_start();
-            if let Some(rest) = trimmed.strip_prefix("```") {
-                if in_code {
-                    render_code_frame(ui, (item_id, block_idx), &code_lang, &code_buf, p, copied_code_key);
-                    block_idx += 1;
-                    code_lang.clear();
-                    code_buf.clear();
-                    in_code = false;
-                } else {
-                    flush_para(ui, &mut para_buf, clicked_link_out);
-                    code_lang = rest.trim().to_string();
-                    in_code = true;
+            if let Some((fence, language)) = code_fence(trimmed) {
+                flush_para(ui, &mut para_buf, clicked_link_out);
+                let start = idx + 1;
+                idx = start;
+                while idx < lines.len() {
+                    let candidate = lines[idx].trim();
+                    if candidate.starts_with(fence) && candidate.trim_matches(fence.as_bytes()[0] as char).is_empty() {
+                        break;
+                    }
+                    idx += 1;
                 }
-                idx += 1;
-                continue;
-            }
-            if in_code {
-                if !code_buf.is_empty() {
-                    code_buf.push('\n');
-                }
-                code_buf.push_str(line);
+                let code = lines[start..idx].join("\n");
+                render_code_frame(ui, (item_id, block_idx), language, &code, small_size, p, copied_code_key);
+                block_idx += 1;
                 idx += 1;
                 continue;
             }
@@ -7126,6 +6584,7 @@ fn render_markdown_prose(
                     ui,
                     (item_id, block_idx),
                     &tbl,
+                    small_size,
                     p,
                     copied_code_key,
                     clicked_link_out,
@@ -7154,79 +6613,45 @@ fn render_markdown_prose(
                     }
                 }
                 let quote_txt = quote_lines.join("\n");
-                let resp = egui::Frame::new()
-                    .inner_margin(Margin { left: 12, right: 4, top: 2, bottom: 2 })
-                    .show(ui, |ui| {
-                        render_inline_markdown_label(ui, quote_txt.trim(), 13.0, false, p, clicked_link_out);
-                    });
-                let qr = resp.response.rect;
-                ui.painter().vline(qr.left() + 2.0, qr.y_range(), Stroke::new(2.5, p.border_strong));
+                rich_text::blockquote(ui, quote_txt.trim(), font_size - 0.5, p, clicked_link_out);
                 continue;
             }
-            if let Some(h) = trimmed
-                .strip_prefix("#### ")
-                .map(|s| (15.0, s))
-                .or_else(|| trimmed.strip_prefix("### ").map(|s| (14.0, s)))
-                .or_else(|| trimmed.strip_prefix("## ").map(|s| (15.0, s)))
-                .or_else(|| trimmed.strip_prefix("# ").map(|s| (16.5, s)))
-            {
+            if let Some((level, title)) = heading(trimmed) {
                 flush_para(ui, &mut para_buf, clicked_link_out);
-                ui.add_space(2.0);
-                render_inline_markdown_label(ui, h.1.trim(), h.0, true, p, clicked_link_out);
-                idx += 1;
-                continue;
-            }
-            // Task checkbox (`- [x] ...` / `- [ ] ...`)
-            if let Some((checked, item)) = trimmed
-                .strip_prefix("- [x] ")
-                .or_else(|| trimmed.strip_prefix("- [X] "))
-                .or_else(|| trimmed.strip_prefix("* [x] "))
-                .map(|s| (true, s))
-                .or_else(|| {
-                    trimmed
-                        .strip_prefix("- [ ] ")
-                        .or_else(|| trimmed.strip_prefix("* [ ] "))
-                        .map(|s| (false, s))
-                })
-            {
-                flush_para(ui, &mut para_buf, clicked_link_out);
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 7.0;
+                let scale = match level { 1 => 1.32, 2 => 1.18, 3 => 1.08, _ => 1.0 };
+                if idx > 0 {
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(if checked { icons::CHECK_CIRCLE } else { icons::CIRCLE })
-                            .font(style::icon_font(13.0))
-                            .color(if checked { p.ok } else { p.text_faint }),
-                    );
-                    render_inline_markdown_label(ui, item, 15.0, false, p, clicked_link_out);
-                });
+                }
+                render_inline_markdown_label(ui, title, font_size * scale, true, p, clicked_link_out);
                 idx += 1;
                 continue;
             }
-            // Bullet list (`- ` or `* `)
-            if let Some(item) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+            if let Some((marker, item)) = list_item(trimmed) {
                 flush_para(ui, &mut para_buf, clicked_link_out);
+                let depth = ((line.len() - trimmed.len()) / 2).min(4);
+                let indent = (depth as f32 * font_size * 1.3).min(ui.available_width() * 0.3);
                 ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 7.0;
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("•").font(FontId::proportional(15.0)).color(p.text_faint));
-                    render_inline_markdown_label(ui, item, 15.0, false, p, clicked_link_out);
-                });
-                idx += 1;
-                continue;
-            }
-            // Numbered list (`1. `, `2. `, ...)
-            if let Some((num, item)) = split_numbered_list_item(trimmed) {
-                flush_para(ui, &mut para_buf, clicked_link_out);
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(format!("{num}."))
-                            .font(style::mono(12.0))
-                            .color(p.text_faint),
-                    );
-                    render_inline_markdown_label(ui, item, 15.0, false, p, clicked_link_out);
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(indent);
+                    let w = match marker {
+                        ListMarker::Number(n) => (n.len() as f32 + 2.0) * small_size * 0.65,
+                        _ => font_size * 1.45,
+                    };
+                    let r = ui.allocate_exact_size(vec2(w, font_size * 1.6), Sense::hover()).0;
+                    let center = r.center() - vec2(2.0, font_size * 0.12);
+                    match marker {
+                        ListMarker::Number(n) => {
+                            ui.painter().text(center, Align2::CENTER_CENTER, format!("{n}."), style::mono(small_size), p.text_muted);
+                        }
+                        ListMarker::Task(done) => {
+                            let (icon, color) = if done { (icons::CHECK_CIRCLE, p.ok) } else { (icons::CIRCLE, p.text_faint) };
+                            ui.painter().text(center, Align2::CENTER_CENTER, icon, style::icon_font(font_size), color);
+                        }
+                        ListMarker::Bullet => {
+                            ui.painter().circle_filled(center, font_size * 0.14, p.text_muted);
+                        }
+                    }
+                    render_inline_markdown_label(ui, item, font_size, false, p, clicked_link_out);
                 });
                 idx += 1;
                 continue;
@@ -7237,410 +6662,8 @@ fn render_markdown_prose(
             para_buf.push_str(line);
             idx += 1;
         }
-        if in_code && !code_buf.is_empty() {
-            render_code_frame(ui, (item_id, block_idx), &code_lang, &code_buf, p, copied_code_key);
-        } else {
-            flush_para(ui, &mut para_buf, clicked_link_out);
-        }
+        flush_para(ui, &mut para_buf, clicked_link_out);
     });
-}
-
-struct InlineLinkSpan {
-    char_start: usize,
-    char_end: usize,
-    url: String,
-}
-
-/// Computes per-row bounding boxes for characters `start..end` inside a laid-out `Galley`
-/// in pure `O(rows)` time (walking `galley.rows` once instead of calling `pos_from_cursor`
-/// twice per character).
-fn inline_char_boxes(galley: &egui::Galley, start: usize, end: usize) -> Vec<Rect> {
-    let mut out: Vec<Rect> = Vec::new();
-    if start >= end {
-        return out;
-    }
-    let mut row_char_start = 0usize;
-    for row in &galley.rows {
-        let count_excl = row.char_count_excluding_newline().0;
-        let count_incl = row.char_count_including_newline().0;
-        if row_char_start >= end {
-            break;
-        }
-        let row_vis_end = row_char_start + count_excl;
-        if row_vis_end > start {
-            let col_a = start.saturating_sub(row_char_start).min(count_excl);
-            let col_b = end.saturating_sub(row_char_start).min(count_excl);
-            if col_b > col_a {
-                let x0 = row.pos.x + row.x_offset(egui::text::CharIndex(col_a));
-                let x1 = row.pos.x + row.x_offset(egui::text::CharIndex(col_b));
-                if x1 > x0 {
-                    let rr = row.rect();
-                    out.push(Rect::from_min_max(pos2(x0, rr.min.y), pos2(x1, rr.max.y)));
-                }
-            }
-        }
-        row_char_start += count_incl;
-    }
-    out
-}
-
-fn render_inline_markdown_label(
-    ui: &mut Ui,
-    text: &str,
-    size: f32,
-    heading: bool,
-    p: &style::Palette,
-    clicked_link_out: &mut Option<String>,
-) {
-    let (mut job, links, code_spans) = layout_inline_markdown(text, size, heading, p);
-    if links.is_empty() && code_spans.is_empty() {
-        ui.add(egui::Label::new(job).wrap().selectable(true));
-        return;
-    }
-    let avail_w = ui.available_width().max(40.0);
-    job.wrap.max_width = avail_w;
-    job.halign = ui.layout().horizontal_placement();
-    let galley = ui.painter().layout_job(job);
-    // Reserve a painter slot behind the selectable text label for rounded inline-code pills.
-    let bg_slot = (!code_spans.is_empty()).then(|| ui.painter().add(egui::Shape::Noop));
-    let resp = ui.add(egui::Label::new(std::sync::Arc::clone(&galley)).selectable(true));
-
-    if let Some(slot) = bg_slot
-        && ui.is_rect_visible(resp.rect)
-    {
-        let dark = p.is_dark();
-        let pill_fill = if dark {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 16)
-        } else {
-            Color32::from_rgba_unmultiplied(20, 22, 26, 13)
-        };
-        let pill_stroke = Stroke::new(1.0, style::soft(p.border, if dark { 0.88 } else { 0.78 }));
-        let mut shapes: Vec<egui::Shape> = Vec::with_capacity(code_spans.len() * 2);
-        let origin = resp.rect.min.to_vec2();
-        let max_right = resp.rect.right() + 2.0;
-        for &(cs, ce) in &code_spans {
-            for raw_box in inline_char_boxes(&galley, cs, ce) {
-                let shifted = raw_box.translate(origin);
-                // Hug the actual glyph box symmetrically instead of stretching down across full line_height leading.
-                let top = shifted.top() + 1.0;
-                let bottom = (shifted.top() + size * 1.24).min(shifted.bottom() - 1.0).max(top + size);
-                let pill_r = Rect::from_min_max(
-                    pos2((shifted.left() - 3.5).max(resp.rect.left() - 3.5), top),
-                    pos2((shifted.right() + 3.5).min(max_right), bottom),
-                );
-                shapes.push(egui::Shape::rect_filled(pill_r, CornerRadius::same(5), pill_fill));
-                shapes.push(egui::Shape::rect_stroke(
-                    pill_r,
-                    CornerRadius::same(5),
-                    pill_stroke,
-                    StrokeKind::Inside,
-                ));
-            }
-        }
-        if !shapes.is_empty() {
-            ui.painter().set(slot, egui::Shape::Vec(shapes));
-        }
-    }
-
-    if !links.is_empty()
-        && resp.hovered()
-        && let Some(pointer) = ui.input(|i| i.pointer.hover_pos())
-        && resp.rect.contains(pointer)
-        && ui.ctx().layer_id_at(pointer) == Some(ui.layer_id())
-    {
-        let rel = pointer - resp.rect.min;
-        let cur = galley.cursor_from_pos(rel);
-        let cidx = cur.index;
-        if let Some(hit) = links
-            .iter()
-            .find(|l| cidx >= egui::text::CharIndex(l.char_start) && cidx < egui::text::CharIndex(l.char_end))
-        {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            if resp.clicked() && !resp.dragged() {
-                *clicked_link_out = Some(hit.url.clone());
-            }
-        }
-    }
-}
-
-/// Single-pass `O(L)` inline Markdown token scanner returning `(start, kind, aux1, aux2)`:
-/// - `kind == 0`: backtick `` ` ``
-/// - `kind == 1`: bold `**`
-/// - `kind == 2`: link `[label](url)` with `aux1 = close_bracket`, `aux2 = close_paren`
-/// - `kind == 3`: strikethrough `~~`
-/// - `kind == 4`: italic `*...*` with `aux1 = close_star`
-fn next_inline_token(s: &str) -> Option<(usize, u8, usize, usize)> {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    while i < len {
-        match bytes[i] {
-            b'`' => return Some((i, 0, 0, 0)),
-            b'*' => {
-                if i + 1 < len && bytes[i + 1] == b'*' {
-                    return Some((i, 1, 0, 0));
-                }
-                if i + 1 < len && !bytes[i + 1].is_ascii_whitespace() {
-                    let mut j = i + 1;
-                    while j < len {
-                        if bytes[j] == b'\n' {
-                            break;
-                        }
-                        if bytes[j] == b'*' && (j + 1 >= len || bytes[j + 1] != b'*') {
-                            if j > i + 1 && !bytes[j - 1].is_ascii_whitespace() {
-                                return Some((i, 4, j, 0));
-                            }
-                            break;
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            b'~' => {
-                if i + 1 < len && bytes[i + 1] == b'~' {
-                    return Some((i, 3, 0, 0));
-                }
-            }
-            b'[' => {
-                let mut j = i + 1;
-                while j < len {
-                    match bytes[j] {
-                        b'\n' | b'[' => break,
-                        b']' => {
-                            if j > i + 1 && j + 1 < len && bytes[j + 1] == b'(' {
-                                let url_start = j + 2;
-                                let mut k = url_start;
-                                while k < len {
-                                    match bytes[k] {
-                                        b'\n' => break,
-                                        b')' => {
-                                            if k > url_start {
-                                                return Some((i, 2, j, k));
-                                            }
-                                            break;
-                                        }
-                                        _ => k += 1,
-                                    }
-                                }
-                            }
-                            break;
-                        }
-                        _ => j += 1,
-                    }
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn layout_inline_markdown(
-    text: &str,
-    size: f32,
-    heading: bool,
-    p: &style::Palette,
-) -> (egui::text::LayoutJob, Vec<InlineLinkSpan>, Vec<(usize, usize)>) {
-    let mut job = egui::text::LayoutJob::default();
-    let mut links = Vec::new();
-    let mut code_spans = Vec::new();
-    let mut char_cursor = 0usize;
-    let mut pending_space = 0.0_f32;
-    let lh = Some(size * 1.6);
-    let base_fmt = egui::TextFormat {
-        font_id: if heading { style::semibold(size) } else { FontId::proportional(size) },
-        color: p.text,
-        line_height: lh,
-        ..Default::default()
-    };
-    let bold_fmt = egui::TextFormat {
-        font_id: style::semibold(size),
-        color: p.text,
-        line_height: lh,
-        ..Default::default()
-    };
-    let italic_fmt = egui::TextFormat {
-        font_id: FontId::proportional(size),
-        color: p.text,
-        italics: true,
-        line_height: lh,
-        ..Default::default()
-    };
-    let strike_fmt = egui::TextFormat {
-        font_id: FontId::proportional(size),
-        color: p.text_muted,
-        strikethrough: Stroke::new(1.0, p.text_muted),
-        line_height: lh,
-        ..Default::default()
-    };
-    let code_fmt = egui::TextFormat {
-        font_id: style::mono((size - 1.5).max(11.0)),
-        color: p.text,
-        background: Color32::TRANSPARENT,
-        line_height: lh,
-        ..Default::default()
-    };
-    let link_fmt = egui::TextFormat {
-        font_id: style::medium(size),
-        color: p.accent_text,
-        line_height: lh,
-        ..Default::default()
-    };
-
-    let push_seg = |job: &mut egui::text::LayoutJob,
-                    cursor: &mut usize,
-                    pending_sp: &mut f32,
-                    s: &str,
-                    extra_lead: f32,
-                    fmt: egui::TextFormat|
-     -> (usize, usize) {
-        let start = *cursor;
-        let lead = (*pending_sp).max(extra_lead);
-        *pending_sp = 0.0;
-        job.append(s, lead, fmt);
-        *cursor += s.chars().count();
-        (start, *cursor)
-    };
-
-    let mut rest = text;
-    while !rest.is_empty() {
-        match next_inline_token(rest) {
-            Some((b, 0, _, _)) => {
-                if b > 0 {
-                    push_seg(&mut job, &mut char_cursor, &mut pending_space, &rest[..b], 0.0, base_fmt.clone());
-                }
-                let after = &rest[b + 1..];
-                if let Some(end) = after.find('`') {
-                    let span = &after[..end];
-                    if !span.is_empty() {
-                        let lead = if char_cursor == 0 { 3.5 } else { 4.0 };
-                        let (cs, ce) = push_seg(
-                            &mut job,
-                            &mut char_cursor,
-                            &mut pending_space,
-                            span,
-                            lead,
-                            code_fmt.clone(),
-                        );
-                        code_spans.push((cs, ce));
-                        pending_space = 4.0;
-                    }
-                    rest = &after[end + 1..];
-                } else {
-                    // Unmatched backtick: emit literally and continue formatting the rest.
-                    push_seg(&mut job, &mut char_cursor, &mut pending_space, "`", 0.0, base_fmt.clone());
-                    rest = after;
-                }
-            }
-            Some((s, 1, _, _)) => {
-                if s > 0 {
-                    push_seg(&mut job, &mut char_cursor, &mut pending_space, &rest[..s], 0.0, base_fmt.clone());
-                }
-                let after = &rest[s + 2..];
-                if let Some(end) = after.find("**") {
-                    let inner = &after[..end];
-                    // Render nested `code` spans cleanly inside **bold** instead of literal backticks.
-                    let mut sub = inner;
-                    while let Some(cb) = sub.find('`') {
-                        if cb > 0 {
-                            push_seg(&mut job, &mut char_cursor, &mut pending_space, &sub[..cb], 0.0, bold_fmt.clone());
-                        }
-                        let c_after = &sub[cb + 1..];
-                        if let Some(ce) = c_after.find('`') {
-                            let span = &c_after[..ce];
-                            if !span.is_empty() {
-                                let mut bold_code = code_fmt.clone();
-                                bold_code.font_id = style::mono_semibold((size - 1.5).max(11.0));
-                                let lead = if char_cursor == 0 { 3.5 } else { 4.0 };
-                                let (cs, ce_i) = push_seg(
-                                    &mut job,
-                                    &mut char_cursor,
-                                    &mut pending_space,
-                                    span,
-                                    lead,
-                                    bold_code,
-                                );
-                                code_spans.push((cs, ce_i));
-                                pending_space = 4.0;
-                            }
-                            sub = &c_after[ce + 1..];
-                        } else {
-                            push_seg(&mut job, &mut char_cursor, &mut pending_space, "`", 0.0, bold_fmt.clone());
-                            sub = c_after;
-                        }
-                    }
-                    if !sub.is_empty() {
-                        push_seg(&mut job, &mut char_cursor, &mut pending_space, sub, 0.0, bold_fmt.clone());
-                    }
-                    rest = &after[end + 2..];
-                } else {
-                    push_seg(&mut job, &mut char_cursor, &mut pending_space, "**", 0.0, base_fmt.clone());
-                    rest = after;
-                }
-            }
-            Some((l, 2, label_end, close_paren)) => {
-                if l > 0 {
-                    push_seg(&mut job, &mut char_cursor, &mut pending_space, &rest[..l], 0.0, base_fmt.clone());
-                }
-                let raw_label = &rest[l + 1..label_end];
-                let url = &rest[label_end + 2..close_paren];
-                let (cs, ce) = if let Some(inner_code) = raw_label
-                    .strip_prefix('`')
-                    .and_then(|s| s.strip_suffix('`'))
-                    .filter(|s| !s.is_empty() && !s.contains('`'))
-                {
-                    let mut link_code = code_fmt.clone();
-                    link_code.color = p.accent_text;
-                    let lead = if char_cursor == 0 { 3.5 } else { 4.0 };
-                    let range = push_seg(
-                        &mut job,
-                        &mut char_cursor,
-                        &mut pending_space,
-                        inner_code,
-                        lead,
-                        link_code,
-                    );
-                    code_spans.push(range);
-                    pending_space = 4.0;
-                    range
-                } else {
-                    push_seg(&mut job, &mut char_cursor, &mut pending_space, raw_label, 0.0, link_fmt.clone())
-                };
-                links.push(InlineLinkSpan {
-                    char_start: cs,
-                    char_end: ce,
-                    url: url.to_string(),
-                });
-                rest = &rest[close_paren + 1..];
-            }
-            Some((s, 3, _, _)) => {
-                if s > 0 {
-                    push_seg(&mut job, &mut char_cursor, &mut pending_space, &rest[..s], 0.0, base_fmt.clone());
-                }
-                let after = &rest[s + 2..];
-                if let Some(end) = after.find("~~") {
-                    push_seg(&mut job, &mut char_cursor, &mut pending_space, &after[..end], 0.0, strike_fmt.clone());
-                    rest = &after[end + 2..];
-                } else {
-                    push_seg(&mut job, &mut char_cursor, &mut pending_space, "~~", 0.0, base_fmt.clone());
-                    rest = after;
-                }
-            }
-            Some((s, 4, end, _)) => {
-                if s > 0 {
-                    push_seg(&mut job, &mut char_cursor, &mut pending_space, &rest[..s], 0.0, base_fmt.clone());
-                }
-                push_seg(&mut job, &mut char_cursor, &mut pending_space, &rest[s + 1..end], 0.0, italic_fmt.clone());
-                rest = &rest[end + 1..];
-            }
-            _ => {
-                push_seg(&mut job, &mut char_cursor, &mut pending_space, rest, 0.0, base_fmt.clone());
-                break;
-            }
-        }
-    }
-    (job, links, code_spans)
 }
 
 fn fnv1a_64(s: &str) -> u64 {
@@ -7657,17 +6680,13 @@ fn render_code_frame(
     block_key: (u64, usize),
     lang: &str,
     code: &str,
+    code_size: f32,
     p: &style::Palette,
     copied_code_key: &mut Option<(u64, std::time::Instant)>,
 ) {
     let key = fnv1a_64(code)
         ^ block_key.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
         ^ (block_key.1 as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    let just_copied = copied_code_key
-        .is_some_and(|(k, at)| k == key && at.elapsed().as_secs_f32() < 1.6);
-    if just_copied {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
-    }
     egui::Frame::NONE
         .fill(code_surface_fill(p))
         .corner_radius(CornerRadius::same(10))
@@ -7675,37 +6694,16 @@ fn render_code_frame(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
-            egui::Frame::NONE
-                .inner_margin(Margin::symmetric(12, 5))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let hdr = if lang.is_empty() { "code" } else { lang };
-                        ui.label(RichText::new(hdr).font(style::mono(10.5)).color(p.text_faint));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let (lbl, fg) = if just_copied {
-                                ("✓ Copied", p.ok)
-                            } else {
-                                ("Copy", p.text_faint)
-                            };
-                            if quiet_text_btn(ui, lbl, fg, p.hover).clicked() {
-                                ui.ctx().copy_text(code.to_string());
-                                *copied_code_key = Some((key, std::time::Instant::now()));
-                            }
-                        });
-                    });
-                });
-            let (sep, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-            ui.painter().hline(sep.x_range(), sep.center().y, Stroke::new(1.0, p.border));
+            let title = lang.split_whitespace().next().unwrap_or_else(|| t("Code"));
+            rich_text::block_header(ui, icons::CODE, title, code, key, copied_code_key, p);
             egui::Frame::NONE
                 .inner_margin(Margin::symmetric(12, 9))
                 .show(ui, |ui| {
                     ScrollArea::horizontal()
                         .id_salt(("chat-code-scroll", block_key))
                         .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(code).font(style::mono(12.0)).color(p.text))
-                                    .selectable(true),
-                            );
+                            let job = rich_text::code_job(code, lang, code_size, p);
+                            ui.add(egui::Label::new(job).extend().selectable(true));
                         });
                 });
         });
@@ -7792,7 +6790,7 @@ fn paint_up_arrow_vector(painter: &egui::Painter, center: egui::Pos2, col: Color
     }
 }
 
-fn paint_send_circle(
+fn paint_send_button(
     ui: &mut Ui,
     running: bool,
     has_text: bool,
@@ -7805,20 +6803,19 @@ fn paint_send_circle(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     let c = rect.center();
-    let r = 16.0;
     let painter = ui.painter();
 
     if running {
         let fill = if hovered { style::tint(p.err, dark) } else { p.subtle };
         let ring = if hovered { style::soft(p.err, 0.55) } else { p.border_strong };
         let fg = if hovered { p.err } else { p.text };
-        painter.circle_filled(c, r, fill);
-        painter.circle_stroke(c, r, Stroke::new(1.0, ring));
+        painter.rect_filled(rect, 10, fill);
+        painter.rect_stroke(rect, 10, Stroke::new(1.0, ring),StrokeKind::Inside);
         let sq = Rect::from_center_size(c, vec2(8.5, 8.5));
         painter.rect_filled(sq, CornerRadius::same(2), fg);
     } else {
         let fill = if hovered && has_text { Color32::from_rgb(82, 137, 255) } else { Color32::from_rgb(64, 120, 237) };
-        painter.circle_filled(c, r, fill);
+        painter.rect_filled(rect, 10, fill);
         paint_up_arrow_vector(painter, c, Color32::WHITE, 1.95);
     }
     resp
@@ -7843,7 +6840,7 @@ fn paint_context_usage_ring(
     } else {
         if usage.has_data() { format_tokens(usage.used_tokens.max(usage.session_total_tokens)) } else { String::new() }
     };
-    let label = if label.is_empty() { t("Context").to_owned() } else { format!("{} {}", label, t("context")) };
+    let label = if ui.available_width() < 58.0 { String::new() } else { label };
 
     let arc_col = match ratio {
         Some(r) if r >= 0.90 => p.err,
@@ -7851,17 +6848,17 @@ fn paint_context_usage_ring(
         _ => p.accent_text,
     };
     let g = ui.painter().layout_no_wrap(label, FontId::proportional(12.0), p.text_faint);
-    let w = 7.0 + 13.0 + 5.5 + g.size().x + 7.0;
+    let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
     if resp.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(7), p.hover);
     }
 
-    let c = pos2(rect.left() + 7.0 + 6.5, rect.center().y);
+    let c = pos2(if g.text().is_empty() { rect.center().x } else { rect.left()+11.0 }, rect.center().y);
     let radius = 5.5;
     ui.painter().circle_stroke(c, radius, Stroke::new(1.6, p.border_strong));
 
-    let sweep = ratio.unwrap_or(0.25).clamp(0.03, 1.0);
+    let sweep = ratio.unwrap_or_default().clamp(0.0, 1.0);
     let segs = ((sweep * 28.0).ceil() as usize).max(4);
     let start_ang = -std::f32::consts::FRAC_PI_2;
     let pts: Vec<egui::Pos2> = (0..=segs)
@@ -8502,13 +7499,9 @@ mod markdown_tests {
     }
 
     #[test]
-    fn parses_numbered_list_and_inline_italic_safely() {
+    fn parses_numbered_list_items() {
         assert_eq!(split_numbered_list_item("12. Check tests"), Some(("12", "Check tests")));
         assert_eq!(split_numbered_list_item("abc. not numbered"), None);
-        assert_eq!(next_inline_token("a *hello* b"), Some((2, 4, 8, 0)));
-        assert_eq!(next_inline_token("**bold** not italic"), Some((0, 1, 0, 0)));
-        assert_eq!(next_inline_token("2 * 3 * 4"), None);
-        assert_eq!(next_inline_token("see [foo](https://a.test) end"), Some((4, 2, 8, 24)));
     }
 
     #[test]

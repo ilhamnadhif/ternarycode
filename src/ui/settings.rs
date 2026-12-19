@@ -84,6 +84,7 @@ fn page_rows(page: SettingsPage) -> &'static [&'static str] {
             "Surface opacity",
             "Background image",
             "Image blur",
+            "Chat font size",
             "Terminal colours",
             "Dark theme",
             "Light theme",
@@ -1069,6 +1070,31 @@ impl App {
                     }
                 });
             }
+        });
+
+        let sample = t("Messages and composer");
+        section(ui, search, Some(t("Chat font size")), None, &[(sample, "")], |c| {
+            c.block(&[], egui::Margin::symmetric(16, 12), |ui| {
+                let size = self.settings.chat_font_size;
+                let width = ui.available_width();
+                let layout = if width < 380.0 {
+                    egui::Layout::top_down(egui::Align::Min)
+                } else {
+                    egui::Layout::right_to_left(egui::Align::Center)
+                };
+                ui.allocate_ui_with_layout(vec2(width, 30.0), layout, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(12.0, 6.0);
+                    let step = ui.scope(|ui| kit::number_stepper(ui, &format!("{} pt", size_text(size)), 70.0));
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("chat-font-size", step.response.rect);
+                    if step.inner != 0 {
+                        self.settings.set_chat_font_size(size + step.inner as f32 * 0.5);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(sample).font(FontId::proportional(self.settings.chat_font_size)));
+                    });
+                });
+            });
         });
 
         let labels = [(t("Dark theme"), ""), (t("Light theme"), "")];

@@ -32,10 +32,9 @@ pub enum ChatPopover {
     None,
     Attach,
     More,
-    Account,
+    Account(AgentKind),
     WorkMode,
     AgentModel,
-    Effort,
     Mode,
     Sessions,
 }
@@ -153,6 +152,9 @@ pub struct ChatSession {
     /// Recent past sessions for this `(agent, cwd)` loaded for the in-Chat Session Switcher.
     pub recent_sessions: Vec<tc_agent::sessions::Session>,
     pub sessions_loading: bool,
+    pub session_filter: String,
+    pub focus_session_filter: bool,
+    pub session_cursor: usize,
     pub session_anchor_rect: Option<egui::Rect>,
     pub capabilities: ProviderCapabilities,
     pub turn_state: TurnState,
@@ -267,6 +269,9 @@ impl ChatSession {
             queued_prompts: VecDeque::new(),
             recent_sessions: Vec::new(),
             sessions_loading: false,
+            session_filter: String::new(),
+            focus_session_filter: false,
+            session_cursor: 0,
             session_anchor_rect: None,
             capabilities,
             turn_state: TurnState::Idle,
@@ -2212,7 +2217,8 @@ impl App {
                     if let Some(chat) = self.chats.get_mut(&pane_id) {
                         chat.composer_text.clear();
                         if chat.capabilities.supports_effort && !chat.efforts.is_empty() {
-                            chat.active_popover = ChatPopover::Effort;
+                            chat.model_filter.clear();
+                            chat.active_popover = ChatPopover::AgentModel;
                         } else {
                             chat.push_system("Reasoning effort is not supported by the active model.".into(), false);
                         }
@@ -2495,11 +2501,15 @@ impl App {
             } else {
                 chat.active_popover = ChatPopover::Sessions;
                 chat.sessions_loading = true;
+                chat.session_filter.clear();
+                chat.session_cursor = 0;
+                chat.focus_session_filter = true;
                 true
             }
         };
-        if !opening {
-            return;
+        if !opening { return; }
+        if let Some(p) = self.panes.get(&pane_id) {
+            self.request_project_sessions_refresh(p.project, std::time::Duration::from_secs(5));
         }
         let Some((agent, generation)) = self.chats.get(&pane_id).map(|c| (c.agent, c.driver_gen)) else {
             return;

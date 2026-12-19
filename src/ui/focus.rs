@@ -16,8 +16,7 @@ use crate::app::App;
 use crate::i18n::{t, tf};
 
 pub const HEADER_H: f32 = super::sidebar::TOP_H;
-/// A split pane's compact header (shown when a tab holds 2+ panes; single-pane tabs fold controls
-/// directly into the 40 px tab strip above for a clean single-row horizon aligned with the panel).
+/// Height of the compact header on each pane in a split tab.
 pub const PANE_HEADER_H: f32 = 32.0;
 /// The strip of tabs at the top of the stage.
 pub const TAB_STRIP_H: f32 = 40.0;
@@ -483,8 +482,7 @@ impl App {
         #[cfg(debug_assertions)]
         crate::devtest::record("stage", stage);
         let strip_row = Rect::from_min_max(pos2(stage.left() + 6.0, stage.top()), pos2(stage.right() - 8.0, stage.top() + TAB_STRIP_H));
-        // When the active tab is a single terminal pane, fold its status, account chip and pane
-        // menu right into the 40 px tab strip; on non-terminal tabs show the Split-beside-Terminal toggle.
+        // A single pane uses its tab for the context menu.
         let single_term_pane = if on_terminal {
             self.project(pid)
                 .and_then(|x| x.tab())
@@ -496,12 +494,14 @@ impl App {
         } else {
             None
         };
-        let right_used = if on_terminal {
-            self.stage_strip_right(ui, strip_row, single_term_pane)
+        let tabs_right = if !on_terminal {
+            self.stage_strip_doc_right(ui, strip_row, stage_split) - 8.0
+        } else if let Some(id) = single_term_pane {
+            self.terminal_strip_status(ui, strip_row, id)
         } else {
-            self.stage_strip_doc_right(ui, strip_row, stage_split)
+            strip_row.right()
         };
-        let tabs_row = Rect::from_min_max(strip_row.min, pos2((right_used - 8.0).max(strip_row.left()), strip_row.bottom()));
+        let tabs_row = Rect::from_min_max(strip_row.min, pos2(tabs_right.max(strip_row.left()), strip_row.bottom()));
         let mut tab_rects: Vec<Rect> = Vec::with_capacity(tabs.len());
         // The part of the strip in view (tabs scrolled out of it are no place to drop on).
         let mut strip_shown: Option<Rect> = None;
@@ -1428,69 +1428,23 @@ impl App {
         }
     }
 
-    /// Right side of the 40 px stage tab strip: Split Right / Split Down, and — when the tab has a
-    /// single terminal pane — its active status pill, account chip, unconnected-hooks badge, and
-    /// pane menu (`⋯`) folded seamlessly into the same 40 px row (leaving generous space for tabs).
-    /// Returns the leftmost x occupied on the right.
-    fn stage_strip_right(&mut self, ui: &mut Ui, strip_row: Rect, single_pane: Option<PaneId>) -> f32 {
-        let p = style::pal(ui);
-        let dark = ui.visuals().dark_mode;
-        let cy = strip_row.center().y;
+    /// Reserve tab space only for a terminal session ID or a missing hooks notice.
+    fn terminal_strip_status(&mut self, ui: &mut Ui, strip_row: Rect, pane_id: PaneId) -> f32 {
         let mut right = strip_row.right();
-        // Always reserve comfortable width for tabs + `+` on the left so tabs never collapse.
-        let tabs_reserve = (strip_row.width() * 0.44).clamp(130.0, 210.0);
-        let min_left = (strip_row.left() + tabs_reserve).min(strip_row.right());
-
-        // Rightmost: pane menu `⋯` (single-pane mode), then Split Down, Split Right.
-        if let Some(pane_id) = single_pane {
-            let menu_rect = Rect::from_center_size(pos2(right - 12.0, cy), vec2(24.0, 24.0));
-            let menu = ui
-                .scope_builder(egui::UiBuilder::new().max_rect(menu_rect), |ui| {
-                    kit::icon_button_ex(ui, icons::DOTS_THREE, t("Pane"), false, 24.0)
-                })
-                .inner;
-            #[cfg(debug_assertions)]
-            crate::devtest::record(format!("pane-menu:{pane_id}"), menu_rect);
-            egui::Popup::menu(&menu).align(egui::RectAlign::BOTTOM_END).show(|ui| self.pane_menu(ui, pane_id));
-            right = menu_rect.left() - 2.0;
-        }
-        let sd_rect = Rect::from_center_size(pos2(right - 12.0, cy), vec2(24.0, 24.0));
-        if ui
-            .scope_builder(egui::UiBuilder::new().max_rect(sd_rect), |ui| {
-                kit::icon_button_ex(ui, icons::SQUARE_SPLIT_VERTICAL, &kit::tip(t("Split Down"), Action::SplitDown), false, 24.0)
-            })
-            .inner
-            .clicked()
-        {
-            self.actions.push(Action::SplitDown);
-        }
-        right = sd_rect.left() - 2.0;
-        let sr_rect = Rect::from_center_size(pos2(right - 12.0, cy), vec2(24.0, 24.0));
-        if ui
-            .scope_builder(egui::UiBuilder::new().max_rect(sr_rect), |ui| {
-                kit::icon_button_ex(ui, icons::SQUARE_SPLIT_HORIZONTAL, &kit::tip(t("Split Right"), Action::SplitRight), false, 24.0)
-            })
-            .inner
-            .clicked()
-        {
-            self.actions.push(Action::SplitRight);
-        }
-        right = sr_rect.left();
-
-        let Some(pane_id) = single_pane else {
-            return right;
-        };
         let Some(pane) = self.panes.get(&pane_id) else {
             return right;
         };
-        let is_chat = pane.mode == tc_core::model::PaneMode::Chat;
-        let unconnected = if is_chat { None } else { self.unconnected(pane).map(|a| (pane_id, a)) };
-        let sep_x = right - 6.0;
-        let before_extras = right;
-        right = sep_x - 7.0;
+        if pane.mode == tc_core::model::PaneMode::Chat {
+            return right;
+        }
+        let unconnected = self.unconnected(pane).map(|a| (pane_id, a));
+        let p = style::pal(ui);
+        let dark = ui.visuals().dark_mode;
+        let cy = strip_row.center().y;
+        let tabs_reserve = (strip_row.width() * 0.44).clamp(130.0, 210.0);
+        let min_left = (strip_row.left() + tabs_reserve).min(right);
 
-        // Native conversations have a history menu in their own header.
-        if !is_chat && let Some(sid) = pane.agent_session.clone() && right - min_left >= 104.0 {
+        if let Some(sid) = pane.agent_session.clone() && right - min_left >= 104.0 {
             let short: String = sid.chars().take(10).collect();
             let g = ui.painter().layout_no_wrap(short, style::mono(10.5), p.text_faint);
             let gw = g.size().x + 12.0;
@@ -1536,12 +1490,7 @@ impl App {
             }
         }
 
-        if right < sep_x - 8.0 {
-            ui.painter().vline(sep_x, (cy - 7.0)..=(cy + 7.0), Stroke::new(1.0, p.border_strong));
-            right
-        } else {
-            before_extras
-        }
+        right
     }
 
     /// A pane's header, inside its sheet (no line under it): the agent's logo (or the

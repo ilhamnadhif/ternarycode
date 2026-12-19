@@ -38,17 +38,7 @@ struct Focus {
 struct Picker {
     focus: Focus,
     provider: Option<AgentKind>,
-    confirm: Option<(String, Choice)>,
     scroll_top: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Choice {
-    SignIn,
-    Device,
-    Switch,
-    Handoff,
-    NewTab,
 }
 
 // Codex keyring logins cannot always be verified from disk. A failed turn also
@@ -60,18 +50,6 @@ fn manual_target(pr: &AgentProfile, rt: &ProfileRuntime, auth: AuthStatus, now: 
             && !rt.is_quota_exhausted(pr, unix);
     }
     pr.enabled && rt.is_ready(pr, now) && auth != AuthStatus::Unknown
-}
-
-impl Choice {
-    fn label(self) -> &'static str {
-        match self {
-            Self::SignIn => t("Sign in"),
-            Self::Device => t("Use login"),
-            Self::Switch => t("Switch"),
-            Self::Handoff => t("Hand off"),
-            Self::NewTab => t("New tab"),
-        }
-    }
 }
 
 struct Usage {
@@ -331,12 +309,10 @@ impl App {
             .filter(|s| s.focus == focus && s.provider.is_some_and(|a| agents.contains(&a)))
             .unwrap_or(Picker {
                 provider: default_provider,
-                focus, confirm: None, scroll_top: true,
+                focus, scroll_top: true,
             });
         let on_top = self.dialog.is_none() && self.palette.is_none() && !self.updater.dialog_open;
-        if on_top && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-            && picker.confirm.take().is_none()
-        {
+        if on_top && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.monitor_popover = false;
             return;
         }
@@ -388,7 +364,6 @@ impl App {
                             }
                             if let Some(i) = kit::segmented_in(ui, r, ui.id().with("accounts-provider"), &options, active) {
                                 picker.provider = Some(agents[i]);
-                                picker.confirm = None;
                                 picker.scroll_top = true;
                             }
                         }
@@ -416,7 +391,7 @@ impl App {
                             ui.spacing_mut().item_spacing.y = 4.0;
                             for (i, pr) in rows.iter().enumerate() {
                                 if i > 0 && picker.focus.profile.as_ref() != Some(&rows[i - 1].id) { divider(ui); }
-                                ui.push_id(&pr.id, |ui| self.usage_row(ui, pr, &mut picker));
+                                ui.push_id(&pr.id, |ui| self.usage_row(ui, pr, &picker.focus));
                             }
                         });
                         divider(ui);
@@ -426,15 +401,12 @@ impl App {
                             ui.label(egui::RichText::new(t("Auto-switch on limit")).font(style::medium(style::SMALL)).color(p.text_muted))
                                 .on_hover_text(t("Claude and Codex can switch accounts. Antigravity and Devin use the device login. See Accounts → Switching for cross-provider handoffs."));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let mut auto = self.settings.failover.mode == FailoverMode::Auto;
-                                let switch = kit::switch(ui, &mut auto);
+                                let auto = self.settings.failover.mode == FailoverMode::Auto;
+                                let status = ui.label(egui::RichText::new(if auto { t("On") } else { t("Off") })
+                                    .font(style::medium(style::SMALL)).color(if auto { p.ok } else { p.text_faint }));
                                 #[cfg(debug_assertions)]
-                                crate::devtest::record("auto-switch", switch.rect);
-                                if switch.changed() {
-                                    self.settings.failover.mode = if auto { FailoverMode::Auto } else { FailoverMode::Manual };
-                                    self.settings_changed();
-                                    self.push_companion_now();
-                                }
+                                crate::devtest::record(if auto { "usage-auto-on" } else { "usage-auto-off" }, status.rect);
+                                let _ = status;
                             });
                         });
                     });
@@ -448,7 +420,7 @@ impl App {
         }
     }
 
-    fn usage_row(&mut self, ui: &mut Ui, pr: &AgentProfile, picker: &mut Picker) {
+    fn usage_row(&self, ui: &mut Ui, pr: &AgentProfile, focus: &Focus) {
         let p = style::pal(ui);
         let dark = ui.visuals().dark_mode;
         let now = Instant::now();
@@ -458,25 +430,8 @@ impl App {
         let is_agy = pr.agent == AgentKind::Antigravity;
         let device = is_agy && self.is_agy_profile_active(&pr.id);
         let saved = is_agy && !device && self.is_agy_profile_saved(&pr.id);
-        let current = picker.focus.profile.as_ref() == Some(&pr.id);
+        let current = focus.profile.as_ref() == Some(&pr.id);
         let usage = Usage::new(pr, &rt, is_agy && !device, unix);
-        let ready = manual_target(pr, &rt, auth, now, unix);
-        let choice = if !pr.enabled || (is_agy && (self.agy_vault_busy || self.agy_login_pending.is_some())) {
-            None
-        } else if auth == AuthStatus::NotSignedIn {
-            Some(Choice::SignIn)
-        } else if saved && (current || !picker.focus.live || picker.focus.agent != Some(pr.agent)) {
-            Some(Choice::Device)
-        } else if current || (!ready && !saved && pr.agent != AgentKind::Codex) {
-            None
-        } else if picker.focus.live {
-            Some(if picker.focus.agent == Some(pr.agent) { Choice::Switch } else { Choice::Handoff })
-        } else if self.active.is_some() {
-            Some(Choice::NewTab)
-        } else {
-            None
-        };
-        let blocked = !ready && !saved && choice.is_some_and(|c| c != Choice::SignIn);
         let fill = if current { style::over(p.menu, p.accent, if dark { 0.10 } else { 0.065 }) } else { Color32::TRANSPARENT };
         let outline = if current { Stroke::new(1.0, style::soft(p.accent, 0.38)) } else { Stroke::NONE };
         egui::Frame::NONE.fill(fill).stroke(outline).corner_radius(CornerRadius::same(9))
@@ -488,37 +443,10 @@ impl App {
                 if let Some((_, pct)) = usage.peak() {
                     crate::devtest::record(format!("usage-row:{}:{}", pr.id, profiles::quota_percent(pct)), r);
                 }
+                #[cfg(debug_assertions)]
+                if ui.is_rect_visible(r) { crate::devtest::record(format!("usage-profile:{}", pr.id), r); }
                 let cy = r.center().y;
-                let mut right = r.right();
-                if let Some(choice) = choice {
-                    let label = choice.label();
-                    let w = kit::button_width(ui, None, label, None, true);
-                    let br = Rect::from_min_size(pos2(right - w, r.top()), vec2(w, 24.0));
-                    let b = ui.scope_builder(egui::UiBuilder::new().max_rect(br), |ui| {
-                        if blocked { ui.disable(); }
-                        kit::button_ex(ui, kit::Kind::Secondary, None, label, true)
-                    }).inner;
-                    if blocked {
-                        b.clone().on_disabled_hover_text(t("This account is limited. Wait for the quota to reset."));
-                    }
-                    #[cfg(debug_assertions)]
-                    if ui.is_rect_visible(b.rect) { crate::devtest::record(format!("usage-action:{}", pr.id), b.rect); }
-                    right = br.left() - 9.0;
-                    if b.clicked() {
-                        match choice {
-                            Choice::NewTab => {
-                                let preset = self.preset_for_agent(pr.agent);
-                                self.monitor_popover = false;
-                                self.run_agent_preset_with_profile(ui.ctx(), preset, crate::actions::Launch::New, Some(3), Some(pr.id.clone()));
-                            }
-                            Choice::SignIn if !is_agy => {
-                                self.actions.push(Action::LoginProfile(pr.id.clone()));
-                                self.monitor_popover = false;
-                            }
-                            _ => picker.confirm = Some((pr.id.clone(), choice)),
-                        }
-                    }
-                }
+                let right = r.right();
                 let state = rt.effective_state(now);
                 let exhausted = auth != AuthStatus::NotSignedIn && rt.is_quota_exhausted(pr, unix);
                 let attention = !pr.enabled || auth == AuthStatus::NotSignedIn || exhausted
@@ -576,16 +504,6 @@ impl App {
                     ui.painter().galley(pos2(r.left(), r.center().y - g.size().y / 2.0), g, p.text_muted);
                     resp.on_hover_text(format!("{left}\n{source}"));
                 }
-                if let Some((id, intended)) = &picker.confirm && id == &pr.id {
-                    if !blocked && choice == Some(*intended) {
-                        if pr.agent == AgentKind::Codex && auth == AuthStatus::Unknown {
-                            ui.colored_label(p.warn, t("Login unverified. Codex may ask you to sign in."));
-                        }
-                        self.confirm_usage_change(ui, pr, *intended, picker);
-                    } else {
-                        picker.confirm = None;
-                    }
-                }
                 for (i, (name, rows)) in usage.groups.iter().enumerate() {
                     let has_quota = rows.iter().any(|m| m.pct.is_some());
                     if !name.is_empty() || has_quota {
@@ -606,7 +524,7 @@ impl App {
                     }
                 }
                 if usage.groups.is_empty() && auth != AuthStatus::NotSignedIn {
-                    let msg = if saved { t("Use this login to refresh its quota") }
+                    let msg = if saved { t("Live quota is available for the device login") }
                         else if pr.agent == AgentKind::Devin { t("Check credits and ACUs with /usage in Devin") }
                         else if self.usage_scan_running && rt.usage_updated.is_none() { t("Checking usage…") }
                         else { t("No usage reported yet") };
@@ -623,7 +541,7 @@ impl App {
             });
     }
 
-    /// Settings and the usage menu both confirm against the tab that is live now.
+    /// Confirm an account change in Settings against the tab that is live now.
     pub(super) fn settings_codex_switch(&mut self, ui: &mut Ui, profiles: &[AgentProfile],
         pr: &AgentProfile, rt: &ProfileRuntime, edge: egui::Pos2) -> Option<f32>
     {
@@ -648,52 +566,38 @@ impl App {
                 if auth == AuthStatus::Unknown {
                     ui.colored_label(style::pal(ui).warn, t("Login unverified. Codex may ask you to sign in."));
                 }
-                let mut picker = Picker { focus, ..Default::default() };
-                self.confirm_usage_change(ui, pr, Choice::Switch, &mut picker);
+                if let Some(pane) = focus.pane {
+                    self.confirm_settings_codex_switch(ui, pane, pr);
+                }
             });
         }
         Some(br.left() - 10.0)
     }
 
-    fn confirm_usage_change(&mut self, ui: &mut Ui, pr: &AgentProfile, choice: Choice, picker: &mut Picker) {
+    fn confirm_settings_codex_switch(&mut self, ui: &mut Ui, pane: PaneId, pr: &AgentProfile) {
         let p = style::pal(ui);
-        let native = picker.focus.pane.is_some_and(|id| self.chats.contains_key(&id));
-        let note = match choice {
-            Choice::Switch if native => t("Resume this conversation with the selected account. Your draft stays in this tab."),
-            Choice::Handoff if native => t("Attach recent conversation context to your next message. Your draft stays in this tab."),
-            Choice::Device | Choice::SignIn => t("Changes the shared Antigravity login on this device. Open sessions keep their launch labels."),
-            Choice::Switch if pr.agent == AgentKind::Antigravity => t("Restart this tab with the selected device login and discard unsent text. Other Antigravity tabs may need to restart."),
-            Choice::Switch => t("Resume this session on the selected account. Unsent text will be discarded."),
-            Choice::Handoff => t("Share the task and recent output with the new provider. Unsent text will be discarded."),
-            Choice::NewTab => return,
+        let note = if self.chats.contains_key(&pane) {
+            t("Resume this conversation with the selected account. Your draft stays in this tab.")
+        } else {
+            t("Resume this session on the selected account. Unsent text will be discarded.")
         };
         egui::Frame::NONE.inner_margin(9).fill(p.subtle).corner_radius(7).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(egui::RichText::new(note).color(p.text).size(style::SMALL));
             ui.horizontal(|ui| {
-                let confirm = kit::button_ex(ui, kit::Kind::Primary, None, choice.label(), true);
+                let confirm = kit::button_ex(ui, kit::Kind::Primary, None, t("Switch"), true);
                 let cancel = kit::button_ex(ui, kit::Kind::Ghost, None, t("Cancel"), true);
                 #[cfg(debug_assertions)]
                 {
                     crate::devtest::record("usage-confirm", confirm.rect);
                     crate::devtest::record("usage-cancel", cancel.rect);
                 }
-                if cancel.clicked() { picker.confirm = None; }
                 if confirm.clicked() {
-                    let action = match choice {
-                        Choice::Device => Action::AgySwitchAccount(pr.id.clone()),
-                        Choice::SignIn => Action::LoginProfile(pr.id.clone()),
-                        _ => {
-                            let Some(pane) = picker.focus.pane else { return };
-                            if pr.agent == AgentKind::Antigravity && !self.is_agy_profile_active(&pr.id) {
-                                Action::SetPaneProfile(pane, pr.id.clone())
-                            } else {
-                                Action::ResumeWithProfile { pane, profile_id: pr.id.clone() }
-                            }
-                        }
-                    };
-                    self.actions.push(action);
+                    self.actions.push(Action::ResumeWithProfile { pane, profile_id: pr.id.clone() });
                     self.monitor_popover = false;
+                    ui.close();
+                } else if cancel.clicked() {
+                    ui.close();
                 }
             });
         });

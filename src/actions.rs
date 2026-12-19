@@ -191,7 +191,7 @@ pub enum Action {
     SwitchProject,
     PickPreset,
     TerminalPreset,
-    ChatProvider(PaneId, AgentKind),
+    ChatProvider(PaneId, AgentKind, Option<String>),
     ChatWorktree(PaneId),
     ChatBranch(PaneId),
     SetView(View),
@@ -414,6 +414,4 @@ pub enum Action {
     ChatRetry(PaneId),
     /// Opens (or toggles) the in-Chat Session Switcher popover and refreshes recent sessions.
     ChatOpenSessions(PaneId),
-    /// Switches a Chat pane in-place to a past session ID and hydrates its transcript.
-    ChatSwitchSession { pane: PaneId, session_id: String },
 }

@@ -3795,14 +3795,9 @@ impl App {
         false
     }
 
-    pub(crate) fn sync_chat_pane_sdk_for_profile(
-        &mut self,
-        pane_id: PaneId,
-        agent: AgentKind,
-        profile_id: &str,
-    ) {
+    pub(crate) fn chat_catalog_for_profile(&self, agent: AgentKind, profile_id: &str) -> Option<ProfileSdkCatalog> {
         let key = Self::profile_sdk_cache_key(agent, profile_id);
-        let cached = self
+        self
             .profile_sdk_cache
             .get(&key)
             .cloned()
@@ -3819,7 +3814,16 @@ impl App {
                 (agent == AgentKind::Antigravity)
                     .then(|| self.synthesize_agy_catalog_from_quota(profile_id))
                     .flatten()
-            });
+            })
+    }
+
+    pub(crate) fn sync_chat_pane_sdk_for_profile(
+        &mut self,
+        pane_id: PaneId,
+        agent: AgentKind,
+        profile_id: &str,
+    ) {
+        let cached = self.chat_catalog_for_profile(agent, profile_id);
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return;
         };

@@ -124,7 +124,7 @@ def main():
     destination = args.profiles[-1]
     target = config["profiles"][-1]["agent"]
     same = target == agent
-    switch = (["click chat-account", f"wait-shown chat-option-{destination}", f"click chat-option-{destination}"]
+    switch = (["click chat-trigger-model", "wait-shown chat-account", "click chat-account", f"wait-shown chat-option-{destination}", f"click chat-option-{destination}"]
               if same else ["click chat-trigger-model", f"wait-shown chat-provider:{target}", f"click chat-provider:{target}"])
     if args.case == "attachments":
         shutil.copyfile(ROOT / "assets/agents/claude.png", work / "logo.png")

@@ -310,8 +310,8 @@ def main():
                      f"pane-input {command} > {shlex.quote(temp)}/handoff-result 2>&1\\r",
                      f"wait-file {folder}/restored", "click session-pane:3", "wait-shown resume:3", "click resume:3",
                      f"wait-file {folder}/switch", "wait-shown usage-focus:devin1", "sleep 1200", "click usage-meter",
-                     "wait-shown usage-provider:codex", "click usage-provider:codex", "wait-shown usage-action:chatgpt1",
-                     "click usage-action:chatgpt1", "wait-shown usage-confirm", "click usage-confirm",
+                     "wait-shown usage-provider:codex", "click usage-provider:codex", "wait-shown usage-profile:chatgpt1",
+                     "expect-hidden usage-action:chatgpt1", "key esc", "action resume-with-profile chatgpt1",
                      "wait-shown usage-focus:chatgpt1", f"wait-file {folder}/handoff-ok", "quit"]
             env["TERNARYCODE_DEV_SCRIPT"] = ";; ".join(steps)
             env["TERNARYCODE_DEV_WAIT"] = "60"

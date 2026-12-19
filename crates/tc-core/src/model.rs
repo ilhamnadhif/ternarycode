@@ -742,6 +742,8 @@ pub struct Settings {
     pub font_name: String,
     pub font_path: Option<String>,
     pub font_size: f32,
+    /// Point size for native chat messages and the composer.
+    pub chat_font_size: f32,
     /// Scrollback lines per pane.
     pub scrollback: usize,
     /// All panes' scrollback together, in MB (oldest trimmed first in panes out of view).
@@ -1072,6 +1074,7 @@ impl Default for Settings {
             font_name: String::new(),
             font_path: None,
             font_size: 13.0,
+            chat_font_size: Self::DEFAULT_CHAT_FONT_SIZE,
             scrollback: 10_000,
             scrollback_budget_mb: 512,
             cursor_blink: true,
@@ -1134,6 +1137,12 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub const DEFAULT_CHAT_FONT_SIZE: f32 = 14.0;
+
+    pub fn set_chat_font_size(&mut self, size: f32) {
+        self.chat_font_size = if size.is_finite() { size.clamp(11.0, 22.0) } else { Self::DEFAULT_CHAT_FONT_SIZE };
+    }
+
     /// Brings values typed into the file by hand into range (a font size of 0 would make the
     /// app unusable before Settings could be opened to fix it). Returns whether one changed.
     pub fn sanitize(&mut self) -> bool {
@@ -1141,6 +1150,7 @@ impl Settings {
         let d = Settings::default();
         let fix = |v: f32, lo: f32, hi: f32, default: f32| if v.is_finite() { v.clamp(lo, hi) } else { default };
         self.font_size = fix(self.font_size, 6.0, 72.0, d.font_size);
+        self.set_chat_font_size(self.chat_font_size);
         self.sidebar_width = fix(self.sidebar_width, 160.0, 520.0, d.sidebar_width);
         self.sidebar_font_size = fix(self.sidebar_font_size, 11.0, 18.0, d.sidebar_font_size);
         self.files_height = fix(self.files_height, 0.0, 4000.0, d.files_height);
@@ -1410,9 +1420,25 @@ mod tests {
         assert!(w.projects.is_empty());
         let s: Settings = serde_json::from_str(r#"{"font_size": 15}"#).unwrap();
         assert_eq!(s.font_size, 15.0);
+        assert_eq!(s.chat_font_size, 14.0);
         assert_eq!(s.scrollback, 10_000);
         assert!(s.notifications.needs_input);
         assert!(s.program_copy, "programs may copy unless turned off");
+    }
+
+    #[test]
+    fn chat_font_size_is_independent_and_bounded() {
+        let mut s = Settings::default();
+        s.set_chat_font_size(13.5);
+        let json = serde_json::to_string(&s).unwrap();
+        let mut saved: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(saved.chat_font_size, 13.5);
+        assert_eq!(saved.font_size, s.font_size);
+        for (value, expected) in [(0.0, 11.0), (90.0, 22.0), (f32::NAN, 14.0)] {
+            saved.chat_font_size = value;
+            assert!(saved.sanitize());
+            assert_eq!(saved.chat_font_size, expected);
+        }
     }
 
     #[test]

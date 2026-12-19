@@ -887,6 +887,31 @@ fn select_claude_context_window(
         .map(|(_, win)| win)
 }
 
+// A CLI alias (e.g. "opus") is still the value sent on the wire. Only decorate
+// unversioned labels when the CLI gives us an explicit version in the model ID.
+fn claude_model_label(raw: &str, resolved: &str) -> String {
+    if raw.contains(|c: char| c.is_ascii_digit()) { return raw.to_owned(); }
+    let mut parts = resolved.strip_prefix("claude-").unwrap_or(resolved).split('-');
+    let family = match parts.next() {
+        Some("opus") => "Opus",
+        Some("sonnet") => "Sonnet",
+        Some("haiku") => "Haiku",
+        _ => return raw.to_owned(),
+    };
+    let Some(major) = parts.next().and_then(|s| s.parse::<u8>().ok()) else { return raw.to_owned() };
+    let version = match parts.next().and_then(|s| s.parse::<u8>().ok()) {
+        Some(minor) => format!("{major}.{minor}"),
+        None => major.to_string(),
+    };
+    if raw.eq_ignore_ascii_case("default") {
+        format!("{raw} ({family} {version})")
+    } else if raw.to_ascii_lowercase().contains(&family.to_ascii_lowercase()) {
+        format!("{raw} {version}")
+    } else {
+        raw.to_owned()
+    }
+}
+
 fn parse_claude_models(inner: Option<&Value>) -> Vec<ModelOption> {
     let Some(arr) = inner.and_then(|i| i.get("models")).and_then(Value::as_array) else {
         return fallback_models(AgentKind::Claude);
@@ -900,16 +925,12 @@ fn parse_claude_models(inner: Option<&Value>) -> Vec<ModelOption> {
             .get("displayName")
             .and_then(Value::as_str)
             .unwrap_or(id);
-        let label = if id == "default" && raw_label.starts_with("Default") {
-            "Default".to_string()
-        } else {
-            raw_label.to_string()
-        };
         let tag = m
             .get("resolvedModel")
             .and_then(Value::as_str)
             .filter(|r| *r != id)
             .map(str::to_string);
+        let label = claude_model_label(raw_label, tag.as_deref().unwrap_or(id));
         let efforts = m
             .get("supportedEffortLevels")
             .and_then(Value::as_array)
@@ -1024,6 +1045,21 @@ fn build_claude_user_content(text: &str, attachments: &[ChatAttachment]) -> Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_menu_preserves_cli_labels_and_resolves_versioned_aliases() {
+        let models = parse_claude_models(Some(&json!({"models":[
+            {"value":"default","displayName":"Default (Opus 4.6)"},
+            {"value":"opus","displayName":"Claude Opus","resolvedModel":"claude-opus-4-6-20260101"},
+            {"value":"sonnet","displayName":"Sonnet"},
+            {"value":"haiku","displayName":"Haiku 4.5","resolvedModel":"claude-haiku-4-5"}
+        ]})));
+        assert_eq!(models[0].label, "Default (Opus 4.6)");
+        assert_eq!(models[1].label, "Claude Opus 4.6");
+        assert_eq!(models[1].id, "opus");
+        assert_eq!(models[2].label, "Sonnet");
+        assert_eq!(models[3].label, "Haiku 4.5");
+    }
 
     #[test]
     fn select_context_window_prefers_active_model_over_haiku_subagent() {

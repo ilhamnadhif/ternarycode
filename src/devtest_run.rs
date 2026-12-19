@@ -882,6 +882,9 @@ impl App {
                     "run" => Some(Action::RunPreset(rest.trim().to_string())),
                     // As Run Agent's "This Tab" / "New Tab" (its first choice).
                     "run-agent" => Some(Action::RunAgent(rest.trim().to_string(), crate::actions::Launch::New, 0, None)),
+                    "run-agent-new-tab" => rest.split_once(' ').map(|(preset, profile)| {
+                        Action::RunAgent(preset.to_owned(), crate::actions::Launch::New, 3, Some(profile.trim().to_owned()))
+                    }),
                     "select" => rest.trim().parse().ok().map(Action::SelectProjectIndex),
                     "palette" => Some(Action::Palette),
                     "prompts" => Some(Action::OpenPrompts),
@@ -974,6 +977,10 @@ impl App {
                     "drawer-logs" => Some(Action::SetDrawerTab(tc_core::model::DrawerTab::Logs)),
                     "drawer-problems" => Some(Action::SetDrawerTab(tc_core::model::DrawerTab::Problems)),
                     "profiles" => Some(Action::OpenProfiles),
+                    "resume-with-profile" => self.current_pane().map(|pane| Action::ResumeWithProfile {
+                        pane, profile_id: rest.trim().to_owned(),
+                    }),
+                    "set-pane-profile" => self.current_pane().map(|pane| Action::SetPaneProfile(pane, rest.trim().to_owned())),
                     "agy-switch" => Some(Action::AgySwitchAccount(rest.trim().to_string())),
                     "agy-login" => Some(Action::LoginProfile(rest.trim().to_string())),
                     "test-profile" => Some(Action::TestProfile(rest.trim().to_string())),
@@ -989,6 +996,9 @@ impl App {
                     "attention" => Some(Action::ToggleAttention),
                     "rename" => self.project(self.active.unwrap_or_default()).map(|p| Action::RenamePath(p.path.join(rest.trim()))),
                     "settings" => Some(Action::Settings),
+                    "font-bigger" => Some(Action::FontBigger),
+                    "font-smaller" => Some(Action::FontSmaller),
+                    "font-reset" => Some(Action::FontReset),
                     "add-dialog" => Some(Action::AddProject),
                     "integrations" => Some(Action::Integrations),
                     "install" => AgentKind::from_slug(rest.trim()).map(Action::PlanInstall),
@@ -1925,6 +1935,21 @@ impl App {
                 let scene = arg.trim();
                 if let Some(pane_id) = self.current_pane() {
                     match scene {
+                        "rich" => {
+                            if let Some(chat) = self.chats.get_mut(&pane_id) {
+                                chat.items.clear();
+                                chat.row_heights.clear();
+                                chat.push_user("Bagaimana cara menyimpan **draf** di `chat.rs`?".into());
+                                let id = chat.alloc_id();
+                                chat.items.push(tc_chat::ChatItem::Assistant {
+                                    id,
+                                    text: "## Menyimpan draf\n\nGunakan **ID sesi** sebagai kunci. Lihat **[contoh implementasi](src/chat.rs)**.\n\n- [x] Simpan isi pesan saat berpindah tab.\n- [ ] Uji pemulihan setelah aplikasi ditutup.\n\n> Draf tetap tersedia saat akun berganti.\n\n```rust\nlet draft = drafts.get(&session_id);\n```\n\n| Tindakan | Draf |\n|---|---|\n| Pindah tab | **Tersimpan** |".into(),
+                                    done: true, metrics: None,
+                                });
+                                chat.focus_composer = true;
+                            }
+                            ctx.request_repaint();
+                        }
                         "review-plan" => {
                             if let Some(chat) = self.chats.get_mut(&pane_id) {
                                 chat.mode = Some("plan".into());
@@ -2151,14 +2176,26 @@ Fitur apa saja yang ingin disertakan?
                     }
                 }
             }
+            "expect-chat-picker-layout" => {
+                let bottom = devtest::rect_of("chat-provider-bottom");
+                let efforts = devtest::rect_of("chat-effort-strip");
+                let popup = devtest::rect_of("chat-pop-model");
+                let aligned = matches!((bottom, efforts, popup), (Some(row), Some(strip), Some(menu))
+                    if row.bottom() < strip.top() && menu.contains_rect(strip) && menu.contains_rect(row));
+                self.devtest.check(aligned, &format!("provider {bottom:?} and effort {efforts:?} fit in {popup:?}"));
+            }
             "expect-chat-aligned" => {
                 let feed = devtest::rect_of("chat-feed-col");
                 let dock = devtest::rect_of("chat-dock");
                 let b0 = devtest::rect_of("chat-user-bubble-0");
-                let ok_align = matches!((feed, dock), (Some(f), Some(d)) if (f.left() - d.left()).abs() < 2.0 && (f.right() - d.right()).abs() < 2.0 && d.height() >= 98.0);
+                let ok_align = matches!((feed, dock), (Some(f), Some(d)) if (f.left() - d.left()).abs() < 2.0 && (f.right() - d.right()).abs() < 2.0);
+                let compact = matches!((dock, devtest::rect_of("chat-composer"), devtest::rect_of("chat-btn-plus")),
+                    (Some(d), Some(input), Some(plus)) if d.contains_rect(input) && d.contains_rect(plus)
+                        && (22.0..=24.0).contains(&input.height()) && (plus.top() - input.bottom() - 8.0).abs() < 1.0);
                 let ok_bubble = matches!((feed, b0), (Some(f), Some(b)) if b.width() < 110.0 && (b.right() - f.right()).abs() < 2.5);
                 eprintln!("DEVTEST LOG: feed={feed:?} dock={dock:?} bubble0={b0:?}");
-                self.devtest.check(ok_align, "expect-chat-aligned: feed matches dock & dock spacious");
+                self.devtest.check(ok_align, "expect-chat-aligned: feed matches dock");
+                self.devtest.check(compact, "expect-chat-aligned: single-line input fits above toolbar without a spare line");
                 self.devtest.check(ok_bubble, "expect-chat-aligned: short user bubble snug & right-aligned");
             }
             "expect-approval-unclipped" => {
@@ -2276,6 +2313,8 @@ Fitur apa saja yang ingin disertakan?
                     for pair in arg.split_whitespace() {
                         if let Some((k, v)) = pair.split_once('=') {
                             let matched = match k {
+                                "font" => v.parse::<f32>() == Ok(self.settings.chat_font_size),
+                                "terminal-font" => v.parse::<f32>() == Ok(self.settings.font_size),
                                 "model" => gm.eq_ignore_ascii_case(v),
                                 "effort" => ge.eq_ignore_ascii_case(v),
                                 "mode" => gmd.eq_ignore_ascii_case(v),

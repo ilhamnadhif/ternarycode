@@ -988,6 +988,8 @@ pub fn effort_short_label(effort: &str) -> &str {
         "high" => "High",
         "xhigh" | "extra_high" | "extra-high" => "XHigh",
         "max" => "Max",
+        "ultra" => "Ultra",
+        "persistent" => "Persistent",
         _ => effort,
     }
 }
@@ -1000,6 +1002,8 @@ pub fn effort_full_label(effort: &str) -> &str {
         "high" => "High",
         "xhigh" | "extra_high" | "extra-high" => "Extra High",
         "max" => "Max",
+        "ultra" => "Ultra",
+        "persistent" => "Persistent",
         _ => effort,
     }
 }
