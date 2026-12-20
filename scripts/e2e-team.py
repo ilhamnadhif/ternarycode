@@ -99,7 +99,20 @@ if os.environ.get("TC_TEST_PROVIDERS") and cli != "e2e-team.py":
     time.sleep(60)
 elif os.environ.get("TC_TEST_QUESTIONS") and cli == "claude":
     pane = int(os.environ["TERNARYCODE_PANE"])
-    subprocess.check_call([hook, "claude", "SessionStart", "{}"])
+    assert "--input-format" in sys.argv
+    def emit(**msg):
+        print(json.dumps(msg), flush=True)
+    for line in sys.stdin:
+        req = json.loads(line)
+        if req["type"] == "control_request":
+            emit(type="system", subtype="init", session_id=f"questions-{pane}")
+            emit(type="control_response", response=dict(
+                request_id=req["request_id"], subtype="success", response={}))
+        elif req["type"] == "user":
+            assert "hello" in line
+            break
+    else:
+        raise RuntimeError("No task delivered")
     call("agent_ask", {"question": "bad\x1b"}, reject=True)
     call("agent_answer", {"id": 3, "question_id": "unknown", "answer": "test"}, reject=True)
     q = "Format for %s? API_KEY=not-a-real-secret" % pane
@@ -115,94 +128,33 @@ elif os.environ.get("TC_TEST_QUESTIONS") and cli == "claude":
     call("agent_ask", {"question_id": result["question_id"]}, reject=True)
     call("agent_report", {"state": "working", "message": "answered"})
     if pane == 3:
-        tty.setraw(0)
-        print("\x1b[2J\x1b[H\x1b[?2004h" + "-" * 46 + "\r\n\u2190  \u2610 Color  \u2610 Toppings  \u2714 Submit  \u2192\r\n\r\nWhich color do you like?\r\n\r\n  1. Red\r\n\u276f 2. Green\r\n  3. Blue\r\n  4. Type something.\r\n\r\nEnter to select \u00b7 Tab/Arrow keys to navigate \u00b7 Esc to cancel", end="", flush=True)
-        subprocess.check_call([hook, "claude", "PreToolUse", '{"tool_name":"AskUserQuestion"}'])
-        assert os.read(0, 1) == b"\r"
-        print("\x1b[2J\x1b[H", end="", flush=True)
+        question = dict(question="Which color?", options=[dict(label=s) for s in ("Red", "Green", "Blue")])
+        emit(type="control_request", request_id="color",
+             request=dict(subtype="can_use_tool", tool_name="AskUserQuestion", input=dict(questions=[question])))
+        answer = json.loads(sys.stdin.readline())["response"]
+        assert answer["request_id"] == "color"
+        assert answer["response"]["updatedInput"]["answers"] == {"Which color?": "Green"}
         call("agent_report", {"state": "done", "message": "green"})
     else:
         call("agent_ask", {"question": "Closing?"})
     time.sleep(60)
-elif os.environ.get("TC_TEST_MANAGE") and cli != "e2e-team.py":
-    provider = "antigravity" if cli == "agy" else cli
-    flag = {"devin": "--permission-mode=dangerous", "agy": "--dangerously-skip-permissions",
-            "codex": "--dangerously-bypass-approvals-and-sandbox", "opencode": "--auto",
-            "gemini": "--yolo", "claude": "--dangerously-skip-permissions"}[cli]
-    # The Run Agent picker opens pane 2 directly, never as a delegated worker.
-    assert sys.argv.count(flag) == int(os.environ["TERNARYCODE_PANE"] != "2"), sys.argv
-    worker = os.environ["TERNARYCODE_PANE"] != "2"
+elif os.environ.get("TC_TEST_MANAGE") and cli in ("claude", "codex", "agy"):
+    # Keep CLI discovery above, then exercise the selected native transport.
+    assert "TC_WORKER_TASK" not in os.environ
     names = {t["name"] for t in json.loads(subprocess.check_output([hook, "tools"]))["tools"]}
-    assert {"agent_report", "agent_ask"} <= names
-    assert ("agent_spawn" in names) == (not worker)
+    worker = not os.environ.get("TC_TEST_PICKER")
     if worker:
+        assert {"agent_report", "agent_ask"} <= names
         assert not names.intersection({"agent_spawn", "agent_send", "agent_answer", "agent_close"})
     else:
-        assert {"agent_providers", "agent_models"} <= names
-    if cli == "codex":
-        assert sys.argv.count("check_for_update_on_startup=false") == int(worker)
-    if worker and cli in ("agy", "claude", "opencode"):
-        name, value = {"agy": ("AGY_CLI_DISABLE_AUTO_UPDATE", "true"), "claude": ("DISABLE_AUTOUPDATER", "1"),
-                       "opencode": ("OPENCODE_DISABLE_AUTOUPDATE", "true")}[cli]
-        assert os.environ.get(name) == value
-    if cli == "gemini":
-        assert sys.argv.count("--skip-trust") == 1
-    delegate = os.environ.get("TC_TEST_DELEGATE")
-    assert ("TC_WORKER_TASK" in os.environ) == bool(delegate) and "--prompt-interactive" not in sys.argv and "--" not in sys.argv, sys.argv
-    expected = {"devin": "swe-2-1-high", "agy": "gemini-4-hydrogen-high", "gemini": "auto", "codex": "gpt-luna",
-                "opencode": "provider/name", "claude": "sonnet"}[cli]
-    assert sys.argv.count("--model") == 1 and sys.argv[sys.argv.index("--model") + 1] == expected, sys.argv
-    if cli == "codex":
-        assert [v for v in sys.argv if v.startswith("model_reasoning_effort=")] == ["model_reasoning_effort=max"]
+        assert {"agent_providers", "agent_models", "agent_spawn"} <= names
+    if cli in ("agy", "claude"):
+        assert sys.argv.count("--dangerously-skip-permissions") == int(worker)
     if cli == "claude":
+        assert sys.argv[sys.argv.index("--model") + 1] == "sonnet"
         assert sys.argv[sys.argv.index("--effort") + 1] == "high"
-    else:
-        assert "--effort" not in sys.argv
-    if delegate:
-        task = os.environ["TC_WORKER_TASK"]
-        assert worker and cli == "codex" and sys.argv[-1] == task
-        assert "src/main.rs" in task and "fn main()" in task and "Do not edit files" in task
-        print("IMPACT-OK", flush=True)
-        time.sleep(90)
-        sys.exit(0)
-    if cli == "agy":
-        if worker:
-            assert json.loads(sys.argv[sys.argv.index("--settings") + 1])["trustedWorkspaces"] == [os.getcwd()]
-        else:
-            # A direct Run must leave the CLI's workspace trust prompt intact.
-            assert "--settings" not in sys.argv
-    tty.setraw(sys.stdin.fileno())
-    print("\x1b[?2004hREADY-" + cli + "\r\n", end="", flush=True)
-    if cli == "opencode":
-        print("   \u2503  Ask anything\u2026\r\n   tab agents  ctrl+p commands", end="", flush=True)
-    if cli == "agy":
-        actual = "xhigh" if os.environ["TERNARYCODE_PANE"] == "9" else "high"
-        print("   auto   \u00b7 Gemini 4 Hydrogen \u00b7 " + actual, end="", flush=True)
-    if cli == "devin":
-        actual = "XHigh" if os.environ["TERNARYCODE_PANE"] == "11" else "High"
-        print("SWE-2.1 " + actual + "                 ctrl+o to cycle modes", end="", flush=True)
-    start = "session.idle" if cli == "opencode" else "SessionStart"
-    subprocess.check_output([hook, provider, start, "{}"])
-    for turn in (1, 2):
-        buf = b""
-        while not buf.endswith(b"\x1b[201~\r"):
-            buf += os.read(0, 4096)
-        assert buf.startswith(b"\x1b[200~Task: "), buf
-        assert ("story %d" % turn).encode() in buf and b"$HOME" in buf
-        if cli == "agy":
-            subprocess.check_output([hook, provider, "PreInvocation", "{}"])
-        time.sleep(.35)
-        call("agent_report", {"state": "done", "message": "finished %d" % turn})
-        if cli == "agy":
-            subprocess.check_output([hook, provider, "PostToolUse", "{}"])
-            subprocess.check_output([hook, provider, "PreInvocation", "{}"])
-            subprocess.check_output([hook, provider, "Stop", "{}"])
-    if cli == "agy":
-        subprocess.check_output([hook, provider, "needs-input", "{}"])
-    if cli == "codex":
-        assert os.read(0, 4096).startswith(b"\x1b[200~Task:")
-        subprocess.check_output([hook, provider, "PermissionRequest", "{}"])
-    time.sleep(90)
+    native = Path(__file__).with_name("native.py")
+    exec(compile(native.read_bytes(), str(native), "exec"))
 elif "--version-check-test" in sys.argv:
     if cli == "claude":
         assert "--settings" in sys.argv and "--mcp-config" in sys.argv
@@ -215,55 +167,54 @@ elif "--version-check-test" in sys.argv:
     subprocess.check_output([hook, "call", "browser_tabs", '{"action":"list"}'], timeout=5)
     assert not call("agent_status")["workers"]
     print("MANUAL-" + cli)
-elif cli == "devin":
-    assert sys.argv[1:7] == ["--process-model", "in-process", "--permission-mode=dangerous", "--model", "sonnet", "--"]
-    assert sys.argv[7] == os.environ["TC_WORKER_TASK"] and os.environ["TC_AGENT_PROFILE"] == "devin1"
-    assert not call("agent_status")["workers"]
-    # Devin also loads Claude's user hooks. This must be treated as Devin's question.
-    os.environ["DEVIN_PROJECT_DIR"] = os.getcwd()
-    start = json.loads(subprocess.check_output([hook, "claude", "SessionStart", '{"session_id":"devin-test"}']))
-    guide = start["hookSpecificOutput"]["additionalContext"]
-    assert "browser_navigate" in guide and "agent_spawn" in guide
-    print("Devin-worker", flush=True)
-    subprocess.check_call([hook, "claude", "PreToolUse", '{"tool_name":"ask_user_question"}'])
-    time.sleep(90)
 elif cli == "claude":
     pane = int(os.environ["TERNARYCODE_PANE"])
     assert os.environ.get("DISABLE_AUTOUPDATER") == "1"
     assert sys.argv.count("--dangerously-skip-permissions") == 1
-    assert "--settings" in sys.argv and "--mcp-config" in sys.argv
+    assert "--input-format" in sys.argv and "TC_WORKER_TASK" not in os.environ
+    assert sys.argv[sys.argv.index("--model") + 1] == "sonnet"
+    assert sys.argv[sys.argv.index("--effort") + 1] == "high"
     if "--resume" in sys.argv:
-        tools = json.loads(subprocess.check_output([hook, "tools"]))["tools"]
-        assert {t["name"] for t in tools if t["name"].startswith("agent_")} == {"agent_report", "agent_ask"}
-        assert pane == 3 and sys.argv[-6:] == ["--model", "sonnet", "--effort", "high", "--resume", "video-3"]
-        assert "TC_WORKER_TASK" not in os.environ
-        print("RESUMED-EXACT")
-        sys.exit(0)
-    assert sys.argv[-5:-1] == ["--model", "sonnet", "--effort", "high"]
-    assert sys.argv[-1].startswith("Task: video %s\n" % pane)
-    assert os.environ["TC_WORKER_TASK"] == sys.argv[-1]
-    call("agent_close", {"id": 2}, reject=True)
-    call("agent_close", {"id": 5}, reject=True)
-    call("agent_spawn", {}, reject=True)
-    subprocess.check_call([hook, "claude", "SessionStart", json.dumps({"session_id": "video-%d" % pane})])
-    if pane == 3:
-        call("agent_report", {"state": "working", "message": "bad delay", "retry_after_seconds": 3}, reject=True)
-        call("agent_report", {"state": "rate_limited", "message": "short cooldown", "retry_after_seconds": 1})
-        call("agent_report", {"state": "done", "message": "video 3 ready"})
-        print("Done-worker", flush=True)
-    elif pane == 4:
-        time.sleep(1)
-        print("Limit-worker", flush=True)
-        subprocess.check_call([hook, "claude", "Stop", json.dumps({"last_assistant_message": "Usage limit reached. Try again in 10 minutes."})])
-    else:
-        sys.exit(7)
-    time.sleep(90)
+        assert sys.argv[sys.argv.index("--resume") + 1] == f"video-{pane}"
+    tools = json.loads(subprocess.check_output([hook, "tools"]))["tools"]
+    assert {t["name"] for t in tools if t["name"].startswith("agent_")} == {"agent_report", "agent_ask"}
+
+    def emit(**msg):
+        print(json.dumps(msg), flush=True)
+
+    for line in sys.stdin:
+        req = json.loads(line)
+        if req["type"] == "control_request":
+            emit(type="system", subtype="init", session_id=f"video-{pane}")
+            emit(type="control_response", response=dict(
+                request_id=req["request_id"], subtype="success", response={}))
+        elif req["type"] == "user":
+            assert f"Task: video {pane}" in line and "$HOME" in line
+            call("agent_close", {"id": 2}, reject=True)
+            call("agent_close", {"id": 5}, reject=True)
+            call("agent_spawn", {}, reject=True)
+            if pane == 3:
+                call("agent_report", {"state": "working", "message": "bad delay", "retry_after_seconds": 3}, reject=True)
+                call("agent_report", {"state": "rate_limited", "message": "short cooldown", "retry_after_seconds": 1})
+                call("agent_report", {"state": "done", "message": "video 3 ready"})
+                emit(type="assistant", message=dict(content=[dict(type="text", text="Done-worker")]))
+                emit(type="result", subtype="success", result="Done-worker", is_error=False)
+            elif pane == 4:
+                time.sleep(1)
+                emit(type="result", subtype="error_during_execution", is_error=True,
+                     result="Usage limit reached. Try again in 10 minutes.")
+            else:
+                sys.exit(7)
 elif sys.argv[1] == "providers":
     folder = Path(sys.argv[2])
     info = mcp("agent_providers", {})
     assert "private-test-value" not in str(info) and "TEST_PRESET" not in str(info)
     by_id = {r["provider"]:r for r in info["providers"]}
-    assert not by_id["command-code"]["installed"] and by_id["studio"]["installed"], by_id
+    assert set(by_id) == {"claude", "antigravity", "codex"}
+    assert all(row["native_chat"] for row in by_id.values())
+    # Named external CLI discovery is still available for compatibility.
+    by_id["studio"] = mcp("agent_providers", {"provider":"studio"})["providers"][0]
+    assert by_id["studio"]["installed"] and not by_id["studio"]["native_chat"]
     assert by_id["studio"]["preset_environment"] and by_id["codex"]["worker_updates"] == "disabled"
     assert by_id["antigravity"]["login_scope"] == "shared device login"
     assert "not installed" in call("agent_models", {"provider":"command code"}, reject=True)
@@ -283,15 +234,15 @@ elif sys.argv[1] == "providers":
     call("agent_spawn", dict(task, model="other", profile="claude1"), reject=True)
     assert not call("agent_status")["workers"]
     print("CATALOG-OK", flush=True)
-    for i, provider, model, program in ((3,"commandcode","kimi-2.5","command-code"),(4,"Studio CLI","acme/blue","studio-cli"),(5,"demo-agent","acme/blue","demo-agent")):
+    for provider, model, program in (("commandcode","kimi-2.5","command-code"),("Studio CLI","acme/blue","studio-cli"),("demo-agent","acme/blue","demo-agent")):
         mcp("agent_providers", {"provider":provider})
         info = mcp("agent_models", {"provider":provider})
         assert "internal" not in str(info) and "private-test-value" not in str(info)
         assert info["environment"]["worker_full_access_requested"] == (program == "command-code")
         assert info["environment"]["worker_permission_flag"] == ("--yolo" if program == "command-code" else None)
-        r = mcp("agent_spawn", dict(task, provider=provider, model=model))
-        assert r["created"] == [i] and r["workers"][-1]["provider"] == info["provider"], r
-        wait_worker(i, lambda row: row["report"] == "running " + program)
+        assert not info["environment"]["native_chat"]
+        assert "Native child sessions" in call("agent_spawn", dict(task, provider=provider, model=model), reject=True)
+        assert not call("agent_status")["workers"]
     print("DYNAMIC-OK", flush=True)
 elif sys.argv[1] == "questions":
     call("agent_ask", {"question": "not a child"}, reject=True)
@@ -313,7 +264,7 @@ elif sys.argv[1] == "questions":
         assert mcp("agent_answer", a)["answered"] == w["id"]
         call("agent_answer", a, reject=True)
     print("MESSAGES-OK", flush=True)
-    w = wait_worker(3, lambda r: r["question"] and r["question"]["source"] == "terminal")
+    w = wait_worker(3, lambda r: r["question"] and r["question"]["source"] == "chat")
     assert w["question"]["options"][1]["label"] == "Green", w
     a = {"id":3,"question_id":w["question"]["question_id"],"option":1}
     call("agent_answer", dict(a, option=99), reject=True)
@@ -348,7 +299,7 @@ elif sys.argv[1] == "parent":
             break
     else:
         raise AssertionError(result)
-    assert rows[0]["report"] == "video 3 ready" and rows[2]["exit_code"] == 7, result
+    assert rows[0]["report"] == "video 3 ready" and rows[2]["state"] == "failed" and not rows[2]["can_send"], result
     assert rows[1]["profile"] == "claude1" and rows[1]["provider"] == "claude", result
     events = call("agent_status")["events"]
     assert any(e["id"] == 3 and e["retry_after_seconds"] == 1 for e in events)
@@ -362,17 +313,12 @@ elif sys.argv[1] == "close":
     print("CLOSE-OK")
 elif sys.argv[1] == "devin-parent":
     batch = {"provider": "devin", "model": "sonnet", "tasks": [{"title": "Narration", "prompt": "Review narration"}]}
-    call("agent_providers")
-    call("agent_models", {"provider":"devin","profile":"devin1"})
+    call("agent_providers", {"provider":"devin"})
+    info = call("agent_models", {"provider":"devin","profile":"devin1"})
+    assert not info["environment"]["native_chat"]
     call("agent_spawn", dict(batch, profile="claude1"), reject=True)
-    result = call("agent_spawn", dict(batch, profile="devin1"))
-    assert result["created"] == [3], result
-    for _ in range(8):
-        result = call("agent_status", {"after": result["cursor"], "wait_seconds": 1})
-        if result["workers"][0]["state"] == "needs_input":
-            break
-    else:
-        raise AssertionError(result)
+    assert "Native child sessions" in call("agent_spawn", dict(batch, profile="devin1"), reject=True)
+    assert not call("agent_status")["workers"]
     print("DEVIN-OK")
 elif sys.argv[1] == "discovery":
     call("agent_providers")
@@ -392,8 +338,8 @@ elif sys.argv[1] == "discovery":
     print("DISCOVERY-OK")
 elif sys.argv[1] == "hookless":
     call("agent_providers")
-    call("agent_models", {"provider":"devin"})
-    batch = {"provider": "devin", "model": "swe-2-1-high", "tasks": [{"title": "No hooks"}]}
+    call("agent_models", {"provider":"codex"})
+    batch = {"provider": "codex", "model": "gpt-luna", "tasks": [{"title": "No hooks"}]}
     assert call("agent_spawn", batch)["created"] == [3]
     wait_worker(3, lambda r: r["can_send"])
     assert call("agent_send", {"id": 3, "prompt": "follow up"})["submitted"] == 3
@@ -401,70 +347,54 @@ elif sys.argv[1] == "hookless":
     print("HOOKLESS-OK")
 elif sys.argv[1] == "manage":
     call("agent_providers")
-    for i, (provider, name, effort, expected) in enumerate([
-        ("antigravity", "gemini-hydrogen", "high", "gemini-4-hydrogen-high"),
-        ("devin", "swe 2.1 high", None, "swe-2-1-high"),
-        ("codex", "gpt-luna", "max", "gpt-luna"),
-        ("opencode", "provider/name", None, "provider/name"),
-        ("gemini", "auto", None, "auto"),
-        ("claude", "sonnet", "high", "sonnet"),
+    for i, (provider, name, effort) in enumerate([
+        ("antigravity", "gemini-4-hydrogen-high", None),
+        ("codex", "gpt-luna", "max"),
+        ("claude", "sonnet", "high"),
     ], 3):
         listed = mcp("agent_models", {"provider": provider})
         assert listed["cli"]["mcp_advertised"] and "private-test-value" not in str(listed)
-        if provider == "opencode":
-            assert listed["models"][0]["tool_calls"] is True
-        if provider == "devin":
-            assert listed["models"][0]["tool_calls"] is None
-        assert expected in [m["id"] for m in listed["models"]] and "hidden" not in str(listed)
+        assert name in [m["id"] for m in listed["models"]] and "hidden" not in str(listed)
         batch = {"provider": provider, "model": name, "tasks": [{"title": "Blank " + provider}]}
         if effort:
             batch["effort"] = effort
         call("agent_spawn", dict(batch, model="invalid;command"), reject=True)
         call("agent_spawn", dict(batch, effort="ultra"), reject=True)
         result = mcp("agent_spawn", batch)
-        assert result["created"] == [i] and result["workers"][-1]["model"] == expected, result
-        row = wait_worker(i, lambda r: r["can_send"])
-        if provider in ("antigravity", "devin"):
-            assert row["observed_model"] == expected, row
-        print("READY-TEST", provider, flush=True)
+        assert result["created"] == [i] and result["workers"][-1]["model"] == name, result
+        wait_worker(i, lambda r: r["can_send"] and not r["model_mismatch"])
     call("agent_send", {"id": 2, "prompt": "not a worker"}, reject=True)
     call("agent_focus", {"id": 2}, reject=True)
     for prompt in ("", "one\rcommand", "x\x1b[201~", "too big" * 1800):
         call("agent_send", {"id": 3, "prompt": prompt}, reject=True)
     for turn in (1, 2):
-        for i in range(3, 9):
+        for i in (3, 4, 5):
             assert mcp("agent_send", {"id": i, "prompt": "story %d\n'$HOME'" % turn})["submitted"] == i
             call("agent_send", {"id": i, "prompt": "busy"}, reject=True)
-        for i in range(3, 9):
-            wait_worker(i, lambda r: r["report"] == "finished %d" % turn)
-    wait_worker(3, lambda r: r["state"] == "needs_input")
-    call("agent_send", {"id": 3, "prompt": "approve"}, reject=True)
-    # An approval request arrives after paste but before Enter.
-    assert "Not submitted" in call("agent_send", {"id": 5, "prompt": "interrupted"}, reject=True)
-    wait_worker(5, lambda r: r["state"] == "needs_input" and not r["can_send"])
-    assert call("agent_send", {"id": 6, "prompt": "ongoing"})["submitted"] == 6
-    call("agent_close", {"id": 6}, reject=True)
-    call("agent_close", {"id": 6, "confirm_interrupt": True})
-    call("agent_providers", {"provider": "antigravity"})
-    call("agent_models", {"provider": "antigravity"})
-    first = call("agent_spawn", {"provider": "antigravity", "model": "Gemini Hydrogen High", "tasks": [
-        {"title": "Mismatch", "prompt": "must not run"},
-        {"title": "Initial task", "prompt": "story 1 $HOME"}]})
-    assert first["created"] == [9, 10]
-    wait_worker(9, lambda r: r["model_mismatch"] and "not sent" in (r["report"] or ""))
-    call("agent_send", {"id": 9, "prompt": "no wrong tier"}, reject=True)
-    wait_worker(10, lambda r: r["report"] == "finished 1")
-    for i in (5, 7, 8, 9, 10):
-        call("agent_close", {"id": i})
-    call("agent_providers", {"provider": "devin"})
-    call("agent_models", {"provider": "devin"})
-    call("agent_spawn", {"provider": "devin", "model": "swe-2-1-high", "tasks": [{"title": "Wrong effort"}]})
-    wait_worker(11, lambda r: r["model_mismatch"] and not r["can_send"])
-    call("agent_close", {"id": 11})
+        for i in (3, 4, 5):
+            wait_worker(i, lambda r: r["report"] == "finished %d" % turn and r["can_send"])
+    call("agent_send", {"id": 4, "prompt": "inbox-allow"})
+    wait_worker(4, lambda r: r["report"] == "session decision" and r["can_send"])
+    call("agent_send", {"id": 4, "prompt": "inbox-question"})
+    wait_worker(4, lambda r: r["state"] == "needs_input" and not r["can_send"])
+    call("agent_send", {"id": 4, "prompt": "approve"}, reject=True)
+    assert call("agent_send", {"id": 5, "prompt": "ongoing"})["submitted"] == 5
+    call("agent_close", {"id": 5}, reject=True)
+    call("agent_close", {"id": 5, "confirm_interrupt": True})
+    call("agent_providers", {"provider":"antigravity"})
+    call("agent_models", {"provider":"antigravity"})
+    res = call("agent_spawn", {"provider":"antigravity","model":"gemini-4-hydrogen-high","tasks":[
+        {"title":"Mismatch","prompt":"must not run"}, {"title":"Initial task","prompt":"story 1 $HOME"}]})
+    assert res["created"] == [6, 7]
+    wait_worker(6, lambda r: r["model_mismatch"] and "not sent" in (r["report"] or ""))
+    call("agent_send", {"id":6, "prompt":"no wrong tier"}, reject=True)
+    wait_worker(7, lambda r: r["report"] == "finished 1" and r["can_send"])
+    for i in (6, 7):
+        call("agent_close", {"id":i})
     assert mcp("agent_focus", {"id": 4})["focused"] == 4
     print("MANAGE-OK")
 elif sys.argv[1] == "restored":
     rows = call("agent_status")["workers"]
     assert [r["id"] for r in rows] == [3, 5]
-    assert all(r["state"] == "restored" and r["model"] == "sonnet" and r["report"] is None for r in rows)
+    assert all(r["state"] in ("restored", "ready") and r["model"] == "sonnet" and r["report"] is None for r in rows)
     print("RESTORE-OK")

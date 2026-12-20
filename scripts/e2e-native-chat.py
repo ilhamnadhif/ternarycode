@@ -2,6 +2,7 @@
 """Local protocol fixtures. No credentials, network or provider calls."""
 import json
 import os
+import re
 import sys
 import subprocess
 import time
@@ -33,15 +34,107 @@ account = Path(os.environ.get("CODEX_HOME", ""))
 limit_test = account.parent.name == "native-accounts"
 session = "11111111-2222-3333-4444-555555555555"
 rollout = account / "sessions" / "2026" / "12" / "02" / f"rollout-2026-12-02T00-00-00-{session}.jsonl"
+
+
+def failover_turn(provider, req, line):
+    here = Path(__file__).parent
+    if profile == "first":
+        assert "fix checkout" in line and "unsent-783" not in line
+        deadline = time.monotonic() + 20
+        while not (here / "fire").exists():
+            assert time.monotonic() < deadline
+            time.sleep(.05)
+        (here / "limited").touch()
+        reply = "Prior work: test fixture. API_KEY=private-fixture-value"
+        error = {"claude": "You've hit your limit", "codex": "Your workspace is out of credits.",
+                 "agy": "Individual quota reached"}[provider]
+    else:
+        assert profile == "second" and "unsent-783" not in line
+        assert "private-fixture-value" not in line
+        if same:
+            assert "conversation_handoff" not in line
+            key = "CODEX_HOME" if provider == "codex" else "CLAUDE_CONFIG_DIR"
+            assert Path(os.environ[key]).resolve() == (here.parent / "second").resolve()
+        else:
+            assert "conversation_handoff" in line and "fix checkout" in line and "Prior work" in line
+        reply, error = "Transfer verified", None
+    if provider == "claude":
+        emit(type="assistant", message=dict(content=[dict(type="text", text=reply)]))
+        emit(type="result", subtype="error_during_execution" if error else "success",
+             result=error or reply, is_error=bool(error))
+    elif provider == "codex":
+        emit(method="turn/started", params=dict(turn=dict(id="t1")))
+        emit(method="item/agentMessage/delta", params=dict(delta=reply))
+        turn = dict(id="t1", status="completed")
+        if error:
+            turn.update(status="failed", error=dict(message=error))
+        emit(method="turn/completed", params=dict(turn=turn))
+    else:
+        emit(jsonrpc="2.0", method="session/update", params=dict(sessionId="test-agy", update=dict(
+            sessionUpdate="agent_message_chunk", content=dict(type="text", text=reply))))
+        if error:
+            emit(jsonrpc="2.0", id=req["id"], error=dict(code=-32000, message=error))
+        else:
+            emit(jsonrpc="2.0", id=req["id"], result=dict(stopReason="end_turn"))
+
+
+matrix = os.environ.get("TC_TEST_FAILOVER")
+if matrix:
+    profile = os.environ["TC_AGENT_PROFILE"]
+    same = matrix.split("-")[1] == matrix.split("-")[2]
+    if profile == "second":
+        Path(__file__).with_name("target-started").touch()
+        if matrix.endswith("-rollback"):
+            sys.exit(17)
+        if same and provider == "claude":
+            assert sys.argv[sys.argv.index("--resume") + 1] == "test-claude"
 for line in sys.stdin:
     req = json.loads(line)
     method, rid = req.get("method"), req.get("id")
+    if matrix:
+        if profile == "second" and same and method in ("thread/start", "thread/resume"):
+            assert method == "thread/resume" and req["params"]["threadId"] == session
+        if method in ("turn/start", "session/prompt") or req.get("type") == "user":
+            failover_turn(provider, req, line)
+            continue
+    if os.environ.get("TC_TEST_MANAGE") and (method in ("turn/start", "session/prompt") or req.get("type") == "user"):
+        assert "must not run" not in line
+        if "ongoing" in line:
+            time.sleep(60)
+        if "story " in line:
+            assert "$HOME" in line
+            if provider == "codex":
+                assert req["params"]["model"] == "gpt-luna" and req["params"]["effort"] == "max"
+            time.sleep(.55)
+            team("agent_report", state="done", message="finished " + ("1" if "story 1" in line else "2"))
+            if provider == "claude":
+                emit(type="assistant", message=dict(content=[dict(type="text", text="Story ready")]))
+                emit(type="result", subtype="success", result="Story ready", is_error=False)
+        if "follow up" in line:
+            team("agent_report", state="done", message="received")
     if provider == "claude":
         if req.get("type") == "control_request":
             sid = sys.argv[sys.argv.index("--resume") + 1] if "--resume" in sys.argv else "test-claude"
+            if os.environ.get("TERNARYCODE_DEV_CHAT_BIN", "").endswith("/usage/native"):
+                root = Path(os.environ["CLAUDE_CONFIG_DIR"])
+                path = root / "projects" / re.sub("[^a-zA-Z0-9]", "-", os.getcwd())
+                if "--resume" not in sys.argv:
+                    sid = "test-" + root.name
+                else:
+                    assert (path / f"{sid}.jsonl").exists()
             emit(type="system", subtype="init", session_id=sid)
             emit(type="control_response", response=dict(
                 request_id=req["request_id"], subtype="success", response={}))
+        elif req.get("type") == "user" and "handoff-marker" in line:
+            time.sleep(.6)
+            emit(type="result", subtype="error_during_execution", result="Rate limit reached", is_error=True)
+        elif req.get("type") == "user" and "check login" in line:
+            assert root.name in ("personal", "work")
+            path.mkdir(parents=True, exist_ok=True)
+            (path / f"{sid}.jsonl").write_text(line)
+            reply = f"CLAUDE-ROOT:{root.name}"
+            emit(type="assistant", message=dict(content=[dict(type="text", text=reply)]))
+            emit(type="result", subtype="success", result=reply, is_error=False)
         elif req.get("type") == "user" and "Review layout" in line:
             assert "--input-format" in sys.argv and "TC_WORKER_TASK" not in os.environ
             question = team("agent_ask", question="Which layout should I inspect?", wait_seconds=0)
@@ -58,12 +151,17 @@ for line in sys.stdin:
             options = [dict(id="model", currentValue="gemini-hydrogen",
                             options=[dict(value="gemini-hydrogen", name="Gemini Hydrogen")]),
                        dict(id="effort", currentValue="high", options=[dict(value="low"), dict(value="high")])]
+            if os.environ.get("TC_TEST_MANAGE") and os.environ["TERNARYCODE_PANE"] == "6":
+                options[1] = dict(id="effort", currentValue="low", options=[dict(value="low")])
             emit(jsonrpc="2.0", id=rid, result=dict(sessionId="test-agy", configOptions=options))
         elif method == "session/set_config_option":
-            if req["params"]["configId"] == "effort":
+            if req["params"]["configId"] == "effort" and len(options[1]["options"]) > 1:
                 options[1]["currentValue"] = req["params"]["value"]
             emit(jsonrpc="2.0", id=rid, result=dict(configOptions=options))
         elif method == "session/prompt":
+            if "confirm selection" in line:
+                assert options[1]["currentValue"] == "high"
+                assert "--dangerously-skip-permissions" not in sys.argv
             if "Check the badge" in line or "Follow up" in line:
                 assert options[1]["currentValue"] == "low"
             assert "acp" in sys.argv and "TC_WORKER_TASK" not in os.environ
@@ -80,6 +178,12 @@ for line in sys.stdin:
             emit(jsonrpc="2.0", id=rid, result={})
     elif method == "initialize":
         emit(id=rid, result=dict(userAgent="codex-fixture"))
+    elif method == "model/list" and account.parent.name == "automation-cli":
+        emit(id=rid, result=dict(data=[dict(id="fixture-model", displayName="Fixture Model",
+             supportedReasoningEfforts=[dict(reasoningEffort="high")])]))
+    elif method == "model/list" and os.environ.get("TC_TEST_MANAGE"):
+        emit(id=rid, result=dict(data=[dict(id="gpt-luna", displayName="GPT Luna",
+            supportedReasoningEfforts=[dict(reasoningEffort="max")])]))
     elif method == "model/list":
         if limit_test:
             default = "gpt-6-luna" if account.name == "two" else "gpt-6.3-astra"
@@ -97,6 +201,11 @@ for line in sys.stdin:
             emit(id=rid, result=dict(data=[dict(id="test-codex", displayName="Test Codex",
                 supportedReasoningEfforts=[dict(reasoningEffort=e) for e in ("low", "high")])]))
     elif method in ("thread/start", "thread/resume"):
+        if account.parent.name == "Agent Homes":
+            selected = req["params"].get("threadId", "new")
+            if selected != "new":
+                assert method == "thread/resume"
+                assert (account / "sessions" / "2026" / "12" / "01" / f"rollout-{selected[3:]}.jsonl").exists()
         if limit_test and account.name == "one":
             rollout.parent.mkdir(parents=True, exist_ok=True)
             rollout.write_text(json.dumps(dict(type="session_meta", payload=dict(id=session, cwd=os.getcwd()))) + "\n")
@@ -109,18 +218,63 @@ for line in sys.stdin:
     elif method is None and rid in (701, 702, 703):
         if rid == 701:
             assert req["result"]["answers"]["format"]["answers"] == ["JSON"]
+        elif os.environ.get("TC_TEST_MANAGE"):
+            assert rid == 702 and req["result"]["decision"] == "acceptForSession"
+            team("agent_report", state="done", message="session decision")
         else:
             assert req["result"]["decision"] == ("accept" if rid == 702 else "decline")
         emit(method="item/agentMessage/delta", params=dict(delta=f"Resolved {rid}"))
         emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
+    elif method == "turn/interrupt":
+        assert req["params"]["turnId"] == "t1"
+        emit(id=rid, result={})
+        emit(method="turn/completed", params=dict(turn=dict(id="t1", status="interrupted")))
     elif method == "turn/start":
         emit(method="turn/started", params=dict(turn=dict(id="t1")))
+        if account.parent.name == "automation-cli":
+            assert account.name == "second" and "Check this project" in line
+            assert req["params"]["model"] == "fixture-model" and req["params"]["effort"] == "high"
+            (account / "result").write_text("live\n")
+        if os.environ.get("TC_TEST_DELEGATE"):
+            assert "TC_WORKER_TASK" not in os.environ and "app-server" in sys.argv
+            assert "src/main.rs" in line and "fn main()" in line and "Do not edit files" in line
+            assert req["params"]["model"] == "gpt-luna" and req["params"]["effort"] == "max"
+            emit(method="item/agentMessage/delta", params=dict(delta="IMPACT-OK"))
+            emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
+            continue
+        if os.environ.get("TERNARYCODE_DEV_CHAT_BIN", "").endswith("/monitor"):
+            assert "conversation_handoff" in line and "handoff-marker" in line and "claude1" in line
+            emit(method="item/agentMessage/delta", params=dict(delta="Handoff received"))
+            emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
+            continue
+        if "verify account" in line:
+            assert "conversation_handoff" not in line
+            emit(method="item/agentMessage/delta", params=dict(delta=f"{account.name} {selected}"))
+            emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
+            continue
+        if "panel-audit" in line:
+            assert "unsent draft" not in line and "drop me.png" not in line
+            if "panel-audit-editor" in line:
+                assert "notes.txt" in line and "notes v1" in line
+                delta = "Received editor selection"
+            else:
+                assert "The commit was stopped by git" in line
+                delta = "Received commit failure"
+            emit(method="item/agentMessage/delta", params=dict(delta=delta))
+            emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
+            continue
         if "inbox-question" in line:
             question = dict(id="format", header="Format", question="Format: choose one",
                             options=[dict(label="JSON"), dict(label="TOML")])
             emit(id=701, method="item/tool/requestUserInput", params=dict(questions=[question]))
             time.sleep(1.5)
             emit(method="thread/name/updated", params=dict(threadName="Renamed while waiting"))
+            continue
+        if match := re.search(r"link-case (\d+)", line):
+            base = f"http://localhost:{match[1]}/"
+            emit(method="item/agentMessage/delta", params=dict(
+                delta=f"[Word Online]({base}?source=word&v=1#cite) and {base}?source=mendeley."))
+            emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
             continue
         if "inbox-allow" in line or "inbox-deny" in line:
             emit(id=702 if "inbox-allow" in line else 703, method="item/commandExecution/requestApproval",
@@ -135,7 +289,13 @@ for line in sys.stdin:
         if "change the subject" in line:
             emit(method="thread/name/updated", params=dict(threadName="Different provider title"))
         if limit_test and account.name == "one":
-            time.sleep(1.4)
+            if (account / "hold-turn").exists():
+                deadline = time.monotonic() + 40
+                while not (account / "finish-turn").exists():
+                    assert time.monotonic() < deadline, "Usage check never released the turn"
+                    time.sleep(.05)
+            else:
+                time.sleep(1.4)
             emit(method="model/rerouted", params=dict(toModel="gpt-6-luna"))
             error = dict(message="Your workspace is out of credits. Ask your workspace owner to refill in order to continue.")
             emit(method="turn/completed", params=dict(turn=dict(id="t1", status="failed", error=error)))

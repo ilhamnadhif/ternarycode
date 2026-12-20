@@ -1308,7 +1308,7 @@ impl App {
 
     fn browser_page(&mut self, ui: &mut Ui, search: &str) {
         let labels = [
-            (t("Open web pages in TernaryCode"), t("Server links, ⌘-clicked URLs and programs that open a browser. Hold ⌥ for your default browser.")),
+            (t("Browser requests from shell programs"), t("Use TernaryCode when programs request a browser. Links you click always open in the Browser panel.")),
             (t("When an agent opens a page"), t("Its page goes in the project's Browser panel. The keyboard never moves.")),
             (t("Put pages to sleep after"), t("Never while they play sound, use the camera, have a form being filled in, or an agent uses them.")),
             (t("Pages in Grid tiles"), t("Smaller, a page keeps the layout it has in Focus. Fitting the tile, a site may switch to its phone layout.")),
@@ -2192,7 +2192,7 @@ impl App {
                 });
             });
         });
-        credits(ui, &p);
+        credits(ui, &p, &mut self.actions);
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2657,7 +2657,7 @@ fn nav_search(ui: &mut Ui, rect: Rect, id: egui::Id, search: &mut String) {
 }
 
 /// The licences, and the releases page.
-fn credits(ui: &mut Ui, p: &style::Palette) {
+fn credits(ui: &mut Ui, p: &style::Palette, actions: &mut Vec<Action>) {
     gap(ui);
     ui.horizontal(|ui| {
         let w = kit::button_width(ui, Some(icons::ARROW_SQUARE_OUT), t("Releases"), None, true);
@@ -2668,7 +2668,7 @@ fn credits(ui: &mut Ui, p: &style::Palette) {
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if kit::button_ex(ui, kit::Kind::Ghost, Some(icons::ARROW_SQUARE_OUT), t("Releases"), true).clicked() {
-                crate::update::open_page(&format!("https://github.com/{}/releases/latest", crate::update::REPO));
+                actions.push(Action::OpenWeb(format!("https://github.com/{}/releases/latest", crate::update::REPO)));
             }
         });
     });

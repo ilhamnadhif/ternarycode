@@ -200,7 +200,7 @@ impl App {
                                 ui.painter().galley(r.min, g, c);
                                 let tip = format!("{}\n{endpoint}", t("Open the phone's app here"));
                                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
-                                    crate::platform::open_url(&preview);
+                                    self.actions.push(Action::OpenWeb(preview.clone()));
                                 }
                                 r.bottom()
                             });

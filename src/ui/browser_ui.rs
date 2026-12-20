@@ -490,9 +490,9 @@ impl App {
             ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {
                 ui.set_clip_rect(page.intersect(ui.clip_rect()));
                 if !crate::browser::supported() {
-                    kit::empty_state(ui, icons::GLOBE_SIMPLE, t("Pages can't show in TernaryCode here"), t("They open in your default browser."), |ui| {
-                        if !url.is_empty() && kit::button_ex(ui, kit::Kind::Secondary, Some(icons::ARROW_SQUARE_OUT), t("Open in default browser"), true).clicked() {
-                            crate::platform::open_url(url);
+                    kit::empty_state(ui, icons::GLOBE_SIMPLE, t("Pages can't show in TernaryCode here"), t(crate::browser::UNSUPPORTED), |ui| {
+                        if !url.is_empty() && kit::secondary(ui, Some(icons::COPY), t("Copy address")).clicked() {
+                            ui.ctx().copy_text(url.to_string());
                         }
                     });
                 } else {
@@ -877,19 +877,12 @@ impl App {
     fn picker_target_pane(&self, id: PaneId) -> Option<PaneId> {
         let b = self.browsers.get(&id)?;
         if let Some(owner) = b.owner
-            && self
-                .panes
-                .get(&owner)
-                .is_some_and(|p| p.alive() || p.mode == tc_core::model::PaneMode::Chat)
+            && self.panes.get(&owner).is_some_and(|p| p.project == b.project && p.is_live())
         {
             return Some(owner);
         }
-        if let Some(cur) = self.project(b.project).and_then(crate::project::Project::current_pane)
-            && self.panes.contains_key(&cur)
-        {
-            return Some(cur);
-        }
-        self.current_pane()
+        self.ship_agent_pane(b.project).map(|(id, _)| id)
+            .or_else(|| self.project(b.project)?.current_pane())
     }
 
     /// Formats the picked element context and sends (or inserts) it into the active agent/terminal pane.
@@ -928,7 +921,7 @@ impl App {
                 tf("Inserted element context into {}", &[&target_name])
             });
         } else {
-            self.toast_err(t("The target terminal is not running.").to_string());
+            self.toast_err(t("Select an available agent and try again.").to_string());
         }
     }
 
@@ -1467,10 +1460,6 @@ impl App {
             ui.ctx().copy_text(url.clone());
             ui.close();
         }
-        if ui.add_enabled_ui(!url.is_empty(), |ui| kit::menu_item(ui, Some(icons::ARROW_SQUARE_OUT), t("Open in default browser"), None, false)).inner.clicked() {
-            crate::platform::open_url(&url);
-            ui.close();
-        }
         // The terminal whose dev server serves the page.
         if let Some((pane, label)) = served
             && kit::menu_item(ui, Some(icons::TERMINAL_WINDOW), &tf("Show terminal: {}", &[&label]), None, false).clicked()
@@ -1520,12 +1509,6 @@ impl App {
         }
     }
 
-    /// Web pages open in TernaryCode (else in the default browser): where browser panes can show
-    /// pages (`browser::supported`), and Settings → Browser says so.
-    pub fn pages_here(&self) -> bool {
-        crate::browser::supported() && self.settings.browser_here
-    }
-
     /// What the Browser button in the top bar says for the project in view.
     pub fn browser_button_state(&self) -> Option<WebButton> {
         let project = self.active?;
@@ -1566,11 +1549,7 @@ impl App {
     pub(crate) fn open_browser_panel(&mut self, project: tc_core::ProjectId, address: bool) {
         let server = self.project_servers(project).first().map(|(_, s)| s.url.clone());
         if !crate::browser::supported() {
-            // Pages can't show in TernaryCode here: the default browser has the page.
-            match server {
-                Some(url) => crate::platform::open_url(&url),
-                None => self.toast(t("Pages can't show in TernaryCode here. They open in your default browser.").to_string()),
-            }
+            self.toast_err(t(crate::browser::UNSUPPORTED).into());
             return;
         }
         let page = self.panel_of(project).and_then(|p| p.front.filter(|f| p.pages.contains(f)).or(p.pages.last().copied()));
@@ -1626,8 +1605,8 @@ impl App {
     /// and port) when there is one, else in a new page. Agents' pages are theirs. The keyboard
     /// stays where it is.
     pub fn open_web_here(&mut self, url: &str) {
-        let Some(project) = self.command_project().or(self.active) else {
-            crate::platform::open_url(url);
+        let Some(project) = self.command_project() else {
+            self.toast(t("Open a project to view this link in TernaryCode.").into());
             return;
         };
         self.open_web_in(project, url, true);
@@ -1636,6 +1615,10 @@ impl App {
     /// Opens `url` in `project`'s panel, as [`App::open_web_here`]; `show`: the project comes
     /// into view (else its page waits there, the sidebar showing it has one).
     pub fn open_web_in(&mut self, project: tc_core::ProjectId, url: &str, show: bool) {
+        if !crate::browser::supported() {
+            self.toast_err(t(crate::browser::UNSUPPORTED).into());
+            return;
+        }
         let site = crate::browser::split_url(&crate::browser::normalize(url)).0;
         let pages = self.panel_of(project).map(|p| p.pages.clone()).unwrap_or_default();
         let same = pages.iter().copied().find(|id| {

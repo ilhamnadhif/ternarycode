@@ -228,6 +228,8 @@ pub struct ChatSession {
     /// Account profile ID that spawned the currently running `driver` (prevents attributing
     /// an outgoing account's live SDK catalog to the newly active account mid-switch).
     pub driver_profile_id: Option<String>,
+    /// Original account during a same-provider resume, until this driver is ready.
+    pub resume_source: Option<String>,
     /// True while a driver handshake / account SDK catalog sync is in flight.
     pub sdk_syncing: bool,
     /// Cross-provider conversation context ready to be injected on the next prompt after switching
@@ -343,6 +345,7 @@ impl ChatSession {
             driver_ready: false,
             pending_driver_reconnect: false,
             driver_profile_id: None,
+            resume_source: None,
             sdk_syncing: false,
             pending_handoff: saved.and_then(|s| s.pending_context.as_ref()).map(|(agent, profile, text)| PendingChatHandoff {
                 from_agent: *agent, from_profile: profile.clone(), inline_context: text.clone(), handoff_path: None,
@@ -388,28 +391,30 @@ impl ChatSession {
 
     /// Returns item IDs matching `self.search_query` (case-insensitive substring across messages & tools).
     pub fn search_match_ids(&self) -> Vec<u64> {
-        let q = self.search_query.trim().to_ascii_lowercase();
-        if q.is_empty() {
-            return Vec::new();
-        }
-        self.items
-            .iter()
-            .filter_map(|it| match it {
+        self.matching_items(&self.search_query).map(|(id, _, _)| id).collect()
+    }
+
+    /// Match the visible transcript only, excluding wire prompts and attachment payloads.
+    pub(crate) fn matching_items(&self, query: &str) -> impl DoubleEndedIterator<Item = (u64, &str, usize)> {
+        let q = query.trim().to_ascii_lowercase();
+        self.items.iter().filter_map(move |it| {
+            if q.is_empty() { return None; }
+            let locate = |s: &str| s.to_ascii_lowercase().find(&q);
+            match it {
                 ChatItem::User { id, text, .. }
                 | ChatItem::Assistant { id, text, .. }
                 | ChatItem::Thinking { id, text, .. }
                 | ChatItem::SystemNote { id, text, .. } => {
-                    text.to_ascii_lowercase().contains(&q).then_some(*id)
+                    Some((*id, text.as_str(), locate(text)?))
                 }
                 ChatItem::ToolCall { id, title, target, output, .. } => {
-                    (title.to_ascii_lowercase().contains(&q)
-                        || target.to_ascii_lowercase().contains(&q)
-                        || output.to_ascii_lowercase().contains(&q))
-                        .then_some(*id)
+                    [title, target, output].into_iter().find_map(|field| {
+                        Some((*id, field.as_str(), locate(field)?))
+                    })
                 }
                 _ => None,
-            })
-            .collect()
+            }
+        })
     }
 
     pub(crate) fn fresh_settings(&self) -> ChatPaneSave {
@@ -444,6 +449,7 @@ impl ChatSession {
         }
         self.driver_ready = false;
         self.driver_profile_id = None;
+        self.resume_source = None;
         self.sdk_syncing = false;
     }
 
@@ -578,6 +584,39 @@ impl ChatSession {
         self.models.iter().any(|m| m.id == actual && m.tag.as_deref() == Some(expected))
     }
 
+    pub(crate) fn active_question_id(&self) -> Option<String> {
+        if self.turn_state != TurnState::WaitingQuestion || self.pending_approval.is_some() {
+            return None;
+        }
+        let q = self.pending_question.as_ref()?;
+        q.questions.get(self.question_draft.active_step)?;
+        Some(crate::companion::native::question_id(self.driver_gen, &q.request_id, self.question_draft.active_step))
+    }
+
+    /// Validate the provider request, driver generation and step before changing
+    /// the answer. Approval decisions never pass through this path.
+    fn select_answer(&mut self, id: &str, option: Option<usize>, text: Option<String>,
+        checked: Option<Vec<usize>>) -> bool
+    {
+        if self.active_question_id().as_deref() != Some(id) { return false; }
+        let Some(q) = &self.pending_question else { return false };
+        let draft = &mut self.question_draft;
+        let step = draft.active_step;
+        let question = &q.questions[step];
+        let mut choices = checked.unwrap_or_default();
+        choices.extend(option);
+        choices.sort_unstable();
+        choices.dedup();
+        let Some(mut values) = choices.iter().map(|&i| question.options.get(i).map(|o| o.label.clone()))
+            .collect::<Option<Vec<_>>>() else { return false };
+        if let Some(s) = text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            values.push(s.into());
+        }
+        if values.is_empty() || (!question.multi_select && values.len() != 1) { return false; }
+        draft.selections.insert(step, values);
+        true
+    }
+
     pub fn current_model_label(&self) -> String {
         if let Some(id) = self.model.as_deref()
             && let Some(opt) = self.models.iter().find(|m| m.id == id)
@@ -682,6 +721,7 @@ impl ChatSession {
                 current_mode,
                 capabilities,
             } => {
+                self.resume_source = None;
                 self.driver_ready = true;
                 self.sdk_syncing = false;
                 self.last_error = None;
@@ -1117,7 +1157,8 @@ impl ChatSession {
                     .thinking_started_at
                     .take()
                     .map(|t| t.elapsed().as_millis() as u64);
-                for item in self.items.iter_mut().rev().take(8) {
+                // Parallel tool bursts can exceed eight items. Stop at the turn boundary.
+                for item in self.items.iter_mut().rev().take_while(|it| !matches!(it, ChatItem::User { .. })) {
                     match item {
                         ChatItem::Assistant { done, .. } => *done = true,
                         ChatItem::Thinking { done, duration_ms, .. } => {
@@ -1129,7 +1170,7 @@ impl ChatSession {
                         ChatItem::ToolCall { call_id, status, duration_ms, .. }
                             if *status == ToolStatus::Running =>
                         {
-                            *status = ToolStatus::Done;
+                            *status = if error.is_some() { ToolStatus::Error } else { ToolStatus::Done };
                             if duration_ms.is_none() {
                                 *duration_ms = self
                                     .tool_started_at
@@ -1290,8 +1331,9 @@ impl ChatSession {
                 self.handoff.clear();
                 self.clear_plan();
                 let failed = code.is_some_and(|c| c != 0) || self.last_error.is_some();
-                for item in self.items.iter_mut().rev().take(12) {
+                for item in self.items.iter_mut().rev() {
                     match item {
+                        ChatItem::User { .. } => break,
                         ChatItem::Assistant { done, .. } => *done = true,
                         ChatItem::Thinking { done, .. } => *done = true,
                         ChatItem::ToolCall { status, .. } if *status == ToolStatus::Running => {
@@ -2224,28 +2266,51 @@ impl App {
         self.send_chat_turn_now(pane_id, text.clone(), text);
     }
 
-    /// Dispatches a queued prompt without clearing whatever new draft text or attachments
-    /// the user has already started composing in the composer.
-    pub(crate) fn chat_send_queued_prompt(&mut self, pane_id: PaneId, qp: QueuedPrompt) {
-        let text = qp.text.trim().to_string();
-        if text.is_empty() && qp.attachments.is_empty() {
-            return;
+    /// Panel requests and paired devices own their own input. Never send the
+    /// desktop draft or its attachments, even when the request needs to wait.
+    pub(crate) fn submit_chat_context(&mut self, id: PaneId, text: &str) -> bool {
+        if text.trim().is_empty() || self.team.read_only(id) { return false; }
+        let Some(chat) = self.chats.get_mut(&id) else { return false };
+        if !tc_chat::supported(chat.agent) { return false; }
+        let prompt = QueuedPrompt { text: text.trim().into(), attachments: vec![] };
+        if chat.turn_state.is_busy() {
+            chat.queued_prompts.push_back(prompt);
+            return true;
         }
-        if !text.is_empty()
-            && let Some(chat) = self.chats.get_mut(&pane_id)
-            && chat.prompt_history.last().map(String::as_str) != Some(text.as_str())
-        {
-            chat.prompt_history.push(text.clone());
-            if chat.prompt_history.len() > 80 {
-                chat.prompt_history.remove(0);
-            }
-        }
-        self.send_chat_turn_with(pane_id, text.clone(), text, Some(qp.attachments), false);
+        self.dispatch_detached_prompt(id, prompt)
     }
 
-    pub(crate) fn send_background_chat_turn(&mut self, pane: PaneId, label: String, prompt: String) {
+    /// Keep a queued item available for editing/retry if dispatch fails.
+    pub(crate) fn send_queued_at(&mut self, id: PaneId, index: usize) {
+        let Some(chat) = self.chats.get(&id) else { return };
+        if chat.turn_state.is_busy() || self.team.read_only(id) { return; }
+        let Some(prompt) = chat.queued_prompts.get(index).cloned() else { return };
+        if self.dispatch_detached_prompt(id, prompt)
+            && let Some(chat) = self.chats.get_mut(&id)
+        {
+            chat.queued_prompts.remove(index);
+        }
+    }
+
+    fn dispatch_detached_prompt(&mut self, id: PaneId, prompt: QueuedPrompt) -> bool {
+        let text = prompt.text.trim().to_string();
+        if text.is_empty() && prompt.attachments.is_empty() { return false; }
+        if !self.send_chat_turn_with(id, text.clone(), text.clone(), Some(prompt.attachments), false) {
+            return false;
+        }
+        if !text.is_empty()
+            && let Some(chat) = self.chats.get_mut(&id)
+            && chat.prompt_history.last() != Some(&text)
+        {
+            chat.prompt_history.push(text);
+            if chat.prompt_history.len() > 80 { chat.prompt_history.remove(0); }
+        }
+        true
+    }
+
+    pub(crate) fn send_background_chat_turn(&mut self, pane: PaneId, label: String, prompt: String) -> bool {
         // A background continuation must never send or consume the user's draft or attachments.
-        self.send_chat_turn_with(pane, label, prompt, Some(Vec::new()), false);
+        self.send_chat_turn_with(pane, label, prompt, Some(Vec::new()), false)
     }
 
     pub(crate) fn send_chat_turn_now(&mut self, pane_id: PaneId, display_text: String, wire_text: String) {
@@ -2278,14 +2343,14 @@ impl App {
         mut wire_text: String,
         explicit_attachments: Option<Vec<ChatAttachment>>,
         clear_composer: bool,
-    ) {
+    ) -> bool {
         self.ensure_chat_driver(pane_id);
         let Some(chat) = self.chats.get_mut(&pane_id) else {
-            return;
+            return false;
         };
         if chat.driver.is_none() {
             self.toast_err(t("The agent is not connected. Try again after it connects.").into());
-            return;
+            return false;
         }
         if chat.driver_ready && chat.models.iter().any(|m| m.id != "default")
             && let Some(model) = chat.unlisted_codex_model()
@@ -2298,9 +2363,9 @@ impl App {
                 chat.model_filter.clear();
                 chat.active_popover = ChatPopover::AgentModel;
             }
-            return;
+            return false;
         }
-        if let Some(ho) = chat.pending_handoff.take() {
+        if let Some(ho) = &chat.pending_handoff {
             let mut wrapped = format!(
                 "<conversation_handoff from=\"{} ({})\"",
                 ho.from_agent.label(),
@@ -2323,17 +2388,29 @@ impl App {
             }
             wire_text = wrapped;
         }
-        let attachments = match explicit_attachments {
-            Some(atts) => atts,
-            None => std::mem::take(&mut chat.attachments),
+        let attachments = explicit_attachments.unwrap_or_else(|| chat.attachments.clone());
+        let cmd = ChatCommand::SendPrompt {
+            text: wire_text,
+            attachments: attachments.clone(),
+            model: chat.model.clone(),
+            effort: chat.effort.clone(),
+            mode: chat.mode.clone(),
         };
+        if !chat.driver.as_ref().is_some_and(|driver| driver.send(cmd)) {
+            chat.stop_driver();
+            chat.turn_state = TurnState::Idle;
+            chat.last_error = Some(t("The agent is not connected. Try again after it connects.").into());
+            return false;
+        }
+        chat.pending_handoff = None;
         if chat.turn_state == TurnState::Idle {
             chat.clear_plan();
         }
         let first_turn = !chat.has_turns;
-        chat.push_user_with_attachments(display_text.clone(), attachments.clone());
+        chat.push_user_with_attachments(display_text.clone(), attachments);
         if clear_composer {
             chat.composer_text.clear();
+            chat.attachments.clear();
         }
         if chat
             .pending_question
@@ -2346,16 +2423,6 @@ impl App {
         chat.turn_state = TurnState::Running;
         chat.turn_started_at = Some(Instant::now());
         chat.last_error = None;
-        let cmd = ChatCommand::SendPrompt {
-            text: wire_text,
-            attachments,
-            model: chat.model.clone(),
-            effort: chat.effort.clone(),
-            mode: chat.mode.clone(),
-        };
-        if let Some(driver) = &chat.driver {
-            driver.send(cmd);
-        }
         let agent = chat.agent;
         if first_turn {
             self.pin_chat_title(pane_id);
@@ -2382,6 +2449,7 @@ impl App {
         if let Some(proj_id) = want_turn_before {
             self.spawn_turn_before_snapshot(pane_id, proj_id);
         }
+        true
     }
 
     // An unrelated conversation reusing this pane must not inherit the old
@@ -3364,9 +3432,15 @@ impl App {
         {
             return;
         }
-        let Some(pending) = chat.pending_approval.take() else { return };
-        let raw_input: Value = pending.raw_input;
-        let detail = pending.detail;
+        let Some(pending) = &chat.pending_approval else { return };
+        if !chat.driver.as_ref().is_some_and(|driver| driver.send(ChatCommand::RespondApproval {
+            request_id, decision, option_id, raw_input: pending.raw_input.clone(),
+        })) {
+            self.toast_err(t("The agent is not connected. Try again after it connects.").into());
+            return;
+        }
+        let detail = pending.detail.clone();
+        chat.pending_approval = None;
         let label = match decision {
             ApprovalDecision::AllowOnce => "Allowed",
             ApprovalDecision::AllowSession => "Allowed for session",
@@ -3374,18 +3448,29 @@ impl App {
         };
         chat.push_trace(decision != ApprovalDecision::Deny, label.to_string(), detail);
         chat.turn_state = TurnState::Running;
-        if let Some(driver) = &chat.driver {
-            driver.send(ChatCommand::RespondApproval {
-                request_id,
-                decision,
-                option_id,
-                raw_input,
-            });
-        }
         if let Some(pane) = self.panes.get_mut(&pane_id) {
             pane.tracker.status = Status::Running;
             pane.tracker.message = None;
         }
+    }
+
+    /// Callers first verify control of the pane (paired device or direct parent).
+    pub(crate) fn answer_chat_step(&mut self, pane: PaneId, id: &str, option: Option<usize>,
+        text: Option<String>, checked: Option<Vec<usize>>) -> bool
+    {
+        let Some(c) = self.chats.get_mut(&pane) else { return false };
+        if !c.select_answer(id, option, text, checked) { return false; }
+        let Some(q) = &c.pending_question else { return false };
+        let draft = &mut c.question_draft;
+        if let Some(next) = (0..q.questions.len()).find(|i| draft.selections.get(i).is_none_or(Vec::is_empty)) {
+            draft.active_step = next;
+            draft.focused_opt = 0;
+            return true;
+        }
+        let answers = q.questions.iter().enumerate()
+            .map(|(i, item)| (item.id.clone(), draft.selections[&i].clone())).collect();
+        let request = q.request_id.clone();
+        self.chat_resolve_question(pane, request, answers)
     }
 
     pub(crate) fn chat_resolve_question(
@@ -3393,18 +3478,12 @@ impl App {
         pane_id: PaneId,
         request_id: String,
         answers: BTreeMap<String, Vec<String>>,
-    ) {
-        let Some(pending) = self
-            .chats
-            .get_mut(&pane_id)
-            .filter(|c| c.pending_question.as_ref().is_some_and(|q| q.request_id == request_id))
-            .and_then(|c| {
-                c.question_draft = QuestionDraft::default();
-                c.pending_question.take()
-            })
-        else {
-            return;
-        };
+    ) -> bool {
+        let Some(chat) = self.chats.get_mut(&pane_id) else { return false };
+        let Some(pending) = chat.pending_question.as_ref() else { return false };
+        if chat.turn_state != TurnState::WaitingQuestion || pending.request_id != request_id {
+            return false;
+        }
 
         match pending.submit_mode {
             QuestionSubmitMode::Rpc => {
@@ -3415,17 +3494,20 @@ impl App {
                     .collect::<Vec<_>>()
                     .join(" · ");
                 let prompt = pending.first_prompt().to_string();
-                if let Some(chat) = self.chats.get_mut(&pane_id) {
-                    chat.push_trace(
-                        true,
-                        if summary.is_empty() { "Answered".into() } else { format!("Answered: {summary}") },
-                        prompt,
-                    );
-                    chat.turn_state = TurnState::Running;
-                    if let Some(driver) = &chat.driver {
-                        driver.send(ChatCommand::RespondQuestion { request_id, answers });
-                    }
+                if !chat.driver.as_ref().is_some_and(|driver| {
+                    driver.send(ChatCommand::RespondQuestion { request_id, answers })
+                }) {
+                    self.toast_err(t("The agent is not connected. Try again after it connects.").into());
+                    return false;
                 }
+                chat.pending_question = None;
+                chat.question_draft = QuestionDraft::default();
+                chat.push_trace(
+                    true,
+                    if summary.is_empty() { "Answered".into() } else { format!("Answered: {summary}") },
+                    prompt,
+                );
+                chat.turn_state = TurnState::Running;
                 if let Some(pane) = self.panes.get_mut(&pane_id) {
                     pane.tracker.status = Status::Running;
                     pane.tracker.message = None;
@@ -3450,16 +3532,22 @@ impl App {
                         .collect::<Vec<_>>()
                         .join("\n")
                 };
-                if !formatted.trim().is_empty() {
-                    self.chat_send_prompt(pane_id, formatted);
-                } else if let Some(chat) = self.chats.get_mut(&pane_id) {
-                    chat.turn_state = TurnState::Idle;
-                }
+                // send_chat_turn_with clears the question only after accepting the reply.
+                return self.dispatch_detached_prompt(pane_id, QueuedPrompt { text: formatted, attachments: vec![] });
             }
         }
+        true
     }
 
     pub(crate) fn chat_dismiss_question(&mut self, pane_id: PaneId) {
+        // RPC questions block the provider. Clearing only the UI would leave
+        // the driver waiting forever. Wait for the interruption event instead.
+        if self.chats.get(&pane_id).and_then(|c| c.pending_question.as_ref())
+            .is_some_and(|q| q.submit_mode == QuestionSubmitMode::Rpc)
+        {
+            self.chat_stop(pane_id);
+            return;
+        }
         if let Some(chat) = self.chats.get_mut(&pane_id) {
             chat.pending_question = None;
             chat.question_draft = QuestionDraft::default();
@@ -3656,7 +3744,12 @@ impl App {
                 };
                 let agent = chat.agent;
 
+                let failed_launch = is_exited && !chat.driver_ready && chat.resume_source.is_some();
                 chat.apply_event(event);
+                if failed_launch && self.restore_failed_chat_resume(pane) {
+                    return;
+                }
+                let chat = self.chats.get_mut(&pane).unwrap();
 
                 let post_switch = if is_turn_done {
                     chat.handoff.on_turn_finished()
@@ -3853,13 +3946,7 @@ impl App {
                             .get(&pane)
                             .is_some_and(|c| c.last_error.is_none() && !c.queued_prompts.is_empty())
                     {
-                        let next = self
-                            .chats
-                            .get_mut(&pane)
-                            .and_then(|c| c.queued_prompts.pop_front());
-                        if let Some(qp) = next {
-                            self.chat_send_queued_prompt(pane, qp);
-                        }
+                        self.send_queued_at(pane, 0);
                     }
                 }
                 if is_ready || is_config_models {
@@ -3893,7 +3980,11 @@ impl App {
             }
         }
         for (id, prompt) in prepared {
-            self.send_background_chat_turn(id, prompt.clone(), prompt);
+            if !self.send_background_chat_turn(id, prompt.clone(), prompt.clone())
+                && let Some(chat) = self.chats.get_mut(&id)
+            {
+                chat.queued_prompts.push_front(QueuedPrompt { text: prompt, attachments: vec![] });
+            }
         }
         // 1. Check interrupt-and-switch safety deadlines for Chat -> Terminal.
         let timed_out: Vec<PaneId> = self
@@ -4404,6 +4495,32 @@ mod handoff_merge_tests {
     use super::*;
 
     #[test]
+    fn structured_answers_require_the_current_driver_step_and_question_state() {
+        let mut chat = ChatSession::new(AgentKind::Codex, None, None);
+        let cards = serde_json::json!([
+            {"id":"first","question":"Format?", "options":["JSON","TOML"]},
+            {"id":"second","question":"Targets?", "multiSelect":true, "options":["Mac","PC"]}
+        ]);
+        chat.pending_question = tc_chat::parse_questions_json("7", QuestionSubmitMode::Rpc, &cards);
+        chat.turn_state = TurnState::WaitingQuestion;
+        let first = chat.active_question_id().unwrap();
+        assert!(!chat.select_answer(&first, Some(3), None, None));
+        assert!(!chat.select_answer(&first, Some(1), Some("extra".into()), None));
+        assert!(chat.question_draft.selections.is_empty());
+        assert!(chat.select_answer(&first, Some(0), None, None));
+        chat.question_draft.active_step = 1;
+        assert!(!chat.select_answer(&first, Some(1), None, None));
+        let second = chat.active_question_id().unwrap();
+        assert!(chat.select_answer(&second, None, None, Some(vec![1, 0, 1])));
+        assert_eq!(chat.question_draft.selections[&1], ["Mac", "PC"]);
+        chat.driver_gen += 1;
+        assert!(!chat.select_answer(&second, Some(0), None, None));
+        let next = chat.active_question_id().unwrap();
+        chat.turn_state = TurnState::WaitingApproval;
+        assert!(!chat.select_answer(&next, Some(0), None, None));
+    }
+
+    #[test]
     fn agy_worker_matches_only_unambiguous_hydrogen_and_the_requested_effort() {
         let agy = AgentKind::Antigravity;
         let mut chat = ChatSession::new(agy, None, None);
@@ -4814,6 +4931,45 @@ mod handoff_merge_tests {
         chat.stop_driver();
         assert!(!chat.sdk_syncing);
         assert!(chat.driver_profile_id.is_none());
+    }
+
+    #[test]
+    fn global_search_matches_local_message_and_tool_ids_without_changing_the_open_query() {
+        let mut chat = ChatSession::new(AgentKind::Codex, None, None);
+        chat.push_user("Cari 🔎 Sidebar".into());
+        chat.apply_event(ChatEvent::ToolStarted {
+            call_id: "read-1".into(), kind: tc_chat::ToolKind::Read,
+            title: "Read".into(), target: "sidebar.rs".into(), input_preview: None, diff: None,
+        });
+        chat.search_query = "Cari".into();
+        let matches: Vec<_> = chat.matching_items(" SIDEBAR ").collect();
+        assert_eq!(matches.len(), 2);
+        for (_, text, at) in &matches {
+            assert!(text[*at..].to_ascii_lowercase().starts_with("sidebar"));
+        }
+        assert_eq!(chat.search_match_ids(), vec![matches[0].0]);
+        let ids: Vec<_> = matches.into_iter().map(|(id, _, _)| id).collect();
+        chat.search_query = "sidebar".into();
+        assert_eq!(chat.search_match_ids(), ids);
+        assert_eq!(chat.matching_items(" ").count(), 0);
+    }
+
+    #[test]
+    fn completion_closes_all_parallel_tools_in_the_current_turn() {
+        for error in [None, Some("disconnected".to_owned())] {
+            let mut chat = ChatSession::new(AgentKind::Codex, None, None);
+            chat.push_user("Read files".into());
+            for n in 0..12 {
+                chat.apply_event(ChatEvent::ToolStarted {
+                    call_id: format!("read-{n}"), kind: tc_chat::ToolKind::Read,
+                    title: "Read".into(), target: format!("file-{n}"), input_preview: None, diff: None,
+                });
+            }
+            let expected = if error.is_some() { ToolStatus::Error } else { ToolStatus::Done };
+            chat.apply_event(ChatEvent::TurnCompleted { error, usage: None });
+            assert_eq!(chat.items.iter().filter(|it| matches!(it,
+                ChatItem::ToolCall { status, .. } if *status == expected)).count(), 12);
+        }
     }
 
     #[test]

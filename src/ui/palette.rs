@@ -326,8 +326,11 @@ impl App {
                         let Some(x) = self.panes.get(pane) else { continue };
                         let project = self.project_label(x.project);
                         let n = counts.get(pane).copied().unwrap_or(0);
-                        let mut it = Item::new(Lead::Icon(icons::TERMINAL, None), text.trim_end(), Action::RevealMatch(*pane, m.clone()));
-                        it.mono = true;
+                        let chat = matches!(m, crate::actions::PaneMatch::Chat { .. });
+                        let lead = if chat { Lead::Agent(self.chats.get(pane).map(|c| c.agent)) }
+                            else { Lead::Icon(icons::TERMINAL, None) };
+                        let mut it = Item::new(lead, text.trim_end(), Action::RevealMatch(*pane, m.clone()));
+                        it.mono = !chat;
                         it.group = format!("{project} · {}  —  {}", x.label(), crate::i18n::count(n, t("1 match"), t("{} matches")));
                         it.preview = Preview::Pane(*pane);
                         items.push(it);
@@ -879,9 +882,22 @@ impl App {
                 let mut ids: Vec<_> = self.panes.keys().copied().collect();
                 ids.sort_unstable();
                 for id in ids {
-                    let shared = self.panes[&id].shared.clone();
-                    for (m, text) in tc_term::search::find_all(&shared, &pal.query, 5) {
-                        pal.results.push((id, m, text));
+                    use crate::actions::PaneMatch;
+                    let pane = &self.panes[&id];
+                    let limit = (60 - pal.results.len()).min(5);
+                    if pane.mode == tc_core::model::PaneMode::Chat {
+                        let Some(chat) = self.chats.get(&id) else { continue };
+                        for (item, text, at) in chat.matching_items(&pal.query).rev().take(limit) {
+                            let start = text[..at].char_indices().rev().nth(39).map_or(0, |(i, _)| i);
+                            let mut excerpt = String::new();
+                            if start > 0 { excerpt.push('…'); }
+                            excerpt.extend(text[start..].chars().take(180).map(|c| if c.is_control() { ' ' } else { c }));
+                            pal.results.push((id, PaneMatch::Chat { item, query: pal.query.clone() }, excerpt));
+                        }
+                    } else {
+                        for (m, text) in tc_term::search::find_all(&pane.shared, &pal.query, limit) {
+                            pal.results.push((id, PaneMatch::Terminal(m), text));
+                        }
                     }
                     if pal.results.len() >= 60 {
                         break;

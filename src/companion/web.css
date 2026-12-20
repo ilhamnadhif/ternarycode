@@ -136,7 +136,8 @@ main{min-width:0;min-height:0;display:flex;flex-direction:column;grid-area:1/2/-
 .message h3{margin:14px 0 6px;font-size:1.04em}
 .message ul{padding-left:22px;margin:6px 0}
 .message p+p{margin-top:9px}
-.message a{color:var(--blue)}
+.web-link{display:inline;padding:0;background:none;color:var(--blue);font:inherit;text-align:inherit;overflow-wrap:anywhere}
+.web-link:hover{text-decoration:underline}
 .message table{border-collapse:collapse;font-size:.93em;text-align:left}
 .message td,.message th{padding:6px 12px;border:1px solid var(--line)}
 .message th{background:var(--surface)}

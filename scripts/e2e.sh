@@ -64,14 +64,14 @@ printf '#!/bin/sh\nprintf "  Local:   http://localhost:%%s/\\n" "$1"\nexec nc -l
 printf 'png' > "$WORK/drop me.png"
 
 # Native panes use isolated JSON protocol processes and never invoke installed agents.
-if [ -z "$ONLY" ] || [[ "native-chat native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-limit native-chat-limit-missing native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close companion-web-chat grid-resume-2 grid-resume-3 quit-restore-2" == *"$ONLY"* ]]; then
+if [ -z "$ONLY" ] || [[ "native-chat native-chat-find native-chat-panels native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-limit native-chat-limit-late native-chat-limit-missing native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close companion-web-chat companion-web-links grid-resume-2 grid-resume-3 quit-restore-2" == *"$ONLY"* ]]; then
     export TERNARYCODE_DEV_CHAT_BIN="$WORK/native"
     mkdir -p "$WORK/native"
     for cli in codex claude agy; do
         cp scripts/e2e-native-chat.py "$WORK/native/$cli"
         chmod +x "$WORK/native/$cli"
     done
-    for scenario in native-chat native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close companion-web-chat grid-resume-2 grid-resume-3 quit-restore-2; do
+    for scenario in native-chat native-chat-find native-chat-panels native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close companion-web-chat companion-web-links grid-resume-2 grid-resume-3 quit-restore-2; do
         mkdir -p "$WORK/data-$scenario"
         cat > "$WORK/data-$scenario/settings.json" <<JSON
 {"presets":[
@@ -93,6 +93,28 @@ JSON
     # preview changes only chat text. Opening it must return to the same question.
     overview="$launch;; mark-pane;; chat-send inbox-question;; wait-chat-state question;; action add-project $P2;; sleep 1200;; keys echo OVERVIEW-SHELL\\r;; wait-screen OVERVIEW-SHELL;; action grid;; action grid-all;; wait-shown tile-message:3;; expect-shown tile-chat:3;; expect-shown tile-prompt:3;; wait-shown tile-pane:5;; expect-fill 5"
     run native-chat-overview 55 "$overview;; mouse move tile-chat:3;; sleep 250;; action font-bigger;; sleep 300;; click tile-chat:3;; wait-shown chat-question-card;; expect-focused-marked;; expect-chat-settings font=15 terminal-font=13;; quit"
+    if [ "$(uname)" = Darwin ] && { [ -z "$ONLY" ] || [[ "companion-web-links" == *"$ONLY"* ]]; }; then
+        # The same two links in the desktop reply and in the paired WebKit view.
+        # Use the local companion itself as the destination, with a different host.
+        webdata="$WORK/data-companion-web-links/settings.json"
+        port=$(python3 - "$webdata" <<'PYLINK'
+import json, socket, sys
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    data = json.load(open(sys.argv[1]))
+    data["browser_here"] = False
+    data["companion"] = dict(port=port, relay_enabled=False, enabled=False)
+    with open(sys.argv[1],"w") as f:
+        json.dump(data, f)
+    print(port)
+PYLINK
+)
+        reply="$launch;; action toggle-companion;; sleep 900;; chat-send link-case $port;; wait-chat-reply Word Online;; wait-shown chat-link-0"
+        links="click chat-link-0;; wait-panel shown;; wait-browser ?source=word&v=1#cite;; action show-browser;; wait-panel hidden;; click chat-link-1;; wait-browser ?source=mendeley;; wait-page-count 1"
+        remote="action open-companion-web;; wait-browser TernaryCode Companion;; wait-web document.querySelectorAll('.answer .web-link').length === 2 => true;; web-click document.querySelector('.answer .web-link');; wait-browser ?source=word&v=1#cite;; wait-page-count 2"
+        run companion-web-links 65 "$reply;; $links;; $remote;; action toggle-companion;; quit"
+    fi
     if [ "$(uname)" = Darwin ] && { [ -z "$ONLY" ] || [[ "companion-web-chat" == *"$ONLY"* ]]; }; then
         # The installed WebKit view connects to an isolated desktop, including
         # the real HTTP and SSE routes. Provider RPC uses the native test driver.
@@ -111,8 +133,17 @@ PYWEB
         remote="web-log (()=>{const e=document.querySelector('textarea'); e.value='inbox-allow'; e.dispatchEvent(new Event('input',{bubbles:true})); document.querySelector('[data-act=send-prompt]').click(); return true;})()"
         approval="wait-web !!document.querySelector('#question [data-act=answer]') => true;; web-click document.querySelector('[data-act=answer]');; wait-web document.getElementById('term-body').innerText.includes('Resolved 702') => true"
         retain="web-log (()=>{const e=document.querySelector('textarea'); e.value='unsent remote draft'; e.dispatchEvent(new Event('input',{bubbles:true})); return true;})();; web-click document.querySelector('[data-tab=overview]');; wait-web !!document.querySelector('.tile .user') => true;; web-click document.querySelector('.tile button');; wait-web document.querySelector('textarea')?.value === 'unsent remote draft' => true"
-        run companion-web-chat 85 "$connect;; $answer;; $remote;; $approval;; $retain;; web-click document.querySelector('[data-act=open-spawn]');; wait-web document.querySelectorAll('.sheet [data-act=choose]').length === 4 => true;; web-shot web-spawn;; action toggle-companion;; quit"
+        cancel="chat-send inbox-question;; wait-web !!document.querySelector('[data-act=cancel-answer]') => true;; web-click document.querySelector('[data-act=cancel-answer]');; wait-chat-state idle;; wait-web !!document.querySelector('#prompt-input') => true"
+        run companion-web-chat 85 "$connect;; $answer;; $remote;; $approval;; $retain;; $cancel;; web-click document.querySelector('[data-act=open-spawn]');; wait-web document.querySelectorAll('.sheet [data-act=choose]').length === 4 => true;; web-shot web-spawn;; action toggle-companion;; quit"
     fi
+    # A plain shell must never execute generated agent instructions. In a chat,
+    # context from other panels must not consume the draft or leak attachments.
+    panel_draft="$draft;; chat-attach $WORK/drop me.png;; expect-chat-attachments 1"
+    keep_draft="expect-chat-composer unsent draft;; expect-chat-attachments 1"
+    editor_ask="open-file $P1/notes.txt;; sleep 700;; action ask-selection;; wait-shown editor-ask-input;; click editor-ask-input;; keys panel-audit-editor;; click editor-ask-send;; wait-chat-reply Received editor selection;; $keep_draft"
+    queued_fix="ship-ask-fix panel-audit-commit;; expect-chat-queued 1;; $keep_draft;; click chat-btn-deny;; wait-chat-reply Received commit failure;; expect-chat-queued 0;; $keep_draft"
+    run native-chat-find 45 "$turn;; action new-tab;; wait-tabs 0:2 1:3 2:4;; sleep 500;; action find-all;; wait-shown palette;; keys Native chat reply;; wait-shown palette-row:0;; key enter;; wait-shown chat-search-bar;; wait-shown chat-find:0:1;; expect-native-chat codex;; key esc;; wait-hidden chat-search-bar;; quit"
+    run native-chat-panels 65 "$start;; expect-shell-reject-prompt;; action new-chat;; wait-chat-ready;; wait-shown chat-composer;; $panel_draft;; $editor_ask;; chat-send inbox-deny;; wait-chat-state approval;; wait-shown chat-btn-deny;; $panel_draft;; $queued_fix;; quit"
     run native-chat-inbox 70 "$question;; $allow;; $deny;; $failure;; quit"
     auto="$WORK/native-accounts"
     mkdir -p "$auto/one" "$auto/two" "$WORK/data-native-chat-limit"
@@ -130,6 +161,10 @@ JSON
 {"codex:two":{"default_model":"gpt-6-luna","models":[{"id":"gpt-6-luna","label":"Luna","tag":null,"efforts":["low"]}],"efforts":["low"]}}
 JSON
     TERNARYCODE_AGENT_HOME="$auto" run native-chat-limit 50 "$limit_turn;; expect-native-chat codex 11111111-2222-3333-4444-555555555555;; expect-chat-contains Resumed on two;; expect-chat-settings model=gpt-6.3-astra effort=high;; expect-chat-composer unsent draft;; quit"
+    mkdir -p "$WORK/data-native-chat-limit-late"
+    cp "$WORK/data-native-chat-limit/settings.json" "$WORK/data-native-chat-limit-late/"
+    late="$launch;; set-failover manual;; sleep 1400;; chat-send continue work;; wait-chat-state running;; $draft;; wait-chat-state idle;; expect-chat-profile one;; expect-chat-contains out of credits"
+    TERNARYCODE_AGENT_HOME="$auto" run native-chat-limit-late 55 "$late;; set-failover auto;; wait-chat-failover one two;; wait-chat-ready;; wait-chat-reply Resumed on two;; expect-chat-settings model=gpt-6.3-astra effort=high;; expect-chat-composer unsent draft;; quit"
     touch "$auto/two/luna-only"
     TERNARYCODE_AGENT_HOME="$auto" run native-chat-limit-missing 50 "$limit_turn;; expect-chat-contains does not list gpt-6.3-astra;; expect-chat-settings model=gpt-6.3-astra;; wait-shown toast:0;; click chat-send;; wait-shown chat-model:gpt-6-luna;; shot missing-selection;; expect-chat-composer unsent draft;; click chat-model:gpt-6-luna;; sleep 350;; click chat-send;; wait-chat-reply Resumed on two;; expect-native-chat codex 11111111-2222-3333-4444-555555555555;; quit"
     rich="chat-demo rich;; sleep 500;; shot native-rich;; expect-shown chat-code-copy;; expect-shown chat-table-copy;; expect-chat-settings font=14 terminal-font=13"
@@ -170,19 +205,20 @@ if [ -z "$ONLY" ] || [[ "team team-restart team-manual team-devin team-manage te
     TEAM="$WORK/team"
     mkdir -p "$TEAM/bin" "$WORK/data-team" "$WORK/data-team-restart"
     cp "$ROOT/scripts/e2e-team.py" "$TEAM/bin/claude"
+    cp "$ROOT/scripts/e2e-native-chat.py" "$TEAM/bin/native.py"
     chmod +x "$TEAM/bin/claude"
     for cli in codex devin grok agy gemini opencode; do ln -s claude "$TEAM/bin/$cli"; done
     printf '{"presets":[{"id":"claude","name":"Claude","agent":"claude","command":"%s/bin/claude"}],"failover":{"mode":"manual"}}\n' "$TEAM" > "$WORK/data-team/settings.json"
-    TERNARYCODE_AGENT_HOME="$TEAM" run team 70 "sleep 1000;; action add-project $P1;; sleep 1500;; keys python3 $ROOT/scripts/e2e-team.py parent\\r;; wait-tabs 0:2 1:3 2:4 3:5;; wait-screen TEAM-OK;; expect-shown session-pane:3;; expect-shown session-pane:4;; expect-shown session-pane:5;; shot e2e-team;; click session-pane:4;; wait-screen Limit-worker;; wait-shown rate-limit-banner:4;; click session-pane:2;; wait-screen TEAM-OK;; keys python3 $ROOT/scripts/e2e-team.py close\\r;; wait-screen CLOSE-OK;; wait-tabs 0:2 1:3 2:5;; expect-hidden session-pane:4;; quit"
+    TERNARYCODE_AGENT_HOME="$TEAM" run team 70 "sleep 1000;; action add-project $P1;; sleep 1500;; keys python3 $ROOT/scripts/e2e-team.py parent\\r;; wait-tabs 0:2 1:3 2:4 3:5;; wait-screen TEAM-OK;; expect-shown session-pane:3;; expect-shown session-pane:4;; expect-shown session-pane:5;; shot e2e-team;; click session-pane:4;; wait-pane-mode chat;; expect-chat-contains Usage limit reached;; click session-pane:2;; wait-screen TEAM-OK;; keys python3 $ROOT/scripts/e2e-team.py close\\r;; wait-screen CLOSE-OK;; wait-tabs 0:2 1:3 2:5;; expect-hidden session-pane:4;; quit"
     if [ -f "$WORK/data-team/workspace.json" ]; then
         cp "$WORK/data-team/"{settings,workspace}.json "$WORK/data-team-restart/"
-        run team-restart 40 "sleep 1800;; wait-tabs 0:2 1:3 2:5;; keys python3 $ROOT/scripts/e2e-team.py restored\\r;; wait-screen RESTORE-OK;; click session-pane:3;; wait-shown resume:3;; click resume:3;; wait-screen RESUMED-EXACT;; expect-shown session-pane:5;; click session-pane:5;; sleep 400;; expect-hidden resume:5;; quit"
+        run team-restart 40 "sleep 1800;; wait-tabs 0:2 1:3 2:5;; keys python3 $ROOT/scripts/e2e-team.py restored\\r;; wait-screen RESTORE-OK;; click session-pane:3;; wait-chat-ready;; expect-native-chat claude video-3;; expect-chat-settings model=sonnet effort=high;; expect-hidden chat-composer;; expect-shown session-pane:5;; click session-pane:5;; sleep 400;; expect-hidden resume:5;; quit"
     fi
     printf 'export PATH="%s/bin:$PATH"\n' "$TEAM" > "$TEAM/.zshrc"
     ZDOTDIR="$TEAM" run team-manual 45 "sleep 1000;; action add-project $P1;; sleep 1500;; keys export PATH=$TEAM/bin:/usr/bin:/bin; claude --version-check-test; codex --version-check-test; devin --version-check-test; grok --version-check-test\\r;; wait-screen MANUAL-claude;; wait-screen MANUAL-codex;; wait-screen MANUAL-devin;; wait-screen MANUAL-grok;; quit"
     mkdir -p "$WORK/data-team-devin"
     printf '{"presets":[{"id":"devin","name":"Devin","agent":"devin","command":"%s/bin/devin"}],"failover":{"mode":"manual"}}\n' "$TEAM" > "$WORK/data-team-devin/settings.json"
-    TERNARYCODE_AGENT_HOME="$TEAM" run team-devin 40 "sleep 1000;; action add-project $P1;; sleep 1500;; keys python3 $ROOT/scripts/e2e-team.py devin-parent\\r;; wait-screen DEVIN-OK;; wait-tabs 0:2 1:3;; click session-pane:3;; wait-screen Devin-worker;; wait-status needs-input;; expect-shown usage-meter;; shot e2e-team-devin;; click usage-meter;; wait-shown usage-manage;; click usage-manage;; wait-shown settings-body;; quit"
+    TERNARYCODE_AGENT_HOME="$TEAM" run team-devin 40 "sleep 1000;; action add-project $P1;; sleep 1500;; keys python3 $ROOT/scripts/e2e-team.py devin-parent\\r;; wait-screen DEVIN-OK;; wait-tabs 0:2;; expect-hidden session-pane:3;; quit"
     mkdir -p "$WORK/data-team-manage" "$WORK/data-team-picker"
     cat > "$WORK/data-team-manage/settings.json" <<JSON
 {"worker_full_access":false,"presets":[
@@ -200,37 +236,20 @@ JSON
     cp "$TEAM/bin/claude" "$TEAM/lib/node_modules/demo-agent/demo-agent"
     ln -s ../lib/node_modules/demo-agent/demo-agent "$TEAM/bin/demo-agent"
     printf '{"description":"Example coding agent","bin":{"demo-agent":"demo-agent"}}\n' > "$TEAM/lib/node_modules/demo-agent/package.json"
-    TC_TEST_PROVIDERS=1 TERNARYCODE_AGENT_HOME="$TEAM" TERNARYCODE_DEV_WAIT=25 run team-providers 65 "sleep 1000;; action add-project $P1;; sleep 1400;; keys python3 $ROOT/scripts/e2e-team.py providers $TEAM/bin\\r;; wait-screen MISSING-OK;; wait-screen CATALOG-OK;; wait-screen DYNAMIC-OK;; wait-tabs 0:2 1:3 2:4 3:5;; expect-shown session-pane:5;; quit"
+    TC_TEST_PROVIDERS=1 TERNARYCODE_AGENT_HOME="$TEAM" TERNARYCODE_DEV_WAIT=25 run team-providers 65 "sleep 1000;; action add-project $P1;; sleep 1400;; keys python3 $ROOT/scripts/e2e-team.py providers $TEAM/bin\\r;; wait-screen MISSING-OK;; wait-screen CATALOG-OK;; wait-screen DYNAMIC-OK;; wait-tabs 0:2;; expect-hidden session-pane:3;; quit"
     mkdir -p "$WORK/data-team-questions"
     cp "$WORK/data-team-manage/settings.json" "$WORK/data-team-questions/settings.json"
     TC_TEST_QUESTIONS=1 TERNARYCODE_AGENT_HOME="$TEAM" TERNARYCODE_DEV_WAIT=20 run team-questions 65 "sleep 1000;; action add-project $P1;; sleep 1300;; keys python3 $ROOT/scripts/e2e-team.py questions\\r;; wait-tabs 0:2 1:3 2:4;; wait-screen MESSAGES-OK;; wait-screen NATIVE-OK;; dump-pane 2;; wait-screen QUESTIONS-OK;; quit"
-    TC_TEST_MANAGE=1 TERNARYCODE_AGENT_HOME="$TEAM" TERNARYCODE_DEV_WAIT=20 run team-manage 75 "sleep 1000;; action add-project $P1;; sleep 1500;; keys python3 $ROOT/scripts/e2e-team.py manage\\r;; wait-screen READY-devin;; dump-pane 2;; wait-tabs 0:2 1:3 2:4;; click session-pane:2;; wait-screen MANAGE-OK;; expect-shown session-pane:3;; expect-hidden session-pane:9;; quit"
-    TC_TEST_MANAGE=1 TERNARYCODE_AGENT_HOME="$TEAM" run team-picker 50 "sleep 1000;; action add-project $P1;; sleep 1400;; action pick;; wait-shown agent:claude;; expect-shown agent:antigravity;; expect-hidden agent:opencode;; expect-hidden agent:devin;; expect-hidden agent:gemini;; click agent:codex;; sleep 300;; click run-model;; wait-shown run-model:gpt-luna;; expect-hidden run-model:hidden;; click run-model:gpt-luna;; wait-shown select:run-effort;; click agent:antigravity;; wait-hidden select:run-effort;; sleep 300;; click run-model;; wait-shown run-model:gemini-4-hydrogen-high;; click run-model-filter;; keys hydrogen high;; sleep 400;; expect-hidden run-model:gemini-4-hydrogen-xhigh;; shot e2e-model-picker;; click run-model:gemini-4-hydrogen-high;; sleep 300;; click dialog-ok;; wait-screen READY-agy;; quit"
+    TC_TEST_MANAGE=1 TERNARYCODE_AGENT_HOME="$TEAM" TERNARYCODE_DEV_WAIT=20 run team-manage 75 "sleep 1000;; action add-project $P1;; sleep 1500;; keys python3 $ROOT/scripts/e2e-team.py manage\\r;; wait-pane-mode chat;; dump-pane 2;; wait-chat-state question;; click session-pane:2;; wait-screen MANAGE-OK;; wait-tabs 0:2 1:3 2:4;; expect-shown session-pane:3;; expect-hidden session-pane:6;; quit"
+    TC_TEST_PICKER=1 TC_TEST_MANAGE=1 TERNARYCODE_AGENT_HOME="$TEAM" run team-picker 50 "sleep 1000;; action add-project $P1;; sleep 1400;; action pick;; wait-shown agent:claude;; expect-shown agent:antigravity;; expect-hidden agent:opencode;; expect-hidden agent:devin;; expect-hidden agent:gemini;; click agent:codex;; sleep 300;; click run-model;; wait-shown run-model:gpt-luna;; expect-hidden run-model:hidden;; click run-model:gpt-luna;; wait-shown select:run-effort;; click agent:antigravity;; wait-hidden select:run-effort;; sleep 300;; click run-model;; wait-shown run-model:gemini-4-hydrogen-high;; click run-model-filter;; keys hydrogen high;; sleep 400;; expect-hidden run-model:gemini-4-hydrogen-xhigh;; shot e2e-model-picker;; click run-model:gemini-4-hydrogen-high;; sleep 300;; click dialog-ok;; wait-chat-ready;; expect-native-chat antigravity;; chat-send confirm selection;; wait-chat-reply AGY-FIRST;; quit"
     mkdir -p "$WORK/data-team-delegate"
     cp "$WORK/data-team-manage/settings.json" "$WORK/data-team-delegate/settings.json"
-    TC_TEST_DELEGATE=1 TC_TEST_MANAGE=1 TERNARYCODE_AGENT_HOME="$TEAM" run team-delegate 55 "sleep 1000;; action add-project $P1;; sleep 1300;; goto $P1/src/main.rs 0 4;; wait-active main.rs;; action ide impact;; wait-shown select:delegate-agent;; sleep 300;; click select:delegate-agent;; wait-shown select-opt:delegate-agent:1;; click select-opt:delegate-agent:1;; sleep 300;; click run-model;; wait-shown run-model:gpt-luna;; click run-model:gpt-luna;; wait-shown select:run-effort;; click select:run-effort;; wait-shown select-opt:run-effort:1;; click select-opt:run-effort:1;; sleep 250;; shot e2e-delegate;; click dialog-ok;; wait-tabs 0:2 1:3;; wait-shown session-pane:3;; sleep 700;; click session-pane:3;; wait-screen IMPACT-OK;; quit"
+    TC_TEST_DELEGATE=1 TC_TEST_MANAGE=1 TERNARYCODE_AGENT_HOME="$TEAM" run team-delegate 55 "sleep 1000;; action add-project $P1;; sleep 1300;; goto $P1/src/main.rs 0 4;; wait-active main.rs;; action ide impact;; wait-shown select:delegate-agent;; sleep 300;; click select:delegate-agent;; wait-shown select-opt:delegate-agent:1;; click select-opt:delegate-agent:1;; sleep 300;; click run-model;; wait-shown run-model:gpt-luna;; click run-model:gpt-luna;; wait-shown select:run-effort;; click select:run-effort;; wait-shown select-opt:run-effort:1;; click select-opt:run-effort:1;; sleep 250;; shot e2e-delegate;; click dialog-ok;; wait-tabs 0:2 1:3;; wait-shown session-pane:3;; sleep 700;; click session-pane:3;; wait-chat-ready;; expect-native-chat codex;; wait-chat-reply IMPACT-OK;; expect-chat-settings model=gpt-luna effort=max;; quit"
     mkdir -p "$WORK/data-team-discovery" "$WORK/data-team-hookless" "$TEAM/no-hooks"
     sed 's|/bin/gemini|/absent/gemini|' "$WORK/data-team-manage/settings.json" > "$WORK/data-team-discovery/settings.json"
     TERNARYCODE_AGENT_HOME="$TEAM" TERNARYCODE_DEV_WAIT=26 run team-discovery 50 "sleep 1000;; action add-project $P1;; sleep 1300;; keys python3 $ROOT/scripts/e2e-team.py discovery $TEAM/bin\\r;; wait-screen DISCOVERY-OK;; dump-pane 2;; wait-tabs 0:2;; quit"
-    cat > "$TEAM/no-hooks/devin" <<'SH'
-#!/bin/bash
-if [[ $1 == models ]]; then echo '{"families":[{"variants":[{"model_uid":"swe-2-1-high"}]}]}'; exit; fi
-if [[ $1 == --help ]]; then echo '--model <name>'; exit; fi
-python3 -c '
-import os, tty
-tty.setraw(0)
-print("\x1b[?2004h", end="", flush=True)
-data = b""
-while not data.endswith(b"\x1b[201~\r"):
-    data += os.read(0, 4096)
-assert b"follow up" in data
-' || exit 2
-"$TERNARYCODE_HOOK" call agent_report '{"state":"done","message":"received"}'
-sleep 45
-SH
-    chmod +x "$TEAM/no-hooks/devin"
-    printf '{"presets":[{"id":"devin","name":"Devin","agent":"devin","command":"%s/no-hooks/devin"}]}\n' "$TEAM" > "$WORK/data-team-hookless/settings.json"
-    TERNARYCODE_AGENT_HOME="$TEAM" run team-hookless 40 "sleep 1000;; action add-project $P1;; sleep 1300;; keys python3 $ROOT/scripts/e2e-team.py hookless\\r;; wait-screen HOOKLESS-OK;; dump-pane 2;; dump-pane 3;; wait-tabs 0:2 1:3;; quit"
+    cp "$WORK/data-team-manage/settings.json" "$WORK/data-team-hookless/settings.json"
+    TC_TEST_MANAGE=1 TERNARYCODE_AGENT_HOME="$TEAM" run team-hookless 40 "sleep 1000;; action add-project $P1;; sleep 1300;; keys python3 $ROOT/scripts/e2e-team.py hookless\\r;; wait-screen HOOKLESS-OK;; wait-tabs 0:2 1:3;; quit"
 fi
 
 # ⌘J jumps to the waiting agent and back; ⌘1 is beta, listed first while it is under Active.
@@ -263,7 +282,7 @@ unset ZDOTDIR
 # Run Agent when the agent's program is not on the PATH: a dialog says how to install it and
 # nothing is typed; Run Anyway types the command all the same (an alias the check can't see).
 mkdir -p "$WORK/data-agent-missing"; printf '{"presets":[{"id":"codex","name":"Codex","agent":"codex","command":"tc-no-such-agent"}]}\n' > "$WORK/data-agent-missing/settings.json"
-run agent-missing 40 "sleep 1000;; action add-project $P1;; sleep 3000;; action run-agent codex;; sleep 600;; expect-dialog open;; expect-shown dialog-anyway;; expect-screen-count tc-no-such-agent 0;; click dialog-anyway;; sleep 500;; expect-dialog closed;; wait-screen tc-no-such-agent;; quit"
+run agent-missing 40 "sleep 1000;; action add-project $P1;; sleep 3000;; action run-agent codex;; sleep 600;; expect-dialog open;; expect-shown dialog-anyway;; expect-screen-count tc-no-such-agent 0;; click dialog-anyway;; sleep 500;; expect-dialog closed;; wait-pane-mode chat;; wait-status failed;; expect-chat-contains tc-no-such-agent;; quit"
 # Run Agent's first choice in a shell used before: at its prompt with nothing typed, the agent
 # starts in it ("This Tab"); with something typed on its command line, in a new tab.
 mkdir -p "$WORK/data-run-here-idle"; cp "$WORK/data-run-here/settings.json" "$WORK/data-run-here-idle/settings.json"
@@ -275,7 +294,7 @@ run run-here-adopted 50 "sleep 1000;; action add-project $P1;; sleep 1500;; keys
 # An update restarts the app in place: the panes' programs keep running in the same shell. The
 # status and an agent's hook token carry over; a program reading its input (cat) still gets the
 # keys; the screen is as it was. Twice, so a run taken over can hand over again.
-run restart-in-place 60 "sleep 1000;; action add-project $P1;; sleep 1500;; keys echo marker-one\\r;; wait-screen marker-one;; hook 2 claude PermissionRequest;; wait-status needs-input;; restart-in-place;; sleep 2500;; wait-screen marker-one;; wait-status needs-input;; hook 2 claude Stop;; wait-status idle|done;; keys echo \$\$ > $WORK/pid-before; cat\\r;; sleep 500;; keys typed-before\\r;; wait-screen typed-before;; restart-in-place;; sleep 2500;; wait-screen typed-before;; keys typed-after\\r;; sleep 400;; key ctrl+d;; sleep 400;; keys [ \"\$(cat $WORK/pid-before)\" = \"\$\$\" ] && echo same-shell-\$((40+2))\\r;; wait-screen same-shell-42;; quit"
+run restart-in-place 60 "sleep 1000;; action add-project $P1;; sleep 1500;; keys echo marker-one\\r;; wait-screen marker-one;; hook 2 claude PermissionRequest;; wait-status needs-input;; restart-in-place;; sleep 2500;; wait-pane-mode terminal;; wait-screen marker-one;; wait-status needs-input;; hook 2 claude Stop;; wait-status idle|done;; keys echo \$\$ > $WORK/pid-before; cat\\r;; sleep 500;; keys typed-before\\r;; wait-screen typed-before;; restart-in-place;; sleep 2500;; wait-screen typed-before;; keys typed-after\\r;; sleep 400;; key ctrl+d;; sleep 400;; keys [ \"\$(cat $WORK/pid-before)\" = \"\$\$\" ] && echo same-shell-\$((40+2))\\r;; wait-screen same-shell-42;; quit"
 run run-agent-sessions 40 "sleep 1000;; action add-project $P1;; sleep 1200;; action pick;; sleep 1000;; expect-dialog open;; expect-hidden session:0;; key down;; sleep 300;; click run-session;; wait-shown session:1;; expect-shown session:0;; expect-hidden session:2;; sleep 300;; shot e2e-run-agent-sessions;; click session:0;; wait-hidden session:0;; expect-dialog open;; key esc;; sleep 300;; expect-dialog closed;; quit"
 
 # A single Claude login, two Codex logins and providers without profiles must
@@ -294,9 +313,7 @@ JSON
         steps="$steps;; click agent:codex;; wait-shown select:run-account;; sleep 300;; expect-same-rects $rows;; shot e2e-$scenario-codex"
         if [ "$scenario" = run-agent-layout ]; then
             steps="$steps;; click skip-permissions;; sleep 300;; expect-same-rects $rows;; click skip-permissions"
-            for provider in opencode antigravity devin; do
-                steps="$steps;; click agent:$provider;; sleep 350;; expect-same-rects $rows"
-            done
+            steps="$steps;; expect-hidden agent:opencode;; expect-hidden agent:devin;; click agent:antigravity;; sleep 350;; expect-same-rects $rows"
         else
             steps="$steps;; expect-hidden skip-permissions;; scroll run-options -600;; wait-shown skip-permissions;; sleep 350;; expect-same-rects $fixed"
         fi
@@ -311,16 +328,7 @@ fi
 if [ -z "$ONLY" ] || [[ run-agent-codex == *"$ONLY"* ]]; then
     ACC="$WORK/Agent Homes"
     mkdir -p "$WORK/data-run-agent-codex" "$ACC/first" "$ACC/second/sessions/2026/12/01"
-    cat > "$WORK/bin/codex" <<'SH'
-#!/bin/sh
-echo "ROOT=${CODEX_HOME##*/}"
-case "$*" in
-    *"handoff context"*) echo WRONG-HANDOFF ;;
-    *"resume abc123"*) echo "FOUND-SESSION-${CODEX_HOME##*/}" ;;
-    *"resume abc124"*) test -f "$CODEX_HOME/sessions/2026/12/01/rollout-124.jsonl" && echo "IMPORTED-${CODEX_HOME##*/}" ;;
-esac
-sleep 120
-SH
+    cp "$ROOT/scripts/e2e-native-chat.py" "$WORK/bin/codex"
     chmod +x "$WORK/bin/codex"
     printf '{"access_token":"fixture"}\n' > "$ACC/first/auth.json"
     echo 'cli_auth_credentials_store = "keyring"' > "$ACC/second/config.toml"
@@ -334,7 +342,13 @@ JSON
 {"profiles":[{"id":"first","agent":"codex","config_dir":"$ACC/first"},{"id":"second","agent":"codex","config_dir":"$ACC/second"}],
  "presets":[{"id":"codex","name":"Codex","agent":"codex","command":"$WORK/bin/codex"}],"browser_agents":false}
 JSON
-    run run-agent-codex 80 "sleep 1000;; action add-project $P1;; sleep 1200;; goto $P1/src/main.rs 0 3;; wait-active main.rs;; action pick;; wait-shown agent:codex;; click agent:codex;; sleep 350;; click dialog-ok;; wait-agent codex;; wait-screen ROOT=first;; wait-shown usage-focus:first;; hook-session codex missing-session;; sleep 350;; click usage-meter;; wait-shown usage-profile:second;; expect-hidden usage-action:second;; key esc;; action resume-with-profile second;; wait-toast Switch paused;; wait-shown usage-focus:first;; expect-no-line WRONG-HANDOFF;; sleep 350;; action pick;; wait-shown select:run-account;; click run-session;; sleep 400;; wait-shown session:1;; click session:0;; sleep 300;; click select:run-account;; wait-shown select-opt:run-account:1;; click select-opt:run-account:1;; sleep 500;; click run-session;; wait-shown session:1;; sleep 300;; click run-session-filter;; keys abc123;; wait-shown session-id:abc123;; sleep 300;; shot e2e-run-many;; click session-id:abc123;; wait-hidden session:0;; sleep 400;; click dialog-ok;; wait-tabs 0:2 1:3;; expect-tab 1;; wait-screen ROOT=second;; wait-screen FOUND-SESSION;; wait-agent codex;; wait-shown usage-focus:second;; sleep 350;; click usage-meter;; wait-shown usage-manage;; click usage-manage;; wait-shown profile-switch:first;; sleep 300;; click profile-switch:first;; wait-shown usage-confirm;; sleep 300;; click usage-confirm;; wait-screen ROOT=first;; wait-screen FOUND-SESSION-first;; expect-no-line WRONG-HANDOFF;; wait-shown usage-focus:first;; expect-dialog closed;; action pick;; wait-shown select:run-account;; sleep 500;; click run-session;; wait-shown session:1;; click run-session-filter;; keys abc124;; wait-shown session-id:abc124;; sleep 300;; click session-id:abc124;; wait-hidden session:0;; sleep 400;; click dialog-ok;; wait-screen IMPORTED-first;; wait-shown usage-focus:first;; expect-no-line WRONG-HANDOFF;; action pick;; wait-shown select:run-account;; click select:run-account;; wait-shown select-opt:run-account:1;; click select-opt:run-account:1;; sleep 500;; click run-session;; wait-shown session:1;; click run-session-filter;; keys abc124;; wait-shown session-id:abc124;; sleep 300;; click session-id:abc124;; wait-hidden session:0;; sleep 400;; click dialog-ok;; wait-screen IMPORTED-second;; wait-shown usage-focus:second;; expect-no-line WRONG-HANDOFF;; quit"
+    start_codex="sleep 1000;; action add-project $P1;; sleep 1200;; goto $P1/src/main.rs 0 3;; wait-active main.rs;; action pick;; wait-shown agent:codex;; click agent:codex;; sleep 350;; click dialog-ok;; wait-chat-ready;; expect-native-chat codex;; expect-chat-profile first"
+    missing_history="chat-send verify account;; wait-chat-reply first new;; click usage-meter;; wait-shown usage-profile:second;; key esc;; action resume-with-profile second;; wait-toast Switch paused;; expect-chat-profile first"
+    pick_history="action pick;; wait-shown select:run-account;; click run-session;; sleep 400;; wait-shown session:1;; click session:0;; sleep 300;; click select:run-account;; wait-shown select-opt:run-account:1;; click select-opt:run-account:1;; sleep 500;; click run-session;; wait-shown session:1;; sleep 300;; click run-session-filter;; keys abc123;; wait-shown session-id:abc123;; sleep 300;; shot e2e-run-many;; click session-id:abc123;; wait-hidden session:0;; sleep 400;; click dialog-ok;; wait-tabs 0:2 1:3 2:4;; expect-tab 2;; wait-chat-ready;; expect-native-chat codex abc123;; chat-send verify account;; wait-chat-reply second abc123"
+    switch_history="click usage-meter;; wait-shown usage-manage;; click usage-manage;; wait-shown profile-switch:first;; sleep 300;; click profile-switch:first;; wait-shown usage-confirm;; sleep 300;; click usage-confirm;; wait-shown usage-focus:first;; expect-dialog closed;; wait-chat-ready;; expect-native-chat codex abc123;; chat-send verify account;; wait-chat-reply first abc123"
+    copy_history="action pick;; wait-shown select:run-account;; sleep 500;; click run-session;; wait-shown session:1;; click run-session-filter;; keys abc124;; wait-shown session-id:abc124;; sleep 300;; click session-id:abc124;; wait-hidden session:0;; sleep 400;; click dialog-ok;; wait-chat-ready;; expect-native-chat codex abc124;; chat-send verify account;; wait-chat-reply first abc124"
+    reuse_history="action select-tab 0;; wait-pane-mode terminal;; action pick;; wait-shown select:run-account;; click select:run-account;; wait-shown select-opt:run-account:1;; click select-opt:run-account:1;; sleep 500;; click run-session;; wait-shown session:1;; click run-session-filter;; keys abc124;; wait-shown session-id:abc124;; sleep 300;; click session-id:abc124;; wait-hidden session:0;; sleep 400;; click dialog-ok;; wait-shown usage-focus:second;; wait-chat-ready;; expect-native-chat codex abc124;; chat-send verify account;; wait-chat-reply second abc124;; wait-tabs 0:2 1:3 2:4 3:5"
+    TERNARYCODE_DEV_CHAT_BIN="$WORK/bin" run run-agent-codex 80 "$start_codex;; $missing_history;; $pick_history;; $switch_history;; $copy_history;; $reuse_history;; quit"
     if [ -f "$ACC/first/sessions/2026/12/01/rollout-125.jsonl" ]; then
         echo "FAIL  unselected Codex history copied"
         FAIL=$((FAIL + 1))
@@ -350,13 +364,12 @@ fi
 run project-search 40 "sleep 1000;; action add-project $P1;; sleep 1000;; action add-project $P2;; sleep 1200;; expect-project beta;; click project-filter;; sleep 300;; keys alp;; sleep 400;; expect-shown project:alpha;; expect-hidden project:beta;; shot e2e-project-search;; key enter;; sleep 400;; expect-project alpha;; expect-shown project:beta;; click project-filter;; sleep 300;; key down;; key enter;; sleep 400;; expect-project beta;; click project-filter;; sleep 300;; keys zzz;; sleep 400;; expect-hidden project:alpha;; expect-hidden project:beta;; key esc;; sleep 400;; expect-shown project:alpha;; expect-shown project:beta;; quit"
 
 # ⌘-click on a web address opens it, without the brackets and the full stop around it, also in
-# a program that takes the mouse (mouse reporting on): the click is not reported to it. (Web
-# pages open in the default browser here: Settings → Browser's switch off; `browser` below has
-# them open in TernaryCode.)
+# a program that takes the mouse (mouse reporting on): the click is not reported to it.
+# Even a saved browser_here=false must not send clicked links to the OS.
 for name in term-link local-server; do mkdir -p "$WORK/data-$name"; printf '{"browser_here":false}\n' > "$WORK/data-$name/settings.json"; done
 URL_A="https://example.com/opened-from-the-terminal-by-cmd-click"
 URL_B="https://example.com/opened-while-the-program-takes-the-mouse"
-run term-link 40 "sleep 1000;; action add-project $P1;; sleep 1200;; keys clear; for i in 1 2 3 4 5 6; do echo '($URL_A).'; done\\r;; wait-screen opened-from;; sleep 300;; mouse cmd-move pane:2@0.2,0.06;; sleep 300;; mouse cmd-down pane:2@0.2,0.06;; mouse cmd-up pane:2@0.2,0.06;; sleep 500;; expect-file $OPENED $URL_A\\n;; keys clear; for i in 1 2 3 4 5 6; do echo '($URL_B).'; done; printf '\\033[?1000h'; sleep 30\\r;; wait-screen opened-while;; sleep 300;; mouse cmd-move pane:2@0.2,0.06;; sleep 300;; mouse cmd-down pane:2@0.2,0.06;; mouse cmd-up pane:2@0.2,0.06;; sleep 500;; expect-file $OPENED $URL_B\\n;; key ctrl+c;; keys printf '\\033[?1000l'\\r;; quit"
+run term-link 40 "sleep 1000;; action add-project $P1;; sleep 1200;; keys clear; for i in 1 2 3 4 5 6; do echo '($URL_A).'; done\\r;; wait-screen opened-from;; sleep 300;; mouse cmd-move pane:2@0.2,0.06;; sleep 300;; mouse cmd-down pane:2@0.2,0.06;; mouse cmd-up pane:2@0.2,0.06;; sleep 500;; wait-browser $URL_A;; action show-browser;; wait-panel hidden;; keys clear; for i in 1 2 3 4 5 6; do echo '($URL_B).'; done; printf '\\033[?1000h'; sleep 30\\r;; wait-screen opened-while;; sleep 300;; mouse cmd-move pane:2@0.2,0.06;; sleep 300;; mouse cmd-down pane:2@0.2,0.06;; mouse cmd-up pane:2@0.2,0.06;; sleep 500;; wait-browser $URL_B;; action show-browser;; wait-panel hidden;; key ctrl+c;; keys printf '\\033[?1000l'\\r;; quit"
 
 # A file dropped on a terminal: its path is typed there, escaped (an agent attaches a screenshot
 # that way), and no project is added; a folder dropped on the sidebar becomes a project.
@@ -364,7 +377,7 @@ run drop-path 40 "sleep 1000;; action add-project $P1;; sleep 1200;; drop pane:2
 
 # A dev server that says where it listens: its address shows in the project header while it
 # answers, opens on a click, and goes when the server stops.
-run local-server 40 "sleep 1000;; action add-project $P1;; sleep 1200;; keys $WORK/bin/serve 47613\\r;; wait-shown server-chip;; shot e2e-local-server;; click server-chip;; sleep 400;; expect-file $OPENED http://localhost:47613/;; key ctrl+c;; wait-hidden server-chip;; quit"
+run local-server 40 "sleep 1000;; action add-project $P1;; sleep 1200;; keys $WORK/bin/serve 47613\\r;; wait-shown server-chip;; shot e2e-local-server;; click server-chip;; sleep 400;; wait-browser http://localhost:47613/;; action show-browser;; wait-panel hidden;; key ctrl+c;; wait-hidden server-chip;; quit"
 
 # Web pages in TernaryCode (macOS): a dev server announced in the terminal (the page served by
 # a local web server); its chip opens the page in the project's Browser panel beside the
@@ -842,7 +855,7 @@ run review-done 70 "sleep 1000;; action add-project $R;; sleep 1200;; hook 2 cla
 # quiet; a long one is reported as failed with its exit code.
 run shell-integration 60 "sleep 1000;; action add-project $P1;; sleep 2500;; keys false\\r;; sleep 1000;; wait-status idle;; keys sleep 11; false\\r;; sleep 12500;; wait-status failed;; quit"
 
-run find 40 "sleep 1000;; action add-project $P1;; sleep 1200;; keys seq 1 300\\r;; sleep 800;; action find;; sleep 400;; keys 150;; key enter;; sleep 400;; key esc;; action find-all;; sleep 400;; keys 27;; sleep 800;; key esc;; quit"
+run find 40 "sleep 1000;; action add-project $P1;; sleep 1200;; keys seq 1 300\\r;; sleep 800;; action find;; sleep 400;; keys 150;; wait-shown terminal-find:1;; key enter;; sleep 400;; key esc;; wait-hidden terminal-find:1;; action find-all;; wait-shown palette;; keys 27;; wait-shown palette-row:0;; key enter;; wait-hidden palette;; quit"
 
 # Worktrees: Run Agent → New worktree makes one beside the repository (its ignored .env copied)
 # and lists it under the project; Review shows its branch since it left main (a commit and a file
@@ -926,14 +939,13 @@ if [ -z "$ONLY" ] || [[ "usage-accounts usage-antigravity usage-codex usage-live
     USAGE="$WORK/usage"
     mkdir -p "$USAGE/bin" "$USAGE/personal" "$USAGE/work" "$USAGE/.gemini/antigravity-cli" \
         "$WORK/data-usage-accounts" "$WORK/data-usage-antigravity" "$WORK/keyring"
-    # Keep the mock alive even when a handoff adds arguments. Its marker verifies which
-    # account the new process actually received, independently of the toolbar state.
-    cat > "$USAGE/bin/claude" <<'SH'
-#!/bin/sh
-echo "CLAUDE-ROOT:${CLAUDE_CONFIG_DIR##*/}"
-sleep 180
-exit 0
-SH
+    # Use structured transports for app launches. Keep the standalone
+    # AGY executable for tests of shell detection and quota display.
+    mkdir -p "$USAGE/native"
+    for cli in claude agy; do
+        cp "$ROOT/scripts/e2e-native-chat.py" "$USAGE/native/$cli"
+        chmod +x "$USAGE/native/$cli"
+    done
     cat > "$USAGE/bin/agy" <<'SH'
 #!/bin/sh
 case "$*" in
@@ -943,17 +955,21 @@ echo "AGY-STARTED"
 sleep 180
 exit 0
 SH
-    chmod +x "$USAGE/bin/"{agy,claude}
+    chmod +x "$USAGE/bin/agy"
     profile_usage() {
         printf '{"oauthAccount":{"accountUuid":"%s","emailAddress":"%s@example.test","planDisplayName":"Pro"},"cachedUsageUtilization":{"fetchedAtMs":%s000,"utilization":{"five_hour":{"utilization":%s},"seven_day":{"utilization":%s}}}}' "$1" "$1" "$(date +%s)" "$2" "$3"
     }
     profile_usage personal 13 8 > "$USAGE/personal/.claude.json"
     profile_usage work 74 39 > "$USAGE/work/.claude.json"
     cat > "$WORK/data-usage-accounts/settings.json" <<JSON
-{"profiles":[{"id":"personal","agent":"claude","config_dir":"$USAGE/personal"},{"id":"work","agent":"claude","config_dir":"$USAGE/work"},{"id":"devin1","agent":"devin","use_default_auth":true}],
- "presets":[{"id":"claude","name":"Claude Code","agent":"claude","command":"$USAGE/bin/claude 180"}],"integrations":{"claude":"off"},"browser_agents":false}
+{"profiles":[{"id":"personal","agent":"claude","config_dir":"$USAGE/personal"},{"id":"work","agent":"claude","config_dir":"$USAGE/work"},{"id":"codex1","agent":"codex","use_default_auth":true}],
+ "presets":[{"id":"claude","name":"Claude Code","agent":"claude","command":"$USAGE/native/claude"}],"integrations":{"claude":"off"},"browser_agents":false}
 JSON
-    TERNARYCODE_AGENT_HOME="$USAGE" run usage-accounts 95 "sleep 1000;; action add-project $P1;; sleep 1000;; wait-shown usage-focus:none;; action run-agent claude;; wait-agent claude;; wait-screen CLAUDE-ROOT:personal;; wait-shown usage-peak:personal:13;; expect-shown usage-window:personal:5h;; expect-shown usage-window:personal:Wk;; click usage-meter;; wait-shown usage-selected:personal;; wait-shown usage-profile:work;; expect-hidden usage-action:work;; expect-hidden usage-confirm;; expect-shown usage-focus:personal;; key esc;; sleep 300;; action new-tab;; wait-tabs 0:2 1:3;; wait-shown usage-focus:none;; action run-agent-new-tab claude work;; wait-tabs 0:2 1:3 2:4;; wait-agent claude;; wait-screen CLAUDE-ROOT:work;; wait-shown usage-peak:work:74;; click usage-meter;; wait-shown usage-selected:work;; shot e2e-usage-accounts;; write-file $USAGE/work/.claude.json $(profile_usage work 82 42);; wait-shown usage-peak:work:82;; click usage-provider:devin;; sleep 350;; expect-shown usage-peak:work:82;; click usage-manage;; wait-shown profile-more:devin1;; expect-hidden profile-more:personal;; click accounts-provider:claude;; wait-shown profile-more:personal;; expect-hidden profile-more:devin1;; shot e2e-accounts-grouped;; click account-view:Switching;; wait-hidden profile-more:personal;; expect-hidden accounts-provider:claude;; click account-view:Activity;; wait-shown accounts-provider:claude;; click account-view:Accounts;; wait-shown profile-more:personal;; key esc;; sleep 300;; click tab:0;; wait-shown usage-peak:personal:13;; pane-input claude-unsent;; wait-screen claude-unsent;; action resume-with-profile work;; wait-screen CLAUDE-ROOT:work;; wait-agent claude;; wait-shown usage-peak:work:82;; sleep 1600;; expect-no-line claude-unsent;; expect-shown usage-focus:work;; click tab:1;; wait-shown usage-focus:none;; click tab:2;; wait-shown usage-peak:work:82;; restart-in-place;; sleep 2300;; wait-tabs 0:2 1:3 2:4;; wait-shown usage-peak:work:82;; quit"
+    personal="sleep 1000;; action add-project $P1;; sleep 1000;; wait-shown usage-focus:none;; action run-agent claude;; wait-chat-ready;; chat-send check login;; wait-chat-reply CLAUDE-ROOT:personal;; wait-shown usage-peak:personal:13;; expect-shown usage-window:personal:5h;; expect-shown usage-window:personal:Wk"
+    accounts="click usage-meter;; wait-shown usage-selected:personal;; wait-shown usage-profile:work;; expect-hidden usage-confirm;; expect-shown usage-focus:personal;; key esc;; sleep 300;; action new-tab;; wait-tabs 0:2 1:3 2:4;; wait-shown usage-focus:none;; action run-agent-new-tab claude work;; wait-tabs 0:2 1:3 2:4 3:5;; wait-chat-ready;; chat-send check login;; wait-chat-reply CLAUDE-ROOT:work;; wait-shown usage-peak:work:74"
+    grouped="click usage-meter;; wait-shown usage-selected:work;; shot e2e-usage-accounts;; write-file $USAGE/work/.claude.json $(profile_usage work 82 42);; wait-shown usage-peak:work:82;; click usage-provider:codex;; sleep 350;; expect-shown usage-peak:work:82;; click usage-manage;; wait-shown profile-more:codex1;; expect-hidden profile-more:personal;; click accounts-provider:claude;; wait-shown profile-more:personal;; expect-hidden profile-more:codex1;; shot e2e-accounts-grouped;; click account-view:Switching;; wait-hidden profile-more:personal;; expect-hidden accounts-provider:claude;; click account-view:Activity;; wait-shown accounts-provider:claude;; click account-view:Accounts;; wait-shown profile-more:personal;; key esc;; sleep 300;; click tab:1;; wait-shown usage-peak:personal:13"
+    swap_claude="click chat-composer;; keys claude-unsent;; expect-chat-composer claude-unsent;; action resume-with-profile work;; wait-shown usage-peak:work:82;; wait-chat-ready;; expect-native-chat claude test-personal;; expect-chat-composer claude-unsent;; expect-shown usage-focus:work;; click tab:2;; wait-shown usage-focus:none;; click tab:3;; wait-shown usage-peak:work:82"
+    TERNARYCODE_DEV_CHAT_BIN="$USAGE/native" TERNARYCODE_AGENT_HOME="$USAGE" run usage-accounts 95 "$personal;; $accounts;; $grouped;; $swap_claude;; restart-in-place;; sleep 2300;; wait-tabs 0:2 1:3 2:4 3:5;; wait-shown usage-peak:work:82;; quit"
 
     mkdir -p "$WORK/data-usage-codex"
     ln -s /bin/sleep "$USAGE/bin/codex"
@@ -978,66 +994,40 @@ JSON
     codex_usage 96 "$((NOW + 110000))" > "$USAGE/codex3/$ROLLOUT"
     TERNARYCODE_AGENT_HOME="$USAGE" run usage-codex 65 "sleep 1000;; action add-project $P1;; sleep 1000;; keys $USAGE/bin/codex 180\\r;; wait-agent codex;; wait-shown usage-peak:chatgpt1:24;; expect-shown usage-window:chatgpt1:30d;; expect-hidden usage-window:chatgpt1:5h;; click usage-meter;; wait-shown usage-selected:chatgpt1;; wait-shown usage-profile:chatgpt2;; wait-shown usage-profile:chatgpt3;; expect-hidden usage-action:chatgpt2;; expect-hidden usage-action:chatgpt3;; shot e2e-usage-codex;; write-file $USAGE/.codex/$ROLLOUT $(codex_team_usage $((NOW + 14400)) $((NOW + 604800)));; wait-shown usage-peak:chatgpt1:12;; expect-shown usage-window:chatgpt1:5h;; expect-shown usage-window:chatgpt1:Wk;; shot e2e-usage-codex-team;; write-file $USAGE/.codex/$ROLLOUT $(codex_usage 100 $((NOW - 1)));; wait-hidden usage-peak:chatgpt1:12;; expect-hidden usage-peak:chatgpt1:0;; expect-hidden usage-peak:chatgpt1:100;; write-file $USAGE/.codex/$ROLLOUT $(codex_usage 0 $((NOW + 86400)));; wait-shown usage-peak:chatgpt1:0;; write-file $USAGE/.codex/auth.json {};; wait-hidden usage-peak:chatgpt1:0;; wait-shown usage-profile:chatgpt1;; expect-hidden usage-action:chatgpt1;; key esc;; sleep 300;; key ctrl+c;; wait-shown usage-focus:none;; quit"
 
-    # No error text or hook. A fresh, exhausted 5h window alone must switch
-    # the foreground CLI, even if the weekly allowance is still available.
-    mkdir -p "$USAGE/mock"
-    cat > "$USAGE/mock/codex" <<'SH'
-#!/bin/sh
-echo "CODEX-ROOT:${CODEX_HOME##*/}"
-case "$*" in
-    *"handoff context"*) echo WRONG-HANDOFF ;;
-    *"resume auto-test"*) echo "RESUMED-${CODEX_HOME##*/}" ;;
-    *)
-        if [ -f "$CODEX_HOME/draft-test" ]; then
-            # A draft must neither block failover nor be submitted to the source.
-            echo "Type here"
-            if read -r line; then touch "$CODEX_HOME/submitted"; fi
-        elif [ -f "$CODEX_HOME/credit-test" ]; then
-            while [ ! -f "$CODEX_HOME/emit-error" ]; do sleep 0.1; done
-            printf '%s\n' '■ Your workspace is out of credits. Ask your workspace owner to refill in order to' 'continue.' '' '› Ask Codex to do anything' '' '  ? for shortcuts'
-        fi
-        ;;
-esac
-sleep 180
-exit 0
-SH
-    chmod +x "$USAGE/mock/codex"
+    # Keep the native turn active while the account-wide usage changes. A
+    # quota sample or stale CLI hook must not interrupt another tab's turn.
+    cp "$ROOT/scripts/e2e-native-chat.py" "$USAGE/native/codex"
+    chmod +x "$USAGE/native/codex"
     for scenario in usage-auto usage-auto-enable usage-auto-weekly usage-auto-monthly usage-auto-hook usage-auto-credits usage-auto-draft; do
+        auto="$USAGE/$scenario/native-accounts"
+        mkdir -p "$WORK/data-$scenario" "$auto/one/${ROLLOUT%/*}" "$auto/two"
+        for id in one two; do printf '{"access_token":"fixture"}\n' > "$auto/$id/auth.json"; done
         mode=auto
         enable=""
         if [ "$scenario" = usage-auto-enable ]; then
             mode=manual
-            enable="wait-shown usage-peak:chatgpt2:100;; sleep 500;; expect-shown usage-focus:chatgpt2;; click usage-meter;; wait-shown usage-auto-off;; expect-hidden auto-switch;; key esc;; set-failover auto;; "
+            enable="wait-chat-state idle;; expect-chat-profile chatgpt2;; click usage-meter;; wait-shown usage-auto-off;; expect-hidden auto-switch;; key esc;; set-failover auto;; "
         fi
-        mkdir -p "$WORK/data-$scenario"
         cat > "$WORK/data-$scenario/settings.json" <<JSON
-{"profiles":[{"id":"chatgpt2","agent":"codex","config_dir":"$USAGE/codex2","fallback_order":1},{"id":"chatgpt3","agent":"codex","config_dir":"$USAGE/codex3","fallback_order":2}],
- "presets":[{"id":"codex","name":"Codex","agent":"codex","command":"$USAGE/mock/codex"}],"integrations":{"codex":"off"},"browser_agents":false,"failover":{"mode":"$mode","cross_provider":false}}
+{"profiles":[{"id":"chatgpt2","agent":"codex","config_dir":"$auto/one","fallback_order":1},{"id":"chatgpt3","agent":"codex","config_dir":"$auto/two","fallback_order":2}],
+ "presets":[{"id":"codex","name":"Codex","agent":"codex","command":"$USAGE/native/codex"}],"integrations":{"codex":"off"},"browser_agents":false,"failover":{"mode":"$mode","cross_provider":false}}
 JSON
-        codex_team_usage "$((NOW + 14400))" "$((NOW + 604800))" > "$USAGE/codex2/$ROLLOUT"
-        printf '{"type":"session_meta","payload":{"id":"auto-test","cwd":"%s"}}\n' "$P1" > "$USAGE/codex2/${ROLLOUT%/*}/rollout-auto-test.jsonl"
-        trigger="write-file $USAGE/codex2/$ROLLOUT $(codex_team_usage $((NOW + 14400)) $((NOW + 604800)) 100)"
-        if [ "$scenario" = usage-auto-draft ]; then
-            touch "$USAGE/codex2/draft-test"
-            trigger="wait-screen Type here;; pane-input codex-unsent;; wait-screen codex-unsent;; $trigger"
-
-        elif [ "$scenario" = usage-auto-weekly ]; then
-            trigger="write-file $USAGE/codex2/$ROLLOUT $(codex_team_usage $((NOW + 14400)) $((NOW + 604800)) 12 100)"
-        elif [ "$scenario" = usage-auto-monthly ]; then
-            trigger="write-file $USAGE/codex2/$ROLLOUT $(codex_usage 100 $((NOW + 200000)))"
-        elif [ "$scenario" = usage-auto-hook ]; then
-            # Only the hook sees the error. No billing message in the terminal.
-            trigger="hook . codex UserPromptSubmit prompt continue;; wait-status running;; hook . codex StopFailure failure Your workspace is out of credits. Please refill."
-        elif [ "$scenario" = usage-auto-credits ]; then
-            # A new turn fails on workspace billing with both quota windows still healthy.
-            touch "$USAGE/codex2/credit-test"
-            trigger="hook . codex UserPromptSubmit prompt continue;; wait-status running;; write-file $USAGE/codex2/emit-error now"
-        fi
-        TERNARYCODE_AGENT_HOME="$USAGE" run "$scenario" 60 "sleep 1000;; action add-project $P1;; sleep 1000;; action run-agent codex;; wait-agent codex;; wait-screen CODEX-ROOT:codex2;; wait-shown usage-peak:chatgpt2:12;; hook-session codex auto-test;; sleep 350;; ${trigger};; ${enable}wait-screen CODEX-ROOT:codex3;; wait-screen RESUMED-codex3;; expect-no-line WRONG-HANDOFF;; wait-shown usage-focus:chatgpt3;; sleep 1500;; expect-shown usage-focus:chatgpt3;; expect-no-line codex-unsent;; quit"
-        if [ -f "$USAGE/codex2/submitted" ]; then
-            echo "FAIL  $scenario submitted an unsent draft"
-            FAIL=$((FAIL + 1))
-        fi
+        codex_team_usage "$((NOW + 14400))" "$((NOW + 604800))" > "$auto/one/$ROLLOUT"
+        touch "$auto/one/hold-turn"
+        peak=100
+        trigger="write-file $auto/one/$ROLLOUT $(codex_team_usage $((NOW + 14400)) $((NOW + 604800)) 100)"
+        verify=""
+        case "$scenario" in
+            usage-auto-weekly) trigger="write-file $auto/one/$ROLLOUT $(codex_team_usage $((NOW + 14400)) $((NOW + 604800)) 12 100)" ;;
+            usage-auto-monthly) trigger="write-file $auto/one/$ROLLOUT $(codex_usage 100 $((NOW + 200000)))" ;;
+            usage-auto-hook) peak=12; trigger="hook . codex StopFailure failure Your workspace is out of credits. Please refill.;; sleep 500" ;;
+            usage-auto-credits) peak=12; trigger="sleep 500" ;;
+            usage-auto-draft) trigger="click chat-composer;; keys unsent draft;; $trigger"; verify="expect-chat-composer unsent draft;; " ;;
+        esac
+        start_auto="sleep 1000;; action add-project $P1;; sleep 1200;; action run-agent codex;; wait-chat-ready;; expect-native-chat codex;; wait-shown usage-peak:chatgpt2:12;; chat-send continue work;; wait-chat-state running"
+        check_auto="wait-shown usage-peak:chatgpt2:$peak;; expect-chat-profile chatgpt2;; wait-chat-state running;; write-file $auto/one/finish-turn now"
+        resume_auto="wait-chat-failover chatgpt2 chatgpt3;; wait-chat-ready;; wait-chat-reply Resumed on two;; expect-native-chat codex 11111111-2222-3333-4444-555555555555;; expect-chat-settings model=gpt-6.3-astra effort=high;; expect-chat-profile chatgpt3"
+        TERNARYCODE_AGENT_HOME="$auto" run "$scenario" 60 "$start_auto;; $trigger;; $check_auto;; ${enable}$resume_auto;; ${verify}quit"
     done
 
     cat > "$WORK/data-usage-antigravity/settings.json" <<JSON
@@ -1077,15 +1067,18 @@ JSON
     mkdir -p "$WORK/data-usage-switch"
     cat > "$WORK/data-usage-switch/settings.json" <<JSON
 {"profiles":[{"id":"first","agent":"antigravity","use_default_auth":true},{"id":"second","agent":"antigravity","use_default_auth":true}],
- "agy_active_account":"first","agy_saved_profiles":["first","second"],"presets":[{"id":"antigravity","name":"Antigravity","agent":"antigravity","command":"$USAGE/bin/agy"}],"browser_agents":false}
+ "agy_active_account":"first","agy_saved_profiles":["first","second"],"presets":[{"id":"antigravity","name":"Antigravity","agent":"antigravity","command":"$USAGE/native/agy"}],"browser_agents":false}
 JSON
     agy_usage 0.68 > "$USAGE/first.usage.json"
     agy_usage 0.17 > "$USAGE/second.usage.json"
     echo '{"fixture":1}' > "$WORK/keyring/gemini__antigravity.bin"
     CHANGE="action set-pane-profile second"
-    TERNARYCODE_AGENT_HOME="$USAGE" run usage-switch 85 "sleep 1000;; action add-project $P1;; sleep 1000;; keys $USAGE/bin/agy --conversation switch-test\\r;; wait-agent antigravity;; wait-shown usage-peak:first:32;; pane-input agy-unsent;; wait-screen agy-unsent;; $CHANGE;; wait-toast was not found;; wait-agy-synced first;; expect-shown usage-peak:first:32;; expect-screen-count AGY-STARTED 1;; wait-screen agy-unsent;; write-file $WORK/keyring/com.ternarycode.agy-accounts__second.bin {\"fixture\":2};; $CHANGE;; wait-agy-synced second;; wait-shown usage-peak:second:83;; wait-screen RESUMED:;; sleep 1800;; wait-agent antigravity;; expect-screen-count AGY-STARTED 1;; expect-screen-count RESUMED: 1;; expect-no-line agy-unsent;; expect-shown usage-focus:second;; expect-agy-profile first active=false saved=true groups=2;; expect-agy-profile second active=true saved=true groups=2;; stale-usage second;; sleep 300;; expect-shown usage-peak:second:83;; expect-agy-profile second groups=2;; wait-tabs 0:2;; quit"
+    agy_start="sleep 1000;; action add-project $P1;; sleep 1000;; action run antigravity;; wait-chat-ready;; chat-send start session;; wait-chat-reply AGY-FIRST;; wait-shown usage-peak:first:32;; click chat-composer;; keys agy-unsent;; expect-chat-composer agy-unsent"
+    missing_login="$CHANGE;; wait-toast was not found;; wait-agy-synced first;; expect-shown usage-peak:first:32;; expect-native-chat antigravity test-agy;; expect-chat-composer agy-unsent"
+    swap_agy="write-file $WORK/keyring/com.ternarycode.agy-accounts__second.bin {\"fixture\":2};; $CHANGE;; wait-agy-synced second;; wait-shown usage-peak:second:83;; wait-chat-ready;; expect-native-chat antigravity test-agy;; expect-chat-composer agy-unsent"
+    TERNARYCODE_DEV_CHAT_BIN="$USAGE/native" TERNARYCODE_AGENT_HOME="$USAGE" run usage-switch 85 "$agy_start;; $missing_login;; $swap_agy;; expect-shown usage-focus:second;; expect-agy-profile first active=false saved=true groups=2;; expect-agy-profile second active=true saved=true groups=2;; stale-usage second;; sleep 300;; expect-shown usage-peak:second:83;; expect-agy-profile second groups=2;; wait-tabs 0:2 1:3;; quit"
 
-    run usage-last-tab 55 "sleep 1000;; action add-project $P1;; sleep 1200;; wait-tabs 0:2;; click tab-close:0;; wait-tabs 0:3;; wait-shown usage-focus:none;; expect-project alpha;; sleep 1000;; keys echo fresh-shell-ok\\r;; wait-screen fresh-shell-ok;; action split-right;; wait-tabs 0:3,4;; sleep 1000;; keys $USAGE/bin/claude 90\\r;; wait-agent claude;; click tab-close:0;; wait-shown dialog-ok;; expect-dialog open;; key esc;; wait-hidden dialog-ok;; expect-dialog closed;; wait-tabs 0:3,4;; click tab-close:0;; wait-shown dialog-ok;; click dialog-ok;; wait-tabs 0:5;; wait-shown usage-focus:none;; click new-tab;; wait-tabs 0:5 1:6;; quit"
+    run usage-last-tab 55 "sleep 1000;; action add-project $P1;; sleep 1200;; wait-tabs 0:2;; click tab-close:0;; wait-tabs 0:3;; wait-shown usage-focus:none;; expect-project alpha;; sleep 1000;; keys echo fresh-shell-ok\\r;; wait-screen fresh-shell-ok;; action split-right;; wait-tabs 0:3,4;; sleep 1000;; keys $WORK/bin/claude 90\\r;; wait-agent claude;; click tab-close:0;; wait-shown dialog-ok;; expect-dialog open;; key esc;; wait-hidden dialog-ok;; expect-dialog closed;; wait-tabs 0:3,4;; click tab-close:0;; wait-shown dialog-ok;; click dialog-ok;; wait-tabs 0:5;; wait-shown usage-focus:none;; click new-tab;; wait-tabs 0:5 1:6;; quit"
 
     # An idle Codex profile has no rollout. Read its quota with its own home,
     # then refresh it without changing the foreground account.
@@ -1117,14 +1110,22 @@ JSON
     TERNARYCODE_AGENT_HOME="$USAGE" run usage-live 60 "sleep 1000;; action add-project $P1;; sleep 1000;; keys $USAGE/bin/codex 180\\r;; wait-agent codex;; wait-shown usage-peak:chatgpt1:11;; click usage-meter;; wait-shown usage-selected:chatgpt1;; wait-shown usage-row:chatgpt2:22;; expect-hidden usage-row:chatgpt3:0;; write-file $USAGE/codex2/limits.json $(live_limits 46);; write-file $USAGE/codex3/limits.json $(live_limits 33);; wait-shown usage-refresh;; click usage-refresh;; wait-shown usage-row:chatgpt2:46;; wait-shown usage-row:chatgpt3:33;; expect-shown usage-selected:chatgpt1;; expect-shown usage-peak:chatgpt1:11;; quit"
 fi
 
-# The failover types the next account's agent in the pane: here a stand-in that only says so, not
-# the real CLI (which would start with the developer's own account).
-printf '#!/bin/sh\necho "stand-in agent $*"\nexec sleep 60\n' > "$WORK/bin/stand-in-agent"; chmod +x "$WORK/bin/stand-in-agent"
-mkdir -p "$WORK/data-ade-profiles-monitor" "$TERNARYCODE_AGENT_HOME/.codex"
+# A manual pause followed by enabling Auto must carry the transcript from Claude to Codex.
+monitor="$WORK/data-ade-profiles-monitor"
+mkdir -p "$monitor" "$WORK/monitor" "$TERNARYCODE_AGENT_HOME/.codex"
+for cli in claude codex agy; do
+    cp "$ROOT/scripts/e2e-native-chat.py" "$WORK/monitor/$cli"
+    chmod +x "$WORK/monitor/$cli"
+done
 printf '{"access_token":"fixture"}\n' > "$TERNARYCODE_AGENT_HOME/.codex/auth.json"
-printf '{"presets":[{"id":"claude","name":"Claude Code","agent":"claude","command":"%s"},{"id":"codex","name":"Codex","agent":"codex","command":"%s"},{"id":"antigravity","name":"Antigravity CLI","agent":"antigravity","command":"%s"}]}\n' \
-    "$WORK/bin/stand-in-agent" "$WORK/bin/stand-in-agent" "$WORK/bin/stand-in-agent" > "$WORK/data-ade-profiles-monitor/settings.json"
-run ade-profiles-monitor 60 "sleep 1000;; action add-project $P1;; sleep 1200;; set-failover manual;; trigger-limit claude1;; sleep 500;; expect-shown rate-limit-banner:2;; shot e2e-ade-failover;; set-failover auto;; trigger-limit claude1;; sleep 500;; wait-toast Switching to chatgpt1;; wait-file $WORK/data-ade-profiles-monitor/handoffs/pane-2.md;; wait-shown usage-focus:chatgpt1;; hook 2 claude SessionEnd;; sleep 200;; expect-shown usage-focus:chatgpt1;; action profiles;; sleep 600;; expect-dialog open;; expect-shown settings-body;; shot e2e-ade-profiles;; scroll settings-body@0.5,0.5 -260;; sleep 300;; click profiles-add;; sleep 400;; expect-shown profile-editor-modal;; shot e2e-ade-account-popup;; key esc;; sleep 400;; expect-hidden profile-editor-modal;; expect-dialog open;; key esc;; sleep 500;; expect-dialog closed;; action monitor;; sleep 600;; expect-dialog open;; key esc;; sleep 500;; expect-dialog closed;; wait-shown usage-meter;; click usage-meter;; sleep 400;; expect-shown monitor-popover;; expect-shown usage-selected:chatgpt1;; shot e2e-ade-popover;; click usage-meter;; sleep 300;; expect-hidden monitor-popover;; quit"
+cat > "$monitor/settings.json" <<JSON
+{"presets":[{"id":"claude","name":"Claude Code","agent":"claude","command":"$WORK/monitor/claude"},
+ {"id":"codex","name":"Codex","agent":"codex","command":"$WORK/monitor/codex"},
+ {"id":"antigravity","name":"Antigravity CLI","agent":"antigravity","command":"$WORK/monitor/agy"}]}
+JSON
+paused="sleep 1000;; action add-project $P1;; sleep 1200;; set-failover manual;; action run-agent claude;; wait-chat-ready;; expect-native-chat claude;; chat-send handoff-marker;; wait-chat-state running;; wait-chat-state idle;; expect-chat-profile claude1;; shot e2e-ade-failover"
+transfer="set-failover auto;; wait-chat-failover claude1 chatgpt1;; wait-file $monitor/handoffs/pane-3.md;; wait-chat-reply Handoff received;; expect-native-chat codex;; wait-shown usage-focus:chatgpt1;; hook 3 claude SessionEnd;; sleep 200;; expect-shown usage-focus:chatgpt1"
+TERNARYCODE_DEV_CHAT_BIN="$WORK/monitor" run ade-profiles-monitor 60 "$paused;; $transfer;; action profiles;; sleep 600;; expect-dialog open;; expect-shown settings-body;; shot e2e-ade-profiles;; scroll settings-body@0.5,0.5 -260;; sleep 300;; click profiles-add;; sleep 400;; expect-shown profile-editor-modal;; shot e2e-ade-account-popup;; key esc;; sleep 400;; expect-hidden profile-editor-modal;; expect-dialog open;; key esc;; sleep 500;; expect-dialog closed;; action monitor;; sleep 600;; expect-dialog open;; key esc;; sleep 500;; expect-dialog closed;; wait-shown usage-meter;; click usage-meter;; sleep 400;; expect-shown monitor-popover;; expect-shown usage-selected:chatgpt1;; shot e2e-ade-popover;; click usage-meter;; sleep 300;; expect-hidden monitor-popover;; quit"
 
 source "$ROOT/scripts/e2e-failover.sh"
 
@@ -1331,6 +1332,8 @@ if [ -z "$ONLY" ] || [[ "automations-model" == *"$ONLY"* ]]; then
     MODEL_HOME="$WORK/automation-cli"
     mkdir -p "$WORK/data-automations-model" "$MODEL_HOME"/{primary,second}
     for account in primary second; do echo '{"access_token":"fixture"}' > "$MODEL_HOME/$account/auth.json"; done
+    mkdir -p "$MODEL_HOME/native"
+    cp "$ROOT/scripts/e2e-native-chat.py" "$MODEL_HOME/native/codex"
     cat > "$MODEL_HOME/codex" <<'SH'
 #!/bin/sh
 [ "${CODEX_HOME##*/}" = second ] || exit 1
@@ -1339,12 +1342,13 @@ if [ "$1" = debug ] && [ "$2" = models ]; then
     exit 0
 fi
 case " $* " in
+    *" app-server "*) exec python3 "$(dirname "$0")/native/codex" "$@" ;;
     *" --model fixture-model -c model_reasoning_effort=high "*) ;;
     *) exit 2 ;;
 esac
 case " $* " in
     *" exec "*) echo background >> "$CODEX_HOME/result" ;;
-    *) echo live >> "$CODEX_HOME/result" ;;
+    *) exit 3 ;;
 esac
 echo FINISHED
 SH

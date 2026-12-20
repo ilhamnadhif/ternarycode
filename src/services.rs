@@ -989,8 +989,7 @@ impl App {
         let target = self
             .ship_agent_pane(project)
             .map(|(id, _)| id)
-            .or_else(|| self.project(project).and_then(Project::current_pane))
-            .or_else(|| self.current_pane());
+            .or_else(|| self.project(project).and_then(Project::current_pane));
         let Some(target) = target else {
             self.toast_err(t("No terminal pane available to receive service logs.").to_string());
             return;
@@ -999,7 +998,7 @@ impl App {
             let who = self.panes.get(&target).map(crate::pane::Pane::label).unwrap_or_else(|| t("terminal").to_string());
             self.toast_ok(tf("Sent '{}' logs to {}", &[name, &who]));
         } else {
-            self.toast_err(t("The target terminal is not running.").to_string());
+            self.toast_err(t("Select an available agent and try again.").to_string());
         }
     }
 

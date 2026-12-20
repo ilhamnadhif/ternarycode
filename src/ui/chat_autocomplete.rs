@@ -299,13 +299,13 @@ pub enum ResolvedLink {
 }
 
 /// Resolves a Markdown link URL into an editor file open (`file://`, absolute, or workspace-relative)
-/// or external HTTP(S) URL.
+/// or a page in the project's Browser panel.
 pub fn resolve_markdown_link(url: &str, cwd: &Path) -> Option<ResolvedLink> {
     let raw = url.trim();
     if raw.is_empty() {
         return None;
     }
-    if raw.starts_with("http://") || raw.starts_with("https://") {
+    if crate::platform::web_url(raw) {
         return Some(ResolvedLink::OpenUrl(raw.to_string()));
     }
     let (is_file_url, stripped) = if let Some(rest) = raw.strip_prefix("file://localhost") {

@@ -121,7 +121,7 @@ pub enum AppMsg {
     /// Cropped element-picker screenshot finished saving off the UI thread.
     PickerShot(PaneId, u64, Result<PathBuf, String>),
     /// Delayed carriage return submitted after a bracketed paste to an agent TUI.
-    DelayedSubmit(PaneId, u64, Option<(AgentKind, i32)>),
+    DelayedSubmit(PaneId, u64, AgentKind, i32),
     /// Working-tree snapshot captured at the start of an agent turn.
     TurnBefore(PaneId, Result<tc_git::Snapshot, String>),
     /// Per-turn checkpoint recorded at the end of an agent turn.
@@ -304,7 +304,7 @@ pub struct Palette {
     pub files: Vec<PathBuf>,
     /// Search across panes: the query searched and its results.
     pub searched: String,
-    pub results: Vec<(PaneId, tc_term::alacritty_terminal::term::search::Match, String)>,
+    pub results: Vec<(PaneId, crate::actions::PaneMatch, String)>,
     pub mode: PaletteMode,
     pub query: String,
     pub selected: usize,
@@ -1171,7 +1171,13 @@ impl App {
                 app.clicked_rx = Some(rx);
             }
         }
-        app.restore(ctx);
+        // A shell handed over by exec still owns a real PTY. Its last hook may
+        // identify an agent, but it must not get a second, native chat driver.
+        #[cfg(unix)]
+        let live_terminals = handoff.as_ref().into_iter().flat_map(|h| h.panes.iter().map(|p| p.id)).collect();
+        #[cfg(not(unix))]
+        let live_terminals = HashSet::new();
+        app.restore(ctx, &live_terminals);
         app.sync_companion_server();
         #[cfg(unix)]
         if let Some(handoff) = handoff {
@@ -1425,7 +1431,7 @@ impl App {
 
     // ----- workspace --------------------------------------------------------------------------
 
-    fn restore(&mut self, ctx: &egui::Context) {
+    fn restore(&mut self, ctx: &egui::Context, live_terminals: &HashSet<PaneId>) {
         let ws: Workspace = tc_core::persist::load_json(&paths::workspace_file());
         self.next_id = ws.next_id.max(1);
         self.view = ws.view;
@@ -1469,7 +1475,8 @@ impl App {
                     // Upgrade old AI tabs in place. Preserve the exact session and worker
                     // relationship, never resume the provider's unrelated "last" session.
                     let saved = info.chat.as_ref().filter(|_| info.mode == tc_core::model::PaneMode::Chat);
-                    if let Some(agent) = saved.and_then(|s| s.agent).or(info.agent)
+                    if !live_terminals.contains(&id)
+                        && let Some(agent) = saved.and_then(|s| s.agent).or(info.agent)
                         .or_else(|| info.worker.as_ref().map(|w| w.provider))
                     {
                         pane.mode = tc_core::model::PaneMode::Chat;
@@ -1854,9 +1861,25 @@ impl App {
         None
     }
 
-    /// Safely pastes `text` into terminal `target` (waking it if dormant) using bracketed paste
-    /// encoding, focuses the terminal, and optionally submits with a delayed `\r` (220 ms) so
-    /// modern agent TUI paste-burst detectors submit instead of inserting a literal newline.
+    /// Native chats accept context without a foreground process. Only a verified
+    /// interactive agent may receive a generated prompt in a terminal.
+    pub(crate) fn accepts_agent_context(&self, id: PaneId) -> bool {
+        if self.team.read_only(id) { return false; }
+        let Some(pane) = self.panes.get(&id) else { return false };
+        if pane.mode == tc_core::model::PaneMode::Chat {
+            return self.chats.get(&id).is_some_and(|c| tc_chat::supported(c.agent));
+        }
+        self.terminal_prompt_target(id).is_some()
+    }
+
+    fn terminal_prompt_target(&self, id: PaneId) -> Option<(AgentKind, i32)> {
+        let pane = self.panes.get(&id)?;
+        let kind = pane.tracker.agent.or_else(|| self.team.link(id).map(|l| l.provider)).or(pane.last_agent)?;
+        Some((kind, pane.agent_input_group(kind).ok()?))
+    }
+
+    /// Route context from other panels independently of the user's draft.
+    /// Explicit insertion without submit may still paste text into a shell.
     pub(crate) fn send_prompt_to_pane(&mut self, ctx: &egui::Context, target: PaneId, text: &str, submit: bool) -> bool {
         if text.trim().is_empty() || !self.panes.contains_key(&target) || self.team.read_only(target) {
             return false;
@@ -1865,24 +1888,7 @@ impl App {
         if self.pane_mode(target) == tc_core::model::PaneMode::Chat {
             self.ensure_chat_session(target);
             if submit {
-                let busy = self.chats.get(&target).is_some_and(|c| {
-                    matches!(c.turn_state, tc_chat::TurnState::Running | tc_chat::TurnState::WaitingApproval)
-                        || (c.turn_state == tc_chat::TurnState::WaitingQuestion
-                            && c.pending_question
-                                .as_ref()
-                                .is_some_and(|q| q.submit_mode != tc_chat::QuestionSubmitMode::ReplyMessage))
-                });
-                if busy {
-                    self.chat_queue_prompt(target, text.to_string());
-                } else {
-                    if let Some(chat) = self.chats.get_mut(&target)
-                        && chat.turn_state == tc_chat::TurnState::WaitingQuestion
-                    {
-                        chat.pending_question = None;
-                        chat.turn_state = tc_chat::TurnState::Idle;
-                    }
-                    self.chat_send_prompt(target, text.to_string());
-                }
+                if !self.submit_chat_context(target, text) { return false; }
             } else if let Some(chat) = self.chats.get_mut(&target) {
                 if !chat.composer_text.is_empty() && !chat.composer_text.ends_with('\n') {
                     chat.composer_text.push('\n');
@@ -1898,24 +1904,23 @@ impl App {
             ctx.request_repaint();
             return true;
         }
-        self.wake(ctx, target);
-        let Some(p) = self.panes.get_mut(&target) else {
-            return false;
+        let recipient = if submit {
+            let Some(recipient) = self.terminal_prompt_target(target) else { return false };
+            Some(recipient)
+        } else {
+            self.wake(ctx, target);
+            None
         };
-        if !p.alive() {
-            return false;
-        }
+        let Some(p) = self.panes.get_mut(&target).filter(|p| p.alive()) else { return false };
         let bytes = tc_term::widget::paste_bytes(&p.shared, text);
         p.input(bytes);
-        if submit {
+        if let Some((agent, group)) = recipient {
             let generation = p.generation;
-            let agent = p.tracker.agent.or(p.last_agent)
-                .and_then(|kind| p.agent_foreground_group(kind).map(|group| (kind, group)));
             let tx = self.app_tx.clone();
             let ctx_c = ctx.clone();
             self.rt.spawn(async move {
                 tokio::time::sleep(Duration::from_millis(220)).await;
-                let _ = tx.send(AppMsg::DelayedSubmit(target, generation, agent));
+                let _ = tx.send(AppMsg::DelayedSubmit(target, generation, agent, group));
                 ctx_c.request_repaint();
             });
         }
@@ -2921,10 +2926,10 @@ impl App {
                         }
                     }
                 }
-                AppMsg::DelayedSubmit(pane, generation, agent) => {
+                AppMsg::DelayedSubmit(pane, generation, agent, group) => {
                     if self.team.read_only(pane) { continue; }
                     if let Some(p) = self.panes.get_mut(&pane).filter(|p| p.alive() && p.generation == generation)
-                        && agent.is_none_or(|(kind, pgid)| p.agent_foreground_group(kind) == Some(pgid))
+                        && p.agent_foreground_group(agent) == Some(group)
                     {
                         p.input(b"\r".to_vec());
                         p.entered(now);
@@ -3954,14 +3959,7 @@ impl App {
                     && p.agent_session.as_deref() == Some(id.as_str()))
                 .map(|p| p.id)
         {
-            if preset.agent == Some(AgentKind::Codex) && let Some(dest) = &explicit_profile
-                && self.resolved_pane_profile_id(&self.panes[&pane], AgentKind::Codex, &self.effective_profiles()).as_ref() != Some(dest)
-            {
-                self.switch_pane_profile_and_resume(ctx, pane, dest, false);
-                return;
-            }
-            self.ensure_terminals_visible();
-            self.focus_pane(pane);
+            self.reveal_open_session(ctx, pane, explicit_profile.as_deref());
             return;
         }
         if let Some(agent) = preset.agent {
@@ -5601,13 +5599,7 @@ impl App {
                 }
             }
             Action::RevealPath(path) => platform::reveal_in_folder(&path),
-            Action::OpenInBrowser(path) => {
-                if self.pages_here() {
-                    self.open_web_here(&crate::browser::file_url(&path));
-                } else {
-                    platform::open_in_browser(&path);
-                }
-            }
+            Action::OpenInBrowser(path) => self.open_web_here(&crate::browser::file_url(&path)),
             Action::NewFileIn(ref dir) | Action::NewFolderIn(ref dir) => {
                 let folder = matches!(action, Action::NewFolderIn(_));
                 let dir = dir.clone();
@@ -5852,12 +5844,12 @@ impl App {
                 }
             }
             Action::OpenWeb(url) => {
-                // ⌥ held, or the setting off (or not a web page: mail): the default browser.
-                let web = ["http://", "https://", "file://"].iter().any(|s| url.to_ascii_lowercase().starts_with(s));
-                if web && self.pages_here() && !ctx.input(|i| i.modifiers.alt) {
-                    self.open_web_here(&url);
+                let url = url.trim();
+                if platform::web_url(url) || url.starts_with("file://") {
+                    if matches!(self.dialog, Some(Dialog::Settings(_))) { self.dialog = None; }
+                    self.open_web_here(url);
                 } else {
-                    platform::open_url(&url);
+                    platform::open_mailto(url);
                 }
             }
             Action::OpenInDefaultBrowser(path) => platform::open_in_browser(&path),
@@ -5910,9 +5902,26 @@ impl App {
                 self.mark_dirty();
             }
             Action::RevealMatch(pane, m) => {
+                use crate::actions::PaneMatch;
                 self.focus_pane(pane);
-                if let Some(p) = self.panes.get(&pane) {
-                    tc_term::search::reveal(&p.shared, &m);
+                match m {
+                    PaneMatch::Terminal(hit) => {
+                        if let Some(p) = self.panes.get(&pane) {
+                            tc_term::search::reveal(&p.shared, &hit);
+                        }
+                    }
+                    PaneMatch::Chat { item, query } => {
+                        self.pane_search = None;
+                        if let Some(chat) = self.chats.get_mut(&pane) {
+                            chat.search_open = true;
+                            chat.search_focus = true;
+                            chat.search_query = query;
+                            chat.search_cache = None;
+                            let cursor = chat.cached_search_match_ids().iter().position(|id| *id == item);
+                            chat.search_cursor = cursor.unwrap_or_default();
+                            chat.search_scroll_item = cursor.map(|_| item);
+                        }
+                    }
                 }
             }
             // A page with the keyboard: its zoom.
@@ -6129,6 +6138,11 @@ impl App {
                     self.toast_err(tf("Profile {} not found.", &[&profile_id]));
                     return;
                 };
+                // Validate before touching the device-wide Antigravity login.
+                if self.chats.get(&pane).is_some_and(|c| c.turn_state.is_busy()) {
+                    self.toast(t("Stop or wait for the current turn before switching accounts").into());
+                    return;
+                }
                 if prof.agent == AgentKind::Antigravity && !self.is_agy_profile_active(&prof.id) {
                     if self.agy_vault_busy || self.agy_login_pending.is_some() {
                         self.toast(t("Wait for the Antigravity login change to finish.").into());
@@ -6153,14 +6167,7 @@ impl App {
                         && !matches!(p.tracker.fg, tc_core::status::Foreground::Shell | tc_core::status::Foreground::Gone);
                     is_limited || is_running_agent
                 });
-                if self.pane_mode(pane) == tc_core::model::PaneMode::Chat {
-                    let busy = self.chats.get(&pane).is_some_and(|c| c.turn_state.is_busy());
-                    if busy {
-                        self.toast(t("Stop or wait for the current turn before switching accounts").into());
-                        return;
-                    }
-                    self.switch_pane_profile_and_resume(ctx, pane, &prof.id, false);
-                } else if should_live_switch {
+                if self.pane_mode(pane) == tc_core::model::PaneMode::Chat || should_live_switch {
                     self.switch_pane_profile_and_resume(ctx, pane, &prof.id, false);
                 } else {
                     let mut proj = None;
@@ -6474,7 +6481,7 @@ impl App {
                 tf("Inserted “{}” into {}", &[title, &who])
             });
         } else {
-            self.toast_err(t("The target terminal is not running.").to_string());
+            self.toast_err(t("Select an available agent and try again.").to_string());
         }
     }
 

@@ -1853,8 +1853,7 @@ impl App {
         let target = self
             .ship_agent_pane(project)
             .map(|(id, _)| id)
-            .or_else(|| self.project(project).and_then(crate::project::Project::current_pane))
-            .or_else(|| self.current_pane());
+            .or_else(|| self.project(project).and_then(crate::project::Project::current_pane));
         let Some(target) = target else {
             self.toast_err(t("No terminal pane available to receive review comments.").to_string());
             return;
@@ -1874,7 +1873,7 @@ impl App {
                 tf("Inserted {} into {}", &[&what, &target_name])
             });
         } else {
-            self.toast_err(t("The target terminal is not running.").to_string());
+            self.toast_err(t("Select an available agent and try again.").to_string());
         }
     }
 

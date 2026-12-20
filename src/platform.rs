@@ -608,16 +608,23 @@ pub fn reveal(path: &std::path::Path) {
     let _ = command(program).arg(path).spawn();
 }
 
-/// Whether `url` is an address `open_url` opens: a web page or an e-mail address. Other schemes
-/// (which could start any app) are not.
+/// Only web and e-mail links may be opened from untrusted terminal output.
 pub fn openable_url(url: &str) -> bool {
-    let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+    web_url(url) || mailto_url(url)
 }
 
-/// Opens a web address in the default browser (or an e-mail address in the mail app).
-pub fn open_url(url: &str) {
-    if !openable_url(url) {
+fn mailto_url(url: &str) -> bool {
+    url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("mailto:"))
+}
+
+pub fn web_url(url: &str) -> bool {
+    url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        || url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+}
+
+/// Only e-mail links leave the app through the system URL handler.
+pub fn open_mailto(url: &str) {
+    if !mailto_url(url) {
         return;
     }
     // The end-to-end tests note it instead.

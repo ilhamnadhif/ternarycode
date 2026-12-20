@@ -2,7 +2,7 @@
 //! `ternarycode-web` (crates/tc-web), laid in the app's own X11 window as child windows of it.
 //! The app itself needs no GTK or WebKit, so it starts on any distribution; pages show where
 //! WebKitGTK 4.1 is installed and the window is an X11 one (Wayland has no windows of one
-//! program inside another's: there, pages open in the default browser).
+//! program inside another's).
 //!
 //! The helper starts with the first page and ends with the app. The app sends it commands (a
 //! JSON object a line) and hears what the pages do the same way; each frame takes in what came

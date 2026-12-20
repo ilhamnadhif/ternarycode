@@ -837,8 +837,7 @@ pub struct Settings {
     /// files still read.
     #[serde(default)]
     pub group_active: bool,
-    /// Web pages (server chips, links clicked in terminals, HTML files) open in a browser pane
-    /// beside the terminals, not in the default browser.
+    /// Handle browser requests from programs running in shells. UI links always stay in the app.
     #[serde(default = "yes")]
     pub browser_here: bool,
     /// Minutes a browser pane out of view and unused keeps its page before letting it go.

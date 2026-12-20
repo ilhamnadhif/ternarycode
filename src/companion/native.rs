@@ -114,33 +114,13 @@ impl App {
             self.chat_resolve_approval(pane, request, decision, opt);
             return;
         }
-        let Some(q) = &c.pending_question else { return };
-        let draft = &mut c.question_draft;
-        let step = draft.active_step.min(q.questions.len().saturating_sub(1));
-        if id != question_id(c.driver_gen, &q.request_id, step) { return; }
         if cancel {
-            self.chat_dismiss_question(pane);
+            if c.active_question_id().as_deref() == Some(id) {
+                self.chat_dismiss_question(pane);
+            }
             return;
         }
-        let Some(question) = q.questions.get(step) else { return };
-        let mut choices = checked.unwrap_or_default();
-        choices.extend(option);
-        choices.sort_unstable();
-        choices.dedup();
-        let Some(mut values) = choices.iter().map(|&i| question.options.get(i).map(|o| o.label.clone())).collect::<Option<Vec<_>>>() else { return };
-        if let Some(s) = text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            values.push(s.into());
-        }
-        if values.is_empty() || (!question.multi_select && values.len() != 1) { return; }
-        draft.selections.insert(step, values);
-        if let Some(next) = (0..q.questions.len()).find(|i| draft.selections.get(i).is_none_or(Vec::is_empty)) {
-            draft.active_step = next;
-            draft.focused_opt = 0;
-            return;
-        }
-        let answers = q.questions.iter().enumerate().map(|(i, item)| (item.id.clone(), draft.selections[&i].clone())).collect();
-        let request = q.request_id.clone();
-        self.chat_resolve_question(pane, request, answers);
+        self.answer_chat_step(pane, id, option, text, checked);
     }
 }
 

@@ -1388,6 +1388,10 @@ impl App {
                                 go = Some(!shift);
                                 r.request_focus();
                             }
+                            #[cfg(debug_assertions)]
+                            if let Some((_, n)) = search.count {
+                                crate::devtest::record(format!("terminal-find:{n}"), r.rect);
+                            }
                             // "3 of 12", or that nothing matches.
                             let (count, c) = match (search.count, search.missing) {
                                 (_, true) => (t("No results").to_string(), p.err),
@@ -2071,7 +2075,7 @@ impl App {
 /// the file manager). Other schemes are ignored: a program must not start apps through them.
 #[cfg(test)]
 pub(super) fn term_link(target: &str, cwd: &std::path::Path) -> Option<Action> {
-    // A web address: the project's browser pane (⌥ or the setting: the default browser).
+    // A web address: the project's Browser panel.
     if crate::platform::openable_url(target) {
         return Some(Action::OpenWeb(target.to_string()));
     }
@@ -2139,7 +2143,7 @@ pub(super) fn server_label(url: &str) -> &str {
 /// The local servers a project's panes started (that answer), in the project header: the
 /// first one's address with a green dot, "+N" for the others. A click opens it in the browser;
 /// with several, a menu lists them all with the pane each runs in. Returns the address
-/// clicked (it opens in the project's browser pane; with ⌥, in the default browser).
+/// clicked (it opens in the project's Browser panel).
 /// What an agent that waits for the user asks, read from its hook's message: a tool to allow
 /// ("Bash: npm test"), a plan ("Plan: …"), a question, or a plain confirmation.
 #[derive(Debug, PartialEq)]

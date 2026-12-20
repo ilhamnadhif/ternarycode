@@ -683,6 +683,10 @@ impl App {
                     chat.search_scroll_item = fresh.first().copied();
                 }
 
+                #[cfg(debug_assertions)]
+                if total > 0 {
+                    crate::devtest::record(format!("chat-find:{}:{total}", chat.search_cursor), bar_rect);
+                }
                 if !count_txt.is_empty() {
                     ui.label(
                         RichText::new(count_txt)
@@ -1021,7 +1025,9 @@ impl App {
                         }
                     }
                     ResolvedLink::OpenUrl(web) => {
-                        crate::platform::open_url(&web);
+                        if let Some(pane) = self.panes.get(&pane_id) {
+                            self.open_web_in(pane.project, &web, true);
+                        }
                     }
                 }
             }
@@ -2251,10 +2257,7 @@ impl App {
         {
             load_prompt_into_composer(c, qp.text, qp.attachments);
         } else if let Some(ix) = send_now_idx {
-            let qp = self.chats.get_mut(&pane_id).and_then(|c| c.queued_prompts.remove(ix));
-            if let Some(qp) = qp {
-                self.chat_send_queued_prompt(pane_id, qp);
-            }
+            self.send_queued_at(pane_id, ix);
         }
     }
 

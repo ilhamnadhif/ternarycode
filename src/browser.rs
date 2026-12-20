@@ -379,9 +379,9 @@ pub fn supported() -> bool {
 
 /// Why pages do not show in TernaryCode here (`supported`).
 pub const UNSUPPORTED: &str = if cfg!(windows) {
-    "Pages need the Microsoft Edge WebView2 Runtime, which is not installed: get it from microsoft.com/edge/webview2, or the page opens in your default browser."
+    "Pages need the Microsoft Edge WebView2 Runtime, which is not installed: get it from microsoft.com/edge/webview2."
 } else {
-    "Pages show in TernaryCode in an X11 session with WebKitGTK 4.1 (libwebkit2gtk-4.1) installed; here they open in your default browser."
+    "Pages show in TernaryCode in an X11 session with WebKitGTK 4.1 (libwebkit2gtk-4.1) installed."
 };
 
 /// Whether a key pressed in a page is the app's (Windows, Linux): Ctrl+Shift is the app's own

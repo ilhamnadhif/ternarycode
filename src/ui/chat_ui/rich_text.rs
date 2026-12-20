@@ -41,14 +41,14 @@ impl Inline {
     }
 
     fn plain(&mut self, text: &str, fmt: &egui::TextFormat, accent: Color32) {
-        if !text.contains("http") {
+        if !text.contains(['h', 'H']) {
             self.append(text, fmt, false);
             return;
         }
         let mut rest = text;
-        for (offset, _) in text.match_indices("http") {
+        for (offset, _) in text.match_indices(['h', 'H']) {
             let candidate = &text[offset..];
-            if candidate.len() > rest.len() || !candidate.starts_with("https://") && !candidate.starts_with("http://") {
+            if candidate.len() > rest.len() || !crate::platform::web_url(candidate) {
                 continue;
             }
             if text[..offset].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
@@ -291,6 +291,14 @@ fn show_inline(
         }
     }
 
+    #[cfg(debug_assertions)]
+    if std::env::var_os("TERNARYCODE_DEV_SCRIPT").is_some() {
+        for (index, link) in links.iter().enumerate() {
+            if let Some(first) = inline_char_boxes(&galley, link.char_start, link.char_end).first() {
+                crate::devtest::record(format!("chat-link-{index}"), first.translate(resp.rect.min.to_vec2()));
+            }
+        }
+    }
     if !links.is_empty() && resp.hovered()
         && let Some(pointer) = ui.input(|i| i.pointer.hover_pos())
     {
@@ -454,8 +462,8 @@ mod tests {
     #[test]
     fn links_are_literal_inside_code_and_unfinished_markup_stays_visible() {
         let p = style::opaque_palette(false);
-        let rich = inline("`https://a.test` (https://b.test). http://localhost:7318/a", 14.0, false, &p, 21.0);
-        assert_eq!(rich.links.iter().map(|l| l.url.as_str()).collect::<Vec<_>>(), ["https://b.test", "http://localhost:7318/a"]);
+        let rich = inline("`https://a.test` (HTTPS://b.test). http://localhost:7318/a", 14.0, false, &p, 21.0);
+        assert_eq!(rich.links.iter().map(|l| l.url.as_str()).collect::<Vec<_>>(), ["HTTPS://b.test", "http://localhost:7318/a"]);
         for text in ["2 * 3 * 4", "file_name.rs", "**starting", "see [abc](https://a.test", "   "] {
             assert_eq!(inline(text, 14.0, false, &p, 21.0).job.text, text);
         }

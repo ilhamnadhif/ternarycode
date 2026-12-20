@@ -57,6 +57,7 @@ pub enum CompanionCmd {
     SendInput { pane: PaneId, text: String, enter: bool },
     ChatAction { pane: PaneId, action: String, value: String },
     MarkSeen(PaneId),
+    OpenLink { pane: PaneId, url: String },
     QuickAction { pane: PaneId, kind: QuickRemoteAction },
     SwitchProfile { pane: PaneId, profile_id: String },
     /// An answer to the question on the pane's screen (`agent_prompt`).
@@ -1289,6 +1290,13 @@ pub(crate) async fn dispatch_http_request(
                 "model" | "effort" | "mode" | "retry" | "implement" =>
                     CompanionCmd::ChatAction { pane, action: req.action, value: req.text },
                 "seen" => CompanionCmd::MarkSeen(pane),
+                "open_link" => {
+                    let url = req.text.trim();
+                    if !crate::platform::web_url(url) || url.contains(char::is_control) {
+                        return json(400, r#"{"error":"invalid web link"}"#.into());
+                    }
+                    CompanionCmd::OpenLink { pane, url: url.to_owned() }
+                }
                 "approve" => CompanionCmd::QuickAction { pane, kind: QuickRemoteAction::Approve },
                 "reject" => CompanionCmd::QuickAction { pane, kind: QuickRemoteAction::Reject },
                 "interrupt" => CompanionCmd::QuickAction { pane, kind: QuickRemoteAction::Interrupt },
@@ -1526,6 +1534,16 @@ mod tests {
             ),
         );
         assert!(bad_resp.starts_with("HTTP/1.1 400"), "{bad_resp}");
+
+        // A paired device may request web navigation, never local files or app schemes.
+        for target in ["file:///etc/passwd", "javascript:alert(1)", "mailto:test@example.com", "https://test/\nfile:"] {
+            let body = serde_json::json!({"action":"open_link", "text":target}).to_string();
+            let response = http_req(port, &format!(
+                "POST /api/pane/7/input HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {dev_token}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ));
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        }
 
         // Chunked transfer encoding works cleanly.
         let sw = r#"{"profile_id":"claude2"}"#;

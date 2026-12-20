@@ -2474,6 +2474,18 @@ Fitur apa saja yang ingin disertakan?
                     self.actions.push(Action::ChatSelectMode { pane: pane_id, mode: arg.trim().to_string() });
                 }
             }
+            "expect-shell-reject-prompt" => {
+                let rejected = self.current_pane().is_some_and(|id| {
+                    self.pane_mode(id) == tc_core::model::PaneMode::Terminal
+                        && !self.send_prompt_to_pane(ctx, id, "echo PROMPT_LEAK", true)
+                });
+                self.devtest.check(rejected, "AI prompt not submitted to shell");
+            }
+            "ship-ask-fix" => {
+                if let Some(project) = self.active {
+                    self.ship_ask_fix(project, arg);
+                }
+            }
             "chat-send" => {
                 if let Some(pane_id) = self.current_pane() {
                     self.actions.push(Action::ChatSend { pane: pane_id, text: devtest::unescape(arg.trim()) });

@@ -292,8 +292,7 @@ impl App {
             PathAction::External if tc_doc::Kind::of(&loc.path).is_some() || media(&loc.path) => crate::platform::reveal(&loc.path),
             PathAction::External => crate::platform::reveal_in_folder(&loc.path),
             PathAction::Attach | PathAction::Ask => {
-                let agent = pane.tracker.agent.or_else(|| self.team.link(key.pane).map(|l| l.provider));
-                if !agent.is_some_and(|kind| pane.agent_input_group(kind).is_ok()) {
+                if !self.accepts_agent_context(key.pane) {
                     self.toast(t("Select a running agent before attaching a file.").into());
                     return;
                 }

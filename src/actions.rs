@@ -35,6 +35,12 @@ pub enum Launch {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum PaneMatch {
+    Terminal(tc_term::alacritty_terminal::term::search::Match),
+    Chat { item: u64, query: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     AddProject,
     AddProjectPath(PathBuf),
@@ -276,13 +282,12 @@ pub enum Action {
     BrowserReload,
     /// Toggles the interactive browser element picker ("Pick & Send to Agent") on the page in view.
     BrowserPickElement,
-    /// Opens a web address: in the project's browser pane (made beside the terminal or in a
-    /// tab when it has none), or with ⌥ held (or the setting off) in the default browser.
+    /// Opens a web link in the project's Browser panel.
     OpenWeb(String),
     /// Opens a file (an HTML page, an SVG) in the default web browser.
     OpenInDefaultBrowser(PathBuf),
     FindAll,
-    RevealMatch(PaneId, tc_term::alacritty_terminal::term::search::Match),
+    RevealMatch(PaneId, PaneMatch),
     Copy,
     Paste,
     SelectAll,

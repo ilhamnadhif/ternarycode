@@ -739,7 +739,7 @@ impl App {
                 let ins_btn = kit::button_ex(ui, kit::Kind::Secondary, None, t("Insert"), true);
                 #[cfg(debug_assertions)]
                 crate::devtest::record("editor-ask-insert", ins_btn.rect);
-                if ins_btn.on_hover_text(t("Insert into terminal without pressing Enter")).clicked() {
+                if ins_btn.on_hover_text(t("Insert without sending")).clicked() {
                     send = Some(false);
                 }
                 if kit::icon_button_ex(ui, icons::X, t("Cancel"), false, 22.0).clicked() {
@@ -748,10 +748,10 @@ impl App {
             },
         );
         if let Some(submit) = send {
-            let target = self.current_pane().filter(|id| self.panes.get(id).is_some_and(|pane| {
-                let kind = pane.tracker.agent.or_else(|| self.team.link(*id).map(|l| l.provider)).or(pane.last_agent);
-                pane.project == draft.project && kind.is_some_and(|k| pane.agent_input_group(k).is_ok())
-            }));
+            let target = self.current_pane().filter(|id| {
+                self.panes.get(id).is_some_and(|pane| pane.project == draft.project)
+                    && self.accepts_agent_context(*id)
+            });
             let Some(target) = target else {
                 self.toast(t("Select an idle agent before inserting or sending code.").into());
                 self.editor_ask = Some(draft);
@@ -768,7 +768,7 @@ impl App {
             let ctx = ui.ctx().clone();
             let prompt = crate::profiles::redact_secrets(&prompt, &self.known_profile_secrets());
             if !self.send_prompt_to_pane(&ctx, target, &prompt, submit) {
-                self.toast(t("The target terminal is not running.").into());
+                self.toast(t("Select an available agent and try again.").into());
                 self.editor_ask = Some(draft);
             }
         } else if !cancel {

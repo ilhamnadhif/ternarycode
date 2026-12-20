@@ -142,6 +142,7 @@ Live and background runs use the saved selection. With a selected model, automat
 
 ![The project's sign-in page in the Browser panel, beside a Claude Code chat asking to run the tests](docs/screenshots/browser.png)
 
+- Web links in chat, the terminal and the web companion open in the project's **Browser** panel on the desktop. The browser setting for shell programs only applies to requests made by those programs.
 - A native web view your agents drive through MCP tools (navigate, click, type, read, screenshot) while you watch; take over any time.
 - **Browser profiles** keep logins apart: a client's Google and GitHub in one, yours in another. Projects follow the Global profile unless they pick their own (the profile chip in the browser's toolbar, or the project's menu); a worktree uses its project's, and agents' pages and sign-in pop-ups use the project's too. Settings → Browser → Profiles (macOS 14 or later, Windows, Linux).
 - Preview PDF, Word, PowerPoint, Excel, OpenDocument, RTF, delimited tables and images in Files. Legacy Office and OpenDocument previews focus on text, ZIP archives list their contents, and iWork files use their embedded preview when available. Open in the default app for full fidelity.

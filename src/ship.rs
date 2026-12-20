@@ -934,15 +934,14 @@ impl App {
                             let target = self
                                 .ship_agent_pane(project)
                                 .map(|(id, _)| id)
-                                .or_else(|| self.project(project).and_then(crate::project::Project::current_pane))
-                                .or_else(|| self.current_pane());
+                                .or_else(|| self.project(project).and_then(crate::project::Project::current_pane));
                             if let Some(target) = target {
                                 let ctx = self.ctx.clone();
                                 if self.send_prompt_to_pane(&ctx, target, &prompt, true) {
                                     let who = self.panes.get(&target).map(crate::pane::Pane::label).unwrap_or_else(|| t("terminal").to_string());
                                     self.toast_ok(tf("Sent failing CI logs to {}", &[&who]));
                                 } else {
-                                    self.toast_err(t("The target terminal is not running.").to_string());
+                                    self.toast_err(t("Select an available agent and try again.").to_string());
                                 }
                             } else {
                                 self.toast_err(t("No terminal pane available to receive failing CI logs.").to_string());
@@ -968,8 +967,7 @@ impl App {
                         let target = self
                             .ship_agent_pane(project)
                             .map(|(id, _)| id)
-                            .or_else(|| self.project(project).and_then(crate::project::Project::current_pane))
-                            .or_else(|| self.current_pane());
+                            .or_else(|| self.project(project).and_then(crate::project::Project::current_pane));
                         if let Some(target) = target {
                             let ctx = self.ctx.clone();
                             if self.send_prompt_to_pane(&ctx, target, &prompt, true) {
@@ -979,7 +977,7 @@ impl App {
                                     &[&crate::i18n::count(files.len(), t("1 conflicted file"), t("{} conflicted files")), &who],
                                 ));
                             } else {
-                                self.toast_err(t("The target terminal is not running.").to_string());
+                                self.toast_err(t("Select an available agent and try again.").to_string());
                             }
                         } else {
                             self.toast_err(t("No terminal pane available to resolve conflicts.").to_string());
@@ -1200,28 +1198,35 @@ impl App {
     /// latest with a task.
     pub fn ship_agent_pane(&self, project: ProjectId) -> Option<(PaneId, AgentKind)> {
         let current = self.current_pane().filter(|id| self.panes.get(id).is_some_and(|p| p.project == project));
-        let with_agent = |id: &PaneId| self.panes.get(id).filter(|_| !self.team.read_only(*id)).and_then(|p| p.tracker.agent.or(p.last_agent).map(|a| (*id, a)));
+        let with_agent = |id: &PaneId| {
+            let p = self.panes.get(id)?;
+            if !self.accepts_agent_context(*id) { return None; }
+            let agent = self.chats.get(id).map(|c| c.agent).or(p.tracker.agent).or(p.last_agent)?;
+            Some((*id, agent))
+        };
         if let Some(found) = current.as_ref().and_then(with_agent) {
             return Some(found);
         }
-        let mut panes: Vec<(&PaneId, &crate::pane::Pane)> = self.panes.iter().filter(|(_, p)| p.project == project && (p.task.is_some() || p.last_words.is_some())).collect();
-        panes.sort_by_key(|(_, p)| std::cmp::Reverse(p.tracker.since));
-        panes.iter().find_map(|(id, _)| with_agent(id))
+        self.panes.iter()
+            .filter(|(id, p)| p.project == project && (p.task.is_some() || p.last_words.is_some() || self.chats.contains_key(id)))
+            .filter_map(|(id, p)| with_agent(id).map(|target| (p.tracker.since, target)))
+            .max_by_key(|(since, (id, _))| (*since, *id))
+            .map(|(_, target)| target)
     }
 
     /// Sends what stopped the commit to the agent that wrote the code, as its next prompt.
     pub fn ship_ask_fix(&mut self, project: ProjectId, output: &str) {
-        let Some((pane, agent)) = self.ship_agent_pane(project) else { return };
+        let Some((pane, agent)) = self.ship_agent_pane(project) else {
+            self.toast_err(t("Select an available agent and try again.").into());
+            return;
+        };
         // The agent's prompt is in English whatever the app's language: so is the request.
         let text = format!("The commit was stopped by git:\n\n{output}\n\nPlease fix this so the commit can go through.");
-        if let Some(p) = self.panes.get_mut(&pane)
-            && p.alive()
-        {
-            let bytes = tc_term::widget::paste_bytes(&p.shared, &text);
-            p.input(bytes);
-            p.write(b"\r".to_vec());
-            self.actions.push(Action::FocusPane(pane));
+        let text = crate::profiles::redact_secrets(&text, &self.known_profile_secrets());
+        if self.send_prompt_to_pane(&self.ctx.clone(), pane, &text, true) {
             self.toast(tf("Sent to {}.", &[agent.label()]));
+        } else {
+            self.toast_err(t("Select an available agent and try again.").into());
         }
     }
 

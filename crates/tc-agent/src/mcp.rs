@@ -148,7 +148,7 @@ fn team_tools() -> Value {
         },
         {
             "name":"agent_answer",
-            "description":"Parent only. Answer the exact question from agent_status. For a message use answer. For a terminal question use the listed option index (and answer for a text field), or checked indices for multi-select. Never approves permissions, plans, trust or updates.",
+            "description":"Parent only. Answer the exact question from agent_status. For a message use answer. For a chat question use the listed option index, a text answer or checked indices for multi-select. Answer one step at a time using the latest question_id. Never approves permissions, plans, trust or updates.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["id","question_id"],"properties":{
                 "id":{"type":"integer","minimum":1},"question_id":{"type":"string"},
                 "answer":{"type":"string","minLength":1,"maxLength":4000},"option":{"type":"integer","minimum":0},

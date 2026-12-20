@@ -76,7 +76,7 @@ mkdir -p "$DEB/DEBIAN"
   echo "Installed-Size: $(du -sk "$TREE" | cut -f1)"
   # The window system and OpenGL libraries are loaded at run time; desktops have them.
   echo "Depends: libc6 (>= 2.28), libgcc-s1 | libgcc1, libxkbcommon0, libgl1 | libegl1"
-  # Pages in the Browser panel (the page helper); without it they open in the default browser.
+  # Pages in the Browser panel (the page helper).
   echo "Recommends: git, xdg-utils, xdg-desktop-portal, libwebkit2gtk-4.1-0"
   echo "Section: devel"
   echo "Priority: optional"
@@ -99,7 +99,7 @@ mkdir -p "$RPM"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
   echo "Recommends: git"
   echo "Recommends: xdg-utils"
   echo "Recommends: (webkit2gtk4.1 or libwebkit2gtk-4_1-0)"
-  # The page helper's libraries are not required (pages then open in the default browser).
+  # The page helper's libraries are optional for users who do not use the Browser panel.
   echo "%global __requires_exclude_from ^/usr/lib/ternarycode/.*$"
   # Prebuilt, already stripped binary: no debug package, no rebuilding.
   echo "%define debug_package %{nil}"

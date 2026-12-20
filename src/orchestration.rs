@@ -734,8 +734,10 @@ impl App {
         {
             return Err(t("Wait for the child session to be ready with the requested model.").into());
         }
+        if !self.send_background_chat_turn(id, text.to_owned(), assignment(text)) {
+            return Err(t("The agent is not connected. Try again after it connects.").into());
+        }
         self.team.started(id);
-        self.send_background_chat_turn(id, text.to_owned(), assignment(text));
         Ok(())
     }
 
@@ -927,6 +929,18 @@ impl App {
         if w.native.as_ref().is_none_or(|n| n["question_id"] != question_id) {
             return Err("No matching question. Check agent_status.".into());
         }
+        if child.mode == tc_core::model::PaneMode::Chat {
+            let token = self.chats.get(&id).and_then(|chat| chat.active_question_id())
+                .filter(|token| question_id.ends_with(&format!(":{token}")))
+                .ok_or("The chat question changed.")?;
+            if !self.answer_chat_step(id, &token, option, answer, checked) {
+                return Err("Invalid answer for this question.".into());
+            }
+            self.team.workers.get_mut(&id).unwrap().native = None;
+            self.team.inboxes.entry(parent).or_default().push(id, "answered", None);
+            ctx.request_repaint();
+            return Ok(json!({"answer_started":id,"question_id":question_id}));
+        }
         let generations = (owner.generation, child.generation);
         let provider = w.link.provider;
         let p = self.pane_prompt(id).filter(|p| p.kind == PromptKind::Question && child.tracker.status == Status::NeedsInput
@@ -956,8 +970,22 @@ impl App {
 
     pub(crate) fn sync_worker_questions(&mut self) {
         let mut changed = Vec::new();
+        let mut chat_questions = Vec::new();
         for (&id, w) in &mut self.team.workers {
             let Some(pane) = self.panes.get_mut(&id) else { continue };
+            if pane.mode == tc_core::model::PaneMode::Chat {
+                let token = self.chats.get(&id).filter(|c| !w.manual && w.question.is_none()
+                    && !w.mismatch() && c.agent == w.link.provider && c.driver_ready)
+                    .and_then(|c| c.active_question_id());
+                if let Some(token) = token {
+                    if !w.native.as_ref().is_some_and(|n| n["question_id"].as_str().is_some_and(|q| q.ends_with(&format!(":{token}")))) {
+                        chat_questions.push(id);
+                    }
+                } else {
+                    w.native = None;
+                }
+                continue;
+            }
             if w.manual || w.question.is_some() || pane.tracker.status != Status::NeedsInput || !pane.alive()
                 || pane.tracker.agent != Some(w.link.provider) || self.answer_jobs.contains_key(&id)
                 || !matches!(w.link.provider, AgentKind::Claude | AgentKind::Antigravity)
@@ -985,15 +1013,23 @@ impl App {
             if w.native.as_ref().is_some_and(|n| n["question_id"].as_str().is_some_and(|q| q.ends_with(&format!(":{}", p.id)))) { continue; }
             changed.push((id, p));
         }
-        if changed.is_empty() { return; }
+        if changed.is_empty() && chat_questions.is_empty() { return; }
         let keys = self.known_profile_secrets();
+        for id in chat_questions {
+            if let (Some(p), _) = self.chat_companion_prompt_and_activity(id, &keys)
+                && p.kind == PromptKind::Question
+            {
+                changed.push((id, p));
+            }
+        }
         for (id, p) in changed {
+            let source = if self.chats.contains_key(&id) { "chat" } else { "terminal" };
             let w = self.team.workers.get_mut(&id).unwrap();
             let key = crate::companion::random_token(12);
             let clean = |s: &str| profiles::redact_secrets(s, &keys);
             let options: Vec<_> = p.options.iter().filter(|o| matches!(o.role, OptionRole::Text | OptionRole::Neutral | OptionRole::Submit))
                 .map(|o| json!({"index":o.index,"label":clean(&o.label),"role":o.role,"checked":o.checked})).collect();
-            w.native = Some(json!({"source":"terminal","question_id":format!("{key}:{}",p.id),
+            w.native = Some(json!({"source":source,"question_id":format!("{key}:{}",p.id),
                 "text":clean(p.question.as_deref().unwrap_or(&p.title)), "multi":p.multi, "options":options}));
             self.team.inboxes.entry(w.link.parent).or_default().push(id, "question", None);
         }

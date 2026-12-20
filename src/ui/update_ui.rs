@@ -49,6 +49,7 @@ enum Msg {
 /// What the app should do after drawing the dialog.
 pub enum UpdateEvent {
     None,
+    OpenRelease(String),
     /// The update is ready: quit (after the usual confirmation) and let it install.
     Restart,
 }
@@ -512,7 +513,7 @@ impl Updater {
                         ui,
                         |ui| {
                             if dialogs::hint_link(ui, t("Open releases page")).clicked() {
-                                update::open_page(&format!("https://github.com/{}/releases/latest", update::REPO));
+                                event = UpdateEvent::OpenRelease(format!("https://github.com/{}/releases/latest", update::REPO));
                             }
                         },
                         |ui| {
@@ -526,6 +527,7 @@ impl Updater {
                     );
                 }
                 State::Available(release) => {
+                    let mut view_release = false;
                     dialogs::begin(ui, dialogs::W_FORM);
                     let mut sub = vec![tf("you have {}", &[CURRENT])];
                     if let Some(date) = &release.date {
@@ -573,7 +575,7 @@ impl Updater {
                         ui,
                         |ui| {
                             if dialogs::hint_link(ui, t("View on GitHub")).clicked() {
-                                update::open_page(&release.page);
+                                view_release = true;
                             }
                         },
                         |ui| {
@@ -585,8 +587,7 @@ impl Updater {
                                     install_release = Some(release.clone());
                                 }
                             } else if kit::button_keys(ui, kit::Kind::Primary, Some(icons::ARROW_SQUARE_OUT), t("Download…"), keys, false).clicked() || (asked && enter) {
-                                update::open_page(&release.page);
-                                close = true;
+                                event = UpdateEvent::OpenRelease(release.page.clone());
                             }
                             let later = kit::secondary(ui, None, t("Later")).on_hover_text(t("Later keeps it in the status bar."));
                             #[cfg(debug_assertions)]
@@ -596,6 +597,9 @@ impl Updater {
                             }
                         },
                     );
+                    if view_release {
+                        event = UpdateEvent::OpenRelease(release.page.clone());
+                    }
                 }
                 State::Downloading(release) => {
                     dialogs::begin(ui, dialogs::W_LIST);
@@ -677,7 +681,7 @@ impl Updater {
         if retry {
             self.check_now(ctx);
         }
-        if close {
+        if close || matches!(event, UpdateEvent::OpenRelease(_)) {
             self.close_dialog();
             if let Some(version) = self.skipped.take() {
                 settings.skipped_version = Some(version);
@@ -775,8 +779,10 @@ impl crate::app::App {
             let running_count = running.len();
             running.sort();
             running.dedup();
-            if let UpdateEvent::Restart = self.updater.show_dialog(ctx, &mut self.settings, running_count, &running) {
-                self.actions.push(crate::actions::Action::RestartToUpdate);
+            match self.updater.show_dialog(ctx, &mut self.settings, running_count, &running) {
+                UpdateEvent::Restart => self.actions.push(crate::actions::Action::RestartToUpdate),
+                UpdateEvent::OpenRelease(url) if url.starts_with("https://") => self.actions.push(crate::actions::Action::OpenWeb(url)),
+                _ => {}
             }
         }
         if (self.settings.skipped_version.clone(), self.settings.last_update_check) != before {

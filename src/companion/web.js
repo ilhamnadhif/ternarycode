@@ -93,14 +93,23 @@ function chrome(){
 }
 
 // Only formatting tokens become HTML. All provider and project text is escaped.
+// Use buttons so a modifier click cannot send chat links to the phone's browser.
+function webLink(label,url){
+  return `<button type="button" class="web-link" data-act="open-link" data-url="${esc(url)}" title="Open in TernaryCode · ${esc(url)}">${esc(label)}</button>`;
+}
 function inline(s,links=true){
-  return s.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\/[^)\s]+\))/g).map((t,i)=>{
+  return s.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\/(?:[^()\s]|\([^()\s]*\))+\)|\bhttps?:\/\/[^\s<>"`]+)/gi).map((t,i)=>{
     if(i%2===0)return esc(t);
     if(t[0]==="`")return "<code>"+esc(t.slice(1,-1))+"</code>";
-    if(t[0]==="*")return "<strong>"+esc(t.slice(2,-2))+"</strong>";
-    const [label,url]=t.slice(1,-1).split("](");
-    if(!links)return esc(label);
-    return /^https?:\/\//.test(url)?`<a rel="noopener noreferrer" target="_blank" href="${esc(url)}">${esc(label)}</a>`:esc(t);
+    if(t[0]==="*")return "<strong>"+inline(t.slice(2,-2),links)+"</strong>";
+    if(t[0]==="["){
+      const end=t.indexOf("]("),label=t.slice(1,end);
+      return links?webLink(label,t.slice(end+2,-1)):esc(label);
+    }
+    if(!links)return esc(t);
+    let url=t.replace(/[.,;:!?\]}]+$/,"");
+    if(url.endsWith(")")&&url.split(")").length>url.split("(").length)url=url.slice(0,-1);
+    return webLink(url,url)+esc(t.slice(url.length));
   }).join("");
 }
 function markdown(s){
@@ -131,7 +140,7 @@ function chatBody(p){
   for(let i=0;i<items.length;i++){
     const m=items[i];
     if(m.role==="user"){
-      parts.push(`<div class="user">${esc(m.text)}${m.files.map(f=>`<div class="small">${esc(f)}</div>`).join("")}</div>`);
+      parts.push(`<div class="user">${inline(m.text)}${m.files.map(f=>`<div class="small">${esc(f)}</div>`).join("")}</div>`);
     }else if(m.role==="assistant"){
       const stats=[m.model,m.ms?Math.round(m.ms/100)/10+"s":"",m.tokens?fmtTokens(m.tokens)+" tok":""].filter(Boolean).join(" · ");
       parts.push(`<article class="answer"><div class="byline">${agentTile(paneAgentKey(p))}${esc(agentName(p))}<span class="small clip">${esc(stats)}</span>
@@ -496,6 +505,10 @@ async function action(button){
   const pane=p?.id;
   if(act==="tab"){tab=button.dataset.tab;modal=opening=null;full=false;}
   else if(act==="focus")activate(id);
+  else if(act==="open-link"){
+    await input(pane,"open_link",button.dataset.url);
+    showToast("Sent to TernaryCode Browser");
+  }
   else if(act==="open-settings")modal={type:"settings"};
   else if(act==="close-settings")modal=null;
   else if(act==="open-spawn")openSpawn(id||p?.project_id);

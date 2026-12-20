@@ -1059,6 +1059,25 @@ impl App {
         if self.settings.failover.mode != FailoverMode::Auto { return; }
         let Some(id) = self.target_pane() else { return };
         let Some(pane) = self.panes.get(&id) else { return };
+        // A structured turn can fail before another login becomes available
+        // or while the user is still in manual mode. Never infer interruption
+        // from account-wide usage or replay a newer turn in that same pane.
+        if pane.mode == tc_core::model::PaneMode::Chat {
+            let Some(banner) = &pane.rate_limit else { return };
+            let Some(chat) = self.chats.get(&id) else { return };
+            if pane.rate_limit_dismissed || banner.transfer_blocked || banner.auto_switched_to.is_some()
+                || banner.reset_at <= now || pane.last_prompt.is_some_and(|t| t > banner.created_at)
+                || chat.turn_state != tc_chat::TurnState::Idle || chat.agent != banner.agent
+                || chat.session_id != banner.session_id || chat.pending_approval.is_some() || chat.pending_question.is_some()
+                || self.resolved_pane_profile_id(pane, chat.agent, profiles).as_deref() != Some(&banner.from_profile)
+            {
+                return;
+            }
+            if let Some(next) = self.failover_target(id, profiles, &banner.from_profile, chat.agent, now) {
+                self.auto_resume(ctx, id, &next, now);
+            }
+            return;
+        }
         let Some(agent) = pane.tracker.agent.filter(|a| profiles::supports_profile(*a)) else { return };
         if !pane.alive() || pane.has_pending_command() || pane.draft_blocks_switch(agent) || pane.rate_limit_dismissed
             || pane.limit_ignore_until.is_some_and(|at| at > now)
@@ -1118,6 +1137,7 @@ impl App {
         self.switch_pane_profile_and_resume(ctx, id, next, true);
         if let Some(pane) = self.panes.get_mut(&id) && let Some(banner) = pane.rate_limit.as_mut() {
             if pane.mode == tc_core::model::PaneMode::Chat && banner.auto_switched_to.as_deref() == Some(next) {
+                banner.created_at = now;
                 return;
             }
             if let Some(target) = pane.switch_launch.as_ref().filter(|s| s.profile == next) {
@@ -1210,6 +1230,43 @@ impl App {
             }
         }
         self.push_companion_now();
+    }
+
+    /// A driver that exits before Ready never accepted the resumed session.
+    /// Reopen the source copy without importing the failed destination's files
+    /// or submitting another turn. A fresh generation ignores late events.
+    pub(crate) fn restore_failed_chat_resume(&mut self, id: PaneId) -> bool {
+        let Some(chat) = self.chats.get_mut(&id) else { return false };
+        let Some(source) = chat.resume_source.take() else { return false };
+        let Some(pane) = self.panes.get_mut(&id) else { return false };
+        let Some(target) = pane.active_profile.clone() else { return false };
+        if chat.driver_ready || source == target { return false; }
+        let agent = chat.agent;
+        let project = pane.project;
+        let message = tf("Could not start {}. Returned to {} without resending the task.", &[&target, &source]);
+        chat.stop_driver();
+        chat.turn_state = tc_chat::TurnState::Idle;
+        chat.push_system(message.clone(), true);
+        pane.active_profile = Some(source.clone());
+        if let Some(banner) = &mut pane.rate_limit {
+            banner.transfer_blocked = true;
+            banner.auto_switched_to = None;
+        }
+        pane.tracker.apply(tc_core::status::Event::RateLimited { message: Some(message.clone()) }, Instant::now());
+        if self.team.link(id).is_some() {
+            self.team.switching(id, &source, agent);
+        } else if let Some(proj) = self.project_mut(project)
+            && proj.active_profile.as_deref() == Some(&target)
+        {
+            proj.active_profile = Some(source.clone());
+        }
+        self.sync_chat_pane_sdk_for_profile(id, agent, &source);
+        self.ensure_chat_driver_silent(id);
+        self.push_agent_log(LogLevel::Err, Some(project), Some(id), Some(target), message.clone());
+        self.toast_err(message);
+        self.mark_dirty();
+        self.push_companion_now();
+        true
     }
 
     /// Switches `pane_id` to `target_profile_id`, copies session history or writes a context
@@ -1475,9 +1532,9 @@ impl App {
             self.sync_chat_pane_sdk_for_profile(pane_id, target.agent, &target.id);
             self.ensure_chat_driver(pane_id);
         }
-        if auto && keep_sid {
+        let submitted = if auto && keep_sid {
             self.send_background_chat_turn(pane_id, t("Continue the interrupted task").into(),
-                "Continue the last task interrupted by the usage limit. Check what already completed and do not repeat completed actions.".into());
+                "Continue the last task interrupted by the usage limit. Check what already completed and do not repeat completed actions.".into())
         } else if auto_handoff_resume {
             let prompt = format!(
                 "Continue the interrupted task from {} ({}). Pick up right where the previous agent stopped.",
@@ -1488,9 +1545,23 @@ impl App {
                 pane_id,
                 format!("Continue task from {}", from_profile_id),
                 prompt,
-            );
+            )
+        } else {
+            true
+        };
+        if auto && keep_sid && let Some(chat) = self.chats.get_mut(&pane_id) {
+            chat.resume_source = Some(from_profile_id);
+            if !submitted && self.restore_failed_chat_resume(pane_id) { return; }
         }
-        let msg = if auto && handed_over {
+        let msg = if !submitted {
+            // The new login is active, but the driver rejected the continuation.
+            // Do not retry blindly or replace the user's draft with that prompt.
+            let note = tf("Switched to {}, but the task did not resume. Check the connection and selected model before continuing.", &[&target.id]);
+            if let Some(chat) = self.chats.get_mut(&pane_id) {
+                chat.push_system(note.clone(), true);
+            }
+            note
+        } else if auto && handed_over {
             format!("Auto-handed over to {} ({})", target.agent.label(), target.id)
         } else if auto {
             format!("Auto-switched to {}", target.id)
@@ -1506,7 +1577,7 @@ impl App {
             Some(target.id.clone()),
             msg.clone(),
         );
-        self.toast_ok(msg);
+        if submitted { self.toast_ok(msg); } else { self.toast_err(msg); }
         self.force_usage_refresh_now(ctx, target.agent == AgentKind::Antigravity);
         self.mark_dirty();
         self.push_companion_now();
@@ -1533,6 +1604,22 @@ impl App {
         true
     }
 
+    /// Both Run Agent and the session list can select an existing thread
+    /// while the user is looking at another tab. Reveal it after a successful
+    /// transfer only. Automatic failover must never move focus.
+    pub(crate) fn reveal_open_session(&mut self, ctx: &egui::Context, id: PaneId, profile: Option<&str>) {
+        let Some(pane) = self.panes.get(&id) else { return };
+        if pane.tracker.agent.or(pane.last_agent) == Some(AgentKind::Codex)
+            && let Some(dest) = profile
+            && self.resolved_pane_profile_id(pane, AgentKind::Codex, &self.effective_profiles()).as_deref() != Some(dest)
+        {
+            self.switch_pane_profile_and_resume(ctx, id, dest, false);
+            if self.panes.get(&id).and_then(|p| p.active_profile.as_deref()) != Some(dest) { return; }
+        }
+        self.ensure_terminals_visible();
+        self.focus_pane(id);
+    }
+
     /// Resumes a session directly from the project-nested sidebar tree (or Mobile Companion) in
     /// one click without a pre-launch modal.
     pub fn resume_project_session(
@@ -1554,14 +1641,7 @@ impl App {
             .find(|p| p.is_live() && p.project == project && p.tracker.agent == Some(agent) && p.agent_session.as_deref() == Some(session_id.as_str()))
             .map(|p| p.id)
         {
-            if agent == AgentKind::Codex && let Some(dest) = &profile_id
-                && self.resolved_pane_profile_id(&self.panes[&live], agent, &self.effective_profiles()).as_ref() != Some(dest)
-            {
-                self.switch_pane_profile_and_resume(ctx, live, dest, false);
-            } else {
-                self.ensure_terminals_visible();
-                self.focus_pane(live);
-            }
+            self.reveal_open_session(ctx, live, profile_id.as_deref());
             return;
         }
         self.active = Some(project);
@@ -2098,13 +2178,13 @@ impl App {
                         // Keep the desktop draft and its local attachments separate. A remote
                         // submission must not take keyboard focus from the desktop user.
                         self.ensure_chat_session(pane);
-                        let qp = crate::chat::QueuedPrompt { text: clean.to_owned(), attachments: vec![] };
-                        if let Some(chat) = self.chats.get_mut(&pane)
-                            && chat.turn_state.is_busy()
+                        if !self.submit_chat_context(pane, clean)
+                            && let Some(chat) = self.chats.get_mut(&pane)
                         {
-                            chat.queued_prompts.push_back(qp);
-                        } else {
-                            self.chat_send_queued_prompt(pane, qp);
+                            // The HTTP request was already accepted. Keep the message visible.
+                            chat.queued_prompts.push_back(crate::chat::QueuedPrompt {
+                                text: clean.into(), attachments: vec![],
+                            });
                         }
                     } else if !clean.is_empty() {
                         self.send_prompt_to_pane(ctx, pane, clean, false);
@@ -2151,6 +2231,11 @@ impl App {
                 self.push_companion_now();
             }
             CompanionCmd::ChatAction { pane, action, value } => self.companion_chat_action(pane, &action, value),
+            CompanionCmd::OpenLink { pane, url } => {
+                if let Some(p) = self.panes.get(&pane) {
+                    self.open_web_in(p.project, &url, true);
+                }
+            }
             CompanionCmd::MarkSeen(id) => self.actions.push(crate::actions::Action::MarkSeen(id)),
             CompanionCmd::QuickAction { pane, kind } => {
                 if self.team.read_only(pane) { return; }
@@ -2178,11 +2263,8 @@ impl App {
                                     .find(|o| o.decision == tc_chat::ApprovalDecision::Deny)
                                     .map(|o| o.id.clone());
                                 self.chat_resolve_approval(pane, app.request_id, tc_chat::ApprovalDecision::Deny, opt_id);
-                            } else if let Some(c) = self.chats.get_mut(&pane)
-                                && c.pending_question.is_some()
-                            {
-                                c.pending_question = None;
-                                c.turn_state = tc_chat::TurnState::Idle;
+                            } else if self.chats.get(&pane).is_some_and(|c| c.pending_question.is_some()) {
+                                self.chat_dismiss_question(pane);
                             }
                         }
                         QuickRemoteAction::Interrupt => {
@@ -3135,12 +3217,12 @@ impl App {
     /// Silently reconnects open Antigravity Chat drivers under the active OS keyring account while
     /// updating SDK model catalogs in place immediately and keeping `TurnState::Idle` (no session
     /// restart UI). Busy panes finish their active turn cleanly and reconnect right after `TurnCompleted`.
-    fn reconnect_agy_chats_seamlessly(&mut self, target_profile_id: &str) -> (usize, usize) {
+    fn reconnect_agy_chats_seamlessly(&mut self, target_profile_id: &str, already_connected: Option<PaneId>) -> (usize, usize) {
         let agy_panes: Vec<(PaneId, bool)> = self
             .panes
             .values()
             .filter_map(|p| {
-                if p.mode != tc_core::model::PaneMode::Chat {
+                if already_connected == Some(p.id) || p.mode != tc_core::model::PaneMode::Chat {
                     return None;
                 }
                 let chat = self.chats.get(&p.id)?;
@@ -3180,7 +3262,7 @@ impl App {
     /// preserving each pane's existing conversation session and history.
     pub fn agy_restart_idle_chats(&mut self) {
         let active_id = self.active_agy_profile_id().unwrap_or_else(|| "agy1".to_string());
-        let (reconnected, deferred_busy) = self.reconnect_agy_chats_seamlessly(&active_id);
+        let (reconnected, deferred_busy) = self.reconnect_agy_chats_seamlessly(&active_id, None);
         if reconnected > 0 && deferred_busy > 0 {
             self.toast_ok(format!(
                 "Reconnected {reconnected} Antigravity chat(s) on the same session ({deferred_busy} busy turn(s) will reconnect when done)."
@@ -3243,6 +3325,7 @@ impl App {
                 self.agy_switched_at = Some(SystemTime::now());
                 invalidate_agy_quota_cache();
                 self.force_usage_refresh_now(ctx, true);
+                let mut connected = None;
                 if let Some((handoff_pane, generation, session, handoff_id)) = self.pending_agy_pane_handoff.take()
                     && handoff_id == id
                     && self.panes.get(&handoff_pane).is_some_and(|p| p.is_live() && p.generation == generation
@@ -3254,9 +3337,16 @@ impl App {
                         .is_some_and(|c| c.turn_state.is_busy());
                     if !is_busy {
                         self.switch_pane_profile_and_resume(ctx, handoff_pane, &handoff_id, false);
+                        // The switch already launched a new ACP driver. Restarting it
+                        // here would interrupt session/load and invalidate its events.
+                        if self.chats.get(&handoff_pane).is_some_and(|c| c.driver.is_some()
+                            && c.agent == AgentKind::Antigravity && c.driver_profile_id.as_ref() == Some(&id))
+                        {
+                            connected = Some(handoff_pane);
+                        }
                     }
                 }
-                self.reconnect_agy_chats_seamlessly(&id);
+                self.reconnect_agy_chats_seamlessly(&id, connected);
                 self.toast_ok(tf("Antigravity device login: {}. Refreshing quota…", &[&id]));
             }
             crate::agy_vault::AgyVaultOutcome::PreparedProfileLogin {
@@ -3332,7 +3422,7 @@ impl App {
                     rt.usage.signed_in = Some(true);
                 }
                 self.force_usage_refresh_now(ctx, true);
-                let _ = self.reconnect_agy_chats_seamlessly(&id);
+                let _ = self.reconnect_agy_chats_seamlessly(&id, None);
                 self.toast_ok(format!("Signed in to {id} and saved to OS keyring vault."));
             }
             crate::agy_vault::AgyVaultOutcome::LoginIncomplete { id } => {
@@ -3358,7 +3448,7 @@ impl App {
                 self.agy_unauthenticated.remove(&id);
                 self.agy_live_acl_migration_attempted = false;
                 self.force_usage_refresh_now(ctx, true);
-                let _ = self.reconnect_agy_chats_seamlessly(&id);
+                let _ = self.reconnect_agy_chats_seamlessly(&id, None);
                 self.toast_ok(format!("Restored {id} credential into OS keyring."));
             }
             crate::agy_vault::AgyVaultOutcome::LiveAclMigrated { migrated } => {

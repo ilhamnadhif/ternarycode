@@ -3574,7 +3574,7 @@ impl App {
                         continue;
                     }
                     live.cmd_sent = true;
-                    start.push((pane_id, live.auto.prompt.clone()));
+                    start.push((id, pane_id, live.auto.prompt.clone()));
                 } else if live.cmd_sent && chat.turn_state == tc_chat::TurnState::Idle {
                     match pane.tracker.status {
                         tc_core::status::Status::Done => to_finish.push((id, false, true, None)),
@@ -3640,8 +3640,10 @@ impl App {
             }
         }
 
-        for (pane, text) in start {
-            self.send_background_chat_turn(pane, text.clone(), text);
+        for (id, pane, text) in start {
+            if !self.send_background_chat_turn(pane, text.clone(), text) {
+                to_finish.push((id, false, false, Some(t("The agent is not connected. Try again after it connects.").into())));
+            }
         }
         if !to_finish.is_empty() {
             for (id, cancelled, exit_ok, err) in to_finish {

@@ -152,6 +152,7 @@ Mode Live dan Background memakai pilihan yang tersimpan. Jika model dipilih, per
 
 ![Halaman login project di panel Browser, di samping Claude Code yang minta izin menjalankan tes](docs/screenshots/browser.png)
 
+- Tautan web di chat, terminal, dan web pendamping terbuka di panel **Browser** proyek di desktop. Setelan browser untuk program shell hanya berlaku saat program tersebut meminta browser.
 - Web view native yang dikendalikan agent lewat tool MCP (navigasi, klik, ketik, baca, screenshot) sementara Anda menonton; ambil alih kapan saja.
 - Panel Files menampilkan PDF, Word, PowerPoint, Excel, OpenDocument, RTF, tabel, dan gambar. Pratinjau Office lama dan OpenDocument berfokus pada teks. ZIP menampilkan daftar isi, sedangkan iWork menggunakan pratinjau bawaan jika tersedia. Gunakan aplikasi default untuk tampilan asli.
 

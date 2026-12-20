@@ -1101,13 +1101,6 @@ fn remove_leftovers_beside(bundle: &Path, id: &str) {
     }
 }
 
-/// Opens a web page (https only) in the default browser.
-pub fn open_page(url: &str) {
-    if url.starts_with("https://") {
-        crate::platform::open_url(url);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
