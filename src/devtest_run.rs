@@ -2207,8 +2207,33 @@ Fitur apa saja yang ingin disertakan?
                 eprintln!("DEVTEST LOG: card={card:?} allow={allow:?} deny={deny:?}");
                 self.devtest.check(ok, "expect-approval-unclipped: Allow/Deny fully inside card with symmetrical bottom padding");
             }
+            "expect-chat-title" => {
+                let ok = self.current_pane().is_some_and(|id| {
+                    self.leaf_label(id) == arg && self.active_project()
+                        .and_then(|pr| self.session_row(pr.id, pr.active_tab, id))
+                        .is_some_and(|row| row.title == arg)
+                });
+                self.devtest.check(ok, &format!("chat and sidebar title: {arg}"));
+            }
+            "expect-session-rows" => {
+                let compact = arg == "compact";
+                let row = self.current_pane().and_then(|id| devtest::rect_of(&format!("session-pane:{id}")));
+                let ok = matches!(arg, "compact" | "detail") && self.settings.compact_sessions == compact
+                    && row.is_some_and(|row| (row.height() < 32.0) == compact);
+                self.devtest.check(ok, &format!("session row density {arg}"));
+            }
+            "expect-tree-detached" => {
+                let ok = arg.split_once(' ').is_some_and(|(child, branch)| {
+                    let (Ok(child), Ok(branch)) = (child.parse(), branch.parse()) else { return false };
+                    self.panes.get(&branch).and_then(|p| p.branch).is_some_and(|b| b.source.is_none())
+                        && self.panes.contains_key(&child) && self.team.link(child).is_none() && !self.team.read_only(child)
+                });
+                self.devtest.check(ok, "clearing the parent detaches the child and preserves the independent branch");
+            }
             "expect-chat-branch" => {
-                let ok = self.current_pane().and_then(|id| self.chats.get(&id)).is_some_and(|c| {
+                let ok = self.current_pane().is_some_and(|id| self.panes[&id].branch.and_then(|b| b.source)
+                    .is_some_and(|parent| self.chats.get(&parent).is_some_and(|c| c.composer_text == "unsent draft")))
+                    && self.current_pane().and_then(|id| self.chats.get(&id)).is_some_and(|c| {
                     c.session_id.is_none() && c.composer_text.is_empty() && c.pending_handoff.as_ref()
                         .is_some_and(|h| h.inline_context.contains("Native chat reply") && !h.inline_context.contains("unsent draft"))
                 }) && self.chats.values().any(|c| c.composer_text == "unsent draft" && c.session_id.is_some());

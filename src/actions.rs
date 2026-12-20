@@ -114,6 +114,7 @@ pub enum Action {
     SplitDown,
     ClosePane,
     ClosePaneId(PaneId),
+    ClosePaneNow(PaneId),
     FocusPane(PaneId),
     NextPane,
     PrevPane,

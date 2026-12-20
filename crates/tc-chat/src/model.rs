@@ -523,6 +523,7 @@ pub enum ToolKind {
     Search,
     Web,
     Mcp,
+    Subagent,
     Other,
 }
 
@@ -833,6 +834,8 @@ pub fn parse_plan_steps_json(v: &Value) -> Vec<PlanStep> {
 /// Events emitted asynchronously from a driver back to the UI thread.
 #[derive(Clone, Debug)]
 pub enum ChatEvent {
+    /// One update per provider thread. A successful tool call need not mean the agent is done.
+    Subagent { thread: String, task: Option<String>, status: Option<String>, message: Option<String> },
     Ready {
         session_id: Option<String>,
         models: Vec<ModelOption>,
@@ -963,7 +966,9 @@ pub fn diff_line_counts(diff: &str) -> (usize, usize) {
 /// Classifies a tool name from Claude/Codex/ACP into a canonical [`ToolKind`].
 pub fn classify_tool(name: &str) -> ToolKind {
     let low = name.to_ascii_lowercase();
-    if low.contains("bash") || low.contains("shell") || low.contains("exec") || low.contains("command") || low.contains("terminal") {
+    if matches!(low.as_str(), "agent" | "task" | "invoke_subagent") {
+        ToolKind::Subagent
+    } else if low.contains("bash") || low.contains("shell") || low.contains("exec") || low.contains("command") || low.contains("terminal") {
         ToolKind::Bash
     } else if low.contains("edit") || low.contains("write") || low.contains("patch") || low.contains("filechange") || low.contains("replace") {
         ToolKind::Edit

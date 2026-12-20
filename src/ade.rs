@@ -2261,6 +2261,7 @@ impl App {
     pub fn handle_companion_cmd(&mut self, ctx: &egui::Context, cmd: CompanionCmd) {
         match cmd {
             CompanionCmd::SendInput { pane, text, enter } => {
+                if self.team.read_only(pane) { return; }
                 if self.pane_mode(pane) == tc_core::model::PaneMode::Chat {
                     if let Some(p) = self.panes.get_mut(&pane) {
                         p.remote_opened = true;

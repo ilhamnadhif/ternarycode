@@ -487,9 +487,7 @@ impl App {
                 } else if device && self.agy_quota_fail_streak > 0 {
                     #[cfg(debug_assertions)]
                     crate::devtest::record(format!("usage-sync-failed:{}", pr.id), r);
-                    if let Some(next) = self.agy_quota_retry_at.and_then(|at| at.checked_duration_since(now)) {
-                        tf("Sync failed · retry in {}", &[&short_countdown(next.as_secs())])
-                    } else { t("Sync failed").into() }
+                    t("Sync failed").into()
                 } else {
                     usage.source
                 };
@@ -532,11 +530,6 @@ impl App {
                 }
                 if current && saved {
                     line(ui, t("This tab started with this login. Its current login is unverified."), p.text_muted, style::medium(style::LABEL), 16.0);
-                }
-                if let Some(detail) = self.profile_status_detail(&rt, now) {
-                    line(ui, &detail, p.rate_limited, style::medium(style::SMALL), 16.0);
-                } else if current && (exhausted || !pr.enabled) {
-                    line(ui, if !pr.enabled { t("Account disabled") } else { t("Quota exhausted") }, p.warn, style::medium(style::SMALL), 16.0);
                 }
             });
     }

@@ -184,6 +184,8 @@ pub struct RunOptions {
 
 pub enum Dialog {
     Delegate(Box<ui::delegate::Form>),
+    SessionTree(PaneId),
+    WorkerMessage { parent: PaneId, child: PaneId, generation: u64, question: Option<String>, text: String, error: String },
     /// The folder typed, a name, the preset to run once it is added (0 = none), and what was
     /// found at the folder (the path checked, and a line about it).
     AddProject { path: String, name: String, then: usize, found: Option<(String, Option<String>)> },
@@ -1453,6 +1455,7 @@ impl App {
                     // Asleep: a shell starts when the pane is first shown (or typed into).
                     let mut pane = Pane::new(id, saved.id, cwd, size, &self.spawn_ctx(ctx, None), false);
                     pane.title = info.title.clone();
+                    pane.branch = info.branch.filter(|_| info.worker.is_none());
                     pane.preset = info.preset.clone();
                     pane.active_profile = info.profile.clone().filter(|id| {
                         info.agent.is_none_or(crate::profiles::supports_profile)
@@ -1484,6 +1487,7 @@ impl App {
                         && let Some(agent) = saved.agent.or(info.agent).filter(|a| tc_chat::supported(*a))
                     {
                         pane.mode = info.mode;
+                        pane.first_task.clone_from(&info.prompt_title);
                         pane.resume = None;
                         pane.last_agent = Some(agent);
                         pane.tracker.agent = Some(agent);
@@ -1526,6 +1530,7 @@ impl App {
             }
             project.active_tab = restored.active.min(project.tabs.len() - 1);
             self.team.restore(&project, &pane_info);
+            self.restore_branch_links(&project);
             // The panel's pages, asleep until shown: those saved in it (in its order), then those
             // taken out of tabs.
             let mut pages: Vec<PaneId> = saved.panes.iter().filter(|p| p.browser.is_some() && !restored.pages.contains(&p.id)).map(|p| p.id).collect();
@@ -1589,9 +1594,11 @@ impl App {
                         .map(|pane| PaneSave {
                             id: pane.id,
                             worker: self.team.link(pane.id).cloned(),
+                            branch: pane.branch,
                             session_id: pane.agent_session.clone().filter(|s| tc_agent::sessions::valid_session_id(s)),
                             cwd: Some(pane.cwd.clone()),
                             title: pane.title.clone(),
+                            prompt_title: pane.first_task.clone().filter(|_| pane.mode == tc_core::model::PaneMode::Chat),
                             agent: pane.last_agent,
                             preset: pane.preset.clone(),
                             profile: pane.active_profile.clone(),
@@ -1774,13 +1781,13 @@ impl App {
 
     /// The pane commands act on, when an agent can start in it (Run Agent's "This Tab").
     pub fn idle_command_pane(&self) -> Option<PaneId> {
-        self.command_pane().filter(|id| self.panes.get(id).is_some_and(Pane::takes_agent))
+        self.command_pane().filter(|id| self.team.link(*id).is_none() && self.panes.get(id).is_some_and(Pane::takes_agent))
     }
 
     /// Same as [`idle_command_pane`], also including an idle shell adopted across an app update
     /// (respawned cleanly in-place when explicitly chosen in the Run Agent dialog).
     pub fn run_dialog_idle_pane(&self) -> Option<PaneId> {
-        self.command_pane().filter(|id| self.panes.get(id).is_some_and(Pane::takes_agent_with_respawn))
+        self.command_pane().filter(|id| self.team.link(*id).is_none() && self.panes.get(id).is_some_and(Pane::takes_agent_with_respawn))
     }
 
     /// The project "this project" commands act on (new tab, agents): the command pane's (a
@@ -1855,7 +1862,7 @@ impl App {
     /// encoding, focuses the terminal, and optionally submits with a delayed `\r` (220 ms) so
     /// modern agent TUI paste-burst detectors submit instead of inserting a literal newline.
     pub(crate) fn send_prompt_to_pane(&mut self, ctx: &egui::Context, target: PaneId, text: &str, submit: bool) -> bool {
-        if text.trim().is_empty() || !self.panes.contains_key(&target) {
+        if text.trim().is_empty() || !self.panes.contains_key(&target) || self.team.read_only(target) {
             return false;
         }
         // Pure Chat UI panes receive prompts directly in the composer or dispatch/queue them live.
@@ -2200,6 +2207,12 @@ impl App {
 
     // ----- focus ------------------------------------------------------------------------------
 
+    fn reveal_sidebar_project(&mut self, id: ProjectId) {
+        let parent = self.project(id).and_then(|p| p.parent);
+        if let Some(pr) = self.project_mut(id) { pr.folded = false; }
+        if let Some(pr) = parent.and_then(|id| self.project_mut(id)) { pr.folded = false; }
+    }
+
     pub fn focus_pane(&mut self, pane: PaneId) {
         if let Some(fid) = self.ctx.memory(|m| m.focused())
             && self.is_files_tree_widget(fid)
@@ -2220,11 +2233,21 @@ impl App {
             return;
         };
         self.last_panel_close_at = None;
+        self.reveal_sidebar_project(project);
+        // A direct jump from the manager should reveal the whole source path.
+        let mut cursor = pane;
+        while let Some(source) = self.session_parent(cursor) {
+            self.sidebar_folded.remove(&format!("session:{source}"));
+            cursor = source;
+        }
         if let Some(p) = self.project_mut(project)
             && let Some(tab) = p.tab_of(pane)
         {
             p.active_tab = tab;
             p.tabs[tab].focused = pane;
+            if p.tabs[tab].zoomed.is_some_and(|visible| visible != pane) {
+                p.tabs[tab].zoomed = None;
+            }
         }
         self.active = Some(project);
         self.show_focus();
@@ -2908,6 +2931,7 @@ impl App {
                     }
                 }
                 AppMsg::DelayedSubmit(pane, generation, agent) => {
+                    if self.team.read_only(pane) { continue; }
                     if let Some(p) = self.panes.get_mut(&pane).filter(|p| p.alive() && p.generation == generation)
                         && agent.is_none_or(|(kind, pgid)| p.agent_foreground_group(kind) == Some(pgid))
                     {
@@ -3577,6 +3601,7 @@ impl App {
     }
 
     pub(crate) fn drop_pane(&mut self, id: PaneId) {
+        self.detach_branch_links(id);
         self.team.remove(id);
         if let Some(mut chat) = self.chats.remove(&id) {
             chat.stop_driver();
@@ -3807,6 +3832,44 @@ impl App {
         }
         self.mark_dirty();
         self.fit_to_focus(ctx, project_id, false);
+    }
+
+    /// Close controls share one impact check. Native chats and delegated children do not
+    /// necessarily have a foreground PTY, so Pane::busy_with alone cannot protect them.
+    fn close_impact(&self, id: PaneId) -> Vec<Busy> {
+        let mut out = Vec::new();
+        if let Some(pane) = self.panes.get(&id) {
+            if let Some(what) = pane.busy_with() {
+                out.push(Busy { text: what, file: false });
+            }
+            if let Some(chat) = self.chats.get(&id) {
+                if chat.turn_state.is_busy() {
+                    out.push(Busy { text: format!("{} · active turn", chat.agent.label()), file: false });
+                } else if !chat.composer_text.trim().is_empty() || !chat.attachments.is_empty() {
+                    out.push(Busy { text: format!("{} · unsent draft", chat.agent.label()), file: false });
+                }
+            }
+            for child in self.team.children(id) {
+                if let Some(child_pane) = self.panes.get(&child) {
+                    let state = self.team.state(child).unwrap_or("active");
+                    out.push(Busy {
+                        text: format!("{} · child {} ({state})", child_pane.name(), child),
+                        file: false,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn request_close_pane(&mut self, id: PaneId) {
+        let impact = self.close_impact(id);
+        if impact.is_empty() {
+            self.actions.push(Action::ClosePaneNow(id));
+        } else {
+            let name = self.panes.get(&id).map_or_else(|| t("session").to_string(), |p| p.name());
+            self.dialog = Some(Dialog::ConfirmClosePane(id, format!("{} · {}", name, impact.iter().map(|x| x.text.as_str()).collect::<Vec<_>>().join(", "))));
+        }
     }
 
     /// Starts a preset in a new pane of the active project: beside the current pane while the
@@ -4621,6 +4684,7 @@ impl App {
             Action::OpenTarget(target) => self.open_target(ctx, &target),
             Action::SelectProject(id) => {
                 if let Some(path) = self.project(id).map(|p| p.path.clone()) {
+                    self.reveal_sidebar_project(id);
                     // A folder that could not be watched (not there at launch) is tried again.
                     self.watchers.watch(id, path, self.app_tx.clone(), ctx.clone());
                     self.active = Some(id);
@@ -4797,12 +4861,7 @@ impl App {
                     .active_project()
                     .and_then(|p| p.tabs.get(i))
                     .map(|tab| {
-                        tab.layout
-                            .panes()
-                            .iter()
-                            .filter_map(|id| self.panes.get(id).and_then(Pane::busy_with))
-                            .map(|text| Busy { text, file: false })
-                            .collect()
+                        tab.layout.panes().iter().flat_map(|id| self.close_impact(*id)).collect()
                     })
                     .unwrap_or_default();
                 if busy.is_empty() {
@@ -4815,7 +4874,7 @@ impl App {
             Action::ClosePanesNow(panes) => {
                 for id in panes {
                     if self.panes.contains_key(&id) {
-                        self.close_pane(ctx, id);
+                        self.request_close_pane(id);
                     }
                 }
             }
@@ -4825,9 +4884,13 @@ impl App {
                     .and_then(|p| p.tabs.get(i))
                     .map(|t| t.layout.panes())
                     .unwrap_or_default();
-                // Closing each pane keeps the project's last tab with a fresh shell, as ⌘W does.
-                for id in panes {
-                    self.close_pane(ctx, id);
+                let impact: Vec<_> = panes.iter().flat_map(|id| self.close_impact(*id)).collect();
+                if impact.is_empty() {
+                    for id in panes {
+                        self.close_pane(ctx, id);
+                    }
+                } else {
+                    self.dialog = Some(Dialog::ConfirmCloseTab(panes, impact));
                 }
             }
             Action::MovePane { pane, target, dir, before } => {
@@ -5050,13 +5113,11 @@ impl App {
                     if self.last_panel_close_at.is_some_and(|t| t.elapsed() < Duration::from_millis(450)) {
                         return;
                     }
-                    match self.panes.get(&id).and_then(Pane::busy_with) {
-                        Some(what) => self.dialog = Some(Dialog::ConfirmClosePane(id, what)),
-                        None => self.close_pane(ctx, id),
-                    }
+                    self.request_close_pane(id);
                 }
             }
-            Action::ClosePaneId(id) => self.close_pane(ctx, id),
+            Action::ClosePaneId(id) => self.request_close_pane(id),
+            Action::ClosePaneNow(id) => self.close_pane(ctx, id),
             Action::PanelSideBySide(project) => {
                 if let Some(panel) = self.panel_mut(project) {
                     panel.side_by_side = true;
@@ -5569,7 +5630,7 @@ impl App {
                 self.show_focus();
             }
             Action::InsertPath(path) => {
-                if let Some(id) = self.current_pane() {
+                if let Some(id) = self.current_pane().filter(|id| !self.team.read_only(*id)) {
                     if self.pane_mode(id) == tc_core::model::PaneMode::Chat {
                         let cwd = self.panes.get(&id).map(|p| p.cwd.clone()).unwrap_or_default();
                         let shown = path
@@ -6688,6 +6749,7 @@ impl App {
                 return;
             }
             DropTarget::Terminal(id) => {
+                if self.team.read_only(id) { return; }
                 if let Some(p) = self.panes.get_mut(&id)
                     && p.alive()
                 {

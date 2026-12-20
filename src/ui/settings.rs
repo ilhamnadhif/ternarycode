@@ -96,6 +96,7 @@ fn page_rows(page: SettingsPage) -> &'static [&'static str] {
             "Sidebar",
             "Text size",
             "Width",
+            "Session rows",
         ],
         SettingsPage::Terminal => {
             if cfg!(target_os = "macos") {
@@ -1169,6 +1170,7 @@ impl App {
         let labels = [
             (t("Text size"), t("Size of projects and controls in the sidebar.")),
             (t("Width"), t("Or drag the sidebar's right edge.")),
+            (t("Session rows"), t("Show the account below the title and session type on the right, or use one line.")),
         ];
         section(ui, search, Some(t("Sidebar")), None, &labels, |c| {
             c.row(labels[0].0, labels[0].1, |ui| {
@@ -1185,6 +1187,16 @@ impl App {
                     -1 => self.settings.sidebar_width = (w - 16.0).max(160.0),
                     1 => self.settings.sidebar_width = (w + 16.0).min(520.0),
                     _ => {}
+                }
+            });
+            c.row(labels[2].0, labels[2].1, |ui| {
+                let choices = [kit::Seg::new(t("Detail"), ""), kit::Seg::new(t("Compact"), "")];
+                let size = vec2(kit::segmented_width(ui, &choices), kit::SEGMENTED_H);
+                let (rect, base) = ui.allocate_exact_size(size, Sense::hover());
+                #[cfg(debug_assertions)]
+                crate::devtest::record("session-rows", rect);
+                if let Some(i) = kit::segmented_in(ui, rect, base.id, &choices, usize::from(self.settings.compact_sessions)) {
+                    self.settings.compact_sessions = i == 1;
                 }
             });
         });

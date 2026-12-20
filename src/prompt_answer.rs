@@ -156,7 +156,7 @@ impl App {
         let prompt = self.pane_prompt(pane);
         if let Some(guard) = &job.worker
             && (self.team.link(pane).is_none_or(|l| l.parent != guard.parent || self.panes[&pane].agent_foreground_group(l.provider) != Some(guard.group))
-                || self.panes.get(&guard.parent).is_none_or(|p| !p.alive() || p.generation != guard.generations.0)
+                || self.panes.get(&guard.parent).is_none_or(|p| !p.is_live() || p.generation != guard.generations.0)
                 || self.panes[&pane].generation != guard.generations.1 || self.panes[&pane].input_seq != guard.input_seq
                 || prompt.as_ref().is_some_and(|p| p.kind != agent_prompt::PromptKind::Question || p.id != job.prompt_id))
         {

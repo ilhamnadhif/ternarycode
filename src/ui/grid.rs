@@ -993,6 +993,7 @@ impl App {
             self.actions.push(Action::WakePane(pane_id));
             ui.ctx().request_repaint();
         }
+        let read_only = self.team.read_only(pane_id);
         let request = self.focus_request == Some(pane_id);
         // The terminal is to take the keyboard: the page the user typed in lets go of it.
         if request && self.browser_focus.is_some() {
@@ -1008,10 +1009,12 @@ impl App {
         let resp = widget::show_readable(ui, rect, &mut pane.view, &pane.shared, style, input_enabled, alive, min_scale, wheel);
         let how = crate::pane::Shown::of(ui, pane_id, &pane.view, crate::pane::Shown::Preview);
         self.shown_now.insert(pane_id, how);
-        let typed = !resp.keyboard.is_empty();
-        pane.widget_input(resp.input, resp.keyboard, std::time::Instant::now());
-        if let Some(bytes) = resp.paste_without_text {
-            pane.paste_without_text(bytes);
+        let typed = !read_only && !resp.keyboard.is_empty();
+        if !read_only {
+            pane.widget_input(resp.input, resp.keyboard, std::time::Instant::now());
+            if let Some(bytes) = resp.paste_without_text {
+                pane.paste_without_text(bytes);
+            }
         }
         if resp.reconnect {
             self.actions.push(Action::RestartShell(pane_id));

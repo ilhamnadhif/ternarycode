@@ -90,6 +90,9 @@ impl App {
             self.render_chat_search_bar(ui, pane, rect);
             return;
         }
+        let show_tree = self.session_parent(pane).is_some() || self.team.children(pane).next().is_some()
+            || self.panes.values().any(|p| p.branch.is_some_and(|b| b.source == Some(pane)))
+            || self.subagent_summary(pane).is_some();
         let Some(chat) = self.chats.get_mut(&pane) else { return };
         let button = |r: Rect, tag: &str, tip: &str, raised: bool| {
             let response = ui.interact(r, Id::new((pane, tag)), Sense::click())
@@ -136,6 +139,14 @@ impl App {
             }
             painter.text(b.center(), Align2::CENTER_CENTER, icon, style::icon_font(17.0), p.text_muted);
             right = b.left() - 4.0;
+        }
+        if show_tree && right-30.0 >= r.right() {
+            let b = Rect::from_min_size(pos2(right-30.0, y-14.0), vec2(30.0,28.0));
+            if button(b, "chat-tree", t("Session tree"), false) {
+                chat.active_popover = ChatPopover::None;
+                self.dialog = Some(crate::app::Dialog::SessionTree(pane));
+            }
+            painter.text(b.center(), Align2::CENTER_CENTER, icons::TREE_STRUCTURE, style::icon_font(17.0), p.accent_text);
         }
     }
 
@@ -3641,6 +3652,16 @@ impl App {
                                 r.clicked()
                             };
 
+                            if more && row_btn(ui, icons::TREE_STRUCTURE, t("Session tree"), "", "chat-manage") {
+                                self.dialog = Some(crate::app::Dialog::SessionTree(pane_id));
+                                close_pop = true;
+                            }
+                            if !more && self.team.link(pane_id).is_none()
+                                && row_btn(ui, icons::ARROW_ELBOW_DOWN_RIGHT, t("Delegate to agent"), "", "chat-delegate")
+                            {
+                                self.delegate_session(pane_id);
+                                close_pop = true;
+                            }
                             if more && row_btn(ui, icons::FILE_TEXT, t("Export conversation"), "", "chat-export") {
                                 close_pop = true;
                                 self.chat_export_markdown(pane_id);
@@ -5489,6 +5510,7 @@ fn render_single_chat_row(
                                             ToolKind::Search => icons::MAGNIFYING_GLASS,
                                             ToolKind::Web => icons::GLOBE_SIMPLE,
                                             ToolKind::Mcp => icons::PLUG,
+                                            ToolKind::Subagent => icons::SPARKLE,
                                             ToolKind::Other => icons::WRENCH,
                                         };
                                         let icon_col = match status {

@@ -220,6 +220,7 @@ fn question_text(s: &str) -> bool {
 
 struct Worker {
     link: WorkerLink,
+    manual: bool,
     profile: Option<String>,
     state: &'static str,
     report: Option<String>,
@@ -241,7 +242,7 @@ struct Worker {
 
 impl Worker {
     fn new(link: WorkerLink, state: &'static str) -> Self {
-        Self { link, profile: None, state, report: None, error: None, mcp_observed: false, last_status: None, started: false,
+        Self { link, manual: false, profile: None, state, report: None, error: None, mcp_observed: false, last_status: None, started: false,
             empty: false, initial: None, submit: None, observed: None, pending_model: None, scanned: 0,
             question: None, native: None, native_scan: None }
     }
@@ -264,7 +265,7 @@ impl Worker {
     }
 
     fn ready(&self, pane: &Pane) -> bool {
-        self.question.is_none() && self.native.is_none() && self.initial.is_none() && self.submit.is_none()
+        !self.manual && self.question.is_none() && self.native.is_none() && self.initial.is_none() && self.submit.is_none()
             && self.pending_model.is_none() && !self.mismatch() && pane.alive() && !pane.has_pending_command() && pane.resume.is_none()
             && (matches!(self.state, "done" | "unreported" | "blocked" | "ready") || (self.empty && self.state == "active"))
             && matches!(pane.tracker.status, Status::Idle | Status::Done | Status::Unknown)
@@ -496,6 +497,34 @@ impl Team {
         self.inboxes.remove(&id);
     }
 
+    // A new native driver must discover providers for itself. Preserve the ongoing
+    // child relationships and their reports when reconnecting the same chat.
+    pub(crate) fn reset_client(&mut self, id: PaneId) {
+        self.pending.retain(|q| q.call.pane != id);
+        if let Some(inbox) = self.inboxes.get_mut(&id) {
+            inbox.inspected.clear();
+            inbox.legacy_lookup = None;
+            inbox.wait = None;
+        }
+    }
+
+    pub(crate) fn read_only(&self, id: PaneId) -> bool {
+        self.workers.get(&id).is_some_and(|w| !w.manual)
+    }
+
+    pub(crate) fn report(&self, id: PaneId) -> Option<&str> {
+        self.workers.get(&id)?.report.as_deref()
+    }
+
+    pub(crate) fn message_question(&self, id: PaneId) -> Option<(&str, &str)> {
+        let question = self.workers.get(&id)?.question.as_ref()?;
+        question.answer.is_none().then_some((&question.id, &question.text))
+    }
+
+    pub(crate) fn can_assign(&self, pane: &Pane) -> bool {
+        self.workers.get(&pane.id).is_some_and(|w| w.ready(pane) && pane.agent_input_group(w.link.provider).is_ok())
+    }
+
     fn owns(&self, parent: PaneId, id: PaneId) -> bool {
         self.link(id).is_some_and(|link| link.parent == parent)
     }
@@ -597,6 +626,7 @@ impl Team {
                 } else { w.link.provider.slug() },
                 "model":w.link.model, "effort":w.link.effort, "profile":pane.active_profile.as_ref().or(w.profile.as_ref()),
                 "observed_model":w.observed, "model_mismatch":w.mismatch(), "mcp_observed":w.mcp_observed,
+                "control":if w.manual { "user" } else { "parent" },
                 "can_send":matches!(input, Some(Ok(_))), "input_blocked":input.and_then(Result::err),
                 "state":self.state(id), "question":w.pending_question(), "report":w.report, "error":w.error, "exit_code":pane.last_cmd_exit,
                 "switched_to":pane.rate_limit.as_ref().and_then(|b| b.auto_switched_to.as_deref())
@@ -610,7 +640,7 @@ impl Team {
     pub fn tick(&mut self, ctx: &egui::Context, panes: &mut HashMap<PaneId, Pane>) {
         let now = Instant::now();
         for (&id, w) in &mut self.workers {
-            let parent = panes.get(&w.link.parent).filter(|p| p.alive()).map(|p| p.generation);
+            let parent = panes.get(&w.link.parent).filter(|p| p.is_live()).map(|p| p.generation);
             let Some(pane) = panes.get_mut(&id) else { continue };
             let before = w.state;
             let prior_error = w.error.is_some() && w.error.as_deref() != Some("provider");
@@ -716,12 +746,57 @@ fn assignment(prompt: &str) -> String {
 }
 
 impl App {
+    pub(crate) fn toggle_child_control(&mut self, id: PaneId) {
+        let Some(w) = self.team.workers.get_mut(&id) else { return };
+        if w.submit.is_some() || w.initial.is_some() || w.question.is_some() || self.answer_jobs.contains_key(&id) {
+            self.toast_err(t("Finish the pending message or question before changing control.").into());
+            return;
+        }
+        if w.manual && self.panes.get(&id).is_some_and(|p| p.input_draft) {
+            self.toast_err(t("Submit or clear the terminal draft before returning control.").into());
+            return;
+        }
+        w.manual = !w.manual;
+        let event = if w.manual { "user_control" } else { "parent_control" };
+        self.team.inboxes.entry(w.link.parent).or_default().push(id, event, None);
+        self.ctx.request_repaint();
+    }
+
+    pub(crate) fn send_worker_message(&mut self, ctx: &egui::Context, parent: PaneId, id: PaneId,
+        question: Option<&str>, text: &str) -> Result<(), String>
+    {
+        let owner = self.panes.get(&parent).filter(|p| p.is_live()).ok_or(t("Session closed"))?;
+        let pane = self.panes.get(&id).filter(|p| p.project == owner.project && self.team.owns(parent, id))
+            .ok_or(t("Child session closed"))?;
+        if let Some(key) = question {
+            return self.answer_worker(ctx, parent, &json!({"id":id,"question_id":key,"answer":text})).map(|_| ());
+        }
+        let prompt = profiles::redact_secrets(text.trim(), &self.known_profile_secrets());
+        if prompt.is_empty() || !valid_prompt(&prompt) || !self.team.can_assign(pane) || self.answer_jobs.contains_key(&id) {
+            return Err(t("Check the task and wait until this child is ready.").into());
+        }
+        self.team.workers.get_mut(&id).unwrap().paste(ctx, pane, owner.generation, &prompt)?;
+        Ok(())
+    }
+
+    // Native chat has no PTY. Its authenticated driver must still be present.
+    fn active_team_client(&self, id: PaneId, token: &str) -> Option<&Pane> {
+        self.panes.get(&id).filter(|p| {
+            !token.is_empty() && p.hook_env.as_ref().is_some_and(|(_, current)| current == token)
+                && (p.alive() || (p.mode == tc_core::model::PaneMode::Chat
+                    && self.chats.get(&id).is_some_and(|c| c.driver.is_some())))
+        })
+    }
+
     fn ask_parent(&mut self, ctx: &egui::Context, id: PaneId, args: &Value, reply: Reply) {
         let Some(parent) = self.team.link(id).map(|l| l.parent) else {
             return send(reply, Err("Only a worker may ask its parent.".into()));
         };
+        if !self.team.read_only(id) {
+            return send(reply, Err("The user controls this child. Ask in the terminal.".into()));
+        }
         let child = &self.panes[&id];
-        let Some(owner) = self.panes.get(&parent).filter(|p| p.alive() && p.project == child.project) else {
+        let Some(owner) = self.panes.get(&parent).filter(|p| p.is_live() && p.project == child.project) else {
             return send(reply, Err("Parent is no longer available.".into()));
         };
         let wait = args.get("wait_seconds").map_or(Some(25), Value::as_u64);
@@ -772,6 +847,7 @@ impl App {
         if answer.as_deref().is_some_and(|s| !question_text(s)) { return Err("Invalid answer text.".into()); }
         let answer = answer.map(|s| profiles::redact_secrets(&s, &self.known_profile_secrets()));
         let w = self.team.workers.get_mut(&id).unwrap();
+        if w.manual { return Err("The user controls this child.".into()); }
         if w.mismatch() || self.answer_jobs.contains_key(&id) { return Err("Check model or pending answer first.".into()); }
         if let Some(q) = &mut w.question {
             if q.id != question_id || q.generations != (owner.generation, child.generation) || q.expires <= Instant::now()
@@ -825,7 +901,7 @@ impl App {
         let mut changed = Vec::new();
         for (&id, w) in &mut self.team.workers {
             let Some(pane) = self.panes.get_mut(&id) else { continue };
-            if w.question.is_some() || pane.tracker.status != Status::NeedsInput || !pane.alive()
+            if w.manual || w.question.is_some() || pane.tracker.status != Status::NeedsInput || !pane.alive()
                 || pane.tracker.agent != Some(w.link.provider) || self.answer_jobs.contains_key(&id)
                 || !matches!(w.link.provider, AgentKind::Claude | AgentKind::Antigravity)
             {
@@ -879,8 +955,8 @@ impl App {
             };
             let PendingModels { call, reply, generation, target, .. } = pending;
             let result = result.and_then(|catalog| {
-                let pane = self.panes.get(&call.pane).filter(|p| p.alive() && p.generation == generation
-                    && p.hook_env.as_ref().is_some_and(|(_, token)| *token == call.token)).ok_or("Parent session changed.")?;
+                let pane = self.active_team_client(call.pane, &call.token)
+                    .filter(|p| p.generation == generation).ok_or("Parent session changed.")?;
                 let current = self.worker_target(call.args["provider"].as_str().ok_or("Missing provider.")?, pane.project, call.args["profile"].as_str())?;
                 if target != current { return Err("Account or preset changed during discovery. Retry agent_models.".into()); }
                 let profile = target.profile.as_ref().map(|p| p.id.clone());
@@ -933,9 +1009,10 @@ impl App {
 
     pub(crate) fn team_call(&mut self, ctx: &egui::Context, mut call: CallMsg, reply: Reply) {
         let id = call.pane;
-        let Some(pane) = self.panes.get(&id).filter(|p| p.alive() && p.hook_env.as_ref().is_some_and(|(_, token)| *token == call.token)) else {
-            return send(reply, Err("Only a live TernaryCode terminal can use session tools.".into()));
-        };
+        if self.active_team_client(id, &call.token).is_none() {
+            return send(reply, Err("Only a live TernaryCode session can use session tools.".into()));
+        }
+        let pane = &self.panes[&id];
         if call.call == "agent_role" {
             let _ = reply.send(json!({"worker":self.team.link(id).is_some()}));
             return;
@@ -1047,6 +1124,9 @@ impl App {
                 else {
                     return send(reply, Err("Not a direct child of this session.".into()));
                 };
+                if !self.team.read_only(child) && call.call != "agent_focus" {
+                    return send(reply, Err("The user controls this child. Wait for control to return.".into()));
+                }
                 if call.call == "agent_focus" {
                     self.actions.push(Action::FocusPane(child));
                     Ok(json!({"focused":child}))
@@ -1120,12 +1200,12 @@ impl App {
         self.launch_batch(ctx, batch, link, catalog, target, true)
     }
 
-    /// A user-selected model from the editor dialog. This path does not grant an
+    /// A user-selected model from the delegation dialog. This path does not grant an
     /// MCP caller discovery credit or consume another in-flight lookup.
-    pub(crate) fn delegate_from_editor(&mut self, ctx: &egui::Context, form: &crate::ui::delegate::Form, prompt: String) -> Result<(), String> {
+    pub(crate) fn launch_delegation(&mut self, ctx: &egui::Context, form: &crate::ui::delegate::Form, prompt: String) -> Result<(), String> {
         let parent = form.parent;
-        let owner = self.panes.get(&parent).filter(|p| p.project == form.draft.project && p.alive() && p.generation == form.generation)
-            .ok_or(t("The original terminal changed. Reopen the dialog."))?;
+        let owner = self.panes.get(&parent).filter(|p| p.project == form.project && p.is_live() && p.generation == form.generation)
+            .ok_or(t("The original session changed. Reopen the dialog."))?;
         let target = self.worker_target(form.agent.slug(), owner.project, form.account.as_deref())?;
         if form.picker.target.as_ref() != Some(&target) { return Err(t("Account changed. Select the model again.").into()); }
         let catalog = form.picker.catalog.as_ref().and_then(|c| c.as_ref().ok()).ok_or(t("Refresh the model list."))?;
@@ -1245,6 +1325,7 @@ impl App {
             pr.folded = false;
             pr.tabs.extend(created.iter().map(|&id| Tab { layout: Layout::Pane(id), focused: id, title: None, zoomed: None }));
         }
+        self.sidebar_folded.remove(&format!("session:{parent}"));
         self.mark_dirty();
         self.toast(count(created.len(), t("1 child session opened"), t("{} child sessions opened")));
         let mut data = self.team.snapshot(parent, &self.panes, 0);

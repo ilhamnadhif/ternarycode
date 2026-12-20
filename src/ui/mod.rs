@@ -36,6 +36,7 @@ pub mod services_ui;
 pub mod settings;
 pub mod ship_ui;
 pub mod sidebar;
+pub(crate) mod session_tree;
 pub mod status;
 pub mod statusbar;
 pub mod style;

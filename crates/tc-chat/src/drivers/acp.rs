@@ -1315,7 +1315,9 @@ fn handle_acp_update(
             let diff = extract_acp_diff(update).or_else(|| synthesize_edit_diff(raw_in));
             emit(ChatEvent::ToolStarted {
                 call_id: cid,
-                kind: classify_tool(tk),
+                kind: if update.get("name").and_then(Value::as_str) == Some("invoke_subagent") {
+                    crate::model::ToolKind::Subagent
+                } else { classify_tool(tk) },
                 title,
                 target,
                 input_preview: raw_in.and_then(|v| serde_json::to_string_pretty(v).ok()),

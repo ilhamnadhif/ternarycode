@@ -282,6 +282,7 @@ pub struct Pane {
     pub tracker: Tracker,
     /// Set by the user (rename).
     pub title: Option<String>,
+    pub branch: Option<tc_core::model::BranchOrigin>,
     /// What the program in the foreground says it is doing (its OSC 0/2 title, cleaned up),
     /// shown under the label, never as it. Gone once the shell is back at its prompt.
     pub program_title: Option<String>,
@@ -331,9 +332,10 @@ pub struct Pane {
     pub last_words: Option<String>,
     /// What the conversation here is called: the name the agent gives it (its own list of
     /// conversations to resume shows it), read from its files ([`tc_agent::sessions::title`]);
-    /// until it has one, the first task given here. Unlike `task` it does not follow each
-    /// prompt. In memory only.
+    /// until it has one, the first task given here.
     pub session_title: Option<String>,
+    /// Native chat keeps a short title from the first prompt across restarts.
+    /// A terminal uses its first task only while waiting for the CLI title.
     pub first_task: Option<String>,
     /// The agent's name for the conversation is read again then (it makes one a little after
     /// the first prompt).
@@ -461,6 +463,7 @@ impl Pane {
             view: TermView::new(widget::pane_widget_id(id)),
             tracker: Tracker::new(Instant::now()),
             title: None,
+            branch: None,
             program_title: None,
             seen_title: None,
             cwd,
@@ -1122,6 +1125,7 @@ impl Pane {
         next.start_shell(&spawn);
         if !next.alive() { return None; }
         next.title.clone_from(&self.title);
+        next.branch = self.branch;
         next.worker_exe.clone_from(&self.worker_exe);
         next.remote_opened = self.remote_opened;
         next.input_seq = self.input_seq;
@@ -1915,10 +1919,14 @@ impl Pane {
         }
     }
 
-    /// What the agent's conversation here is called, steady while it lasts: the agent's own
-    /// name for it, else the first task given in it (not the latest).
+    /// Native chats keep their original subject even if the driver renames the thread.
     pub fn conversation_name(&self) -> Option<&str> {
-        self.session_title.as_deref().or(self.first_task.as_deref()).map(str::trim).filter(|s| !s.is_empty())
+        let title = if self.mode == tc_core::model::PaneMode::Chat {
+            self.first_task.as_ref().or(self.session_title.as_ref())
+        } else {
+            self.session_title.as_ref().or(self.first_task.as_ref())
+        };
+        title.map(|s| s.trim()).filter(|s| !s.is_empty())
     }
 
     /// Another conversation (or none) is in this pane now.
@@ -2108,7 +2116,7 @@ pub fn shell_name() -> &'static str {
 /// A program's title as shown: control characters out, white space one space, at most
 /// `MAX_TITLE` chars. None when nothing is left, or for a remote shell's prompt title (over
 /// SSH the program is `ssh`): `user@host: ~/dir`, `[user@host dir]$`.
-fn clean_title(raw: &str) -> Option<String> {
+pub(crate) fn clean_title(raw: &str) -> Option<String> {
     // Bidi controls would turn the rest of the line around.
     let bidi = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
     let mut text = String::new();

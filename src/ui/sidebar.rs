@@ -6,6 +6,9 @@
 use eframe::egui::{self, Align2, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use super::{icons, kit, status, style};
+use super::session_tree::Role;
+use tc_core::PaneId;
+use std::collections::{HashMap, HashSet};
 use crate::actions::Action;
 use crate::app::{App, Dialog};
 use crate::i18n::{t, tf};
@@ -24,7 +27,7 @@ const NAV_H: f32 = 30.0;
 const SEARCH_H: f32 = 30.0;
 const PROJECT_H: f32 = 32.0;
 const GROUP_H: f32 = 26.0;
-const SESSION_H: f32 = 28.0;
+const SESSION_H: f32 = 25.0;
 const FOOT_H: f32 = 30.0;
 
 /// Sidebar sizes derived from `settings.sidebar_font_size` (default 14 pt vs base 13 pt).
@@ -84,8 +87,8 @@ enum Line {
         marks: Vec<bool>,
         dim: bool,
         is_active: bool,
-        /// Whether child sessions and/or worktrees are shown below this row.
-        expanded: bool,
+        /// Whether the root can disclose sessions or worktrees.
+        expandable: bool,
         /// One of this project's worktrees is currently selected (not the root itself).
         parent_of_selected: bool,
     },
@@ -95,20 +98,16 @@ enum Line {
         tab: usize,
         pane: tc_core::PaneId,
         first_in_tab: bool,
-        /// Last child at its own nesting level.
-        is_last: bool,
-        /// Nested under a worktree (level 2) rather than a root project (level 1).
-        in_worktree: bool,
-        /// When `in_worktree`, whether another worktree follows its parent worktree under
-        /// the same root project (so the outer level-1 vertical rail continues through).
-        outer_continues: bool,
+        path: TreePath,
+        expandable: bool,
     },
+    Subagents { parent: PaneId, path: TreePath, done: usize, total: usize },
     /// A worktree under its project.
     Worktree {
         idx: usize,
         marks: Vec<bool>,
-        /// Last child under its parent project.
-        is_last: bool,
+        path: TreePath,
+        divider: bool,
         /// How many expandable sessions/panes belong to this worktree right now.
         session_count: usize,
         /// Whether its nested sessions are currently emitted right below it.
@@ -121,8 +120,11 @@ enum Line {
 /// What a session row shows.
 pub(crate) struct SessionRow {
     pub(crate) title: String,
-    worker: Option<(tc_core::PaneId, bool)>,
+    role: Role,
+    account: Option<String>,
     limited: bool,
+    compact_notice: Option<&'static str>,
+    manual: bool,
     agent: Option<tc_core::agent::AgentKind>,
     meta: String,
     status: Option<Status>,
@@ -394,16 +396,17 @@ impl App {
         let mut summary = [0usize; 4];
         if filtering {
             let matches = self.project_matches();
-            for (idx, (i, dim)) in matches.iter().copied().enumerate() {
+            for (pos, &(i, dim)) in matches.iter().enumerate() {
                 let pr = &self.projects[i];
                 let marks = if dim { Vec::new() } else { super::palette::matched(&query, &pr.name) };
                 if pr.is_worktree() {
-                    let is_last = !matches.get(idx + 1).is_some_and(|(ni, _)| self.projects[*ni].is_worktree());
                     let wt_active = self.project_activity(pr.id, now) == super::grid::Activity::Active;
+                    let last = matches.get(pos + 1).is_none_or(|&(j, _)| self.projects[j].parent != pr.parent);
                     lines.push(Line::Worktree {
                         idx: i,
                         marks,
-                        is_last,
+                        path: TreePath::default().child(last),
+                        divider: false,
                         session_count: 0,
                         children_expanded: false,
                         is_active: wt_active,
@@ -414,7 +417,7 @@ impl App {
                         marks,
                         dim,
                         is_active: active_ids.contains(&pr.id),
-                        expanded: false,
+                        expandable: false,
                         parent_of_selected: false,
                     });
                 }
@@ -442,6 +445,7 @@ impl App {
             let is_live_pane = |pane_id: tc_core::PaneId| -> bool {
                 self.panes.get(&pane_id).is_some_and(|x| {
                     x.tracker.agent.is_some()
+                        || x.branch.is_some()
                         || self.team.link(pane_id).is_some()
                         || self.team.children(pane_id).next().is_some()
                         || x.last_agent.is_some()
@@ -462,16 +466,6 @@ impl App {
                     for (p_idx, pane_id) in tab_panes.into_iter().enumerate() {
                         rows.push((k, pane_id, p_idx == 0));
                     }
-                }
-                // Tab order is independent of the delegation tree. A drag or a split
-                // should never strand a worker under a different parent.
-                if rows.iter().any(|&(_, id, _)| self.team.link(id).is_some()) {
-                    let order: std::collections::HashMap<_, _> = rows.iter().enumerate()
-                        .map(|(i, &(_, id, _))| (id, i)).collect();
-                    rows.sort_by_key(|&(_, id, _)| {
-                        let parent = self.team.link(id).and_then(|l| order.get(&l.parent));
-                        (parent.copied().unwrap_or(order[&id]), parent.is_some(), id)
-                    });
                 }
                 rows
             };
@@ -508,34 +502,24 @@ impl App {
                         rows.truncate(1);
                     }
                 }
-                let expanded = want_expand && (!rows.is_empty() || !wts.is_empty());
+                let expandable = want_expand && (!rows.is_empty() || !wts.is_empty());
                 lines.push(Line::Project {
                     idx: i,
                     marks: Vec::new(),
                     dim: false,
                     is_active,
-                    expanded,
+                    expandable,
                     parent_of_selected,
                 });
-                if !expanded {
+                if !expandable || pr.folded {
                     return;
                 }
-                let row_count = rows.len();
-                for (idx, (k, pane_id, first_in_tab)) in rows.into_iter().enumerate() {
-                    lines.push(Line::Session {
-                        project: pr.id,
-                        tab: k,
-                        pane: pane_id,
-                        first_in_tab,
-                        is_last: wts.is_empty() && idx + 1 == row_count,
-                        in_worktree: false,
-                        outer_continues: false,
-                    });
-                }
-                let wt_count = wts.len();
+                let has_sessions = !rows.is_empty();
+                let project_path = TreePath::default();
+                let worktree_count = wts.len();
+                self.session_lines(lines, pr.id, rows, &project_path, worktree_count > 0);
                 for (pos, j) in wts.into_iter().enumerate() {
                     let wt = &self.projects[j];
-                    let wt_is_last = pos + 1 == wt_count;
                     let wt_selected = self.active == Some(wt.id);
                     let wt_all_rows = collect_panes(wt);
                     let wt_live_rows: Vec<(usize, tc_core::PaneId, bool)> =
@@ -551,27 +535,18 @@ impl App {
                     };
                     let session_count = wt_rows.len();
                     let children_expanded = session_count > 0 && !wt.folded;
+                    let path = project_path.child(pos + 1 == worktree_count);
                     lines.push(Line::Worktree {
                         idx: j,
                         marks: Vec::new(),
-                        is_last: wt_is_last,
+                        path: path.clone(),
+                        divider: has_sessions && pos == 0,
                         session_count,
                         children_expanded,
                         is_active: wt_active,
                     });
                     if children_expanded {
-                        let s_count = wt_rows.len();
-                        for (s_idx, (k, pane_id, first_in_tab)) in wt_rows.into_iter().enumerate() {
-                            lines.push(Line::Session {
-                                project: wt.id,
-                                tab: k,
-                                pane: pane_id,
-                                first_in_tab,
-                                is_last: s_idx + 1 == s_count,
-                                in_worktree: true,
-                                outer_continues: !wt_is_last,
-                            });
-                        }
+                        self.session_lines(lines, wt.id, wt_rows, &path, false);
                     }
                 }
             };
@@ -603,7 +578,8 @@ impl App {
         let mut order = Vec::new();
         let mut pick: Option<Action> = None;
         let mut toggle_group: Option<&'static str> = None;
-        let mut toggle_wt_fold: Option<tc_core::ProjectId> = None;
+        let mut toggle_session = None;
+        let mut toggle_project = None;
         ui.scope_builder(egui::UiBuilder::new().max_rect(list.shrink2(vec2(PAD, 0.0))), |ui| {
             egui::ScrollArea::vertical()
                 .id_salt(if filtering { "project-list-found" } else { "project-list" })
@@ -613,6 +589,7 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let mut found = 0usize;
                     let mut groups_seen = 0usize;
+                    let cols = Columns::new(ui.available_width(), sc);
                     for line in &lines {
                         match line {
                             Line::Group(is_active) => {
@@ -650,7 +627,7 @@ impl App {
                                     toggle_group = Some(key);
                                 }
                             }
-                            Line::Project { idx, marks, dim, is_active, expanded, parent_of_selected } => {
+                            Line::Project { idx, marks, dim, is_active, expandable, parent_of_selected } => {
                                 let pr = &self.projects[*idx];
                                 let id = pr.id;
                                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), sc.project_h), Sense::click());
@@ -669,14 +646,27 @@ impl App {
                                 crate::devtest::record(format!("project:{}", pr.name), rect.intersect(ui.clip_rect()));
                                 let selected = in_focus && self.active == Some(id);
                                 let row = self.project_row(pr, &p);
+                                let mut fold_clicked = false;
+                                if *expandable {
+                                    let fold = Rect::from_min_size(rect.min, vec2(cols.slot, rect.height()));
+                                    if !pr.folded {
+                                        ui.painter().vline(cols.project_rail(rect), (rect.center().y+9.0)..=(rect.bottom()+1.0),
+                                            Stroke::new(1.0, p.border_strong));
+                                    }
+                                    let hit = fold_button(ui, fold, ui.id().with(("project-fold", id)), !pr.folded,
+                                        pr.folded && (selected || *parent_of_selected), &p);
+                                    #[cfg(debug_assertions)]
+                                    crate::devtest::record(format!("project-fold:{id}"), fold);
+                                    fold_clicked = hit.clicked();
+                                }
                                 paint_project_row(
                                     ui,
-                                    rect,
+                                    cols.root(rect),
                                     &row,
                                     marks,
                                     selected,
                                     *parent_of_selected,
-                                    *expanded,
+                                    *expandable && !pr.folded,
                                     resp.hovered() || chosen,
                                     *is_active,
                                     *dim,
@@ -685,7 +675,9 @@ impl App {
                                     sc,
                                     &p,
                                 );
-                                if resp.clicked() {
+                                if fold_clicked {
+                                    toggle_project = Some(id);
+                                } else if resp.clicked() {
                                     pick = Some(Action::SelectProject(id));
                                 }
                                 let name = row.name.clone();
@@ -693,10 +685,15 @@ impl App {
                                 let resp = resp.on_hover_ui(|ui| self.project_tooltip(ui, id, index));
                                 resp.context_menu(|ui| self.project_menu(ui, id, &name));
                             }
-                            Line::Worktree { idx, marks, is_last, session_count, children_expanded, is_active } => {
+                            Line::Worktree { idx, marks, path, divider, session_count, children_expanded, is_active } => {
                                 let pr = &self.projects[*idx];
                                 let id = pr.id;
-                                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), sc.session_h), Sense::click());
+                                if *divider {
+                                    let (gap, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
+                                    cols.divider(ui, gap, &p);
+                                }
+                                let height = sc.session_h + 4.0;
+                                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
                                 let chosen = typing && found == sel;
                                 found += 1;
                                 order.push(id);
@@ -708,18 +705,14 @@ impl App {
                                 }
                                 #[cfg(debug_assertions)]
                                 crate::devtest::record(format!("project:{}", pr.name), rect.intersect(ui.clip_rect()));
-                                // Register the fold caret hitbox unconditionally whenever expandable
-                                // so hovering never creates/destroys hitboxes (zero hover flicker).
-                                let caret_resp = if *session_count > 0 {
-                                    let caret_rect = Rect::from_min_max(pos2(rect.right() - 22.0, rect.top()), rect.max);
+                                let body = cols.guides(ui, rect, path, &p);
+                                let caret_clicked = if *session_count > 0 {
+                                    let fold = Rect::from_min_max(pos2(body.left()-cols.slot, body.top()), body.left_bottom());
                                     #[cfg(debug_assertions)]
-                                    crate::devtest::record(format!("wt-fold:{}", pr.name), caret_rect.intersect(ui.clip_rect()));
-                                    Some(ui.interact(caret_rect, ui.id().with(("wt-fold", id)), Sense::click()))
-                                } else {
-                                    None
-                                };
-                                let caret_hovered = caret_resp.as_ref().is_some_and(|r| r.hovered());
-                                let row_hovered = resp.hovered() || caret_hovered || chosen;
+                                    crate::devtest::record(format!("wt-fold:{}", pr.name), fold);
+                                    fold_button(ui, fold, ui.id().with(("wt-fold", id)), *children_expanded, false, &p).clicked()
+                                } else { false };
+                                let row_hovered = resp.hovered() || chosen;
                                 let selected = in_focus && self.active == Some(id);
                                 let st = self.project_status(pr).map(|(s, _)| s).filter(|s| shows_status(*s));
                                 let asks = pr
@@ -745,30 +738,35 @@ impl App {
                                     missing: pr.missing,
                                     selected,
                                     hovered: row_hovered,
-                                    caret_hovered,
                                     is_active: *is_active,
-                                    is_last: *is_last,
                                     session_count: *session_count,
                                     children_expanded: *children_expanded,
                                 };
-                                paint_worktree_row(ui, rect, &info, dark, sc, &p);
-                                let caret_clicked = if let Some(cr) = caret_resp {
-                                    let tip = if *children_expanded { t("Collapse sessions") } else { t("Expand sessions") };
-                                    cr.on_hover_text(tip).clicked()
-                                } else {
-                                    false
-                                };
+                                paint_worktree_row(ui, body, cols, &info, dark, sc, &p);
                                 if caret_clicked {
-                                    toggle_wt_fold = Some(id);
+                                    toggle_project = Some(id);
                                 } else if resp.clicked() {
                                     pick = Some(Action::SelectProject(id));
                                 }
                                 let resp = resp.on_hover_ui(|ui| self.worktree_tooltip(ui, id));
                                 resp.context_menu(|ui| self.worktree_menu(ui, id));
                             }
-                            Line::Session { project, tab, pane, first_in_tab, is_last, in_worktree, outer_continues } => {
+                            Line::Subagents { parent, path, done, total } => {
+                                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), sc.session_h + 2.0), Sense::click());
+                                if !ui.is_rect_visible(rect) { continue; }
+                                let body = cols.guides(ui, rect, path, &p);
+                                paint_subagents(ui, body, resp.hovered(), *done, *total, cols, &p);
+                                #[cfg(debug_assertions)]
+                                crate::devtest::record(format!("subagents:{parent}"), rect);
+                                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t("View provider subagents")).clicked() {
+                                    self.dialog = Some(Dialog::SessionTree(*parent));
+                                }
+                            }
+                            Line::Session { project, tab, pane, first_in_tab, path, expandable } => {
                                 let _ = first_in_tab;
-                                let row_h = if *in_worktree { (sc.session_h - 3.0).max(23.0) } else { sc.session_h };
+                                let terminal = self.session_role(*pane) == Role::Terminal;
+                                let detail = !self.settings.compact_sessions && !terminal;
+                                let row_h = if detail { (sc.session_h + sc.data).max(32.0) } else if terminal { sc.session_h } else { sc.session_h + 2.0 };
                                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
                                 if !ui.is_rect_visible(rect) {
                                     continue;
@@ -782,9 +780,29 @@ impl App {
                                     crate::devtest::record(format!("session-pane:{pane}"), vis);
                                 }
                                 let Some(s) = self.session_row(*project, *tab, *pane) else { continue };
-                                paint_session_row(ui, rect, &s, resp.hovered(), *is_last, *in_worktree, *outer_continues, dark, sc, &p);
+                                let body = cols.guides(ui, rect, path, &p);
+                                paint_session_row(ui, body, &s, resp.hovered(), detail, cols, &p);
+                                let mut fold_clicked = false;
+                                if *expandable {
+                                    let fold = Rect::from_center_size(body.left_center()-vec2(cols.slot/2.0,0.0), vec2(cols.slot,24.0));
+                                    let folded = self.sidebar_folded.contains(&format!("session:{pane}"));
+                                    let contains_active = folded && self.session_ancestor_of_current(*pane);
+                                    let hit = fold_button(ui, fold, ui.id().with(("session-fold", pane)), !folded, contains_active, &p);
+                                    #[cfg(debug_assertions)]
+                                    crate::devtest::record(format!("session-fold:{pane}"), fold);
+                                    fold_clicked = hit.clicked();
+                                }
                                 let resp = resp.on_hover_ui(|ui| {
                                     ui.label(&s.title);
+                                    ui.colored_label(s.role.color(&p), s.role.label());
+                                    if s.compact_notice.is_some() { ui.label(&s.meta); }
+                                    if let Some(status) = s.status { ui.label(super::status::text(status)); }
+                                    if let Some(source) = self.session_parent(*pane) {
+                                        ui.label(tf("From {}", &[&self.session_name(source)]));
+                                    } else if s.role == Role::Branch {
+                                        ui.label(t("Source session closed"));
+                                    }
+                                    if self.team.link(*pane).is_none() && let Some(acct) = &s.account { ui.label(acct); }
                                     if let Some(link) = self.team.link(*pane) {
                                         let account = self.panes.get(pane).and_then(|p| p.active_profile.as_deref());
                                         let provider = self.panes.get(pane).filter(|_| link.provider == tc_core::agent::AgentKind::Custom)
@@ -799,22 +817,28 @@ impl App {
                                         }
                                     }
                                 });
-                                if resp.clicked() {
+                                if fold_clicked {
+                                    toggle_session = Some(*pane);
+                                } else if resp.clicked() {
                                     pick = Some(Action::FocusPane(*pane));
                                 }
-                                if let Some((parent, _)) = s.worker {
-                                    resp.context_menu(|ui| {
-                                        kit::menu_body(ui);
-                                        if kit::menu_item(ui, Some(icons::ARROW_LEFT), t("Go to parent session"), None, false).clicked() {
-                                            pick = Some(Action::FocusPane(parent));
-                                            ui.close();
-                                        }
-                                        if kit::menu_item(ui, Some(icons::X), t("Close child session"), None, false).clicked() {
-                                            self.dialog = Some(Dialog::ConfirmClosePane(*pane, s.title.clone()));
-                                            ui.close();
-                                        }
-                                    });
-                                }
+                                resp.context_menu(|ui| {
+                                    kit::menu_body(ui);
+                                    if let Some(parent) = self.session_parent(*pane)
+                                        && kit::menu_item(ui, Some(icons::ARROW_LEFT), if s.role == Role::Branch { t("Go to source session") } else { t("Go to parent session") }, None, false).clicked()
+                                    {
+                                        pick = Some(Action::FocusPane(parent));
+                                        ui.close();
+                                    }
+                                    if kit::menu_item(ui, Some(icons::TREE_STRUCTURE), t("Session tree"), None, false).clicked() {
+                                        self.dialog = Some(Dialog::SessionTree(*pane));
+                                        ui.close();
+                                    }
+                                    if s.role == Role::Child && kit::menu_item(ui, Some(icons::X), t("Close child session"), None, false).clicked() {
+                                        self.dialog = Some(Dialog::ConfirmClosePane(*pane, s.title.clone()));
+                                        ui.close();
+                                    }
+                                });
                             }
                         }
                     }
@@ -827,8 +851,13 @@ impl App {
             }
             self.mark_dirty();
         }
-        if let Some(wt_id) = toggle_wt_fold {
-            if let Some(pr) = self.project_mut(wt_id) {
+        if let Some(id) = toggle_session {
+            let key = format!("session:{id}");
+            if !self.sidebar_folded.remove(&key) { self.sidebar_folded.insert(key); }
+            self.mark_dirty();
+        }
+        if let Some(id) = toggle_project {
+            if let Some(pr) = self.project_mut(id) {
                 pr.folded = !pr.folded;
             }
             self.mark_dirty();
@@ -921,6 +950,9 @@ impl App {
             .count()
             == 1;
         let pane_title = |p: &crate::pane::Pane| -> String {
+            if p.mode == tc_core::model::PaneMode::Chat {
+                return self.leaf_label(pane_id);
+            }
             if p.title.is_none()
                 && p.tracker.agent.is_none()
                 && !matches!(p.tracker.fg, tc_core::status::Foreground::Program { .. })
@@ -953,14 +985,21 @@ impl App {
         }
         let server = pane.and_then(|p| p.live_servers().min_by_key(|s| s.port).map(|s| s.url.as_str()));
         let n = self.team.children(pane_id).count();
-        let meta = match (server, pane) {
-            _ if limited => t("Limit").into(),
-            _ if state == Some("unreported") => t("No report").into(),
-            _ if state == Some("asking_parent") => t("Asking parent").into(),
+        let manual = link.is_some() && !self.team.read_only(pane_id);
+        // Keep the full notice in Detail and the tooltip, even on a narrow sidebar.
+        let notice = match state {
+            _ if limited => Some((t("Limit"), t("Limit"))),
+            Some("unreported") => Some((t("No report"), t("No report"))),
+            Some("asking_parent") => Some((t("Asking parent"), t("Asking"))),
             _ if self.team.model_mismatch(pane_id) => {
                 status = Some(Status::NeedsInput);
-                t("Model mismatch").into()
+                Some((t("Model mismatch"), t("Mismatch")))
             }
+            _ if manual => Some((t("Manual"), t("Manual"))),
+            _ => None,
+        };
+        let meta = match (server, pane) {
+            _ if let Some((full, _)) = notice => full.into(),
             _ if n > 0 => crate::i18n::count(n, t("1 agent"), t("{} agents")),
             _ if let Some(l) = link => {
                 let name = self.team.observed_model(pane_id).or(l.model.as_deref()).unwrap_or(l.provider.label());
@@ -974,8 +1013,11 @@ impl App {
         };
         Some(SessionRow {
             title,
-            worker: link.map(|l| (l.parent, self.team.children(l.parent).last() == Some(pane_id))),
+            role: self.session_role(pane_id),
+            account: pane.and_then(|p| p.active_profile.clone()),
             limited,
+            manual,
+            compact_notice: notice.map(|(_, short)| short),
             agent: pane.and_then(|x| x.tracker.agent.or(x.last_agent)).or_else(|| link.map(|l| l.provider)),
             meta,
             status,
@@ -1405,7 +1447,7 @@ fn paint_project_row(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let cy = rect.center().y;
-    let icon_cx = rect.left() + 8.0 + sc.icon / 2.0;
+    let icon_cx = rect.left() + 5.0 + sc.icon / 2.0;
     let tile = Rect::from_center_size(pos2(icon_cx, cy), vec2(sc.tile, sc.tile));
     let tone = if selected || parent_of_selected {
         kit::FolderTone::Selected
@@ -1418,8 +1460,8 @@ fn paint_project_row(
     };
     kit::paint_project_folder(painter, tile, tone, dark);
 
-    // Subtle status micro-dot anchored on the bottom-right corner of the sculpted folder.
-    if !dim
+    // The keyboard hint replaces the status glyph on a search result.
+    if chosen && !dim && !expanded
         && let Some(st) = row.status.filter(|s| {
             matches!(s, Status::Running | Status::NeedsInput | Status::Failed(_))
                 || (matches!(s, Status::Done | Status::CommandDone) && row.waiting > 0)
@@ -1435,16 +1477,14 @@ fn paint_project_row(
         painter.circle_filled(dot_at, 2.3, status::color(st, p));
     }
 
-    let x = rect.left() + 8.0 + sc.icon + 10.0;
+    let x = icon_cx + sc.icon / 2.0 + 8.0;
     let mut right = rect.right() - 8.0;
     if chosen {
         let kw = kit::kbd_width(painter, "↵");
         kit::paint_kbd_text(painter, pos2(right - kw, cy), "↵", p);
         right -= kw + 8.0;
     } else if !dim {
-        // When collapsed, show the project's live status glyph on the right; when expanded,
-        // the child sessions underneath already display individual status glyphs (preventing
-        // duplicate spinners while keeping the subtle folder corner micro-dot).
+        // Expanded sessions already show their own status.
         if !expanded {
             if let Some(s) = row.status.filter(|s| shows_status(*s)) {
                 let gs = (sc.icon - 2.0).max(12.0);
@@ -1458,24 +1498,18 @@ fn paint_project_row(
                 right -= count_pill(painter, pos2(right, cy), row.asks, p, dark) + 8.0;
             }
         }
-        // Conductor-style muted branch pill on hover or selection when room allows, else a quiet
-        // `⑂ N` worktree badge when this project has worktrees under it.
-        if (hovered || selected)
+        if (expanded || hovered || selected)
             && let Some((branch, _)) = &row.branch
-            && !branch.is_empty()
-            && right - x > 110.0
+            && !branch.is_empty() && right-x > 100.0
         {
-            let max_bw = ((right - x) * 0.36).clamp(32.0, 74.0);
-            let mut bjob = egui::text::LayoutJob::simple_singleline(branch.clone(), style::mono((sc.data - 0.5).max(9.5)), p.text_faint);
-            bjob.wrap = egui::text::TextWrapping::truncate_at_width(max_bw);
-            let bg = painter.layout_job(bjob);
-            if bg.size().x > 8.0 {
-                let pw = bg.size().x + 10.0;
-                let pill = Rect::from_min_size(pos2(right - pw, cy - 8.5), vec2(pw, 17.0));
-                painter.rect_filled(pill, CornerRadius::same(4), p.hover);
-                painter.galley(pos2(pill.left() + 5.0, cy - bg.size().y / 2.0), bg, p.text_faint);
-                right -= pw + 6.0;
-            }
+            let max = ((right-x)*0.36).clamp(32.0, 78.0);
+            let mut job = egui::text::LayoutJob::simple_singleline(branch.clone(), style::mono((sc.data-1.0).max(10.0)), p.text_muted);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(max);
+            let g = painter.layout_job(job);
+            right -= g.size().x;
+            painter.galley(pos2(right,cy-g.size().y/2.0), g, p.text_muted);
+            painter.text(pos2(right-10.0,cy), Align2::CENTER_CENTER, icons::GIT_BRANCH, style::icon_font(13.0), p.text_muted);
+            right -= 23.0;
         } else if row.worktrees > 0 && right - x > 92.0 {
             let num_g = painter.layout_no_wrap(row.worktrees.to_string(), style::mono((sc.data - 0.5).max(9.5)), p.text_faint);
             let pw = 5.0 + 10.0 + 3.0 + num_g.size().x + 5.0;
@@ -1487,7 +1521,7 @@ fn paint_project_row(
         }
     }
     let ink = if dim { p.text_faint } else if selected || parent_of_selected || hovered { p.text } else { p.text_muted };
-    let font = if selected { style::medium(sc.body) } else { egui::FontId::proportional(sc.body) };
+    let font = if selected || expanded { style::semibold(sc.body) } else { egui::FontId::proportional(sc.body) };
     let mut job = name_job(&row.name, marks, font, ink, p);
     job.wrap = egui::text::TextWrapping::truncate_at_width((right - x).max(16.0));
     let g = painter.layout_job(job);
@@ -1539,58 +1573,27 @@ struct WorktreeRowInfo<'a> {
     missing: bool,
     selected: bool,
     hovered: bool,
-    caret_hovered: bool,
     is_active: bool,
-    is_last: bool,
     session_count: usize,
     children_expanded: bool,
 }
 
-/// A worktree under its project: monochrome curved tree guide, `⑂` fork icon, full worktree name
-/// (suppressing redundant `tc/<name>` branch text), compact metadata pill (`missing` / `merged` /
-/// `N chg` / `↑N` / distinct branch), folded status, and expand/collapse caret.
-fn paint_worktree_row(ui: &Ui, rect: Rect, w: &WorktreeRowInfo<'_>, dark: bool, sc: SidebarScale, p: &style::Palette) {
-    let painter = ui.painter();
-    let rail_x = rect.left() + 8.0 + sc.icon / 2.0;
-    let body = Rect::from_min_max(pos2(rail_x + 9.0, rect.top()), rect.max);
+/// Worktree folders occupy the same column as root sessions.
+fn paint_worktree_row(ui: &Ui, body: Rect, cols: Columns, w: &WorktreeRowInfo<'_>, dark: bool, sc: SidebarScale, p: &style::Palette) {
+    let painter = &ui.painter_at(body);
     if w.selected && !w.children_expanded {
-        selected_row(painter, body, 6, p, dark);
+        selected_row(painter, body, 7, p, dark);
     } else if w.hovered {
-        painter.rect_filled(body, CornerRadius::same(6), p.hover);
+        painter.rect_filled(body, 7, p.hover);
     }
-    if w.hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let cy = rect.center().y;
-    paint_tree_elbow(painter, rect, rail_x, body.left() - 1.5, w.is_last, p.border_strong);
-    let ic = (sc.icon - 2.0).max(12.0);
-    let mut x = body.left() + 6.5;
-    let icon_c = if w.missing {
-        p.err
-    } else if w.merged {
-        p.ok
-    } else if w.selected || w.is_active {
-        p.accent_text
-    } else {
-        p.text_faint
-    };
-    painter.text(pos2(x + ic / 2.0, cy), Align2::CENTER_CENTER, icons::GIT_FORK, style::icon_font(ic), icon_c);
-    x += ic + 6.0;
-
-    let mut right = rect.right() - 6.0;
-    // Fold caret (far right) when this worktree has expandable sessions.
-    if w.session_count > 0 {
-        let caret = if w.children_expanded { icons::CARET_DOWN } else { icons::CARET_RIGHT };
-        let caret_c = if w.caret_hovered {
-            p.text
-        } else if w.hovered {
-            p.text_muted
-        } else {
-            p.text_ghost
-        };
-        painter.text(pos2(right - 5.0, cy), Align2::CENTER_CENTER, caret, style::icon_font((sc.label - 1.5).max(9.0)), caret_c);
-        right -= 14.0;
-    }
+    if w.hovered { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    let cy = body.center().y;
+    let av = cols.avatar(body);
+    let ink = if w.missing { p.err } else if w.merged { p.ok } else { p.folder };
+    painter.text(av.center(), Align2::CENTER_CENTER, icons::FOLDER_SIMPLE, style::icon_font(cols.icon+2.0), ink);
+    painter.text(av.center()+vec2(0.0,1.5), Align2::CENTER_CENTER, icons::GIT_FORK, style::icon_font(cols.icon*0.48), ink);
+    let x = av.right()+cols.gap;
+    let mut right = body.right()-cols.pad;
 
     // When collapsed (folded or idle), show status glyph, asks count, and folded session count.
     if !w.children_expanded {
@@ -1601,7 +1604,7 @@ fn paint_worktree_row(ui: &Ui, rect: Rect, w: &WorktreeRowInfo<'_>, dark: bool, 
         if w.asks > 0 {
             right -= count_pill(painter, pos2(right, cy), w.asks, p, dark) + 6.0;
         }
-        if w.session_count > 0 && right - x > 74.0 {
+        if w.session_count > 0 && right - x > 142.0 {
             let cg = painter.layout_no_wrap(w.session_count.to_string(), style::mono((sc.data - 0.5).max(9.5)), p.text_faint);
             let cw = (cg.size().x + 8.0).max(16.0);
             let pill = Rect::from_min_size(pos2(right - cw, cy - 8.0), vec2(cw, 16.0));
@@ -1638,6 +1641,8 @@ fn paint_worktree_row(ui: &Ui, rect: Rect, w: &WorktreeRowInfo<'_>, dark: bool, 
         }
     }
 
+    let area = Rect::from_min_max(pos2(x, body.top()), pos2(right, body.bottom()));
+    right = role_badge(painter, area, Role::Worktree, true, cols, p);
     let ink = if w.missing {
         p.text_faint
     } else if w.selected || w.hovered || w.is_active {
@@ -1645,7 +1650,7 @@ fn paint_worktree_row(ui: &Ui, rect: Rect, w: &WorktreeRowInfo<'_>, dark: bool, 
     } else {
         p.text_muted
     };
-    let font = if w.selected { style::medium(sc.small) } else { egui::FontId::proportional(sc.small) };
+    let font = style::semibold(cols.title);
     let mut job = name_job(w.name, w.marks, font, ink, p);
     if w.missing {
         for sec in &mut job.sections {
@@ -1657,92 +1662,9 @@ fn paint_worktree_row(ui: &Ui, rect: Rect, w: &WorktreeRowInfo<'_>, dark: bool, 
     painter.galley(pos2(x, cy - g.size().y / 2.0), g, ink);
 }
 
-/// A session (pane) under an expanded root project (level 1) or nested under a worktree (level 2):
-/// monochrome curved tree guide, agent avatar, title, elapsed/port meta, and live status.
-#[allow(clippy::too_many_arguments)]
-fn paint_session_row(
-    ui: &Ui,
-    rect: Rect,
-    s: &SessionRow,
-    hovered: bool,
-    is_last: bool,
-    in_worktree: bool,
-    outer_continues: bool,
-    dark: bool,
-    sc: SidebarScale,
-    p: &style::Palette,
-) {
-    let painter = ui.painter();
-    let rail_x = rect.left() + 8.0 + sc.icon / 2.0;
-    let branch = |x| {
-        if let Some((_, last_worker)) = s.worker {
-            if !is_last {
-                painter.vline(x, (rect.top() - 1.0)..=(rect.bottom() + 1.0), Stroke::new(1.0, p.border_strong));
-            }
-            let child_x = x + 22.0;
-            paint_tree_elbow(painter, rect, child_x, child_x + 7.0, last_worker, if s.limited { p.rate_limited } else { p.accent });
-            child_x
-        } else {
-            paint_tree_elbow(painter, rect, x, x + 7.0, is_last, p.border_strong);
-            x
-        }
-    };
-    let (body, av, pad_x, gap, title_sz, glyph_sz) = if in_worktree {
-        if outer_continues {
-            painter.vline(rail_x, (rect.top() - 1.0)..=(rect.bottom() + 1.0), Stroke::new(1.0, p.border_strong));
-        }
-        let wt_ic = (sc.icon - 2.0).max(12.0);
-        let rail2_x = rail_x + 9.0 + 6.5 + wt_ic / 2.0;
-        let body = Rect::from_min_max(pos2(branch(rail2_x) + 8.5, rect.top()), rect.max);
-        (body, (sc.icon - 2.0).max(13.0), 6.0, 6.0, (sc.small - 0.5).max(11.0), 11.5)
-    } else {
-        let body = Rect::from_min_max(pos2(branch(rail_x) + 9.0, rect.top()), rect.max);
-        (body, sc.icon, 8.0, 7.0, sc.small, 12.0)
-    };
-    if s.on {
-        selected_row(painter, body, 6, p, dark);
-    } else if hovered {
-        painter.rect_filled(body, CornerRadius::same(6), p.hover);
-    }
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let cy = rect.center().y;
-    let mut x = body.left() + pad_x;
-    kit::paint_agent_avatar(painter, Rect::from_center_size(pos2(x + av / 2.0, cy), vec2(av, av)), s.agent, p);
-    x += av + gap;
-    let mut right = rect.right() - 7.0;
-    if let Some(st) = s.status {
-        status::paint_glyph(painter, pos2(right - glyph_sz / 2.0, cy), st, p, glyph_sz);
-        right -= glyph_sz + 6.0;
-    }
-    if !s.meta.is_empty() {
-        if s.meta.starts_with(':') {
-            let g = painter.layout_no_wrap(s.meta.clone(), style::mono((sc.data - 0.5).max(9.5)), p.ok);
-            let pw = g.size().x + 6.0;
-            if right - pw - 5.0 - x >= 36.0 {
-                let pill = Rect::from_min_size(pos2(right - pw, cy - 7.5), vec2(pw, 15.0));
-                painter.rect_filled(pill, CornerRadius::same(4), style::tint(p.ok, dark));
-                painter.galley(pos2(pill.left() + 3.0, cy - g.size().y / 2.0), g, p.ok);
-                right -= pw + 5.0;
-            }
-        } else {
-            let g = painter.layout_no_wrap(s.meta.clone(), style::mono(sc.data), if s.limited { p.rate_limited } else { p.text_faint });
-            if right - g.size().x - 6.0 - x >= 36.0 {
-                right -= g.size().x;
-                painter.galley(pos2(right, cy - g.size().y / 2.0), g, p.text_faint);
-                right -= 6.0;
-            }
-        }
-    }
-    let ink = if s.on || hovered { p.text } else { p.text_muted };
-    let font = if s.on { style::medium(title_sz) } else { egui::FontId::proportional(title_sz) };
-    let mut job = egui::text::LayoutJob::simple_singleline(s.title.clone(), font, ink);
-    job.wrap = egui::text::TextWrapping::truncate_at_width((right - x).max(16.0));
-    let g = painter.layout_job(job);
-    painter.galley(pos2(x, cy - g.size().y / 2.0), g, ink);
-}
-
+#[path = "sidebar_sessions.rs"]
+mod sessions;
+use sessions::{Columns, TreePath, fold_button, paint_session_row, paint_subagents, role_badge};
 /// A name with the letters the search found set in the accent (medium).
 fn name_job(name: &str, marks: &[bool], font: egui::FontId, color: egui::Color32, p: &style::Palette) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
@@ -1807,7 +1729,7 @@ impl App {
         // When a project's worktrees are not currently expanded under it (folded or unselected Idle),
         // roll up their waiting count and most urgent status onto the parent project row.
         let active_root = self.active.and_then(|id| self.root_project(id)).map(|x| x.id);
-        let expanded = active_root == Some(pr.id) || self.is_sidebar_active(pr.id);
+        let expanded = !pr.folded && (active_root == Some(pr.id) || self.is_sidebar_active(pr.id));
         if !worktrees.is_empty() && !expanded {
             for w in worktrees {
                 let kid = self.project_row(w, p);

@@ -507,6 +507,12 @@ pub async fn run(
                 if has_method {
                     let method = v.get("method").and_then(Value::as_str).unwrap_or("");
                     let params = v.get("params").unwrap_or(&Value::Null);
+                    // A subagent's own turn events must not complete or append text to ours.
+                    if let (Some(ours), Some(sender)) = (thread_id.as_deref(), params["threadId"].as_str())
+                        && sender != ours
+                    {
+                        continue;
+                    }
                     match method {
                         "thread/settings/updated" => {
                             if let Some(ts) = params.get("threadSettings") {
@@ -1236,6 +1242,23 @@ fn extract_function_call_output_text(output: Option<&Value>) -> Option<String> {
     None
 }
 
+fn emit_subagents(item: &Value, emit: &impl Fn(ChatEvent)) {
+    let states = &item["agentsStates"];
+    let ids = item["receiverThreadIds"].as_array().into_iter().flatten().filter_map(Value::as_str)
+        .chain(states.as_object().into_iter().flat_map(|map| map.keys().map(String::as_str)));
+    let mut seen = HashSet::new();
+    for thread in ids.filter(|id| !id.is_empty() && seen.insert(*id)) {
+        let state = &states[thread];
+        let task = (item["tool"] == "spawnAgent").then(|| item["prompt"].as_str()).flatten();
+        emit(ChatEvent::Subagent {
+            thread: thread.into(),
+            task: task.map(|s| s.chars().take(240).collect()),
+            status: state["status"].as_str().map(str::to_owned),
+            message: state["message"].as_str().map(|s| s.chars().take(800).collect()),
+        });
+    }
+}
+
 fn handle_codex_item_started(
     item: &Value,
     started_tool_ids: &mut HashSet<String>,
@@ -1340,12 +1363,13 @@ fn handle_codex_item_started(
             true
         }
         "collabAgentToolCall" => {
+            emit_subagents(item, emit);
             let tool = item.get("tool").and_then(Value::as_str).unwrap_or("Subagent").to_string();
             let prompt = item.get("prompt").and_then(Value::as_str).unwrap_or("").to_string();
             started_tool_ids.insert(id.clone());
             emit(ChatEvent::ToolStarted {
                 call_id: id,
-                kind: ToolKind::Other,
+                kind: ToolKind::Subagent,
                 title: tool,
                 target: prompt,
                 input_preview: None,
@@ -1557,6 +1581,9 @@ fn handle_codex_item_completed(
             });
         }
         "mcpToolCall" | "dynamicToolCall" | "webSearch" | "collabAgentToolCall" => {
+            if itype == "collabAgentToolCall" && started_tool_ids.contains(&id) {
+                emit_subagents(item, emit);
+            }
             if !started_tool_ids.contains(&id) && handle_codex_item_started(item, started_tool_ids, emit) {
                 *assistant_block_open = false;
                 *streamed_item_text = false;
@@ -1642,4 +1669,24 @@ fn parse_codex_skills(result: &Value) -> Vec<SlashCommand> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod subagent_tests {
+    use super::*;
+
+    #[test]
+    fn one_update_per_receiver_with_provider_status_only() {
+        let item = json!({
+            "tool":"wait", "status":"completed", "receiverThreadIds":["a","b","a"],
+            "agentsStates":{"a":{"status":"running"},"c":{"status":"completed","message":"Found 3 paths"}}
+        });
+        let events = std::cell::RefCell::new(Vec::new());
+        emit_subagents(&item, &|event| events.borrow_mut().push(event));
+        let events = events.into_inner();
+        assert_eq!(events.len(), 3);
+        assert!(matches!(&events[0], ChatEvent::Subagent { status: Some(s), .. } if s == "running"));
+        assert!(matches!(&events[1], ChatEvent::Subagent { status: None, .. }));
+        assert!(matches!(&events[2], ChatEvent::Subagent { message: Some(m), .. } if m == "Found 3 paths"));
+    }
 }

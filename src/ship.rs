@@ -1200,13 +1200,13 @@ impl App {
     /// latest with a task.
     pub fn ship_agent_pane(&self, project: ProjectId) -> Option<(PaneId, AgentKind)> {
         let current = self.current_pane().filter(|id| self.panes.get(id).is_some_and(|p| p.project == project));
-        let with_agent = |id: &PaneId| self.panes.get(id).and_then(|p| p.tracker.agent.or(p.last_agent).map(|a| (*id, a)));
+        let with_agent = |id: &PaneId| self.panes.get(id).filter(|_| !self.team.read_only(*id)).and_then(|p| p.tracker.agent.or(p.last_agent).map(|a| (*id, a)));
         if let Some(found) = current.as_ref().and_then(with_agent) {
             return Some(found);
         }
         let mut panes: Vec<(&PaneId, &crate::pane::Pane)> = self.panes.iter().filter(|(_, p)| p.project == project && (p.task.is_some() || p.last_words.is_some())).collect();
         panes.sort_by_key(|(_, p)| std::cmp::Reverse(p.tracker.since));
-        panes.first().and_then(|(id, _)| with_agent(id))
+        panes.iter().find_map(|(id, _)| with_agent(id))
     }
 
     /// Sends what stopped the commit to the agent that wrote the code, as its next prompt.

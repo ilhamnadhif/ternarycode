@@ -937,6 +937,12 @@ impl App {
                 self.failed_notice(ui, pane_id, n);
                 term_rect.max.y = n.top() - 4.0;
             }
+            if !is_chat && self.team.link(pane_id).is_some() && term_rect.height() >= 64.0 {
+                let mut bar = term_rect;
+                bar.min.y = bar.bottom()-32.0;
+                self.worker_bar(ui, pane_id, bar);
+                term_rect.max.y = bar.top()-4.0;
+            }
             term_rect.max.y = term_rect.max.y.max(term_rect.min.y);
             term_rect.max.x = term_rect.max.x.max(term_rect.min.x);
             #[cfg(debug_assertions)]
@@ -961,6 +967,7 @@ impl App {
                 continue;
             }
             self.term_rects.push((pane_id, term_rect.intersect(ui.clip_rect())));
+            let read_only = self.team.read_only(pane_id);
             let request = self.focus_request == Some(pane_id);
             // The terminal is to take the keyboard: the page the user typed in lets go of it.
             if request && self.browser_focus.is_some() {
@@ -986,10 +993,12 @@ impl App {
             if let Some((size, w, h)) = resp.resized {
                 pane.resize_pty(size, w, h);
             }
-            let typed = !resp.keyboard.is_empty();
-            pane.widget_input(resp.input, resp.keyboard, now);
-            if let Some(bytes) = resp.paste_without_text {
-                pane.paste_without_text(bytes);
+            let typed = !read_only && !resp.keyboard.is_empty();
+            if !read_only {
+                pane.widget_input(resp.input, resp.keyboard, now);
+                if let Some(bytes) = resp.paste_without_text {
+                    pane.paste_without_text(bytes);
+                }
             }
             if resp.activated || typed {
                 // Clear any lingering Office/label selection so a previous document drag cannot

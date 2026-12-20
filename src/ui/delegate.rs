@@ -11,7 +11,9 @@ use crate::model_catalog::Picker;
 pub struct Form {
     pub(crate) parent: PaneId,
     pub(crate) generation: u64,
-    pub(crate) draft: EditorAskDraft,
+    pub(crate) project: tc_core::ProjectId,
+    draft: Option<EditorAskDraft>,
+    task: String,
     pub(crate) title: String,
     pub(crate) agent: AgentKind,
     pub(crate) account: Option<String>,
@@ -24,6 +26,17 @@ pub struct Form {
 }
 
 impl App {
+    pub(super) fn delegate_session(&mut self, parent: PaneId) {
+        let Some(pane) = self.panes.get(&parent) else { return };
+        if self.team.link(parent).is_some() || !pane.is_live() { return; }
+        let agent = pane.tracker.agent.or(pane.last_agent).filter(|a| *a != AgentKind::Custom).unwrap_or(AgentKind::Codex);
+        self.dialog = Some(Dialog::Delegate(Box::new(Form {
+            parent, project: pane.project, generation: pane.generation, agent, account: None,
+            draft: None, title: String::new(), task: String::new(), picker: Picker::default(),
+            revision: 0, at: 0, impact: false, include: false, error: String::new(),
+        })));
+    }
+
     pub(crate) fn prepare_delegation(&mut self, ctx: &egui::Context, impact: bool) {
         let Some(parent) = self.current_pane() else { return };
         let Some(pane) = self.panes.get(&parent) else { return };
@@ -48,7 +61,7 @@ impl App {
         } else { String::new() };
         if impact { self.ide_cmd(ctx, crate::lsp::IdeCmd::ReferencesAt(at)); }
         self.dialog = Some(Dialog::Delegate(Box::new(Form {
-            parent, generation, draft, title, agent, account: None, picker: Picker::default(),
+            parent, generation, project: draft.project, task: std::mem::take(&mut draft.question), draft: Some(draft), title, agent, account: None, picker: Picker::default(),
             revision, at, impact, include: true, error: String::new(),
         })));
     }
@@ -56,13 +69,14 @@ impl App {
     pub(super) fn delegate_dialog(&mut self, ui: &mut Ui, form: &mut Form) -> bool {
         let p = style::pal(ui);
         dialogs::begin(ui, 640.0);
-        let draft = &mut form.draft;
+        let draft = form.draft.as_ref();
         let title = if form.impact { t("Impact analysis") } else { t("Delegate to agent") };
-        let location = format!("{}  ·  L{}–{}", draft.rel_path, draft.start_line, draft.end_line);
-        if dialogs::header(ui, icons::SPARKLE, p.accent, title, Some(&location)) { return false; }
-        let current = self.active == Some(draft.project) && self.editors.get(&draft.project).and_then(|e| e.file())
-            .is_some_and(|f| f.path == draft.path && f.rev == form.revision);
-        let summary = form.impact.then(|| self.impact_summary(draft, form.revision, form.at)).flatten();
+        let location = draft.map_or_else(|| tf("Parent session · {}", &[&self.session_name(form.parent)]),
+            |d| format!("{}  ·  L{}–{}", d.rel_path, d.start_line, d.end_line));
+        if dialogs::header(ui, icons::ARROW_ELBOW_DOWN_RIGHT, p.accent, title, Some(&location)) { return false; }
+        let current = self.active == Some(form.project) && draft.is_none_or(|d| self.editors.get(&d.project).and_then(|e| e.file())
+            .is_some_and(|f| f.path == d.path && f.rev == form.revision));
+        let summary = draft.filter(|_| form.impact).and_then(|d| self.impact_summary(d, form.revision, form.at));
         let mut prompt = String::new();
         let mut ready = false;
         dialogs::body(ui, |ui| {
@@ -85,7 +99,7 @@ impl App {
                 dialogs::field_label(ui, t("Session title"));
                 ui.add(egui::TextEdit::singleline(&mut form.title).char_limit(80).desired_width(f32::INFINITY));
                 dialogs::field_label(ui, t("Task"));
-                ui.add(egui::TextEdit::multiline(&mut draft.question).desired_rows(3).desired_width(f32::INFINITY)
+                ui.add(egui::TextEdit::multiline(&mut form.task).desired_rows(3).desired_width(f32::INFINITY)
                     .hint_text(t("Describe the change, constraints and expected result")));
                 let providers: Vec<_> = AgentKind::ALL.into_iter().filter(|a| *a != AgentKind::Custom).collect();
                 let labels: Vec<_> = providers.iter().map(|a| a.label()).collect();
@@ -121,27 +135,27 @@ impl App {
                     };
                     ui.weak(format!("{}  ·  {tools}", model.id));
                 }
-                let mut task = draft.question.clone();
+                let mut task = form.task.clone();
                 if let Some(summary) = &summary { task.push_str("\n\n"); task.push_str(summary); }
-                ui.checkbox(&mut form.include, t("Include source snippet"));
-                let text = if form.include {
+                if draft.is_some() { ui.checkbox(&mut form.include, t("Include source snippet")); }
+                let text = if let Some(draft) = draft.filter(|_| form.include) {
                     crate::editor::format_editor_selection_prompt(&draft.rel_path, draft.start_line, draft.end_line,
                         &draft.syntax, &draft.snippet, &task)
-                } else { format!("{location}\n{task}") };
+                } else if draft.is_some() { format!("{location}\n{task}") } else { task };
                 prompt = crate::profiles::redact_secrets(&text, &self.known_profile_secrets());
                 ui.collapsing(tf("Review prompt ({} / 12000 bytes)", &[&prompt.len().to_string()]), |ui| {
                     ui.add(egui::Label::new(egui::RichText::new(&prompt).monospace()).wrap());
                 });
-                let parent = self.panes.get(&form.parent).filter(|pane| pane.alive() && pane.generation == form.generation);
+                let parent = self.panes.get(&form.parent).filter(|pane| pane.is_live() && pane.generation == form.generation);
                 if !current {
                     ui.colored_label(p.warn, t("The source changed. Reopen this dialog."));
                 } else if parent.is_none() || self.team.link(form.parent).is_some() {
-                    ui.colored_label(p.warn, t("Choose a live parent terminal before delegating."));
+                    ui.colored_label(p.warn, t("Choose a live parent session before delegating."));
                 } else if prompt.len() > 12_000 {
                     ui.colored_label(p.warn, t("Shorten the task or omit the source snippet."));
                 } else if let Some(parent) = parent {
                     ui.weak(tf("Working folder: {}", &[&crate::paths::contract_tilde(&parent.cwd)]));
-                    ready = !draft.question.trim().is_empty() && !form.title.trim().is_empty() && form.picker.selected.is_some();
+                    ready = !form.task.trim().is_empty() && !form.title.trim().is_empty() && form.picker.selected.is_some();
                 }
                 ui.colored_label(p.warn, t("Child sessions request full access where supported. They can edit files and run commands without asking."));
                 if !form.error.is_empty() { ui.colored_label(p.err, &form.error); }
@@ -149,7 +163,7 @@ impl App {
         });
         let (cancel, launch) = dialogs::footer(ui, None, t("Start child session"), dialogs::Confirm::Primary, ready);
         if launch && ready {
-            match self.delegate_from_editor(ui.ctx(), form, prompt) {
+            match self.launch_delegation(ui.ctx(), form, prompt) {
                 Ok(()) => return false,
                 Err(e) => form.error = e,
             }

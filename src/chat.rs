@@ -25,6 +25,32 @@ use tc_core::status::Status;
 use crate::app::{App, AppMsg};
 use crate::i18n::t;
 
+/// Bounded, in-memory progress reported by the provider, keyed by receiver thread ID.
+#[derive(Default)]
+pub(crate) struct Subagent {
+    pub task: Option<String>,
+    pub status: Option<String>,
+    pub message: Option<String>,
+    background: bool,
+}
+
+impl Subagent {
+    pub fn completed(&self) -> bool { self.status.as_deref() == Some("completed") }
+    pub fn label(&self) -> &'static str {
+        match self.status.as_deref() {
+            Some("completed") => t("Completed"),
+            Some("running") => t("Running"),
+            Some("pendingInit") => t("Starting"),
+            Some("errored") => t("Failed"),
+            Some("shutdown") => t("Closed"),
+            Some("interrupted") => t("Interrupted"),
+            Some("notFound") => t("Unavailable"),
+            Some("background") => t("Background task"),
+            _ => t("Unknown"),
+        }
+    }
+}
+
 /// Which floating popover is currently open in a Chat pane.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChatPopover {
@@ -167,6 +193,7 @@ pub struct ChatSession {
     pub copied_item: Option<(u64, Instant)>,
     pub copied_code_key: Option<(u64, Instant)>,
     pub items: Vec<ChatItem>,
+    pub(crate) subagents: BTreeMap<String, Subagent>,
     pub next_item_id: u64,
     pub pending_approval: Option<PendingApproval>,
     pub pending_question: Option<PendingQuestion>,
@@ -284,6 +311,7 @@ impl ChatSession {
             copied_item: None,
             copied_code_key: None,
             items: Vec::new(),
+            subagents: BTreeMap::new(),
             next_item_id: 1,
             pending_approval: None,
             pending_question: None,
@@ -825,6 +853,16 @@ impl ChatSession {
                     });
                 }
             }
+            ChatEvent::Subagent { thread, task, status, message } => {
+                if self.subagents.len() < 128 || self.subagents.contains_key(&thread) {
+                    let agent = self.subagents.entry(thread).or_default();
+                    if task.is_some() { agent.task = task; }
+                    if status.is_some() {
+                        agent.status = status;
+                        agent.message = message;
+                    }
+                }
+            }
             ChatEvent::ToolStarted {
                 call_id,
                 kind,
@@ -833,6 +871,21 @@ impl ChatSession {
                 input_preview,
                 diff,
             } => {
+                // Claude and ACP identify the delegated task by tool call. Codex reports
+                // receiver IDs separately, so its wait/send/close operations don't add rows.
+                if self.agent != AgentKind::Codex && kind == tc_chat::ToolKind::Subagent && !call_id.is_empty()
+                    && (self.subagents.len() < 128 || self.subagents.contains_key(&call_id))
+                {
+                    let a = self.subagents.entry(call_id.clone()).or_default();
+                    let input = input_preview.as_deref().and_then(|v| serde_json::from_str::<Value>(v).ok());
+                    if let Some(input) = input {
+                        a.background = input["run_in_background"] == true;
+                        a.task = input["description"].as_str().or_else(|| input["prompt"].as_str())
+                            .or_else(|| input["Prompt"].as_str()).map(|s| s.chars().take(240).collect());
+                    }
+                    if a.task.is_none() { a.task = Some(target.chars().take(240).collect()); }
+                    a.status.get_or_insert_with(|| "running".into());
+                }
                 if let Some(ChatItem::Thinking { done, duration_ms, .. }) = self.items.last_mut()
                     && !*done
                 {
@@ -914,6 +967,15 @@ impl ChatSession {
                 diff,
                 status,
             } => {
+                if self.agent != AgentKind::Codex && let Some(agent) = self.subagents.get_mut(&call_id) {
+                    agent.status = Some(match status {
+                        ToolStatus::Error => "errored",
+                        ToolStatus::Done if agent.background => "background",
+                        ToolStatus::Done => "completed",
+                        ToolStatus::Running => "running",
+                    }.into());
+                    agent.message = output.as_deref().map(|s| s.chars().take(800).collect());
+                }
                 let elapsed = self
                     .tool_started_at
                     .remove(&call_id)
@@ -1541,6 +1603,11 @@ impl App {
             }
             return;
         }
+        // Never let a retired driver issue team commands on behalf of its replacement.
+        if let Some(pane) = self.panes.get_mut(&pane_id) && !pane.alive() {
+            pane.hook_env = None;
+            self.team.reset_client(pane_id);
+        }
         self.ensure_pane_hook_env(pane_id);
         let resolved_prof_id = self.chats.get(&pane_id).and_then(|c| {
             let agent = c.agent;
@@ -1750,7 +1817,11 @@ impl App {
 
     /// Executes `Terminal -> Chat` handoff on the same pane & session ID.
     pub(crate) fn execute_handoff_to_chat(&mut self, _ctx: &egui::Context, pane_id: PaneId, interrupted: bool) {
+        if self.team.link(pane_id).is_some() { return; }
         let agent = self.resolve_pane_agent(pane_id);
+        // Terminal hooks keep a raw prompt in memory. Only carry a redacted subject into a saved chat.
+        let subject = self.panes.get(&pane_id).and_then(|p| p.first_task.as_deref())
+            .and_then(|text| prompt_title(text, &self.known_profile_secrets()));
         let (project_id, cwd, session_id, profile_id, had_live_agent, started_at, tui_settings) = {
             let Some(pane) = self.panes.get_mut(&pane_id) else {
                 return;
@@ -1770,6 +1841,7 @@ impl App {
             let prof = pane.active_profile.clone();
             let started = pane.agent_started_at;
             pane.mode = PaneMode::Chat;
+            pane.first_task = subject;
             pane.last_agent = Some(agent);
             pane.resume = None;
             // Release interactive CLI in PTY cleanly if it was running so disk/SQLite writes flush cleanly.
@@ -1818,6 +1890,7 @@ impl App {
             if let Some(ref sid) = session_id {
                 if chat.session_id.as_deref().is_some_and(|cur| cur != sid.as_str()) {
                     chat.items.clear();
+                    chat.subagents.clear();
                     chat.sent_at.clear();
                     chat.clear_plan();
                     chat.context_usage = ContextUsage::default();
@@ -1927,14 +2000,13 @@ impl App {
         }
     }
 
-    /// Lazily initializes the `ChatSession` for `pane_id`, applying the default `skip_permissions`
-    /// bypass mode when enabled for the pane's agent.
     /// A context branch uses a fresh provider ID. Unsent messages stay in the source tab.
     pub(crate) fn branch_chat(&mut self, ctx: &egui::Context, source: PaneId) {
         let Some(c) = self.chats.get(&source) else { return };
         let Some(p) = self.panes.get(&source) else { return };
         let (project, profile, agent) = (p.project, p.active_profile.clone(), c.agent);
         let settings = c.fresh_settings();
+        if !c.has_turns || c.turn_state.is_busy() { return; }
         let context = build_chat_handoff_transcript(&c.items, &c.plan, 6_000);
         if context.trim().is_empty() { return; }
         let pending = PendingChatHandoff {
@@ -1947,6 +2019,11 @@ impl App {
         let mut chat = ChatSession::new(agent, Some(&settings), None);
         chat.pending_handoff = Some(pending);
         self.chats.insert(id, chat);
+        if let Some(pane) = self.panes.get_mut(&id) {
+            pane.branch = Some(tc_core::model::BranchOrigin { source: Some(source) });
+        }
+        self.sidebar_folded.remove(&format!("session:{source}"));
+        self.mark_dirty();
     }
 
     pub(crate) fn ensure_chat_session(&mut self, pane_id: PaneId) {
@@ -2283,6 +2360,25 @@ impl App {
         self.send_chat_turn_with(pane_id, display_text, wire_text, None, true);
     }
 
+    /// Use the visible request, never the wire prompt (which may include a branch transcript).
+    fn pin_chat_title(&mut self, id: PaneId) {
+        if !self.panes.get(&id).is_some_and(|p| p.mode == PaneMode::Chat && p.first_task.is_none()) {
+            return;
+        }
+        let Some(chat) = self.chats.get(&id) else { return };
+        let Some((text, attachments)) = chat.items.iter().find_map(|item| match item {
+            ChatItem::User { text, attachments, .. } => Some((text, attachments)),
+            _ => None,
+        }) else { return };
+        let secrets = self.known_profile_secrets();
+        let title = prompt_title(text, &secrets)
+            .or_else(|| attachments.first().and_then(|a| prompt_title(&a.display_name, &secrets)));
+        if let Some(title) = title && let Some(p) = self.panes.get_mut(&id) {
+            p.first_task = Some(title);
+            self.mark_dirty();
+        }
+    }
+
     fn send_chat_turn_with(
         &mut self,
         pane_id: PaneId,
@@ -2329,6 +2425,7 @@ impl App {
         if chat.turn_state == TurnState::Idle {
             chat.clear_plan();
         }
+        let first_turn = !chat.has_turns;
         chat.push_user_with_attachments(display_text.clone(), attachments.clone());
         if clear_composer {
             chat.composer_text.clear();
@@ -2355,6 +2452,9 @@ impl App {
             driver.send(cmd);
         }
         let agent = chat.agent;
+        if first_turn {
+            self.pin_chat_title(pane_id);
+        }
         self.mark_dirty();
         let mut want_turn_before = None;
         if let Some(pane) = self.panes.get_mut(&pane_id) {
@@ -2366,9 +2466,6 @@ impl App {
             pane.last_prompt = Some(now);
             pane.last_agent = Some(agent);
             pane.task = display_text.lines().next().map(|l| l.chars().take(120).collect());
-            if pane.first_task.is_none() {
-                pane.first_task = pane.task.clone();
-            }
             if pane.run_snapshot.is_none() {
                 pane.snapshot_armed = true;
             }
@@ -2382,8 +2479,21 @@ impl App {
         }
     }
 
-    /// Starts a clean fresh conversation in this Chat pane (`/clear` or `/new`).
+    // An unrelated conversation reusing this pane must not inherit the old
+    // driver's authority to send tasks, read reports or close its workers.
+    fn detach_chat_relationships(&mut self, pane_id: PaneId) {
+        if !self.chats.contains_key(&pane_id) { return; }
+        self.detach_branch_links(pane_id);
+        let had_children = self.team.children(pane_id).next().is_some();
+        self.team.remove(pane_id);
+        if had_children {
+            self.toast(t("Child sessions remain open as independent terminals.").into());
+        }
+    }
+
+    /// Starts a clean fresh conversation in this Chat pane (/clear).
     pub(crate) fn chat_new_session(&mut self, pane_id: PaneId) {
+        self.detach_chat_relationships(pane_id);
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return;
         };
@@ -2392,6 +2502,7 @@ impl App {
         chat.pending_handoff = None;
         chat.needs_rehydrate = false;
         chat.items.clear();
+        chat.subagents.clear();
         chat.sent_at.clear();
         chat.row_heights.clear();
         chat.search_cache = None;
@@ -2546,10 +2657,13 @@ impl App {
             }
             return;
         }
+        self.detach_chat_relationships(pane_id);
         let Some(agent) = self.chats.get_mut(&pane_id).map(|chat| {
             chat.stop_driver();
+            chat.pending_handoff = None;
             chat.session_id = Some(session_id.clone());
             chat.items.clear();
+            chat.subagents.clear();
             chat.sent_at.clear();
             chat.row_heights.clear();
             chat.search_cache = None;
@@ -3472,6 +3586,7 @@ impl App {
                     chat.needs_rehydrate = false;
                     chat.next_item_id = chat.next_item_id.max(max_id);
                     chat.jump_to_bottom();
+                    self.pin_chat_title(pane);
                 }
             }
             ChatMsg::HandoffReady {
@@ -3522,24 +3637,14 @@ impl App {
                     true
                 };
                 if proceed {
-                    let first_prompt = self.chats.get(&pane).and_then(|c| {
-                        c.items.iter().find_map(|it| match it {
-                            ChatItem::User { text, .. } => {
-                                text.lines().next().map(|l| l.chars().take(120).collect::<String>())
-                            }
-                            _ => None,
-                        })
-                    });
                     if let Some(p) = self.panes.get_mut(&pane) {
                         if let Some(sid) = session_id {
                             p.agent_session = Some(sid);
                         } else if agent == AgentKind::Claude {
                             p.agent_session = None;
                         }
-                        if p.session_title.is_none() && p.first_task.is_none() {
-                            p.first_task = first_prompt;
-                        }
                     }
+                    self.pin_chat_title(pane);
                     self.ensure_chat_driver(pane);
                 }
             }
@@ -3608,6 +3713,7 @@ impl App {
                     return;
                 }
                 let is_turn_done = matches!(event, ChatEvent::TurnCompleted { .. });
+                let replayed = matches!(event, ChatEvent::HistoryReplayed(_));
                 let is_exited = matches!(event, ChatEvent::Exited { .. });
                 let is_error = matches!(event, ChatEvent::Error(_));
                 let is_ready = matches!(event, ChatEvent::Ready { .. });
@@ -3694,6 +3800,9 @@ impl App {
                         .map(|l| l.trim().chars().take(160).collect::<String>())
                 });
 
+                if replayed {
+                    self.pin_chat_title(pane);
+                }
                 if new_sid.is_some() || is_turn_done {
                     self.mark_dirty();
                 }
@@ -3704,7 +3813,7 @@ impl App {
                     if let Some(sid) = new_sid {
                         p.agent_session = Some(sid);
                     }
-                    if let Some(title) = new_title {
+                    if let Some(title) = new_title && p.first_task.is_none() && p.session_title.is_none() {
                         p.session_title = Some(title);
                     }
                     match new_turn_state {
@@ -4164,6 +4273,38 @@ fn read_pane_screen(shared: &tc_term::core::TermShared) -> String {
         .join("\n")
 }
 
+/// Extract a short subject locally. Keep identifiers intact and stop before follow-up
+/// instructions, examples and logs. Never send a second model request to name a chat.
+fn prompt_title(text: &str, secrets: &[String]) -> Option<String> {
+    let mut text = text.trim();
+    if text.starts_with("<conversation_handoff ") {
+        text = text.split_once("</conversation_handoff>")?.1.trim();
+    }
+    let line = text.lines().map(str::trim).find(|s| !s.is_empty())?;
+    let clean = crate::pane::clean_title(&crate::profiles::redact_secrets(line, secrets))?;
+    let words: Vec<_> = clean.split_whitespace().collect();
+    let mut start = 0;
+    while start + 1 < words.len() && matches!(
+        words[start].trim_end_matches([',', '!']).to_ascii_lowercase().as_str(),
+        "tolong" | "coba" | "mohon" | "please" | "bantu" | "oke"
+    ) {
+        start += 1;
+    }
+    let mut title = String::new();
+    for (i, word) in words[start..].iter().take(8).enumerate() {
+        if i > 0 && title.chars().count() + 1 + word.chars().count() > 48 { break; }
+        if i >= 3 && matches!(word.to_ascii_lowercase().as_str(), "supaya" | "agar" | "biar" | "kemudian" | "then") {
+            break;
+        }
+        if i > 0 { title.push(' '); }
+        title.push_str(word);
+        if i >= 1 && word.ends_with(['.', '?', '!', ';', ',']) { break; }
+    }
+    let subject = title.trim_matches(['#', '*', '`', ' ']).trim_end_matches(['.', '?', '!', ';', ',']);
+    let subject = if subject.is_empty() { &clean } else { subject };
+    Some(subject.chars().take(48).collect())
+}
+
 /// Merges freshly hydrated transcript items into existing Chat items without losing rich
 /// live `TurnMetrics` (duration, tokens, cost) recorded earlier in Chat mode while surfacing
 /// every new turn completed in Terminal mode.
@@ -4329,6 +4470,18 @@ mod handoff_merge_tests {
     use super::*;
 
     #[test]
+    fn chat_title_extracts_the_request_and_skips_branch_context() {
+        let prompt = "<conversation_handoff from=\"Codex\">Old subject\n</conversation_handoff>\n\nTolong Rapikan sidebar sesi agar mudah dibaca.\nLogs";
+        assert_eq!(prompt_title(prompt, &[]).as_deref(), Some("Rapikan sidebar sesi"));
+        assert_eq!(prompt_title("Please fix src/app.rs. Also test it.", &[]).as_deref(), Some("fix src/app.rs"));
+        assert_eq!(prompt_title("  \n", &[]), None);
+        assert_eq!(prompt_title("<conversation_handoff from=\"Codex\">history", &[]), None);
+        let long = "設計".repeat(40);
+        assert_eq!(prompt_title(&long, &[]).unwrap().chars().count(), 48);
+        assert!(!prompt_title("Test demo-secret in chat", &["demo-secret".into()]).unwrap().contains("demo-secret"));
+    }
+
+    #[test]
     fn preserves_existing_turn_metrics_when_merging_new_terminal_turns() {
         let existing = vec![
             ChatItem::User { id: 1, text: "Reply ALPHA".into(), attachments: Vec::new() },
@@ -4360,6 +4513,29 @@ mod handoff_merge_tests {
         assert!(matches!(&merged[3], ChatItem::Assistant { text, metrics: None, .. } if text == "BETA"));
         // Never wipe existing items if hydration returns empty
         assert_eq!(merge_hydrated_items(&existing, Vec::new()).len(), 2);
+    }
+
+    #[test]
+    fn provider_progress_is_per_agent_and_background_calls_are_not_completed_tasks() {
+        let mut chat = ChatSession::new(AgentKind::Codex, None, None);
+        for status in [Some("running"), Some("completed"), None] {
+            chat.apply_event(ChatEvent::Subagent {
+                thread: "worker".into(), task: Some("Audit".into()),
+                status: status.map(str::to_owned), message: None,
+            });
+        }
+        assert_eq!(chat.subagents.len(), 1);
+        assert!(chat.subagents["worker"].completed());
+        let mut claude = ChatSession::new(AgentKind::Claude, None, None);
+        claude.apply_event(ChatEvent::ToolStarted {
+            call_id: "c1".into(), kind: tc_chat::ToolKind::Subagent, title: "Agent".into(),
+            target: "Agent".into(), input_preview: Some(r#"{"description":"UI","run_in_background":true}"#.into()), diff: None,
+        });
+        claude.apply_event(ChatEvent::ToolCompleted {
+            call_id: "c1".into(), output: None, diff: None, status: ToolStatus::Done,
+        });
+        assert!(!claude.subagents["c1"].completed());
+        assert_eq!(claude.subagents["c1"].task.as_deref(), Some("UI"));
     }
 
     #[test]

@@ -454,6 +454,12 @@ pub struct WorkerLink {
 #[serde(default)]
 pub struct PaneSave {
     pub id: PaneId,
+    /// Short first-prompt title of a native conversation, independent of manual renames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_title: Option<String>,
+    /// A context copy, never an ownership or authorization link.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<BranchOrigin>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker: Option<WorkerLink>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -480,6 +486,12 @@ pub struct PaneSave {
     /// Lightweight metadata for a hybrid Chat pane (transcript lives in CLI session files on disk).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat: Option<ChatPaneSave>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchOrigin {
+    /// A closed source stays disconnected, even if the pane ID is reused.
+    pub source: Option<PaneId>,
 }
 
 impl PaneSave {
@@ -781,6 +793,8 @@ pub struct Settings {
     /// Font size (pt) of project rows and controls in the left sidebar.
     #[serde(default = "default_sidebar_font_size")]
     pub sidebar_font_size: f32,
+    #[serde(default)]
+    pub compact_sessions: bool,
     pub sidebar_hidden: bool,
     /// Height of the Files section of the sidebar.
     pub files_height: f32,
@@ -1103,6 +1117,7 @@ impl Default for Settings {
             window: None,
             sidebar_width: 248.0,
             sidebar_font_size: default_sidebar_font_size(),
+            compact_sessions: false,
             sidebar_hidden: false,
             files_height: 0.0,
             files_width: default_files_width(),

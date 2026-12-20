@@ -2,6 +2,20 @@
 
 **Delegate only in trusted projects.** New and resumed children, including account handoffs, automatically request full access where supported. They can run commands, modify files and visit sites without confirmation. Codex workers run without their sandbox. The old child access switch no longer applies, even if saved as off. Main terminals, browser feature switches, provider policies, login requirements and already running CLIs are unchanged.
 
+## Managing sessions from chat
+
+Open **⋯ → Session tree** in a native chat, or right-click a session in the sidebar. The tree icon also appears in chat when there are related sessions. Switch between **Detail** and **Compact** under **Settings → Appearance → Sidebar → Session rows**.
+
+- **Session** is the main conversation. The sidebar groups related sessions without changing tab order. Opening a live session focuses its existing pane.
+- **Subagents** belong to the provider. The purple row shows completed tasks over total tasks reported during the current chat runtime. Open it for the last reported state. Give instructions in the main chat. A background launch alone does not count as completion.
+- **Child Session** opens a terminal in the same working folder. Choose **Delegate to agent**, specify the task and review the model and permissions. The parent can inspect the report, answer a message question, send a follow-up when the CLI is ready, or close the child with confirmation.
+- **Branch Session** starts a separate conversation in the same project. **Branch with context** attaches an excerpt to the first message and leaves unsent drafts in the source. A branch can have children of its own.
+- **Worktree** is a separate Git working directory. Choose **New worktree…** in a Git project for file isolation. Worktrees belong to the project and have their own sessions.
+
+A child terminal starts in **Read only**. **Take control** lets the user type directly. While `agent_status` reports `control: "user"`, the parent can monitor or focus the child. Sending, answering and closing through the parent tools resume after **Return control**. Submit or clear any pending terminal input first. Closing a parent or using `/clear` leaves its child terminals open independently and disconnects its branches.
+
+## Delegating from a terminal
+
 Start a main CLI in a TernaryCode project. Ask it to use **TernaryCode** tools, not its private subagents. The CLI decides which tools to call. You can also run the following directly from that terminal:
 
 ```sh

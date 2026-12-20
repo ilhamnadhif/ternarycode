@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import subprocess
 import time
 from pathlib import Path
 
@@ -11,7 +12,28 @@ def emit(**msg):
     print(json.dumps(msg), flush=True)
 
 
+def team(name, **args):
+    response = subprocess.run([os.environ["TERNARYCODE_HOOK"], "call", name, json.dumps(args)],
+                              capture_output=True, timeout=15, check=False)
+    if response.returncode:
+        raise RuntimeError(f"{name} failed: {response.stderr.decode()[:300]}")
+    return json.loads(response.stdout)
+
+
 provider = os.path.basename(sys.argv[0])
+if provider == "claude" and "--help" in sys.argv:
+    print("Commands:\n  mcp\n  --model <name>\n  --dangerously-skip-permissions")
+    sys.exit(0)
+if provider == "claude" and os.environ.get("TC_WORKER_TASK"):
+    assert "Review layout" in os.environ["TC_WORKER_TASK"]
+    question = team("agent_ask", question="Which layout should I inspect?", wait_seconds=0)
+    while question["pending"]:
+        question = team("agent_ask", question_id=question["question_id"], wait_seconds=5)
+    assert question["answer"] == "Sidebar"
+    team("agent_report", state="done", message="Reviewed layout")
+    print("TREE-WORKER", flush=True)
+    time.sleep(90)
+    sys.exit(0)
 if not any(flag in sys.argv for flag in ("app-server", "--input-format", "acp")):
     sys.exit(1)
 account = Path(os.environ.get("CODEX_HOME", ""))
@@ -46,6 +68,10 @@ for line in sys.stdin:
         emit(id=rid, result=dict(thread=dict(id=req["params"].get("threadId", session))))
     elif method == "turn/start":
         emit(method="turn/started", params=dict(turn=dict(id="t1")))
+        if "hold-for-close-audit" in line:
+            time.sleep(2)
+        if "change the subject" in line:
+            emit(method="thread/name/updated", params=dict(threadName="Different provider title"))
         if limit_test and account.name == "one":
             time.sleep(1.4)
             error = dict(message="Your workspace is out of credits. Ask your workspace owner to refill in order to continue.")
@@ -53,6 +79,28 @@ for line in sys.stdin:
             continue
         if limit_test:
             assert account.name == "two" and "unsent draft" not in line and "conversation_handoff" not in line
+        if "tree fixture" in line:
+            # The parent is a native app-server without a PTY. Its child uses the terminal path.
+            team("agent_providers", provider="claude")
+            team("agent_models", provider="claude", query="sonnet")
+            child = team("agent_spawn", provider="claude", model="sonnet",
+                         tasks=[dict(title="Layout audit", prompt="Review layout")])["created"][0]
+            assert team("agent_status")["workers"][0]["control"] == "parent"
+            for n in range(2):
+                item = dict(type="collabAgentToolCall", id=f"call-{n}", tool="spawnAgent",
+                            prompt=f"Inspect panel {n}", receiverThreadIds=[f"agent-{n}"],
+                            agentsStates={f"agent-{n}": dict(status="completed" if n == 0 else "running")})
+                emit(method="item/started", params=dict(item=item))
+                emit(method="item/completed", params=dict(item=item))
+            emit(method="item/agentMessage/delta", params=dict(delta=f"Tree ready {child}"))
+        if "check takeover" in line:
+            row = team("agent_status")["workers"][0]
+            assert row["control"] == "user" and not row["can_send"]
+            for method in ("agent_close", "agent_send"):
+                args = json.dumps(dict(id=row["id"], prompt="Should be blocked", confirm_interrupt=True))
+                result = subprocess.run([os.environ["TERNARYCODE_HOOK"], "call", method, args], capture_output=True, timeout=10)
+                assert result.returncode != 0
+            emit(method="item/agentMessage/delta", params=dict(delta="Control protected"))
         emit(method="item/agentMessage/delta", params=dict(delta="Resumed on two" if limit_test else "Native chat reply"))
         emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
     elif rid is not None:

@@ -598,6 +598,42 @@ impl App {
                         keep = false;
                     }
                 }
+                Dialog::WorkerMessage { parent, child, generation, question, text, error } => {
+                    let current = self.panes.get(child).is_some_and(|p| p.generation == *generation)
+                        && self.session_parent(*child) == Some(*parent) && self.team.read_only(*child);
+                    let asking = self.team.message_question(*child);
+                    let valid = current && question.as_deref() == asking.map(|q| q.0);
+                    begin(ui, W_FORM);
+                    let title = if question.is_some() { t("Answer question") } else { t("Send task") };
+                    if header(ui, icons::ARROW_ELBOW_DOWN_RIGHT, p.accent, title, Some(&self.session_name(*child))) {
+                        keep = false;
+                    }
+                    body(ui, |ui| {
+                        // Keep the footer accessible for long questions, tasks and small windows.
+                        egui::ScrollArea::vertical().id_salt(("worker-message", *child))
+                            .max_height((ui.ctx().content_rect().height() - 210.0).clamp(100.0, 480.0))
+                            .auto_shrink([false, true]).show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 8.0;
+                                if !valid { ui.colored_label(p.warn, t("The child or question changed. Reopen this dialog.")); }
+                                else if let Some((_, prompt)) = asking { ui.label(prompt); }
+                                let input = ui.add(egui::TextEdit::multiline(text).desired_rows(4).desired_width(f32::INFINITY));
+                                #[cfg(debug_assertions)]
+                                crate::devtest::record("tree-input", input.rect.intersect(ui.clip_rect()));
+                                if ui.memory(|m| m.focused().is_none()) { input.request_focus(); }
+                                if !error.is_empty() { ui.colored_label(p.err, error.as_str()); }
+                            });
+                    });
+                    let ready = valid && !text.trim().is_empty();
+                    let (cancel, send) = footer(ui, None, t("Send"), Confirm::Primary, ready);
+                    if cancel { keep = false; }
+                    if keep && send && ready {
+                        match self.send_worker_message(ctx, *parent, *child, question.as_deref(), text) {
+                            Ok(()) => keep = false,
+                            Err(e) => *error = e,
+                        }
+                    }
+                }
+                Dialog::SessionTree(id) => keep = self.session_tree_dialog(ui, *id),
                 Dialog::Delegate(form) => keep = self.delegate_dialog(ui, form),
                 Dialog::RunAgent { selected, place, wt, options } => {
                     keep = self.run_agent_dialog(ui, selected, place, wt, options, enter);
@@ -916,7 +952,7 @@ impl App {
                 }
                 Dialog::ConfirmClosePane(id, what) => {
                     begin(ui, W_CONFIRM);
-                    if header(ui, icons::WARNING, p.err, t("Close this pane?"), Some(&tf("{} is still running in it and will be stopped.", &[what]))) {
+                    if header(ui, icons::WARNING, p.err, t("Close this pane?"), Some(t("Active work may stop, drafts may be discarded, and linked children may lose their parent."))) {
                         keep = false;
                     }
                     // What runs: its name, its process group, since when, the project.
@@ -954,13 +990,13 @@ impl App {
                         keep = false;
                     }
                     if ok {
-                        self.actions.push(Action::ClosePaneId(*id));
+                        self.actions.push(Action::ClosePaneNow(*id));
                         keep = false;
                     }
                 }
                 Dialog::ConfirmCloseTab(panes, busy) => {
                     begin(ui, W_LIST);
-                    if header(ui, icons::WARNING, p.err, t("Close this tab?"), Some(t("These programs will be stopped."))) {
+                    if header(ui, icons::WARNING, p.err, t("Close this tab?"), Some(t("Active work may stop, drafts may be discarded, and linked children may lose their parent."))) {
                         keep = false;
                     }
                     body(ui, |ui| busy_list(ui, busy));
@@ -969,7 +1005,7 @@ impl App {
                         keep = false;
                     }
                     if ok {
-                        self.actions.push(Action::ClosePanesNow(panes.clone()));
+                        for id in panes { self.actions.push(Action::ClosePaneNow(*id)); }
                         keep = false;
                     }
                 }

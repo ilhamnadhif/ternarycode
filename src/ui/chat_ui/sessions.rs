@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use tc_core::status::Status;
 use crate::profiles::ProjectSessionItem;
 use super::*;
+use crate::ui::session_tree::Role;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State { Current, Running, Waiting, Open, History }
@@ -18,9 +19,9 @@ fn state(current: PaneId, target: Option<PaneId>, status: Status) -> State {
     }
 }
 
-fn matches(row: &ProjectSessionItem, query: &str) -> bool {
+fn matches(row: &ProjectSessionItem, role: Option<Role>, query: &str) -> bool {
     if query.is_empty() { return true; }
-    let text = format!("{} {} {} {}", row.title, row.agent.label(), row.profile_id.as_deref().unwrap_or_default(), row.id).to_lowercase();
+    let text = format!("{} {} {} {} {}", role.map_or("", Role::label), row.title, row.agent.label(), row.profile_id.as_deref().unwrap_or_default(), row.id).to_lowercase();
     query.split_whitespace().all(|word| text.contains(word))
 }
 
@@ -69,6 +70,9 @@ impl App {
     pub(super) fn chat_sessions_popup(&mut self, ctx: &egui::Context, pane: PaneId, p: &style::Palette) -> bool {
         let Some(project) = self.panes.get(&pane).map(|pn| pn.project) else { return true };
         let rows = self.chat_session_rows(pane);
+        let roles: std::collections::HashMap<_, _> = rows.iter().filter_map(|row| row.live_pane)
+            .map(|id| (id, self.session_role(id))).collect();
+        let role = |row: &ProjectSessionItem| row.live_pane.and_then(|id| roles.get(&id).copied());
         let Some(c) = self.chats.get_mut(&pane) else { return true };
         let Some(anchor) = c.session_anchor_rect else { return true };
         let loading = c.sessions_loading || self.sessions_running.contains(&project);
@@ -107,7 +111,7 @@ impl App {
                     });
                     ui.separator();
                     let query = c.session_filter.to_lowercase();
-                    let filtered: Vec<_> = rows.iter().filter(|row| matches(row, &query)).collect();
+                    let filtered: Vec<_> = rows.iter().filter(|row| matches(row, role(row), &query)).collect();
                     if filtered.is_empty() {
                         ui.label(RichText::new(if loading { t("Loading recent sessions…") } else { t("No matching sessions") }).color(p.text_muted));
                         return;
@@ -146,13 +150,18 @@ impl App {
                                 agent_logo::paint(&painter, Rect::from_center_size(r.left_center()+vec2(19.0,0.0),vec2(17.0,17.0)),row.agent,p.text,false);
                                 let x = r.left()+37.0;
                                 let available = (right.left()-x-22.0).max(1.0);
-                                let subtitle = match &row.profile_id {
+                                let mut subtitle = match &row.profile_id {
                                     Some(id) => format!("{} · {id}", row.agent.label()),
                                     None => row.agent.label().to_string(),
                                 };
+                                let mut ink = p.text_muted;
+                                if let Some(kind @ (Role::Child | Role::Branch)) = role(row) {
+                                    subtitle = format!("{} · {subtitle}", kind.label());
+                                    ink = kind.color(p);
+                                }
                                 for (text, offset, font, color) in [
                                     (row.title.as_str(), -9.0, style::medium(13.0), p.text),
-                                    (&subtitle, 9.0, FontId::proportional(11.0), p.text_muted),
+                                    (&subtitle, 9.0, FontId::proportional(11.0), ink),
                                 ] {
                                     truncated_label(&painter, pos2(x,r.center().y+offset), available, text, font, color);
                                 }
@@ -170,16 +179,7 @@ impl App {
             // Focusing a live pane must never cause an account transfer, even across Codex profiles.
             match row.live_pane {
                 Some(id) if id == pane => c.focus_composer = true,
-                Some(id) => {
-                    // A different split may be maximized in the target tab.
-                    if let Some(project) = self.project_mut(project)
-                        && let Some(index) = project.tab_of(id)
-                        && project.tabs[index].zoomed.is_some_and(|z| z != id)
-                    {
-                        project.tabs[index].zoomed = None;
-                    }
-                    self.actions.push(Action::FocusPane(id));
-                }
+                Some(id) => self.actions.push(Action::FocusPane(id)),
                 None => self.actions.push(Action::ResumeProjectSession {
                     project, agent: row.agent, session_id: row.id.clone(), profile_id: row.profile_id.clone(),
                 }),
@@ -211,8 +211,8 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].live_pane, Some(1));
         assert_eq!(rows[1].live_pane, Some(3));
-        assert!(matches(&rows[1], "thread destination codex"));
-        assert!(!matches(&rows[1], "thread source"));
+        assert!(matches(&rows[1], Some(Role::Branch), "branch thread destination codex"));
+        assert!(!matches(&rows[1], Some(Role::Child), "thread source"));
     }
 
     #[test]

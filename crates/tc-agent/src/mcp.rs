@@ -133,7 +133,7 @@ fn team_tools() -> Value {
         },
         {
             "name":"agent_status",
-            "description":"Monitor child sessions. Relay errors and blockers from state, error and report. Never claim success from idle, unreported or done without results. Answer questions with agent_answer. Pass the last cursor as after and wait_seconds=25 to wait for changes.",
+            "description":"Monitor child sessions. When control is user, wait for the user to return control before sending, answering or closing. Relay errors and blockers from state, error and report. Never claim success from idle, unreported or done without results. Answer questions with agent_answer. Pass the last cursor as after and wait_seconds=25 to wait for changes.",
             "inputSchema":{"type":"object","additionalProperties":false,"properties":{"after":{"type":"integer","minimum":0},"wait_seconds":{"type":"integer","minimum":0,"maximum":30}}},
             "annotations":{"readOnlyHint":true}
         },

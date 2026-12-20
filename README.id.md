@@ -80,6 +80,18 @@ TernaryCode memperbarui dirinya sendiri (`.deb`, `.rpm`, dan `.zip` portabel lew
 
 ### Sesi paralel
 
+Buka **⋯ → Session tree** di chat utama atau klik kanan sesi di sidebar. Gunakan **Settings → Appearance → Sidebar → Session rows** untuk beralih antara **Detail** dan **Compact**.
+
+| Jenis | Cara pakai |
+| --- | --- |
+| **Session** | Percakapan utama. Klik panah di kiri untuk menampilkan atau menyembunyikan sesi terkait. |
+| **Subagent** | Agent internal provider. Klik baris ungu untuk melihat tugas dan status terakhir yang dilaporkan. Beri arahan lewat chat utama. |
+| **Child Session** | Pilih **Delegate to agent**. Di **Session tree**, baca laporan, jawab pertanyaan, kirim tugas lanjutan saat siap, atau buka terminal anak. |
+| **Branch Session** | Setelah giliran chat selesai, pilih **Branch with context**. Pesan pertama membawa cuplikan konteks tanpa draf. Percakapan berjalan sendiri di folder yang sama. |
+| **Worktree** | Pilih **New worktree…** pada proyek Git untuk bekerja di folder terpisah. Sesi di dalamnya dikelompokkan menurut folder. |
+
+Terminal anak awalnya hanya bisa dibaca. **Take control** memberi Anda kendali input dan menghentikan pengiriman tugas dari induk. Selesaikan atau hapus draf lalu pilih **Return control**. Jika induk ditutup atau dibersihkan dengan `/clear`, terminal anak tetap terbuka secara mandiri. Branch tetap bisa digunakan walau sumbernya ditutup.
+
 **Gunakan delegasi hanya di proyek tepercaya.** Sesi anak otomatis meminta akses penuh, termasuk menjalankan perintah, mengubah file, dan membuka situs tanpa konfirmasi. Codex di sesi anak berjalan tanpa sandbox. Izin sesi utama tidak berubah.
 
 Gunakan `agent_providers` untuk memeriksa CLI yang terpasang, cakupan profil, dan pengaturan sesi anak. Sebelum membuka sesi, gunakan `agent_models` untuk mencocokkan perintah CLI, konfigurasi MCP, dukungan tool pada model, dan pilihan effort dengan tugasnya. Dukungan yang belum diketahui bukan bukti bahwa tool bisa digunakan. Error provider OpenCode dilaporkan ke induk, bukan dianggap sukses saat terminal kembali diam. Anak bisa bertanya lewat `agent_ask`; induk melihat pertanyaan lewat `agent_status` dan membalas lewat `agent_answer` tanpa berpindah tab.
