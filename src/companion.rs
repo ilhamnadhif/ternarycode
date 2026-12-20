@@ -24,14 +24,23 @@ use tokio::sync::{Semaphore, broadcast, watch};
 use crate::app::AppMsg;
 
 pub(crate) mod native;
+mod files;
 
 // One response over the relay, with no asset requests or external scripts.
 static WEB_HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    use base64::{Engine, engine::general_purpose::STANDARD};
     include_str!("companion_web.html")
+        .replace("/* FONT_LICENSE */", concat!("<!--", include_str!("../site/assets/fonts/OFL.txt"),
+            include_str!("../crates/tc-term/assets/fonts/LICENSE-Phosphor.txt"), "-->"))
         .replace(r#"<link rel="stylesheet" href="companion/web.css">"#,
             concat!("<style>", include_str!("companion/web.css"), "</style>"))
         .replace(r#"<script src="companion/web.js"></script>"#,
             concat!("<script>", include_str!("companion/web.js"), "</script>"))
+        .replace("PHOSPHOR_DATA", &STANDARD.encode(include_bytes!("companion/icons.woff2")))
+        .replace("FONT_inter-400", &STANDARD.encode(include_bytes!("../site/assets/fonts/inter-400.woff2")))
+        .replace("FONT_inter-500", &STANDARD.encode(include_bytes!("../site/assets/fonts/inter-500.woff2")))
+        .replace("FONT_inter-600", &STANDARD.encode(include_bytes!("../site/assets/fonts/inter-600.woff2")))
+        .replace("FONT_jbm-400", &STANDARD.encode(include_bytes!("../site/assets/fonts/jbm-400.woff2")))
 });
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 64;
@@ -55,6 +64,8 @@ pub enum QuickRemoteAction {
 #[derive(Clone, Debug)]
 pub enum CompanionCmd {
     SendInput { pane: PaneId, text: String, enter: bool },
+    EditDraft { pane: PaneId, version: u64, text: String, operation: String,
+        files: Vec<tc_chat::ChatAttachment>, reply: watch::Sender<serde_json::Value> },
     ChatAction { pane: PaneId, action: String, value: String },
     MarkSeen(PaneId),
     OpenLink { pane: PaneId, url: String },
@@ -169,6 +180,7 @@ pub struct CompanionWindowQuota {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct CompanionProfile {
+    pub models: Vec<tc_chat::ModelOption>,
     pub id: String,
     pub name: String,
     pub provider: String,
@@ -250,10 +262,12 @@ pub(crate) struct ServerState {
     pub(crate) ctx: egui::Context,
     /// The terminals of the panes in the last snapshot, for their scrollback (`/history`).
     history: RwLock<HistorySources>,
+    uploads: parking_lot::Mutex<HashMap<String, files::Upload>>,
 }
 
 #[derive(Default)]
 struct HistorySources {
+    roots: HashMap<PaneId, std::path::PathBuf>,
     panes: HashMap<PaneId, HistorySource>,
     secrets: Vec<String>,
 }
@@ -418,6 +432,7 @@ impl CompanionHandle {
             relay_status: RwLock::new(initial_relay_status),
             tx,
             ctx,
+            uploads: Default::default(),
             history: RwLock::new(HistorySources::default()),
         });
         let mut attempts = 0u8;
@@ -554,8 +569,8 @@ impl CompanionHandle {
 
     /// The panes' terminals (and the secrets to take out of their text) a phone may read the
     /// scrollback of: those of the snapshot being published.
-    pub fn set_history_sources(&self, panes: HashMap<PaneId, HistorySource>, secrets: Vec<String>) {
-        *self.shared.history.write() = HistorySources { panes, secrets };
+    pub fn set_history_sources(&self, roots: HashMap<PaneId, std::path::PathBuf>, panes: HashMap<PaneId, HistorySource>, secrets: Vec<String>) {
+        *self.shared.history.write() = HistorySources { roots, panes, secrets };
     }
 
     /// Marks the cached snapshot stale without building JSON when no mobile client is connected.
@@ -1226,12 +1241,14 @@ pub(crate) async fn dispatch_http_request(
     };
     state.touch_client();
     let _ = state.tx.send(AppMsg::Companion(CompanionCmd::DeviceSeen {
-        id: dev_id,
+        id: dev_id.clone(),
         ip: client_ip.to_string(),
         at: chrono::Utc::now().timestamp(),
     }));
 
     match (method, path) {
+        ("POST", "/api/download" | "/api/upload" | "/api/draft") =>
+            files::dispatch(state, path, body, &dev_id).await,
         ("GET", "/api/state") => {
             state.ensure_fresh_snapshot().await;
             let snap = state.snapshot.read().clone();
@@ -1287,7 +1304,7 @@ pub(crate) async fn dispatch_http_request(
                 return json(400, r#"{"error":"invalid JSON"}"#.into());
             };
             let cmd = match req.action.as_str() {
-                "model" | "effort" | "mode" | "retry" | "implement" =>
+                "model" | "effort" | "mode" | "retry" | "implement" | "configure" | "confirm-bypass" | "branch" | "worktree" | "unqueue" =>
                     CompanionCmd::ChatAction { pane, action: req.action, value: req.text },
                 "seen" => CompanionCmd::MarkSeen(pane),
                 "open_link" => {

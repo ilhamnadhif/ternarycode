@@ -849,14 +849,16 @@ impl App {
         if let Some(c) = &self.companion {
             if c.has_active_clients() {
                 let elapsed = now.duration_since(self.companion_last_push);
-                if elapsed >= Duration::from_millis(350) {
+                let editing = self.chats.values().any(|chat| chat.remote_draft.changed(chat));
+                let interval = Duration::from_millis(if editing { 120 } else { 350 });
+                if elapsed >= interval {
                     self.companion_last_push = now;
                     let snap = self.build_companion_snapshot();
                     if let Some(c) = &self.companion {
                         c.publish(&snap);
                     }
-                } else if self.panes.values().any(|p| p.last_output > self.companion_last_push) {
-                    wake_at(Duration::from_millis(350) - elapsed);
+                } else if editing || self.panes.values().any(|p| p.last_output > self.companion_last_push) {
+                    wake_at(interval - elapsed);
                 }
             } else {
                 c.mark_dirty();
@@ -2166,6 +2168,13 @@ impl App {
     /// Handles a remote command sent from a paired smartphone via the Mobile Companion API.
     pub fn handle_companion_cmd(&mut self, ctx: &egui::Context, cmd: CompanionCmd) {
         match cmd {
+            CompanionCmd::EditDraft { pane, version, text, operation, files, reply } => {
+                let result = self.edit_companion_draft(pane, version, text, &operation, files.clone());
+                if result.get("draft").is_none() {
+                    for file in files { let _ = std::fs::remove_file(file.path); }
+                }
+                let _ = reply.send(result);
+            }
             CompanionCmd::SendInput { pane, text, enter } => {
                 if self.team.read_only(pane) { return; }
                 if self.pane_mode(pane) == tc_core::model::PaneMode::Chat {
@@ -2513,9 +2522,9 @@ impl App {
                     .filter(|s| !s.is_empty());
                 CompanionPane {
                     chat: self.chats.get(&p.id).filter(|_| p.mode == tc_core::model::PaneMode::Chat)
-                        .map(|chat| crate::companion::native::snapshot(chat, &secrets)),
+                        .map(|chat| crate::companion::native::snapshot(chat, &secrets, !self.team.read_only(p.id))),
                     read_only: self.team.read_only(p.id),
-                    parent_pane: self.team.link(p.id).map(|link| link.parent),
+                    parent_pane: self.team.link(p.id).map(|link| link.parent).or_else(|| p.branch.as_ref()?.source),
                     attention: p.tracker.wants_attention() || rate_limit.is_some() || prompt.is_some(),
                     id: p.id,
                     project_id: p.project,
@@ -2565,7 +2574,8 @@ impl App {
                     (p.id, crate::companion::HistorySource { term: p.shared.clone(), transcript })
                 })
                 .collect();
-            c.set_history_sources(sources, secrets.clone());
+            let roots = shown.iter().filter_map(|p| self.project(p.project).map(|pr| (p.id, pr.path.clone()))).collect();
+            c.set_history_sources(roots, sources, secrets.clone());
         }
         panes.sort_by_key(|p| {
             (
@@ -2608,6 +2618,7 @@ impl App {
                     other => other,
                 };
                 CompanionProfile {
+                    models: self.chat_catalog_for_profile(prof.agent, &prof.id).map(|c| c.models).unwrap_or_default(),
                     id: prof.id.clone(),
                     name: prof.name.clone(),
                     provider: prof.agent.label().into(),

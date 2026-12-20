@@ -1466,7 +1466,12 @@ impl App {
         if refocus {
             ui.ctx().memory_mut(|m| m.request_focus(composer_id));
         }
-        if draft_changed { self.mark_dirty(); }
+        if draft_changed {
+            self.mark_dirty();
+            if self.companion.as_ref().is_some_and(|c| c.has_active_clients()) {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(75));
+            }
+        }
         if accept_ac_now
             && let Some(ac) = active_ac.take()
         {

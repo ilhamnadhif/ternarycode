@@ -273,7 +273,7 @@ for line in sys.stdin:
         if match := re.search(r"link-case (\d+)", line):
             base = f"http://localhost:{match[1]}/"
             emit(method="item/agentMessage/delta", params=dict(
-                delta=f"[Word Online]({base}?source=word&v=1#cite) and {base}?source=mendeley."))
+                delta=f"[Word Online]({base}?source=word&v=1#cite) and {base}?source=mendeley. [Notes](notes.txt)"))
             emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
             continue
         if "inbox-allow" in line or "inbox-deny" in line:

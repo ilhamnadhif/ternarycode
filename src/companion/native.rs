@@ -21,7 +21,43 @@ pub(crate) fn question_id(generation: u64, request: &str, step: usize) -> String
     format!("chat-q-{generation}-{request}-{step}")
 }
 
-pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String]) -> Value {
+// A revision changes on local edits as well as remote writes, including a send
+// which starts and ends empty. Do not derive the revision from text alone (ABA).
+#[derive(Default)]
+pub struct DraftVersion(parking_lot::Mutex<(u64, String)>);
+
+impl DraftVersion {
+    pub fn changed(&self, c: &ChatSession) -> bool {
+        let last = self.0.lock();
+        last.0 != 0 && last.1 != c.composer_text
+    }
+
+    fn observe(&self, text: &str, force: bool) -> u64 {
+        let mut last = self.0.lock();
+        if force || last.0 == 0 || last.1 != text {
+            last.0 = (last.0 + 1).max(chrono::Utc::now().timestamp_micros() as u64);
+            text.clone_into(&mut last.1);
+        }
+        last.0
+    }
+}
+
+fn shareable(text: &str, secrets: &[String]) -> bool {
+    // Preserve trailing line breaks. The transcript redactor normalizes line endings.
+    text.len() <= 48 * 1024 && redact_secrets(text, secrets) == text.strip_suffix('\n').unwrap_or(text)
+}
+
+fn draft(c: &ChatSession, secrets: &[String], force: bool) -> Value {
+    let text = &c.composer_text;
+    let revision = c.remote_draft.observe(text, force);
+    // Never send a clipped or redacted value back as an editable replacement.
+    if !shareable(text, secrets) {
+        return Value::Null;
+    }
+    json!({"version":revision,"text":text,"local_files":c.attachments.len()})
+}
+
+pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String], writable: bool) -> Value {
     // Bound each pane's contribution to the live stream. Stop at whole messages.
     let mut messages = Vec::new();
     let mut remaining = 24 * 1024;
@@ -39,7 +75,8 @@ pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String]) -> Value {
                 "ms":metrics.as_ref().and_then(|m| m.duration_ms),
                 "model":metrics.as_ref().and_then(|m| m.model_label.as_deref())
             }),
-            ChatItem::ToolCall { title, target, status, .. } => json!({
+            ChatItem::ToolCall { title, target, status, diff, .. } => json!({
+                "diff":diff.as_deref().map(|d| clipped(d, remaining.min(4096), secrets)),
                 "role":"tool", "text":clipped(title, 160, secrets), "target":clipped(target, 360, secrets),
                 "state":match status { ToolStatus::Running=>"running", ToolStatus::Done=>"done", ToolStatus::Error=>"failed" }
             }),
@@ -48,6 +85,9 @@ pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String]) -> Value {
             ChatItem::UsageCard { title, subtitle, .. } => json!({"role":"note", "text":clean(&format!("{title} · {subtitle}"))}),
         };
         row["id"] = json!(item.id());
+        if row["role"] == "assistant" {
+            row["outputs"] = json!(super::files::links(row["text"].as_str().unwrap_or_default()));
+        }
         remaining = remaining.saturating_sub(row.to_string().len());
         messages.push(row);
     }
@@ -59,8 +99,18 @@ pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String]) -> Value {
             PlanStepStatus::Pending=>"pending", PlanStepStatus::Failed=>"failed", PlanStepStatus::Skipped=>"skipped"
         }
     })).collect();
-    let modes: Vec<_> = chat.modes.iter().filter(|m| matches!(m.id.as_str(), "plan" | "default" | "on-request")).collect();
+    let modes: Vec<_> = chat.modes.iter().filter(|m| matches!(m.id.as_str(), "plan" | "default" | "on-request")
+        || tc_chat::is_bypass_mode(chat.agent, Some(&m.id))).map(|m| json!({
+            "id":m.id, "label":m.label, "bypass":tc_chat::is_bypass_mode(chat.agent, Some(&m.id))
+        })).collect();
+    let queue: Vec<_> = chat.queued_prompts.iter().take(10).map(|q| clipped(&q.text, 256, secrets)).collect();
     json!({
+        "draft":writable.then(|| draft(chat, secrets, false)),
+        "driver":chat.driver_gen, "context":{"used":chat.context_usage.used_tokens,"window":chat.context_usage.window_tokens,"total":chat.context_usage.session_total_tokens}, "has_turns":chat.has_turns,
+        "editable_queue":chat.queued_prompts.iter().take(10)
+            .map(|q| q.attachments.is_empty() && q.text.len()<=256 && shareable(&q.text,secrets)).collect::<Vec<_>>(),
+        "commands":chat.commands, "queue":queue, "bypass":tc_chat::is_bypass_mode(chat.agent, chat.mode.as_deref()),
+        "steer":chat.capabilities.supports_steer && chat.turn_state == TurnState::Running,
         "items":messages, "model":chat.model, "model_label":chat.current_model_label(),
         "effort":chat.effort, "mode":chat.mode, "mode_label":chat.current_mode_label(),
         "models":chat.models, "efforts":chat.efforts, "modes":modes,
@@ -75,11 +125,109 @@ pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String]) -> Value {
 }
 
 impl App {
+    pub(crate) fn edit_companion_draft(&mut self, pane: PaneId, version: u64, text: String,
+        operation: &str, files: Vec<tc_chat::ChatAttachment>) -> Value
+    {
+        let unavailable = json!({"error":"Draft unavailable. Check the desktop composer."});
+        if self.team.read_only(pane) { return unavailable; }
+        if !self.chats.contains_key(&pane) || self.pane_mode(pane) != tc_core::model::PaneMode::Chat { return unavailable; }
+        if operation == "files" {
+            let Some(p) = self.panes.get(&pane) else { return unavailable };
+            let (id, root) = (p.project, p.cwd.clone());
+            self.want_project_files(id);
+            let query = text.to_lowercase();
+            let paths: Vec<_> = self.project_files.get(&id).into_iter().flatten()
+                .filter_map(|f| f.strip_prefix(&root).ok().or_else(|| f.is_relative().then_some(f)))
+                .filter(|f| !f.components().any(|x| x.as_os_str().to_string_lossy().starts_with('.')))
+                .map(|f| f.to_string_lossy().into_owned())
+                .filter(|s| s.to_lowercase().contains(&query)).take(40).collect();
+            return json!({"files":paths, "loading":!self.project_files.contains_key(&id)});
+        }
+        let secrets = self.known_profile_secrets();
+        let Some(c) = self.chats.get_mut(&pane) else { return unavailable };
+        let current = draft(c, &secrets, false);
+        if current.is_null() || !shareable(&text, &secrets) {
+            return unavailable;
+        }
+        if current["version"] != version {
+            return json!({"conflict":current});
+        }
+        match operation {
+            "edit-queue" => {
+                let Ok((index, expected)) = serde_json::from_str::<(usize, String)>(&text) else { return unavailable };
+                let Some(q) = c.queued_prompts.get(index) else { return unavailable };
+                if !q.attachments.is_empty() || expected != q.text || !c.attachments.is_empty() { return unavailable; }
+                let mut q = c.queued_prompts.remove(index).unwrap();
+                std::mem::swap(&mut q.text, &mut c.composer_text);
+                if !q.text.is_empty() { c.queued_prompts.insert(index, q); }
+            }
+            "edit" => {
+                c.composer_text = text;
+                c.history_cursor = None;
+                c.ac_selected = 0;
+            }
+            "send" if files.is_empty() && c.attachments.is_empty() && !c.turn_state.is_busy()
+                && matches!(text.trim(), "/compact" | "/status" | "/usage" | "/quota" | "/help" | "/plan" | "/review") =>
+                self.chat_send_prompt(pane, text),
+            "send" if !text.trim().is_empty() || !files.is_empty() => {
+                if !c.attachments.is_empty() {
+                    return json!({"error":"Send or remove local attachments on desktop first."});
+                }
+                let prompt = crate::chat::QueuedPrompt { text, attachments: files };
+                if c.turn_state.is_busy() {
+                    c.queued_prompts.push_back(prompt);
+                } else if !self.dispatch_detached_prompt(pane, prompt) {
+                    return json!({"error":"Could not start turn. Your draft was kept."});
+                }
+                self.chats.get_mut(&pane).unwrap().composer_text.clear();
+            }
+            "steer" if c.capabilities.supports_steer && c.turn_state == TurnState::Running
+                && c.driver.is_some() && !text.trim().is_empty() && files.is_empty() && c.attachments.is_empty() =>
+                self.chat_steer(pane, text),
+            _ => return json!({"error":"This action is no longer available."}),
+        }
+        let result = draft(&self.chats[&pane], &secrets, true);
+        self.mark_dirty();
+        self.push_companion_now();
+        json!({"draft":result})
+    }
+
     pub(crate) fn companion_chat_action(&mut self, pane: PaneId, action: &str, value: String) {
         if self.team.read_only(pane) { return; }
         let Some(c) = self.chats.get(&pane) else { return };
+        if action == "unqueue" {
+            if let Ok((index, text)) = serde_json::from_str::<(usize, String)>(&value)
+                && c.queued_prompts.get(index).is_some_and(|q| q.text == text)
+            {
+                self.chats.get_mut(&pane).unwrap().queued_prompts.remove(index);
+                self.push_companion_now();
+            }
+            return;
+        }
         if c.turn_state != TurnState::Idle { return; }
         match action {
+            "configure" if c.driver_ready => {
+                type Selection = (u64, Option<String>, String, Option<String>);
+                let Ok((generation, profile, model, effort)) = serde_json::from_str::<Selection>(&value) else { return };
+                if generation != c.driver_gen || self.panes.get(&pane).and_then(|p| self.resolved_pane_profile_id(p, c.agent, &self.effective_profiles())) != profile
+                    || !c.models.iter().any(|m| m.id == model && effort.as_ref().is_none_or(|e| m.efforts.contains(e))) { return; }
+                self.chat_select_model(pane, model);
+                if let Some(effort) = effort { self.chat_select_effort(pane, effort); }
+            }
+            "confirm-bypass" if c.driver_ready => {
+                let Ok((generation, mode)) = serde_json::from_str::<(u64, String)>(&value) else { return };
+                if generation != c.driver_gen || !tc_chat::is_bypass_mode(c.agent, Some(&mode))
+                    || !c.modes.iter().any(|m| m.id == mode) { return; }
+                self.chat_select_mode(pane, mode);
+            }
+            "branch" if c.has_turns => self.actions.push(crate::actions::Action::ChatBranch(pane)),
+            "worktree" => {
+                let Some(p) = self.panes.get(&pane) else { return };
+                let Some(root) = self.root_project(p.project) else { return };
+                if value.starts_with('-') || value.is_empty() || self.worktree_name_problem(root.id, &value).is_some() { return; }
+                self.create_worktree(root.id, self.preset_for_agent(c.agent).id, value, "HEAD".into(),
+                    None, p.active_profile.clone(), None, Some(c.fresh_settings()));
+            }
             "retry" if c.last_error.is_some() => self.chat_retry_last(pane),
             "implement" if c.plan_execution_mode().is_some() && c.plan_text() == value => self.chat_approve_plan(pane),
             "model" if c.driver_ready && c.models.iter().any(|m| m.id == value) => self.chat_select_model(pane, value),
@@ -139,11 +287,28 @@ mod tests {
         chat.items.push(ChatItem::User {
             id: 2, text: "Hello secret-value".into(), attachments: vec![],
         });
-        let snapshot = snapshot(&chat, &["secret-value".into()]);
+        let snapshot = snapshot(&chat, &["secret-value".into()], false);
         assert_eq!(snapshot["items"].as_array().unwrap().len(), 1);
         assert_eq!(snapshot["items"][0]["text"], "Hello [REDACTED]");
         assert!(!snapshot.to_string().contains("private"));
         assert_eq!(clipped("hello 🌙", 8, &[]), "hello …");
+    }
+
+    #[test]
+    fn editable_draft_tracks_both_writers_and_rejects_stale_empty_revisions() {
+        let mut c = ChatSession::new(AgentKind::Codex, None, None);
+        let initial = draft(&c, &[], false);
+        c.composer_text = "📲 draft secret-value\n\n".into();
+        let edited = snapshot(&c, &[], true);
+        assert!(!shareable("API_KEY=sensitive\n", &[]));
+        assert_eq!(edited["draft"]["text"], c.composer_text);
+        assert_eq!(edited["draft"], draft(&c, &[], false));
+        assert!(draft(&c, &["secret-value".into()], false).is_null());
+        c.composer_text.clear();
+        assert!(c.remote_draft.changed(&c));
+        let empty = draft(&c, &[], false);
+        assert_ne!(initial, empty);
+        assert_ne!(empty, draft(&c, &[], true));
     }
 
     #[test]

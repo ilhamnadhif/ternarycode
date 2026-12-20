@@ -200,6 +200,7 @@ pub struct ChatSession {
     pub question_draft: QuestionDraft,
     pub handoff: HandoffGuard,
     pub interrupt_deadline: Option<Instant>,
+    pub remote_draft: crate::companion::native::DraftVersion,
     pub composer_text: String,
     pub attachments: Vec<ChatAttachment>,
     pub prompt_history: Vec<String>,
@@ -323,6 +324,7 @@ impl ChatSession {
             question_draft: QuestionDraft::default(),
             handoff: HandoffGuard::default(),
             interrupt_deadline: None,
+            remote_draft: Default::default(),
             composer_text: saved.map(|s| s.draft.clone()).unwrap_or_default(),
             attachments: Vec::new(),
             prompt_history: Vec::new(),
@@ -2292,7 +2294,7 @@ impl App {
         }
     }
 
-    fn dispatch_detached_prompt(&mut self, id: PaneId, prompt: QueuedPrompt) -> bool {
+    pub(crate) fn dispatch_detached_prompt(&mut self, id: PaneId, prompt: QueuedPrompt) -> bool {
         let text = prompt.text.trim().to_string();
         if text.is_empty() && prompt.attachments.is_empty() { return false; }
         if !self.send_chat_turn_with(id, text.clone(), text.clone(), Some(prompt.attachments), false) {

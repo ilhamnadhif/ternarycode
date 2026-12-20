@@ -1,9 +1,9 @@
-"use strict";
-const pages = {live:["chat","Live"], overview:["squares","Overview"], inbox:["tray","Inbox"], projects:["folder","Projects"], accounts:["user","Accounts"]};
+// Paired Companion UI. Embedded by src/companion.rs.
+const icons={"ARROWS_CLOCKWISE": "\ue094", "ARROWS_LEFT_RIGHT": "\ue0a0", "ARROW_BEND_UP_RIGHT": "\ue026", "ARROW_CLOCKWISE": "\ue036", "ARROW_COUNTER_CLOCKWISE": "\ue038", "ARROW_RIGHT": "\ue06c", "ARROW_UP": "\ue08e", "ARROW_UP_RIGHT": "\ue092", "AT": "\ue0ac", "CARET_DOWN": "\ue136", "CARET_LEFT": "\ue138", "CARET_RIGHT": "\ue13a", "CARET_UP": "\ue13c", "CHAT_CIRCLE": "\ue168", "CHAT_CIRCLE_DOTS": "\ue16c", "CHECK": "\ue182", "CHECKS": "\ue53a", "CHECK_CIRCLE": "\ue184", "CIRCLE": "\ue18a", "CLOCK": "\ue19a", "CLOCK_COUNTER_CLOCKWISE": "\ue1a0", "COMMAND": "\ue1c4", "COPY": "\ue1ca", "CORNERS_IN": "\ue1ce", "CORNERS_OUT": "\ue1d0", "DESKTOP": "\ue560", "DOTS_THREE": "\ue1fe", "DOWNLOAD_SIMPLE": "\ue20c", "EYE": "\ue220", "FILE": "\ue230", "FILE_ARROW_DOWN": "\ue232", "FILE_PDF": "\ue702", "FOLDER": "\ue24a", "FOLDERS": "\ue260", "GIT_BRANCH": "\ue278", "GIT_DIFF": "\ue27c", "GIT_FORK": "\ue27e", "HASH": "\ue2a2", "IMAGE": "\ue2ca", "LIGHTNING": "\ue2de", "LINK": "\ue2e2", "LIST_CHECKS": "\ueadc", "LOCK_SIMPLE": "\ue308", "MAGNIFYING_GLASS": "\ue30c", "MAP_TRIFOLD": "\ue31a", "MINUS": "\ue32a", "MOON": "\ue330", "NOTE_PENCIL": "\ue34c", "PAPERCLIP": "\ue39a", "PAUSE": "\ue39e", "PENCIL_SIMPLE": "\ue3b4", "PLUG": "\ue946", "PLUS": "\ue3d4", "QUEUE": "\ue6ac", "SHIELD_CHECK": "\ue40c", "SHIELD_WARNING": "\ue412", "STOP": "\ue46c", "TABLE": "\ue476", "TERMINAL_WINDOW": "\ueae8", "TEXT_ALIGN_LEFT": "\ue484", "TRAY": "\ue4aa", "TREE_STRUCTURE": "\ue67c", "USER_CIRCLE": "\ue4c4", "WARNING": "\ue4e0", "WARNING_CIRCLE": "\ue4e2", "WIFI_SLASH": "\ue4f2", "X": "\ue4f6", "X_CIRCLE": "\ue4f8"};
 const providers = {codex:"Codex", claude:"Claude Code", antigravity:"Antigravity", shell:"Shell"};
 const keys = {"Esc":"\x1b","Ctrl C":"\x03","Tab":"\t","↑":"\x1b[A","↓":"\x1b[B","←":"\x1b[D","→":"\x1b[C","Enter":"\r"};
 const drafts = new Map();
-let modal=null, full=false, filter="all", provider="all", sending=false, opening=null;
+let modal=null, full=false, provider="codex", opening=null, previous="projects";
 const $ = id => document.getElementById(id);
 const on = v => v ? " on" : "";
 const disabled = v => v ? " disabled" : "";
@@ -15,16 +15,15 @@ const accountName = p => profile(p.profile)?.name || p.profile || agentName(p);
 const attn = p => p.attention ?? (isUrgentPane(p) || p.status === "done");
 const busy = p => p.activity?.working || p.status === "running";
 const canSwitch = p => p.chat && p.supports_profiles && !p.read_only && !busy(p) && !p.prompt;
-const status = p => `<span class="status ${stInfo(effectivePaneStatus(p))[1]}"><i class="dot"></i>${esc(effectivePaneLabel(p))}</span>`;
-const icon = (act,svg,label) => `<button class="icon" data-act="${act}" title="${esc(label)}" aria-label="${esc(label)}">${ic(svg)}</button>`;
 const empty = (svg,title,desc="") => `<div class="empty">${ic(svg)}<h2>${esc(title)}</h2>${esc(desc)}</div>`;
 const post = (path,payload={}) => api(path,{method:"POST",body:JSON.stringify(payload)});
 const input = (pane,action,text="",enter=false) => post(`/api/pane/${pane}/input`,{action,text,enter});
 const projectList = () => state.projects.flatMap(p=>[p,...(p.worktrees||[]).map(w=>({...w,name:p.name+" / "+w.name,root:p.id}))]);
 function resetWorkspace(){
   modal=opening=selectedPaneId=null;
-  drafts.clear();
-  full=false;tab="live";projectQuery="";provider=filter=inboxFilter="all";
+  for(const d of drafts.values())clearTimeout(d.timer);
+  drafts.clear();pendingConfig.clear();filesFor.clear();folded.clear();
+  full=false;tab="projects";provider="codex";
 }
 function selectOpenedPane(){
   if(!opening)return;
@@ -68,32 +67,6 @@ function pairingScreen(){
       <footer class="row">${ic("lock")} ${IS_RELAY?"Cloudflare Relay":"Local network"} · Only pair a device you trust.</footer>
     </form></div>`;
 }
-function segment(act,opts,active){
-  return `<div class="segment">${opts.map(([id,text])=>`<button data-act="${act}" data-id="${esc(id)}" aria-pressed="${id===active}" class="${on(id===active)}">${esc(text)}</button>`).join("")}</div>`;
-}
-function chrome(){
-  const p=currentPane(), n=state.panes.filter(attn).length;
-  const navigation=Object.entries(pages).map(([id,[svg,label]])=>`<button data-act="tab" data-tab="${id}" class="${on(id===tab)}" aria-pressed="${id===tab}">${ic(svg)}${label}${id==="inbox"&&n?`<span class="badge">${n}</span>`:""}</button>`).join("");
-  const title=tab==="live"&&p?`${ic("folder")}<h1 class="clip">${esc(p.project_name)}</h1>${p.branch?`<span class="desktop muted mono clip">${ic("fork","s14")} ${esc(p.branch)}</span>`:""}`:
-    `<h1>${pages[tab][1]}</h1>`;
-  const recent=state.panes.map(x=>`<button data-act="focus" data-id="${x.id}" class="${on(tab==="live"&&p===x)}">${agentTile(paneAgentKey(x))}
-    <span class="grow clip">${esc(paneName(x))}<small class="clip">${esc(x.project_name)}</small></span><i class="dot ${stInfo(effectivePaneStatus(x))[1]}"></i></button>`).join("");
-  return `<div class="app${full?" full":""}">
-    <aside class="rail">
-      <div class="brandbar brand">${APP_LOGO}TernaryCode</div><nav class="bnav">${navigation}</nav>
-      <div class="recent"><div class="spread muted small">Sessions <span>${state.panes.length}</span></div>${recent}</div>
-      <div class="railfoot spread"><span class="row clip"><i class="dot conn"></i>${esc(hostTitle())}</span>${icon("open-settings","gear","Settings")}</div>
-    </aside>
-    <main>
-      <div class="top row"><span class="mobile"><i class="dot conn"></i></span><div class="where">${title}</div>
-        <button class="primary" data-act="open-spawn" ${disabled(!state.projects.length)}>${ic("plus","s14")} New session</button>
-        <span class="mobile">${icon("open-settings","gear","Settings")}</span></div>
-      <div id="content" class="pane"></div>
-    </main></div>`;
-}
-
-// Only formatting tokens become HTML. All provider and project text is escaped.
-// Use buttons so a modifier click cannot send chat links to the phone's browser.
 function webLink(label,url){
   return `<button type="button" class="web-link" data-act="open-link" data-url="${esc(url)}" title="Open in TernaryCode · ${esc(url)}">${esc(label)}</button>`;
 }
@@ -135,26 +108,31 @@ function markdown(s){
   }
   return `<div class="message">${out.join("")}</div>`;
 }
+function diffView(text){
+  return '<details><summary>Changes</summary><pre>'+text.split("\n").map(l=>
+    '<span class="'+(l.startsWith("+")?"green":l.startsWith("-")?"red":"")+'">'+esc(l)+'</span>').join("\n")+'</pre></details>';
+}
 function chatBody(p){
   const c=p.chat, items=c.items, parts=[];
   for(let i=0;i<items.length;i++){
     const m=items[i];
+    parts.push(`<span id="msg-${m.id}"></span>`);
     if(m.role==="user"){
-      parts.push(`<div class="user">${inline(m.text)}${m.files.map(f=>`<div class="small">${esc(f)}</div>`).join("")}</div>`);
+      parts.push(`<div class="bubble user">${inline(m.text)}${m.files.map(f=>`<div class="small">${esc(f)}</div>`).join("")}</div>`);
     }else if(m.role==="assistant"){
       const stats=[m.model,m.ms?Math.round(m.ms/100)/10+"s":"",m.tokens?fmtTokens(m.tokens)+" tok":""].filter(Boolean).join(" · ");
-      parts.push(`<article class="answer"><div class="byline">${agentTile(paneAgentKey(p))}${esc(agentName(p))}<span class="small clip">${esc(stats)}</span>
-        <button class="icon copy" data-act="copy" data-id="${m.id}" aria-label="Copy response">${ic("copy")}</button></div>${markdown(m.text)}</article>`);
+      parts.push(`<article class="answer"><div class="byline row by">${agentTile(paneAgentKey(p))}${esc(agentName(p))}<span class="small clip">${esc(stats)}</span>
+        <button class="ic copy" data-act="copy" data-id="${m.id}" aria-label="Copy response">${ic("copy")}</button></div>${markdown(m.text)}${outputs(m)}</article>`);
     }else if(m.role==="tool"){
       const tools=[m];
       while(items[i+1]?.role==="tool")tools.push(items[++i]);
       const last=tools.at(-1), errors=tools.filter(x=>x.state==="failed").length;
       parts.push(`<details class="steps" data-keep="tools-${m.id}"><summary>${ic("right","s14 arrow")}${errors?`<span class="warn">${errors} failed · </span>`:""}${tools.length} step${tools.length===1?"":"s"} · <span class="clip">${esc(last.text)}</span></summary>
-        ${tools.map(t=>`<div class="tool"><span class="${stInfo(t.state)[1]}">${esc(t.text)}</span> <span class="mono">${esc(t.target)}</span></div>`).join("")}</details>`);
+        ${tools.map(t=>`<div class="tool"><span class="${stInfo(t.state)[1]}">${esc(t.text)}</span> <span class="mono">${esc(t.target)}</span>${t.diff?diffView(t.diff):""}</div>`).join("")}</details>`);
     }else parts.push(`<div class="note ${m.role==="error"?"error":""}">${esc(m.text)}</div>`);
   }
   if(c.plan.length||c.proposal){
-    parts.push(`<details class="notice" data-keep="plan" open><summary>${ic("right","s14 arrow")}<b>Plan</b>${c.plan.length?`<span class="muted">${c.plan.filter(s=>s.status==="done").length} / ${c.plan.length}</span>`:""}</summary>
+    parts.push(`<details class="box" data-keep="plan" open><summary>${ic("right","s14 arrow")}<b>Plan</b>${c.plan.length?`<span class="muted">${c.plan.filter(s=>s.status==="done").length} / ${c.plan.length}</span>`:""}</summary>
       ${markdown(c.proposal)}${c.plan.map(s=>`<div class="row">${ic(stInfo(s.status)[0],"s14 "+stInfo(s.status)[1])}${esc(s.label)}</div>`).join("")}
       ${c.can_implement&&!p.read_only?'<button class="btn" data-act="implement">Implement plan</button>':""}</details>`);
   }
@@ -164,14 +142,6 @@ function chatBody(p){
   return parts.join("");
 }
 
-function picker(key,label,values,selected,fallback,enabled,logo=""){
-  const options=values.map(v=>typeof v==="string"?{id:v,label:v}:v);
-  const caption=options.find(v=>v.id===selected)?.label||fallback||label;
-  const show=enabled&&options.length;
-  return `<label class="pick" title="${esc(label)}">${logo}<span class="clip">${esc(caption)}</span>
-    ${show?`${ic("down")}<select aria-label="${label}" data-action="${key}"><option value="" disabled ${!options.some(v=>v.id===selected)?"selected":""}>${esc(caption)}</option>
-      ${options.map(v=>`<option value="${esc(v.id)}" ${v.id===selected?"selected":""}>${esc(v.label)}</option>`).join("")}</select>`:""}</label>`;
-}
 function questionCard(q,native){
   const choices=(q.options||[]).map(o=>{
     const text=`<span><strong>${esc(o.label)}</strong>${o.description?`<small>${esc(o.description)}</small>`:""}</span>`;
@@ -185,114 +155,8 @@ function questionCard(q,native){
     ${q.multi||free?`<div class="row">${free?'<input id="write-in" placeholder="Write an answer…" aria-label="Custom answer">':""}<button class="primary" data-act="submit-answer">Submit</button></div>`:""}
     </section>`;
 }
-function controls(p){
-  const c=p.chat;
-  if(p.read_only)return `<div class="notice">${ic("lock")} Read-only child session${byId(p.parent_pane)?`<button class="btn" data-act="focus" data-id="${p.parent_pane}">Open parent</button>`:""}</div>`;
-  if(p.prompt)return questionCard(p.prompt,!!c);
-  const notices=[];
-  if(p.rate_limit)notices.push(`<div class="notice"><b class="warn">Usage limit reached</b>${esc(p.rate_limit.reason)}<div class="spread"><small>${esc(fmtReset(p.rate_limit.resets_at_unix))}</small><button class="link" data-act="dismiss_limit">Dismiss</button>${canSwitch(p)?'<button class="btn" data-act="switch">Switch account</button>':""}</div></div>`);
-  if(c?.error)notices.push(`<div class="spread"><span class="error small clip">${esc(c.error)}</span><button class="link" data-act="retry">Retry</button></div>`);
-  if(c?.queued)notices.push(`<div class="small">${c.queued} queued</div>`);
-  const shortcuts=showQuickKeys&&!c?`<div class="toolrow">${Object.keys(keys).map(k=>`<button class="btn" data-act="key" data-id="${k}">${k}</button>`).join("")}</div>`:"";
-  const tools=c?`${picker("mode","Mode",c.modes,c.mode,c.mode_label,c.ready)}
-    <span class="grow"></span>${picker("model","Model",c.models,c.model,c.model_label,c.ready,agentTile(paneAgentKey(p)))}
-    ${c.efforts.length?picker("effort","Effort",c.efforts,c.effort,c.effort,c.ready):""}`:
-    `${icon("keys","kb","Keyboard shortcuts")}${icon("toggle-wrap","wrap","Toggle line wrapping")}<span class="grow"></span>`;
-  return `${notices.join("")}${shortcuts}<div class="composer${c?"":" shell"}">
-    <textarea id="prompt-input" data-pane="${p.id}" rows="1" spellcheck="false" placeholder="${c?busy(p)?"Queue a follow-up…":"Message "+esc(agentName(p))+"…":"Enter a command…"}" aria-label="Message"></textarea>
-    <div class="row">${tools}${busy(p)?icon("interrupt","stop","Stop"):""}
-      <button class="primary" data-act="send-prompt" aria-label="${c&&busy(p)?"Queue message":"Send"}">${ic("up")}</button></div></div>`;
-}
-function live(){
-  const p=currentPane();
-  if(!p)return empty("chat","No open sessions","Choose New session or resume a chat from Projects.");
-  const a=profile(p.profile);
-  const quota=a?[a.window_5h,a.window_weekly].filter(w=>w?.used_pct!=null).map(w=>(/^weekly$/i.test(w.label)?"Wk":w.label)+" "+Math.round(w.used_pct)+"%").join(" · "):"";
-  return `<div class="tabs">${state.panes.map(x=>`<button data-act="focus" data-id="${x.id}" class="${on(x===p)}" title="${esc(x.project_name)}">${agentTile(paneAgentKey(x))}
-      <span class="clip">${esc(paneName(x))}</span>${busy(x)||attn(x)?`<i class="dot ${stInfo(effectivePaneStatus(x))[1]}"></i>`:""}</button>`).join("")}</div>
-    <header class="sessionmeta row">
-      ${p.supports_profiles?`<button class="link" data-act="switch" ${canSwitch(p)?"":"disabled"}>${agentTile(paneAgentKey(p))}<span class="clip">${esc(accountName(p))}</span>${canSwitch(p)?ic("down","s12"):""}</button>`:agentTile(paneAgentKey(p))}
-      <span class="mono grow clip" title="${esc(quota)}">${esc(quota||p.branch||"")}</span>
-      ${status(p)}${icon("fullscreen",full?"x":"expand",full?"Exit focus":"Focus view")}${icon("more","more","Session actions")}
-    </header>
-    <div class="stream"><div id="term-body" class="feed${p.chat?"":" terminal"+(prefs.wrap?" wrap":"")}">
-    ${p.chat?`<div class="column">${chatBody(p)}</div>`:renderTerminalHtml(p.output,prefs.wrap)}</div>
-    <button class="icon" data-act="latest" id="latest" aria-label="Latest">${ic("down")}</button></div>
-    <div class="dock" id="dock">${controls(p)}</div>`;
-}
-function paneRow(p){
-  return `<button class="rowbtn" data-act="focus" data-id="${p.id}">${agentTile(paneAgentKey(p))}
-    <span class="grow clip">${esc(paneName(p))}<small class="clip">${esc([p.project_name,p.profile].filter(Boolean).join(" · "))}</small></span>${status(p)}</button>`;
-}
-function overview(){
-  const groups={all:state.panes,active:state.panes.filter(p=>busy(p)||attn(p)),waiting:state.panes.filter(attn)};
-  return `<header class="spread">${segment("filter",Object.entries(groups).map(([k,arr])=>[k,k[0].toUpperCase()+k.slice(1)+" "+arr.length]),filter)}</header>
-  <div class="grid">${groups[filter].map(p=>{
-    const items=p.chat?.items||[], u=items.findLastIndex(m=>m.role==="user");
-    const reply=items.slice(u+1).findLast(m=>m.role==="assistant"||m.role==="error");
-    const msg=p.prompt?.question||p.prompt?.title||p.chat?.error||reply?.text||items.at(-1)?.text||p.activity?.label||p.status_label;
-    return `<section class="tile"><header class="row">${ic("folder")}<b class="clip grow">${esc(p.project_name)}</b>${status(p)}</header>
-      <button data-act="focus" data-id="${p.id}">${p.chat&&u>=0?`<div class="user"><span>${esc(items[u].text)}</span></div>`:""}
-      <div class="row">${agentTile(paneAgentKey(p))}<b class="clip">${esc(agentName(p))}</b><small class="clip">${esc([p.profile,p.chat?.model_label,p.chat?.effort].filter(Boolean).join(" · "))}</small></div>
-      ${p.chat?`<div class="excerpt">${inline(msg||"",false)}</div>`:`<div class="terminal-mini">${renderTerminalHtml(p.output.trimEnd().split("\n").slice(-7).join("\n"),false)}</div>`}</button></section>`;
-  }).join("")||empty("squares","No matching sessions")}</div>`;
-}
-function inbox(){
-  const panes=state.panes.filter(attn);
-  const needs=p=>!!p.prompt||isUrgentPane(p);
-  const visible=panes.filter(p=>inboxFilter==="all"||needs(p)===(inboxFilter==="needs"));
-  const opts=[["all","All "+panes.length],["needs","Needs input "+panes.filter(needs).length],["finished","Finished "+panes.filter(p=>!needs(p)).length]];
-  return `<header>${segment("inbox-filter",opts,inboxFilter)}</header><div class="list">
-    ${visible.map(p=>`<section>${paneRow(p)}<div class="spread" style="padding:0 6px 13px">
-      <button class="grow clip" style="display:block;text-align:left" data-act="focus" data-id="${p.id}">${esc(p.prompt?.question||p.prompt?.title||p.message||p.rate_limit?.reason||p.chat?.items.at(-1)?.text||"Open session")}</button>
-      ${p.prompt||p.read_only?"":`<button class="link" data-act="${p.rate_limit?"dismiss_limit":"seen"}" data-id="${p.id}">${p.rate_limit?"Dismiss limit":"Mark seen"}</button>`}</div></section>`).join("")||empty("tray","You're all caught up","Questions, approvals and results will appear here.")}</div>
-    ${inboxFilter==="all"&&state.alerts?.length?`<h3 class="section">Recent activity</h3><div class="list">${state.alerts.slice(0,24).map(a=>`<div style="padding:12px 0;overflow-wrap:anywhere"><small>${esc([a.time,a.profile].filter(Boolean).join(" · "))}</small><p>${esc(a.message)}</p></div>`).join("")}</div>`:""}`;
-}
-function projectRows(){
-  const query=projectQuery.trim().toLowerCase();
-  const projects=state.projects.map(pr=>{
-    const targets=[pr,...pr.worktrees||[]];
-    const panes=state.panes.filter(p=>targets.some(t=>t.id===p.project_id));
-    if(query&&![...targets.flatMap(t=>[t.name,t.branch]),...panes.map(paneName)].some(v=>v?.toLowerCase().includes(query)))return "";
-    const rows=targets.map(t=>{
-      const children=panes.filter(p=>p.project_id===t.id);
-      return `<div class="sub">${t===pr?"":`<div class="spread">${ic("fork")}<span class="grow clip">${esc(t.name)}</span><button class="icon" data-act="open-spawn" data-id="${t.id}" aria-label="Open worktree">${ic("plus")}</button></div>`}
-        ${children.map(paneRow).join("")}<button class="link" data-act="open-spawn" data-id="${t.id}">${ic("history","s14")} New or resume session</button></div>`;
-    }).join("");
-    return `<details class="project" data-keep="project-${pr.id}" ${panes.length||query?"open":""}><summary>${ic("right","arrow s14")}${ic("folder")}
-      <span class="clip grow">${esc(pr.name)}</span><span class="mono muted clip">${esc(pr.branch)}</span><small>${panes.length||""}</small></summary>${rows}</details>`;
-  });
-  return projects.join("")||empty("search","No matching projects");
-}
-function projects(){
-  return `<div class="search">${ic("search")}<input id="proj-search" type="search" placeholder="Search projects, worktrees and sessions" aria-label="Search projects" value="${esc(projectQuery)}"></div><div class="list" id="project-list">${projectRows()}</div>`;
-}
-function meter(w){
-  if(!w)return "";
-  const pct=w.used_pct==null?null:Math.round(w.used_pct);
-  return `<div class="meter"><span>${esc(w.label)}</span><div class="track">${pct==null?"":`<i class="${pct>=90?"hot":""}" style="width:${Math.min(100,Math.max(0,pct))}%"></i>`}</div>
-   <span>${pct==null?fmtTokens(w.tokens)+" tok":pct+"%"}</span><span>${esc(fmtReset(w.resets_at_unix)||"—")}</span></div>`;
-}
-function accounts(){
-  const list=state.profiles;
-  const types=[...new Set(list.map(a=>normalizeAgent(a.provider)))];
-  if(!types.includes(provider))provider="all";
-  const tabs=[["all","All"],...types.map(k=>[k,k==="antigravity"?"Agy":providers[k]||k])];
-  return `<header class="spread">${segment("provider",tabs,provider)}<small>Failover · ${esc(state.failover_mode)}</small></header>
-    ${types.filter(t=>provider==="all"||provider===t).map(t=>`<h3 class="section row">${agentTile(t)} ${esc(providers[t]||t)}<span class="grow"></span>Used · Resets in</h3>
-      <div class="list">${list.filter(a=>normalizeAgent(a.provider)===t).map(a=>{
-        const [s,label]=ACCOUNT_MAP[a.state]||["idle",a.state];
-        const open=state.panes.filter(p=>p.profile===a.id);
-        return `<article class="account"><div class="row"><b class="clip">${esc(a.name)}</b>${a.plan_type?`<span class="tag blue">${esc(a.plan_type)}</span>`:""}
-          <span class="grow"></span><span class="status ${stInfo(s)[1]}"><i class="dot"></i>${esc(label)}</span></div>
-          <div class="clip small">${esc([a.account_hint,open.length?open.length+" open":"",a.tokens_in+a.tokens_out?fmtTokens(a.tokens_in+a.tokens_out)+" tok":""].filter(Boolean).join(" · "))}</div>
-          ${meter(a.window_5h)}${meter(a.window_weekly)}${!a.window_5h&&!a.window_weekly?`<small>${a.quota_pct!=null?Math.round(a.quota_pct)+"% remaining":"Usage unavailable"}</small>`:""}
-          ${open.map(p=>`<button class="link" data-act="focus" data-id="${p.id}">${ic("right","s14")}<span class="clip">${esc(p.project_name)}</span></button>`).join("")}</article>`;
-      }).join("")}</div>`).join("")||empty("user","No connected accounts","Add accounts in desktop settings.")}`;
-}
-
 function openSpawn(target){
-  const all=projectList(), pr=all.find(t=>t.id===Number(target))||all[0];
+  const all=projectList(), pr=all.find(t=>t.id===Number(target));
   if(!pr)return;
   const agent=paneAgentKey(currentPane()||{});
   modal={type:"spawn",target:pr.id,agent:providers[agent]&&agent!=="shell"?agent:"codex",account:""};
@@ -300,23 +164,6 @@ function openSpawn(target){
 }
 function refreshSessions(pr){
   post(`/api/project/${pr.root||pr.id}/sessions/refresh`).catch(()=>showToast("Couldn't refresh sessions"));
-}
-function opts(items,id){
-  return items.map(o=>`<option value="${esc(o.id)}" ${o.id===id?"selected":""}>${esc(o.name)}</option>`).join("");
-}
-function spawnSheet(){
-  const list=projectList(), pr=list.find(o=>o.id===modal.target);
-  if(!pr)return empty("folder","Project unavailable");
-  const profiles=state.profiles.filter(a=>accountReady(a)&&normalizeAgent(a.provider)===modal.agent);
-  const sessions=(pr.sessions||[]).filter(s=>normalizeAgent(s.agent)===modal.agent);
-  return `<div class="stack">
-    <label>Project or worktree<select id="project">${opts(list,modal.target)}</select></label>
-    <div class="segment">${Object.entries(providers).map(([k,name])=>`<button class="${on(k===modal.agent)}" data-act="choose" data-id="${k}">${agentTile(k)}${k==="antigravity"?"Agy":k==="claude"?"Claude":name}</button>`).join("")}</div>
-    ${profiles.length?`<label>Account<select id="account"><option value="">Desktop default</option>${opts(profiles,modal.account)}</select></label>`:""}
-    <button class="primary" data-act="spawn">${ic("plus")} ${modal.agent==="shell"?"Open terminal":"Start "+providers[modal.agent]+" chat"}</button>
-    ${modal.agent==="shell"?"":`<div class="spread">Recent sessions<button class="link" data-act="refresh">Refresh</button></div>
-    <div class="list">${sessions.map((s,i)=>`<button class="rowbtn" data-act="resume" data-id="${i}">${ic("history")}<span class="grow clip">${esc(s.title||s.id)}<small>${esc(s.profile||s.agent)}</small></span><small>${esc(s.age)}</small></button>`).join("")||'<div class="section">No recent sessions</div>'}</div>`}
-    </div>`;
 }
 function settingsSheet(){
   const size=(key,title)=>`<div class="spread">${title}<div class="row"><button class="btn" data-act="smaller" data-id="${key}" aria-label="Decrease ${title}">−</button><span class="mono">${prefs[key]}px</span><button class="btn" data-act="larger" data-id="${key}" aria-label="Increase ${title}">+</button></div></div>`;
@@ -326,41 +173,6 @@ function settingsSheet(){
     <div class="spread">Wrap terminal lines<button class="btn" data-act="toggle-wrap">${prefs.wrap?"On":"Off"}</button></div>
     <button class="btn danger" data-act="disconnect">Disconnect device</button></div>`;
 }
-function sheet(){
-  if(!modal)return "";
-  const p=byId(modal.pane);
-  let title="",body="";
-  if(modal.type==="spawn"){title="New session";body=spawnSheet();}
-  else if(modal.type==="settings"){title="Settings";body=settingsSheet();}
-  else if(modal.type==="disconnect"){title="Disconnect this browser?";body='<div class="stack"><p class="muted">You will need a new pairing code to reconnect. To revoke access, remove this device in Settings → Phone on desktop.</p><button class="btn danger" data-act="unpair">Disconnect</button></div>';}
-  else if(!p){title="Session closed";body="This session is no longer open.";}
-  else if(modal.type==="switch"){
-    title="Switch account";
-    const candidates=healthyProfilesFor(p).filter(a=>providers[normalizeAgent(a.provider)]&&normalizeAgent(a.provider)!=="shell");
-    body=`<div class="small">Current · ${esc(accountName(p))}</div>${[false,true].map(cross=>{
-      const choices=candidates.filter(a=>(normalizeAgent(a.provider)!==paneAgentKey(p))===cross);
-      return choices.length?`<h3 class="section">${cross?"Hand off to another provider":"Resume this session"}</h3><div class="list">${choices.map(a=>`<button class="rowbtn" data-act="switch-to" data-id="${esc(a.id)}">${agentTile(a.provider)}
-        <span class="grow clip">${esc(a.name)}<small>${esc(a.account_hint||a.provider)}</small></span>
-        <small>${esc([a.window_5h,a.window_weekly].filter(w=>w?.used_pct!=null).map(w=>(/^weekly$/i.test(w.label)?"Wk":w.label)+" "+Math.round(w.used_pct)+"%").join(" · "))}</small>${ic("right","s14")}</button>`).join("")}</div>`:"";
-    }).join("")}${candidates.length?"":empty("user","No available accounts") }`;
-  }else if(modal.type==="more"){
-    title="Session actions";
-    const actions=[["history","history","View history"],["copy","copy","Copy recent output"],["fullscreen","expand",full?"Exit focus":"Focus view"]];
-    if(attn(p)&&!p.prompt&&!p.read_only)actions.push(p.rate_limit?["dismiss_limit","check","Dismiss limit"]:["seen","check","Mark seen"]);
-    if(!p.read_only)actions.push(["close","x","Close session"]);
-    body=`<div class="list">${actions.map(([act,svg,name])=>`<button class="rowbtn ${act==="close"?"danger":""}" data-act="${act}">${ic(svg)}${name}</button>`).join("")}</div>`;
-  }else if(modal.type==="history"){
-    title="Session history";
-    body=`<pre class="history ${p.chat?"":"mono"}">${esc(modal.history??"Loading…")}</pre>`;
-  }else if(modal.type==="close"){
-    title="Close session?";
-    body=`<div class="stack"><b class="clip">${esc(paneName(p))}</b><p class="muted">This also closes the session on desktop. Running work may be interrupted.</p><button class="btn danger" data-act="confirm-close">Close session</button></div>`;
-  }
-  return `<div class="scrim"><section class="sheet ${modal.type==="history"?"wide":""}" role="dialog" aria-modal="true" aria-label="${esc(title)}"><header class="spread"><h2>${esc(title)}</h2>${icon("close-settings","x","Close")}</header><div class="sheetbody">${body}</div></section></div>`;
-}
-
-// Replace only changed regions. Leave the focused composer, active IME and
-// native select intact during token streaming, including unrelated pane updates.
 function patch(el,html,key=""){
   if(!el||el._html===html&&el._key===key)return false;
   const keep=el._key===key;
@@ -372,14 +184,6 @@ function patch(el,html,key=""){
   el.querySelectorAll("details[data-keep]").forEach(d=>{if(details.has(d.dataset.keep))d.open=details.get(d.dataset.keep);});
   return true;
 }
-let rendered="", dockSnapshot="", previousModal=null;
-function patchHeaderDots(){
-  root.querySelectorAll(".conn").forEach(el=>{
-    el.className="dot conn "+(connected?"ok":"warn");
-    el.title=connected?"Connected":"Reconnecting…";
-  });
-  root.querySelectorAll("[data-act=send-prompt]").forEach(b=>b.disabled=!connected||sending);
-}
 function scrollState(){
   const feed=$("term-body");
   if(feed&&$("latest"))$("latest").style.display=feed.scrollHeight-feed.clientHeight-feed.scrollTop>65?"flex":"none";
@@ -388,115 +192,476 @@ function fitInput(){
   const inp=$("prompt-input");
   if(inp){inp.style.height="auto";inp.style.height=inp.scrollHeight+"px";}
 }
-function render(){
-  if(!state){
-    rendered="";previousModal=null;
-    root.innerHTML=!token?pairingScreen():`<div class="empty" style="height:100%">${ic("notch","spin")}<h2>${reconnecting?"Reconnecting…":"Connecting…"}</h2>
-      <button class="btn" data-act="unpair">Use a different pairing code</button></div>`;
+const folder=c=>`<svg class="folder" viewBox="0 0 26 23" fill="none" aria-hidden="true"><path d="M1 5Q1 2 4 2H9L12 5H22Q25 5 25 8V17Q25 20 22 20H4Q1 20 1 17Z" fill="${c}" opacity=".59"/><rect x="1" y="7" width="24" height="13.5" rx="2.7" fill="${c}"/><path d="M2 8H24" stroke="#fff" opacity=".25"/></svg>`;
+const tabs=['Projects','Inbox','Accounts'],navs=['FOLDERS','TRAY','USER_CIRCLE'];
+
+const i=k=>`<i aria-hidden="true">${icons[k]||""}</i>`;
+const B=(act,html,cls="",id="",label="",off=false)=>`<button type="button" class="${cls}" data-act="${act}" data-id="${esc(id)}"${label?' aria-label="'+esc(label)+'"':""}${disabled(off)}>${html}</button>`;
+const icon=(act,k,label,cls="",id="")=>B(act,i(k),"ic "+cls,id,label);
+const row=(html,cls="")=>`<div class="row ${cls}">${html}</div>`, g=t=>`<div class="g">${t}</div>`, gap=g("");
+const clip=t=>`<span class="clip">${esc(t)}</span>`, sub=t=>`<small class="clip">${esc(t)}</small>`;
+const lbl=t=>`<div class="label">${esc(t)}</div>`, box=t=>`<div class="box">${t}</div>`;
+const btn=(a,t,c="",id="",off=false)=>B(a,t,"btn "+c,id,"",off);
+const item=(a,k,t,id="",desc="",right=i("CARET_RIGHT"),off=false)=>B(a,(k?i(k):"")+g(esc(t)+(desc?sub(desc):""))+right,"item",id,"",off);
+const seg=(act,opts,key)=>`<div class="seg">${opts.map(([id,t])=>B(act,t,on(id===key),id)).join("")}</div>`;
+const colors=["#89afff","#73cec1","#cfacf8","#edb77b","#96a1bc"];
+const folded=new Set(), pendingConfig=new Map(), filesFor=new Map();
+const types=Object.keys(providers).slice(0,3);
+const providerTabs=(act,selected,shell=false)=>seg(act,(shell?types.concat("shell"):types).map(k=>[k,agentTile(k,20)+(k==="antigravity"?"Agy":k==="claude"?"Claude":providers[k])]),selected);
+function nav(){
+  const n=state.panes.filter(attn).length;
+  return tabs.map((t,j)=>`<button data-act="tab" data-tab="${t.toLowerCase()}" class="${on(t.toLowerCase()===tab)}"><span class="navicon">${i(navs[j])}${j===1&&n?`<span class="badge">${n>99?"99+":n}</span>`:""}</span>${t}</button>`).join("");
+}
+function topBar(){
+  const action=tab==="accounts"?icon("events","CLOCK_COUNTER_CLOCKWISE","Recent activity"):tab==="inbox"?icon("seen-all","CHECKS","Mark all seen"):icon("search","MAGNIFYING_GLASS","Search");
+  return '<header>'+row(APP_LOGO+' TernaryCode','brand')+gap+
+    B("open-settings",`<span class="dot ${connected?'green':'amber'}"></span>`+clip(connected?state.host_os:"Reconnecting")+i("CARET_DOWN"),"host")+'</header>'+
+    row(g("<h1>"+tabs.find(t=>t.toLowerCase()===tab)+"</h1>")+action,"title");
+}
+function hit(p){
+  const a=effectivePaneStatus(p), running=busy(p)&&!p.rate_limit;
+  const stat=`<span class="stat ${stInfo(a)[1]}">${running?'<span class="spin"></span>':i(p.read_only?"LOCK_SIMPLE":attn(p)?"WARNING_CIRCLE":"CHECK_CIRCLE")}${esc(effectivePaneLabel(p))}</span>`;
+  const session=projectList().find(t=>t.id===p.project_id)?.sessions?.find(s=>s.live_pane===p.id);
+  return B("focus",agentTile(paneAgentKey(p),20)+g('<span class="clip name">'+esc(paneName(p))+'</span><small>'+stat+'<span class="sep">·</span>'+clip(p.profile?accountName(p):agentName(p))+'</small>')+
+    (p.id===selectedPaneId&&tab==="live"?i("CHECK"):`<time>${esc(session?.age==="live"?"":session?.age)}</time>`),"hit",p.id);
+}
+function tree(list){
+  const seen=new Set();
+  function walk(xs){
+    let html="";
+    for(const p of xs){
+      if(seen.has(p.id))continue;
+      seen.add(p.id);
+      html+='<div class="node">'+hit(p)+walk(list.filter(x=>x.parent_pane===p.id))+'</div>';
+    }
+    return html?'<div class="tree">'+html+'</div>':"";
+  }
+  return walk(list.filter(p=>!list.some(x=>x.id===p.parent_pane)))+walk(list);
+}
+const git=name=>name?'<span class="row tiny git">'+i("GIT_BRANCH")+clip(name)+'</span>':"";
+const pencil=p=>icon("open-spawn","NOTE_PENCIL","New or resume in "+p.name,"write",p.id);
+function projects(){
+  const panes=pr=>state.panes.filter(s=>s.project_id===pr.id);
+  return state.projects.map((p,j)=>{
+    const list=panes(p), w=p.worktrees||[], has=list.length||w.length;
+    const head=folder(colors[Math.min(j,4)])+'<b class="clip">'+esc(p.name)+'</b>'+git(p.branch)+gap;
+    return '<section class="repo">'+row((has?B("fold",head+i(folded.has(p.id)?"CARET_RIGHT":"CARET_DOWN"),"g",p.id):row(head,"g"))+pencil(p),"repohead")+
+      (folded.has(p.id)?"":tree(list)+w.map(t=>row(git(t.branch||t.name)+sub("Worktree")+gap+pencil(t),"workhead")+tree(panes(t))).join(""))+'</section>';
+  }).join("")||empty("folder","No projects","Open a project on your desktop.");
+}
+function inbox(){
+  return state.panes.filter(attn).map(p=>'<section class="notice">'+hit(p)+
+    B("focus",esc(p.prompt?.question||p.prompt?.title||p.message||p.rate_limit?.reason||p.chat?.items.at(-1)?.text||"Open session"),"jump",p.id)+
+    (p.prompt||p.read_only?"":B(p.rate_limit?"dismiss_limit":"seen",p.rate_limit?"Dismiss limit":"Mark seen","chip blue",p.id))+'</section>').join("")||
+    empty("tray","You're all caught up","Questions, approvals and results will appear here.");
+}
+function meter(w){
+  if(!w)return "";
+  const pct=w.used_pct==null?null:Math.round(w.used_pct);
+  return '<div class="cap">'+row(sub(w.label)+gap+sub(fmtReset(w.resets_at_unix)||"")+clip(pct==null?fmtTokens(w.tokens)+" tok":pct+"%"))+
+    (pct==null?"":`<div class="rail"><div class="${pct>=90?'amber':'blue'}" style="width:${Math.max(0,Math.min(100,pct))}%"></div></div>`)+'</div>';
+}
+function accounts(){
+  return providerTabs("provider",provider)+sub("Auto-switch · "+state.failover_mode)+
+    (state.profiles.filter(a=>normalizeAgent(a.provider)===provider).map(a=>{
+      const [s,label]=ACCOUNT_MAP[a.state]||["idle",a.state];
+      const panes=state.panes.filter(p=>p.profile===a.id);
+      return '<section class="quota">'+row(agentTile(provider)+g('<b class="clip">'+esc(a.name)+'</b>')+sub(a.plan_type)+`<span class="stat ${stInfo(s)[1]}">${esc(label)}</span>`)+
+        sub([a.account_hint,a.tokens_in+a.tokens_out?fmtTokens(a.tokens_in+a.tokens_out)+" tok":""].filter(Boolean).join(" · "))+
+        (meter(a.window_5h)+meter(a.window_weekly)||sub(a.quota_pct!=null?Math.round(a.quota_pct)+"% remaining":"Usage unavailable"))+
+        panes.map(p=>B("focus",clip(p.project_name+" / "+paneName(p))+i("ARROW_UP_RIGHT"),"chip blue",p.id)).join("")+'</section>';
+    }).join("")||empty("user","No connected accounts","Add accounts in desktop settings."));
+}
+
+// One write in flight per pane. Keep edits typed during a round trip and
+// reconcile echoed snapshots only after the desktop replies with its revision.
+function draftFor(id){
+  if(!drafts.has(id))drafts.set(id,{version:0,text:"",base:"",dirty:false});
+  return drafts.get(id);
+}
+function accept(d,remote,keep=false){
+  d.version=remote.version;d.base=remote.text;
+  if(!keep)d.text=remote.text;
+  d.dirty=d.text!==d.base;d.conflict=null;d.retry=d.offline=false;
+}
+function merge(d,remote){
+  if(!remote||remote.version<=d.version)return;
+  if(d.flight||d.composing){if(!d.next||remote.version>d.next.version)d.next=remote;return;}
+  if(d.dirty&&d.text!==remote.text){d.conflict=remote;return;}
+  accept(d,remote);
+}
+function receiveDrafts(){
+  for(const [id,d] of drafts){
+    const pane=byId(id);
+    if(!pane){clearTimeout(d.timer);drafts.delete(id);filesFor.delete(id);pendingConfig.delete(id);continue;}
+    merge(d,pane.chat?.draft);
+    if(d.offline&&d.dirty&&!d.conflict&&!d.flight)schedule(id,d);
+  }
+  for(const [id,config] of pendingConfig)applyConfig(id,config);
+}
+function schedule(id,d){
+  clearTimeout(d.timer);
+  d.timer=setTimeout(()=>writeDraft(id).catch(fail),100);
+}
+async function writeDraft(id,op="edit"){
+  const d=draftFor(id);
+  clearTimeout(d.timer);
+  if(d.flight){
+    if(op!=="edit"){
+      const before=d.text;
+      await d.flight;
+      if(d.text===before&&drafts.get(id)===d)return writeDraft(id,op);
+      showToast("Draft changed. Review before sending.");
+    }
     return;
   }
-  const p=currentPane();
-  const key=tab==="live"?tab+":"+p?.id:tab;
-  const fresh=key!==rendered;
-  if(!p)full=false;
-  const frame=document.createElement("template");
-  frame.innerHTML=chrome();
-  if(!rendered){
-    root.replaceChildren(frame.content);
-    root.insertAdjacentHTML("beforeend",'<div id="overlay"></div>');
-  }else{
-    for(const name of [".bnav",".recent",".top",".railfoot"]){
-      const el=root.querySelector(name),replacement=frame.content.querySelector(name);
-      patch(el,replacement.innerHTML);
-    }
-    root.querySelector(".app").classList.toggle("full",full);
-  }
-  const content=$("content");
-  if(tab==="live"&&p){
-    const tmp=document.createElement("template");
-    tmp.innerHTML=live();
-    if(fresh){
-      content.replaceChildren(tmp.content);
-      $("term-body").onscroll=scrollState;
-    }else{
-      for(const name of [".tabs",".sessionmeta"]){
-        patch(content.querySelector(name),tmp.content.querySelector(name).innerHTML);
-      }
-    }
-    const feed=$("term-body");
-    const atEnd=fresh||feed.scrollHeight-feed.scrollTop-feed.clientHeight<55;
-    if(!fresh){
-      const next=tmp.content.querySelector("#term-body");
-      feed.className=next.className;
-      patch(feed,next.innerHTML,key);
-    }
-    const nextDock=tmp.content.querySelector("#dock")?.innerHTML||$("dock").innerHTML;
-    if(fresh||nextDock!==dockSnapshot){
-      const old=$("prompt-input"),focused=old&&document.activeElement===old;
-      if(!fresh){
-        const newDock=tmp.content.querySelector("#dock");
-        const replacement=newDock.querySelector("#prompt-input");
-        if(old&&replacement){
-          old.placeholder=replacement.placeholder;
-          replacement.replaceWith(old);
+  if(!state||!byId(id)?.chat?.draft||d.conflict||d.composing||!d.version)return;
+  if(!connected){d.retry=d.offline=true;return;}
+  const text=d.text, files=filesFor.get(id)||[];
+  if(op==="edit"?!d.dirty:(!text.trim()&&!files.length))return;
+  const version=d.version;
+  d.offline=false;
+  d.sending=op!=="edit";
+  if(d.sending&&$("prompt-input")?.dataset.pane===String(id))$("prompt-input").readOnly=true;
+  // Defer validation until flight is assigned, even when validation throws.
+  d.flight=Promise.resolve().then(async()=>{
+    try{
+      const ids=d.sending?await uploadFiles(id,files):[];
+      const body={pane:id,version,text,operation:op,files:ids};
+      if(new Blob([JSON.stringify(body)]).size>64512)throw Error("Draft too large to sync. Shorten it before sending.");
+      const data=await api("/api/draft",{method:"POST",body:JSON.stringify(body),keepalive:document.hidden});
+      if(drafts.get(id)!==d)return;
+      if(data.error)throw Error(data.error);
+      if(data.conflict){
+        if(!d.sending&&data.conflict.text===d.text)accept(d,data.conflict);
+        else d.conflict=data.conflict;
+      }else if(data.draft){
+        accept(d,data.draft,d.text!==text);
+        if(d.sending){
+          filesFor.delete(id);
+          if(currentPane()?.id===id&&$("term-body"))$("term-body").scrollTop=$("term-body").scrollHeight;
         }
-        $("dock").replaceChildren(...newDock.childNodes);
-      }
-      dockSnapshot=nextDock;
-      const inp=$("prompt-input");
-      if(inp){
-        if(fresh||!old)inp.value=drafts.get(p.id)||"";
-        if(focused)inp.focus({preventScroll:true});
-        fitInput();
+      }else throw Error("No draft confirmation from desktop.");
+    }catch(error){
+      d.retry=true;
+      d.offline=!connected||error instanceof TypeError;
+      if(d.sending&&d.offline)throw Error("Send unconfirmed. Check the chat before retrying.");
+      throw error;
+    }finally{
+      d.flight=null;d.sending=false;
+      if(d.next){const next=d.next;d.next=null;merge(d,next);}
+      if(drafts.get(id)===d){
+        if(d.dirty&&!d.retry&&!d.conflict&&!d.composing)schedule(id,d);
+        if(state&&tab==="live"&&currentPane()?.id===id)render();
       }
     }
-    if(fresh)content.querySelector(".tabs .on")?.scrollIntoView({block:"nearest",inline:"nearest"});
-    if(atEnd)feed.scrollTop=feed.scrollHeight;
+  });
+  return d.flight;
+}
+function edited(el){
+  const id=Number(el.dataset.pane), d=draftFor(id);
+  d.text=el.value;d.dirty=d.text!==d.base;
+  if(byId(id)?.chat&&!d.composing){schedule(id,d);suggest(el);}
+  fitInput();
+}
+async function send(op="send"){
+  const el=$("prompt-input");
+  if(!el)return;
+  if(!connected){showToast("Waiting for desktop. Send when reconnected.");return;}
+  const id=Number(el.dataset.pane), p=byId(id), d=draftFor(id);
+  if(!p||p.read_only||d.composing||d.submitting)return;
+  d.submitting=true;
+  try{
+    if(p.chat){await writeDraft(id,op);return;}
+    const text=el.value;
+    await input(id,"",text,true);
+    if(el.value===text){d.text=el.value="";fitInput();}
+  }finally{d.submitting=false;}
+}
+
+function outputs(m){
+  if(!m.outputs?.length)return "";
+  return '<div class="outputs">'+m.outputs.map((file,j)=>{
+    const id=m.id+"-"+j, kind=file.name.split(".").pop().toLowerCase();
+    return row(B("preview",'<span class="type">'+i(kind==="pdf"?"FILE_PDF":"FILE")+'</span>'+g(clip(file.name)+sub(kind.toUpperCase())),"g",id)+
+      icon("download","DOWNLOAD_SIMPLE","Download "+file.name,"blue",id),"file");
+  }).join("")+'</div>';
+}
+function saveBlob(blob,name){
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(blob);a.download=name;a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),60000);
+}
+async function download(p,id,preview){
+  const [message,index]=id.split("-").map(Number), chunks=[];
+  let offset=0,total,name;
+  do{
+    const data=await post("/api/download",{pane:p.id,message,index,offset});
+    if(total!=null&&(total!==data.size||name!==data.name))throw Error("File changed. Try again.");
+    total=data.size;name=data.name;
+    const bytes=Uint8Array.from(atob(data.data),x=>x.charCodeAt(0));
+    if(!bytes.length&&offset<total)throw Error("Incomplete file");
+    chunks.push(bytes);offset+=bytes.length;
+  }while(offset<total);
+  const ext=name.split(".").pop().toLowerCase();
+  const type=({png:"image/png",jpg:"image/jpeg",jpeg:"image/jpeg",gif:"image/gif",webp:"image/webp",pdf:"application/pdf"})[ext];
+  const blob=new Blob(chunks,{type:type||"application/octet-stream"});
+  if(!preview)return saveBlob(blob,name);
+  if(currentPane()?.id!==p.id)return;
+  modal={type:"preview",pane:p.id,name,blob,url:type?URL.createObjectURL(blob):"",
+    text:/^(csv|txt|tsv|md|json)$/.test(ext)?await blob.slice(0,16384).text():""};
+}
+async function uploadFiles(pane,files){
+  const ids=[];
+  for(const f of files){
+    let id="";
+    for(let offset=0;offset<f.size;offset+=40960){
+      const bytes=new Uint8Array(await f.slice(offset,offset+40960).arrayBuffer());
+      ({id}=await post("/api/upload",{id,pane,name:f.name,offset,text:btoa(String.fromCharCode(...bytes))}));
+    }
+    ids.push(id);
+  }
+  return ids;
+}
+
+function chatHead(p){
+  const a=profile(p.profile);
+  const quota=[a?.window_5h,a?.window_weekly].filter(w=>w?.used_pct!=null).map(w=>(/^weekly$/i.test(w.label)?"Wk":w.label)+" "+Math.round(w.used_pct)+"%").join(" · ");
+  return '<header class="chathead">'+icon(full?"fullscreen":"back",full?"CORNERS_IN":"CARET_LEFT","Back")+
+    g("<b>"+clip(paneName(p))+"</b>"+sub([p.project_name,p.branch,p.parent_pane?"Branch":""].filter(Boolean).join(" · ")))+
+    (p.chat?icon("tree","TREE_STRUCTURE","Session tree","blue"):"")+icon("more","DOTS_THREE","Session actions")+'</header>'+
+    (!full&&p.chat?row(agentTile(paneAgentKey(p))+sub(accountName(p))+gap+`<small class="mono">${esc(connected?quota:"Reconnecting…")}</small>`,"identity"):"");
+}
+function compose(p){
+  if(p.read_only)return row(i("LOCK_SIMPLE")+g("Read-only branch")+(byId(p.parent_pane)?B("focus","Open parent"+i("ARROW_UP_RIGHT"),"chip blue",p.parent_pane):""),"box");
+  if(p.prompt)return questionCard(p.prompt,!!p.chat);
+  if(p.chat&&!p.chat.draft)return box("Draft unavailable. Check the desktop composer.");
+  return (p.chat?'<div id="engine" class="row profile"></div>':'<div id="quick" class="row"></div>')+
+    `<div class="composer ${p.chat?"":"shell"}"><div id="shelf"></div><textarea rows="1" id="prompt-input" data-pane="${p.id}" aria-label="Message" placeholder="${p.chat?"Ask anything, @ files, / commands":"Enter a command…"}"></textarea><div id="suggest"></div><div class="row control" id="control"></div></div>`;
+}
+function updateComposer(p){
+  const el=$("prompt-input");
+  if(!el)return;
+  const d=draftFor(p.id), c=p.chat, files=filesFor.get(p.id)||[];
+  merge(d,c?.draft);
+  el.readOnly=!!d.sending;
+  if(!d.composing&&el.value!==d.text){
+    const start=el.selectionStart, end=el.selectionEnd, atEnd=start===end&&end===el.value.length;
+    el.value=d.text;
+    if(!atEnd&&document.activeElement===el)el.setSelectionRange(start,end);
+    patch($("suggest"),"");lookup++;fitInput();
+  }
+  if(!c){
+    patch($("quick"),Object.keys(keys).map(k=>B("key",k,"chip",k)).join(""));
+    patch($("control"),gap+icon("send-prompt","ARROW_UP","Send","act"));return;
+  }
+  const ctx=c.context, pct=ctx.window?Math.min(100,Math.round(ctx.used*100/ctx.window)):null;
+  patch($("engine"),B("engine",agentTile(paneAgentKey(p))+clip(c.model_label||c.model||agentName(p))+
+    (c.effort?'<span class="muted">· '+esc(c.effort)+'</span>':"")+i("CARET_DOWN"),"engine g")+
+    B("budget",`<span class="ring" style="--pct:${pct||0}%"></span>${pct==null?fmtTokens(ctx.used):pct+"%"}`,"budget","","Context usage"));
+  patch($("shelf"),(d.conflict?B("conflict","Draft changed on desktop · Review","chip amber"):d.retry?B("sync","Not synced · Retry","chip amber"):"")+
+    (c.queued?B("queue",i("QUEUE")+c.queued+" queued"+i("CARET_UP"),"chip blue"):"")+
+    (c.draft.local_files?sub(c.draft.local_files+" attachments on desktop"):"")+
+    (files.length?row(files.map((f,j)=>B("remove-file",i("FILE")+clip(f.name)+i("X"),"chip",j)).join(""),"attachments"):""));
+  const plan=c.mode==="plan", running=busy(p), bypass=c.bypass;
+  el.placeholder=running?"Follow up or steer…":"Ask anything, @ files, / commands";
+  patch($("control"),icon("attach","PAPERCLIP","Attach or mention")+
+    B("mode",(plan?"Plan":"Agent")+i("CARET_DOWN"),"chip","","Mode",!c.ready||!c.modes.some(m=>m.id==="plan"))+
+    (plan?'<span class="chip soft">'+i("LOCK_SIMPLE")+"Read only</span>":
+      B("permission",i(bypass?"SHIELD_WARNING":"SHIELD_CHECK")+(bypass?"Bypass":"Ask first"),"chip permission"+(bypass?" amber":""),"","Permissions",!c.ready))+
+    gap+(running?icon("post","QUEUE","Queue or steer","act")+icon("interrupt","STOP","Stop turn","halt"):icon("send-prompt","ARROW_UP","Send","act")));
+}
+
+const tick=yes=>yes?i("CHECK"):"";
+const searchBox=hint=>`<label class="field">${i("MAGNIFYING_GLASS")}<input id="search" autocomplete="off" placeholder="${hint}" value="${esc(modal.query)}"></label>`;
+const matches=(s,q=modal.query)=>!q||String(s).toLowerCase().includes(q.toLowerCase());
+function spawnSheet(){
+  const pr=projectList().find(t=>t.id===modal.target);
+  if(!pr)return empty("folder","Project unavailable");
+  const accounts=state.profiles.filter(a=>accountReady(a)&&normalizeAgent(a.provider)===modal.agent);
+  const sessions=(pr.sessions||[]).filter(s=>types.includes(normalizeAgent(s.agent)));
+  return row(folder(colors[0])+g(clip(pr.name))+git(pr.branch),"scope")+
+    seg("launch-kind",[["new","New"],["resume","Resume"]],modal.kind||"new")+
+    (modal.kind==="resume"?row(lbl("Recent sessions")+gap+icon("refresh","ARROWS_CLOCKWISE","Refresh"))+
+      (sessions.map(s=>B("resume",agentTile(s.agent)+g(clip(s.title||s.id)+sub([s.profile,s.age].filter(Boolean).join(" · ")))+i("CARET_RIGHT"),"item",s.id)).join("")||sub("No recent sessions")):
+      Object.entries(providers).map(([k,name])=>B("choose",agentTile(k)+g(name)+tick(k===modal.agent),"item",k)).join("")+
+      (accounts.length?lbl("Account")+`<select id="account"><option value="">Desktop default</option>${accounts.map(a=>`<option value="${esc(a.id)}" ${a.id===modal.account?"selected":""}>${esc(a.name)}</option>`).join("")}</select>`:"")+
+      row(btn("spawn",modal.agent==="shell"?"Open terminal":"Start "+providers[modal.agent]+" chat","act"),"actions"));
+}
+function choices(p,agent){
+  return state.profiles.filter(a=>normalizeAgent(a.provider)===agent&&(a.id===p.profile||healthyProfilesFor(p).includes(a)));
+}
+function catalog(p,a){
+  return a===p.profile||!a?p.chat.models:profile(a)?.models?.length?profile(a).models:normalizeAgent(profile(a)?.provider)===paneAgentKey(p)?p.chat.models:[];
+}
+function engineSheet(p){
+  const m=modal, same=paneAgentKey(p)===m.agent, moved=p.profile!==m.account;
+  const a=profile(m.account), models=catalog(p,m.account), opts=choices(p,m.agent);
+  const model=models.find(x=>x.id===m.model), efforts=model?.efforts||[];
+  const allowed=same||!!a;
+  const list=(m.query?types:[m.agent]).map(k=>{
+    const account=m.agent===k?m.account:choices(p,k)[0]?.id;
+    if(k!==paneAgentKey(p)&&!account)return "";
+    return catalog(p,account).filter(x=>matches(providers[k]+" "+x.label+" "+x.id)).map(x=>
+      B("select-model",agentTile(k,20)+g(clip(x.label))+tick(m.agent===k&&x.id===m.model),"item",k+":"+x.id)).join("");
+  }).join("");
+  return searchBox("Search across providers")+providerTabs("engine-type",m.agent)+
+    (!allowed?sub("No available account for this provider."):
+    item("profiles","USER_CIRCLE",a?.name||"Desktop default","",[a?.window_5h,a?.window_weekly].filter(w=>w?.used_pct!=null).map(w=>w.label+" "+Math.round(w.used_pct)+"%").join(" · "),opts.length?i("CARET_RIGHT"):"",!opts.length)+
+    lbl("Model")+'<div id="modelset">'+(list||sub(m.query?"No matching models":"Connect this account to load its catalog."))+'</div>'+
+    (efforts.length?lbl("Reasoning effort")+seg("effort",efforts.map(t=>[t,esc(t)]),m.effort):"")+
+    (moved?'<p>'+(same?"Keeps the conversation and draft.":"Shares recent context with "+esc(providers[m.agent])+".")+'</p>':"")+
+    row(btn("apply",!same?"Hand off to "+providers[m.agent]:moved?"Resume on "+esc(a?.name):"Apply selection","act","",moved?!canSwitch(p):!p.chat.ready||!model),"actions"));
+}
+async function applyConfig(id,config){
+  const p=byId(id), c=p?.chat;
+  if(!c||Date.now()>config.until){pendingConfig.delete(id);showToast("Selection expired. Check the active account.");return;}
+  if(!c.ready||p.profile!==config.account||paneAgentKey(p)!==config.agent)return;
+  pendingConfig.delete(id);
+  if(!config.model)return;
+  const model=c.models.find(x=>x.id===config.model);
+  if(!model){showToast("Model unavailable on this account");return;}
+  await input(id,"configure",JSON.stringify([c.driver,p.profile??null,model.id,model.efforts.includes(config.effort)?config.effort:null])).catch(fail);
+}
+function selectProvider(p,key){
+  const same=paneAgentKey(p)===key;
+  modal.agent=key;modal.account=same?p.profile:choices(p,key)[0]?.id;
+  modal.model=same?p.chat.model:catalog(p,modal.account)[0]?.id;
+  modal.effort=same?p.chat.effort:null;
+}
+function sessionMenu(p){
+  const chat=p.chat;
+  return item("fullscreen",full?"CORNERS_IN":"CORNERS_OUT",full?"Exit focus":"Focus view")+
+    (chat?item("find","MAGNIFYING_GLASS","Find in chat")+item("export","FILE_ARROW_DOWN","Export visible chat", "","Markdown")+
+      (!p.read_only?item("branch","GIT_FORK","Branch with context","","",i("CARET_RIGHT"),!chat.has_turns||busy(p))+
+        item("worktree","GIT_BRANCH","New worktree","","",i("CARET_RIGHT"),busy(p)):""):
+      item("history","CLOCK_COUNTER_CLOCKWISE","Scrollback")+item("copy","COPY","Copy output")+item("toggle-wrap","TEXT_ALIGN_LEFT",prefs.wrap?"Disable wrap":"Wrap lines"))+
+    (!p.read_only?item("close","X","Close session"):"");
+}
+function sheet(){
+  if(!modal)return "";
+  const m=modal, p=m.pane?byId(m.pane):currentPane(), c=p?.chat, d=drafts.get(m.pane);
+  const panel=(title,html)=>`<section role="dialog" aria-modal="true" aria-label="${esc(title)}" class="sheet">${row(g("<h2>"+clip(title)+"</h2>")+icon("close-settings","X","Close"))}<div class="scroll">${html}</div></section>`;
+  if(m.pane&&!p)return panel("Session closed",sub("Return to Projects."));
+  switch(m.type){
+    case "spawn":return panel("Session",spawnSheet());
+    case "settings":return panel("Settings",settingsSheet());
+    case "search":return panel("Search",searchBox("Projects and sessions")+state.projects.filter(t=>matches(t.name)).map(t=>row(folder(colors[0])+g(clip(t.name))+pencil(t))).join("")+state.panes.filter(x=>matches([x.project_name,paneName(x),x.branch].join(" "))).map(hit).join(""));
+    case "events":return panel("Recent activity",(state.alerts||[]).slice().reverse().map(a=>box(sub(a.time+" · "+a.profile)+esc(a.message))).join("")||sub("No recent activity"));
+    case "disconnect":return panel("Disconnect?",'<p>Pair again to regain access.</p>'+btn("unpair","Disconnect","danger"));
+    case "close":return panel("Close session?",'<p>'+esc(paneName(p))+' will close on desktop too.</p>'+btn("confirm-close","Close session","danger"));
+    case "tree":return panel("Session tree",sub(p.project_name)+tree(state.panes.filter(x=>x.project_id===p.project_id))+
+      (!p.read_only&&!p.prompt?item("delegate","GIT_FORK","Delegate a branch"):""));
+    case "delegate":return panel("Delegate a branch",sub("Parent · "+paneName(p))+lbl("Task")+
+      '<textarea class="field" rows="3" id="task" placeholder="What should this branch do?">'+esc(m.task)+'</textarea>'+
+      lbl("Provider")+providerTabs("delegate-type",m.agent)+row(i("WARNING")+"Shared folder · Full access","amber item")+
+      "<p>Review the request in the parent chat before sending it.</p>"+btn("prepare","Prepare draft","act"));
+    case "more":return panel("Session actions",sessionMenu(p));
+    case "engine":return panel("Model & account",engineSheet(p));
+    case "profiles":return panel("Account",choices(p,m.agent).map(a=>item("account","USER_CIRCLE",a.name,a.id,a.account_hint,tick(a.id===m.account))).join(""));
+    case "confirm":return panel("Change account?",'<p>'+esc(m.agent===paneAgentKey(p)?"Resume this conversation":"Share recent context")+" on "+esc(profile(m.account)?.name)+"?</p>"+btn("commit-config","Continue","act"));
+    case "mode":return panel("Mode",c.modes.filter(x=>!x.bypass).map(x=>item("set-mode",x.id==="plan"?"MAP_TRIFOLD":"LIGHTNING",x.id==="plan"?"Plan":"Agent",x.id,"",tick(x.id===c.mode))).join(""));
+    case "permission":return panel("Permissions",c.modes.filter(x=>x.id!=="plan").map(x=>item(x.bypass?"bypass":"set-mode",x.bypass?"SHIELD_WARNING":"SHIELD_CHECK",x.bypass?"Bypass":"Ask first",x.id,"",tick(x.id===c.mode))).join(""));
+    case "bypass":return panel("Enable bypass?",'<p>Tools can edit files and run commands on your computer without asking. Only use this in trusted projects.</p>'+btn("allow-bypass","Enable bypass","danger"));
+    case "post":return panel("Follow up",item("send-prompt","QUEUE","Queue","", "Send after this turn")+(c.steer&&!filesFor.has(p.id)?item("steer","LIGHTNING","Steer","","Guide the current turn"):""));
+    case "queue":return panel("Queue",c.queue.map((v,j)=>row(g(esc(v||"Attachment"))+(c.editable_queue[j]?icon("edit-queue","PENCIL_SIMPLE","Edit queued prompt","",j):"")+(!v.endsWith("…")?icon("unqueue","X","Remove","",j):""),"item")).join("")||sub("Queue empty"));
+    case "budget":return panel("Context usage",box(row(g("Current context")+clip(fmtTokens(c.context.used)+" / "+(c.context.window?fmtTokens(c.context.window):"—")))+row(g("Session tokens")+clip(fmtTokens(c.context.total))))+btn("compact","Compact context","", "",!c.ready||!!d.text));
+    case "attach":return panel("Add context",item("pick-files","PAPERCLIP","Attach files","","Up to 8 files · 12 MB total")+item("insert","AT","Mention project file","@")+item("insert","COMMAND","Commands","/"));
+    case "preview":return panel(m.name,(m.url?(m.blob.type==="application/pdf"?`<iframe class="report" src="${m.url}" title="PDF"></iframe>`:`<img class="report" src="${m.url}" alt="">`):m.text?"<pre>"+esc(m.text)+"</pre>":sub("Download to view this file."))+btn("save","Download","act"));
+    case "history":return panel("Scrollback",'<pre class="terminal wrap">'+renderTerminalHtml(m.history||"Loading…",true)+'</pre>');
+    case "conflict":return panel("Review draft",lbl("Desktop")+box(esc(d.conflict?.text))+lbl("This device")+box(esc(d.text))+btn("keep-remote","Use desktop draft","act")+btn("keep-local","Keep this device’s draft"));
+    case "worktree":return panel("New worktree",'<p>Start a new session from HEAD in '+esc(p.project_name)+'.</p><input id="branch-name" placeholder="Branch name">'+btn("create-worktree","Create worktree","act"));
+    case "find":return panel("Find in chat",searchBox("Search visible messages")+c.items.filter(x=>x.text&&matches(x.text)).map(x=>item("jump","CHAT_CIRCLE",x.text.slice(0,110),x.id)).join(""));
+    default:return "";
+  }
+}
+
+let rendered="", lastSheet=null, lookup=0;
+function render(){
+  if(!state){
+    if(lastSheet?.url)URL.revokeObjectURL(lastSheet.url);
+    lastSheet=null;
+    rendered="";
+    root.innerHTML=!token?pairingScreen():empty("notch",reconnecting?"Reconnecting…":"Connecting…")+btn("unpair","Use a different pairing code");
+    return;
+  }
+  const p=currentPane(), live=tab==="live"&&p, key=live?"pane-"+p.id:tab, fresh=rendered!==key;
+  if(fresh){
+    rendered=key;
+    root.innerHTML='<div id="screen">'+(live?
+      '<div id="header"></div><main id="term-body"></main><button class="ic" data-act="latest" id="latest" aria-label="Latest">'+i("CARET_DOWN")+'</button><footer id="dock"></footer>':
+      '<div id="header"></div><main id="list"></main><nav class="bnav"></nav>')+'</div><div id="overlay"></div>';
+    if(live)$("term-body").onscroll=scrollState;
+  }
+  if(live){
+    patch($("header"),chatHead(p));
+    const feed=$("term-body"), follow=fresh||feed.scrollHeight-feed.scrollTop-feed.clientHeight<65;
+    feed.className=p.chat?"chat":"terminal"+(prefs.wrap?" wrap":"");
+    const notice=(p.rate_limit?box(esc(p.rate_limit.reason)+(!p.read_only?B("dismiss_limit","Dismiss limit","chip blue",p.id):"")):"");
+    const content=p.chat?chatBody(p)+(p.chat.error&&!busy(p)&&!p.read_only?btn("retry","Retry"):""):renderTerminalHtml(p.output,prefs.wrap);
+    patch(feed,notice+content);
+    patch($("dock"),compose(p),p.prompt?.id||key);
+    updateComposer(p);
+    if(follow)feed.scrollTop=feed.scrollHeight;
     scrollState();
   }else{
-    if(fresh)content.innerHTML='<div class="scroll"><div class="page"></div></div>';
-    const page=content.querySelector(".page");
-    if(!fresh&&tab==="projects")patch($("project-list"),projectRows(),projectQuery);
-    else patch(page,tab==="live"?live():({projects,overview,inbox,accounts})[tab]());
+    patch($("header"),topBar());
+    $("list").className=tab==="projects"?"":"pad";
+    patch($("list"),tab==="projects"?projects():tab==="inbox"?inbox():accounts());
+    patch(root.querySelector(".bnav"),nav());
   }
-  rendered=key;
-  const overlay=$("overlay");
-  if(previousModal!==modal||modal?.type!=="history")patch(overlay,sheet());
-  if(modal&&!previousModal)overlay.querySelector("button")?.focus({preventScroll:true});
-  root.querySelector(".app").inert=!!modal;
-  previousModal=modal;
-  patchHeaderDots();
+  if(lastSheet?.url&&lastSheet!==modal)URL.revokeObjectURL(lastSheet.url);
+  const overlay=$("overlay"), focus=document.activeElement, query=focus?.id==="search", pos=focus?.selectionStart;
+  const sy=overlay.querySelector(".scroll")?.scrollTop||0;
+  $("screen").inert=!!modal;
+  if(patch(overlay,sheet(),modal?.type)){
+    if(lastSheet===modal&&modal){
+      overlay.querySelector(".scroll").scrollTop=sy;
+      if(query&&$("search")){$("search").focus();$("search").setSelectionRange(pos,pos);}
+    }else if($("search")&&modal?.type!=="engine")$("search").focus();
+  }
+  lastSheet=modal;
 }
 function updateUI(){render();}
 function activate(id){
   if(!byId(id))return;
-  tab="live";selectedPaneId=Number(id);modal=opening=null;showQuickKeys=false;
+  if(tab!=="live")previous=tab;
+  tab="live";selectedPaneId=Number(id);modal=opening=null;full=false;
 }
-async function send(){
-  const el=$("prompt-input");
-  if(!el||sending||!connected)return;
-  const id=Number(el.dataset.pane), text=el.value;
-  if(byId(id)?.chat&&!text.trim())return;
-  sending=true;patchHeaderDots();
-  try{
-    await input(id,"",text,true);
-    if(drafts.get(id)===text)drafts.delete(id);
-    if($("prompt-input")===el&&el.value===text){el.value="";fitInput();}
-    const feed=$("term-body");if(feed&&currentPane()?.id===id)feed.scrollTop=feed.scrollHeight;
-  }finally{sending=false;patchHeaderDots();}
+function suggest(el){
+  const token=++lookup, pane=Number(el.dataset.pane);
+  const match=el.value.slice(0,el.selectionStart).match(/(?:^|\s)([@/$])([^\s]*)$/);
+  patch($("suggest"),"");
+  if(!match)return;
+  const [,prefix,q]=match;
+  function list(values){
+    if(token!==lookup||$("prompt-input")!==el)return;
+    patch($("suggest"),values.slice(0,8).map(v=>item("completion",prefix==="@"?"FILE":"COMMAND",v,v,"","")).join(""));
+  }
+  if(prefix!=="@"){
+    list(byId(pane).chat.commands.filter(x=>x.trigger_prefix===prefix&&matches(x.name,q)).map(x=>prefix+x.name));return;
+  }
+  async function fetchList(n){
+    if(token!==lookup||$("prompt-input")!==el)return;
+    const result=await post("/api/draft",{pane,operation:"files",text:q});
+    if(result.loading&&n)setTimeout(()=>fetchList(n-1).catch(fail),350);
+    else list((result.files||[]).map(x=>"@"+x));
+  }
+  setTimeout(()=>fetchList(4).catch(fail),180);
 }
 async function launch(resume){
-  const {target,agent,account}=modal;
+  let {target,agent,account}=modal;
   const pr=projectList().find(x=>x.id===target);
-  const saved=resume!=null?pr?.sessions?.filter(s=>normalizeAgent(s.agent)===agent)[Number(resume)]:null;
+  const saved=resume!=null?pr?.sessions?.find(s=>String(s.id)===resume):null;
   if(resume!=null&&!saved)return;
+  if(saved)agent=normalizeAgent(saved.agent);
   if(saved?.live_pane&&byId(saved.live_pane)){activate(saved.live_pane);return;}
   opening={project:target,agent,before:new Set(state.panes.map(p=>p.id)),until:Date.now()+15000};
   const body={project_id:target,agent,profile_id:saved?saved.profile||null:account||null};
   if(saved)body.session_id=saved.id;
   try{
     await post(saved?"/api/session/resume":"/api/pane/spawn",body);
-    modal=null;tab="live";selectOpenedPane();showToast(saved?"Resume requested":"Session requested");
+    modal=null;previous="projects";selectOpenedPane();showToast(saved?"Resume requested":"Session requested");
   }catch(e){opening=null;throw e;}
 }
 async function action(button){
@@ -514,11 +679,9 @@ async function action(button){
   else if(act==="open-spawn")openSpawn(id||p?.project_id);
   else if(act==="refresh")refreshSessions(projectList().find(t=>t.id===modal.target));
   else if(act==="choose"){modal.agent=id;modal.account="";}
-  else if(act==="spawn"||act==="resume")await launch(id);
-  else if(act==="switch"||act==="more"||act==="close"||act==="disconnect")modal={type:act,pane};
-  else if(act==="switch-to"){
-    await post(`/api/pane/${pane}/switch-profile`,{profile_id:id});modal=null;showToast("Switch requested");
-  }else if(act==="confirm-close"){
+  else if(act==="spawn"||act==="resume")await launch(act==="resume"?id:null);
+  else if(act==="more"||act==="close"||act==="disconnect")modal={type:act,pane};
+  else if(act==="confirm-close"){
     await post(`/api/pane/${pane}/close`);modal=null;drafts.delete(pane);
   }else if(act==="copy"){
     const message=p.chat?.items.find(m=>String(m.id)===id);
@@ -538,13 +701,10 @@ async function action(button){
     prefs[id]=Math.min(22,Math.max(id==="chatSize"?12:9,prefs[id]+(act==="larger"?1:-1)));savePrefs();
   }else if(act==="unpair"){clearAuth(false);return;}
   else if(act==="fullscreen"){full=!full;modal=null;}
-  else if(act==="keys")showQuickKeys=!showQuickKeys;
   else if(act==="key")await input(pane,"",keys[id],false);
-  else if(act==="send-prompt"){await send();return;}
+  else if(act==="send-prompt"||act==="steer"){modal=null;render();await send(act==="steer"?"steer":"send");return;}
   else if(act==="latest"){$("term-body").scrollTop=$("term-body").scrollHeight;return;}
   else if(act==="provider")provider=id;
-  else if(act==="filter")filter=id;
-  else if(act==="inbox-filter")inboxFilter=id;
   else if(act==="seen"||act==="dismiss_limit"){await input(Number(id||pane),act);modal=null;}
   else if(act==="interrupt"||act==="retry")await input(pane,act);
   else if(act==="implement")await input(pane,act,p.chat.proposal??p.chat.plan.map((s,i)=>(i+1)+". "+s.label).join("\n"));
@@ -560,15 +720,113 @@ async function action(button){
     }
     await post(`/api/pane/${pane}/answer`,payload);
   }
+  else if(act==="back"){tab=previous;full=false;opening=null;}
+  else if(act==="fold"){if(folded.has(+id))folded.delete(+id);else folded.add(+id);}
+  else if(act==="launch-kind")modal.kind=id;
+  else if(act==="seen-all"){
+    for(const x of state.panes.filter(x=>attn(x)&&!x.prompt&&!x.read_only&&!x.rate_limit))await input(x.id,"seen");
+  }
+  else if(["events","search","find","budget","attach","tree","permission","post","queue","conflict","worktree","mode"].includes(act))modal={type:act,pane,query:""};
+  else if(act==="engine"){modal={type:act,pane,query:""};selectProvider(p,paneAgentKey(p));}
+  else if(act==="engine-type"){selectProvider(p,id);modal.query="";}
+  else if(act==="profiles")modal.type="profiles";
+  else if(act==="account"){
+    modal.type="engine";modal.account=id;
+    const models=catalog(p,id);
+    if(!models.some(x=>x.id===modal.model)){modal.model=models[0]?.id;modal.effort=null;}
+  }
+  else if(act==="select-model"){
+    const k=id.slice(0,id.indexOf(":"));
+    if(k!==modal.agent)selectProvider(p,k);
+    modal.model=id.slice(k.length+1);modal.query="";
+  }
+  else if(act==="effort")modal.effort=id;
+  else if(act==="apply"&&modal.account!==p.profile)modal.type="confirm";
+  else if(act==="apply"||act==="commit-config"){
+    const config={...modal,until:Date.now()+45000};
+    if(p.profile!==config.account)await post("/api/pane/"+pane+"/switch-profile",{profile_id:config.account});
+    pendingConfig.set(pane,config);modal=null;
+    await applyConfig(pane,config);
+  }
+  else if(act==="set-mode"){await input(pane,"mode",id);modal=null;}
+  else if(act==="bypass")modal={type:"bypass",pane,id,driver:p.chat.driver};
+  else if(act==="allow-bypass"){await input(pane,"confirm-bypass",JSON.stringify([modal.driver,modal.id]));modal=null;}
+  else if(act==="branch"){
+    opening={project:p.project_id,agent:paneAgentKey(p),before:new Set(state.panes.map(x=>x.id)),until:Date.now()+15000};
+    await input(pane,"branch");modal=null;
+  }
+  else if(act==="create-worktree"){
+    const name=$("branch-name").value.trim();
+    if(!/^[a-z0-9_][a-z0-9_.-]*$/i.test(name)||name.includes("..")){showToast("Check the branch name");return;}
+    await input(pane,"worktree",name);modal=null;tab="projects";showToast("Worktree requested");
+  }
+  else if(act==="delegate")modal={type:"delegate",pane,agent:paneAgentKey(p),task:""};
+  else if(act==="delegate-type"){modal.task=$("task").value;modal.agent=id;}
+  else if(act==="prepare"){
+    const task=$("task").value.trim();
+    if(!task){showToast("Describe the task first");return;}
+    const request="Delegate a branch to "+providers[modal.agent]+". "+task;
+    modal=null;render();
+    const el=$("prompt-input");
+    if(el){el.value+=(el.value?"\n":"")+request;el.focus();edited(el);}
+  }
+  else if(act==="compact"){
+    modal=null;render();const el=$("prompt-input");
+    if(el&&!el.value){el.value="/compact";edited(el);await send();}
+  }
+  else if(act==="edit-queue"){
+    const d=draftFor(pane);
+    if(d.flight)await d.flight;
+    if(d.conflict||d.dirty){showToast("Sync the current draft first");return;}
+    const data=await post("/api/draft",{pane,version:d.version,text:JSON.stringify([+id,p.chat.queue[+id]]),operation:"edit-queue"});
+    if(data.draft)merge(d,data.draft);else showToast("Queue changed. Check the desktop.");
+    modal=null;
+  }
+  else if(act==="unqueue"){await input(pane,"unqueue",JSON.stringify([+id,p.chat.queue[+id]]));}
+  else if(act==="jump"){modal=null;render();$("msg-"+id)?.scrollIntoView({block:"center"});return;}
+  else if(act==="export"){
+    const md=p.chat.items.map(x=>"## "+x.role+"\n\n"+x.text).join("\n\n");
+    saveBlob(new Blob([md],{type:"text/markdown"}),"chat-"+pane+".md");modal=null;
+  }
+  else if(act==="download"||act==="preview")await download(p,id,act==="preview");
+  else if(act==="save")saveBlob(modal.blob,modal.name);
+  else if(act==="pick-files"){
+    const picker=document.createElement("input");picker.type="file";picker.multiple=true;
+    picker.accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.csv,.tsv,.txt,.md,.json,.zip,.doc,.docx,.xlsx,.xls,.pptx,.mp3,.mp4,.wav,.mov,.html,.svg";
+    picker.onchange=()=>{
+      if(!state||!byId(pane))return;
+      const list=[...(filesFor.get(pane)||[]),...picker.files];
+      if(list.length>8||list.some(f=>!f.size)||list.reduce((a,f)=>a+f.size,0)>12582912){showToast("Choose up to 8 non-empty files, 12 MB total.");return;}
+      filesFor.set(pane,list);render();
+    };
+    modal=null;picker.click();
+  }
+  else if(act==="remove-file"){
+    const files=filesFor.get(pane);files.splice(+id,1);if(!files.length)filesFor.delete(pane);
+  }
+  else if(act==="insert"||act==="completion"){
+    modal=null;render();
+    const el=$("prompt-input"), before=el.value.slice(0,el.selectionStart);
+    const trigger=act==="completion"?before.match(/[@/$]\S*$/)?.[0]:"";
+    el.setRangeText((!trigger&&/\S$/.test(before)?" ":"")+id+(trigger?" ":""),el.selectionStart-(trigger?.length||0),el.selectionEnd,"end");
+    el.focus();edited(el);
+  }
+  else if(act==="sync")await writeDraft(pane);
+  else if(act==="keep-local"||act==="keep-remote"){
+    const d=draftFor(pane);
+    if(d.conflict)accept(d,d.conflict,act==="keep-local");
+    if(d.dirty)schedule(pane,d);
+    modal=null;
+  }
   render();
 }
-function fail(err){showToast(err.message||"Connection failed");}
+function fail(error){showToast(error.message||"Connection failed");}
 root.addEventListener("submit",e=>{
   e.preventDefault();
   if(e.target.id==="pair-form")doPair($("p-code").value,$("p-name").value);
 });
 root.addEventListener("click",e=>{
-  if(e.target.classList.contains("scrim")){modal=null;render();return;}
+  if(e.target.id==="overlay"){modal=null;render();return;}
   const b=e.target.closest("button[data-act]");
   if(!b||b.disabled||b.dataset.pending)return;
   b.dataset.pending="true";
@@ -576,18 +834,20 @@ root.addEventListener("click",e=>{
 });
 root.addEventListener("input",e=>{
   const el=e.target;
-  if(el.id==="prompt-input"){drafts.set(Number(el.dataset.pane),el.value);fitInput();}
-  if(el.id==="proj-search"){projectQuery=el.value;patch($("project-list"),projectRows(),projectQuery);}
+  if(el.id==="prompt-input")edited(el);
+  if(el.id==="task"&&modal)modal.task=el.value;
+  if(el.id==="search"){modal.query=el.value;render();}
 });
-root.addEventListener("change",e=>{
-  const el=e.target;
-  if(el.id==="project"){modal.target=Number(el.value);refreshSessions(projectList().find(t=>t.id===modal.target));render();}
-  if(el.id==="account")modal.account=el.value;
-  if(el.dataset.action){
-    const p=currentPane();
-    if(el.value&&p)input(p.id,el.dataset.action,el.value).catch(fail);
+root.addEventListener("compositionstart",e=>{
+  if(e.target.id==="prompt-input")draftFor(+e.target.dataset.pane).composing=true;
+});
+root.addEventListener("compositionend",e=>{
+  if(e.target.id==="prompt-input"){
+    const el=e.target,d=draftFor(+el.dataset.pane);d.composing=false;edited(el);
+    if(d.next){merge(d,d.next);d.next=null;render();}
   }
 });
+root.addEventListener("change",e=>{if(e.target.id==="account")modal.account=e.target.value;});
 document.addEventListener("keydown",e=>{
   if(e.isComposing)return;
   if(e.key==="Escape"&&(modal||full)){if(modal)modal=null;else full=false;render();return;}
@@ -595,5 +855,18 @@ document.addEventListener("keydown",e=>{
     e.preventDefault();send().catch(fail);
   }
 });
+document.addEventListener("visibilitychange",()=>{
+  if(document.visibilityState==="hidden"){
+    for(const [id,d] of drafts)if(d.dirty&&!d.composing)writeDraft(id).catch(fail);
+  }
+});
+function viewport(){
+  const v=window.visualViewport;
+  if(!v||v.scale!==1)return;
+  document.body.style.height=v.height+"px";document.body.style.transform="translateY("+v.offsetTop+"px)";
+}
+window.visualViewport?.addEventListener("resize",viewport);
+window.visualViewport?.addEventListener("scroll",viewport);
+viewport();
 if(urlPair)doPair(urlPair,draftName);
 else{render();if(token)startLive();}

@@ -9,6 +9,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>TernaryCode Companion</title>
 <link rel="stylesheet" href="companion/web.css">
+/* FONT_LICENSE */
 </head>
 <body>
 <svg class="sprite" aria-hidden="true" focusable="false"><defs>
@@ -48,7 +49,7 @@
 <symbol id="i-moon" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M20 15A9 9 0 0 1 9 3a9 9 0 1 0 11 12Z"/></symbol>
 <symbol id="i-list" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M8 6h13M8 12h13M8 18h13M3 6h.5M3 12h.5M3 18h.5"/></symbol>
 </defs></svg>
-<div id="root"></div><div id="tc-toast" role="status" style="display:none"></div>
+<div id="phone"><div id="root"></div><div id="tc-toast" role="status" style="display:none"></div></div>
 <script>
 // ── Base Path & Persistent Preferences (works on LAN `/` and Cloudflare Relay `/r/<hostId>/`) ──
 const BASE = location.pathname.replace(/\/(?:index\.html)?$/, "");
@@ -78,7 +79,7 @@ function savePrefs() {
 function applyPrefs() {
   document.documentElement.setAttribute("data-theme", prefs.theme);
   document.documentElement.style.setProperty("--term-size", prefs.fontSize + "px");
-  document.documentElement.style.setProperty("--chat-size", prefs.chatSize + "px");
+  document.documentElement.style.setProperty("--text", prefs.chatSize + "px");
   const meta = document.getElementById("meta-theme-color");
   if (meta) meta.setAttribute("content", prefs.theme === "light" ? "#EDEDEF" : "#09090B");
 }
@@ -93,11 +94,8 @@ let draftName = /iPhone|iPad/.test(navigator.userAgent) ? "iPhone" : /Android/.t
 
 // ── Reactive Application State ──
 let state = null;
-let tab = "live"; // "live" | "inbox" | "projects" | "accounts"
-let inboxFilter = "all"; // "all" | "needs" | "finished"
-let projectQuery = "";
+let tab = "projects"; // "live" | "inbox" | "projects" | "accounts"
 let selectedPaneId = null;
-let showQuickKeys = false;
 let connected = false;
 let reconnecting = false;
 let revoked = false;
@@ -127,7 +125,7 @@ function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 function ic(name, cls) {
-  return `<svg class="ic${cls ? " " + cls : ""}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+  return `<svg class="glyph${cls ? " " + cls : ""}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 }
 function normalizeAgent(raw) {
   const v = String(raw || "").toLowerCase();
@@ -242,7 +240,7 @@ function ansiBasicColor(code) {
     case 34: case 94: return "var(--term-blue)";
     case 35: case 95: return "var(--term-mag)";
     case 36: case 96: return "var(--term-cyan)";
-    case 37: case 97: return "var(--text)";
+    case 37: case 97: return "var(--fg)";
     default: return null;
   }
 }
@@ -285,7 +283,7 @@ function styleInlineText(text) {
     const tok = m[0];
     if (tok.startsWith("http")) out += `<span style="color:var(--term-blue);text-decoration:underline">${esc(tok)}</span>`;
     else if (tok.startsWith("`")) out += `<span style="color:var(--term-cyan)">${esc(tok)}</span>`;
-    else out += `<span style="color:var(--text);font-weight:600">${esc(tok.slice(2, -2))}</span>`;
+    else out += `<span style="color:var(--fg);font-weight:600">${esc(tok.slice(2, -2))}</span>`;
     last = m.index + tok.length;
   }
   if (last < text.length) out += esc(text.slice(last));
@@ -371,17 +369,17 @@ function renderTerminalHtml(raw, wrap) {
     } else if (RE_TUI_HINT.test(tr)) {
       parsed.push({ html: `<span style="color:var(--term-dim)">${esc(rawLine)}</span>`, cls: "", hr: false, tbl, raw: rawLine });
     } else if ((m = RE_SEL_OPT.exec(rawLine)) && (RE_NUM_CHOICE.test(m[3]) || RE_WORD_CHOICE.test(m[3]))) {
-      parsed.push({ html: `<span style="color:var(--text-3)">${esc(m[1])}</span><span style="color:var(--accent-text);font-weight:700">${esc(m[2])}</span><span style="color:var(--text);font-weight:600">${esc(m[3])}</span>`, cls: "bg-sel", hr: false, tbl, raw: rawLine });
+      parsed.push({ html: `<span style="color:var(--text-3)">${esc(m[1])}</span><span style="color:var(--blue);font-weight:700">${esc(m[2])}</span><span style="color:var(--fg);font-weight:600">${esc(m[3])}</span>`, cls: "bg-sel", hr: false, tbl, raw: rawLine });
     } else if (tr === "❯" || tr === "›") {
-      parsed.push({ html: `<span style="color:var(--accent-text);font-weight:700">${esc(rawLine)}</span>`, cls: "", hr: false, tbl: false, raw: rawLine });
+      parsed.push({ html: `<span style="color:var(--blue);font-weight:700">${esc(rawLine)}</span>`, cls: "", hr: false, tbl: false, raw: rawLine });
     } else if ((m = RE_LEAD_PROMPT.exec(rawLine)) && !tr.startsWith(">>")) {
-      parsed.push({ html: `${esc(m[1])}<span style="color:var(--accent-text);font-weight:700">${esc(m[2])}</span><span style="color:var(--text);font-weight:500">${esc(m[3])}</span>`, cls: "bg-prompt", hr: false, tbl, raw: rawLine });
+      parsed.push({ html: `${esc(m[1])}<span style="color:var(--blue);font-weight:700">${esc(m[2])}</span><span style="color:var(--fg);font-weight:500">${esc(m[3])}</span>`, cls: "bg-prompt", hr: false, tbl, raw: rawLine });
     } else if ((m = RE_TOOL_VERB.exec(rawLine))) {
       const b = m[2] || "", body = m[3] || "", par = body.indexOf("(");
       const isErr = b.includes("✗") || b.includes("✘") || /failed/i.test(body);
       const bcol = isErr ? "var(--term-red)" : (b.includes("✓") || b.includes("✔")) ? "var(--term-green)" : b.includes("◦") ? "var(--term-blue)" : "var(--claude)";
       const bodyHtml = par > 0
-        ? `<span style="color:var(--text);font-weight:600">${esc(body.slice(0, par))}</span><span style="color:var(--term-dim)">${esc(body.slice(par))}</span>`
+        ? `<span style="color:var(--fg);font-weight:600">${esc(body.slice(0, par))}</span><span style="color:var(--term-dim)">${esc(body.slice(par))}</span>`
         : `<span style="color:${isErr ? "var(--term-red)" : "var(--term-cyan)"};font-weight:500">${esc(body)}</span>`;
       parsed.push({ html: `${esc(m[1])}${b ? `<span style="color:${bcol}">${esc(b)}</span>` : ""}${bodyHtml}`, cls: "", hr: false, tbl, raw: rawLine });
     } else if ((m = RE_CLAUDE_BULLET.exec(rawLine))) {
@@ -389,7 +387,7 @@ function renderTerminalHtml(raw, wrap) {
     } else if ((m = RE_CYAN_BULLET.exec(rawLine))) {
       parsed.push({ html: `${esc(m[1])}<span style="color:var(--term-cyan)">${esc(m[2])}</span>${esc(m[3])}${styleInlineText(m[4])}`, cls: "", hr: false, tbl, raw: rawLine });
     } else if ((m = RE_HEADING.exec(rawLine))) {
-      parsed.push({ html: `<span style="color:var(--text-3)">${esc(m[1])}</span><span style="color:var(--text);font-weight:600">${esc(m[2])}</span>`, cls: "", hr: false, tbl, raw: rawLine });
+      parsed.push({ html: `<span style="color:var(--text-3)">${esc(m[1])}</span><span style="color:var(--fg);font-weight:600">${esc(m[2])}</span>`, cls: "", hr: false, tbl, raw: rawLine });
     } else {
       parsed.push({ html: styleInlineText(rawLine), cls: "", hr: false, tbl, raw: rawLine });
     }
@@ -502,12 +500,7 @@ async function startLive() {
     const auth = token;
     const next = await api("/api/state");
     if (!token || token !== auth) return;
-    state = next;
-    connected = true;
-    reconnecting = false;
-    retryMs = 1000;
-    ensureSelection();
-    render();
+    applySnapshot(next);
     connectStream();
   } catch (e) {
     if (!token) return;
@@ -528,8 +521,10 @@ function scheduleReconnect() {
 function applySnapshot(nextSnap) {
   if (!nextSnap || typeof nextSnap !== "object") return;
   state = nextSnap;
-  selectOpenedPane();
+  if(tab==="live" && !byId(selectedPaneId)){tab="projects";modal=null;full=false;}
   connected = true;
+  receiveDrafts();
+  selectOpenedPane();
   reconnecting = false;
   retryMs = 1000;
   ensureSelection();
@@ -551,7 +546,7 @@ function connectStream() {
           try { ws.send("ping"); } catch {}
         }
       }, 25000);
-      patchHeaderDots();
+      render();
     };
     sock.onmessage = (ev) => {
       if (ev.data === "pong") return;
@@ -562,7 +557,7 @@ function connectStream() {
         } else if (msg.t === "offline") {
           connected = false;
           reconnecting = true;
-          patchHeaderDots();
+          render();
         }
       } catch {}
     };
@@ -572,18 +567,18 @@ function connectStream() {
       if (ev.code === 4401) { clearAuth(true); return; }
       connected = false;
       reconnecting = true;
-      patchHeaderDots();
+      render();
       scheduleReconnect();
     };
     sock.onerror = () => { try { sock.close(); } catch {} };
     return;
   }
   es = new EventSource(`${BASE}/api/events?token=${encodeURIComponent(token)}`);
-  es.onopen = () => { connected = true; reconnecting = false; retryMs = 1000; patchHeaderDots(); };
+  es.onopen = () => { connected = true; reconnecting = false; retryMs = 1000; render(); };
   es.onerror = () => {
     connected = false;
     reconnecting = true;
-    patchHeaderDots();
+    render();
     if (es && es.readyState === EventSource.CLOSED) {
       closeStreams();
       scheduleReconnect();

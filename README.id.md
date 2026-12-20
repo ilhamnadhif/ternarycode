@@ -160,7 +160,9 @@ Mode Live dan Background memakai pilihan yang tersimpan. Jika model dipilih, per
 
 Nyalakan **Settings → Phone**, pindai kode QR, dan ikuti setiap agent dari ponsel di Wi-Fi yang sama (atau tunnel Anda sendiri): output live, instruksi lanjutan, dan pindah akun. Pertanyaan, permintaan izin, dan plan dari chat Codex, Claude Code, atau Antigravity muncul sebagai kartu interaktif. TernaryCode memeriksa bahwa permintaan masih berlaku sebelum menerapkan jawaban Anda. Setiap ponsel mendapat token sendiri yang bisa dicabut.
 
-Tampilan web disertakan dalam aplikasi desktop. Setelah memperbarui aplikasi desktop, muat ulang halaman di ponsel. Gunakan **Overview** untuk memantau chat dan shell, **Inbox** untuk menjawab permintaan, **Projects** untuk memulai atau melanjutkan sesi, dan **Accounts** untuk memeriksa kuota. Pesan dari **Live** tidak menghapus draf di desktop. Ukuran teks chat dan terminal bisa diatur terpisah di Settings.
+Setelah memperbarui TernaryCode di komputer, muat ulang Companion di ponsel. Buka **Projects** untuk memulai atau melanjutkan sesi dalam proyek atau worktree, **Inbox** untuk menjawab permintaan, atau **Accounts** untuk memeriksa kuota. Pilih akun, model, effort, dan izin dari kolom chat. File proyek yang ditautkan di chat dapat diunduh hingga 12 MiB untuk format yang didukung.
+
+**Perangkat yang dipasangkan bisa melihat dan mengedit teks chat yang belum dikirim.** Draf disinkronkan per sesi, termasuk saat koneksi pulih. Jika kedua perangkat mengubah teks, periksa kedua versi sebelum memilih. Lampiran tetap di perangkat asal hingga dikirim. Input shell dan sesi cabang hanya baca tidak ikut disinkronkan. Pasangkan hanya perangkat yang Anda percaya.
 
 ## Shortcut keyboard
 
