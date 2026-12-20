@@ -23,7 +23,16 @@ use tokio::sync::{Semaphore, broadcast, watch};
 
 use crate::app::AppMsg;
 
-const WEB_HTML: &str = include_str!("companion_web.html");
+pub(crate) mod native;
+
+// One response over the relay, with no asset requests or external scripts.
+static WEB_HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    include_str!("companion_web.html")
+        .replace(r#"<link rel="stylesheet" href="companion/web.css">"#,
+            concat!("<style>", include_str!("companion/web.css"), "</style>"))
+        .replace(r#"<script src="companion/web.js"></script>"#,
+            concat!("<script>", include_str!("companion/web.js"), "</script>"))
+});
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 64;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -46,6 +55,8 @@ pub enum QuickRemoteAction {
 #[derive(Clone, Debug)]
 pub enum CompanionCmd {
     SendInput { pane: PaneId, text: String, enter: bool },
+    ChatAction { pane: PaneId, action: String, value: String },
+    MarkSeen(PaneId),
     QuickAction { pane: PaneId, kind: QuickRemoteAction },
     SwitchProfile { pane: PaneId, profile_id: String },
     /// An answer to the question on the pane's screen (`agent_prompt`).
@@ -105,6 +116,11 @@ pub struct CompanionSession {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct CompanionPane {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat: Option<serde_json::Value>,
+    pub read_only: bool,
+    pub parent_pane: Option<PaneId>,
+    pub attention: bool,
     pub id: PaneId,
     pub project_id: ProjectId,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1228,7 +1244,7 @@ pub(crate) async fn dispatch_http_request(
             let agent = if slug.is_empty() || slug == "shell" || slug == "terminal" {
                 None
             } else {
-                let Some(kind) = AgentKind::from_slug(&slug) else {
+                let Some(kind) = AgentKind::from_slug(&slug).filter(|kind| tc_chat::supported(*kind)) else {
                     return json(400, r#"{"error":"unknown agent"}"#.into());
                 };
                 Some(kind)
@@ -1246,7 +1262,7 @@ pub(crate) async fn dispatch_http_request(
             let Ok(req) = serde_json::from_slice::<ResumeReq>(body) else {
                 return json(400, r#"{"error":"invalid JSON"}"#.into());
             };
-            let Some(agent) = AgentKind::from_slug(&req.agent) else {
+            let Some(agent) = AgentKind::from_slug(&req.agent).filter(|kind| tc_chat::supported(*kind)) else {
                 return json(400, r#"{"error":"unknown agent"}"#.into());
             };
             if !tc_agent::sessions::valid_session_id(&req.session_id) || req.session_id.starts_with("pane-") {
@@ -1270,6 +1286,9 @@ pub(crate) async fn dispatch_http_request(
                 return json(400, r#"{"error":"invalid JSON"}"#.into());
             };
             let cmd = match req.action.as_str() {
+                "model" | "effort" | "mode" | "retry" | "implement" =>
+                    CompanionCmd::ChatAction { pane, action: req.action, value: req.text },
+                "seen" => CompanionCmd::MarkSeen(pane),
                 "approve" => CompanionCmd::QuickAction { pane, kind: QuickRemoteAction::Approve },
                 "reject" => CompanionCmd::QuickAction { pane, kind: QuickRemoteAction::Reject },
                 "interrupt" => CompanionCmd::QuickAction { pane, kind: QuickRemoteAction::Interrupt },
@@ -1310,7 +1329,7 @@ pub(crate) async fn dispatch_http_request(
             let Ok(req) = serde_json::from_slice::<AnswerReq>(body) else {
                 return json(400, r#"{"error":"invalid JSON"}"#.into());
             };
-            if req.option.is_none() && req.checked.is_none() && !req.cancel {
+            if req.option.is_none() && req.checked.is_none() && req.text.as_ref().is_none_or(|s| s.trim().is_empty()) && !req.cancel {
                 return json(400, r#"{"error":"no answer"}"#.into());
             }
             // Checked against what the phone was shown: an answer to a question no longer
@@ -1815,6 +1834,7 @@ mod tests {
         let asked = crate::agent_prompt::parse(Some(AgentKind::Claude), &screen, 126).unwrap();
         let pane = |id: PaneId, prompt: Option<crate::agent_prompt::AgentPrompt>| CompanionPane {
             id,
+            chat: None, read_only: false, parent_pane: None, attention: true,
             project_id: 1,
             parent_project_id: None,
             project_name: "demo".into(),

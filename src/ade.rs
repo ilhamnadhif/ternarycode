@@ -2094,8 +2094,20 @@ impl App {
                     }
                     let clean = text.replace("\r\n", "\n");
                     let clean = if enter { clean.trim_end_matches(['\r', '\n']) } else { clean.as_str() };
-                    if !clean.is_empty() {
-                        self.send_prompt_to_pane(ctx, pane, clean, enter);
+                    if enter && !clean.trim().is_empty() {
+                        // Keep the desktop draft and its local attachments separate. A remote
+                        // submission must not take keyboard focus from the desktop user.
+                        self.ensure_chat_session(pane);
+                        let qp = crate::chat::QueuedPrompt { text: clean.to_owned(), attachments: vec![] };
+                        if let Some(chat) = self.chats.get_mut(&pane)
+                            && chat.turn_state.is_busy()
+                        {
+                            chat.queued_prompts.push_back(qp);
+                        } else {
+                            self.chat_send_queued_prompt(pane, qp);
+                        }
+                    } else if !clean.is_empty() {
+                        self.send_prompt_to_pane(ctx, pane, clean, false);
                     }
                     self.push_companion_now();
                     return;
@@ -2138,7 +2150,10 @@ impl App {
                 }
                 self.push_companion_now();
             }
+            CompanionCmd::ChatAction { pane, action, value } => self.companion_chat_action(pane, &action, value),
+            CompanionCmd::MarkSeen(id) => self.actions.push(crate::actions::Action::MarkSeen(id)),
             CompanionCmd::QuickAction { pane, kind } => {
+                if self.team.read_only(pane) { return; }
                 if kind == QuickRemoteAction::DismissLimit {
                     self.dismiss_pane_rate_limit(pane, Instant::now());
                     return;
@@ -2216,47 +2231,7 @@ impl App {
             }
             CompanionCmd::Answer { pane, prompt_id, form_id, option, text, checked, cancel } => {
                 if self.pane_mode(pane) == tc_core::model::PaneMode::Chat {
-                    if let Some(app) = self.chats.get(&pane).and_then(|c| c.pending_approval.clone()) {
-                        let has_session = app.options.iter().any(|o| o.decision == tc_chat::ApprovalDecision::AllowSession);
-                        let decision = if cancel {
-                            tc_chat::ApprovalDecision::Deny
-                        } else if option == Some(0) {
-                            tc_chat::ApprovalDecision::AllowOnce
-                        } else if option == Some(1) && has_session {
-                            tc_chat::ApprovalDecision::AllowSession
-                        } else {
-                            tc_chat::ApprovalDecision::Deny
-                        };
-                        let opt_id = app.options.iter().find(|o| o.decision == decision).map(|o| o.id.clone());
-                        self.chat_resolve_approval(pane, app.request_id, decision, opt_id);
-                    } else if self.chats.get(&pane).is_some_and(|c| c.pending_question.is_some()) {
-                        if cancel {
-                            if let Some(c) = self.chats.get_mut(&pane) {
-                                c.pending_question = None;
-                                c.turn_state = tc_chat::TurnState::Idle;
-                            }
-                        } else {
-                            let answer_text = text.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or_else(|| {
-                                let c = self.chats.get(&pane)?;
-                                let q = c.pending_question.as_ref()?;
-                                let step = c.question_draft.active_step.min(q.questions.len().saturating_sub(1));
-                                let qi = q.questions.get(step).or_else(|| q.questions.first())?;
-                                if let Some(ch) = checked.as_ref().filter(|v| !v.is_empty()) {
-                                    let labels: Vec<&str> = ch.iter().filter_map(|&ix| qi.options.get(ix).map(|o| o.label.as_str())).collect();
-                                    (!labels.is_empty()).then(|| labels.join(", "))
-                                } else {
-                                    option.and_then(|ix| qi.options.get(ix).map(|o| o.label.clone()))
-                                }
-                            });
-                            if let Some(ans) = answer_text {
-                                if let Some(c) = self.chats.get_mut(&pane) {
-                                    c.pending_question = None;
-                                    c.turn_state = tc_chat::TurnState::Idle;
-                                }
-                                self.chat_send_prompt(pane, ans);
-                            }
-                        }
-                    }
+                    self.companion_answer_chat(pane, &prompt_id, option, text, checked, cancel);
                     self.push_companion_now();
                     return;
                 }
@@ -2266,6 +2241,7 @@ impl App {
                 self.push_companion_now();
             }
             CompanionCmd::SwitchProfile { pane, profile_id } => {
+                if self.team.read_only(pane) { return; }
                 self.switch_pane_profile_and_resume(ctx, pane, &profile_id, false);
                 self.push_companion_now();
             }
@@ -2277,6 +2253,7 @@ impl App {
                 self.spawn_project_agent(ctx, project, agent, profile_id);
             }
             CompanionCmd::ClosePane { pane } => {
+                if self.team.read_only(pane) { return; }
                 self.close_pane(ctx, pane);
                 self.push_companion_now();
             }
@@ -2453,6 +2430,11 @@ impl App {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
                 CompanionPane {
+                    chat: self.chats.get(&p.id).filter(|_| p.mode == tc_core::model::PaneMode::Chat)
+                        .map(|chat| crate::companion::native::snapshot(chat, &secrets)),
+                    read_only: self.team.read_only(p.id),
+                    parent_pane: self.team.link(p.id).map(|link| link.parent),
+                    attention: p.tracker.wants_attention() || rate_limit.is_some() || prompt.is_some(),
                     id: p.id,
                     project_id: p.project,
                     parent_project_id: proj.and_then(|x| x.parent),
@@ -2465,7 +2447,7 @@ impl App {
                     supports_profiles,
                     status: status_slug(p.tracker.status).into(),
                     status_label: crate::ui::status::text(p.tracker.status),
-                    message: p.tracker.message.clone(),
+                    message: p.tracker.message.as_deref().map(|m| profiles::redact_secrets(m, &secrets)),
                     output,
                     rate_limit,
                     remote_opened: p.remote_opened,
@@ -2582,7 +2564,7 @@ impl App {
                 }
                 .into(),
                 profile: e.profile.clone(),
-                message: e.message.clone(),
+                message: profiles::redact_secrets(&e.message, &secrets),
             })
             .collect();
 

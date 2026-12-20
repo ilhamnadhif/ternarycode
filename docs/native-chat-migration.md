@@ -30,6 +30,7 @@ Use exact configured profile IDs and the native picker's model and effort IDs. O
 
 | Cases | What to check |
 | --- | --- |
+| `companion` | WebKit sends a prompt to a live Codex session through the local companion, displays tool steps and the reply, and returns from Overview with the desktop draft intact |
 | `overview` | Live Codex chat and interactive shell side by side, tab changes, return to the same conversation |
 | `ask`, `read`, `edit`, `attachments` | Completed assistant answer, random file content, disk write, image recognition |
 | `commands`, `model` | Escape dismisses autocomplete, three providers appear, model and effort stay selected through the reply |

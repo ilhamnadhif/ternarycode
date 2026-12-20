@@ -150,6 +150,8 @@ Live and background runs use the saved selection. With a selected model, automat
 
 Turn on **Settings → Phone**, scan the QR code, and follow native agent chats from your phone on the same Wi-Fi (or your own tunnel): live conversation, follow-ups and account switches. Questions, permission requests and plans appear as interactive cards. TernaryCode checks that a request is still current before applying your answer. Each phone gets its own revocable token.
 
+The web companion comes with the desktop app. After updating the desktop app, reload the page on your phone. Use **Overview** to scan chats and shells, **Inbox** to answer pending requests, **Projects** to start or resume sessions, and **Accounts** to check quotas. Messages sent from **Live** leave your desktop draft intact. Settings let you adjust chat and terminal text sizes separately.
+
 ## Keyboard shortcuts
 
 On Windows and Linux, `⌘` is `Ctrl+Shift` (`⌥` stays `Alt`). `Ctrl+C` remains available to shell commands. The command palette (`⌘K`) lists everything.

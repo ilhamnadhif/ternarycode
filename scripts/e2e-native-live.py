@@ -10,6 +10,7 @@ from pathlib import Path
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import time
@@ -101,6 +102,10 @@ def main():
     data, project = work / "data", work / "project"
     data.mkdir()
     project.mkdir()
+    if args.case == "companion":
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            config["companion"] = dict(enabled=False, relay_enabled=False, port=sock.getsockname()[1])
     (data / "settings.json").write_text(json.dumps(config))
     marker = "Ternary" + secrets.token_hex(4)
     (project / "note.txt").write_text(marker + "\n")
@@ -143,6 +148,16 @@ def main():
     task = ("improving the wording in note.txt. Read that file only with a file reader. Use your structured planning tool "
             "to propose three steps. Do not edit. End with PLANREADY.")
     cases = {
+        "companion": draft + [
+            "action toggle-companion", "sleep 850", "action open-companion-web", "wait-browser TernaryCode Companion",
+            "wait-web !!document.querySelector('.composer:not(.shell) textarea') => true",
+            "web-log (()=>{const e=document.querySelector('textarea'); e.value='Read note.txt using a file tool and explain in two sentences what the file contains. Include the exact contents. No edits.'; e.dispatchEvent(new Event('input',{bubbles:true})); document.querySelector('[data-act=send-prompt]').click(); return true;})()",
+            f"wait-web document.querySelector('.answer')?.parentElement.textContent.includes('{marker}') => true",
+            "wait-web !!document.querySelector('.steps') => true", "web-shot companion-chat",
+            "web-click document.querySelector('[data-tab=overview]')", "wait-web !!document.querySelector('.tile .user') => true",
+            "web-shot companion-overview", "web-click document.querySelector('.tile button')",
+            "wait-web !!document.querySelector('.answer') => true", "action toggle-companion",
+            "expect-chat-composer keep my draft", f"wait-chat-reply {marker}"],
         "overview": ["mark-pane", "click chat-composer",
                      "keys Read note.txt with a tool. In two short sentences, report the contents and explain whether the file is empty. No edits.",
                      "click chat-send", "wait-chat-state running", "click nav:overview", "wait-shown tile-chat:3",
@@ -291,7 +306,7 @@ def main():
     if args.case == "failover" and "DEVTEST FAIL: source answered without hitting a limit" in lines:
         print("SKIP: source quota available. No limit was triggered.")
         raise SystemExit(77)
-    if args.case in ("readonly", "plan", "proposal") and subprocess.check_output(["git", "status", "--porcelain"], cwd=project):
+    if args.case in ("readonly", "plan", "proposal", "companion") and subprocess.check_output(["git", "status", "--porcelain"], cwd=project):
         raise SystemExit("Read-only task changed the test project")
     if args.case in ("review", "review-file", "failure") and before != subprocess.check_output(
             ["git", "diff", "--no-ext-diff", "HEAD"], cwd=project):

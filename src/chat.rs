@@ -4067,8 +4067,8 @@ impl App {
                 checked: None,
             });
             Some(AgentPrompt {
-                id: format!("chat-app-{}", app.request_id),
-                form_id: format!("chat-app-{}", app.request_id),
+                id: crate::companion::native::approval_id(chat.driver_gen, &app.request_id),
+                form_id: crate::companion::native::approval_id(chat.driver_gen, &app.request_id),
                 kind: PromptKind::Permission,
                 agent: Some(chat.agent.slug().into()),
                 title: crate::profiles::redact_secrets(&app.title, secrets),
@@ -4112,8 +4112,8 @@ impl App {
                     })
                     .collect();
                 AgentPrompt {
-                    id: format!("chat-q-{}-{}", q.request_id, step),
-                    form_id: format!("chat-q-{}", q.request_id),
+                    id: crate::companion::native::question_id(chat.driver_gen, &q.request_id, step),
+                    form_id: format!("chat-q-{}-{}", chat.driver_gen, q.request_id),
                     kind: PromptKind::Question,
                     agent: Some(chat.agent.slug().into()),
                     title: crate::profiles::redact_secrets(qi.header.as_deref().unwrap_or("Question"), secrets),
@@ -4121,7 +4121,12 @@ impl App {
                     notes: Vec::new(),
                     detail: None,
                     detail_kind: None,
-                    step: None,
+                    step: (q.questions.len() > 1).then(|| crate::agent_prompt::PromptStep {
+                        index: step,
+                        total: q.questions.len(),
+                        labels: Vec::new(),
+                        answered: (0..q.questions.len()).map(|i| chat.question_draft.selections.get(&i).is_some_and(|a| !a.is_empty())).collect(),
+                    }),
                     multi: qi.multi_select,
                     options,
                     selected: 0,

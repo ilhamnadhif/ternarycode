@@ -159,6 +159,8 @@ Mode Live dan Background memakai pilihan yang tersimpan. Jika model dipilih, per
 
 Nyalakan **Settings → Phone**, pindai kode QR, dan ikuti setiap agent dari ponsel di Wi-Fi yang sama (atau tunnel Anda sendiri): output live, instruksi lanjutan, dan pindah akun. Pertanyaan, permintaan izin, dan plan dari chat Codex, Claude Code, atau Antigravity muncul sebagai kartu interaktif. TernaryCode memeriksa bahwa permintaan masih berlaku sebelum menerapkan jawaban Anda. Setiap ponsel mendapat token sendiri yang bisa dicabut.
 
+Tampilan web disertakan dalam aplikasi desktop. Setelah memperbarui aplikasi desktop, muat ulang halaman di ponsel. Gunakan **Overview** untuk memantau chat dan shell, **Inbox** untuk menjawab permintaan, **Projects** untuk memulai atau melanjutkan sesi, dan **Accounts** untuk memeriksa kuota. Pesan dari **Live** tidak menghapus draf di desktop. Ukuran teks chat dan terminal bisa diatur terpisah di Settings.
+
 ## Shortcut keyboard
 
 Di Windows dan Linux, `⌘` adalah `Ctrl+Shift` (`⌥` tetap `Alt`). `Ctrl+C` tetap tersedia untuk perintah shell. Command palette (`⌘K`) berisi semuanya.

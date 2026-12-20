@@ -64,14 +64,14 @@ printf '#!/bin/sh\nprintf "  Local:   http://localhost:%%s/\\n" "$1"\nexec nc -l
 printf 'png' > "$WORK/drop me.png"
 
 # Native panes use isolated JSON protocol processes and never invoke installed agents.
-if [ -z "$ONLY" ] || [[ "native-chat native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-limit native-chat-limit-missing native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close grid-resume-2 grid-resume-3 quit-restore-2" == *"$ONLY"* ]]; then
+if [ -z "$ONLY" ] || [[ "native-chat native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-limit native-chat-limit-missing native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close companion-web-chat grid-resume-2 grid-resume-3 quit-restore-2" == *"$ONLY"* ]]; then
     export TERNARYCODE_DEV_CHAT_BIN="$WORK/native"
     mkdir -p "$WORK/native"
     for cli in codex claude agy; do
         cp scripts/e2e-native-chat.py "$WORK/native/$cli"
         chmod +x "$WORK/native/$cli"
     done
-    for scenario in native-chat native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close grid-resume-2 grid-resume-3 quit-restore-2; do
+    for scenario in native-chat native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close companion-web-chat grid-resume-2 grid-resume-3 quit-restore-2; do
         mkdir -p "$WORK/data-$scenario"
         cat > "$WORK/data-$scenario/settings.json" <<JSON
 {"presets":[
@@ -93,6 +93,26 @@ JSON
     # preview changes only chat text. Opening it must return to the same question.
     overview="$launch;; mark-pane;; chat-send inbox-question;; wait-chat-state question;; action add-project $P2;; sleep 1200;; keys echo OVERVIEW-SHELL\\r;; wait-screen OVERVIEW-SHELL;; action grid;; action grid-all;; wait-shown tile-message:3;; expect-shown tile-chat:3;; expect-shown tile-prompt:3;; wait-shown tile-pane:5;; expect-fill 5"
     run native-chat-overview 55 "$overview;; mouse move tile-chat:3;; sleep 250;; action font-bigger;; sleep 300;; click tile-chat:3;; wait-shown chat-question-card;; expect-focused-marked;; expect-chat-settings font=15 terminal-font=13;; quit"
+    if [ "$(uname)" = Darwin ] && { [ -z "$ONLY" ] || [[ "companion-web-chat" == *"$ONLY"* ]]; }; then
+        # The installed WebKit view connects to an isolated desktop, including
+        # the real HTTP and SSE routes. Provider RPC uses the native test driver.
+        webdata="$WORK/data-companion-web-chat/settings.json"
+        python3 - "$webdata" <<'PYWEB'
+import json, socket, sys
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    data = json.load(open(sys.argv[1]))
+    data["companion"] = dict(port=sock.getsockname()[1], relay_enabled=False, enabled=False)
+    with open(sys.argv[1],"w") as f:
+        json.dump(data, f)
+PYWEB
+        connect="$launch;; chat-send inbox-question;; wait-chat-state question;; action toggle-companion;; sleep 900;; action open-companion-web;; wait-browser TernaryCode Companion"
+        answer="wait-web document.querySelector('#question')?.innerText.includes('Format') => true;; web-shot web-question;; web-click document.querySelector('[data-act=answer]');; wait-web document.querySelector('.answer')?.innerText.includes('Resolved 701') => true"
+        remote="web-log (()=>{const e=document.querySelector('textarea'); e.value='inbox-allow'; e.dispatchEvent(new Event('input',{bubbles:true})); document.querySelector('[data-act=send-prompt]').click(); return true;})()"
+        approval="wait-web !!document.querySelector('#question [data-act=answer]') => true;; web-click document.querySelector('[data-act=answer]');; wait-web document.getElementById('term-body').innerText.includes('Resolved 702') => true"
+        retain="web-log (()=>{const e=document.querySelector('textarea'); e.value='unsent remote draft'; e.dispatchEvent(new Event('input',{bubbles:true})); return true;})();; web-click document.querySelector('[data-tab=overview]');; wait-web !!document.querySelector('.tile .user') => true;; web-click document.querySelector('.tile button');; wait-web document.querySelector('textarea')?.value === 'unsent remote draft' => true"
+        run companion-web-chat 85 "$connect;; $answer;; $remote;; $approval;; $retain;; web-click document.querySelector('[data-act=open-spawn]');; wait-web document.querySelectorAll('.sheet [data-act=choose]').length === 4 => true;; web-shot web-spawn;; action toggle-companion;; quit"
+    fi
     run native-chat-inbox 70 "$question;; $allow;; $deny;; $failure;; quit"
     auto="$WORK/native-accounts"
     mkdir -p "$auto/one" "$auto/two" "$WORK/data-native-chat-limit"
@@ -1254,14 +1274,14 @@ open(info_path + ".ok", "w").write("PASS\n")
 PY
 run ade-relay-remote 85 "sleep 1000;; action add-project $P1;; sleep 1000;; action pairing;; sleep 600;; expect-dialog open;; wait-relay off;; expect-hidden pairing-qr;; shot e2e-ade-relay-off;; click companion-relay-switch;; sleep 400;; wait-relay off;; expect-hidden pairing-qr;; click companion-switch;; sleep 800;; expect-shown pairing-qr;; wait-relay off;; click companion-relay-switch;; wait-relay connected;; sleep 600;; expect-shown pairing-qr;; expect-shown pairing-endpoint;; expect-width pairing-endpoint 80 480;; expect-companion-url $RELAY_INFO;; shot e2e-ade-relay;; spawn python3 $RELAY_CHECK $RELAY_INFO;; sleep 5000;; expect-file $RELAY_INFO.ok PASS;; key esc;; sleep 400;; wait-screen relay-remote-ok;; action pairing;; sleep 500;; click companion-switch;; sleep 600;; wait-relay off;; expect-hidden pairing-qr;; shot e2e-ade-relay-cascade-off;; click companion-switch;; sleep 600;; expect-shown pairing-qr;; wait-relay off;; click companion-switch;; sleep 400;; quit"
 
-# 6. Companion Web UI rendered in real WebKit browser: auto-pairs via ?pair=, renders all 4 tabs
-#    (Live, Inbox, Projects, Accounts), opens Settings & switches Dark/Light theme, sends input
+# 6. Companion Web UI rendered in real WebKit browser: auto-pairs via ?pair=, renders all 5 tabs
+#    (Live, Overview, Inbox, Projects, Accounts), opens Settings & switches Dark/Light theme, sends input
 #    to the real terminal pane beside it, and verifies zero broken DOM/layout state.
 if [ "$(uname)" = Darwin ]; then
     WEBCOMPPORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
     mkdir -p "$WORK/data-companion-web-ui"
     printf '{"companion":{"port":%s}}\n' "$WEBCOMPPORT" > "$WORK/data-companion-web-ui/settings.json"
-    run companion-web-ui 75 "sleep 1000;; action add-project $P1;; sleep 1200;; hook 2 claude SessionStart;; sleep 300;; action toggle-companion;; sleep 800;; action open-companion-web;; wait-browser TernaryCode Companion;; sleep 1500;; wait-web document.querySelectorAll('.bnav button[data-act=\"tab\"]').length === 4 => true;; wait-web document.getElementById('p-code') === null => true;; wait-web !!document.getElementById('term-body') => true;; web-shot e2e-companion-web-live;; web-click document.querySelector('.bnav [data-tab=\"inbox\"]');; sleep 400;; wait-web document.querySelector('.bnav [data-tab=\"inbox\"]').classList.contains('on') => true;; web-click document.querySelector('.bnav [data-tab=\"projects\"]');; sleep 400;; wait-web document.querySelector('.bnav [data-tab=\"projects\"]').classList.contains('on') => true;; web-click document.querySelector('.bnav [data-tab=\"accounts\"]');; sleep 400;; wait-web document.querySelector('.bnav [data-tab=\"accounts\"]').classList.contains('on') => true;; web-click document.querySelector('[data-act=\"open-settings\"]');; sleep 400;; web-click document.querySelector('[data-act=\"toggle-theme\"]');; sleep 300;; wait-web document.documentElement.getAttribute('data-theme') => \"light\";; web-shot e2e-companion-web-light;; web-click document.querySelector('[data-act=\"toggle-theme\"]');; sleep 300;; wait-web document.documentElement.getAttribute('data-theme') => \"dark\";; web-click document.querySelector('[data-act=\"close-settings\"]');; sleep 300;; web-click document.querySelector('.bnav [data-tab=\"live\"]');; sleep 400;; wait-web !!document.getElementById('prompt-input') => true;; web-log (() => { const inp = document.getElementById('prompt-input'); if (!inp) return 'no-input'; inp.value = 'echo web-ui-sent-ok'; inp.dispatchEvent(new Event('input', { bubbles: true })); document.querySelector('[data-act=\"send-prompt\"]')?.click(); return 'sent'; })();; wait-screen web-ui-sent-ok;; action toggle-companion;; sleep 400;; quit"
+    run companion-web-ui 75 "sleep 1000;; action add-project $P1;; sleep 1200;; hook 2 claude SessionStart;; sleep 300;; action toggle-companion;; sleep 800;; action open-companion-web;; wait-browser TernaryCode Companion;; sleep 1500;; wait-web document.querySelectorAll('.bnav button[data-act=\"tab\"]').length === 5 => true;; wait-web document.getElementById('p-code') === null => true;; wait-web !!document.getElementById('term-body') => true;; web-shot e2e-companion-web-live;; web-click document.querySelector('.bnav [data-tab=\"overview\"]');; wait-web !!document.querySelector('.tile .terminal-mini') => true;; web-click document.querySelector('.bnav [data-tab=\"inbox\"]');; sleep 400;; wait-web document.querySelector('.bnav [data-tab=\"inbox\"]').classList.contains('on') => true;; web-click document.querySelector('.bnav [data-tab=\"projects\"]');; sleep 400;; wait-web document.querySelector('.bnav [data-tab=\"projects\"]').classList.contains('on') => true;; web-click document.querySelector('.bnav [data-tab=\"accounts\"]');; sleep 400;; wait-web document.querySelector('.bnav [data-tab=\"accounts\"]').classList.contains('on') => true;; web-click [...document.querySelectorAll('[data-act=\"open-settings\"]')].find(b => b.offsetWidth);; sleep 400;; web-click document.querySelector('[data-act=\"toggle-theme\"]');; sleep 300;; wait-web document.documentElement.getAttribute('data-theme') => \"light\";; web-shot e2e-companion-web-light;; web-click document.querySelector('[data-act=\"toggle-theme\"]');; sleep 300;; wait-web document.documentElement.getAttribute('data-theme') => \"dark\";; web-click document.querySelector('[data-act=\"close-settings\"]');; sleep 300;; web-click document.querySelector('.bnav [data-tab=\"live\"]');; sleep 400;; wait-web !!document.getElementById('prompt-input') => true;; web-log (() => { const inp = document.getElementById('prompt-input'); if (!inp) return 'no-input'; inp.value = 'echo web-ui-sent-ok'; inp.dispatchEvent(new Event('input', { bubbles: true })); document.querySelector('[data-act=\"send-prompt\"]')?.click(); return 'sent'; })();; wait-screen web-ui-sent-ok;; action toggle-companion;; sleep 400;; quit"
 fi
 
 # 7. Resumed Antigravity session rate-limit suppression + live divider drag zero-flicker check:
