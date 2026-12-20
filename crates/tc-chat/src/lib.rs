@@ -25,7 +25,7 @@ pub use model::{
     ensure_bypass_mode_option, fallback_models, fallback_modes, format_cost_usd,
     format_duration_ms, format_tokens, is_bypass_mode, parse_markdown_questions,
     parse_plan_steps_json, parse_questions_json, read_attachment_base64, resolve_effort,
-    resolve_mode_id, resolve_model_id,
+    hydrogen_alias_unambiguous, resolve_mode_id, resolve_model_id,
 };
 pub use transcript::{
     extract_session_settings, hydrate_session, list_opencode_sessions, parse_tui_screen_settings,

@@ -1,4 +1,4 @@
-//! A user-initiated child terminal with a preview of the code and scope it will receive.
+//! A user-initiated child conversation with a preview of the code and scope it will receive.
 use eframe::egui::{self, Ui};
 use tc_core::{PaneId, agent::AgentKind};
 use tc_lsp::pos::LineIndex;
@@ -29,7 +29,7 @@ impl App {
     pub(super) fn delegate_session(&mut self, parent: PaneId) {
         let Some(pane) = self.panes.get(&parent) else { return };
         if self.team.link(parent).is_some() || !pane.is_live() { return; }
-        let agent = pane.tracker.agent.or(pane.last_agent).filter(|a| *a != AgentKind::Custom).unwrap_or(AgentKind::Codex);
+        let agent = pane.tracker.agent.or(pane.last_agent).filter(|a| tc_chat::supported(*a)).unwrap_or(AgentKind::Codex);
         self.dialog = Some(Dialog::Delegate(Box::new(Form {
             parent, project: pane.project, generation: pane.generation, agent, account: None,
             draft: None, title: String::new(), task: String::new(), picker: Picker::default(),
@@ -41,7 +41,7 @@ impl App {
         let Some(parent) = self.current_pane() else { return };
         let Some(pane) = self.panes.get(&parent) else { return };
         let generation = pane.generation;
-        let agent = pane.tracker.agent.or(pane.last_agent).filter(|a| *a != AgentKind::Custom).unwrap_or(AgentKind::Claude);
+        let agent = pane.tracker.agent.or(pane.last_agent).filter(|a| tc_chat::supported(*a)).unwrap_or(AgentKind::Claude);
         let Some(f) = self.active.and_then(|id| self.editors.get(&id)).and_then(|e| e.file()) else { return };
         let revision = f.rev;
         let line = f.caret.0.saturating_sub(1) as u32;
@@ -101,7 +101,7 @@ impl App {
                 dialogs::field_label(ui, t("Task"));
                 ui.add(egui::TextEdit::multiline(&mut form.task).desired_rows(3).desired_width(f32::INFINITY)
                     .hint_text(t("Describe the change, constraints and expected result")));
-                let providers: Vec<_> = AgentKind::ALL.into_iter().filter(|a| *a != AgentKind::Custom).collect();
+                let providers: Vec<_> = AgentKind::ALL.into_iter().filter(|a| tc_chat::supported(*a)).collect();
                 let labels: Vec<_> = providers.iter().map(|a| a.label()).collect();
                 ui.horizontal_wrapped(|ui| {
                     if let Some(i) = kit::select(ui, "delegate-agent", form.agent.label(), &labels, 140.0) {

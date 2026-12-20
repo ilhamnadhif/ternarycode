@@ -2,12 +2,12 @@
 //! only to its own idle agent, never arbitrary keystrokes or answers to permission prompts.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use serde::Deserialize;
 use serde_json::{Value, json};
+#[cfg(test)]
 use tc_agent::integrate;
 use tc_agent::protocol::CallMsg;
 use tc_agent::server::Reply;
@@ -20,12 +20,13 @@ use tc_term::layout::Layout;
 use crate::actions::Action;
 use crate::agent_prompt::{self, OptionRole, PromptKind};
 use crate::app::{App, ToastKind};
+#[cfg(test)]
 use crate::automations::{SessionArg, build_live_base_command};
 use crate::i18n::{count, t, tf};
 use crate::model_catalog::{self, Catalog, Lookup, Target};
 use crate::pane::Pane;
 use crate::project::{Project, Tab};
-use crate::{paths, profiles, worker_providers};
+use crate::{profiles, worker_providers};
 
 const MAX_WORKERS: usize = 8;
 const MAX_TOTAL: usize = 32;
@@ -91,7 +92,8 @@ fn validate_options(link: &WorkerLink) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(crate) fn worker_program(link: &WorkerLink, program: &str) -> String {
+#[cfg(test)]
+fn worker_program(link: &WorkerLink, program: &str) -> String {
     if link.provider == AgentKind::Custom {
         // A resolved external program has no preset flags. Keep PowerShell's `&` intact.
         return link.model.as_ref().map_or_else(|| program.into(), |id| format!("{program} --model {id}"));
@@ -99,6 +101,7 @@ pub(crate) fn worker_program(link: &WorkerLink, program: &str) -> String {
     integrate::model_command(link.provider, program, link.model.as_deref(), link.effort.as_deref())
 }
 
+#[cfg(test)]
 fn worker_command(link: &WorkerLink, program: &str) -> String {
     build_live_base_command(link.provider, &worker_program(link, program), &integrate::env_ref("TC_WORKER_TASK"), "", SessionArg::Fresh, false)
 }
@@ -121,45 +124,6 @@ pub(crate) fn gemini_defaults_available() -> bool {
             else { "/etc/gemini-cli/settings.json".into() });
     std::env::var_os("GEMINI_CLI_SYSTEM_DEFAULTS_PATH").is_none()
         && matches!(system.with_file_name("system-defaults.json").try_exists(), Ok(false))
-}
-
-fn gemini_defaults(app: &App) -> Option<String> {
-    if !gemini_defaults_available() { return None; }
-    let path = paths::integrations_dir().join("worker-gemini-defaults.json");
-    let mut defaults = json!({"general":{"enableAutoUpdate":false,"enableAutoUpdateNotification":false}});
-    if app.per_launch && app.settings.integration(AgentKind::Gemini) == tc_core::model::Integration::PerLaunch {
-        defaults["mcpServers"] = json!({"ternarycode":app.hook_bin.gemini_mcp()});
-    }
-    let data = defaults.to_string();
-    if std::fs::read(&path).ok().as_deref() != Some(data.as_bytes()) {
-        paths::ensure_private_dir(path.parent()?).ok()?;
-        paths::write_private(&path, data.as_bytes()).ok()?;
-    }
-    path.to_str().map(str::to_owned)
-}
-
-pub(crate) fn worker_options(agent: AgentKind, command: &str, cwd: &Path) -> String {
-    let base = integrate::worker_options(agent, command);
-    // agy's --dangerously-skip-permissions covers tools, not workspace trust.
-    // Its --settings override lives only in this process, not in the user's profile.
-    if agent != AgentKind::Antigravity || command.contains("--settings") { return base; }
-    let Some(dir) = cwd.to_str().filter(|_| cwd.is_absolute()) else { return base };
-    let settings = json!({"trustedWorkspaces":[dir]}).to_string();
-    let arg = if cfg!(windows) {
-        format!("'{}'", settings.replace('\'', "''").replace('"', "\\\""))
-    } else { integrate::shell_quote(&settings) };
-    integrate::insert_flag(&base, &format!("--settings {arg}"))
-}
-
-pub(crate) fn quiet_worker(app: &App, agent: AgentKind, command: String) -> String {
-    let path;
-    let (key, value) = if agent == AgentKind::Gemini {
-        if command.contains("GEMINI_CLI_SYSTEM_DEFAULTS_PATH") { return command; }
-        let Some(defaults) = gemini_defaults(app) else { return command };
-        path = defaults;
-        ("GEMINI_CLI_SYSTEM_DEFAULTS_PATH", path.as_str())
-    } else if let Some(pair) = update_env(agent) { pair } else { return command };
-    integrate::with_env(&command, &BTreeMap::from([(key.into(), value.into())]))
 }
 
 struct PendingModels {
@@ -232,6 +196,8 @@ struct Worker {
     initial: Option<FirstPrompt>,
     submit: Option<PendingSubmit>,
     observed: Option<String>,
+    chat_ready: bool,
+    chat_mismatch: bool,
     pending_model: Option<(String, Instant)>,
     scanned: u64,
     question: Option<Question>,
@@ -243,7 +209,7 @@ struct Worker {
 impl Worker {
     fn new(link: WorkerLink, state: &'static str) -> Self {
         Self { link, manual: false, profile: None, state, report: None, error: None, mcp_observed: false, last_status: None, started: false,
-            empty: false, initial: None, submit: None, observed: None, pending_model: None, scanned: 0,
+            empty: false, initial: None, submit: None, observed: None, chat_ready: false, chat_mismatch: false, pending_model: None, scanned: 0,
             question: None, native: None, native_scan: None }
     }
 
@@ -261,10 +227,16 @@ impl Worker {
     }
 
     fn mismatch(&self) -> bool {
+        if tc_chat::supported(self.link.provider) { return self.chat_mismatch; }
         self.link.model.as_ref().zip(self.observed.as_ref()).is_some_and(|(expected, actual)| model_catalog::tier_mismatch(expected, actual))
     }
 
     fn ready(&self, pane: &Pane) -> bool {
+        if pane.mode == tc_core::model::PaneMode::Chat {
+            return self.chat_ready && !self.manual && self.question.is_none() && self.initial.is_none()
+                && !self.mismatch() && matches!(self.state, "ready" | "done" | "unreported" | "blocked")
+                && pane.rate_limit.as_ref().is_none_or(|b| b.auto_switched_to.is_some());
+        }
         !self.manual && self.question.is_none() && self.native.is_none() && self.initial.is_none() && self.submit.is_none()
             && self.pending_model.is_none() && !self.mismatch() && pane.alive() && !pane.has_pending_command() && pane.resume.is_none()
             && (matches!(self.state, "done" | "unreported" | "blocked" | "ready") || (self.empty && self.state == "active"))
@@ -522,7 +494,7 @@ impl Team {
     }
 
     pub(crate) fn can_assign(&self, pane: &Pane) -> bool {
-        self.workers.get(&pane.id).is_some_and(|w| w.ready(pane) && pane.agent_input_group(w.link.provider).is_ok())
+        self.workers.get(&pane.id).is_some_and(|w| w.ready(pane) && (pane.mode == tc_core::model::PaneMode::Chat || pane.agent_input_group(w.link.provider).is_ok()))
     }
 
     fn owns(&self, parent: PaneId, id: PaneId) -> bool {
@@ -551,6 +523,7 @@ impl Team {
     pub fn started(&mut self, id: PaneId) {
         if let Some(worker) = self.workers.get_mut(&id) {
             worker.empty = false;
+            worker.chat_ready = false;
             worker.report = None;
             self.update(id, "working", None, None);
         }
@@ -584,6 +557,8 @@ impl Team {
         w.error = None;
         w.mcp_observed = false;
         w.observed = None;
+        w.chat_ready = false;
+        w.chat_mismatch = false;
         w.pending_model = None;
         w.initial = None;
         if let Some(reply) = w.submit.take().and_then(|pending| pending.reply) {
@@ -619,7 +594,7 @@ impl Team {
         let workers: Vec<_> = self.children(parent).filter_map(|id| {
             let pane = panes.get(&id)?;
             let w = &self.workers[&id];
-            let input = w.ready(pane).then(|| pane.agent_input_group(w.link.provider));
+            let input = w.ready(pane).then(|| if pane.mode == tc_core::model::PaneMode::Chat { Ok(()) } else { pane.agent_input_group(w.link.provider).map(|_| ()) });
             Some(json!({
                 "id":id, "title":pane.title, "provider":if w.link.provider == AgentKind::Custom {
                     pane.preset.as_deref().unwrap_or("custom")
@@ -645,10 +620,11 @@ impl Team {
             let before = w.state;
             let prior_error = w.error.is_some() && w.error.as_deref() != Some("provider");
             let mismatch = w.mismatch();
-            w.observe(pane, ctx, now);
+            let chat = pane.mode == tc_core::model::PaneMode::Chat;
+            if !chat { w.observe(pane, ctx, now); }
             if let Some(q) = &mut w.question {
                 if now >= q.expires || Some(q.generations.0) != parent || q.generations.1 != pane.generation
-                    || matches!(w.state, "failed" | "exited" | "rate_limited") || !pane.alive()
+                    || matches!(w.state, "failed" | "exited" | "rate_limited") || !pane.is_live()
                 {
                     w.cancel_question();
                     self.inboxes.entry(w.link.parent).or_default().push(id, "question_cancelled", None);
@@ -669,7 +645,7 @@ impl Team {
             }
             // agy can silently fall back to the device default. Never pass the task
             // on argv when we need to check the live tier before the first turn.
-            if let Some(first) = w.initial.take() {
+            if !chat && let Some(first) = w.initial.take() {
                 if w.mismatch() || now >= first.deadline || Some(first.parent_generation) != parent
                     || pane.input_seq != 0 || !matches!(w.state, "starting" | "active" | "ready")
                 {
@@ -746,14 +722,92 @@ fn assignment(prompt: &str) -> String {
 }
 
 impl App {
+    /// Deliver assignments through the same driver as the composer. Keep the parent's
+    /// instructions out of the visible message, and never consume a user's draft.
+    fn assign_chat_worker(&mut self, id: PaneId, text: &str) -> Result<(), String> {
+        let chat = self.chats.get(&id).ok_or(t("Child session closed"))?;
+        let worker = self.team.workers.get(&id).ok_or(t("Child session closed"))?;
+        if !chat.driver_ready || chat.driver.is_none() || chat.turn_state != tc_chat::TurnState::Idle
+            || chat.last_error.is_some() || !chat.composer_text.is_empty() || !chat.attachments.is_empty()
+            || !chat.queued_prompts.is_empty() || worker.manual || worker.question.is_some()
+            || !chat.matches_selection(worker.link.provider, worker.link.model.as_deref(), worker.link.effort.as_deref())
+        {
+            return Err(t("Wait for the child session to be ready with the requested model.").into());
+        }
+        self.team.started(id);
+        self.send_background_chat_turn(id, text.to_owned(), assignment(text));
+        Ok(())
+    }
+
+    /// Background tabs never render until focused. Observe their protocol state every
+    /// tick so startup, questions, follow-ups and reports work without visiting the tab.
+    pub(crate) fn sync_chat_workers(&mut self, ctx: &egui::Context) {
+        use tc_chat::TurnState;
+        let mut pending = Vec::new();
+        let now = Instant::now();
+        for (&id, w) in &mut self.team.workers {
+            let Some(chat) = self.chats.get(&id) else { continue };
+            let Some(pane) = self.panes.get(&id) else { continue };
+            let parent = self.panes.get(&w.link.parent).filter(|p| p.is_live()).map(|p| p.generation);
+            let before = (w.state, w.chat_ready, w.chat_mismatch);
+            let connected = chat.driver_ready && chat.driver.is_some();
+            w.chat_ready = connected && chat.turn_state == TurnState::Idle && chat.last_error.is_none()
+                && chat.composer_text.is_empty() && chat.attachments.is_empty() && chat.queued_prompts.is_empty();
+            if connected {
+                w.chat_mismatch = !chat.matches_selection(w.link.provider, w.link.model.as_deref(), w.link.effort.as_deref());
+                w.observed = chat.model.clone();
+            }
+            if pane.rate_limit.as_ref().is_some_and(|b| b.auto_switched_to.is_none()) {
+                w.state = "rate_limited";
+            } else if chat.last_error.is_some() {
+                w.state = "failed";
+            } else if w.chat_mismatch {
+                w.state = "blocked";
+            } else if connected {
+                w.state = match chat.turn_state {
+                    TurnState::WaitingApproval | TurnState::WaitingQuestion => "needs_input",
+                    TurnState::Running if !matches!(w.state, "done" | "blocked" | "failed" | "rate_limited") => "working",
+                    TurnState::Idle if matches!(w.state, "starting" | "restored" | "switching") => "ready",
+                    TurnState::Idle if matches!(w.state, "working" | "needs_input") => "unreported",
+                    _ => w.state,
+                };
+            }
+            if matches!(w.state, "failed" | "rate_limited") {
+                w.initial = None;
+                w.cancel_question();
+            }
+            if let Some(first) = w.initial.take() {
+                if w.chat_mismatch || parent != Some(first.parent_generation) || now >= first.deadline {
+                    w.state = "blocked";
+                    w.report = Some(t("Initial task not sent. Inspect the session before using agent_send.").into());
+                } else if w.ready(pane) {
+                    pending.push((id, first.text));
+                } else {
+                    ctx.request_repaint_after(first.deadline - now);
+                    w.initial = Some(first);
+                }
+            }
+            if before != (w.state, w.chat_ready, w.chat_mismatch) {
+                let event = if w.chat_mismatch { "model_mismatch" } else { w.state };
+                self.team.inboxes.entry(w.link.parent).or_default().push(id, event, None);
+            }
+        }
+        for (id, text) in pending {
+            if let Err(reason) = self.assign_chat_worker(id, &text) {
+                self.team.update(id, "blocked", Some(reason), None);
+            }
+        }
+    }
+
     pub(crate) fn toggle_child_control(&mut self, id: PaneId) {
         let Some(w) = self.team.workers.get_mut(&id) else { return };
         if w.submit.is_some() || w.initial.is_some() || w.question.is_some() || self.answer_jobs.contains_key(&id) {
             self.toast_err(t("Finish the pending message or question before changing control.").into());
             return;
         }
-        if w.manual && self.panes.get(&id).is_some_and(|p| p.input_draft) {
-            self.toast_err(t("Submit or clear the terminal draft before returning control.").into());
+        if w.manual && (self.panes.get(&id).is_some_and(|p| p.input_draft)
+            || self.chats.get(&id).is_some_and(|c| !c.composer_text.is_empty() || !c.attachments.is_empty() || !c.queued_prompts.is_empty())) {
+            self.toast_err(t("Submit or clear the draft before returning control.").into());
             return;
         }
         w.manual = !w.manual;
@@ -775,6 +829,9 @@ impl App {
         if prompt.is_empty() || !valid_prompt(&prompt) || !self.team.can_assign(pane) || self.answer_jobs.contains_key(&id) {
             return Err(t("Check the task and wait until this child is ready.").into());
         }
+        if pane.mode == tc_core::model::PaneMode::Chat {
+            return self.assign_chat_worker(id, &prompt);
+        }
         self.team.workers.get_mut(&id).unwrap().paste(ctx, pane, owner.generation, &prompt)?;
         Ok(())
     }
@@ -793,7 +850,7 @@ impl App {
             return send(reply, Err("Only a worker may ask its parent.".into()));
         };
         if !self.team.read_only(id) {
-            return send(reply, Err("The user controls this child. Ask in the terminal.".into()));
+            return send(reply, Err("The user controls this child. Ask in the conversation.".into()));
         }
         let child = &self.panes[&id];
         let Some(owner) = self.panes.get(&parent).filter(|p| p.is_live() && p.project == child.project) else {
@@ -842,7 +899,7 @@ impl App {
     fn answer_worker(&mut self, ctx: &egui::Context, parent: PaneId, args: &Value) -> Result<Value, String> {
         let Answer { id, question_id, answer, option, checked } = serde_json::from_value(args.clone()).map_err(|_| "Invalid answer.")?;
         let owner = &self.panes[&parent];
-        let child = self.panes.get(&id).filter(|p| p.alive() && p.project == owner.project && self.team.owns(parent, id))
+        let child = self.panes.get(&id).filter(|p| p.is_live() && p.project == owner.project && self.team.owns(parent, id))
             .ok_or("Not a live direct child.")?;
         if answer.as_deref().is_some_and(|s| !question_text(s)) { return Err("Invalid answer text.".into()); }
         let answer = answer.map(|s| profiles::redact_secrets(&s, &self.known_profile_secrets()));
@@ -1140,6 +1197,9 @@ impl App {
                     if !worker.ready(pane) || self.answer_jobs.contains_key(&child) {
                         return send(reply, Err(format!("Cannot send now ({}). Check agent_status; use agent_focus for approvals or a model mismatch.", worker.state)));
                     }
+                    if pane.mode == tc_core::model::PaneMode::Chat {
+                        return send(reply, self.assign_chat_worker(child, prompt).map(|()| json!({"submitted":child,"state":"working"})));
+                    }
                     match worker.paste(ctx, pane, parent_generation, prompt) {
                         Ok(pending) => pending.reply = Some(reply),
                         Err(e) => return send(reply, Err(e.into())),
@@ -1197,7 +1257,7 @@ impl App {
             link.effort = level;
         }
         // Only a validated MCP launch consumes this parent's discovery.
-        self.launch_batch(ctx, batch, link, catalog, target, true)
+        self.launch_batch(ctx, batch, link, target, true)
     }
 
     /// A user-selected model from the delegation dialog. This path does not grant an
@@ -1214,11 +1274,11 @@ impl App {
         let args = json!({"provider":form.agent.slug(), "model":model, "effort":effort, "profile":selected.profile,
             "tasks":[{"title":form.title,"prompt":prompt}]});
         let (batch, link) = self.worker_batch(parent, &args)?;
-        self.launch_batch(ctx, batch, link, catalog, target, false)?;
+        self.launch_batch(ctx, batch, link, target, false)?;
         Ok(())
     }
 
-    fn launch_batch(&mut self, ctx: &egui::Context, batch: Batch, link: WorkerLink, catalog: &Catalog, target: Target,
+    fn launch_batch(&mut self, ctx: &egui::Context, batch: Batch, link: WorkerLink, target: Target,
         consume_discovery: bool) -> Result<Value, String> {
         validate_options(&link)?;
         let parent = link.parent;
@@ -1230,95 +1290,35 @@ impl App {
             return Err("Parent project or working directory is no longer available.".into());
         }
         let agent = link.provider;
-        let verify_tier = agent == AgentKind::Antigravity && link.model.as_deref()
-            .and_then(|s| s.rsplit_once('-')).is_some_and(|(_, tier)| model_catalog::valid_level(tier));
-        let provider_id = target.provider_id().to_owned();
-        let Target { mut preset, profile, .. } = target;
-        if let Some((program, _)) = self.missing_agent(&preset) {
+        if !tc_chat::supported(agent) {
+            return Err("Native child sessions require Codex, Claude Code or Antigravity.".into());
+        }
+        if let Some((program, _)) = self.missing_agent(&target.preset) {
             return Err(format!("{program} is not installed. Install it from Run agent first."));
         }
-        let external = catalog.external.as_ref();
-        if agent == AgentKind::Custom {
-            let cli = external.ok_or("External worker needs live model discovery.")?;
-            if cli.prompt_flag.is_none() && batch.tasks.iter().any(|t| !t.prompt.trim().is_empty()) {
-                return Err("This provider does not advertise an interactive initial prompt. Open an empty session first.".into());
-            }
-            let exe = cli.exe.to_str().ok_or("Unsupported CLI path.")?;
-            preset.command = if cfg!(windows) { format!("& '{}'", exe.replace('\'', "''")) } else { integrate::shell_quote(exe) };
-            if cli.no_update { preset.command.push_str(" --no-auto-update"); }
-            if cli.yolo {
-                preset.command.push_str(" --yolo");
-                if cli.trust { preset.command.push_str(" --trust"); }
-            }
-        } else {
-            preset.command = worker_options(agent, &preset.command, &cwd);
+        let profile = target.profile.as_ref().map(|p| p.id.clone());
+        if !self.launch_account_available(agent, profile.as_deref()) {
+            return Err("The selected account is unavailable.".into());
         }
-        let mut environment = std::mem::take(&mut preset.env);
-        let mut unset = Vec::new();
-        if let Some(p) = &profile {
-            environment.extend(profiles::profile_env(p, &paths::home_dir(), paths::data_dir()));
-            unset = profiles::profile_unset_env(p);
-            unset.retain(|k| !environment.contains_key(*k));
-        }
-        if agent == AgentKind::OpenCode
-            && let Some(config) = self.opencode_worker_config(environment.get(integrate::ENV_OPENCODE_CONFIG))?
-        {
-            environment.insert(integrate::ENV_OPENCODE_CONFIG.into(), config);
-        }
-        let launch = |base: String| {
-            let command = self.launch_command_for_profile_ex(&preset, &base, None, false);
-            quiet_worker(self, agent, integrate::with_env_and_unset(&command, &BTreeMap::new(), &unset))
+        let (model, effort) = model_catalog::chat_selection(agent, link.model.as_deref(), link.effort.as_deref());
+        let settings = tc_core::model::ChatPaneSave {
+            agent: Some(agent), model: model.map(str::to_owned), effort: effort.map(str::to_owned),
+            mode: tc_chat::bypass_mode_id(agent).map(str::to_owned), ..Default::default()
         };
-        let interactive = launch(worker_program(&link, &preset.command));
-        // The automation builder treats Custom as a raw shell command. External agents
-        // instead receive exactly one argument from the worker's environment.
-        let assigned = if let Some(cli) = external {
-            let mut base = worker_program(&link, &preset.command);
-            if let Some(flag) = cli.prompt_flag.filter(|s| !s.is_empty()) { base.push(' '); base.push_str(flag); }
-            launch(format!("{base} {}", integrate::env_ref("TC_WORKER_TASK")))
-        } else { launch(worker_command(&link, &preset.command)) };
-        let size = self.grid_in(&Layout::Pane(0), 0);
+        if consume_discovery { self.team.inboxes.entry(parent).or_default().inspected.remove(target.provider_id()); }
         let mut created = Vec::new();
-        let mut launches = Vec::new();
         for task in batch.tasks {
-            let id = self.new_id();
-            let empty = task.prompt.trim().is_empty() || verify_tier;
-            let base = if empty { &interactive } else { &assigned };
-            let command = if agent == AgentKind::OpenCode && let (Some(model), Some(level)) = (&link.model, &link.effort) {
-                model_catalog::opencode_variant(id, model, level, base)?
-            } else { base.clone() };
-            launches.push((id, task, empty, command));
-        }
-        // Consume discovery once per accepted batch. A rejected request
-        // starts nothing and can still be corrected using the same catalog.
-        if consume_discovery { self.team.inboxes.entry(parent).or_default().inspected.remove(&provider_id); }
-        for (id, task, empty, command) in launches {
-            let mut spawn = self.spawn_ctx(ctx, Some(id));
-            // Keep prompts and account values out of the shell's command line and history.
-            // The shell expands a single quoted reference; the task cannot become shell code.
-            let mut env = spawn.env.to_vec();
-            env.extend(environment.clone());
-            if !empty { env.push(("TC_WORKER_TASK".into(), assignment(&task.prompt))); }
-            spawn.env = &env;
-            let mut pane = Pane::new(id, project, cwd.clone(), size, &spawn, true);
-            pane.title = Some(task.title.trim().into());
-            pane.last_agent = Some(agent);
-            pane.preset = Some(preset.id.clone());
-            pane.worker_exe = external.map(|cli| cli.exe.clone());
-            pane.active_profile = profile.as_ref().map(|p| p.id.clone());
-            if pane.alive() {
-                pane.type_command(command);
+            let id = self.native_pane(ctx, project, cwd.clone(), &target.preset, profile.clone(), &settings);
+            self.panes.get_mut(&id).unwrap().title = Some(task.title.trim().into());
+            let mut worker = Worker::new(link.clone(), "starting");
+            worker.empty = true;
+            if !task.prompt.trim().is_empty() {
+                worker.initial = Some(FirstPrompt { text: task.prompt, deadline: Instant::now() + Duration::from_secs(60), parent_generation });
             }
-            let state = if pane.alive() { "starting" } else { "failed" };
-            self.panes.insert(id, pane);
-            let mut worker = Worker::new(link.clone(), state);
-            worker.empty = empty;
-            if verify_tier && !task.prompt.trim().is_empty() && state == "starting" {
-                worker.initial = Some(FirstPrompt { text: task.prompt, deadline: Instant::now() + Duration::from_secs(20), parent_generation });
-            }
-            worker.profile = profile.as_ref().map(|p| p.id.clone());
+            worker.profile.clone_from(&profile);
             self.team.workers.insert(id, worker);
-            self.team.inboxes.entry(parent).or_default().push(id, state, None);
+            self.team.inboxes.entry(parent).or_default().push(id, "starting", None);
+            self.ensure_chat_driver(id);
             created.push(id);
         }
         if let Some(pr) = self.projects.iter_mut().find(|pr| pr.id == project) {
@@ -1327,7 +1327,10 @@ impl App {
         }
         self.sidebar_folded.remove(&format!("session:{parent}"));
         self.mark_dirty();
-        self.toast(count(created.len(), t("1 child session opened"), t("{} child sessions opened")));
+        // The parent is still composing. A background launch toast would cover Send.
+        if !consume_discovery {
+            self.toast(count(created.len(), t("1 child session opened"), t("{} child sessions opened")));
+        }
         let mut data = self.team.snapshot(parent, &self.panes, 0);
         data["created"] = json!(created);
         Ok(data)

@@ -21,18 +21,11 @@ def team(name, **args):
 
 
 provider = os.path.basename(sys.argv[0])
-if provider == "claude" and "--help" in sys.argv:
-    print("Commands:\n  mcp\n  --model <name>\n  --dangerously-skip-permissions")
+if provider == "agy" and "models" in sys.argv:
+    print("gemini-4-hydrogen-low\tGemini Hydrogen (Low)")
     sys.exit(0)
-if provider == "claude" and os.environ.get("TC_WORKER_TASK"):
-    assert "Review layout" in os.environ["TC_WORKER_TASK"]
-    question = team("agent_ask", question="Which layout should I inspect?", wait_seconds=0)
-    while question["pending"]:
-        question = team("agent_ask", question_id=question["question_id"], wait_seconds=5)
-    assert question["answer"] == "Sidebar"
-    team("agent_report", state="done", message="Reviewed layout")
-    print("TREE-WORKER", flush=True)
-    time.sleep(90)
+if provider in ("claude", "agy") and "--help" in sys.argv:
+    print("Commands:\n  mcp\n  --model <name>\n  --dangerously-skip-permissions")
     sys.exit(0)
 if not any(flag in sys.argv for flag in ("app-server", "--input-format", "acp")):
     sys.exit(1)
@@ -49,38 +42,126 @@ for line in sys.stdin:
             emit(type="system", subtype="init", session_id=sid)
             emit(type="control_response", response=dict(
                 request_id=req["request_id"], subtype="success", response={}))
+        elif req.get("type") == "user" and "Review layout" in line:
+            assert "--input-format" in sys.argv and "TC_WORKER_TASK" not in os.environ
+            question = team("agent_ask", question="Which layout should I inspect?", wait_seconds=0)
+            while question["pending"]:
+                question = team("agent_ask", question_id=question["question_id"], wait_seconds=5)
+            assert question["answer"] == "Sidebar"
+            team("agent_report", state="done", message="Reviewed layout")
+            emit(type="assistant", message=dict(content=[dict(type="text", text="TREE-WORKER")]))
+            emit(type="result", subtype="success", result="TREE-WORKER", is_error=False)
     elif provider == "agy":
         if method == "initialize":
             emit(jsonrpc="2.0", id=rid, result=dict(protocolVersion=1, agentCapabilities=dict(loadSession=True)))
         elif method in ("session/new", "session/load"):
-            emit(jsonrpc="2.0", id=rid, result=dict(sessionId="test-agy"))
+            options = [dict(id="model", currentValue="gemini-hydrogen",
+                            options=[dict(value="gemini-hydrogen", name="Gemini Hydrogen")]),
+                       dict(id="effort", currentValue="high", options=[dict(value="low"), dict(value="high")])]
+            emit(jsonrpc="2.0", id=rid, result=dict(sessionId="test-agy", configOptions=options))
+        elif method == "session/set_config_option":
+            if req["params"]["configId"] == "effort":
+                options[1]["currentValue"] = req["params"]["value"]
+            emit(jsonrpc="2.0", id=rid, result=dict(configOptions=options))
+        elif method == "session/prompt":
+            if "Check the badge" in line or "Follow up" in line:
+                assert options[1]["currentValue"] == "low"
+            assert "acp" in sys.argv and "TC_WORKER_TASK" not in os.environ
+            if Path(__file__).parent.name == "fakeagy":
+                blocks = req["params"]["prompt"]
+                assert len(blocks) == 1 and blocks[0]["type"] == "text"
+                assert "--dangerously-skip-permissions" in sys.argv
+                Path(__file__).with_name("prompt.txt").write_text(blocks[0]["text"])
+            answer = "AGY-SECOND" if "Follow up" in line else "AGY-FIRST"
+            emit(jsonrpc="2.0", method="session/update", params=dict(sessionId="test-agy", update=dict(
+                sessionUpdate="agent_message_chunk", content=dict(type="text", text=answer))))
+            emit(jsonrpc="2.0", id=rid, result=dict(stopReason="end_turn"))
+        elif rid is not None:
+            emit(jsonrpc="2.0", id=rid, result={})
     elif method == "initialize":
         emit(id=rid, result=dict(userAgent="codex-fixture"))
     elif method == "model/list":
-        emit(id=rid, result=dict(data=[dict(id="test-codex", displayName="Test Codex",
-            supportedReasoningEfforts=[dict(reasoningEffort=e) for e in ("low", "high")])]))
+        if limit_test:
+            default = "gpt-6-luna" if account.name == "two" else "gpt-6.3-astra"
+            names = ["gpt-6-luna"] if (account / "luna-only").exists() else ["gpt-6-luna", "gpt-6.3-astra"]
+            catalog = dict(data=[dict(id=name, displayName=name, isDefault=(name == default),
+                defaultReasoningEffort="low" if account.name == "two" else "high",
+                supportedReasoningEfforts=[dict(reasoningEffort=e) for e in ("low", "high")])
+                for name in names])
+            if account.name == "two":
+                # Exercise the race where resume succeeds before model discovery.
+                deferred_catalog = dict(id=rid, result=catalog)
+            else:
+                emit(id=rid, result=catalog)
+        else:
+            emit(id=rid, result=dict(data=[dict(id="test-codex", displayName="Test Codex",
+                supportedReasoningEfforts=[dict(reasoningEffort=e) for e in ("low", "high")])]))
     elif method in ("thread/start", "thread/resume"):
         if limit_test and account.name == "one":
             rollout.parent.mkdir(parents=True, exist_ok=True)
             rollout.write_text(json.dumps(dict(type="session_meta", payload=dict(id=session, cwd=os.getcwd()))) + "\n")
         if limit_test and account.name == "two":
             assert method == "thread/resume" and req["params"]["threadId"] == session and rollout.exists()
+            assert req["params"]["model"] == "gpt-6.3-astra"
         emit(id=rid, result=dict(thread=dict(id=req["params"].get("threadId", session))))
+        if limit_test and account.name == "two":
+            emit(**deferred_catalog)
+    elif method is None and rid in (701, 702, 703):
+        if rid == 701:
+            assert req["result"]["answers"]["format"]["answers"] == ["JSON"]
+        else:
+            assert req["result"]["decision"] == ("accept" if rid == 702 else "decline")
+        emit(method="item/agentMessage/delta", params=dict(delta=f"Resolved {rid}"))
+        emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
     elif method == "turn/start":
         emit(method="turn/started", params=dict(turn=dict(id="t1")))
+        if "inbox-question" in line:
+            question = dict(id="format", header="Format", question="Format: choose one",
+                            options=[dict(label="JSON"), dict(label="TOML")])
+            emit(id=701, method="item/tool/requestUserInput", params=dict(questions=[question]))
+            time.sleep(1.5)
+            emit(method="thread/name/updated", params=dict(threadName="Renamed while waiting"))
+            continue
+        if "inbox-allow" in line or "inbox-deny" in line:
+            emit(id=702 if "inbox-allow" in line else 703, method="item/commandExecution/requestApproval",
+                 params=dict(command="echo proceed?"))
+            continue
+        if "inbox-failure" in line:
+            time.sleep(1)
+            emit(method="turn/completed", params=dict(turn=dict(id="t1", status="failed", error=dict(message="Turn failed"))))
+            continue
         if "hold-for-close-audit" in line:
             time.sleep(2)
         if "change the subject" in line:
             emit(method="thread/name/updated", params=dict(threadName="Different provider title"))
         if limit_test and account.name == "one":
             time.sleep(1.4)
+            emit(method="model/rerouted", params=dict(toModel="gpt-6-luna"))
             error = dict(message="Your workspace is out of credits. Ask your workspace owner to refill in order to continue.")
             emit(method="turn/completed", params=dict(turn=dict(id="t1", status="failed", error=error)))
             continue
         if limit_test:
-            assert account.name == "two" and "unsent draft" not in line and "conversation_handoff" not in line
+            assert account.name == "two" and "conversation_handoff" not in line
+            params = req["params"]
+            settings = params["collaborationMode"]["settings"]
+            # Only an explicit send after choosing Luna should deliver the draft.
+            manual = (account / "luna-only").exists()
+            assert ("unsent draft" in line) == manual
+            assert params["model"] == settings["model"] == ("gpt-6-luna" if manual else "gpt-6.3-astra")
+            assert params["effort"] == settings["reasoning_effort"] == "high"
+        if "agy fixture" in line:
+            team("agent_providers", provider="antigravity")
+            team("agent_models", provider="antigravity", query="hydrogen low")
+            child = team("agent_spawn", provider="antigravity", model="gemini-4-hydrogen-low",
+                         tasks=[dict(title="Agy test", prompt="Check the badge")])["created"][0]
+            emit(method="item/agentMessage/delta", params=dict(delta=f"Agy ready {child}"))
+        if "agy follow" in line:
+            row = team("agent_status")["workers"][0]
+            assert row["control"] == "parent" and row["can_send"], row["state"]
+            team("agent_send", id=row["id"], prompt="Follow up")
+            emit(method="item/agentMessage/delta", params=dict(delta="Follow-up sent"))
         if "tree fixture" in line:
-            # The parent is a native app-server without a PTY. Its child uses the terminal path.
+            # The parent is a native app-server without a PTY. Its child uses native stream-json.
             team("agent_providers", provider="claude")
             team("agent_models", provider="claude", query="sonnet")
             child = team("agent_spawn", provider="claude", model="sonnet",

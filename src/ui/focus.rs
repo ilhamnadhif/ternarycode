@@ -937,11 +937,13 @@ impl App {
                 self.failed_notice(ui, pane_id, n);
                 term_rect.max.y = n.top() - 4.0;
             }
-            if !is_chat && self.team.link(pane_id).is_some() && term_rect.height() >= 64.0 {
+            let worker_bar = self.team.link(pane_id).is_some() && term_rect.height() >= 64.0;
+            if worker_bar {
                 let mut bar = term_rect;
-                bar.min.y = bar.bottom()-32.0;
+                // Keep child controls clear of notifications and the composer.
+                bar.max.y = bar.top()+32.0;
                 self.worker_bar(ui, pane_id, bar);
-                term_rect.max.y = bar.top()-4.0;
+                term_rect.min.y = bar.bottom()+4.0;
             }
             term_rect.max.y = term_rect.max.y.max(term_rect.min.y);
             term_rect.max.x = term_rect.max.x.max(term_rect.min.x);
@@ -960,7 +962,7 @@ impl App {
                 }
                 let chat_top = if single { rect.top() } else { rect.top() + PANE_HEADER_H };
                 let chat_area = Rect::from_min_max(
-                    pos2(rect.left(), chat_top),
+                    pos2(rect.left(), if worker_bar { term_rect.top().max(chat_top) } else { chat_top }),
                     pos2(rect.right(), rect.bottom().max(chat_top)),
                 );
                 self.chat_pane_ui(ui, pane_id, chat_area, is_focused);
@@ -2046,7 +2048,7 @@ impl App {
         let waiting = self.waiting_projects().len();
         let labels = [format!("{} {n}", t("All")), format!("{} {active}", t("Active")), format!("{} {waiting}", t("Waiting"))];
         let options = [
-            kit::Seg::new(&labels[0], t("Every project's terminal; scroll for more")),
+            kit::Seg::new(&labels[0], t("Show chats and terminals from all projects")),
             kit::Seg::new(&labels[1], t("Only projects where something runs or waits, or an agent can be resumed")),
             kit::Seg::new(&labels[2], t("Only projects with something waiting for you")),
         ];

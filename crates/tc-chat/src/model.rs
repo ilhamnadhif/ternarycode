@@ -90,6 +90,11 @@ fn norm_key(s: &str) -> String {
         .collect()
 }
 
+pub fn hydrogen_alias_unambiguous(models: &[ModelOption]) -> bool {
+    !models.iter().any(|m| m.id.starts_with("gemini-") && m.id.ends_with("-hydrogen")
+        && !matches!(m.id.as_str(), "gemini-4-hydrogen" | "gemini-hydrogen"))
+}
+
 /// Matches a desired model ID or display name (e.g. `"Gemini 4 Hydrogen"`, `"gemini-4-hydrogen"`,
 /// `"Opus 5.5"`, `"GPT-6-Luna"`, `"Grok 4.6 XHigh juan"`) against a driver's live `models` list.
 pub fn resolve_model_id(models: &[ModelOption], wanted: &str) -> Option<String> {
@@ -100,6 +105,12 @@ pub fn resolve_model_id(models: &[ModelOption], wanted: &str) -> Option<String> 
     // 1. Exact ID match (case-insensitive)
     if let Some(m) = models.iter().find(|m| m.id.eq_ignore_ascii_case(w)) {
         return Some(m.id.clone());
+    }
+    // Agy 1.6 can omit the generation in ACP while its CLI catalog includes it.
+    if w == "gemini-4-hydrogen" && hydrogen_alias_unambiguous(models)
+        && models.iter().any(|m| m.id == "gemini-hydrogen")
+    {
+        return Some("gemini-hydrogen".into());
     }
     // 2. Exact label match (case-insensitive)
     if let Some(m) = models.iter().find(|m| m.label.eq_ignore_ascii_case(w)) {

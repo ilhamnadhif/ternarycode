@@ -27,23 +27,6 @@ pub fn valid_level(s: &str) -> bool {
     LEVELS.contains(&s)
 }
 
-/// OpenCode's interactive client reads variants from its state, not `run --variant`.
-/// Keep the actual account, sessions and config, but never edit the user's model.json.
-pub fn opencode_variant(pane: tc_core::PaneId, model: &str, effort: &str, command: &str) -> Result<String, String> {
-    if !valid_id(model) || !model.contains('/') || !valid_level(effort) {
-        return Err(t("Unsupported OpenCode model or effort.").into());
-    }
-    let dir = paths::data_dir().join("opencode-state").join(pane.to_string());
-    let state = dir.join("opencode");
-    let file = state.join("model.json");
-    let error = || t("Could not set the OpenCode variant. The agent was not started.").to_string();
-    tc_core::persist::ensure_private_dir(&state).map_err(|_| error())?;
-    let value = json!({"variant":{(model):effort}});
-    tc_core::persist::write_private(&file, value.to_string().as_bytes()).map_err(|_| error())?;
-    let env = std::collections::BTreeMap::from([("XDG_STATE_HOME".into(), dir.to_str().ok_or_else(error)?.into())]);
-    Ok(tc_agent::integrate::with_env(command, &env))
-}
-
 fn key(s: &str) -> String {
     s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-").to_ascii_lowercase()
 }
@@ -83,9 +66,22 @@ pub fn devin_footer(screen: &str) -> Option<String> {
     id.rsplit_once('-').is_some_and(|(_, level)| valid_level(level)).then_some(id)
 }
 
+/// CLI catalogs pack Agy's effort into the model ID. ACP exposes two fields.
+pub(crate) fn chat_selection<'a>(agent: AgentKind, model: Option<&'a str>, effort: Option<&'a str>) -> (Option<&'a str>, Option<&'a str>) {
+    if agent == AgentKind::Antigravity
+        && let Some((base, level)) = model.and_then(|m| m.rsplit_once('-'))
+        && valid_level(level)
+    {
+        return (Some(base), Some(level));
+    }
+    (model, effort)
+}
+
 pub fn tier_mismatch(expected: &str, actual: &str) -> bool {
     let expected = key(expected);
-    expected.rsplit('-').next().is_some_and(valid_level) && expected != actual
+    let Some((base, level)) = expected.rsplit_once('-') else { return false };
+    valid_level(level) && expected != actual
+        && !(base == "gemini-4-hydrogen" && actual.strip_prefix("gemini-hydrogen-") == Some(level))
 }
 
 #[derive(Clone, Serialize)]
@@ -477,6 +473,8 @@ mod tests {
         let next = Catalog::parse(AgentKind::Antigravity, &format!("{raw}gemini-5-hydrogen-high\tGemini 5 Hydrogen (High)")).unwrap();
         assert!(next.resolve("gemini-hydrogen", Some("high")).is_err());
         let actual = agy_footer("    auto  \u{b7} Gemini 4 Hydrogen \u{b7} xhigh").unwrap();
+        assert!(!tier_mismatch("gemini-4-hydrogen-low", "gemini-hydrogen-low"));
+        assert!(tier_mismatch("gemini-4-hydrogen-high", "gemini-hydrogen-low"));
         assert!(tier_mismatch("gemini-4-hydrogen-high", &actual));
         assert!(!tier_mismatch("gemini-4-hydrogen-xhigh", &actual));
         assert!(agy_footer("Gemini 4 Hydrogen (High)").is_none());

@@ -1,4 +1,4 @@
-//! Grid (FR-V2–V5, V7): every project's terminal at once, two columns
+//! Grid (FR-V2–V5, V7): live terminals and native chat previews, two columns
 //! and two rows to a screen, scrolling for more ("Active" keeps only projects where something
 //! runs or waits). Each tile shows the project's tab in view (the one Focus has open), its header
 //! speaking of that tab only (other tabs that wait get a hint), with its terminals sized to
@@ -11,9 +11,8 @@
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, CornerRadius, Rect, Sense, Stroke, Ui, pos2, vec2};
-use tc_core::ProjectId;
+use tc_core::{PaneId, ProjectId, agent::AgentKind, model::{GridFilter, PaneMode}};
 use tc_core::status::{Foreground, Status, Tracker};
-use tc_core::{PaneId, model::GridFilter};
 use tc_term::widget;
 
 use super::{icons, kit, status, style};
@@ -27,8 +26,11 @@ const TILE_HEADER: f32 = 40.0;
 /// 8 from the tile's sides and bottom.
 const TILE_FOOT_H: f32 = kit::NOTICE_H;
 const FOOT_PAD: f32 = 8.0;
-/// A tile's terminal text matches the Focus view's font size (1:1).
-pub const TILE_FONT: f32 = 1.0;
+/// Keep the user's independent chat / shell sizes, with a small reduction on dense grids.
+pub(crate) fn tile_font(size: f32, rect: Rect) -> f32 {
+    let fraction = (rect.width() / 600.0).min(rect.height() / 340.0).clamp(0.0, 1.0);
+    (size * (MIN_SCALE + (1.0 - MIN_SCALE) * fraction)).max(size.min(11.0))
+}
 const GAP: f32 = style::GAP;
 /// The Grid's scroll bar, and the room between it and the tiles.
 const SCROLL_BAR: f32 = 8.0;
@@ -117,7 +119,7 @@ impl App {
         if panes.iter().any(|x| x.tracker.agent.is_some() && matches!(x.tracker.status, Status::Running | Status::Unknown)) {
             return (4, None);
         }
-        if panes.iter().any(|x| x.tracker.agent.is_some() || x.resume.is_some() || matches!(x.tracker.fg, Foreground::Program { .. })) {
+        if panes.iter().any(|x| x.mode == PaneMode::Chat || x.tracker.agent.is_some() || x.resume.is_some() || matches!(x.tracker.fg, Foreground::Program { .. })) {
             return (5, None);
         }
         (6, None)
@@ -189,7 +191,7 @@ impl App {
         for pane in p.panes().iter().filter_map(|id| self.panes.get(id)) {
             // An agent session that ran here before a restart, waiting to be resumed,
             // or a live automation currently running in this pane.
-            if pane.resume.is_some()
+            if pane.mode == PaneMode::Chat || pane.resume.is_some()
                 || self.active_automation_runs.values().any(|r| r.live_pane == Some(pane.id))
             {
                 return Activity::Active;
@@ -440,7 +442,8 @@ impl App {
                     let waits = panes.iter().filter_map(|id| self.panes.get(id)).any(|x| x.tracker.wants_attention());
                     let resume = panes.iter().filter_map(|id| self.panes.get(id)).find_map(|x| x.resume.as_ref().map(|(a, _)| a.label().to_string()));
                     let web = self.browsers.get(&tab.focused).map(|b| b.asleep && !b.url.is_empty());
-                    StripTab { label, status, waits, resume, web }
+                    let agent = (self.pane_mode(tab.focused) == PaneMode::Chat).then(|| self.resolve_pane_agent(tab.focused));
+                    StripTab { label, status, waits, resume, web, agent }
                 })
                 .collect()
         } else {
@@ -470,7 +473,13 @@ impl App {
         let mut in_tile: Vec<PaneId> = layout.as_ref().map_or_else(|| pane_id.into_iter().collect(), |l| l.panes());
         // Its Browser panel, as Focus shows it, when the tile has room: its page zoomed out to
         // keep its layout (the body is the tile less its header and a 4-pt inset).
-        let tile_page = self.tile_panel(project_id, rect.width() - 8.0, rect.height() - TILE_HEADER - 8.0);
+        let tile_page = self.tile_panel(project_id, rect.width() - 8.0, rect.height() - TILE_HEADER - 8.0)
+            .filter(|(id, _)| self.browsers.get(id).is_some_and(|b| {
+                // An empty or sleeping browser should not occupy half the tile. An agent's
+                // page belongs beside its own chat, even if another tab was selected in Focus.
+                !b.url.trim().is_empty() && b.url != "about:blank" && (!b.asleep || b.driven())
+                    && b.owner.is_none_or(|owner| in_tile.contains(&owner))
+            }));
         in_tile.extend(tile_page.map(|(page, _)| page));
         let panel_fits = crate::ui::browser_panel::tile_fits_panel(rect.width() - 8.0, rect.height() - TILE_HEADER - 8.0);
         let web = self.tile_web(project_id, &in_tile);
@@ -496,7 +505,8 @@ impl App {
         // notifications live in Inbox rather than ringing the card border).
         let painter = ui.painter_at(rect.expand(8.0));
         let look = if hovered { super::focus::SheetLook::Focused } else { super::focus::SheetLook::Plain };
-        let tile_bg = style::with_alpha(scheme.background, style::sheet_alpha());
+        let is_chat = pane_id.is_some_and(|id| self.pane_mode(id) == PaneMode::Chat);
+        let tile_bg = style::with_alpha(if is_chat { p.canvas } else { scheme.background }, style::sheet_alpha());
         super::focus::paint_sheet_fill(&painter, rect, tile_bg, &p, look);
         let painter = ui.painter_at(rect.expand(2.0));
         let header = Rect::from_min_size(rect.min, vec2(rect.width(), TILE_HEADER));
@@ -678,7 +688,7 @@ impl App {
         let mut body_bottom = rect.bottom() - 5.0;
         let resume_pane = layout.as_ref().map(|l| l.panes()).unwrap_or_default().into_iter().find(|id| self.panes.get(id).is_some_and(|x| x.resume.is_some()));
         let foot_kind = match (attention, status_now) {
-            (true, Some(Status::Failed(code))) => pane_id.map(|id| Foot::Fail(id, code)),
+            (true, Some(Status::Failed(code))) if !is_chat => pane_id.map(|id| Foot::Fail(id, code)),
             _ => resume_pane.map(Foot::Resume),
         };
         if let Some(kind) = foot_kind.filter(|_| rect.height() > TILE_HEADER + TILE_FOOT_H + 60.0) {
@@ -694,12 +704,11 @@ impl App {
             }
             return;
         };
-        let style = tile_style(self.term_style(ui), ui.ctx());
-        let cell = style.cell;
+        let base = self.term_style(ui);
         let input_enabled = self.terminals_take_keys();
         let min_scale = MIN_SCALE;
         // Too low for even a few lines at a readable size: a compact summary.
-        if body.height() < cell.y * min_scale * 3.0 + 12.0 {
+        if !is_chat && count == 1 && body.height() < base.cell.y * min_scale * 3.0 + 12.0 {
             // On screen all the same: its shells start as in a full tile (at the size they have,
             // a grid this low being no size for an agent), and its output shows as a preview's.
             for id in layout.as_ref().map_or_else(|| vec![pane_id], |l| l.panes()) {
@@ -709,28 +718,24 @@ impl App {
                 }
             }
             let Some(pane) = self.panes.get(&pane_id) else { return };
-            let is_chat = pane.mode == tc_core::model::PaneMode::Chat;
             let how = crate::pane::Shown::of(ui, pane_id, &pane.view, crate::pane::Shown::Preview);
             self.shown_now.insert(pane_id, how);
             // Compact: the last lines at a readable size; a click opens the project.
             if !style::is_translucent() {
-                painter.rect_filled(body, CornerRadius::same(style::RADIUS_LG - 2), if is_chat { p.inset } else { scheme.background });
+                painter.rect_filled(body, CornerRadius::same(style::RADIUS_LG - 2), scheme.background);
             }
-            let max_lines = ((body.height() - 12.0) / 14.0).max(1.0) as usize;
-            let lines = if is_chat {
-                self.chat_preview_lines(pane_id, max_lines)
-            } else {
-                tc_term::core::tail_text(&pane.shared, max_lines)
-            };
+            let size = tile_font(base.font_size, body);
+            let line_h = widget::cell_size(ui.ctx(), size).y;
+            let max_lines = ((body.height() - 12.0) / line_h).max(1.0) as usize;
+            let lines = tc_term::core::tail_text(&pane.shared, max_lines);
             let painter = ui.painter_at(body.shrink(6.0));
-            let fg = if is_chat { p.text_muted } else { scheme.foreground };
             for (i, line) in lines.iter().enumerate() {
                 painter.text(
-                    body.left_top() + vec2(8.0, 6.0 + i as f32 * 14.0),
+                    body.left_top() + vec2(8.0, 6.0 + i as f32 * line_h),
                     Align2::LEFT_TOP,
                     line,
-                    egui::FontId::monospace(10.5),
-                    fg,
+                    egui::FontId::monospace(size),
+                    scheme.foreground,
                 );
             }
             let r = ui.interact(body, egui::Id::new(("tile-compact", project_id)), Sense::click());
@@ -772,11 +777,6 @@ impl App {
             Some(l) => l.arrange(panes_body),
             None => (vec![(pane_id, panes_body)], Vec::new()),
         };
-        // (An agent that can be resumed says so in the tile's foot.)
-        // The terminals take the tile's size (before they are drawn, so a sleeping shell starts
-        // at it).
-        let sizes = rects.iter().map(|(id, r)| (*id, widget::grid_for(*r, cell))).collect();
-        self.resize_panes(&ui.ctx().clone(), sizes);
         #[cfg(debug_assertions)]
         for (id, r) in &rects {
             crate::devtest::record(format!("tile-pane:{id}"), *r);
@@ -789,6 +789,9 @@ impl App {
             };
         }
         for (id, r) in rects {
+            let font_size = tile_font(base.font_size, r);
+            let cell = widget::cell_size(ui.ctx(), font_size);
+            let style = widget::TermStyle { font_size, cell, ..base };
             self.grid_pane(ui, id, r, &style, min_scale, input_enabled, wheel_free || keyboard_here);
         }
         if let (Some((page, zoom)), Some(r)) = (tile_page, panel_rect) {
@@ -955,40 +958,11 @@ impl App {
             self.tile_browser(ui, pane_id, rect, 1.0);
             return;
         }
-        if self.pane_mode(pane_id) == tc_core::model::PaneMode::Chat {
-            let p = style::pal(ui);
-            let painter = ui.painter_at(rect);
-            if !style::is_translucent() {
-                painter.rect_filled(rect, CornerRadius::ZERO, p.inset);
-            }
-            let max_lines = ((rect.height() - 18.0) / 16.0).floor().max(1.0) as usize;
-            let lines = self.chat_preview_lines(pane_id, max_lines);
-            let inner = rect.shrink2(vec2(10.0, 8.0));
-            let tp = ui.painter_at(inner.intersect(ui.clip_rect()));
-            for (i, line) in lines.iter().enumerate() {
-                let col = if line.starts_with("› ") {
-                    p.text
-                } else if line.starts_with("? ") || line.starts_with("! ") {
-                    p.warn
-                } else if line.starts_with('[') || line.starts_with("… ") {
-                    p.text_faint
-                } else {
-                    p.text_muted
-                };
-                let mut job = egui::text::LayoutJob::simple_singleline(line.clone(), style::mono(11.0), col);
-                job.wrap = egui::text::TextWrapping::truncate_at_width(inner.width().max(24.0));
-                let g = tp.layout_job(job);
-                tp.galley(pos2(inner.left(), inner.top() + i as f32 * 16.0), g, col);
-            }
-            let r = ui.interact(rect, egui::Id::new(("grid-chat-tile", pane_id)), Sense::click());
-            if r.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if r.clicked() {
-                self.actions.push(Action::FocusPane(pane_id));
-            }
+        if self.pane_mode(pane_id) == PaneMode::Chat {
+            self.overview_chat(ui, pane_id, rect);
             return;
         }
+        self.resize_terminal(ui.ctx(), pane_id, widget::grid_for(rect, style.cell), style.cell);
         if self.panes.get(&pane_id).is_some_and(|x| x.dormant()) {
             self.actions.push(Action::WakePane(pane_id));
             ui.ctx().request_repaint();
@@ -1047,6 +1021,7 @@ impl App {
 /// A tab of a tile's strip: its label, what it holds (none: a quiet shell), whether something
 /// there waits for the user, and the agent that ran there before a restart (to resume).
 struct StripTab {
+    agent: Option<AgentKind>,
     label: String,
     status: Option<Status>,
     waits: bool,
@@ -1189,6 +1164,9 @@ impl App {
             // Its status's glyph (the running one turns), else what it holds.
             let icon_x = if mode == StripMode::Labels { rect.left() + 7.0 + 6.0 } else { rect.center().x };
             match tab.status {
+                None if tab.agent.is_some() => {
+                    kit::paint_agent_avatar(painter, Rect::from_center_size(pos2(icon_x, cy), vec2(15.0, 15.0)), tab.agent, &p);
+                }
                 Some(s) if status::has_glyph(s) => status::paint_glyph(painter, pos2(icon_x, cy), s, &p, 12.0),
                 _ => {
                     let (icon, ic) = icon_of(tab);
@@ -1371,12 +1349,6 @@ fn note_foot(ui: &Ui, rect: Rect) {
     ui.data_mut(|d| d.get_temp_mut_or_default::<Vec<Rect>>(egui::Id::new("grid-feet")).push(rect));
 }
 
-/// The terminal style of a tile: the Focus view's, in the data font's size (`TILE_FONT`).
-fn tile_style(base: widget::TermStyle<'static>, ctx: &egui::Context) -> widget::TermStyle<'static> {
-    let font_size = base.font_size * TILE_FONT;
-    widget::TermStyle { font_size, cell: widget::cell_size(ctx, font_size), ..base }
-}
-
 /// An agent's page a tile shows in its corner (`App::tile_web`).
 struct TileWeb {
     id: PaneId,
@@ -1387,10 +1359,21 @@ struct TileWeb {
 
 #[cfg(test)]
 mod tests {
+    use eframe::egui;
     use super::{ACTIVE_AFTER, Activity, activity, grid_shape};
     use std::time::{Duration, Instant};
     use tc_core::agent::AgentKind;
     use tc_core::status::{Foreground, Status, Tracker};
+
+    #[test]
+    fn tile_font_scales_without_enlarging_a_small_user_font() {
+        let rect = |x, y| egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(x, y));
+        assert_eq!(super::tile_font(16.0, rect(800.0, 400.0)), 16.0);
+        let dense = rect(120.0, 60.0);
+        assert!((13.6..16.0).contains(&super::tile_font(16.0, dense)));
+        assert_eq!(super::tile_font(12.0, dense), 11.0);
+        assert_eq!(super::tile_font(10.0, dense), 10.0);
+    }
 
     #[test]
     fn a_project_is_active_when_something_runs_or_waits() {

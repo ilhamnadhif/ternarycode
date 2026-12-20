@@ -11,7 +11,7 @@ use crate::app::{App, ToastKind};
 const TOAST_W: f32 = 380.0;
 
 impl App {
-    /// The toasts: bottom-right of the window, stacked (three at most), newest on top.
+    /// Stack notifications away from the chat composer and its model picker.
     /// Each goes after 4 s (6 s with an action; not while the pointer is on it); its X closes
     /// it, its action does what it says.
     pub fn toast_ui(&mut self, ctx: &egui::Context) {
@@ -24,15 +24,24 @@ impl App {
         let dark = ctx.global_style().visuals.dark_mode;
         let w = TOAST_W.min(screen.width() - 32.0).max(200.0);
         let right = screen.right() - 16.0;
-        let mut bottom = screen.bottom() - 16.0;
+        let bottom = screen.bottom() - 16.0;
+        let chat = self.term_rects.iter().find(|(id, rect)| {
+            self.pane_mode(*id) == tc_core::model::PaneMode::Chat
+                && rect.right() > right - w && rect.bottom() > bottom - 80.0
+        });
+        let (pivot, mut y) = match chat {
+            Some((_, rect)) => (Align2::RIGHT_TOP, rect.top() + 52.0),
+            None => (Align2::RIGHT_BOTTOM, bottom),
+        };
+        let picker_open = chat.is_some_and(|(id, _)| self.chats.get(id)
+            .is_some_and(|c| c.active_popover != crate::chat::ChatPopover::None));
         let (mut act, mut closed, mut held) = (None, None, Vec::new());
-        // The oldest lowest, each newer one above it.
         for (i, toast) in self.toasts.iter().enumerate() {
             let shown = egui::Area::new(egui::Id::new(("toast", i)))
                 // A previous save or delete must not intercept clicks in the next editor.
-                .order(if self.automation_draft.is_some() || self.dialog.is_some() { egui::Order::Middle } else { egui::Order::Tooltip })
-                .pivot(Align2::RIGHT_BOTTOM)
-                .fixed_pos(pos2(right, bottom))
+                .order(if picker_open || self.automation_draft.is_some() || self.dialog.is_some() { egui::Order::Middle } else { egui::Order::Tooltip })
+                .pivot(pivot)
+                .fixed_pos(pos2(right, y))
                 .show(ctx, |ui| {
                     let p = style::palette(dark);
                     let painter = ui.painter().clone();
@@ -94,7 +103,7 @@ impl App {
             if shown.inner {
                 held.push(i);
             }
-            bottom = shown.response.rect.top() - 10.0;
+            y = if chat.is_some() { shown.response.rect.bottom() + 10.0 } else { shown.response.rect.top() - 10.0 };
         }
         // Not gone while the pointer is on it.
         for i in held {

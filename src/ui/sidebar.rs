@@ -163,7 +163,7 @@ impl App {
 
         // ----- Inbox, Overview, Automations --------------------------------------------------
         if !searching {
-            let waiting = self.attention_count() + self.unreviewed_automation_alerts_count();
+            let waiting = self.inbox_count();
             let inbox = Rect::from_min_size(pos2(inner_l, y), vec2(inner_r - inner_l, sc.nav_h));
             let r = nav_item(ui, inbox, icons::TRAY, t("Inbox"), (waiting > 0).then_some(waiting), None, self.view == View::Inbox, sc, &p);
             #[cfg(debug_assertions)]

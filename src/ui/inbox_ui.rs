@@ -8,6 +8,7 @@
 use std::time::Instant;
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use tc_chat::{ApprovalDecision, TurnState};
 use tc_core::PaneId;
 use tc_core::agent::AgentKind;
 use tc_core::model::View;
@@ -161,9 +162,29 @@ impl App {
             && !ui.ctx().egui_wants_keyboard_input()
     }
 
-    /// An ask that Approve (Enter in its terminal) and Reject (Esc) answer: not a question.
+    /// Count each pane once, including a paused limit that outlives its attention flag.
+    pub(super) fn inbox_count(&self) -> usize {
+        self.panes.values().filter(|p| {
+            p.tracker.wants_attention() || p.rate_limit.as_ref().is_some_and(|b| b.auto_switched_to.is_none())
+        }).count() + self.unreviewed_automation_alerts_count()
+    }
+
     fn inbox_approvable(&self, item: InboxItem) -> bool {
-        item.kind == InboxKind::Ask && self.panes.get(&item.pane).is_some_and(|p| !matches!(ask_of(p.tracker.message.as_deref()), Ask::Question(_)))
+        if item.kind != InboxKind::Ask || self.team.read_only(item.pane) {
+            return false;
+        }
+        let Some(pane) = self.panes.get(&item.pane) else { return false };
+        if pane.mode != tc_core::model::PaneMode::Chat {
+            return !matches!(ask_of(pane.tracker.message.as_deref()), Ask::Question(_));
+        }
+        // Offer the shortcut pair only if both decisions can be sent exactly as labelled.
+        self.chats.get(&item.pane).is_some_and(|chat| {
+            chat.turn_state == TurnState::WaitingApproval && chat.driver.is_some()
+                && chat.pending_approval.as_ref().is_some_and(|a| {
+                    [ApprovalDecision::AllowOnce, ApprovalDecision::Deny].iter()
+                        .all(|d| a.options.iter().any(|opt| opt.decision == *d))
+                })
+        })
     }
 
     /// The Inbox view: its bar (title, count; the filter and Mark all seen in `inbox_toolbar`),
@@ -533,15 +554,16 @@ impl App {
             let Some(pane) = self.panes.get(&item.pane) else { continue };
             let Some(project) = self.project(pane.project) else { continue };
             let what = match item.kind {
-                InboxKind::Ask => match ask_of(pane.tracker.message.as_deref()) {
-                    Ask::Permission { tool, target } if tool == "Bash" => tf("Wants to run {}", &[&target]),
+                InboxKind::Ask => match inbox_ask(pane, self.chats.get(&item.pane)) {
+                    Ask::Permission { tool, target } if tool == "Bash" || tool == "Run shell command" => tf("Wants to run {}", &[&target]),
+                    Ask::Permission { tool, target } if pane.mode == tc_core::model::PaneMode::Chat => format!("{tool} · {target}"),
                     Ask::Permission { tool, target } => tf("Wants to use {} · {}", &[&tool, &target]),
                     Ask::Plan(plan) => tf("Wants to apply its plan · {}", &[&plan]),
                     Ask::Question(q) => tf("Asks: {}", &[&q]),
                     Ask::Confirm(Some(m)) => m,
                     Ask::Confirm(None) => t("Needs input").to_string(),
                 },
-                InboxKind::Failed(code) => tf("{} exited with code {}", &[&failed_what(pane), &code.to_string()]),
+                InboxKind::Failed(code) => failure_text(pane, code),
                 InboxKind::Limited => match &pane.rate_limit {
                     Some(b) => tf("{} hit its usage limit", &[&b.from_profile]),
                     None => t("Usage limit").to_string(),
@@ -638,7 +660,7 @@ impl App {
         let task = pane.task.clone().or(tab_title).unwrap_or_else(|| pane.label());
         let alive = pane.is_live();
         let is_chat = pane.mode == tc_core::model::PaneMode::Chat;
-        let says = says(pane, item, &who, stats, &task);
+        let says = says(pane, self.chats.get(&item.pane), item, &who, stats, &task);
 
         let inner = Rect::from_min_max(area.min + vec2(24.0, 20.0), area.max - vec2(24.0, 20.0));
         if inner.width() < 120.0 || inner.height() < 120.0 {
@@ -742,7 +764,7 @@ impl App {
                     button(ui, kit::Kind::Ghost, Some(icons::ARROW_SQUARE_OUT), t("Open pane"), "O", Do::Open, "inbox-open");
                 } else {
                     let label = if item.kind == InboxKind::Ask {
-                        if is_chat { t("Answer in chat") } else { t("Answer in terminal") }
+                        if self.team.read_only(item.pane) { t("Open pane") } else if is_chat { t("Answer in chat") } else { t("Answer in terminal") }
                     } else {
                         t("Open pane")
                     };
@@ -864,46 +886,27 @@ impl App {
     /// Does what was chosen for a row.
     fn inbox_do(&mut self, item: InboxItem, what: Do) {
         match what {
-            // As the pane's own notice does: Enter, or Esc, in its terminal.
-            Do::Approve => {
+            Do::Approve | Do::Reject => {
+                if !self.inbox_approvable(item) { return; }
                 if self.pane_mode(item.pane) == tc_core::model::PaneMode::Chat {
-                    if let Some(app) = self.chats.get(&item.pane).and_then(|c| c.pending_approval.clone()) {
-                        let opt_id = app
-                            .options
-                            .iter()
-                            .find(|o| o.decision == tc_chat::ApprovalDecision::AllowOnce)
-                            .map(|o| o.id.clone());
-                        self.actions.push(Action::ChatResolveApproval {
-                            pane: item.pane,
-                            request_id: app.request_id,
-                            decision: tc_chat::ApprovalDecision::AllowOnce,
-                            option_id: opt_id,
-                        });
-                    }
+                    let Some(app) = self.chats.get(&item.pane).and_then(|c| c.pending_approval.as_ref()) else { return };
+                    let decision = if what == Do::Approve { ApprovalDecision::AllowOnce } else { ApprovalDecision::Deny };
+                    let Some(opt) = app.options.iter().find(|o| o.decision == decision) else { return };
+                    self.actions.push(Action::ChatResolveApproval {
+                        pane: item.pane,
+                        request_id: app.request_id.clone(),
+                        decision,
+                        option_id: Some(opt.id.clone()),
+                    });
                 } else if let Some(pane) = self.panes.get_mut(&item.pane) {
-                    pane.entered(Instant::now());
-                    pane.input(b"\r".to_vec());
-                }
-            }
-            Do::Reject => {
-                if self.pane_mode(item.pane) == tc_core::model::PaneMode::Chat {
-                    if let Some(app) = self.chats.get(&item.pane).and_then(|c| c.pending_approval.clone()) {
-                        let opt_id = app
-                            .options
-                            .iter()
-                            .find(|o| o.decision == tc_chat::ApprovalDecision::Deny)
-                            .map(|o| o.id.clone());
-                        self.actions.push(Action::ChatResolveApproval {
-                            pane: item.pane,
-                            request_id: app.request_id,
-                            decision: tc_chat::ApprovalDecision::Deny,
-                            option_id: opt_id,
-                        });
+                    if what == Do::Approve {
+                        pane.entered(Instant::now());
+                        pane.input(b"\r".to_vec());
+                    } else {
+                        pane.input(vec![0x1b]);
+                        self.actions.push(Action::MarkSeen(item.pane));
                     }
-                } else if let Some(pane) = self.panes.get_mut(&item.pane) {
-                    pane.input(vec![0x1b]);
                 }
-                self.actions.push(Action::MarkSeen(item.pane));
             }
             Do::Open => self.actions.push(Action::FocusPane(item.pane)),
             Do::Review => {
@@ -911,7 +914,9 @@ impl App {
                 self.actions.push(Action::ReviewAgent);
             }
             Do::Seen => {
-                if matches!(item.kind, InboxKind::Limited | InboxKind::Ask | InboxKind::Done) {
+                if matches!(item.kind, InboxKind::Limited | InboxKind::Done)
+                    || (item.kind == InboxKind::Ask && self.pane_mode(item.pane) != tc_core::model::PaneMode::Chat)
+                {
                     self.actions.push(Action::DismissNotice(item.pane));
                 } else {
                     self.actions.push(Action::MarkSeen(item.pane));
@@ -930,15 +935,32 @@ struct Says {
     note: String,
 }
 
-fn says(pane: &crate::pane::Pane, item: InboxItem, who: &str, stats: Option<(usize, u32, u32)>, task: &str) -> Says {
+fn inbox_ask(pane: &crate::pane::Pane, chat: Option<&crate::chat::ChatSession>) -> Ask {
+    if pane.mode != tc_core::model::PaneMode::Chat {
+        return ask_of(pane.tracker.message.as_deref());
+    }
+    match chat.map(|c| (c.turn_state, &c.pending_question, &c.pending_approval)) {
+        Some((TurnState::WaitingQuestion, Some(q), _)) => Ask::Question(q.first_prompt().to_string()),
+        Some((TurnState::WaitingApproval, _, Some(a))) => Ask::Permission { tool: a.title.clone(), target: a.detail.clone() },
+        _ => Ask::Confirm(pane.tracker.message.clone()),
+    }
+}
+
+fn says(pane: &crate::pane::Pane, chat: Option<&crate::chat::ChatSession>, item: InboxItem, who: &str, stats: Option<(usize, u32, u32)>, task: &str) -> Says {
     let mut command = None;
     let mut words = None;
     let title = match item.kind {
-        InboxKind::Ask => match ask_of(pane.tracker.message.as_deref()) {
+        InboxKind::Ask => match inbox_ask(pane, chat) {
             Ask::Permission { tool, target } => {
-                let bash = tool == "Bash";
-                let title = if bash { tf("{} wants to run a command", &[who]) } else { tf("{} wants to use {}", &[who, &tool]) };
-                command = Some((bash, target, Some(tool)));
+                let shell = tool == "Bash" || tool == "Run shell command";
+                let title = if shell {
+                    tf("{} wants to run a command", &[who])
+                } else if pane.mode == tc_core::model::PaneMode::Chat {
+                    tf("{} needs your confirmation", &[who])
+                } else {
+                    tf("{} wants to use {}", &[who, &tool])
+                };
+                command = Some((shell, target, Some(tool)));
                 title
             }
             Ask::Plan(plan) => {
@@ -954,7 +976,7 @@ fn says(pane: &crate::pane::Pane, item: InboxItem, who: &str, stats: Option<(usi
                 tf("{} needs your confirmation", &[who])
             }
         },
-        InboxKind::Failed(code) => tf("{} exited with code {}", &[&failed_what(pane), &code.to_string()]),
+        InboxKind::Failed(code) => failure_text(pane, code),
         InboxKind::Limited => {
             let b = pane.rate_limit.as_ref();
             if let Some(reason) = b.map(|b| b.reason.trim()).filter(|r| !r.is_empty()) {
@@ -1006,6 +1028,13 @@ fn says(pane: &crate::pane::Pane, item: InboxItem, who: &str, stats: Option<(usi
 }
 
 /// What failed: what the program said, or its title, or the pane's label.
+fn failure_text(pane: &crate::pane::Pane, code: i32) -> String {
+    if pane.mode == tc_core::model::PaneMode::Chat {
+        return pane.tracker.message.clone().unwrap_or_else(|| t("Failed").to_string());
+    }
+    tf("{} exited with code {}", &[&failed_what(pane), &code.to_string()])
+}
+
 fn failed_what(pane: &crate::pane::Pane) -> String {
     pane.tracker.message.clone().or_else(|| pane.program_title.clone()).unwrap_or_else(|| pane.label())
 }

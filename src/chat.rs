@@ -15,7 +15,7 @@ use tc_chat::{
     SessionSettings, SlashCommand, ToolStatus, TurnMetrics, TurnState, default_program,
     diff_line_counts, ensure_bypass_mode_option, fallback_models, fallback_modes,
     is_bypass_mode, parse_markdown_questions, resolve_effort, resolve_mode_id, resolve_model_id,
-    spawn_driver, split_command_line, terminal_handoff_command_with_config,
+    spawn_driver, split_command_line,
 };
 use tc_core::PaneId;
 use tc_core::agent::AgentKind;
@@ -215,6 +215,9 @@ pub struct ChatSession {
     pub scroll_to_bottom: bool,
     pub scroll_snap_frames: u8,
     pub last_error: Option<String>,
+    pub worktree_prompt: Option<(Option<PaneId>, String)>,
+    /// Only an unchanged, completed automation conversation may accept another scheduled turn.
+    pub automation_owner: Option<(String, u64)>,
     pub driver_gen: u64,
     pub driver: Option<DriverHandle>,
     pub driver_ready: bool,
@@ -333,6 +336,8 @@ impl ChatSession {
             scroll_to_bottom: false,
             scroll_snap_frames: 0,
             last_error: None,
+            worktree_prompt: None,
+            automation_owner: None,
             driver_gen: 0,
             driver: None,
             driver_ready: false,
@@ -458,8 +463,13 @@ impl ChatSession {
         }
     }
 
-    /// Validates `self.model` and `self.effort` against `self.models` so switching accounts
-    /// (e.g. Pro -> Free) never leaves a tier-unavailable model selected.
+    fn unlisted_codex_model(&self) -> Option<&str> {
+        let id = self.model.as_deref()?;
+        (self.agent == AgentKind::Codex && !id.is_empty() && id != "default"
+            && !self.models.iter().any(|m| m.id.eq_ignore_ascii_case(id))).then_some(id)
+    }
+
+    /// Reconcile provider choices without changing a pinned Codex model.
     pub fn reconcile_model_and_effort(&mut self, preferred_model: Option<&str>) {
         if self.models.is_empty() {
             return;
@@ -471,6 +481,13 @@ impl ChatSession {
                 .map(|opt| opt.id.clone())
                 .or_else(|| resolve_model_id(models, target))
         };
+        // A Codex model ID belongs to the conversation. The destination may
+        // have a different default, a stale catalog, or only a placeholder.
+        if self.unlisted_codex_model().is_some() {
+            self.efforts.clear();
+            self.capabilities.supports_effort = false;
+            return;
+        }
         let valid_current = self
             .model
             .as_deref()
@@ -502,22 +519,14 @@ impl ChatSession {
         }
     }
 
-    /// Applies an account's cached live SDK catalog immediately (0 ms) on account switch.
+    /// A cached default seeds a new chat. It must not displace the current
+    /// conversation's model, including when another pane refreshes the cache.
     pub fn apply_profile_sdk_catalog(&mut self, catalog: &crate::ade::ProfileSdkCatalog) {
         if !catalog.models.is_empty() {
             self.models = catalog.models.clone();
             self.capabilities.supports_models = true;
-            let pref = catalog.default_model.as_deref().and_then(|m| {
-                self.models
-                    .iter()
-                    .find(|opt| opt.id.eq_ignore_ascii_case(m))
-                    .map(|opt| opt.id.clone())
-                    .or_else(|| resolve_model_id(&self.models, m))
-            });
-            if let Some(p) = pref {
-                self.model = Some(p);
-            }
         }
+        let requested_effort = self.effort.clone();
         self.efforts = catalog.efforts.clone();
         self.capabilities.supports_effort = !self.efforts.is_empty();
         if self.efforts.is_empty() {
@@ -536,13 +545,15 @@ impl ChatSession {
             }
         }
         self.reconcile_model_and_effort(catalog.default_model.as_deref());
+        if self.agent == AgentKind::Codex && requested_effort.is_some() {
+            // Only the live model list can establish supported reasoning levels.
+            self.effort = requested_effort;
+        }
     }
 
-    /// Clears stale account-specific models when switching to an account whose SDK models haven't
-    /// been cached yet, so tier-gated models from the previous account disappear immediately.
+    /// Discard stale choices without changing the model or effort sent on resume.
     pub fn reset_models_for_uncached_account_switch(&mut self) {
         self.models = fallback_models(self.agent);
-        self.model = None;
         self.efforts = self
             .models
             .first()
@@ -550,7 +561,21 @@ impl ChatSession {
             .unwrap_or_default();
         self.capabilities.supports_effort = !self.efforts.is_empty();
         self.sdk_syncing = true;
-        self.reconcile_model_and_effort(None);
+    }
+
+    /// Do not use fuzzy model search for delegated or scheduled work.
+    pub(crate) fn matches_selection(&self, agent: AgentKind, model: Option<&str>, effort: Option<&str>) -> bool {
+        if self.agent != agent { return false; }
+        let (model, effort) = crate::model_catalog::chat_selection(agent, model, effort);
+        let (active, level) = crate::model_catalog::chat_selection(agent, self.model.as_deref(), self.effort.as_deref());
+        if effort.is_some_and(|e| !level.is_some_and(|a| a.eq_ignore_ascii_case(e))) { return false; }
+        let Some(expected) = model else { return true };
+        let Some(actual) = active else { return false };
+        if actual.eq_ignore_ascii_case(expected) { return true; }
+        if agent == AgentKind::Antigravity && expected == "gemini-4-hydrogen" && actual == "gemini-hydrogen" {
+            return tc_chat::hydrogen_alias_unambiguous(&self.models);
+        }
+        self.models.iter().any(|m| m.id == actual && m.tag.as_deref() == Some(expected))
     }
 
     pub fn current_model_label(&self) -> String {
@@ -1123,7 +1148,7 @@ impl ChatSession {
                     turn_metrics.duration_ms = wall_ms;
                 }
                 self.last_turn_ms = turn_metrics.duration_ms;
-                turn_metrics.model_label = Some(self.current_model_label());
+                turn_metrics.model_label.get_or_insert_with(|| self.current_model_label());
                 if self.capabilities.supports_effort && !self.efforts.is_empty() {
                     turn_metrics.effort = self.effort.clone();
                 }
@@ -1591,7 +1616,7 @@ impl App {
     }
 
     fn ensure_chat_driver_inner(&mut self, pane_id: PaneId, set_connecting: bool) {
-        if self.chats.get(&pane_id).is_some_and(|c| c.driver.is_some()) {
+        if self.chats.get(&pane_id).is_some_and(|c| !tc_chat::supported(c.agent) || c.driver.is_some()) {
             return;
         }
         if let Some(c) = self.chats.get(&pane_id)
@@ -1628,7 +1653,16 @@ impl App {
         }) && needs_seed
             && let Some(ref pid) = resolved_prof_id
         {
+            // The cache populates choices. A cold launch still has to send its
+            // explicit selection to the live provider, including on a cache miss.
+            let chat = &self.chats[&pane_id];
+            let selection = (chat.model.clone(), chat.effort.clone(), chat.mode.clone());
             self.sync_chat_pane_sdk_for_profile(pane_id, agent, pid);
+            if let Some(chat) = self.chats.get_mut(&pane_id) {
+                if selection.0.is_some() { chat.model = selection.0; }
+                if selection.1.is_some() { chat.effort = selection.1; }
+                if selection.2.is_some() { chat.mode = selection.2; }
+            }
         }
         // For single-account Antigravity setups with no synced/saved settings yet, honor `agy`'s
         // local `settings.json` default. In multi-account setups, never bleed an outgoing account's
@@ -1709,7 +1743,10 @@ impl App {
                 ctx.request_repaint();
             });
         }
-        let cfg = self.build_chat_config(pane_id, agent, model, effort, mode, sid);
+        let mut cfg = self.build_chat_config(pane_id, agent, model, effort, mode, sid);
+        if self.team.link(pane_id).is_some() && let Some((key, val)) = crate::orchestration::update_env(agent) {
+            cfg.env.insert(key.into(), val.into());
+        }
         #[cfg(debug_assertions)]
         if let Some(dir) = std::env::var_os("TERNARYCODE_DEV_CHAT_BIN") {
             let program = std::path::Path::new(&cfg.program);
@@ -1781,7 +1818,7 @@ impl App {
             if !chat.turn_state.is_busy() {
                 chat.handoff.clear();
                 if target == PaneMode::Terminal {
-                    self.execute_handoff_to_terminal(ctx, pane_id);
+                    self.cancel_terminal_handoff(pane_id);
                 }
             }
             return;
@@ -2038,162 +2075,17 @@ impl App {
         }
     }
 
-    /// Executes `Chat -> Terminal` handoff on the same pane & session ID, preserving model/effort/mode
-    /// and launching into a spotless cleared terminal with zero stale shell clutter.
-    pub(crate) fn execute_handoff_to_terminal(&mut self, ctx: &egui::Context, pane_id: PaneId) {
-        let (agent, session_id, model, effort, mode, should_launch, had_driver) =
-            match self.chats.get_mut(&pane_id) {
-                Some(chat) => {
-                    let had_drv = chat.driver.is_some();
-                    chat.stop_driver();
-                    chat.handoff.clear();
-                    chat.interrupt_deadline = None;
-                    chat.handoff_syncing = false;
-                    chat.handoff_seq = chat.handoff_seq.wrapping_add(1);
-                    chat.turn_state = TurnState::Idle;
-                    chat.pending_approval = None;
-                    chat.pending_question = None;
-                    let had_activity = chat.has_turns || !chat.items.is_empty();
-                    let launch = had_activity || chat.from_terminal_agent;
-                    let sid = had_activity.then(|| chat.session_id.clone()).flatten();
-                    (
-                        chat.agent,
-                        sid,
-                        chat.model.clone(),
-                        chat.effort.clone(),
-                        chat.mode.clone(),
-                        launch,
-                        had_drv,
-                    )
-                }
-                None => (self.resolve_pane_agent(pane_id), None, None, None, None, false, false),
-            };
-
-        let Some((project_id, profile_id, preset_id, alive)) = self.panes.get_mut(&pane_id).map(|p| {
-            p.mode = PaneMode::Terminal;
-            p.last_agent = Some(agent);
-            if should_launch {
-                if let Some(sid) = session_id.clone() {
-                    p.agent_session = Some(sid);
-                }
-                // Always hand off into a pristine shell + cleared screen so partial prompt text,
-                // dead TUI frames, or old scrollback never collide with the resumed agent.
-                if p.alive() || p.exit.is_some() {
-                    p.drop_shell_for_respawn();
-                }
-                p.clear_screen();
-            } else {
-                p.tracker.agent = None;
-                p.agent_session = None;
-                if p.exit.is_some() {
-                    p.drop_shell_for_respawn();
-                    p.clear_screen();
-                }
-            }
-            (p.project, p.active_profile.clone(), p.preset.clone(), p.alive())
-        }) else {
-            return;
-        };
-
-        if let Some(proj) = self.project_mut(project_id) {
-            proj.last_pane_mode = Some(PaneMode::Terminal);
+    // Older in-flight handoff actions must not start a second writer in a shell.
+    fn cancel_terminal_handoff(&mut self, pane_id: PaneId) {
+        if let Some(chat) = self.chats.get_mut(&pane_id) {
+            chat.handoff.clear();
+            chat.interrupt_deadline = None;
         }
-
-        // Start a fresh PTY shell whenever no live shell is running (dormant, released, or exited).
-        if !alive {
-            self.restart_shell(ctx, pane_id);
-        }
-
-        if should_launch {
-            // Never pass an unpersisted Claude session UUID to `claude --resume` (fails with
-            // `No conversation found` and drops back to shell).
-            let resume_sid = match (agent, session_id.as_deref()) {
-                (AgentKind::Claude, Some(sid)) => {
-                    let roots = self.roots_for_profile(profile_id.as_deref());
-                    let cwd = self
-                        .panes
-                        .get(&pane_id)
-                        .map(|p| p.cwd.clone())
-                        .unwrap_or_default();
-                    if tc_agent::transcript::find(AgentKind::Claude, &roots, &cwd, sid).is_some() {
-                        Some(sid.to_string())
-                    } else {
-                        if let Some(p) = self.panes.get_mut(&pane_id) {
-                            p.agent_session = None;
-                        }
-                        None
-                    }
-                }
-                _ => session_id.clone(),
-            };
-            // Build the exact resume command preserving model/effort/mode + profile env & hooks.
-            let presets = self.settings.presets();
-            let preset = preset_id
-                .as_deref()
-                .and_then(|id| presets.iter().find(|pr| pr.id == id && pr.agent == Some(agent)))
-                .or_else(|| presets.iter().find(|pr| pr.agent == Some(agent)));
-            let base_cmd = preset.map(|p| p.command.as_str());
-            let raw_cmd = terminal_handoff_command_with_config(
-                agent,
-                base_cmd,
-                resume_sid.as_deref(),
-                model.as_deref(),
-                effort.as_deref(),
-                mode.as_deref(),
-            );
-
-            let profiles = self.effective_profiles();
-            let prof = profile_id
-                .as_deref()
-                .and_then(|id| profiles.iter().find(|p| p.id == id))
-                .cloned()
-                .or_else(|| self.preferred_profile_for(agent, Some(project_id)));
-
-            // Respect explicit non-auto modes chosen in Chat UI (e.g. `plan`, `default`,
-            // `accept-edits`, `on-request`, `build`) instead of letting global `skip_permissions`
-            // silently inject `--mode auto` / `--yolo` over them during Terminal handoff.
-            let explicit_non_auto_mode = mode.as_deref().is_some_and(|m| {
-                !matches!(
-                    m,
-                    "" | "auto" | "never" | "yolo" | "bypassPermissions" | "dontAsk" | "bypass"
-                )
-            });
-            let launch_cmd = if let Some(pr) = preset {
-                self.launch_command_for_profile_ex(pr, &raw_cmd, prof.as_ref(), !explicit_non_auto_mode)
-            } else {
-                raw_cmd.clone()
-            };
-
-            // Clear the prompt + env wrapper immediately before the TUI paints (especially clean
-            // for inline TUIs like Antigravity that draw directly below the shell prompt).
-            #[cfg(windows)]
-            let clean_cmd = format!("cls; {launch_cmd}");
-            #[cfg(not(windows))]
-            let clean_cmd = format!(" clear && {launch_cmd}");
-
-            if let Some(pane) = self.panes.get_mut(&pane_id) {
-                let settle = if had_driver {
-                    Duration::from_millis(160)
-                } else {
-                    Duration::ZERO
-                };
-                pane.type_command_after(clean_cmd, settle);
-            }
-        }
-        self.focus_request = Some(pane_id);
-        self.mark_dirty();
-        let msg = if let Some(sid) = session_id.as_deref() {
-            format!("Resumed {} in Terminal", sid.chars().take(12).collect::<String>())
-        } else if should_launch {
-            format!("Opened {} in Terminal", agent.label())
-        } else {
-            "Switched to Terminal".to_string()
-        };
-        self.toast(msg);
     }
 
     /// Sends a user prompt into a Chat pane (spawning its driver on demand if needed).
     pub(crate) fn chat_send_prompt(&mut self, pane_id: PaneId, text: String) {
+        if self.team.read_only(pane_id) { return; }
         let trimmed = text.trim();
         let has_attachments = self
             .chats
@@ -2351,7 +2243,7 @@ impl App {
         self.send_chat_turn_with(pane_id, text.clone(), text, Some(qp.attachments), false);
     }
 
-    pub(crate) fn continue_chat_after_limit(&mut self, pane: PaneId, label: String, prompt: String) {
+    pub(crate) fn send_background_chat_turn(&mut self, pane: PaneId, label: String, prompt: String) {
         // A background continuation must never send or consume the user's draft or attachments.
         self.send_chat_turn_with(pane, label, prompt, Some(Vec::new()), false);
     }
@@ -2393,6 +2285,19 @@ impl App {
         };
         if chat.driver.is_none() {
             self.toast_err(t("The agent is not connected. Try again after it connects.").into());
+            return;
+        }
+        if chat.driver_ready && chat.models.iter().any(|m| m.id != "default")
+            && let Some(model) = chat.unlisted_codex_model()
+        {
+            if chat.last_error.is_none() {
+                let message = crate::i18n::tf("This account does not list {}. Choose another account or model to continue.", &[model]);
+                chat.push_system(message, true);
+            }
+            if clear_composer {
+                chat.model_filter.clear();
+                chat.active_popover = ChatPopover::AgentModel;
+            }
             return;
         }
         if let Some(ho) = chat.pending_handoff.take() {
@@ -3454,9 +3359,12 @@ impl App {
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return;
         };
-        let Some(pending) = chat.pending_approval.take() else {
+        if chat.turn_state != TurnState::WaitingApproval
+            || chat.pending_approval.as_ref().is_none_or(|a| a.request_id != request_id)
+        {
             return;
-        };
+        }
+        let Some(pending) = chat.pending_approval.take() else { return };
         let raw_input: Value = pending.raw_input;
         let detail = pending.detail;
         let label = match decision {
@@ -3489,6 +3397,7 @@ impl App {
         let Some(pending) = self
             .chats
             .get_mut(&pane_id)
+            .filter(|c| c.pending_question.as_ref().is_some_and(|q| q.request_id == request_id))
             .and_then(|c| {
                 c.question_draft = QuestionDraft::default();
                 c.pending_question.take()
@@ -3728,10 +3637,13 @@ impl App {
                     ChatEvent::Error(e) => Some(e.clone()),
                     _ => None,
                 };
-                let approval_title = match &event {
-                    ChatEvent::ApprovalRequested(a) => Some(format!("{}: {}", a.title, a.detail)),
-                    ChatEvent::QuestionRequested(q) => Some(q.first_prompt().to_string()),
-                    _ => None,
+                // Usage, title and other stream updates may arrive while a card is open.
+                // Only a new provider request (or a newly parsed reply card) needs attention.
+                let previous_state = chat.turn_state;
+                let new_request = match &event {
+                    ChatEvent::ApprovalRequested(a) => chat.pending_approval.as_ref().is_none_or(|old| old.request_id != a.request_id),
+                    ChatEvent::QuestionRequested(q) => chat.pending_question.as_ref().is_none_or(|old| old.request_id != q.request_id),
+                    _ => false,
                 };
                 let new_title = match &event {
                     ChatEvent::Title(t) => Some(t.clone()),
@@ -3753,11 +3665,12 @@ impl App {
                 };
                 let new_turn_state = chat.turn_state;
                 let last_error_after = chat.last_error.clone();
-                let waiting_msg = approval_title.or_else(|| {
-                    chat.pending_question
-                        .as_ref()
-                        .map(|q| q.first_prompt().to_string())
-                });
+                let waiting_msg = match new_turn_state {
+                    _ if !new_request && previous_state == new_turn_state => None,
+                    TurnState::WaitingApproval => chat.pending_approval.as_ref().map(|a| format!("{}: {}", a.title, a.detail)),
+                    TurnState::WaitingQuestion => chat.pending_question.as_ref().map(|q| q.first_prompt().to_string()),
+                    _ => None,
+                };
 
                 let last_assistant_full = is_turn_done
                     .then(|| {
@@ -3825,22 +3738,12 @@ impl App {
                             p.tracker.message = None;
                         }
                         TurnState::WaitingApproval | TurnState::WaitingQuestion => {
-                            p.tracker.status = Status::NeedsInput;
-                            p.tracker.since = Instant::now();
-                            p.tracker.unseen = true;
-                            p.tracker.message = waiting_msg;
+                            if waiting_msg.is_some() {
+                                p.tracker.chat_attention(Status::NeedsInput, waiting_msg, Instant::now());
+                            }
                         }
                         TurnState::Idle if is_turn_done => {
-                            p.tracker.status = if turn_err.is_some() {
-                                Status::Failed(1)
-                            } else {
-                                Status::Done
-                            };
-                            p.tracker.since = Instant::now();
-                            p.tracker.unseen = true;
-                            if let Some(lw) = last_assistant_line {
-                                p.last_words = Some(lw);
-                            }
+                            p.last_words = last_assistant_line;
                             if turn_err.is_none() {
                                 let cp_label: String = p
                                     .task
@@ -3860,20 +3763,23 @@ impl App {
                                     .or_else(|| p.run_snapshot.as_ref().map(|(t, _, _)| t.clone()));
                                 want_turn_checkpoint = Some((pane, p.project, agent, cp_label, before));
                             }
-                            p.tracker.message = turn_err;
+                            let status = if turn_err.is_some() { Status::Failed(1) } else { Status::Done };
+                            p.tracker.chat_attention(status, turn_err, Instant::now());
                         }
                         TurnState::Idle if is_exited || (is_error && was_busy) => {
                             if matches!(p.tracker.status, Status::Running | Status::NeedsInput)
                                 || last_error_after.is_some()
                             {
-                                p.tracker.status = if last_error_after.is_some() {
-                                    Status::Failed(1)
+                                if last_error_after.is_some() {
+                                    if p.tracker.status != Status::Failed(1) || p.tracker.message != last_error_after {
+                                        p.tracker.chat_attention(Status::Failed(1), last_error_after, Instant::now());
+                                    }
                                 } else {
-                                    Status::Idle
-                                };
-                                p.tracker.since = Instant::now();
-                                p.tracker.unseen = last_error_after.is_some();
-                                p.tracker.message = last_error_after;
+                                    p.tracker.status = Status::Idle;
+                                    p.tracker.since = Instant::now();
+                                    p.tracker.unseen = false;
+                                    p.tracker.message = None;
+                                }
                             }
                         }
                         TurnState::Idle if is_ready && matches!(p.tracker.status, Status::Failed(_) | Status::Running) => {
@@ -3911,7 +3817,7 @@ impl App {
                 if let Some(target) = post_switch
                     && target == PaneMode::Terminal
                 {
-                    self.execute_handoff_to_terminal(ctx, pane);
+                    self.cancel_terminal_handoff(pane);
                 } else {
                     if is_turn_done
                         && new_turn_state == TurnState::Idle
@@ -3966,6 +3872,29 @@ impl App {
     /// Periodic tick called from `frame_logic`: fires interrupt deadlines and queued Terminal -> Chat switches.
     pub(crate) fn chat_tick(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
+        let mut prepared = Vec::new();
+        for (&id, chat) in &mut self.chats {
+            let Some((setup, _)) = &chat.worktree_prompt else { continue };
+            let mut failed = chat.last_error.is_some();
+            if let Some(shell) = setup {
+                let pane = self.panes.get(shell);
+                if pane.is_some_and(|p| p.alive() && (p.has_pending_command() || p.cmd_done_seq == p.typed_cmd_seq)) {
+                    continue;
+                }
+                failed |= !pane.is_some_and(|p| p.last_cmd_exit == Some(0));
+            }
+            if !failed && !chat.driver_ready { continue; }
+            let Some((_, prompt)) = chat.worktree_prompt.take() else { continue };
+            if failed || chat.has_turns || chat.turn_state != TurnState::Idle {
+                chat.push_system(t("Worktree task was not sent. Check setup and the active conversation.").into(), true);
+                if chat.composer_text.is_empty() { chat.composer_text = prompt; }
+            } else {
+                prepared.push((id, prompt));
+            }
+        }
+        for (id, prompt) in prepared {
+            self.send_background_chat_turn(id, prompt.clone(), prompt);
+        }
         // 1. Check interrupt-and-switch safety deadlines for Chat -> Terminal.
         let timed_out: Vec<PaneId> = self
             .chats
@@ -3977,7 +3906,7 @@ impl App {
             })
             .collect();
         for id in timed_out {
-            self.execute_handoff_to_terminal(ctx, id);
+            self.cancel_terminal_handoff(id);
         }
 
         // 2. Check queued Terminal -> Chat switches once the terminal agent becomes idle/done.
@@ -4005,7 +3934,7 @@ impl App {
         }
     }
 
-    /// Compact plain-text transcript tail for Grid tiles, Inbox detail, Command Palette mini-sheet,
+    /// Compact plain-text transcript tail for Inbox detail, Command Palette mini-sheet,
     /// and Mobile Companion streaming when a pane runs in Pure Chat mode.
     /// Walks items in reverse and stops as soon as `max_lines` are gathered (`O(max_lines)`).
     pub(crate) fn chat_preview_lines(&self, pane_id: PaneId, max_lines: usize) -> Vec<String> {
@@ -4470,6 +4399,26 @@ mod handoff_merge_tests {
     use super::*;
 
     #[test]
+    fn agy_worker_matches_only_unambiguous_hydrogen_and_the_requested_effort() {
+        let agy = AgentKind::Antigravity;
+        let mut chat = ChatSession::new(agy, None, None);
+        chat.model = Some("gemini-hydrogen".into());
+        chat.effort = Some("low".into());
+        chat.models = vec![ModelOption {
+            id: "gemini-hydrogen".into(), label: "Gemini Hydrogen".into(), tag: None, efforts: vec![],
+        }];
+        assert_eq!(resolve_model_id(&chat.models, "gemini-4-hydrogen"), chat.model);
+        assert!(chat.matches_selection(agy, Some("gemini-4-hydrogen-low"), None));
+        assert!(!chat.matches_selection(agy, Some("gemini-4-hydrogen-high"), None));
+        assert!(!chat.matches_selection(agy, Some("gemini-5-hydrogen-low"), None));
+        assert!(!chat.matches_selection(AgentKind::Codex, None, None));
+        chat.models.push(ModelOption {
+            id: "gemini-5-hydrogen".into(), label: "Gemini 5 Hydrogen".into(), tag: None, efforts: vec![],
+        });
+        assert!(!chat.matches_selection(agy, Some("gemini-4-hydrogen-low"), None));
+    }
+
+    #[test]
     fn chat_title_extracts_the_request_and_skips_branch_context() {
         let prompt = "<conversation_handoff from=\"Codex\">Old subject\n</conversation_handoff>\n\nTolong Rapikan sidebar sesi agar mudah dibaca.\nLogs";
         assert_eq!(prompt_title(prompt, &[]).as_deref(), Some("Rapikan sidebar sesi"));
@@ -4672,6 +4621,34 @@ mod handoff_merge_tests {
     }
 
     #[test]
+    fn codex_account_defaults_never_replace_the_conversation_selection() {
+        let mut chat = ChatSession::new(AgentKind::Codex, None, None);
+        let model = |id: &str| ModelOption {
+            id: id.into(), label: id.into(), tag: None, efforts: vec!["low".into(), "high".into()],
+        };
+        let mut destination = crate::ade::ProfileSdkCatalog {
+            models: vec![model("gpt-6-luna")],
+            default_model: Some("gpt-6-luna".into()),
+            efforts: vec!["low".into()],
+            modes: fallback_modes(AgentKind::Codex),
+        };
+        chat.apply_profile_sdk_catalog(&destination);
+        assert_eq!(chat.model.as_deref(), Some("gpt-6-luna"));
+        chat.model = Some("gpt-6.3-astra".into());
+        chat.effort = Some("high".into());
+        for cache in [None, Some(false), Some(true)] {
+            if let Some(includes_model) = cache {
+                if includes_model { destination.models.push(model("gpt-6.3-astra")); }
+                chat.apply_profile_sdk_catalog(&destination);
+            } else {
+                chat.reset_models_for_uncached_account_switch();
+            }
+            assert_eq!(chat.model.as_deref(), Some("gpt-6.3-astra"));
+            assert_eq!(chat.effort.as_deref(), Some("high"));
+        }
+    }
+
+    #[test]
     fn switching_account_sdk_catalogs_syncs_models_without_stale_pro_tier() {
         let pro_catalog = crate::ade::ProfileSdkCatalog {
             models: vec![
@@ -4715,11 +4692,12 @@ mod handoff_merge_tests {
         assert_eq!(chat.models[0].id, "gemini-4-hydrogen");
         assert_eq!(chat.model.as_deref(), Some("gemini-4-hydrogen"));
 
-        // Switch Free -> Pro: Neon returns and Pro's remembered selection is restored instantaneously.
+        // Free -> Pro: both models are available, so keep the conversation on Hydrogen.
         chat.apply_profile_sdk_catalog(&pro_catalog);
         assert_eq!(chat.models.len(), 2);
-        assert_eq!(chat.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(chat.model.as_deref(), Some("gemini-4-hydrogen"));
 
+        chat.model = Some("gemini-4-neon".into());
         // Even if Ready omits current_model or sends only Free models, reconcile evicts Neon.
         chat.apply_event(ChatEvent::ConfigUpdated {
             models: Some(free_catalog.models.clone()),

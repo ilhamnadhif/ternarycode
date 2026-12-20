@@ -30,14 +30,6 @@ use crate::profiles::{self, LogLevel};
 pub const MAX_RUNS_PER_AUTOMATION: usize = 30;
 /// Maximum log lines retained per run.
 pub const MAX_LOG_LINES_PER_RUN: usize = 400;
-/// How long an auto-approved run waits for the options of an agent's trust question to be read
-/// before it presses Enter instead.
-const TRUST_UNREAD_ENTER: Duration = Duration::from_secs(4);
-/// How long after answering a trust question it is looked at again (answered again if it is
-/// still asked), and how many times at most.
-const TRUST_RETRY: Duration = Duration::from_secs(3);
-const TRUST_TRIES: u8 = 3;
-
 /// How an automation is scheduled.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -357,8 +349,8 @@ fn parse_cron_field(field: &str, min: u32, max: u32, map_seven_to_zero: bool) ->
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionMode {
-    /// Runs inside a real interactive terminal tab of the project (or isolated worktree),
-    /// appearing under Active in the sidebar with full TUI, Browser MCP, and live follow-up.
+    /// Live agent runs use the native chat in the project or its isolated worktree.
+    /// Shell scripts use a normal terminal tab.
     #[default]
     LiveSession,
     /// Runs headlessly in the background off the UI thread without creating a terminal tab.
@@ -475,7 +467,7 @@ pub struct AutomationRun {
     pub log_lines: Vec<String>,
     pub reviewed: bool,
     pub notified_inbox: bool,
-    /// Live terminal pane ID when executed in `ExecutionMode::LiveSession` (runtime-only; not persisted).
+    /// Live pane ID when executed in `ExecutionMode::LiveSession` (runtime-only; not persisted).
     #[serde(skip)]
     pub live_pane: Option<tc_core::PaneId>,
 }
@@ -514,7 +506,8 @@ impl AutomationModel {
             })
     }
 
-    pub(crate) fn command(&self, agent: AgentKind, base: &str) -> String {
+    #[cfg(test)]
+    fn command(&self, agent: AgentKind, base: &str) -> String {
         tc_agent::integrate::model_command(agent, base, Some(&self.id), self.effort.as_deref())
     }
 
@@ -1206,7 +1199,7 @@ pub fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// Runtime tracking state for an automation executing inside a real interactive PTY tab.
+/// Runtime tracking state for an automation executing in a native conversation or shell tab.
 pub struct LiveRunState {
     pub run_number: u32,
     pub auto: Automation,
@@ -1215,12 +1208,6 @@ pub struct LiveRunState {
     pub secrets: Vec<String>,
     pub cmd_sent: bool,
     pub seen_running: bool,
-    pub trust_confirmed: bool,
-    /// When the agent's trust question was first seen (answered once its options are read).
-    pub trust_seen_at: Option<Instant>,
-    /// Answers given to it so far, and when the last was (it is answered again while it stays).
-    pub trust_tries: u8,
-    pub trust_last_try: Option<Instant>,
     pub hook_done: bool,
     pub hook_message: Option<String>,
     pub hook_session: Option<String>,
@@ -1240,7 +1227,7 @@ pub struct ActiveAutomationRun {
     pub project_id: Option<ProjectId>,
     /// Virtual pane ID registered with `HookServer` so Built-in Browser MCP works identically in background runs.
     pub mcp_pane: Option<tc_core::PaneId>,
-    /// Real interactive terminal pane ID when running in `ExecutionMode::LiveSession`.
+    /// Interactive pane ID when running in `ExecutionMode::LiveSession`.
     pub live_pane: Option<tc_core::PaneId>,
     /// Live-session runtime state (`Some` when `ExecutionMode::LiveSession`, `None` for background).
     pub live: Option<LiveRunState>,
@@ -1815,6 +1802,7 @@ fn remove_prompt_files(raw: &Path) {
 /// leading space makes sure PowerShell adds the outer quotes when the escaped text would not get
 /// them. A prompt never ends with `\` here: pwsh 7's Legacy mode doubles trailing backslashes
 /// and 5.1 does not.
+#[cfg(test)]
 fn powershell_legacy_arg(prompt: &str) -> String {
     let mut text = prompt.to_string();
     if text.ends_with('\\') {
@@ -1857,6 +1845,7 @@ fn powershell_legacy_arg(prompt: &str) -> String {
 }
 
 /// Writes a live run's prompt to `raw` (and, for PowerShell, its encoded twin beside it).
+#[cfg(test)]
 pub(crate) fn write_prompt_files(raw: &Path, prompt: &str, powershell: bool) {
     let text = prompt_arg(prompt);
     let _ = paths::write_private(raw, text.as_bytes());
@@ -1869,6 +1858,7 @@ pub(crate) fn write_prompt_files(raw: &Path, prompt: &str, powershell: bool) {
 /// arbitrary newlines, quotes, `$`, backticks, and Unicode across PowerShell, zsh/bash, and fish).
 /// PowerShell reads the encoded twin (`legacy_prompt_path`) unless it passes arguments to
 /// programs the standard way (pwsh 7.3+: `$PSNativeCommandArgumentPassing` Windows/Standard).
+#[cfg(test)]
 pub(crate) fn prompt_shell_expr(path: &Path, powershell: bool, fish: bool) -> String {
     let raw = path.to_string_lossy();
     if powershell {
@@ -1886,6 +1876,7 @@ pub(crate) fn prompt_shell_expr(path: &Path, powershell: bool, fish: bool) -> St
 }
 
 /// Builds the interactive CLI command launched inside a live PTY terminal tab for `agent`.
+#[cfg(test)]
 pub(crate) fn build_live_base_command(
     agent: AgentKind,
     preset_cmd: &str,
@@ -2586,6 +2577,15 @@ impl App {
             .count()
     }
 
+    fn interrupt_live_pane(&mut self, id: tc_core::PaneId) {
+        if let Some(chat) = self.chats.get_mut(&id) {
+            if let Some(driver) = &chat.driver { driver.send(tc_chat::ChatCommand::Interrupt); }
+        } else if let Some(pane) = self.panes.get_mut(&id) {
+            pane.clear_pending_command();
+            pane.write(vec![0x03]);
+        }
+    }
+
     /// Cancels all running automation child processes and live runs (called on app quit).
     pub fn stop_all_automations(&mut self) {
         let panes: Vec<tc_core::PaneId> = self
@@ -2605,12 +2605,7 @@ impl App {
             }
         }
         self.active_automation_runs.clear();
-        for p in live_panes {
-            if let Some(pane) = self.panes.get_mut(&p) {
-                pane.clear_pending_command();
-                pane.write(vec![0x03]);
-            }
-        }
+        for p in live_panes { self.interrupt_live_pane(p); }
         for p in panes {
             self.cleanup_automation_mcp(Some(p));
         }
@@ -2749,12 +2744,7 @@ impl App {
                 active.cancel_now();
             }
             if is_live {
-                if let Some(pid) = self.active_automation_runs.get(&id).and_then(|r| r.live_pane)
-                    && let Some(pane) = self.panes.get_mut(&pid)
-                {
-                    pane.clear_pending_command();
-                    pane.write(vec![0x03]);
-                }
+                if let Some(pid) = self.active_automation_runs.get(&id).and_then(|r| r.live_pane) { self.interrupt_live_pane(pid); }
                 self.finalize_live_run(&id, false, false, Some(format!("Timed out after {}m", mins)));
             }
         }
@@ -2893,12 +2883,7 @@ impl App {
         if let Some(active) = self.active_automation_runs.get(auto_id) {
             let (prev_live, is_live, prev_mcp) = (active.live_pane, active.live.is_some(), active.mcp_pane);
             active.cancel_now();
-            if let Some(pid) = prev_live
-                && let Some(pane) = self.panes.get_mut(&pid)
-            {
-                pane.clear_pending_command();
-                pane.write(vec![0x03]);
-            }
+            if let Some(pid) = prev_live { self.interrupt_live_pane(pid); }
             if is_live {
                 self.finalize_live_run(auto_id, true, false, Some("Replaced by a newer run".into()));
             }
@@ -3194,10 +3179,6 @@ impl App {
                     secrets,
                     cmd_sent: false,
                     seen_running: false,
-                    trust_confirmed: false,
-                    trust_seen_at: None,
-                    trust_tries: 0,
-                    trust_last_try: None,
                     hook_done: false,
                     hook_message: None,
                     hook_session: None,
@@ -3247,7 +3228,7 @@ impl App {
         }
 
         // Provision isolated Git worktree (when requested on a git repo) and capture baseline git
-        // snapshot off the UI thread so spawning the live PTY tab never blocks rendering.
+        // snapshot off the UI thread so opening the live tab never blocks rendering.
         self.rt.spawn_blocking(move || {
             let mut work_dir = project_path.clone();
             let (mut repo, mut branch, mut base_commit, mut error) = (None, None, None, None);
@@ -3354,16 +3335,62 @@ impl App {
             .find(|p| paths::canonical(&p.path) == canonical_proj)
             .map(|p| p.id);
 
-        // Spawn a real terminal tab inside the target project (or attach the new isolated worktree
-        // as a real child project under `root_id`) without stealing the user's current view.
-        let spawned: Option<(ProjectId, tc_core::PaneId)> = if let Some(existing_pid) = self
+        let native = tc_chat::supported(auto.agent);
+        if !native && auto.agent != AgentKind::Custom {
+            self.finalize_live_run(auto_id, false, false, Some(t("Choose a native provider for live sessions.").into()));
+            discard(&work_dir);
+            return;
+        }
+        let sid = auto.last_session_id.as_ref().filter(|sid| native && auto.session_mode == SessionMode::Continue
+            && tc_agent::sessions::valid_session_id(sid)).cloned();
+        let existing = sid.as_ref().and_then(|sid| self.panes.values().find(|p| p.is_live()
+            && p.tracker.agent == Some(auto.agent) && p.agent_session.as_ref() == Some(sid)));
+        let reusable = existing.filter(|p| {
+            paths::canonical(&p.cwd) == canonical_dir
+                && p.active_profile.as_ref() == profile.as_ref().map(|p| &p.id)
+                && self.chats.get(&p.id).is_some_and(|c| {
+                    c.automation_owner.as_ref().is_some_and(|(id, seq)| id == auto_id && *seq == c.next_item_id)
+                        && c.session_id == sid && c.turn_state == tc_chat::TurnState::Idle
+                        && c.last_error.is_none() && c.pending_handoff.is_none()
+                        && c.pending_approval.is_none() && c.pending_question.is_none()
+                        && c.queued_prompts.is_empty() && c.composer_text.is_empty() && c.attachments.is_empty()
+                })
+        }).map(|p| (p.project, p.id));
+        if existing.is_some() && reusable.is_none() {
+            self.finalize_live_run(auto_id, false, false, Some(t("This conversation is already open. Close it before resuming the scheduled task.").into()));
+            discard(&work_dir);
+            return;
+        }
+        let allocate = |app: &mut Self, project| {
+            if !native {
+                let size = app.grid_in(&tc_term::layout::Layout::Pane(0), 0);
+                return app.new_pane(&ctx, project, canonical_dir.clone(), size);
+            }
+            let preset = app.preset_for_agent(auto.agent);
+            let (model, effort) = crate::model_catalog::chat_selection(auto.agent,
+                auto.model.as_ref().map(|m| m.id.as_str()), auto.model.as_ref().and_then(|m| m.effort.as_deref()));
+            let mode = if auto.auto_approve { tc_chat::bypass_mode_id(auto.agent) } else {
+                Some(match auto.agent {
+                    AgentKind::Codex => "on-request",
+                    AgentKind::Antigravity => "auto",
+                    _ => "default",
+                })
+            };
+            let settings = tc_core::model::ChatPaneSave {
+                agent: Some(auto.agent), model: model.map(str::to_owned), effort: effort.map(str::to_owned),
+                mode: mode.map(str::to_owned), session_id: sid.clone(), ..Default::default()
+            };
+            app.native_pane(&ctx, project, canonical_dir.clone(), &preset, profile.as_ref().map(|p| p.id.clone()), &settings)
+        };
+        let spawned: Option<(ProjectId, tc_core::PaneId)> = if reusable.is_some() {
+            reusable
+        } else if let Some(existing_pid) = self
             .projects
             .iter()
             .find(|p| paths::canonical(&p.path) == canonical_dir)
             .map(|p| p.id)
         {
-            let size = self.grid_in(&tc_term::layout::Layout::Pane(0), 0);
-            let pane_id = self.new_pane(&ctx, existing_pid, canonical_dir.clone(), size);
+            let pane_id = allocate(self, existing_pid);
             let keep_user_tab = self.view == tc_core::model::View::Focus && self.active == Some(existing_pid);
             if let Some(proj) = self.project_mut(existing_pid) {
                 proj.tabs.push(crate::project::Tab {
@@ -3385,8 +3412,7 @@ impl App {
                 base: tc_git::worktree::current_branch(&auto.project_path).unwrap_or_else(|| "main".into()),
                 start: bc.clone(),
             };
-            let size = self.grid_in(&tc_term::layout::Layout::Pane(0), 0);
-            let pane_id = self.new_pane(&ctx, wt_pid, canonical_dir.clone(), size);
+            let pane_id = allocate(self, wt_pid);
             let mut proj = crate::project::Project::from_save(&tc_core::model::ProjectSave {
                 id: wt_pid,
                 name: br.clone(),
@@ -3411,8 +3437,7 @@ impl App {
             self.refresh_git(wt_pid);
             Some((wt_pid, pane_id))
         } else if let Some(root_pid) = root_id {
-            let size = self.grid_in(&tc_term::layout::Layout::Pane(0), 0);
-            let pane_id = self.new_pane(&ctx, root_pid, canonical_dir.clone(), size);
+            let pane_id = allocate(self, root_pid);
             let keep_user_tab = self.view == tc_core::model::View::Focus && self.active == Some(root_pid);
             if let Some(proj) = self.project_mut(root_pid) {
                 proj.tabs.push(crate::project::Tab {
@@ -3441,92 +3466,22 @@ impl App {
             return;
         };
 
-        // Ensure Antigravity CLI plugin is synced before launching `agy` interactively.
-        if auto.agent == AgentKind::Antigravity
-            && !cfg!(test)
-            && std::env::var_os("TERNARYCODE_DATA_DIR").is_none()
-            && self.settings.browser_agents
-            && self.settings.integrations.get(AgentKind::Antigravity.slug()) != Some(&tc_core::model::Integration::Off)
-            && self.hook_bin.bin.exists()
-            && let Some(hooks_path) = Self::agent_config_path(AgentKind::Antigravity)
-            && let Ok(record) = tc_agent::integrate::sync_antigravity_plugin(&self.hook_bin, &hooks_path)
-        {
-            let _ = tc_core::persist::save_json(&Self::install_record_path(AgentKind::Antigravity), &record);
-            self.invalidate_installed_cache(Some(AgentKind::Antigravity));
-            if !self.settings.integrations.contains_key(AgentKind::Antigravity.slug()) {
-                self.settings
-                    .integrations
-                    .insert(AgentKind::Antigravity.slug().into(), tc_core::model::Integration::Installed);
-            }
-        }
-
-        // Persist prompt verbatim as UTF-8 for safe multiline delivery across PowerShell & POSIX shells.
-        let mut prompt_file: Option<PathBuf> = None;
-        let mut new_session: Option<String> = None;
-        let pfile = paths::automation_prompts_dir().join(format!("{run_id}.txt"));
-        let (preset_id, full_cmd) = if auto.agent == AgentKind::Custom {
+        let mut prompt_file = None;
+        if native {
+            self.ensure_chat_driver(pane_id);
+        } else {
+            let pfile = paths::automation_prompts_dir().join(format!("{run_id}.txt"));
             let script = auto.prompt.trim();
             if script.contains('\n') {
-                let _ = paths::write_private(&pfile, script.as_bytes());
+                if paths::write_private(&pfile, script.as_bytes()).is_err() {
+                    self.finalize_live_run(auto_id, false, false, Some(t("Could not prepare the shell script.").into()));
+                    return;
+                }
                 prompt_file = Some(pfile.clone());
             }
-            (None, live_shell_line(script, &pfile, cfg!(windows), is_fish_shell()))
-        } else {
-            write_prompt_files(&pfile, &auto.prompt, cfg!(windows));
-            let prompt_expr = prompt_shell_expr(&pfile, cfg!(windows), is_fish_shell());
-            prompt_file = Some(pfile);
-            let preset = self.preset_for_agent(auto.agent);
-            new_session = (auto.agent == AgentKind::Claude
-                && auto.session_mode == SessionMode::Continue
-                && !auto.last_session_id.as_deref().is_some_and(tc_agent::sessions::valid_session_id))
-            .then(new_uuid)
-            .flatten();
-            let session = SessionArg::of(auto.agent, auto.session_mode, auto.last_session_id.as_deref(), new_session.as_deref());
-            let command = auto.model.as_ref().map(|m| m.command(auto.agent, &preset.command));
-            let base_cmd = build_live_base_command(
-                auto.agent,
-                command.as_deref().unwrap_or(&preset.command),
-                &prompt_expr,
-                &auto.prompt,
-                session,
-                auto.auto_approve,
-            );
-            let typed = self.launch_command_for_profile_ex(&preset, &base_cmd, profile.as_ref(), false);
-            let typed = if auto.agent == AgentKind::OpenCode
-                && let Some(m) = &auto.model && let Some(e) = &m.effort
-            {
-                match crate::model_catalog::opencode_variant(pane_id, &m.id, e, &typed) {
-                    Ok(command) => command,
-                    Err(error) => {
-                        self.finalize_live_run(auto_id, false, false, Some(error));
-                        discard(&work_dir);
-                        return;
-                    }
-                }
-            } else { typed };
-            (Some(preset.id), typed)
-        };
-
-        if let Some(p) = self.panes.get_mut(&pane_id) {
-            p.preset = preset_id;
-            p.active_profile = profile.as_ref().map(|x| x.id.clone());
-            p.resume = None;
-            p.rate_limit = None;
-            p.last_limit_sig = None;
-            p.last_trust_sig = None;
-            p.rate_limit_dismissed = false;
-            p.dismissed_limit_sigs.clear();
-            p.dismissed_limit_patterns.clear();
-            p.pre_turn_limit_count = 0;
-            p.limit_ignore_until = None;
-            p.turn_started_output_seq = p.output_seq;
-            p.last_limit_scan_seq = p.output_seq;
-            if auto.session_mode == SessionMode::Continue {
-                p.mark_session_resuming();
-            } else {
-                p.limit_wait_new_turn = false;
+            if let Some(pane) = self.panes.get_mut(&pane_id) {
+                pane.type_command(live_shell_line(script, &pfile, cfg!(windows), is_fish_shell()));
             }
-            p.type_command(full_cmd);
         }
 
         if let Some(act) = self.active_automation_runs.get_mut(auto_id)
@@ -3540,10 +3495,6 @@ impl App {
                 live.worktree_branch = branch.clone();
                 live.worktree_base_commit = base_commit.clone();
                 live.prompt_file = prompt_file;
-                // The conversation this run starts, should no hook report its id.
-                if new_session.is_some() {
-                    live.auto.last_session_id = new_session;
-                }
             }
         }
         if let Some(a) = self.automations.iter_mut().find(|x| x.id == auto_id)
@@ -3565,7 +3516,7 @@ impl App {
         self.ctx.request_repaint();
     }
 
-    /// Streams live terminal screen text into `run.log_lines` and detects when each live
+    /// Streams chat or shell output into `run.log_lines` and detects when each live
     /// interactive automation tab completes its turn or exits.
     fn poll_live_automation_runs(&mut self, ctx: &egui::Context) {
         let live_ids: Vec<String> = self
@@ -3581,10 +3532,14 @@ impl App {
         }
         let now = Instant::now();
         let mut to_finish: Vec<(String, bool, bool, Option<String>)> = Vec::new();
-        // Panes whose trust question shows, and since when.
-        let mut to_trust: Vec<(String, tc_core::PaneId, Instant)> = Vec::new();
-
+        let mut start = Vec::new();
         for id in live_ids {
+            let preview = self.active_automation_runs.get(&id).and_then(|act| {
+                let live = act.live.as_ref()?;
+                let pid = act.live_pane?;
+                (self.chats.contains_key(&pid) && live.last_tail_at.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(400)))
+                    .then(|| self.chat_preview_lines(pid, 120))
+            });
             let Some(act) = self.active_automation_runs.get_mut(&id) else { continue };
             let Some(pane_id) = act.live_pane else { continue };
             let Some(live) = act.live.as_mut() else { continue };
@@ -3595,24 +3550,48 @@ impl App {
                 continue;
             };
 
+            if let Some(chat) = self.chats.get(&pane_id) {
+                if let Some(lines) = preview {
+                    live.last_tail_at = Some(now);
+                    if !lines.is_empty() && let Some(a) = self.automations.iter_mut().find(|a| a.id == id)
+                        && let Some(r) = a.runs.iter_mut().find(|r| r.id == run_id)
+                    {
+                        r.log_lines = lines.iter().map(|l| profiles::redact_secrets(l, &live.secrets)).collect();
+                    }
+                }
+                if let Some(error) = chat.last_error.as_deref() {
+                    to_finish.push((id, false, false, Some(profiles::redact_secrets(error, &live.secrets))));
+                } else if !live.cmd_sent && chat.driver_ready && chat.driver.is_some() && chat.turn_state == tc_chat::TurnState::Idle {
+                    let m = live.auto.model.as_ref();
+                    if !chat.composer_text.is_empty() || !chat.attachments.is_empty() || !chat.queued_prompts.is_empty() {
+                        to_finish.push((id, false, false, Some(t("A draft or queued prompt is waiting in this conversation.").into())));
+                        continue;
+                    }
+                    if !chat.matches_selection(live.auto.agent, m.map(|m| m.id.as_str()), m.and_then(|m| m.effort.as_deref()))
+                        || tc_chat::is_bypass_mode(chat.agent, chat.mode.as_deref()) != live.auto.auto_approve
+                    {
+                        to_finish.push((id, false, false, Some(t("The agent did not accept the scheduled model, effort or permission mode.").into())));
+                        continue;
+                    }
+                    live.cmd_sent = true;
+                    start.push((pane_id, live.auto.prompt.clone()));
+                } else if live.cmd_sent && chat.turn_state == tc_chat::TurnState::Idle {
+                    match pane.tracker.status {
+                        tc_core::status::Status::Done => to_finish.push((id, false, true, None)),
+                        tc_core::status::Status::Failed(_) => to_finish.push((id, false, false, Some(t("Agent turn failed").into()))),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
             if !live.cmd_sent && !pane.has_pending_command() {
                 live.cmd_sent = true;
             }
 
-            // Refresh live log preview in Automations view at ~2.5 Hz while active, and
-            // auto-confirm workspace trust dialogs in brand-new isolated worktrees when
-            // `auto_approve` is enabled so unattended Claude/Codex/AGY runs never stall.
+            // Only ordinary shell scripts have terminal output.
             if live.last_tail_at.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(400)) {
                 live.last_tail_at = Some(now);
                 let tail = pane.screen_tail(120);
-                if live.cmd_sent
-                    && live.auto.auto_approve
-                    && !live.trust_confirmed
-                    && profiles::detect_trust_prompt(&tail).is_some()
-                {
-                    let seen = *live.trust_seen_at.get_or_insert(now);
-                    to_trust.push((id.clone(), pane_id, seen));
-                }
                 if !tail.trim().is_empty()
                     && let Some(a) = self.automations.iter_mut().find(|x| x.id == id)
                     && let Some(r) = a.runs.iter_mut().find(|r| r.id == run_id)
@@ -3661,51 +3640,8 @@ impl App {
             }
         }
 
-        for (auto_id, pid, seen) in to_trust {
-            // Being answered.
-            if self.answer_jobs.contains_key(&pid) {
-                continue;
-            }
-            let Some((tries, last)) = self.active_automation_runs.get(&auto_id).and_then(|a| a.live.as_ref()).map(|l| (l.trust_tries, l.trust_last_try)) else {
-                continue;
-            };
-            let asked = self.pane_prompt(pid).filter(|q| q.kind == crate::agent_prompt::PromptKind::Trust);
-            let settled = last.is_none_or(|t| now.duration_since(t) >= TRUST_RETRY);
-            let (mut tried, mut done) = (false, false);
-            if tries > 0 && asked.is_none() && settled {
-                // Answered: the question is gone (its words may stay above a while).
-                done = true;
-            } else if tries >= TRUST_TRIES {
-                done = true;
-            } else if settled {
-                // The Yes line, wherever the cursor starts (Claude Code's starts on "No, exit"),
-                // typed as the phone's answers are. The question's words show before its
-                // options: it is read again on the next ticks; Enter only when it still is not
-                // read after a while (a layout not known). Answered again while it stays.
-                let yes = asked.as_ref().and_then(crate::agent_prompt::approve_option);
-                if yes.is_some_and(|o| self.start_answer(ctx, pid, None, Some(o), None, None, false).is_ok()) {
-                    tried = true;
-                } else if tries == 0
-                    && now.duration_since(seen) >= TRUST_UNREAD_ENTER
-                    && let Some(pane) = self.panes.get(&pid)
-                {
-                    pane.write(b"\r".to_vec());
-                    tried = true;
-                }
-                #[cfg(debug_assertions)]
-                eprintln!(
-                    "auto-trust pane {pid}: try {} asked {:?} yes {yes:?} tried {tried}",
-                    tries + 1,
-                    asked.as_ref().map(|q| (q.selected, q.options.len()))
-                );
-            }
-            if let Some(live) = self.active_automation_runs.get_mut(&auto_id).and_then(|a| a.live.as_mut()) {
-                if tried {
-                    live.trust_tries += 1;
-                    live.trust_last_try = Some(now);
-                }
-                live.trust_confirmed |= done;
-            }
+        for (pane, text) in start {
+            self.send_background_chat_turn(pane, text.clone(), text);
         }
         if !to_finish.is_empty() {
             for (id, cancelled, exit_ok, err) in to_finish {
@@ -3715,8 +3651,8 @@ impl App {
         }
     }
 
-    /// Captures the final live terminal output and computes Git diff stats off the UI thread,
-    /// leaving the live interactive terminal tab and its worktree open for inspection / follow-up.
+    /// Captures the final live run output and computes Git diff stats off the UI thread,
+    /// leaving the live tab and its worktree open for inspection / follow-up.
     fn finalize_live_run(&mut self, auto_id: &str, cancelled: bool, mut exit_ok: bool, mut last_err: Option<String>) {
         let Some(act) = self.active_automation_runs.get_mut(auto_id) else { return };
         let Some(live) = act.live.as_mut() else { return };
@@ -3752,9 +3688,14 @@ impl App {
         if let Some(pid) = pane_id
             && let Some(pane) = self.panes.get(&pid)
         {
+            if !cancelled && exit_ok && let Some(chat) = self.chats.get_mut(&pid) {
+                chat.automation_owner = Some((auto_id.to_string(), chat.next_item_id));
+            }
             pane_session = pane.agent_session.clone();
             pane_last_words = pane.last_words.clone();
-            let tail = pane.screen_tail(120);
+            let tail = if self.chats.contains_key(&pid) {
+                self.chat_preview_lines(pid, 120).join("\n")
+            } else { pane.screen_tail(120) };
             if !tail.trim().is_empty() {
                 final_lines = tail
                     .lines()
@@ -3770,6 +3711,7 @@ impl App {
         }
         if exit_ok
             && !cancelled
+            && !tc_chat::supported(run_agent)
             && let Some(reason) = detect_headless_failure(&final_lines)
         {
             exit_ok = false;
@@ -3940,12 +3882,7 @@ impl App {
             active.cancel_now();
         }
         if is_live {
-            if let Some(pid) = live_pane
-                && let Some(pane) = self.panes.get_mut(&pid)
-            {
-                pane.clear_pending_command();
-                pane.write(vec![0x03]);
-            }
+            if let Some(pid) = live_pane { self.interrupt_live_pane(pid); }
             self.finalize_live_run(auto_id, true, false, Some("Run stopped by user".into()));
         }
         self.toast(t("Stopping automation run…").into());
@@ -4078,7 +4015,7 @@ impl App {
                 // Antigravity CLI), so opening the run goes to it instead of a second agent.
                 if let Some((pid, sid)) = live_conversation
                     && let Some(pane) = self.panes.get_mut(&pid)
-                    && pane.alive()
+                    && pane.is_live()
                     && pane.agent_session.is_none()
                     // Its agent still there (a shell it left holds no conversation).
                     && (pane.tracker.agent.is_some() || matches!(pane.tracker.fg, tc_core::status::Foreground::Program { agent: Some(_), .. }))
@@ -4148,7 +4085,7 @@ impl App {
         });
         let live = run.live_pane.and_then(|id| {
             let p = self.panes.get(&id)?;
-            let agent_there = p.alive()
+            let agent_there = p.is_live()
                 && (p.tracker.agent.is_some() || matches!(p.tracker.fg, tc_core::status::Foreground::Program { agent: Some(_), .. }));
             let since_run = running || p.agent_started_at.zip(finished).is_some_and(|(started, finished)| started <= finished);
             Some((id, p.project, agent_there && since_run && p.agent_session.is_none()))
@@ -4321,12 +4258,7 @@ impl App {
             if let Some(pf) = active.live.as_ref().and_then(|l| l.prompt_file.as_ref()) {
                 remove_prompt_files(pf);
             }
-            if let Some(pid) = active.live_pane
-                && let Some(pane) = self.panes.get_mut(&pid)
-            {
-                pane.clear_pending_command();
-                pane.write(vec![0x03]);
-            }
+            if let Some(pid) = active.live_pane { self.interrupt_live_pane(pid); }
             self.cleanup_automation_mcp(active.mcp_pane);
         }
         let name = self.automations.iter().find(|a| a.id == auto_id).map(|a| a.name.clone());

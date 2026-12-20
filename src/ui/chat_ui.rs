@@ -25,6 +25,7 @@ use crate::ui::chat_autocomplete::{
 use crate::ui::{agent_logo, icons, style};
 
 mod models;
+mod overview;
 mod rich_text;
 use rich_text::render_inline_markdown_label;
 mod sessions;
@@ -158,6 +159,12 @@ impl App {
         rect: Rect,
         is_focused: bool,
     ) {
+        // Retain unsupported legacy session IDs without running a CLI or a shell.
+        if let Some(chat) = self.chats.get(&pane_id).filter(|c| !tc_chat::supported(c.agent)) {
+            let title = crate::i18n::tf("{} · This saved provider has no native chat driver.", &[chat.agent.label()]);
+            ui.painter_at(rect).text(rect.center(), Align2::CENTER_CENTER, title, style::medium(14.0), style::pal(ui).text_muted);
+            return;
+        }
         // Lazily initialize ChatSession & spawn driver on first view.
         self.ensure_chat_session(pane_id);
         if self
@@ -166,6 +173,31 @@ impl App {
             .is_some_and(|c| c.driver.is_none() && c.last_error.is_none() && !c.handoff_syncing)
         {
             self.ensure_chat_driver(pane_id);
+        }
+
+        // The worker stays connected while the parent controls it. Render the native feed
+        // without composer, retry buttons, shortcuts or attachment drop targets.
+        if self.team.read_only(pane_id) {
+            let width = (rect.width() - 32.0).clamp(1.0, MAX_COL_W);
+            let pad = ((rect.width() - width) * 0.5).max(0.0);
+            if ui.input(|i| i.pointer.primary_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))) && !is_focused {
+                self.actions.push(Action::FocusPane(pane_id));
+            }
+            if let Some(w) = self.team.link(pane_id) {
+                let label = self.team.state(pane_id).unwrap_or("starting");
+                let title = format!("{}  ·  {}", w.provider.label(), super::session_tree::worker_status(label));
+                ui.painter_at(rect).text(rect.left_top()+vec2(pad,18.0), Align2::LEFT_CENTER, title, style::medium(13.0), style::pal(ui).text_muted);
+            }
+            let feed = Rect::from_min_max(pos2(rect.left(), (rect.top()+36.0).min(rect.bottom())), rect.max);
+            if self.chats.get(&pane_id).is_some_and(|c| c.items.is_empty()) {
+                let label = if self.team.model_mismatch(pane_id) { t("Model mismatch") }
+                    else if let Some(error) = self.chats[&pane_id].last_error.as_deref() { error }
+                    else if self.chats[&pane_id].driver_ready { t("Waiting for a task") } else { t("Connecting…") };
+                ui.painter_at(feed).text(feed.center(), Align2::CENTER_CENTER, label, style::medium(14.0), style::pal(ui).text_muted);
+            } else {
+                self.render_chat_feed(ui, pane_id, feed, pad, width);
+            }
+            return;
         }
 
         let p = style::pal(ui);
@@ -824,6 +856,7 @@ impl App {
         if stick {
             chat.scroll_snap_frames = chat.scroll_snap_frames.max(2);
         }
+        let read_only = self.team.read_only(pane_id);
         let mut feed_actions = FeedActions::default();
 
         ui.scope_builder(UiBuilder::new().max_rect(feed_rect), |ui| {
@@ -844,6 +877,11 @@ impl App {
                         ui.set_width(col_w);
                         ui.set_max_width(col_w);
                         ui.spacing_mut().item_spacing.y = 0.0;
+                        // Keep the scroll area enabled even when the parent owns the session.
+                        if read_only {
+                            ui.disable();
+                            ui.style_mut().visuals.disabled_alpha = 1.0;
+                        }
                         render_chat_items(
                             ui,
                             chat,

@@ -1252,8 +1252,10 @@ impl App {
             "expect-fill" => {
                 let id: u64 = arg.trim().parse().unwrap_or(0);
                 let want = if self.view == tc_core::model::View::Grid {
-                    let cell = tc_term::widget::cell_size(&self.ctx, self.settings.font_size * crate::ui::grid::TILE_FONT);
-                    devtest::rect_of(&format!("tile-pane:{id}")).map(|r| tc_term::widget::grid_for(r, cell))
+                    devtest::rect_of(&format!("tile-pane:{id}")).map(|r| {
+                        let size = crate::ui::grid::tile_font(self.settings.font_size, r);
+                        tc_term::widget::grid_for(r, tc_term::widget::cell_size(&self.ctx, size))
+                    })
                 } else {
                     self.panes.get(&id).and_then(|p| p.view.grid)
                 };

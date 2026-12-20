@@ -100,6 +100,7 @@ pub async fn run(
     let mut effort_config_id: Option<String> = None;
     let mut mode_config_id: Option<String> = None;
     let mut active_config_req: Option<i64> = None;
+    let mut pending_ready = None;
     let mut pending_config_queue: VecDeque<QueuedAcpConfig> = VecDeque::new();
     let mut pending_perm_reqs: HashMap<String, Value> = HashMap::new();
     let mut suppressed_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -225,42 +226,24 @@ pub async fn run(
                     let id_num = v.get("id").and_then(Value::as_i64);
                     if let Some(err) = v.get("error") {
                         let was_cfg = id_num.is_some() && id_num == active_config_req;
-                        if was_cfg {
-                            active_config_req = None;
-                            if let Some(ref s) = session_id {
-                                dispatch_next_acp_config(
-                                    &proc,
-                                    s,
-                                    &mut next_id,
-                                    &mut active_config_req,
-                                    &mut pending_config_queue,
-                                );
-                                // Never orphan a queued prompt when a config update fails!
-                                if active_config_req.is_none()
-                                    && prompt_req_id.is_none()
-                                    && let Some((prompt, attachments)) = queued_prompt.take()
-                                {
-                                    let pid = next_id();
-                                    prompt_req_id = Some(pid);
-                                    emit(ChatEvent::TurnStarted { turn_id: None });
-                                    let blocks = build_acp_prompt_blocks(&prompt, &attachments, supports_images);
-                                    let _ = proc.send_json(&json!({
-                                        "jsonrpc": "2.0",
-                                        "id": pid,
-                                        "method": "session/prompt",
-                                        "params": {
-                                            "sessionId": s,
-                                            "prompt": blocks
-                                        }
-                                    }));
-                                }
-                            }
-                        }
                         let msg = err
                             .get("message")
                             .and_then(Value::as_str)
                             .unwrap_or("ACP server error")
                             .to_string();
+                        if was_cfg {
+                            // Never run a waiting task on the previous tier.
+                            let startup = pending_ready.take().is_some();
+                            active_config_req = None;
+                            pending_config_queue.clear();
+                            if queued_prompt.take().is_some() {
+                                emit(ChatEvent::TurnCompleted { error: Some(msg), usage: None });
+                            } else {
+                                emit(ChatEvent::Error(msg));
+                            }
+                            if startup { break; }
+                            continue;
+                        }
                         if id_num == session_req_id && session_req_was_load {
                             emit(ChatEvent::Error(format!("Could not resume Antigravity session: {msg}")));
                             break;
@@ -357,6 +340,10 @@ pub async fn run(
                             emit(ChatEvent::Error("Antigravity returned a different session. Resume cancelled.".into()));
                             break;
                         }
+                        if sid.as_deref().is_none_or(str::is_empty) {
+                            emit(ChatEvent::Error("Antigravity did not return a session ID.".into()));
+                            break;
+                        }
                         session_id = sid.clone();
 
                         let parsed = parse_acp_session_config(cfg.agent, result, true);
@@ -419,7 +406,9 @@ pub async fn run(
                         caps.supports_modes = !parsed.modes.is_empty();
                         caps.supports_images = supports_images;
 
-                        emit(ChatEvent::Ready {
+                        // Wait for the startup options to settle before the parent or
+                        // scheduler can observe readiness and submit its first task.
+                        let ready = ChatEvent::Ready {
                             session_id: sid.clone(),
                             models: parsed.models,
                             current_model: effective_model.clone(),
@@ -428,10 +417,7 @@ pub async fn run(
                             modes: parsed.modes,
                             current_mode: effective_mode.clone(),
                             capabilities: caps,
-                        });
-                        if !replay_items.is_empty() {
-                            emit(ChatEvent::HistoryReplayed(std::mem::take(&mut replay_items)));
-                        }
+                        };
                         session_req_was_load = false;
 
                         // Apply desired preferences (or replace a stale tier-invalid server model)
@@ -481,8 +467,15 @@ pub async fn run(
                                 &mut active_config_req,
                                 &mut pending_config_queue,
                             );
-                            if active_config_req.is_none()
-                                && let Some((prompt, attachments)) = queued_prompt.take()
+                            if active_config_req.is_some() {
+                                pending_ready = Some(ready);
+                                continue;
+                            }
+                            emit(ready);
+                            if !replay_items.is_empty() {
+                                emit(ChatEvent::HistoryReplayed(std::mem::take(&mut replay_items)));
+                            }
+                            if let Some((prompt, attachments)) = queued_prompt.take()
                             {
                                 let pid = next_id();
                                 prompt_req_id = Some(pid);
@@ -528,14 +521,31 @@ pub async fn run(
                                     cfg.mode.as_deref(),
                                     updated.current_mode,
                                 );
-                                emit(ChatEvent::ConfigUpdated {
-                                    models: (!updated.models.is_empty()).then_some(updated.models),
-                                    current_model: updated.current_model,
-                                    efforts: Some(updated.efforts),
-                                    current_effort: updated.current_effort,
-                                    modes: (!updated.modes.is_empty()).then_some(updated.modes),
-                                    current_mode: cur_mode,
-                                });
+                                if let Some(ChatEvent::Ready { models, current_model, efforts, current_effort,
+                                    modes, current_mode, .. }) = pending_ready.as_mut()
+                                {
+                                    if !updated.models.is_empty() { *models = updated.models; }
+                                    if !updated.efforts.is_empty() { *efforts = updated.efforts; }
+                                    if !updated.modes.is_empty() { *modes = updated.modes; }
+                                    if updated.current_model.is_some() { *current_model = updated.current_model; }
+                                    if updated.current_effort.is_some() { *current_effort = updated.current_effort; }
+                                    if cur_mode.is_some() { *current_mode = cur_mode; }
+                                } else {
+                                    emit(ChatEvent::ConfigUpdated {
+                                        models: (!updated.models.is_empty()).then_some(updated.models),
+                                        current_model: updated.current_model,
+                                        efforts: Some(updated.efforts),
+                                        current_effort: updated.current_effort,
+                                        modes: (!updated.modes.is_empty()).then_some(updated.modes),
+                                        current_mode: cur_mode,
+                                    });
+                                }
+                            }
+                            if let Some(ready) = pending_ready.take() {
+                                emit(ready);
+                                if !replay_items.is_empty() {
+                                    emit(ChatEvent::HistoryReplayed(std::mem::take(&mut replay_items)));
+                                }
                             }
                             if prompt_req_id.is_none()
                                 && let Some(ref s) = session_id

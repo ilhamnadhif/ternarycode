@@ -300,6 +300,25 @@ impl Tracker {
         now.saturating_duration_since(self.fg_since)
     }
 
+    fn new_ask(&mut self) {
+        loop {
+            self.ask = ASKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            if self.ask != 0 { break; }
+        }
+    }
+
+    /// Native chat identifies distinct requests itself. Do not debounce two different
+    /// requests just because they arrived close together, as we do with terminal signals.
+    pub fn chat_attention(&mut self, status: Status, message: Option<String>, now: Instant) {
+        self.new_ask();
+        self.asked_at = Some(now);
+        self.since = now;
+        self.status = status;
+        self.source = Source::None;
+        self.unseen = true;
+        self.message = message;
+    }
+
     fn set(&mut self, status: Status, source: Source, attention: bool, now: Instant) -> bool {
         if attention {
             // Asked again in the same status: the open question reported a moment later, or a
@@ -310,12 +329,7 @@ impl Tracker {
                     _ => self.unseen,
                 };
             if !again {
-                let next = ASKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-                self.ask = if next == 0 {
-                    ASKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
-                } else {
-                    next
-                };
+                self.new_ask();
             }
             self.asked_at = Some(now);
         }
@@ -585,6 +599,29 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinct_chat_requests_notify_even_when_the_status_does_not_change() {
+        let now = Instant::now();
+        let mut t = Tracker::new(now);
+        t.set_focused(true, now);
+        t.chat_attention(Status::NeedsInput, Some("Choose one".into()), now);
+        let first = t.ask;
+        assert_ne!(first, 0);
+        t.mark_seen(now);
+        assert!(!t.wants_attention());
+        assert_eq!(t.status, Status::NeedsInput);
+        t.chat_attention(Status::NeedsInput, Some("Choose another".into()), now);
+        assert!(t.wants_attention());
+        assert_ne!(first, t.ask);
+        let second = t.ask;
+        t.set_focused(false, now);
+        t.chat_attention(Status::Done, None, now);
+        assert_ne!(second, t.ask);
+        assert!(t.wants_attention());
+        t.set_focused(true, now);
+        assert!(!t.wants_attention());
+    }
 
     fn prog(name: &str, agent: Option<AgentKind>) -> Event {
         Event::Foreground(Foreground::Program {

@@ -1292,19 +1292,23 @@ impl App {
     /// Gives panes these grid sizes (terminal and PTY); a pane already that size is left alone.
     pub fn resize_panes(&mut self, ctx: &egui::Context, sizes: Vec<(PaneId, tc_term::core::GridSize)>) {
         let cell = tc_term::widget::cell_size(ctx, self.settings.font_size);
-        let ppp = ctx.pixels_per_point();
-        let cell_px = ((cell.x * ppp).round(), (cell.y * ppp).round());
         for (id, size) in sizes {
-            let Some(pane) = self.panes.get_mut(&id) else { continue };
-            let now = {
-                use tc_term::alacritty_terminal::grid::Dimensions;
-                let term = pane.shared.term.lock();
-                tc_term::core::GridSize { cols: term.columns(), rows: term.screen_lines() }
-            };
-            if now != size {
-                tc_term::core::resize(&pane.shared, size, cell_px.0, cell_px.1);
-                pane.resize_pty(size, size.cols as u32 * cell_px.0 as u32, size.rows as u32 * cell_px.1 as u32);
-            }
+            self.resize_terminal(ctx, id, size, cell);
+        }
+    }
+
+    pub(crate) fn resize_terminal(&mut self, ctx: &egui::Context, id: PaneId, size: tc_term::core::GridSize, cell: egui::Vec2) {
+        let Some(pane) = self.panes.get_mut(&id).filter(|p| p.mode == tc_core::model::PaneMode::Terminal) else { return };
+        let now = {
+            use tc_term::alacritty_terminal::grid::Dimensions;
+            let term = pane.shared.term.lock();
+            tc_term::core::GridSize { cols: term.columns(), rows: term.screen_lines() }
+        };
+        if now != size {
+            let ppp = ctx.pixels_per_point();
+            let cell_px = ((cell.x * ppp).round(), (cell.y * ppp).round());
+            tc_term::core::resize(&pane.shared, size, cell_px.0, cell_px.1);
+            pane.resize_pty(size, size.cols as u32 * cell_px.0 as u32, size.rows as u32 * cell_px.1 as u32);
         }
     }
 
@@ -1434,7 +1438,6 @@ impl App {
                 self.next_id = self.next_id.max(pane.id + 1);
             }
         }
-        let presets = self.settings.presets();
         let valid_profiles = self.effective_profiles();
         for saved in ws.projects {
             let mut project = Project::from_save(&saved);
@@ -1463,39 +1466,32 @@ impl App {
                                 .iter()
                                 .any(|p| p.id == *id && info.agent.is_none_or(|a| p.agent == a))
                     });
-                    if let Some(agent) = info.agent {
-                        let preset = info
-                            .preset
-                            .as_ref()
-                            .and_then(|pid| presets.iter().find(|p| &p.id == pid && p.agent == Some(agent)))
-                            .or_else(|| presets.iter().find(|p| p.agent == Some(agent)));
-                        if let Some(command) = preset.and_then(|p| {
-                            let exact = info.session_id.as_deref().and_then(|s| tc_agent::sessions::resume_command(agent, &p.command, s));
-                            if exact.is_some() {
-                                pane.agent_session.clone_from(&info.session_id);
-                            }
-                            // Never resume another worker's "most recent" conversation.
-                            exact.or_else(|| info.worker.is_none().then(|| p.resume.clone().unwrap_or_else(|| p.command.clone())))
-                        })
-                        {
-                            pane.resume = Some((agent, command));
-                            pane.last_agent = Some(agent);
-                        }
-                    }
-                    if info.mode == tc_core::model::PaneMode::Chat
-                        && let Some(saved) = &info.chat
-                        && let Some(agent) = saved.agent.or(info.agent).filter(|a| tc_chat::supported(*a))
+                    // Upgrade old AI tabs in place. Preserve the exact session and worker
+                    // relationship, never resume the provider's unrelated "last" session.
+                    let saved = info.chat.as_ref().filter(|_| info.mode == tc_core::model::PaneMode::Chat);
+                    if let Some(agent) = saved.and_then(|s| s.agent).or(info.agent)
+                        .or_else(|| info.worker.as_ref().map(|w| w.provider))
                     {
-                        pane.mode = info.mode;
+                        pane.mode = tc_core::model::PaneMode::Chat;
                         pane.first_task.clone_from(&info.prompt_title);
                         pane.resume = None;
                         pane.last_agent = Some(agent);
                         pane.tracker.agent = Some(agent);
-                        pane.agent_session = info.chat_session().map(|(_, id)| id.to_owned());
-                        let mut chat = crate::chat::ChatSession::new(agent, Some(saved), pane.agent_session.clone());
+                        pane.agent_session = saved.and_then(|s| s.session_id.clone()).or_else(|| info.session_id.clone());
+                        let mut chat = crate::chat::ChatSession::new(agent, saved, pane.agent_session.clone());
+                        if saved.is_none() {
+                            chat.mode = self.default_chat_mode_for(agent);
+                            if let Some(w) = &info.worker {
+                                let (model, effort) = crate::model_catalog::chat_selection(agent, w.model.as_deref(), w.effort.as_deref());
+                                chat.model = model.map(str::to_owned);
+                                chat.effort = effort.map(str::to_owned);
+                            }
+                        }
                         chat.needs_rehydrate = chat.session_id.is_some();
                         // A removed or disabled account must never silently fall through to a different login.
-                        if info.profile.as_ref().is_some_and(|id| !valid_profiles.iter()
+                        if !tc_chat::supported(agent) {
+                            chat.last_error = Some(t("This saved provider has no native chat driver.").into());
+                        } else if info.profile.as_ref().is_some_and(|id| !valid_profiles.iter()
                             .any(|p| &p.id == id && p.agent == agent && p.enabled)) {
                             pane.active_profile.clone_from(&info.profile);
                             chat.last_error = Some(t("This account is unavailable. Select another account.").into());
@@ -2165,11 +2161,6 @@ impl App {
             "Not connected: {}.\nTernaryCode can't tell when they need you: they were started without its hooks. Connect installs the hooks (you see the change first); then restart those agents.",
             &[&names.join(", ")],
         )
-    }
-
-    /// Fast allocation-free count of panes needing attention (matches `attention_queue().len()`).
-    pub fn attention_count(&self) -> usize {
-        self.panes.values().filter(|p| p.tracker.wants_attention()).count()
     }
 
     pub fn attention_queue(&self) -> Vec<Entry> {
@@ -3687,6 +3678,29 @@ impl App {
         Some(new)
     }
 
+    /// Allocate a conversation without altering the selected tab or the project account.
+    /// Background tasks and child sessions must not take focus from the parent.
+    pub(crate) fn native_pane(&mut self, ctx: &egui::Context, project: ProjectId, cwd: PathBuf,
+        preset: &Preset, profile: Option<String>, settings: &tc_core::model::ChatPaneSave,
+    ) -> PaneId {
+        let agent = preset.agent.expect("native provider");
+        debug_assert!(tc_chat::supported(agent));
+        let id = self.new_id();
+        let size = self.grid_in(&Layout::Pane(0), 0);
+        let mut pane = Pane::new(id, project, cwd, size, &self.spawn_ctx(ctx, None), false);
+        pane.mode = tc_core::model::PaneMode::Chat;
+        pane.preset = Some(preset.id.clone());
+        pane.active_profile = profile;
+        pane.tracker.agent = Some(agent);
+        pane.last_agent = Some(agent);
+        pane.agent_session.clone_from(&settings.session_id);
+        let mut chat = crate::chat::ChatSession::new(agent, Some(settings), settings.session_id.clone());
+        chat.needs_rehydrate = chat.session_id.is_some();
+        self.chats.insert(id, chat);
+        self.panes.insert(id, pane);
+        id
+    }
+
     /// Native conversations never spawn a shell, even briefly. A new tab owns its driver.
     pub(crate) fn create_native_tab(
         &mut self, ctx: &egui::Context, project: ProjectId, agent: AgentKind,
@@ -3701,18 +3715,9 @@ impl App {
         let profile = profile.or_else(|| self.preferred_profile_for(agent, Some(project)).map(|p| p.id));
         if !self.launch_account_available(agent, profile.as_deref()) { return None; }
         let preset = self.preset_for_agent(agent);
-        let id = self.new_id();
-        let size = self.grid_in(&Layout::Pane(0), 0);
-        let mut pane = Pane::new(id, project, cwd, size, &self.spawn_ctx(ctx, None), false);
-        pane.mode = tc_core::model::PaneMode::Chat;
-        pane.preset = Some(preset.id.clone());
-        pane.active_profile = profile.clone();
-        pane.tracker.agent = Some(agent);
-        pane.last_agent = Some(agent);
-        let mut chat = crate::chat::ChatSession::new(agent, None, None);
-        chat.mode = self.default_chat_mode_for(agent);
-        self.chats.insert(id, chat);
-        self.panes.insert(id, pane);
+        let id = self.native_pane(ctx, project, cwd, &preset, profile.clone(), &tc_core::model::ChatPaneSave {
+            agent: Some(agent), mode: self.default_chat_mode_for(agent), ..Default::default()
+        });
         let pr = self.project_mut(project).unwrap();
         pr.preset = Some(preset.id);
         pr.active_profile = profile;
@@ -3945,7 +3950,7 @@ impl App {
             && let Some(pane) = self
                 .panes
                 .values()
-                .find(|p| p.alive() && p.tracker.agent.or(p.last_agent) == preset.agent
+                .find(|p| p.is_live() && p.tracker.agent.or(p.last_agent) == preset.agent
                     && p.agent_session.as_deref() == Some(id.as_str()))
                 .map(|p| p.id)
         {
@@ -3957,6 +3962,30 @@ impl App {
             }
             self.ensure_terminals_visible();
             self.focus_pane(pane);
+            return;
+        }
+        if let Some(agent) = preset.agent {
+            if !tc_chat::supported(agent) {
+                self.toast_err(t("Native chat supports Codex, Claude Code and Antigravity.").into());
+                return;
+            }
+            let Some(project) = self.command_project() else { return };
+            let session = match &launch {
+                crate::actions::Launch::Session(id) => Some(id.clone()),
+                _ => None,
+            };
+            let Some(id) = self.create_native_tab(ctx, project, agent, explicit_profile, session) else { return };
+            self.panes.get_mut(&id).unwrap().preset = Some(preset.id);
+            match launch {
+                crate::actions::Launch::Model(m) => {
+                    let (model, effort) = crate::model_catalog::chat_selection(agent, Some(&m.id), m.effort.as_deref());
+                    let chat = self.chats.get_mut(&id).unwrap();
+                    chat.model = model.map(str::to_owned);
+                    chat.effort = effort.map(str::to_owned);
+                }
+                crate::actions::Launch::Last => self.chat_open_sessions(id),
+                _ => {}
+            }
             return;
         }
         let crowded = self
@@ -3990,72 +4019,20 @@ impl App {
             (None, None) => self.split(ctx, SplitDir::Horizontal),
         };
         let Some(pane) = pane else {
-            self.toast_err(t("Could not open a terminal for this agent.").into());
+            self.toast_err(t("Could not open a shell.").into());
             return;
         };
         // An explicit launch must reveal its destination even from Overview or the editor.
         if place.is_some() { self.focus_pane(pane); } else { self.ensure_terminals_visible(); }
-        let base = match &launch {
-            crate::actions::Launch::Model(m) => Some(m.command(&preset)),
-            crate::actions::Launch::Last => preset.resume.clone().filter(|r| !r.trim().is_empty()),
-            crate::actions::Launch::Session(id) => {
-                preset.agent.and_then(|a| tc_agent::sessions::resume_command(a, &preset.command, id))
-            }
-            crate::actions::Launch::New => None,
-        }
-        .unwrap_or_else(|| preset.command.clone());
+        // Only a plain shell preset reaches this path.
         if let Some(p) = place {
             self.last_agent_place = if p == 4 { 0 } else { p };
         }
-        let proj_id = self.panes.get(&pane).map(|p| p.project);
-        let profile = preset
-            .agent
-            .filter(|a| crate::profiles::supports_profile(*a))
-            .and_then(|a| {
-                explicit_profile
-                    .as_deref()
-                    .and_then(|id| self.profile_by_id(id))
-                    .filter(|p| p.enabled && p.agent == a)
-                    .or_else(|| self.preferred_profile_for(a, proj_id))
-            });
-        // Ensure Antigravity CLI's plugin is ready before launching `agy`, unless opted out.
-        if preset.agent == Some(AgentKind::Antigravity)
-            && !cfg!(test)
-            && std::env::var_os("TERNARYCODE_DATA_DIR").is_none()
-            && self.settings.browser_agents
-            && self.settings.integrations.get(AgentKind::Antigravity.slug()) != Some(&Integration::Off)
-            && self.hook_bin.bin.exists()
-            && let Some(hooks_path) = Self::agent_config_path(AgentKind::Antigravity)
-            && let Ok(record) = integrate::sync_antigravity_plugin(&self.hook_bin, &hooks_path)
-        {
-            let _ = tc_core::persist::save_json(&Self::install_record_path(AgentKind::Antigravity), &record);
-            self.invalidate_installed_cache(Some(AgentKind::Antigravity));
-            if !self.settings.integrations.contains_key(AgentKind::Antigravity.slug()) {
-                self.settings.integrations.insert(AgentKind::Antigravity.slug().into(), Integration::Installed);
-            }
-        }
         let mut project = None;
-        let command = self.launch_command_for_profile(&preset, &base, profile.as_ref());
-        let command = if preset.agent == Some(AgentKind::OpenCode)
-            && let crate::actions::Launch::Model(m) = &launch && let Some(level) = &m.effort
-        {
-            match crate::model_catalog::opencode_variant(pane, &m.id, level, &command) {
-                Ok(command) => command,
-                Err(e) => { self.toast(e); return; }
-            }
-        } else { command };
+        let command = self.launch_command_for_profile(&preset, &preset.command, None);
         if let Some(p) = self.panes.get_mut(&pane) {
             p.preset = Some(preset.id.clone());
-            p.active_profile = profile.as_ref().map(|x| x.id.clone());
-            if let Some(agent) = preset.agent {
-                p.last_agent = Some(agent);
-            }
-            if let crate::actions::Launch::Session(id) = &launch {
-                // Named at once as the session lists name it.
-                p.forget_conversation_name();
-                p.agent_session = Some(id.clone());
-                p.title_due = Some(Instant::now());
-            }
+            p.active_profile = None;
             p.resume = None;
             p.rate_limit = None;
             p.last_limit_sig = None;
@@ -4067,15 +4044,8 @@ impl App {
             p.limit_ignore_until = None;
             p.turn_started_output_seq = p.output_seq;
             p.last_limit_scan_seq = p.output_seq;
-            if matches!(launch, crate::actions::Launch::Session(_) | crate::actions::Launch::Last) {
-                p.mark_session_resuming();
-            } else {
-                p.limit_wait_new_turn = false;
-            }
+            p.limit_wait_new_turn = false;
             p.type_command(command);
-            if place.is_some() && let Some(agent) = preset.agent.filter(|a| *a != AgentKind::Custom) {
-                p.launch_watch = Some((agent, Instant::now()));
-            }
             project = Some(p.project);
         }
         if let Some(project) = project {
@@ -4083,7 +4053,7 @@ impl App {
                 crate::profiles::LogLevel::Info,
                 Some(project),
                 Some(pane),
-                profile.as_ref().map(|x| x.id.clone()),
+                None,
                 tf("Requested launch of {}", &[&preset.name]),
             );
             self.actions
@@ -4213,62 +4183,13 @@ impl App {
     }
 
     fn resume(&mut self, ctx: &egui::Context, pane: PaneId) {
-        self.wake(ctx, pane);
-        let presets = self.presets();
-        let Some((proj_id, agent, command, pane_preset, pane_profile)) = self.panes.get(&pane).and_then(|p| {
-            let (agent, command) = p.resume.clone()?;
-            Some((p.project, agent, command, p.preset.clone(), p.active_profile.clone()))
-        }) else {
-            return;
-        };
-        if !self.launch_account_available(agent, pane_profile.as_deref()) {
-            return;
-        }
-        let preset = pane_preset
-            .as_ref()
-            .and_then(|id| presets.iter().find(|x| &x.id == id))
-            .or_else(|| presets.iter().find(|x| x.agent == Some(agent)))
-            .cloned()
-            .unwrap_or_else(|| self.preset_for_agent(agent));
-        let profile = if crate::profiles::supports_profile(agent) {
-            pane_profile
-                .as_deref()
-                .and_then(|id| self.profile_by_id(id))
-                .filter(|p| p.enabled && p.agent == agent)
-                .or_else(|| self.preferred_profile_for(agent, Some(proj_id)))
-        } else {
-            None
-        };
-        let worker = self.team.link(pane);
-        let command = worker
-            .filter(|link| link.provider == agent)
-            .and_then(|link| {
-                let id = self.panes.get(&pane)?.agent_session.as_deref()?;
-                let program = crate::orchestration::worker_program(link, &preset.command);
-                tc_agent::sessions::resume_command(agent, &program, id)
-            })
-            .unwrap_or(command);
-        let command = if worker.is_some() {
-            crate::orchestration::worker_options(agent, &command, &self.panes[&pane].cwd)
-        } else { command };
-        let typed = self.launch_command_for_profile_ex(&preset, &command, profile.as_ref(), worker.is_none());
-        let typed = if worker.is_some() { crate::orchestration::quiet_worker(self, agent, typed) } else { typed };
-        let typed = if agent == AgentKind::OpenCode && let Some(link) = worker
-            && let (Some(model), Some(level)) = (&link.model, &link.effort)
-        {
-            match crate::model_catalog::opencode_variant(pane, model, level, &typed) {
-                Ok(command) => command,
-                Err(e) => { self.toast(e); return; }
+        if let Some((agent, _)) = self.panes.get(&pane).and_then(|p| p.resume.as_ref()) {
+            if !tc_chat::supported(*agent) {
+                self.toast_err(t("This saved provider has no native chat driver.").into());
+                return;
             }
-        } else { typed };
-        if let Some(p) = self.panes.get_mut(&pane) {
-            p.resume = None;
-            p.active_profile = profile.map(|x| x.id);
-            p.mark_session_resuming();
-            p.type_command(typed);
+            self.execute_handoff_to_chat(ctx, pane, false);
         }
-        self.ensure_terminals_visible();
-        self.focus_pane(pane);
     }
 
     pub(crate) fn restart_shell(&mut self, ctx: &egui::Context, id: PaneId) {
@@ -4664,6 +4585,19 @@ impl App {
     }
 
     pub fn dispatch(&mut self, ctx: &egui::Context, action: Action) {
+        // A shortcut or stale popover must respect the same ownership as the composer.
+        match &action {
+            Action::ChatSend { pane, .. } | Action::ChatSteer { pane, .. }
+            | Action::ChatSelectModel { pane, .. } | Action::ChatSelectEffort { pane, .. }
+            | Action::ChatSelectMode { pane, .. } | Action::ChatResolveApproval { pane, .. }
+            | Action::ChatResolveQuestion { pane, .. } | Action::ChatQueuePrompt { pane, .. }
+            | Action::ChatDismissQuestion(pane) | Action::ChatPickAttachment(pane)
+            | Action::ChatCompact(pane) | Action::ChatPasteClipboard(pane)
+            | Action::ChatRetry(pane) | Action::ChatOpenSessions(pane)
+            | Action::ChatProvider(pane, ..) | Action::SetPaneProfile(pane, _)
+                if self.team.read_only(*pane) => return,
+            _ => {}
+        }
         match action {
             Action::AddProject => {
                 self.dialog = Some(Dialog::AddProject {
@@ -5134,7 +5068,8 @@ impl App {
                 if let Some((pane, asks, typing)) = chosen {
                     // Typing into this tile: the keyboard follows to the tab chosen.
                     if typing {
-                        self.focus_request = Some(pane);
+                        self.grid_focus = None;
+                        self.focus_request = (self.pane_mode(pane) == tc_core::model::PaneMode::Terminal).then_some(pane);
                     }
                     self.grid_pick.insert(project, crate::app::GridPick { pane, manual: true, asks });
                 }
@@ -5997,11 +5932,12 @@ impl App {
                 }
             }
             Action::FontBigger | Action::FontSmaller | Action::FontReset
-                if self.view == View::Focus
-                    && self.current_pane().is_some_and(|id| self.pane_mode(id) == tc_core::model::PaneMode::Chat)
-                    && (self.chat_focused(ctx)
-                        || (!self.editor_keyboard && !self.text_field_focused(ctx)
-                            && self.active.and_then(|id| self.project(id)).is_some_and(|p| p.stage_view == crate::project::StageView::Terminal))) =>
+                if (self.view == View::Grid && !self.text_field_focused(ctx) && self.overview_chat_hovered(ctx))
+                    || (self.view == View::Focus
+                        && self.current_pane().is_some_and(|id| self.pane_mode(id) == tc_core::model::PaneMode::Chat)
+                        && (self.chat_focused(ctx)
+                            || (!self.editor_keyboard && !self.text_field_focused(ctx)
+                                && self.active.and_then(|id| self.project(id)).is_some_and(|p| p.stage_view == crate::project::StageView::Terminal)))) =>
             {
                 let size = match action {
                     Action::FontBigger => self.settings.chat_font_size + 1.0,
@@ -6896,6 +6832,7 @@ impl App {
         self.ade_tick(ctx);
         self.finish_model_calls(ctx);
         self.sync_worker_questions();
+        self.sync_chat_workers(ctx);
         self.team.tick(ctx, &mut self.panes);
         self.chat_tick(ctx);
         self.answer_jobs_tick(ctx);

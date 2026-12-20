@@ -11,7 +11,7 @@ use crate::model::{
     ApprovalDecision, ApprovalOption, ChatAgentConfig, ChatAttachment, ChatCommand, ChatEvent,
     ContextUsage, ModelOption, PendingApproval, PendingQuestion, ProviderCapabilities,
     SlashCommand, ToolKind, ToolStatus, TurnMetrics, fallback_models, fallback_modes,
-    is_bypass_mode, parse_plan_steps_json, resolve_effort, resolve_mode_id, resolve_model_id,
+    is_bypass_mode, parse_plan_steps_json, resolve_effort, resolve_mode_id,
 };
 use crate::transport::NdjsonProcess;
 
@@ -114,11 +114,34 @@ pub async fn run(
     let mut assistant_block_open = false;
     let mut emitted_turn_thinking = false;
     let mut last_turn_usage: Option<TurnMetrics> = None;
+    let mut routed_model = None;
     let mut pending_server_reqs: HashMap<String, PendingServerReq> = HashMap::new();
 
     let cwd_str = cfg.cwd.to_string_lossy().to_string();
 
     loop {
+        // Resume and model/list may reply in either order. Validate the
+        // continuation once, after both replies, even for an immediate failover.
+        if thread_attached && model_list_id.is_none()
+            && let Some(tid) = thread_id.as_deref()
+            && let Some(mut pp) = pending_prompt.take()
+        {
+            if pp.model.as_deref().is_none_or(|m| m == "default") {
+                pp.model.clone_from(&current_model);
+            }
+            if let Some(model) = pp.model.as_deref().filter(|m| *m != "default")
+                && known_models.iter().any(|m| m.id != "default")
+                && !known_models.iter().any(|m| m.id.eq_ignore_ascii_case(model))
+            {
+                emit(ChatEvent::TurnCompleted {
+                    error: Some(format!("This Codex account does not list {model}. Choose another account or model to continue.")),
+                    usage: None,
+                });
+            } else {
+                routed_model = None;
+                send_turn_start(&proc, next_id(), tid, &pp, &cwd_str);
+            }
+        }
         tokio::select! {
             maybe_line = proc.stdout_rx.recv() => {
                 let Some(line) = maybe_line else {
@@ -329,6 +352,9 @@ pub async fn run(
                             // A failed resume must not replay a queued turn on an unrelated thread.
                             emit(ChatEvent::Error(format!("Could not resume Codex session: {msg}")));
                             break;
+                        } else if id_num.is_some() && id_num == model_list_id {
+                            emit(ChatEvent::Error(format!("Could not load Codex models: {msg}")));
+                            break;
                         } else if id_num == skills_list_id {
                             skills_list_id = None;
                         } else {
@@ -374,6 +400,9 @@ pub async fn run(
                                 "cwd": cwd_str,
                                 "sandbox": codex_sandbox_mode(resolved_mode.as_deref()),
                             });
+                            if let Some(model) = current_model.as_deref().filter(|m| !m.is_empty() && *m != "default") {
+                                params["model"] = json!(model);
+                            }
                             if let Some(ap) = resolved_mode
                                 .as_deref()
                                 .filter(|m| matches!(*m, "on-request" | "untrusted" | "never"))
@@ -417,13 +446,15 @@ pub async fn run(
                         current_model = cfg
                             .model
                             .as_deref()
-                            .and_then(|w| resolve_model_id(&known_models, w))
+                            .filter(|w| !w.is_empty() && *w != "default")
+                            .map(|w| known_models.iter()
+                                .find(|m| m.id.eq_ignore_ascii_case(w) || m.label.eq_ignore_ascii_case(w))
+                                .map_or_else(|| w.to_owned(), |m| m.id.clone()))
                             .or(parsed.default_model)
                             .or_else(|| known_models.first().map(|m| m.id.clone()));
                         let efforts = known_models
                             .iter()
                             .find(|m| Some(m.id.as_str()) == current_model.as_deref())
-                            .or_else(|| known_models.first())
                             .map(|m| m.efforts.clone())
                             .unwrap_or_default();
                         current_effort = cfg
@@ -479,20 +510,12 @@ pub async fn run(
                             thread_id = Some(tid.to_string());
                             emit(ChatEvent::SessionId(tid.to_string()));
                         }
-                        if let Some(pp) = pending_prompt.take()
-                            && let Some(tid) = thread_id.as_deref()
-                        {
-                            send_turn_start(&proc, next_id(), tid, &pp, &cwd_str);
-                        }
                     } else if id_num == thread_start_id {
                         thread_start_id = None;
                         if let Some(tid) = result.get("thread").and_then(|t| t.get("id")).and_then(Value::as_str) {
                             thread_id = Some(tid.to_string());
                             thread_attached = true;
                             emit(ChatEvent::SessionId(tid.to_string()));
-                            if let Some(pp) = pending_prompt.take() {
-                                send_turn_start(&proc, next_id(), tid, &pp, &cwd_str);
-                            }
                         } else if pending_prompt.take().is_some() {
                             emit(ChatEvent::TurnCompleted {
                                 error: Some("Codex did not return a thread ID".into()),
@@ -570,15 +593,9 @@ pub async fn run(
                                 .and_then(Value::as_str)
                                 .filter(|s| !s.is_empty())
                             {
-                                current_model = Some(to_model.to_string());
-                                emit(ChatEvent::ConfigUpdated {
-                                    models: None,
-                                    current_model: Some(to_model.to_string()),
-                                    efforts: None,
-                                    current_effort: None,
-                                    modes: None,
-                                    current_mode: None,
-                                });
+                                // Server routing describes this turn, not a new
+                                // user choice for subsequent turns or accounts.
+                                routed_model = Some(to_model.to_string());
                             }
                         }
                         "turn/started" => {
@@ -782,7 +799,7 @@ pub async fn run(
                                 None
                             };
                             let dur_ms = turn.and_then(|t| t.get("durationMs")).and_then(Value::as_u64);
-                            let usage = match (last_turn_usage.take(), dur_ms) {
+                            let mut usage = match (last_turn_usage.take(), dur_ms) {
                                 (Some(mut m), d) => {
                                     m.duration_ms = d;
                                     Some(m)
@@ -793,6 +810,9 @@ pub async fn run(
                                 }),
                                 (None, None) => None,
                             };
+                            if let Some(model) = routed_model.take() {
+                                usage.get_or_insert_with(TurnMetrics::default).model_label = Some(model);
+                            }
                             emit(ChatEvent::TurnCompleted { error: err, usage });
                         }
                         "error" => {
@@ -823,10 +843,7 @@ pub async fn run(
                         if let Some(m) = model.clone() { current_model = Some(m.clone()); cfg.model = Some(m); }
                         if let Some(e) = effort.clone() { current_effort = Some(e.clone()); cfg.effort = Some(e); }
                         if let Some(md) = mode.clone() { current_mode = Some(md.clone()); cfg.mode = Some(md); }
-                        let effective_model = current_model
-                            .clone()
-                            .filter(|s| !s.is_empty() && s != "default")
-                            .or_else(|| known_models.first().map(|m| m.id.clone()));
+                        let effective_model = current_model.clone().filter(|s| !s.is_empty() && s != "default");
                         let pp = PendingPrompt {
                             text,
                             attachments,
@@ -840,11 +857,7 @@ pub async fn run(
                         started_tool_ids.clear();
                         assistant_block_open = false;
                         emitted_turn_thinking = false;
-                        if let Some(tid) = thread_id.clone()
-                            && thread_attached
-                        {
-                            send_turn_start(&proc, next_id(), &tid, &pp, &cwd_str);
-                        } else if !init_done || thread_resume_id.is_some() || thread_start_id.is_some() {
+                        if thread_attached || !init_done || thread_resume_id.is_some() || thread_start_id.is_some() {
                             pending_prompt = Some(pp);
                         } else {
                             let sid = next_id();

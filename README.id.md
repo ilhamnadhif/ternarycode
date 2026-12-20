@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Satu workspace native untuk semua project dan AI coding agent Anda.</b><br>
-  Terminal di depan, status setiap agent sekilas pandang, satu Inbox untuk semua yang menunggu Anda, failover multi-akun dengan batas 5 jam &amp; mingguan yang asli, browser yang bisa dikendalikan agent, dan companion ponsel — ditulis dengan Rust untuk macOS, Windows, dan Linux.
+  Chat AI native, tab shell biasa, status setiap agent sekilas pandang, satu Inbox untuk semua yang menunggu Anda, failover multi-akun dengan batas 5 jam &amp; mingguan yang asli, browser yang bisa dikendalikan agent, dan companion ponsel — ditulis dengan Rust untuk macOS, Windows, dan Linux.
 </p>
 
 <p align="center">
@@ -26,21 +26,21 @@
   <a href="README.md">English</a>
 </p>
 
-![Claude Code minta izin menjalankan perintah di storefront: pane diberi cincin kuning, notice menawarkan Reject dan Approve, dan sidebar, Inbox, serta status bar ikut menghitungnya](docs/screenshots/focus.png)
+![Claude Code minta izin menjalankan perintah di storefront: chat native menampilkan permintaan dengan Reject dan Approve, sementara sidebar dan Inbox menandainya perlu perhatian](docs/screenshots/focus.png)
 
-Menjalankan **Claude Code**, **Codex**, **Devin CLI**, **Antigravity CLI (`agy`)**, atau **OpenCode** di banyak project biasanya berarti jendela terminal berserakan, logout-login ulang saat kuota akun habis, dan menebak agent mana yang sedang menunggu. TernaryCode menyatukan semua project, sesi, akun, dan halaman web dalam satu aplikasi native yang cepat.
+Menjalankan **Claude Code**, **Codex**, atau **Antigravity CLI (`agy`)** di banyak project biasanya berarti jendela terminal berserakan, logout-login ulang saat kuota akun habis, dan menebak agent mana yang sedang menunggu. TernaryCode menyatukan semua project, sesi, akun, dan halaman web dalam satu aplikasi native yang cepat.
 
 Tanpa Electron dan tanpa server perantara: terbuka ~0,2 detik, CPU 0% saat diam, dan semua kredensial tetap di mesin Anda.
 
 ## Sorotan
 
-- **Terminal adalah panggung utama.** Tab dan pane terbelah per project; setiap pane menunjukkan apa yang berjalan, statusnya, berapa lama, dan akun yang dipakai. Changes, Files, History, dan Browser terbuka di satu panel di sampingnya (`⇧⌘L`, `⇧⌘E` untuk memenuhi jendela).
-- **Tahu agent mana yang butuh Anda.** Status *Needs input*, *Running*, *Done*, dan *Failed* dari hook agent; pertanyaan muncul sebagai notice dengan **Approve ↵** langsung di pane. **Inbox** berisi semua yang menunggu, `⌘J` melompat ke yang berikutnya.
-- **Semua project sekaligus.** **Overview** (`⌘0`) menampilkan terminal live (dan halaman web) setiap project dalam ubin; ketik langsung di ubin mana pun.
+- **Chat native dan tab shell.** Sesi AI, termasuk sesi anak dan automation AI yang berjalan di tab, terbuka di chat. Klik **+** untuk membuka shell biasa. Changes, Files, History, dan Browser terbuka di satu panel di sampingnya (`⇧⌘L`, `⇧⌘E` untuk memenuhi jendela).
+- **Tahu agent mana yang butuh Anda.** Status *Needs input*, *Running*, *Done*, dan *Failed* muncul bersama chat native; pertanyaan tampil dengan **Approve ↵** di percakapan. **Inbox** berisi semua yang menunggu, `⌘J` melompat ke yang berikutnya.
+- **Semua project sekaligus.** **Overview** (`⌘0`) menampilkan pane aktif (dan halaman web) setiap project; buka pane untuk bekerja di chat atau shell.
 - **Akun tanpa repot logout.** Beberapa akun Claude Code dan Codex dengan login terpisah, pemakaian 5 jam dan mingguan asli dari server, dan failover 1-klik (atau otomatis) yang melanjutkan percakapan yang sama di akun berikutnya.
 - **Browser yang bisa dikendalikan agent** — WebKit, WebView2, atau WebKitGTK — sementara Anda menonton, plus PDF, Word, PowerPoint, Excel, CSV, dan gambar di tempat.
 - **Review lalu kirim.** Diff per run, per branch, atau per commit, draf pesan commit dari file yang dipilih, dan Commit & Push / pull request dengan satu tombol. Worktree memberi tiap agent branch sendiri.
-- **Ponsel Anda** mengikuti agent lewat Wi-Fi: output live, setiap pertanyaan agent sebagai kartu dengan tombol, instruksi lanjutan, dan pindah akun.
+- **Ponsel Anda** mengikuti chat agent lewat Wi-Fi: percakapan live, pertanyaan sebagai kartu dengan tombol, instruksi lanjutan, dan pindah akun.
 
 ## Instalasi
 
@@ -72,7 +72,7 @@ TernaryCode memperbarui dirinya sendiri (`.deb`, `.rpm`, dan `.zip` portabel lew
 ## Mulai cepat
 
 1. **Tambah project**: **+** di sidebar, jatuhkan folder ke jendela, atau jalankan `ternarycode .` di terminal mana pun.
-2. **Jalankan agent** (`⇧⌘A`): Claude Code, Codex, Devin CLI, Antigravity CLI, atau OpenCode, di tab baru, tab ini, atau worktree baru — atau lanjutkan salah satu sesi sebelumnya.
+2. **Jalankan agent** (`⇧⌘A`). Pilih Claude Code, Codex, atau Antigravity di kolom chat. Buka **Sessions** untuk melanjutkan percakapan.
 3. **Jawab di tempat ia bertanya**: Approve atau Reject di pane, atau `⌘J` ke agent berikutnya yang menunggu. Semua yang menunggu ada di **Inbox**.
 4. **Tambahkan akun lain** (opsional): **Settings → Accounts → Add account**, login sekali per akun, geser untuk mengatur urutan failover.
 
@@ -86,29 +86,27 @@ Buka **⋯ → Session tree** di chat utama atau klik kanan sesi di sidebar. Gun
 | --- | --- |
 | **Session** | Percakapan utama. Klik panah di kiri untuk menampilkan atau menyembunyikan sesi terkait. |
 | **Subagent** | Agent internal provider. Klik baris ungu untuk melihat tugas dan status terakhir yang dilaporkan. Beri arahan lewat chat utama. |
-| **Child Session** | Pilih **Delegate to agent**. Di **Session tree**, baca laporan, jawab pertanyaan, kirim tugas lanjutan saat siap, atau buka terminal anak. |
+| **Child Session** | Pilih **Delegate to agent**. Di **Session tree**, baca laporan, jawab pertanyaan, kirim tugas lanjutan saat siap, atau buka chat anak. |
 | **Branch Session** | Setelah giliran chat selesai, pilih **Branch with context**. Pesan pertama membawa cuplikan konteks tanpa draf. Percakapan berjalan sendiri di folder yang sama. |
 | **Worktree** | Pilih **New worktree…** pada proyek Git untuk bekerja di folder terpisah. Sesi di dalamnya dikelompokkan menurut folder. |
 
-Terminal anak awalnya hanya bisa dibaca. **Take control** memberi Anda kendali input dan menghentikan pengiriman tugas dari induk. Selesaikan atau hapus draf lalu pilih **Return control**. Jika induk ditutup atau dibersihkan dengan `/clear`, terminal anak tetap terbuka secara mandiri. Branch tetap bisa digunakan walau sumbernya ditutup.
+Chat anak awalnya hanya bisa dibaca. **Take control** memberi Anda kendali input dan menghentikan pengiriman tugas dari induk. Selesaikan atau hapus draf lalu pilih **Return control**. Jika induk ditutup atau dibersihkan dengan `/clear`, chat anak tetap terbuka secara mandiri. Branch tetap bisa digunakan walau sumbernya ditutup.
 
 **Gunakan delegasi hanya di proyek tepercaya.** Sesi anak otomatis meminta akses penuh, termasuk menjalankan perintah, mengubah file, dan membuka situs tanpa konfirmasi. Codex di sesi anak berjalan tanpa sandbox. Izin sesi utama tidak berubah.
 
-Gunakan `agent_providers` untuk memeriksa CLI yang terpasang, cakupan profil, dan pengaturan sesi anak. Sebelum membuka sesi, gunakan `agent_models` untuk mencocokkan perintah CLI, konfigurasi MCP, dukungan tool pada model, dan pilihan effort dengan tugasnya. Dukungan yang belum diketahui bukan bukti bahwa tool bisa digunakan. Error provider OpenCode dilaporkan ke induk, bukan dianggap sukses saat terminal kembali diam. Anak bisa bertanya lewat `agent_ask`; induk melihat pertanyaan lewat `agent_status` dan membalas lewat `agent_answer` tanpa berpindah tab.
+Gunakan `agent_providers` untuk memeriksa CLI yang terpasang, cakupan profil, dan pengaturan sesi anak. Sebelum membuka sesi, gunakan `agent_models` untuk mencocokkan perintah CLI, konfigurasi MCP, dukungan tool pada model, dan pilihan effort dengan tugasnya. Dukungan yang belum diketahui bukan bukti bahwa tool bisa digunakan. Anak bisa bertanya lewat `agent_ask`; induk melihat pertanyaan lewat `agent_status` dan membalas lewat `agent_answer` tanpa berpindah tab.
 
-Coba minta ke agent utama: **“Pakai `agent_spawn` TernaryCode untuk membuat tiga video dengan tiga sesi Claude Code, model Sonnet dan effort high. Pakai folder output berbeda. Pantau limit dan laporkan hasilnya.”** Setiap sesi anak punya terminal sendiri di bawah induknya di sidebar. Klik untuk membuka, atau klik kanan untuk kembali ke induk atau menutup sesi. Semua memakai folder kerja yang sama, bukan worktree terpisah.
+Coba minta ke agent utama: **“Pakai `agent_spawn` TernaryCode untuk membuat tiga video dengan tiga sesi Claude Code, model Sonnet dan effort high. Pakai folder output berbeda. Pantau limit dan laporkan hasilnya.”** Setiap sesi anak punya tab chat sendiri di bawah induknya di sidebar. Klik untuk membuka, atau klik kanan untuk kembali ke induk atau menutup sesi. Semua memakai folder kerja yang sama, bukan worktree terpisah.
 
-Cari ID model lewat **Run agent → Model** atau `agent_models`. Untuk membuka sesi kosong, panggil `agent_spawn` tanpa `prompt`. Induk bisa memantau lewat `agent_status`, mengirim tugas lanjutan lewat `agent_send`, membuka terminal anak lewat `agent_focus`, dan menutupnya lewat `agent_close`. Anak mengirim hasil dengan `agent_report`. Setelah restart, hierarki dipulihkan dan sesi anak bisa dilanjutkan jika ID percakapannya diketahui. [Contoh perintah dan batasan](docs/terminal-agents.md).
-
-**Devin CLI** memakai login lokal. Di **Settings → Agents**, MCP only mendaftarkan server khusus pane di `mcp_config.json` pengguna Devin. Install juga menambahkan hook status. Lihat kredit dan ACU dengan `/usage` di Devin.
+Cari ID model lewat pemilih model di chat atau `agent_models`. Untuk membuka sesi kosong, panggil `agent_spawn` tanpa `prompt`. Induk bisa memantau lewat `agent_status`, mengirim tugas lanjutan lewat `agent_send`, membuka chat anak lewat `agent_focus`, dan menutupnya lewat `agent_close`. Anak mengirim hasil dengan `agent_report`. Setelah restart, hierarki dipulihkan dan sesi anak bisa dilanjutkan jika ID percakapannya diketahui. [Contoh perintah dan batasan](docs/terminal-agents.md).
 
 ### Workspace
 
-![Changes di samping terminal: file yang diubah run ini, diff per hunk, dan draf pesan commit dari file yang dipilih](docs/screenshots/changes.png)
+![Changes di samping pane kerja: file yang diubah run ini, diff per hunk, dan draf pesan commit dari file yang dipilih](docs/screenshots/changes.png)
 
 - **Sidebar**: Search (`⌘K` mencari apa saja), Inbox, Overview, lalu project Anda dengan urutan yang Anda pilih (`⌥⌘↑` / `⌥⌘↓`, `⌘1`–`⌘9`). Project terpilih menampilkan sesi dan worktree-nya.
-- **Pane** menampilkan agent, status, timer, dan akun. Pertanyaan dan hasil agent muncul di sidebar dan Inbox tanpa mengubah ukuran terminal. Batas pemakaian, error, dan tombol melanjutkan sesi tetap di pane.
-- **Panel kanan**: **Changes** (run ini, branch, commit terakhir), **Files** (tree dan editor dengan language server), **History** (commit, pull request, fetch), **Browser**. `⇧⌘E` memenuhi jendela; `⌥⌘Z` (Zen) hanya menampilkan terminal.
+- **Pane** menampilkan agent, status, timer, dan akun. Pertanyaan dan hasil agent muncul di sidebar dan Inbox. Batas pemakaian, error, dan tombol melanjutkan sesi tetap di chat.
+- **Panel kanan**: **Changes** (run ini, branch, commit terakhir), **Files** (tree dan editor dengan language server), **History** (commit, pull request, fetch), **Browser**. `⇧⌘E` memenuhi jendela; `⌥⌘Z` (Zen) memfokuskan area kerja.
 - **Command palette** (`⌘K`): project, sesi (live dan yang bisa dilanjutkan), file, output setiap pane, dan semua perintah.
 
 ### Dari terminal ke editor
@@ -117,15 +115,21 @@ Cari ID model lewat **Run agent → Model** atau `agent_models`. Untuk membuka s
 - Gunakan `src/app.rs:120:15`, `src/app.rs#L120-L145`, atau `[Preview](assets/hero banner.png)`. Untuk nama dengan spasi di tengah kalimat, pakai tanda kutip. Di viewer gambar, pilih **Set before**, pindah gambar, lalu **Compare**.
 - Tekan `Shift+F12` untuk mencari pemakaian, `F12` untuk definisi, `Option+F12` (`Alt+F12`) untuk preview. Klik jumlah referensi di samping fungsi, atau klik kanan untuk melihat pemanggil dan fungsi yang dipanggil. **Text matches** hanya mencocokkan nama. Pada mode on-demand, gunakan satu perintah bahasa untuk memulai server.
 - **Split Editor** membuka dua file berdampingan. Klik panel yang ingin diedit. Setiap file punya posisi kursor dan riwayat undo sendiri. Gunakan **Fold code** dan **Git Blame** sambil mengedit. Buka panah pada hasil panggilan masuk atau keluar untuk menelusuri tingkat berikutnya.
-- **Analyze impact…** merangkum referensi, file tes, dan error yang diketahui. **Delegate to agent…** membuka formulir tugas. Pilih provider, akun, model, dan tingkat penalaran jika tersedia. Tinjau prompt sebelum membuka sesi terminal anak.
+- **Analyze impact…** merangkum referensi, file tes, dan error yang diketahui. **Delegate to agent…** membuka formulir tugas. Pilih provider, akun, model, dan tingkat penalaran jika tersedia. Tinjau prompt sebelum membuka sesi chat anak.
 - **Local History** menyimpan salinan versi sebelumnya di `local-history.json` dalam folder data aplikasi. Batasnya 48 versi atau 4 MiB untuk seluruh project, maksimum 512 KiB per versi. Draf yang belum disimpan hanya ada di memori. **Restore to editor** memuat versi ke editor, lalu Anda dapat menyimpannya ke disk. Gunakan **Clear file history** untuk menghapus riwayat file.
 - `Alt+Shift+L` mengedit semua kemunculan dan `Esc` menghentikan pengeditan serentak. Preview SQLite memerlukan `sqlite3` dan hanya membaca hingga 100 baris per tabel.
 
 ### Inbox dan Overview
 
-![Inbox: semua yang menunggu Anda, dengan pertanyaan agent, baris terakhir terminalnya, serta Approve, Reject, Open pane](docs/screenshots/inbox.png)
+**Inbox** mengumpulkan pertanyaan, permintaan izin, kegagalan, batas pemakaian, dan hasil yang belum Anda lihat dari semua project. Hasil yang selesai saat Anda melihat chat langsung dianggap sudah dibaca. Pertanyaan tetap menunggu sampai Anda menjawabnya atau memilih **Mark seen**.
 
-![Overview: terminal live setiap project berdampingan](docs/screenshots/overview.png)
+Tekan **O** untuk membuka sesi tanpa mengambil keputusan. Pada pertanyaan, **Enter** membuka kartu jawaban di chat. Jika **Approve** dan **Reject** muncul, **Enter** menyetujui tindakan sekali dan **Esc** menolaknya. **Mark seen** menyembunyikan pemberitahuan tanpa mengirim jawaban.
+
+![Inbox: semua yang menunggu Anda, pertanyaan agent, serta Approve, Reject, Open pane](docs/screenshots/inbox.png)
+
+**Overview** menampilkan pesan dan balasan terbaru serta permintaan yang menunggu jawaban di tiap chat AI. Klik chat untuk melanjutkan di Focus. Shell tetap bisa dipakai langsung di panelnya. Ukuran font chat dan shell mengikuti pengaturan masing-masing dan menyesuaikan ruang panel.
+
+![Overview: pane aktif setiap project berdampingan](docs/screenshots/overview.png)
 
 ### Akun dan pemakaian
 
@@ -134,8 +138,8 @@ Cari ID model lewat **Run agent → Model** atau `agent_models`. Untuk membuka s
 - Daftarkan beberapa akun **Claude Code** dan **Codex**; masing-masing punya folder login sendiri (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`).
 - Di **Settings → Accounts**, pilih tab provider untuk melihat dan mengurutkan akunnya. **All** menampilkan urutan failover lintas provider. **Add account**, **Switching**, dan **Activity** tetap di atas daftar. Jika perpindahan otomatis aktif, laporan baru dari provider yang menunjukkan pemakaian 100% dan waktu reset yang akan datang bisa memicu perpindahan saat agent di tab aktif sudah berhenti bekerja dan kolom input kosong. Aplikasi memprioritaskan akun dari provider yang sama.
 - Bilah atas menampilkan pemakaian 5 jam dan mingguan untuk akun aktif jika datanya tersedia. Paket dengan periode lain tetap memakai periode aslinya. Untuk beberapa kelompok model, setiap periode menampilkan persentase tertinggi. Klik indikator untuk melihat rincian dan waktu reset.
-- **Resume on** melanjutkan sesi Claude Code atau Codex dengan akun lain dari provider yang sama. Jika riwayat sesi hilang atau bertentangan, perpindahan dijeda agar riwayat yang ada tetap utuh. CLI yang dibuka kembali mungkin menunggu instruksi berikutnya.
-- **Hand off to** memulai sesi baru di provider lain. Di **Switching**, opsi **Fall back to another provider** mengizinkan aplikasi mengirim tugas dan cuplikan terminal terbaru melalui berkas Markdown ketika tidak ada akun cadangan yang siap di provider yang sama. Antigravity dan Devin menggunakan login perangkat yang aktif.
+- **Resume on** melanjutkan percakapan Claude Code atau Codex dengan akun lain dari provider yang sama. Jika riwayat hilang atau bertentangan, perpindahan dijeda agar kedua salinan tetap utuh. Chat yang dibuka kembali mungkin menunggu instruksi berikutnya.
+- **Hand off to** memulai chat baru di provider lain. Di **Switching**, opsi **Fall back to another provider** mengizinkan aplikasi mengirim tugas dan ringkasan percakapan terbaru melalui berkas Markdown ketika tidak ada akun cadangan yang siap di provider yang sama. Antigravity menggunakan login perangkat yang aktif.
 - Periksa **Activity → Recent events** untuk melihat deteksi limit, permintaan pindah, dan apakah CLI tujuan sudah berjalan. Kredit workspace Codex bisa habis meski kuota 5 jam atau mingguan masih tersedia.
 
 ### Automation terjadwal
@@ -153,11 +157,11 @@ Mode Live dan Background memakai pilihan yang tersimpan. Jika model dipilih, per
 
 ### Ponsel
 
-Nyalakan **Settings → Phone**, pindai kode QR, dan ikuti setiap agent dari ponsel di Wi-Fi yang sama (atau tunnel Anda sendiri): output live, instruksi lanjutan, dan pindah akun. Apa pun yang ditanyakan Claude Code, Codex, atau Antigravity CLI di terminalnya muncul di ponsel sebagai kartu dengan tombol: perintah atau edit untuk diizinkan (sekali, selalu, atau tidak dengan catatan untuk agent), pertanyaan pilihan (satu, beberapa, atau jawaban sendiri), plan untuk disetujui atau diubah, folder untuk dipercaya, dan menu seperti `/model`. TernaryCode membaca pertanyaan dari layar agent dan mengetikkan tombol untuk jawaban Anda, serta menolak jawaban untuk pertanyaan yang sudah berubah. Scroll ke atas melewati awal output live untuk membaca lebih jauh: scrollback terminal, atau untuk Claude Code dan Codex (yang tampil layar penuh) log percakapan mereka sendiri. Setiap ponsel mendapat token sendiri yang bisa dicabut.
+Nyalakan **Settings → Phone**, pindai kode QR, dan ikuti setiap agent dari ponsel di Wi-Fi yang sama (atau tunnel Anda sendiri): output live, instruksi lanjutan, dan pindah akun. Pertanyaan, permintaan izin, dan plan dari chat Codex, Claude Code, atau Antigravity muncul sebagai kartu interaktif. TernaryCode memeriksa bahwa permintaan masih berlaku sebelum menerapkan jawaban Anda. Setiap ponsel mendapat token sendiri yang bisa dicabut.
 
 ## Shortcut keyboard
 
-Di Windows dan Linux, `⌘` adalah `Ctrl+Shift` (`⌥` tetap `Alt`), jadi `Ctrl+C` tetap sampai ke terminal. Command palette (`⌘K`) berisi semuanya.
+Di Windows dan Linux, `⌘` adalah `Ctrl+Shift` (`⌥` tetap `Alt`). `Ctrl+C` tetap tersedia untuk perintah shell. Command palette (`⌘K`) berisi semuanya.
 
 | macOS | Windows, Linux | |
 | --- | --- | --- |

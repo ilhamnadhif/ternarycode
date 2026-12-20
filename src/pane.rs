@@ -1110,6 +1110,7 @@ impl Pane {
 
     /// Start the target separately. A draft, editor or confirmation menu can consume
     /// interrupt keys. Never send Enter or a launch command to that UI.
+    #[cfg(all(test, windows))]
     pub(crate) fn switch_replacement(&self, spawn: SpawnCtx<'_>, command: String, target: SwitchLaunch) -> Option<Self> {
         let size = self.pty_grid?;
         #[cfg(windows)]
@@ -1149,6 +1150,7 @@ impl Pane {
         Some(next)
     }
 
+    #[cfg(test)]
     pub(crate) fn stage_replacement(&mut self, next: Self) {
         let original = std::mem::replace(self, next);
         self.previous_shell = Some(Box::new(original));
@@ -1177,12 +1179,14 @@ impl Pane {
         self.input_draft && !matches!(agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity)
     }
 
+    #[cfg(test)]
     pub(crate) fn handoff_tail(&self) -> String {
         // Unsubmitted text can occupy any number of rows. With a possible draft,
         // only include the last completed answer supplied by the provider hook.
         if self.input_draft { self.last_words.clone().unwrap_or_default() } else { self.screen_tail(50) }
     }
 
+    #[cfg(test)]
     pub fn queue_switch(&mut self, command: String, target: SwitchLaunch, now: Instant) {
         self.typed = true;
         self.input_draft = false;

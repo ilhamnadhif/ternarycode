@@ -518,9 +518,8 @@ impl App {
         let preset_id = root_proj
             .preset
             .clone()
-            .filter(|id| self.presets().iter().any(|p| p.id == *id))
-            .or_else(|| self.presets().into_iter().find(|p| p.agent.is_some()).map(|p| p.id))
-            .or_else(|| self.presets().into_iter().next().map(|p| p.id));
+            .filter(|id| self.run_agent_presets().iter().any(|p| p.id == *id))
+            .or_else(|| self.run_agent_presets().into_iter().next().map(|p| p.id));
         let Some(preset_id) = preset_id else {
             self.toast_err(t("Configure an agent preset first.").to_string());
             return;

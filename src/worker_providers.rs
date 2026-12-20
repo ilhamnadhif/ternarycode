@@ -232,14 +232,12 @@ impl App {
             "worker_full_access_requested":permission_flag.map(|_| true),"worker_updates":updates,
             "worker_permission_flag":permission_flag,
             "mcp_configured":mcp, "mcp_connection":"unknown", "tool_execution_verified":false,
-            "browser_enabled":self.settings.browser_agents, "terminal_questions":matches!(agent, AgentKind::Claude | AgentKind::Antigravity),
+            "browser_enabled":self.settings.browser_agents, "terminal_questions":false, "native_chat":tc_chat::supported(agent),
             "integration":if agent == AgentKind::Custom { json!("terminal tools") } else { json!(self.settings.integration(agent)) }})
     }
 
     pub(crate) fn worker_providers(&self, project: ProjectId, args: &Value) -> Result<Value, String> {
-        let mut names: Vec<String> = AgentKind::ALL.iter().filter(|a| **a != AgentKind::Custom).map(|a| a.slug().into()).collect();
-        names.push(COMMAND_CODE.into());
-        names.extend(self.presets().into_iter().filter(|p| p.agent == Some(AgentKind::Custom)).map(|p| p.id));
+        let mut names: Vec<String> = AgentKind::ALL.into_iter().filter(|a| tc_chat::supported(*a)).map(|a| a.slug().into()).collect();
         if let Some(name) = args.get("provider") {
             names = vec![slug(name.as_str().ok_or("Expected a provider ID.")?).ok_or("Invalid provider ID.")?];
         }

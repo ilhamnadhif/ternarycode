@@ -50,7 +50,7 @@ impl Role {
     }
 }
 
-fn worker_status(state: &str) -> &'static str {
+pub(super) fn worker_status(state: &str) -> &'static str {
     match state {
         "asking_parent" => t("Asking parent"),
         "unreported" => t("No report"),

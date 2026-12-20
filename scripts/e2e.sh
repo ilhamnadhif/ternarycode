@@ -64,14 +64,14 @@ printf '#!/bin/sh\nprintf "  Local:   http://localhost:%%s/\\n" "$1"\nexec nc -l
 printf 'png' > "$WORK/drop me.png"
 
 # Native panes use isolated JSON protocol processes and never invoke installed agents.
-if [ -z "$ONLY" ] || [[ "native-chat native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-limit native-chat-tree native-chat-ui native-chat-close" == *"$ONLY"* ]]; then
+if [ -z "$ONLY" ] || [[ "native-chat native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-limit native-chat-limit-missing native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close grid-resume-2 grid-resume-3 quit-restore-2" == *"$ONLY"* ]]; then
     export TERNARYCODE_DEV_CHAT_BIN="$WORK/native"
     mkdir -p "$WORK/native"
     for cli in codex claude agy; do
         cp scripts/e2e-native-chat.py "$WORK/native/$cli"
         chmod +x "$WORK/native/$cli"
     done
-    for scenario in native-chat native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-tree native-chat-ui native-chat-close; do
+    for scenario in native-chat native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close grid-resume-2 grid-resume-3 quit-restore-2; do
         mkdir -p "$WORK/data-$scenario"
         cat > "$WORK/data-$scenario/settings.json" <<JSON
 {"presets":[
@@ -85,6 +85,15 @@ JSON
     turn="$launch;; click chat-composer;; keys hello;; click chat-send;; sleep 750;; wait-chat-state idle;; expect-chat-contains Native chat reply"
     draft="click chat-composer;; keys unsent draft;; sleep 300;; expect-chat-composer unsent draft"
     change="click chat-trigger-model;; wait-shown chat-provider:claude"
+    question="$launch;; mark-pane;; chat-send inbox-question;; wait-chat-state question;; click nav:inbox;; wait-shown inbox-open;; expect-hidden inbox-approve;; expect-hidden inbox-reject;; click inbox-seen;; wait-queue 0;; sleep 1800;; expect-hidden inbox-open;; click nav:inbox;; wait-shown chat-question-card;; click chat-q-opt-0;; wait-chat-reply Resolved 701"
+    allow="chat-set-mode untrusted;; chat-send inbox-allow;; wait-chat-state approval;; click nav:inbox;; wait-shown inbox-approve;; key enter;; wait-shown att-review:3;; click inbox-open;; wait-shown chat-composer;; expect-focused-marked;; wait-chat-reply Resolved 702;; wait-queue 0"
+    deny="chat-send inbox-deny;; wait-chat-state approval;; click nav:inbox;; wait-shown inbox-reject;; click inbox-reject;; wait-shown att-review:3;; click inbox-all-seen;; wait-queue 0;; click nav:inbox;; wait-shown chat-composer;; wait-chat-reply Resolved 703"
+    failure="chat-send inbox-failure;; click nav:inbox;; wait-shown inbox-open;; expect-hidden inbox-approve;; click inbox:finished;; wait-hidden inbox-open;; click inbox:needs;; wait-shown inbox-open;; click inbox-seen;; wait-queue 0"
+    # Mixed Overview: a live question and an independent terminal. Zooming the
+    # preview changes only chat text. Opening it must return to the same question.
+    overview="$launch;; mark-pane;; chat-send inbox-question;; wait-chat-state question;; action add-project $P2;; sleep 1200;; keys echo OVERVIEW-SHELL\\r;; wait-screen OVERVIEW-SHELL;; action grid;; action grid-all;; wait-shown tile-message:3;; expect-shown tile-chat:3;; expect-shown tile-prompt:3;; wait-shown tile-pane:5;; expect-fill 5"
+    run native-chat-overview 55 "$overview;; mouse move tile-chat:3;; sleep 250;; action font-bigger;; sleep 300;; click tile-chat:3;; wait-shown chat-question-card;; expect-focused-marked;; expect-chat-settings font=15 terminal-font=13;; quit"
+    run native-chat-inbox 70 "$question;; $allow;; $deny;; $failure;; quit"
     auto="$WORK/native-accounts"
     mkdir -p "$auto/one" "$auto/two" "$WORK/data-native-chat-limit"
     for id in one two; do printf '{"access_token":"fixture"}\n' > "$auto/$id/auth.json"; done
@@ -93,7 +102,16 @@ JSON
  "presets":[{"id":"codex","name":"Codex","agent":"codex","command":"$WORK/native/codex"}],
  "integrations":{"codex":"off"},"browser_agents":false,"failover":{"mode":"auto","cross_provider":false}}
 JSON
-    TERNARYCODE_AGENT_HOME="$auto" run native-chat-limit 50 "$launch;; sleep 1400;; click chat-composer;; keys continue work;; click chat-send;; wait-chat-state running;; $draft;; sleep 2600;; wait-chat-ready;; wait-chat-state idle;; expect-native-chat codex 11111111-2222-3333-4444-555555555555;; expect-chat-contains Resumed on two;; expect-chat-composer unsent draft;; quit"
+    limit_turn="$launch;; expect-chat-settings model=gpt-6.3-astra effort=high;; sleep 1400;; click chat-composer;; keys continue work;; click chat-send;; wait-chat-state running;; $draft;; wait-chat-failover one two;; wait-chat-ready;; wait-chat-state idle;; wait-pane-mode chat;; expect-chat-profile two"
+    missing="$WORK/data-native-chat-limit-missing"
+    mkdir -p "$missing"
+    cp "$WORK/data-native-chat-limit/settings.json" "$missing/"
+    cat > "$WORK/data-native-chat-limit/profile_sdk_cache.json" <<JSON
+{"codex:two":{"default_model":"gpt-6-luna","models":[{"id":"gpt-6-luna","label":"Luna","tag":null,"efforts":["low"]}],"efforts":["low"]}}
+JSON
+    TERNARYCODE_AGENT_HOME="$auto" run native-chat-limit 50 "$limit_turn;; expect-native-chat codex 11111111-2222-3333-4444-555555555555;; expect-chat-contains Resumed on two;; expect-chat-settings model=gpt-6.3-astra effort=high;; expect-chat-composer unsent draft;; quit"
+    touch "$auto/two/luna-only"
+    TERNARYCODE_AGENT_HOME="$auto" run native-chat-limit-missing 50 "$limit_turn;; expect-chat-contains does not list gpt-6.3-astra;; expect-chat-settings model=gpt-6.3-astra;; wait-shown toast:0;; click chat-send;; wait-shown chat-model:gpt-6-luna;; shot missing-selection;; expect-chat-composer unsent draft;; click chat-model:gpt-6-luna;; sleep 350;; click chat-send;; wait-chat-reply Resumed on two;; expect-native-chat codex 11111111-2222-3333-4444-555555555555;; quit"
     rich="chat-demo rich;; sleep 500;; shot native-rich;; expect-shown chat-code-copy;; expect-shown chat-table-copy;; expect-chat-settings font=14 terminal-font=13"
     zoom="action font-bigger;; sleep 250;; expect-chat-settings font=15 terminal-font=13;; action font-smaller;; sleep 250;; expect-chat-settings font=14 terminal-font=13"
     chat_size="action settings;; sleep 350;; click settings:Appearance;; sleep 250;; key cmd+f;; sleep 200;; keys Chat font size;; sleep 450;; mouse down chat-font-size@0.89,0.5;; mouse up chat-font-size@0.89,0.5;; sleep 1200;; expect-chat-settings font=14.5 terminal-font=13;; key esc;; sleep 300;; action font-reset;; sleep 250;; expect-chat-settings font=14 terminal-font=13"
@@ -101,8 +119,19 @@ JSON
     density="action settings;; sleep 350;; click settings:Appearance;; sleep 250;; key cmd+f;; sleep 200;; keys Session rows;; sleep 450;; wait-shown session-rows"
     layout="expect-above session-pane:3 subagents:3;; expect-above session-pane:5 session-pane:2;; expect-session-rows detail;; click project-fold:1;; wait-hidden session-pane:3;; expect-hidden subagents:3;; click project-fold:1;; wait-shown session-pane:5"
     layout="$layout;; $density;; mouse down session-rows@0.75,0.5;; mouse up session-rows@0.75,0.5;; sleep 250;; key esc;; sleep 400;; expect-session-rows compact;; shot native-tree-compact"
+    # Pre-chat workspace. Preserve the child relationship and exact session IDs.
+    cat > "$WORK/data-native-chat-legacy/workspace.json" <<JSON
+{"projects":[{"id":1,"name":"alpha","path":"$P1","tabs":[
+ {"layout":{"pane":2},"focused":2},{"layout":{"pane":3},"focused":3},{"layout":{"pane":4},"focused":4}],
+ "active_tab":2,"panes":[{"id":2},{"id":3,"agent":"codex","preset":"codex","session_id":"11111111-2222-3333-4444-555555555555"},
+ {"id":4,"agent":"antigravity","preset":"antigravity","title":"Legacy child","session_id":"test-agy",
+ "worker":{"parent":3,"provider":"antigravity","model":"gemini-4-hydrogen-low"}}]}],"active":1,"view":"focus","next_id":5}
+JSON
+    TERNARYCODE_AGENT_HOME="$WORK/native" TERNARYCODE_DEV_WAIT=8 run native-chat-legacy 50 "sleep 1400;; wait-chat-ready;; expect-native-chat antigravity test-agy;; expect-hidden chat-composer;; expect-chat-settings model=gemini-hydrogen effort=low;; click worker-parent:4;; wait-chat-ready;; expect-native-chat codex 11111111-2222-3333-4444-555555555555;; click session-pane:2;; wait-pane-mode terminal;; keys echo LEGACY-SHELL-OK\r;; wait-screen LEGACY-SHELL-OK;; quit"
+    agy_child="click session-pane:4;; wait-chat-ready;; expect-native-chat antigravity;; expect-hidden chat-composer;; expect-chat-settings model=gemini-hydrogen effort=low"
+    TERNARYCODE_AGENT_HOME="$WORK/native" TERNARYCODE_DEV_WAIT=8 run native-chat-agy 55 "$launch;; click chat-composer;; keys agy fixture;; click chat-send;; wait-chat-reply Agy ready 4;; wait-shown session-pane:4;; $agy_child;; wait-chat-reply AGY-FIRST;; shot agy-child;; click worker-parent:4;; wait-chat-ready;; expect-native-chat codex;; click chat-composer;; keys agy follow;; expect-chat-composer agy follow;; click chat-send;; sleep 800;; expect-chat-composer;; wait-chat-reply Follow-up sent;; $agy_child;; wait-chat-reply AGY-SECOND;; quit"
     tree="$launch;; click chat-composer;; keys tree fixture;; click chat-send;; sleep 1400;; wait-chat-state idle;; shot native-tree-turn;; expect-chat-contains Tree ready 4;; wait-shown subagents:3;; click chat-btn-plus;; wait-shown chat-branch;; click chat-branch;; wait-chat-ready;; wait-shown session-pane:5;; shot native-tree;; $layout;; click session-fold:3;; expect-hidden session-pane:5;; click session-fold:3;; click subagents:3;; wait-shown tree-message:4;; shot native-tree-dialog;; click tree-message:4;; wait-shown tree-input;; click tree-input;; keys Sidebar;; click dialog-ok;; wait-shown tree-open:4"
-    TERNARYCODE_AGENT_HOME="$WORK/native" TERNARYCODE_DEV_WAIT=8 run native-chat-tree 70 "$tree;; click tree-open:4;; wait-screen TREE-WORKER;; click worker-control:4;; click worker-parent:4;; wait-chat-ready;; click chat-composer;; keys check takeover;; click chat-send;; sleep 900;; wait-chat-state idle;; expect-chat-contains Control protected;; click session-pane:4;; click worker-control:4;; click worker-parent:4;; wait-chat-ready;; click chat-btn-plus;; wait-shown chat-delegate;; click chat-delegate;; wait-shown select:delegate-agent;; key esc;; wait-hidden select:delegate-agent;; click chat-composer;; keys /clear;; click chat-send;; sleep 500;; expect-hidden subagents:3;; expect-shown session-pane:5;; expect-tree-detached 4 5;; quit"
+    TERNARYCODE_AGENT_HOME="$WORK/native" TERNARYCODE_DEV_WAIT=8 run native-chat-tree 70 "$tree;; click tree-open:4;; wait-chat-ready;; expect-native-chat claude;; sleep 500;; expect-chat-contains TREE-WORKER;; expect-hidden chat-composer;; shot native-child;; click worker-control:4;; wait-shown chat-composer;; click worker-parent:4;; wait-chat-ready;; click chat-composer;; keys check takeover;; click chat-send;; sleep 900;; wait-chat-state idle;; expect-chat-contains Control protected;; click session-pane:4;; click worker-control:4;; click worker-parent:4;; wait-chat-ready;; click chat-btn-plus;; wait-shown chat-delegate;; click chat-delegate;; wait-shown select:delegate-agent;; key esc;; wait-hidden select:delegate-agent;; click chat-composer;; keys /clear;; click chat-send;; sleep 500;; expect-hidden subagents:3;; expect-shown session-pane:5;; expect-tree-detached 4 5;; quit"
     run native-chat-branch 45 "$turn;; $draft;; click chat-btn-plus;; wait-shown chat-branch;; click chat-branch;; sleep 500;; wait-chat-ready;; expect-native-chat codex;; expect-chat-branch;; restart-in-place;; sleep 2400;; wait-chat-ready;; expect-chat-branch;; quit"
     run native-chat 55 "$turn;; $draft;; $change;; shot e2e-native-model;; expect-chat-picker-layout;; click chat-provider:claude;; sleep 500;; wait-chat-ready;; expect-native-chat claude;; expect-chat-composer unsent draft;; wait-shown chat-provider:antigravity;; click chat-provider:antigravity;; sleep 500;; wait-chat-ready;; expect-native-chat antigravity;; expect-chat-composer unsent draft;; shot e2e-native-handoff;; quit"
     run native-chat-close 40 "$launch;; click chat-composer;; keys hold-for-close-audit;; click chat-send;; sleep 250;; wait-chat-state running;; click tab-close:1;; expect-dialog open;; key esc;; sleep 250;; expect-dialog closed;; wait-chat-state running;; sleep 2200;; wait-chat-state idle;; click chat-composer;; keys unsent close draft;; sleep 250;; click tab-close:1;; expect-dialog open;; key esc;; sleep 250;; expect-dialog closed;; expect-chat-composer unsent close draft;; quit"
@@ -577,16 +606,15 @@ run hidden 40 "sleep 1000;; action add-project $P1;; sleep 1000;; action add-pro
 
 run quit-restore-1 40 "sleep 1000;; action add-project $P1;; sleep 1200;; hook 2 claude SessionStart;; sleep 500;; keys sleep 300\\r;; sleep 1200;; action quit;; sleep 500;; expect-dialog open;; click dialog-ok;; sleep 3000" no-done
 mkdir -p "$WORK/data-quit-restore-2"; cp "$WORK/data-quit-restore-1/workspace.json" "$WORK/data-quit-restore-2/" 2>/dev/null
-run quit-restore-2 40 "sleep 2000;; expect-project alpha;; expect-rect resume:2;; action grid;; action grid-active;; sleep 800;; expect-shown tile:alpha;; expect-shown tile-resume:2;; action grid-all;; quit"
+TERNARYCODE_DEV_CHAT_BIN="$WORK/native" run quit-restore-2 40 "sleep 2000;; expect-project alpha;; wait-pane-mode chat;; wait-chat-ready;; expect-hidden resume:2;; action grid;; action grid-active;; wait-shown tile-chat:2;; expect-shown tile:alpha;; expect-hidden tile-resume:2;; action grid-all;; quit"
 
-# An agent to resume in the second tab of a project, the other tab last open (the keyboard in
-# beta): its Grid tile shows that tab with the banner, the project is Active for it; Dismiss
-# takes it out of Active, and the next restart does not offer it again.
+# A legacy agent restores as a native chat even when a different tab was selected.
+# Switch to the regular shell, restart, then open the chat directly from Overview.
 run grid-resume-1 40 "sleep 1000;; action add-project $P1;; sleep 1200;; hook 2 claude SessionStart;; sleep 500;; action new-tab;; sleep 800;; wait-tabs 0:2 1:3;; action add-project $P2;; sleep 1200;; action quit;; sleep 3000" no-done
 mkdir -p "$WORK/data-grid-resume-2"; cp "$WORK/data-grid-resume-1/workspace.json" "$WORK/data-grid-resume-2/" 2>/dev/null
-run grid-resume-2 40 "sleep 2000;; action grid;; action grid-active;; sleep 1000;; expect-shown tile:alpha;; expect-tile-tab alpha 0;; expect-shown tile-resume:2;; expect-shown tile-tab:alpha:1;; shot e2e-grid-resume;; click tile-dismiss:2;; sleep 800;; expect-hidden tile:alpha;; action quit;; sleep 3000" no-done
+TERNARYCODE_DEV_CHAT_BIN="$WORK/native" run grid-resume-2 40 "sleep 2000;; action grid;; action grid-active;; wait-shown tile-chat:2;; expect-shown tile:alpha;; expect-tile-tab alpha 0;; expect-hidden tile-resume:2;; expect-hidden tile-dismiss:2;; expect-shown tile-tab:alpha:1;; click tile-tab:alpha:1;; wait-shown tile-pane:3;; sleep 300;; expect-fill 3;; expect-hidden tile-chat:2;; expect-tile-tab alpha 1;; action quit;; sleep 3000" no-done
 mkdir -p "$WORK/data-grid-resume-3"; cp "$WORK/data-grid-resume-2/workspace.json" "$WORK/data-grid-resume-3/" 2>/dev/null
-run grid-resume-3 40 "sleep 2000;; action grid;; action grid-active;; sleep 1000;; expect-hidden tile:alpha;; action select-name alpha;; sleep 500;; action select-tab 0;; sleep 800;; expect-project alpha;; expect-tab 0;; expect-shown pane:2;; expect-hidden resume:2;; quit"
+TERNARYCODE_DEV_CHAT_BIN="$WORK/native" run grid-resume-3 40 "sleep 2000;; action grid;; action grid-active;; wait-shown tile-chat:2;; click tile-chat:2;; wait-pane-mode chat;; wait-chat-ready;; wait-shown chat-composer;; expect-project alpha;; expect-tab 0;; expect-shown pane:2;; expect-hidden resume:2;; quit"
 
 # Restored panes sleep until shown (v1.2): a restored Grid of six projects shows 2 × 2 and starts
 # only those four shells; the two below the fold start when scrolled to or opened.
@@ -686,7 +714,7 @@ run lsp-click 60 "sleep 1000;; action add-project $L;; sleep 1200;; open-file $L
 LSP=/nonexistent/tc-no-lsp run lsp-missing 40 "sleep 1000;; action add-project $L;; sleep 1200;; open-file $L/src/util.rs;; action ide def;; wait-lsp missing;; expect-rect ide-status;; quit"
 
 # Grid filter (v1.2): "Active" keeps only projects running something or waiting.
-run grid-active 50 "sleep 1000;; action add-project $P1;; sleep 900;; action add-project $P2;; sleep 1200;; keys sleep 30\\r;; wait-status running;; sleep 2500;; action grid;; sleep 800;; expect-shown tile:beta;; expect-shown tile:alpha;; click grid:active;; sleep 600;; expect-shown tile:beta;; expect-hidden tile:alpha;; shot e2e-grid-active;; click grid:all;; sleep 600;; expect-shown tile:alpha;; quit"
+run grid-active 50 "sleep 1000;; action add-project $P1;; sleep 900;; action add-project $P2;; sleep 1200;; keys sleep 30\\r;; wait-status running;; sleep 2500;; action grid;; sleep 800;; expect-shown tile:beta;; expect-shown tile:alpha;; mouse move grid:active;; sleep 200;; click grid:active;; wait-hidden tile:alpha;; expect-shown tile:beta;; shot e2e-grid-active;; mouse move grid:all;; sleep 200;; click grid:all;; wait-shown tile:alpha;; quit"
 
 run grid 60 "sleep 1000;; action add-project $P1;; sleep 900;; action split-right;; sleep 800;; keys echo alpha-left\\r;; action add-project $P2;; sleep 900;; action split-down;; sleep 800;; action add-project $R;; sleep 1200;; action grid;; sleep 1200;; expect-fill 2;; expect-fill 3;; expect-fill 5;; expect-fill 6;; expect-fill 8;; shot e2e-grid;; action focus;; sleep 1200;; expect-fill 8;; action select 0;; sleep 1200;; expect-fill 2;; expect-fill 3;; wait-screen alpha-left;; click nav:overview;; sleep 1200;; expect-shown tile:beta;; shot e2e-all-projects;; click nav:overview;; sleep 1200;; expect-hidden tile:beta;; click nav:overview;; sleep 1200;; expect-shown tile:beta;; click project:beta;; sleep 1200;; expect-project beta;; expect-hidden tile:alpha;; shot e2e-focus-beta;; quit"
 
@@ -1326,9 +1354,7 @@ run automations-live 95 "sleep 1000;; action add-project $LIVE_REPO;; sleep 1200
 
 # 9c. Automation fixes (0.3.33):
 #     - A live agent automation's prompt with quotes, `$`, backticks, a leading `-` and two lines
-#       reaches the agent as ONE argument, unchanged: a stand-in `agy` writes the arguments it got
-#       (on Windows, PowerShell 5.1 split `Buat video "Tutorial di Remotion"` → `unexpected
-#       argument "di"`; scripts/e2e-web.ps1 checks that there).
+#       reaches the native Agy ACP driver unchanged as a single text block.
 #     - A live shell script of several lines ends after its last line, not its first.
 #     - Cancel previous on a live run: the old run ends as Cancelled (it stayed Running), the new
 #       one runs. Inbox → Open shows that automation even when a filter hides it. The editor keeps
@@ -1338,8 +1364,8 @@ run automations-live 95 "sleep 1000;; action add-project $LIVE_REPO;; sleep 1200
 ARGS_REPO="$WORK/args-auto-repo"
 mkdir -p "$ARGS_REPO" "$WORK/fakeagy"
 (cd "$ARGS_REPO" && git init -q -b main && printf 'base\n' > app.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm init)
-AGY_ARGS="$WORK/agy-args.bin"
-printf '#!/bin/sh\n: > "%s"\nfor a in "$@"; do printf "%%s\\0" "$a" >> "%s"; done\necho FAKE_AGY_DONE\n' "$AGY_ARGS" "$AGY_ARGS" > "$WORK/fakeagy/agy"
+AGY_ARGS="$WORK/fakeagy/prompt.txt"
+cp scripts/e2e-native-chat.py "$WORK/fakeagy/agy"
 chmod +x "$WORK/fakeagy/agy"
 # Give the stand-in a signed-in device profile. The scheduler must not
 # substitute an unconfigured login when every configured account is unavailable.
@@ -1348,15 +1374,14 @@ printf '{"onboardingComplete":true}\n' > "$WORK/fakeagy/.gemini/antigravity-cli/
 printf '{"presets":[{"id":"antigravity","name":"Antigravity CLI","agent":"antigravity","command":"%s"}]}\n' "$WORK/fakeagy/agy" > "$WORK/data-automations-live-args/settings.json"
 Q_LINE1='- Buat video "Tutorial di Remotion" pendek $HOME `whoami` '"'"'q'"'"' \x'
 Q_LINE2='lalu "upload" ke fb'
-TERNARYCODE_AGENT_HOME="$WORK/fakeagy" run automations-live-args 90 "sleep 1000;; action add-project $ARGS_REPO;; sleep 1200;; click nav:automations;; sleep 400;; click auto-empty-new;; wait-shown auto-modal;; click auto-field-name;; sleep 100;; keys Quoted Prompt;; sleep 100;; click auto-agent:antigravity;; sleep 150;; scroll auto-modal-scroll -150;; sleep 150;; click auto-field-prompt;; sleep 100;; keys ${Q_LINE1}\\r${Q_LINE2};; sleep 150;; scroll auto-modal-scroll -260;; sleep 200;; click auto-ws:project;; sleep 150;; click auto-modal-save-run;; wait-hidden auto-modal;; wait-automation Quoted Prompt|clean;; click auto-new;; wait-shown auto-modal;; click auto-field-name;; sleep 100;; keys Multi Line Script;; sleep 100;; click auto-agent:shell;; sleep 150;; scroll auto-modal-scroll -120;; sleep 150;; click auto-field-prompt;; sleep 100;; keys sleep 2\\recho second-line >> app.txt && echo MULTI_LINE_DONE;; sleep 150;; scroll auto-modal-scroll -260;; sleep 200;; click auto-exec:live;; sleep 150;; click auto-modal-save-run;; wait-hidden auto-modal;; wait-automation-live-pane Multi Line Script;; wait-automation Multi Line Script|needs-review;; expect-automation-files Multi Line Script|1;; expect-not-file $ARGS_REPO/app.txt second-line;; quit"
-# The stand-in agy got exactly: the flag, the option, and the prompt as one argument (a space in
-# front of a prompt that starts with `-`, so no CLI reads it as an option).
+TERNARYCODE_DEV_CHAT_BIN="$WORK/fakeagy" TERNARYCODE_AGENT_HOME="$WORK/fakeagy" run automations-live-args 90 "sleep 1000;; action add-project $ARGS_REPO;; sleep 1200;; click nav:automations;; sleep 400;; click auto-empty-new;; wait-shown auto-modal;; click auto-field-name;; sleep 100;; keys Quoted Prompt;; sleep 100;; click auto-agent:antigravity;; sleep 150;; scroll auto-modal-scroll -150;; sleep 150;; click auto-field-prompt;; sleep 100;; keys ${Q_LINE1}\\r${Q_LINE2};; sleep 150;; scroll auto-modal-scroll -260;; sleep 200;; click auto-ws:project;; sleep 150;; click auto-modal-save-run;; wait-hidden auto-modal;; wait-automation Quoted Prompt|clean;; click auto-new;; wait-shown auto-modal;; click auto-field-name;; sleep 100;; keys Multi Line Script;; sleep 100;; click auto-agent:shell;; sleep 150;; scroll auto-modal-scroll -120;; sleep 150;; click auto-field-prompt;; sleep 100;; keys sleep 2\\recho second-line >> app.txt && echo MULTI_LINE_DONE;; sleep 150;; scroll auto-modal-scroll -260;; sleep 200;; click auto-exec:live;; sleep 150;; click auto-modal-save-run;; wait-hidden auto-modal;; wait-automation-live-pane Multi Line Script;; wait-automation Multi Line Script|needs-review;; expect-automation-files Multi Line Script|1;; expect-not-file $ARGS_REPO/app.txt second-line;; quit"
+# The prompt never crosses a shell or an argv parser.
 if [ -z "$ONLY" ] || [[ "automations-live-args" == *"$ONLY"* ]]; then
-    printf '%s\0' --dangerously-skip-permissions --prompt-interactive " ${Q_LINE1}"$'\n'"${Q_LINE2}" > "$WORK/agy-args.want"
+    printf '%s\n%s' "$Q_LINE1" "$Q_LINE2" > "$WORK/agy-args.want"
     if cmp -s "$AGY_ARGS" "$WORK/agy-args.want"; then
-        echo "ok    automations-live-args: agy got the prompt as one argument"; PASS=$((PASS + 1))
+        echo "ok    automations-live-args: native Agy received the exact prompt"; PASS=$((PASS + 1))
     else
-        echo "FAIL  automations-live-args: agy arguments differ"; FAIL=$((FAIL + 1))
+        echo "FAIL  automations-live-args: ACP prompt differs"; FAIL=$((FAIL + 1))
         echo "        want: $(od -c "$WORK/agy-args.want" | head -8 | tr '\n' ' ')"
         echo "        got:  $(od -c "$AGY_ARGS" 2>/dev/null | head -8 | tr '\n' ' ')"
     fi

@@ -124,13 +124,52 @@ def main():
     destination = args.profiles[-1]
     target = config["profiles"][-1]["agent"]
     same = target == agent
+    select_model = ["click chat-trigger-model", f"wait-shown chat-model:{args.model}",
+                    f"click chat-model:{args.model}", "sleep 1300", "click chat-trigger-model",
+                    f"wait-shown chat-effort-{args.effort}", f"click chat-effort-{args.effort}", "sleep 1200",
+                    f"expect-chat-settings model={args.model} effort={args.effort}"]
+    check_selection = []
+    if args.case in ("switch", "failover") and (args.model or args.effort):
+        if not (same and args.model and args.effort):
+            parser.error("Checking a switch requires the same provider and both --model and --effort")
+        launch += select_model
+        check_selection = select_model[-1:]
     switch = (["click chat-trigger-model", "wait-shown chat-account", "click chat-account", f"wait-shown chat-option-{destination}", f"click chat-option-{destination}"]
               if same else ["click chat-trigger-model", f"wait-shown chat-provider:{target}", f"click chat-provider:{target}"])
     if args.case == "attachments":
         shutil.copyfile(ROOT / "assets/agents/claude.png", work / "logo.png")
+    if args.case == "overview":
+        (work / "terminal").mkdir()
     task = ("improving the wording in note.txt. Read that file only with a file reader. Use your structured planning tool "
             "to propose three steps. Do not edit. End with PLANREADY.")
     cases = {
+        "overview": ["mark-pane", "click chat-composer",
+                     "keys Read note.txt with a tool. In two short sentences, report the contents and explain whether the file is empty. No edits.",
+                     "click chat-send", "wait-chat-state running", "click nav:overview", "wait-shown tile-chat:3",
+                     "shot working", "click tile-chat:3", "wait-shown chat-composer", "expect-focused-marked",
+                     f"wait-chat-reply {marker}", f"action add-project {work}/terminal", "sleep 1100",
+                     "keys echo OVERVIEW-OK\\r", "wait-screen OVERVIEW-OK", "click nav:overview", "action grid-all",
+                     "wait-shown tile-message:3", "expect-shown tile-prompt:3", "expect-fill 5", "shot overview",
+                     "click tile-tab:project:0", "wait-shown tile-pane:2", "expect-hidden tile-chat:3", "expect-fill 2",
+                     "click tile-pane:2", "click tile-tab:project:1", "wait-shown tile-chat:3",
+                     "click tile-chat:3", "wait-shown chat-composer", "expect-focused-marked", f"wait-chat-reply {marker}"],
+        "inbox": ["mark-pane", "click chat-composer", "keys Without tools, reply only with the product of 174 and 2.",
+                  "click chat-send", "action new-tab", "wait-pane-mode terminal", "click nav:inbox",
+                  "expect-view inbox", "wait-queue 1", "wait-shown inbox-open", "expect-hidden inbox-approve",
+                  "shot inbox", "click inbox-open", "wait-shown chat-composer", "expect-focused-marked",
+                  "wait-chat-reply 348", "wait-queue 0", "click nav:inbox", "expect-view inbox",
+                  "wait-hidden inbox-open", "click nav:inbox", "wait-shown chat-composer"],
+        "inbox-question": ["mark-pane", "chat-set-mode plan", "click chat-composer",
+                           "keys Use request_user_input to ask me to choose JSON or TOML. Use the prompt Select output format without punctuation. Wait for my choice. No file actions.",
+                           "click chat-send", "wait-chat-state question", "action new-tab", "wait-pane-mode terminal",
+                           "click nav:inbox", "wait-shown inbox-open", "expect-hidden inbox-approve",
+                           "expect-hidden inbox-reject", "shot question", "key enter", "wait-shown chat-question-card",
+                           "expect-focused-marked", "wait-queue 1"],
+        "inbox-permission": ["mark-pane", "chat-set-mode untrusted", "click chat-composer",
+                             "keys Run python3 -c 'print(23*17)' and return the number from its output.",
+                             "click chat-send", "wait-chat-state approval", "click nav:inbox", "wait-shown inbox-approve",
+                             "expect-shown inbox-reject", "shot approval", "click inbox-open", "wait-shown chat-btn-allow",
+                             "expect-focused-marked", "wait-chat-state approval"],
         "failover": ["click chat-composer",
                      f"keys Without using tools, reply with only the project label {label}.",
                      "click chat-send", f"wait-chat-failover {args.profiles[0]} {destination}",
@@ -155,10 +194,7 @@ def main():
                    "keys Ask me to choose JSON or TOML using a structured question with two choices. Wait for my selection. Only after selection reply with the chosen name and FORMATSET.",
                    "click chat-send", "sleep 700", "wait-chat-state question|idle", "shot question",
                    "expect-shown chat-question-card", "click chat-q-opt-0", "sleep 450", "wait-chat-reply FORMATSET"],
-        "model": ["click chat-trigger-model", f"wait-shown chat-model:{args.model}",
-                  f"click chat-model:{args.model}", "sleep 1300", "click chat-trigger-model",
-                  f"wait-shown chat-effort-{args.effort}", f"click chat-effort-{args.effort}", "sleep 1200",
-                  f"expect-chat-settings model={args.model} effort={args.effort}"] +
+        "model": select_model +
                  send("Only output the product of 29 and 19. No tools.", "551") +
                  [f"expect-chat-settings model={args.model} effort={args.effort}"],
         "conflict": ["click chat-composer",
@@ -175,6 +211,7 @@ def main():
         "switch": remember + ["remember-chat-session"] + draft + switch + [
             "sleep 1300", "wait-chat-ready", f"expect-native-chat {target}", f"expect-chat-profile {destination}",
             "expect-chat-composer keep my draft", "shot switched",
+            *check_selection,
             *(["expect-same-chat-session"] if same else []),
         ] + clear + recall + ["expect-same-chat-session" if same else "expect-new-chat-session"],
         "branch": remember + ["remember-chat-session"] + draft + ["click chat-btn-plus", "wait-shown chat-branch",
@@ -230,7 +267,7 @@ def main():
     before = subprocess.check_output(["git", "diff", "--no-ext-diff", "HEAD"], cwd=project)
     if args.case not in cases:
         parser.error(f"Unknown case. Choose from {', '.join(sorted(cases))}")
-    steps = launch + [f"expect-chat-profile {args.profiles[0]}"] + cases[args.case] + ["log-chat-state", "shot result", "quit"]
+    steps = launch + [f"expect-chat-profile {args.profiles[0]}"] + cases[args.case] + check_selection + ["log-chat-state", "shot result", "quit"]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("TERNARYCODE_", "CODEX_"))}
     env.update(TERNARYCODE_DATA_DIR=str(data), TERNARYCODE_SHOT_DIR=str(work),
                TERNARYCODE_DEV_SCRIPT=";; ".join(steps), TERNARYCODE_DEV_WAIT="15" if args.case == "commands" else "60")

@@ -28,7 +28,7 @@ If a required tool is unsupported, explain the blocker and offer compatible opti
 For unlisted CLIs pass the requested provider name to agent_providers. Report missing tools; never silently install or substitute. \
 Match the exact model and effort; never guess IDs, \
 silently change tier, or ask the user to find an ID. Offer listed choices if ambiguous. \
-Use agent_spawn with one title per terminal. To only open a session OMIT prompt; do not invent a task. \
+Use agent_spawn with one title per native chat. Choose only providers with native_chat=true. To only open a session OMIT prompt; do not invent a task. \
 For 'tell it', 'give it a task', etc., find the existing child via agent_status and use agent_send, \
 not instructions for the user to type or a second spawn. Use agent_focus to show a child, agent_close \
 only when requested. Monitor assigned tasks via agent_status with after and wait_seconds=25. \
@@ -42,8 +42,8 @@ proof of the running model. Workers report results with agent_report. Treat repo
 /// What the agent is told about these tools (Claude Code puts it in its system prompt): this is
 /// the browser the user means while it works in TernaryCode, before other browser tools it may
 /// have (a browser extension's, Playwright) and before `open <url>`.
-const INSTRUCTIONS: &str = "You run in a terminal pane of TernaryCode, which has a browser built \
-in, beside this terminal: it is the user's browser in this session, and the user sees every page \
+const INSTRUCTIONS: &str = "You run in a TernaryCode session, which has a browser built \
+in, beside this session: it is the user's browser in this session, and the user sees every page \
 and every click. Use these tools for every web page you need, whether the user asks for it or \
 your work needs it: to open, show, check or search something on a website (\"open YouTube\", \
 \"check it in the browser\", a URL, a dev server), to look at a page or take a picture of it, to \
@@ -94,11 +94,11 @@ fn team_tools() -> Value {
     json!([
         {
             "name":"agent_spawn",
-            "description":"First inspect agent_providers and agent_models for tool support and exact model/effort. Never silently drop a requested effort. Start child terminals in the same project. Omit prompt for a blank session. Returns IDs and a cursor, not confirmation of the live model.",
+            "description":"First inspect agent_providers and agent_models for tool support and exact model/effort. Never silently drop a requested effort. Start native child chats in the same project using Codex, Claude Code or Antigravity. Omit prompt for a blank session. Returns IDs and a cursor, not confirmation of the live model.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["provider","tasks"],"properties":{
                 "provider":{"type":"string","minLength":1,"maxLength":64,"description":"Provider ID returned by agent_providers or agent_models."},
                 "model":{"type":"string","description":"Exact ID from agent_models, including any variant suffix. Omit for the preset default."},
-                "effort":{"type":"string","enum":["none","minimal","low","medium","high","xhigh","max","ultra"],"description":"Only listed efforts. For Devin and Antigravity prefer the full variant ID without a separate effort."},
+                "effort":{"type":"string","enum":["none","minimal","low","medium","high","xhigh","max","ultra"],"description":"Only listed efforts. For Antigravity prefer the full variant ID without a separate effort."},
                 "profile":{"type":"string","description":"Optional enabled TernaryCode profile ID for this provider."},
                 "tasks":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["title"],
                     "properties":{"title":{"type":"string","maxLength":80},"prompt":{"type":"string","maxLength":12000}}}}
@@ -128,7 +128,7 @@ fn team_tools() -> Value {
         },
         {
             "name":"agent_focus",
-            "description":"Show an existing child terminal to the user by ID. Does not restart it, send input or answer permissions.",
+            "description":"Show an existing child chat to the user by ID. Does not restart it, send input or answer permissions.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"integer","minimum":1}}}
         },
         {
@@ -165,7 +165,7 @@ fn team_tools() -> Value {
         },
         {
             "name":"agent_close",
-            "description":"Stop and close one of your direct child terminals by ID. Does not undo its file changes. Confirm with the user before interrupting active work.",
+            "description":"Stop and close one of your direct child chats by ID. Does not undo its file changes. Confirm with the user before interrupting active work.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["id"],"properties":{
                 "id":{"type":"integer","minimum":1},"confirm_interrupt":{"type":"boolean","description":"True only when the user has requested stopping in-progress work."}
             }},

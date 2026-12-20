@@ -1427,7 +1427,7 @@ fn draw_runs_tab(
                     crate::devtest::record("auto-run-open", open_b.rect);
                     if open_b
                         .on_hover_text(if has_live_tab {
-                            t("Jump directly to this automation's live interactive terminal tab")
+                            t("Open this automation’s live session")
                         } else if sel_run.session_id.is_some() && auto.agent != AgentKind::Custom {
                             t("Continue this run's conversation in Focus")
                         } else {
@@ -1620,7 +1620,7 @@ fn draw_config_tab(ui: &mut Ui, auto: &Automation) -> bool {
                 None => t("CLI default").into(),
             }),
             (t("Execution"), match auto.execution_mode {
-                ExecutionMode::LiveSession => t("Live session — interactive terminal tab listed under Active").to_string(),
+                ExecutionMode::LiveSession => t("Live session in Active").to_string(),
                 ExecutionMode::Background => t("Background — silent headless run off the UI thread").to_string(),
             }),
             (t("Workspace"), match (auto.workspace_mode, auto.execution_mode) {
@@ -2185,8 +2185,7 @@ impl App {
                 (AgentKind::Claude, "Claude", "auto-agent:claude"),
                 (AgentKind::Codex, "Codex", "auto-agent:codex"),
                 (AgentKind::Antigravity, "Agy", "auto-agent:antigravity"),
-                (AgentKind::OpenCode, "OpenCode", "auto-agent:opencode"),
-                (AgentKind::Devin, "Devin", "auto-agent:devin"),
+
                 (AgentKind::Custom, "Shell", "auto-agent:shell"),
             ];
             let agent_segs: Vec<kit::Seg> = agents
@@ -2477,10 +2476,10 @@ fn automation_guardrails(ui: &mut Ui, draft: &mut AutomationDraft) {
         form_row(
             ui,
             t("Execution"),
-            t("Open a terminal tab or run in the background"),
+            t("Open a live tab or run in the background"),
             |ui| {
                 let opts = [
-                    kit::Seg::new(t("Live session"), t("Runs in a real interactive terminal tab under Active")).icon(icons::TERMINAL),
+                    kit::Seg::new(t("Live session"), t("Runs in a live tab under Active")).icon(icons::SPARKLE),
                     kit::Seg::new(t("Background"), t("Runs headlessly off the UI thread without a tab")),
                 ];
                 let on = usize::from(draft.execution_mode == ExecutionMode::Background);

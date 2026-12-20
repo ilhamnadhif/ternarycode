@@ -589,66 +589,37 @@ impl App {
         self.sort_projects();
         self.refresh_git(id);
         self.dispatch(ctx, Action::SelectProject(id));
-        if let Some(settings) = made.chat && let Some(agent) = settings.agent {
-            let run = setup.run.trim();
-            if !run.is_empty() && let Some(shell) = self.panes.get_mut(&pane) {
-                shell.type_command(run.to_string());
-                self.toast(t("Worktree setup is running in the terminal.").into());
-            }
-            if let Some(pid) = self.create_native_tab(ctx, id, agent, made.profile, None)
-                && let Some(chat) = self.chats.get_mut(&pid)
-            {
-                *chat = crate::chat::ChatSession::new(agent, Some(&settings), None);
-            }
-            self.mark_dirty();
-            return;
+        let preset = self.presets().into_iter().find(|p| p.id == made.preset);
+        let run = setup.run.trim();
+        if !run.is_empty() && preset.as_ref().is_none_or(|p| p.agent.is_some()) && let Some(shell) = self.panes.get_mut(&pane) {
+            shell.type_command(run.to_string());
+            self.toast(t("Worktree setup is running in the terminal.").into());
         }
-        // The trusted setup command (if any), then the agent (optionally with an initial prompt).
-        if let Some(mut preset) = self.presets().into_iter().find(|p| p.id == made.preset) {
-            let selected = made.model.as_ref().and_then(|m| m.profile.as_deref()).or(made.profile.as_deref());
-            if let Some(agent) = preset.agent && !self.launch_account_available(agent, selected) {
+        let mut settings = made.chat.unwrap_or_default();
+        if let Some(agent) = settings.agent.or_else(|| preset.as_ref().and_then(|p| p.agent)) {
+            if !tc_chat::supported(agent) {
+                self.toast_err(t("Choose a native chat provider for the worktree.").into());
                 self.mark_dirty();
                 return;
             }
-            if let Some(m) = &made.model { preset.command = m.command(&preset); }
-            let profile = selected.and_then(|s| self.profile_by_id(s))
-                .or_else(|| preset.agent.and_then(|a| self.preferred_profile_for(a, Some(id))));
-            let base_cmd = match (&made.initial_prompt, preset.agent) {
-                (Some(prompt), Some(agent_kind)) if !prompt.trim().is_empty() => {
-                    let prompt_dir = crate::paths::data_dir().join("worktree-prompts");
-                    let _ = std::fs::create_dir_all(&prompt_dir);
-                    let prompt_file = prompt_dir.join(format!("wt-{id}.txt"));
-                    let powershell = cfg!(windows);
-                    let fish = crate::automations::is_fish_shell();
-                    crate::automations::write_prompt_files(&prompt_file, prompt, powershell);
-                    let expr = crate::automations::prompt_shell_expr(&prompt_file, powershell, fish);
-                    crate::automations::build_live_base_command(
-                        agent_kind,
-                        &preset.command,
-                        &expr,
-                        prompt,
-                        crate::automations::SessionArg::Fresh,
-                        self.skips_permissions(agent_kind),
-                    )
-                }
-                _ => preset.command.clone(),
-            };
-            let agent = self.launch_command_for_profile(&preset, &base_cmd, profile.as_ref());
-            let agent = if preset.agent == Some(tc_core::agent::AgentKind::OpenCode)
-                && let Some(m) = &made.model && let Some(level) = &m.effort
-            {
-                match crate::model_catalog::opencode_variant(pane, &m.id, level, &agent) {
-                    Ok(command) => command,
-                    Err(e) => { self.toast(e); self.mark_dirty(); return; }
-                }
-            } else { agent };
-            let run = setup.run.trim();
-            let line = if run.is_empty() { agent } else { crate::ship::chain(&[run.to_string(), agent]) };
-            if let Some(p) = self.panes.get_mut(&pane) {
-                p.preset = Some(preset.id.clone());
-                p.active_profile = profile.map(|pr| pr.id);
-                p.type_command(line);
+            if let Some(m) = &made.model {
+                let (model, effort) = crate::model_catalog::chat_selection(agent, Some(&m.id), m.effort.as_deref());
+                settings.model = model.map(str::to_owned);
+                settings.effort = effort.map(str::to_owned);
             }
+            settings.agent = Some(agent);
+            settings.mode = settings.mode.or_else(|| self.default_chat_mode_for(agent));
+            let profile = made.model.and_then(|m| m.profile).or(made.profile);
+            if let Some(pid) = self.create_native_tab(ctx, id, agent, profile, None) {
+                let mut chat = crate::chat::ChatSession::new(agent, Some(&settings), None);
+                chat.worktree_prompt = made.initial_prompt.filter(|s| !s.trim().is_empty())
+                    .map(|text| ((!run.is_empty()).then_some(pane), text));
+                self.chats.insert(pid, chat);
+                self.ensure_chat_driver(pid);
+            }
+        } else if let Some(preset) = preset {
+            let command = if run.is_empty() { preset.command } else { crate::ship::chain(&[run.to_owned(), preset.command]) };
+            if let Some(shell) = self.panes.get_mut(&pane) { shell.type_command(command); }
         }
         let text = if copied.is_empty() {
             tf("Worktree {} created from {}", &[&made.name, &made.base])
