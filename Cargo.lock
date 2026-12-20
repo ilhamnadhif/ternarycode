@@ -5013,7 +5013,7 @@ dependencies = [
 
 [[package]]
 name = "ternarycode"
-version = "0.3.81"
+version = "0.3.82"
 dependencies = [
  "base64 0.22.1",
  "block2 0.6.2",
