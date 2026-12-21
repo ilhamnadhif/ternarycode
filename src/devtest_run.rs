@@ -49,7 +49,7 @@ static WEB_ANSWER: parking_lot::Mutex<(Option<(String, String)>, bool)> = parkin
 thread_local! {
     static CAPTURED_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static WAIT: RefCell<Option<Wait>> = const { RefCell::new(None) };
-    static SHOT: RefCell<Option<String>> = const { RefCell::new(None) };
+    static SHOT: RefCell<Option<(String, Instant, u8)>> = const { RefCell::new(None) };
     /// `mark-pane`: a pane remembered, for `expect-marked`.
     static MARKED: std::cell::Cell<Option<tc_core::PaneId>> = const { std::cell::Cell::new(None) };
     /// `frames N label`: how long building the UI takes, over the next N frames.
@@ -641,13 +641,11 @@ impl App {
     }
 
     /// Saves a screenshot asked for by `shot` (it arrives as an input event of a drawn frame).
-    pub(crate) fn devtest_screenshot(&mut self, ctx: &egui::Context) {
-        if let Some(name) = SHOT.with(|s| s.borrow().clone()) {
-            let image = ctx.input(|i| {
-                i.raw.events.iter().find_map(|e| match e {
-                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                    _ => None,
-                })
+    pub(crate) fn devtest_screenshot(&mut self, ctx: &egui::Context, input: &egui::RawInput) {
+        if let Some((name, requested, retries)) = SHOT.with(|s| s.borrow().clone()) {
+            let image = input.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image),
+                _ => None,
             });
             match image {
                 Some(image) => {
@@ -655,9 +653,22 @@ impl App {
                         .map(std::path::PathBuf::from)
                         .unwrap_or_else(std::env::temp_dir);
                     let path = dir.join(format!("{name}.png"));
-                    let ok = write_png(&path, &image).is_ok();
+                    let ok = write_png(&path, image).is_ok();
                     self.devtest.check(ok, &format!("shot {}", path.display()));
                     SHOT.with(|s| *s.borrow_mut() = None);
+                }
+                // The renderer may drop a capture on a discarded layout pass.
+                // Request another frame rather than hanging the rest of the scenario.
+                None if requested.elapsed() >= Duration::from_secs(1) => {
+                    if retries >= 3 {
+                        self.devtest.check(false, &format!("shot {name}: no screenshot received"));
+                        SHOT.with(|s| *s.borrow_mut() = None);
+                    } else {
+                        eprintln!("DEVTEST LOG: retry screenshot {name}");
+                        SHOT.with(|s| *s.borrow_mut() = Some((name, Instant::now(), retries + 1)));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+                    }
+                    ctx.request_repaint();
                 }
                 None => ctx.request_repaint_after(Duration::from_millis(20)),
             }
@@ -672,7 +683,7 @@ impl App {
             if CAPTURED_FAILURE.with(|f| f.replace(true)) {
                 self.actions.push(Action::QuitNow);
             } else {
-                SHOT.with(|s| *s.borrow_mut() = Some("failure".into()));
+                SHOT.with(|s| *s.borrow_mut() = Some(("failure".into(), Instant::now(), 0)));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
             }
             return;
@@ -1901,7 +1912,7 @@ impl App {
                 self.devtest.check(open == (arg.trim() == "open"), &format!("expect-dialog {arg}"));
             }
             "shot" => {
-                SHOT.with(|s| *s.borrow_mut() = Some(arg.trim().to_string()));
+                SHOT.with(|s| *s.borrow_mut() = Some((arg.trim().to_string(), Instant::now(), 0)));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
             }
             "frames" => {

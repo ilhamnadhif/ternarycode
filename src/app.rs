@@ -7229,8 +7229,6 @@ impl App {
         {
             eprintln!("first frame after {} ms", d.as_millis());
         }
-        #[cfg(debug_assertions)]
-        self.devtest_screenshot(&ctx);
         for action in std::mem::take(&mut self.actions) {
             self.dispatch(&ctx, action);
         }
@@ -7454,7 +7452,8 @@ impl eframe::App for App {
     }
 
     #[cfg(debug_assertions)]
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.devtest_screenshot(ctx, raw_input);
         raw_input.events.extend(crate::devtest::take_injected());
     }
 
