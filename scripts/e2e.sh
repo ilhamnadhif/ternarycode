@@ -110,10 +110,13 @@ with socket.socket() as sock:
     print(port)
 PYLINK
 )
-        reply="$launch;; action toggle-companion;; sleep 900;; chat-send link-case $port;; wait-chat-reply Word Online;; wait-shown chat-link-0"
+        reply="$launch;; action toggle-companion;; sleep 900;; chat-attach $ROOT/site/assets/img/og.png;; chat-send link-case $port;; wait-chat-reply Word Online;; wait-shown chat-link-0"
         links="click chat-link-0;; wait-panel shown;; wait-browser ?source=word&v=1#cite;; action show-browser;; wait-panel hidden;; click chat-link-1;; wait-browser ?source=mendeley;; wait-page-count 1"
-        remote="action open-companion-web;; wait-browser TernaryCode Companion;; wait-web !!document.querySelector('[data-act=focus]') => true;; web-click document.querySelector('[data-act=focus]');; wait-web document.querySelectorAll('.answer .web-link').length === 2 => true;; web-click document.querySelector('[data-act=preview]');; wait-web document.querySelector('.sheet pre')?.innerText.includes('notes v1') => true;; web-click document.querySelector('[data-act=close-settings]');; web-click document.querySelector('.answer .web-link');; wait-browser ?source=word&v=1#cite;; wait-page-count 2"
-        run companion-web-links 65 "$reply;; $links;; $remote;; action toggle-companion;; quit"
+        remote="action open-companion-web;; wait-browser TernaryCode Companion;; wait-web !!document.querySelector('[data-act=focus]') => true;; web-click document.querySelector('[data-act=focus]');; wait-web document.querySelectorAll('.answer .web-link').length === 2 => true;; web-click document.querySelector('.file [data-act=preview]');; wait-web document.querySelector('.sheet pre')?.innerText.includes('notes v1') => true;; web-click document.querySelector('[data-act=close-settings]');; web-click document.querySelector('.answer .web-link');; wait-browser ?source=word&v=1#cite;; wait-page-count 2"
+        # The native page must yield to the image preview and return without reloading.
+        preview="wait-shown chat-att-image-chip;; expect-web-placed;; web-log window.previewMarker=42;; click chat-att-image-chip;; wait-shown chat-lightbox-close;; expect-lightbox open;; expect-web-hidden;; shot chat-preview-browser"
+        restore="click chat-lightbox-close;; wait-hidden chat-lightbox-card;; expect-lightbox closed;; expect-web-placed;; wait-web window.previewMarker => 42;; click chat-att-image-chip;; wait-shown chat-lightbox-card;; expect-web-hidden;; key esc;; wait-hidden chat-lightbox-card;; expect-web-placed"
+        run companion-web-links 80 "$reply;; $links;; $remote;; $preview;; $restore;; action toggle-companion;; quit"
     fi
     if [ "$(uname)" = Darwin ] && { [ -z "$ONLY" ] || [[ "companion-web-rich" == *"$ONLY"* ]]; }; then
         # Read an older attachment beyond 60 items, exercise rich text at 320px, then open the original.

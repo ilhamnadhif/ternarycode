@@ -1870,15 +1870,10 @@ impl App {
         // Pages agents use stay up out of view (outside the window, where they keep drawing).
         let in_use = self.browsers_in_use();
         let now = std::time::Instant::now();
-        let menu_open = egui::Popup::is_any_open(ctx);
-        let covered = self.dialog.is_some()
-            || self.automation_draft.is_some()
-            || self.updater.dialog_open
-            || self.palette.is_some()
-            || self.review_full()
-            || self.attention_open
-            || self.monitor_popover
-            || menu_open;
+        // Native pages sit above egui. Menus and the image preview must own
+        // the entire hit area immediately, even before a snapshot arrives.
+        let hide_immediately = egui::Popup::is_any_open(ctx) || self.chat_image_preview.is_some();
+        let covered = self.overlay_open() || self.review_full() || hide_immediately;
         let dragging_layout = self.divider_dragging
             || ctx.input(|i| i.pointer.any_down())
             || crate::platform::window_in_live_resize();
@@ -1926,8 +1921,7 @@ impl App {
                             if !pictured {
                                 b.ask_picture(ctx, None);
                             }
-                            // A menu must be visible and clickable on its very first frame.
-                            if menu_open || pictured || now.duration_since(since) > Duration::from_millis(250) {
+                            if hide_immediately || pictured || now.duration_since(since) > Duration::from_millis(250) {
                                 if let Some(v) = &b.view {
                                     if in_use.contains(&b.id) {
                                         // An agent works in it: it keeps drawing, out of the window.
