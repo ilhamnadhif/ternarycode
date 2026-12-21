@@ -268,19 +268,9 @@ impl App {
             }
             return;
         }
-        if kit::menu_item(ui, Some(icons::GIT_DIFF), &tf("Review Against {}", &[&wt.base]), kit::keys(&Action::Review), false).clicked() {
-            self.actions.push(Action::SelectProject(id));
-            self.actions.push(Action::Review);
-            ui.close();
-        }
         if kit::menu_item(ui, Some(icons::GIT_MERGE), &tf("Merge into {}…", &[&wt.base]), None, false).clicked() {
             self.actions.push(Action::MergeWorktree(id));
             ui.close();
-        }
-        // Its pages use its project's browser profile (chosen there).
-        if self.web_profiles_shown() && parent.is_some() {
-            let name = self.web_profile_name(self.web_store_of(id).as_deref());
-            ui.add_enabled_ui(false, |ui| kit::menu_item(ui, Some(icons::USER_SWITCH), &tf("Browser Profile: {} (from {})", &[&name, &parent_name]), None, false));
         }
         kit::menu_sep(ui);
         if kit::menu_item(ui, Some(icons::COPY), t("Copy Path"), None, false).clicked() {

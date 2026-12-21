@@ -18,10 +18,13 @@ pub(crate) fn agent_rows(tasks: Vec<crate::inline_agents::Task>, secrets: &[Stri
     let mut budget = 96 * 1024usize;
     Value::Array(tasks.into_iter().map(|mut task| {
         for value in [&mut task.title, &mut task.model, &mut task.brief, &mut task.question,
-            &mut task.answer, &mut task.report].into_iter().chain(task.activity.iter_mut().map(|s| &mut s.label)) {
-            *value = clipped(value, 4000, secrets);
+            &mut task.answer, &mut task.report, &mut task.response].into_iter()
+            .chain(task.history.iter_mut().map(|(_, text)| text))
+            .chain(task.activity.iter_mut().map(|s| &mut s.label)) {
+            *value = clipped(value, 16000, secrets);
         }
         let mut row = json!(&task);
+        row.as_object_mut().unwrap().remove("position");
         row["label"] = json!(task.label());
         row["tone"] = json!(if task.failed() { "error" } else if task.finished() { "done" }
             else if task.active() { "live" } else if matches!(task.state.as_str(), "asking_parent" | "needs_input") {
@@ -30,6 +33,8 @@ pub(crate) fn agent_rows(tasks: Vec<crate::inline_agents::Task>, secrets: &[Stri
         let size = row.to_string().len();
         if size > budget {
             row["activity"] = json!([]);
+            row["history"] = json!([]);
+            row["response"] = json!("");
             row["brief"] = json!("");
             row["report"] = json!(clipped(&task.report, 240, secrets));
             row["partial"] = json!(true);

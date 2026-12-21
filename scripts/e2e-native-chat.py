@@ -17,7 +17,9 @@ def team(name, **args):
     response = subprocess.run([os.environ["TERNARYCODE_HOOK"], "call", name, json.dumps(args)],
                               capture_output=True, timeout=15, check=False)
     if response.returncode:
-        raise RuntimeError(f"{name} failed: {response.stderr.decode()[:300]}")
+        # Tool execution errors arrive as MCP text on stdout, protocol errors on stderr.
+        detail = response.stdout or response.stderr
+        raise RuntimeError(f"{name} failed: {detail.decode()[:300]}")
     return json.loads(response.stdout)
 
 
@@ -317,6 +319,9 @@ const note = "<img src=x onerror=alert(1)>"; // literal
             time.sleep(1)
             emit(method="turn/completed", params=dict(turn=dict(id="t1", status="failed", error=dict(message="Turn failed"))))
             continue
+        if "wait-for-branch-stop" in line:
+            # No natural completion. The branch must receive turn/interrupt.
+            continue
         if "hold-for-close-audit" in line:
             time.sleep(2)
         if "change the subject" in line:
@@ -342,6 +347,25 @@ const note = "<img src=x onerror=alert(1)>"; // literal
             assert ("unsent draft" in line) == manual
             assert params["model"] == settings["model"] == ("gpt-6-luna" if manual else "gpt-6.3-astra")
             assert params["effort"] == settings["reasoning_effort"] == "high"
+        if "manage branch fixture" in line and "conversation_handoff" not in line:
+            new = team("agent_branch", action="create", title="Audit", prompt="Inspect branch")
+            branch = new["submitted"]
+            try:
+                team("agent_branch", action="status", id=3)
+            except RuntimeError as err:
+                assert "Not a direct branch" in str(err)
+            else:
+                raise AssertionError("A parent must not be addressable as its own branch")
+            assert team("agent_branch", action="list")["branches"][0]["id"] == branch
+            for _ in range(100):
+                result = team("agent_branch", action="status", id=branch)
+                if result["state"] == "Idle" and "Native chat reply" in (result["reply"] or ""):
+                    break
+                time.sleep(.1)
+            else:
+                raise RuntimeError("No branch reply")
+            assert team("agent_branch", action="send", id=branch, prompt="Follow up")["submitted"] == branch
+            emit(method="item/agentMessage/delta", params=dict(delta=f"Managed branch {branch}"))
         if "agy fixture" in line:
             team("agent_providers", provider="antigravity")
             team("agent_models", provider="antigravity", query="hydrogen low")

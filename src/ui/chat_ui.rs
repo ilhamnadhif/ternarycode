@@ -142,6 +142,7 @@ impl App {
             right = b.left() - 4.0;
         }
         if show_tree && right-30.0 >= r.right() {
+            triggers.tree_visible = true;
             let b = Rect::from_min_size(pos2(right-30.0, y-14.0), vec2(30.0,28.0));
             if button(b, "chat-tree", t("Session tree"), false) {
                 chat.active_popover = ChatPopover::None;
@@ -182,9 +183,11 @@ impl App {
                 && c.session_id.is_some() && !c.handoff_syncing)).collect();
         for child in restored { self.ensure_chat_driver(child); }
         let tasks = self.inline_tasks(pane_id);
+        let mut link = None;
         let rect = if let Some(chat) = self.chats.get_mut(&pane_id) {
-            agents::inspector(ui, rect, chat.agent, &tasks, &mut chat.agents, is_focused)
+            agents::inspector(ui, rect, chat, &tasks, is_focused, self.settings.chat_font_size, &mut link)
         } else { rect };
+        if let Some(url) = link { self.open_chat_link(ui, pane_id, url); }
         if rect.width() < 1.0 { return; }
 
         // The worker stays connected while the parent controls it. Render the native feed
@@ -1027,30 +1030,32 @@ impl App {
                 self.open_file_in_active(ap, None);
             }
         }
-        if let Some(url) = feed_actions.clicked_link {
-            let cwd = self
-                .panes
-                .get(&pane_id)
-                .map(|pn| pn.cwd.clone())
-                .unwrap_or_default();
-            if let Some(resolved) = chat_autocomplete::resolve_markdown_link(&url, &cwd) {
-                match resolved {
-                    ResolvedLink::OpenFile { path, line } => {
-                        if line.is_none() && is_image_attachment_path(&path) {
-                            self.chat_image_preview = Some(path);
-                            ui.ctx().memory_mut(|m| {
-                                if let Some(f) = m.focused() {
-                                    m.surrender_focus(f);
-                                }
-                            });
-                        } else {
-                            self.actions.push(Action::OpenFile(path, line));
-                        }
+        if let Some(url) = feed_actions.clicked_link { self.open_chat_link(ui, pane_id, url); }
+    }
+
+    fn open_chat_link(&mut self, ui: &Ui, pane_id: PaneId, url: String) {
+        let cwd = self
+            .panes
+            .get(&pane_id)
+            .map(|pn| pn.cwd.clone())
+            .unwrap_or_default();
+        if let Some(resolved) = chat_autocomplete::resolve_markdown_link(&url, &cwd) {
+            match resolved {
+                ResolvedLink::OpenFile { path, line } => {
+                    if line.is_none() && is_image_attachment_path(&path) {
+                        self.chat_image_preview = Some(path);
+                        ui.ctx().memory_mut(|m| {
+                            if let Some(f) = m.focused() {
+                                m.surrender_focus(f);
+                            }
+                        });
+                    } else {
+                        self.actions.push(Action::OpenFile(path, line));
                     }
-                    ResolvedLink::OpenUrl(web) => {
-                        if let Some(pane) = self.panes.get(&pane_id) {
-                            self.open_web_in(pane.project, &web, true);
-                        }
+                }
+                ResolvedLink::OpenUrl(web) => {
+                    if let Some(pane) = self.panes.get(&pane_id) {
+                        self.open_web_in(pane.project, &web, true);
                     }
                 }
             }
@@ -3723,7 +3728,7 @@ impl App {
                                 r.clicked()
                             };
 
-                            if more && row_btn(ui, icons::TREE_STRUCTURE, t("Session tree"), "", "chat-manage") {
+                            if more && !triggers.tree_visible && row_btn(ui, icons::TREE_STRUCTURE, t("Session tree"), "", "chat-manage") {
                                 self.dialog = Some(crate::app::Dialog::SessionTree(pane_id));
                                 close_pop = true;
                             }
@@ -3773,8 +3778,12 @@ impl App {
                                 }
                                 self.actions.push(Action::ChatPickAttachment(pane_id));
                             }
-                            let (sep, _) = ui.allocate_exact_size(vec2(inner_w, 5.0), Sense::hover());
-                            ui.painter().hline(sep.x_range(), sep.center().y, Stroke::new(1.0, p.border));
+                            let branch = !more && self.chats.get(&pane_id).is_some_and(|c| c.has_turns && !c.turn_state.is_busy());
+                            let worktree = !more && self.panes.get(&pane_id).and_then(|p| self.root_project(p.project)).is_some_and(|p| p.git.is_some());
+                            if branch || worktree {
+                                let (sep, _) = ui.allocate_exact_size(vec2(inner_w, 5.0), Sense::hover());
+                                ui.painter().hline(sep.x_range(), sep.center().y, Stroke::new(1.0, p.border));
+                            }
                             if more && let Some(sid) = self.chats.get(&pane_id).and_then(|c| c.session_id.as_ref())
                                 && row_btn(ui, icons::COPY, t("Copy session ID"), "", "chat-copy-session")
                             {
@@ -3782,14 +3791,12 @@ impl App {
                                 self.toast(t("Session ID copied").into());
                                 close_pop = true;
                             }
-                            if self.chats.get(&pane_id).is_some_and(|c| c.has_turns && !c.turn_state.is_busy())
-                                && row_btn(ui, icons::GIT_BRANCH, t("Branch with context"), "", "chat-branch")
+                            if branch && row_btn(ui, icons::GIT_BRANCH, t("Branch with context"), "", "chat-branch")
                             {
                                 close_pop = true;
                                 self.actions.push(Action::ChatBranch(pane_id));
                             }
-                            if self.panes.get(&pane_id).and_then(|p| self.root_project(p.project)).is_some_and(|p| p.git.is_some())
-                                && row_btn(ui, icons::GIT_BRANCH, t("New worktree…"), "", "chat-worktree")
+                            if worktree && row_btn(ui, icons::GIT_BRANCH, t("New worktree…"), "", "chat-worktree")
                             {
                                 close_pop = true;
                                 self.actions.push(Action::ChatWorktree(pane_id));
@@ -4104,6 +4111,7 @@ impl App {
 }
 
 struct ComposerTriggerRects {
+    tree_visible: bool,
     more: Rect,
     work_mode: Rect,
     attach: Rect,
@@ -4114,6 +4122,7 @@ struct ComposerTriggerRects {
 impl Default for ComposerTriggerRects {
     fn default() -> Self {
         Self {
+            tree_visible: false,
             more: Rect::NOTHING,
             work_mode: Rect::NOTHING,
             attach: Rect::NOTHING,

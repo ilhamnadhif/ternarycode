@@ -28,7 +28,7 @@ If a required tool is unsupported, explain the blocker and offer compatible opti
 For unlisted CLIs pass the requested provider name to agent_providers. Report missing tools; never silently install or substitute. \
 Match the exact model and effort; never guess IDs, \
 silently change tier, or ask the user to find an ID. Offer listed choices if ambiguous. \
-Use agent_spawn with one title per native chat. Choose only providers with native_chat=true. To only open a session OMIT prompt; do not invent a task. \
+For an explicit branch session use agent_branch instead. Branches are separate user-editable conversations. Only send when requested, and respect manual interruptions. Use agent_spawn with one title per native chat. Choose only providers with native_chat=true. To only open a session OMIT prompt; do not invent a task. \
 For 'tell it', 'give it a task', etc., find the existing child via agent_status and use agent_send, \
 not instructions for the user to type or a second spawn. Use agent_focus to show a child, agent_close \
 only when requested. Monitor assigned tasks via agent_status with after and wait_seconds=25. \
@@ -102,6 +102,16 @@ fn team_tools() -> Value {
                 "profile":{"type":"string","description":"Optional enabled TernaryCode profile ID for this provider."},
                 "tasks":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["title"],
                     "properties":{"title":{"type":"string","maxLength":80},"prompt":{"type":"string","maxLength":12000}}}}
+            }}
+        },
+        {
+            "name":"agent_branch",
+            "description":"Manage your direct, user-editable branch sessions. list returns IDs and status. create forks your context in a background tab using the same provider and model. status reads the latest reply. send gives an idle branch a prompt. focus opens its tab. Users can interrupt or continue branches manually. Never retry after manual interruption without user direction.",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["action"],"properties":{
+                "action":{"type":"string","enum":["list","create","status","send","focus"]},
+                "id":{"type":"integer","minimum":1,"description":"Direct branch ID for status, send or focus."},
+                "title":{"type":"string","maxLength":80,"description":"Optional title on creation."},
+                "prompt":{"type":"string","minLength":1,"maxLength":12000,"description":"Optional on create, required on send."}
             }}
         },
         {
@@ -561,7 +571,7 @@ mod tests {
         let list = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"});
         assert_eq!(answer(&list, &None, &none).unwrap()["result"]["tools"], json!([]));
         let n = answer(&list, &pane(), &none).unwrap()["result"]["tools"].as_array().map(Vec::len).unwrap_or(0);
-        assert_eq!(n, 30);
+        assert_eq!(n, 31);
         // Closing its page (the tab) is one of them: “close the browser” has a tool.
         assert!(told.contains("browser_close"), "{told}");
     }
@@ -579,7 +589,7 @@ mod tests {
                 .map(|tool| tool["name"].as_str().unwrap()).collect();
             assert_eq!(names.contains(&"browser_navigate"), browser);
             assert!(names.contains(&"agent_report") && names.contains(&"agent_ask"));
-            assert!(!names.contains(&"agent_spawn") && !names.contains(&"agent_close"));
+            assert!(!names.contains(&"agent_branch") && !names.contains(&"agent_spawn") && !names.contains(&"agent_close"));
         }
     }
 
@@ -614,7 +624,7 @@ mod tests {
         let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
         let listed = answer_with(&list, &pane(), false, &none).unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        for name in ["agent_ask", "agent_answer", "agent_status", "agent_send", "agent_report", "agent_focus", "agent_close", "agent_models", "agent_providers"] {
+        for name in ["agent_branch", "agent_ask", "agent_answer", "agent_status", "agent_send", "agent_report", "agent_focus", "agent_close", "agent_models", "agent_providers"] {
             assert!(tools.iter().any(|tool| tool["name"] == name));
         }
         assert_eq!(listed["result"]["tools"][0]["name"], "agent_spawn");

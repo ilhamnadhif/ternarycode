@@ -1410,7 +1410,11 @@ impl App {
                 chat.recent_sessions.clear();
                 chat.sessions_loading = false;
                 chat.stop_driver();
-                if !keep_sid {
+                if keep_sid {
+                    let message = if auto { t("Usage limit · Auto-switched from {} to {}") }
+                        else { t("Switched account from {} to {}") };
+                    chat.push_system(tf(message, &[&from_profile_id, &target.id]), false);
+                } else {
                     chat.session_id = None;
                     if !chat.items.is_empty() {
                         chat.push_system(
@@ -1491,6 +1495,8 @@ impl App {
                 if pending_handoff.is_none() {
                     pending_handoff = old.pending_handoff.take();
                 }
+                fresh.agents = std::mem::take(&mut old.agents);
+                fresh.subagents = std::mem::take(&mut old.subagents);
                 fresh.composer_text = std::mem::take(&mut old.composer_text);
                 fresh.attachments = std::mem::take(&mut old.attachments);
                 fresh.queued_prompts = std::mem::take(&mut old.queued_prompts);

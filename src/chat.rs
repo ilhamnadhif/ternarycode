@@ -269,6 +269,7 @@ impl ChatSession {
         let effort = saved.and_then(|s| s.effort.clone());
         let mode = saved.and_then(|s| s.mode.clone());
         let sid = session_id.or_else(|| saved.and_then(|s| s.session_id.clone()));
+        let (agents, items) = crate::inline_agents::restore(saved.and_then(|s| s.timeline.as_ref()));
         Self {
             agent,
             model,
@@ -301,10 +302,9 @@ impl ChatSession {
             sdk_reports_session_totals: false,
             copied_item: None,
             copied_code_key: None,
-            items: Vec::new(),
-            agents: Default::default(),
+            next_item_id: items.len() as u64 + 1,
+            items, agents,
             subagents: BTreeMap::new(),
-            next_item_id: 1,
             pending_approval: None,
             pending_question: None,
             question_draft: QuestionDraft::default(),
@@ -805,11 +805,7 @@ impl ChatSession {
                 let upgrade_rich = !existing_has_rich && replay_has_rich && self.turn_state == TurnState::Idle;
                 if (self.items.is_empty() || self.needs_rehydrate || upgrade_rich) && !items.is_empty() {
                     let was_empty = self.items.is_empty();
-                    let merged = if upgrade_rich {
-                        items
-                    } else {
-                        merge_hydrated_items(&self.items, items)
-                    };
+                    let merged = self.agents.replay(&self.items, items);
                     let max_id = merged.len() as u64 + 1;
                     self.items = merged;
                     self.row_heights.clear();
@@ -1967,6 +1963,7 @@ impl App {
                 if chat.session_id.as_deref().is_some_and(|cur| cur != sid.as_str()) {
                     chat.items.clear();
                     chat.subagents.clear();
+                    chat.agents = Default::default();
                     chat.sent_at.clear();
                     chat.clear_plan();
                     chat.context_usage = ContextUsage::default();
@@ -2078,28 +2075,46 @@ impl App {
 
     /// A context branch uses a fresh provider ID. Unsent messages stay in the source tab.
     pub(crate) fn branch_chat(&mut self, ctx: &egui::Context, source: PaneId) {
-        let Some(c) = self.chats.get(&source) else { return };
-        let Some(p) = self.panes.get(&source) else { return };
+        self.create_chat_branch(ctx, source, false);
+    }
+
+    pub(crate) fn create_chat_branch(&mut self, ctx: &egui::Context, source: PaneId, background: bool) -> Option<PaneId> {
+        let c = self.chats.get(&source)?;
+        let p = self.panes.get(&source)?;
         let (project, profile, agent) = (p.project, p.active_profile.clone(), c.agent);
+        let cwd = p.cwd.clone();
         let settings = c.fresh_settings();
-        if !c.has_turns || c.turn_state.is_busy() { return; }
+        if self.team.link(source).is_some() || (!background && (!c.has_turns || c.turn_state.is_busy())) { return None; }
         let context = build_chat_handoff_transcript(&c.items, &c.plan, 6_000);
-        if context.trim().is_empty() { return; }
+        if context.trim().is_empty() { return None; }
         let pending = PendingChatHandoff {
             from_agent: agent,
             from_profile: profile.clone().unwrap_or_else(|| agent.slug().into()),
             handoff_path: None,
             inline_context: crate::profiles::redact_secrets(&context, &self.known_profile_secrets()),
         };
-        let Some(id) = self.create_native_tab(ctx, project, agent, profile, None) else { return };
-        let mut chat = ChatSession::new(agent, Some(&settings), None);
-        chat.pending_handoff = Some(pending);
-        self.chats.insert(id, chat);
+        let id = if background {
+            if !cwd.is_dir() || !tc_chat::supported(agent) || !self.launch_account_available(agent, profile.as_deref()) {
+                return None;
+            }
+            let preset = self.preset_for_agent(agent);
+            let id = self.native_pane(ctx, project, cwd, &preset, profile, &settings);
+            self.project_mut(project)?.tabs.push(crate::project::Tab {
+                layout: tc_term::layout::Layout::Pane(id), focused: id, title: None, zoomed: None,
+            });
+            id
+        } else {
+            let id = self.create_native_tab(ctx, project, agent, profile, None)?;
+            self.chats.insert(id, ChatSession::new(agent, Some(&settings), None));
+            id
+        };
+        self.chats.get_mut(&id)?.pending_handoff = Some(pending);
         if let Some(pane) = self.panes.get_mut(&id) {
             pane.branch = Some(tc_core::model::BranchOrigin { source: Some(source) });
         }
         self.sidebar_folded.remove(&format!("session:{source}"));
         self.mark_dirty();
+        Some(id)
     }
 
     pub(crate) fn ensure_chat_session(&mut self, pane_id: PaneId) {
@@ -2652,6 +2667,7 @@ impl App {
             chat.session_id = Some(session_id.clone());
             chat.items.clear();
             chat.subagents.clear();
+            chat.agents = Default::default();
             chat.sent_at.clear();
             chat.row_heights.clear();
             chat.search_cache = None;
@@ -3591,7 +3607,7 @@ impl App {
                     && (chat.items.is_empty() || chat.needs_rehydrate)
                     && !items.is_empty()
                 {
-                    let merged = merge_hydrated_items(&chat.items, items);
+                    let merged = chat.agents.replay(&chat.items, items);
                     let max_id = merged.len() as u64 + 1;
                     chat.items = merged;
                     chat.has_turns = true;
@@ -3638,7 +3654,7 @@ impl App {
                     if !items.is_empty()
                         && (force_replace || chat.items.is_empty() || chat.needs_rehydrate)
                     {
-                        let merged = merge_hydrated_items(&chat.items, items);
+                        let merged = chat.agents.replay(&chat.items, items);
                         let max_id = merged.len() as u64 + 1;
                         chat.items = merged;
                         chat.has_turns = true;

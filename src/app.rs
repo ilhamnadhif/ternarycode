@@ -1540,7 +1540,7 @@ impl App {
                 let Layout::Pane(id) = tab.layout else { return true };
                 let Some(parent) = self.team.link(id).map(|w| w.parent) else { return true };
                 if !self.chats.contains_key(&parent) || !self.chats.contains_key(&id) { return true; }
-                self.team.hide_worker(id);
+                self.team.hide_worker(id, self.chats[&parent].agents.completed_report(id));
                 if focus == id { focus = parent; }
                 false
             });
@@ -1595,6 +1595,7 @@ impl App {
     }
 
     pub fn workspace(&self) -> Workspace {
+        let secrets = self.known_profile_secrets();
         Workspace {
             version: WORKSPACE_VERSION,
             projects: self
@@ -1620,7 +1621,7 @@ impl App {
                             preset: pane.preset.clone(),
                             profile: pane.active_profile.clone(),
                             mode: pane.mode,
-                            chat: self.chats.get(&pane.id).map(crate::chat::ChatSession::to_save),
+                            chat: self.save_chat_with_timeline(pane.id, &secrets),
                             ..Default::default()
                         })
                         .collect();

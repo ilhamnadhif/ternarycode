@@ -2235,6 +2235,15 @@ Fitur apa saja yang ingin disertakan?
                     && row.is_some_and(|row| (row.height() < 32.0) == compact);
                 self.devtest.check(ok, &format!("session row density {arg}"));
             }
+            "expect-task-report" => {
+                let ok = self.current_pane().is_some_and(|parent| {
+                    let tasks = self.inline_tasks(parent);
+                    tasks.len() == 3 && self.team.report(4).is_some_and(|r| r.contains(arg.trim()))
+                        && tasks.iter().any(|t| t.finished() && t.report.contains(arg.trim())
+                        && self.chats[&parent].agents.selected.as_deref() == Some(&t.key))
+                });
+                self.devtest.check(ok, "restored completed worker report and provider subagents");
+            }
             "expect-inline" => {
                 let ok = arg.split_once(' ').is_some_and(|(child, needle)| {
                     let Ok(id) = child.parse() else { return false };
@@ -2247,7 +2256,7 @@ Fitur apa saja yang ingin disertakan?
                         && (if task.agent == tc_core::agent::AgentKind::Antigravity {
                             chat.model.as_deref() == Some("gemini-hydrogen") && chat.effort.as_deref() == Some("low")
                         } else { task.answer == "Sidebar" && task.report == "Reviewed layout" })
-                        && (chat.session_id.as_deref() == Some(needle) || task.activity.iter().any(|s| s.label.contains(needle)))
+                        && (chat.session_id.as_deref() == Some(needle) || task.response.contains(needle) || task.report.contains(needle))
                 });
                 self.devtest.check(ok, &format!("read-only agent in parent chat: {arg}"));
             }

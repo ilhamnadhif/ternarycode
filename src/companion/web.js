@@ -200,11 +200,11 @@ function agentState(task){
 function taskRows(tasks){
   const done=tasks.filter(a=>a.tone==="done").length;
   const rows=tasks.map(a=>B("agent-detail",agentTile(a.provider,19)+
-    g(clip(a.title)+'<small>'+esc(providers[a.provider]||a.provider)+(a.native?" subagent":"")+
+    g(clip(a.title)+'<small>'+(a.native?"Subagent":"Sub-session")+
     ' · '+agentState(a)+'</small>')+i("CARET_RIGHT"),"task-row",a.key)).join("");
   if(tasks.length===1)return rows;
   return '<details class="team" data-keep="agents-'+esc(tasks[0].key)+'"'+(done===tasks.length?"":" open")+'><summary>'+
-    ic("right","s14 arrow")+'Agents · '+done+' of '+tasks.length+' completed</summary>'+rows+'</details>';
+    ic("right","s14 arrow")+'Delegated tasks · '+done+' of '+tasks.length+' completed</summary>'+rows+'</details>';
 }
 function taskDetail(p,m){
   const tasks=p.chat?.thread===m.thread?p.chat.agents||[]:[];
@@ -213,21 +213,24 @@ function taskDetail(p,m){
     icon("agent-detail","CARET_LEFT","Previous task","",tasks[(index+n-1)%n].key)+
     icon("agent-detail","CARET_RIGHT","Next task","",tasks[(index+1)%n].key):"";
   const bar=icon("close-settings","CARET_LEFT","Back to chat")+i("LOCK_SIMPLE")+g("Read only")+nav;
-  const block=(title,content)=>'<section><b>'+esc(title)+'</b><p>'+esc(content)+'</p></section>';
   let body="";
   if(task){
     const provider=providers[task.provider]||task.provider;
     const time=task.seconds==null?"":Math.floor(task.seconds/60)+":"+String(task.seconds%60).padStart(2,"0");
     const meta=[task.model,time].filter(Boolean).join(" · ");
-    body=row(agentTile(task.provider,20)+g(clip(provider))+agentState(task))+'<h2>'+esc(task.title)+'</h2>'+
-      (meta?'<small>'+esc(meta)+'</small>':"")+
-      (task.brief&&task.brief!==task.title?'<p>'+esc(task.brief)+'</p>':"");
-    if(task.activity.length)body+='<section><b>Activity</b><ol>'+task.activity.map(step=>
+    const turn=(fromParent,text)=>!text?"":fromParent?
+      '<div class="row by parent"><span class="small">Main session</span>'+esc(agentName(p))+agentTile(paneAgentKey(p),17)+'</div><div class="bubble user">'+markdown(text)+'</div>':
+      '<article class="answer"><div class="row by">'+agentTile(task.provider,17)+esc(provider)+'</div>'+markdown(text)+'</article>';
+    body='<small>'+(task.native?"Subagent":"Sub-session")+'</small><h2>'+esc(task.title)+'</h2>'+
+      row(agentState(task)+(meta?'<small class="clip">'+esc(meta)+'</small>':""))+
+      (task.history||[]).map(([parent,text])=>turn(parent,text)).join("")+turn(true,task.brief);
+    if(task.activity.length)body+='<details class="steps" data-keep="activity-'+esc(task.key)+'"'+(task.tone==="live"?" open":"")+'><summary>'+
+      ic("right","s14 arrow")+task.activity.length+(task.activity.length===1?" step":" steps")+'</summary><ol class="task-steps">'+task.activity.map(step=>
       '<li class="'+(step.failed?"issue":step.running?"working":"")+'">'+
-      i(step.failed?"WARNING":step.running?"CLOCK":"CHECK")+'<span>'+esc(step.label)+'</span></li>').join("")+'</ol></section>';
-    if(task.question)body+=block(provider+" → "+agentName(p),task.question);
-    if(task.answer)body+=block(agentName(p),task.answer);
-    if(task.report)body+=block("Last report",task.report);
+      i(step.failed?"WARNING":step.running?"CLOCK":"CHECK")+'<span>'+esc(step.label)+'</span></li>').join("")+'</ol></details>';
+    body+=turn(false,task.question)+turn(true,task.answer)+turn(false,task.response);
+    if(task.report && task.report!==task.question)body+=task.response?
+      '<article class="answer"><small>Report</small>'+markdown(task.report)+'</article>':turn(false,task.report);
     if(task.partial)body+='<small>More detail on desktop</small>';
   }else body=sub("This task is no longer available.");
   return '<section role="dialog" aria-modal="true" aria-label="Agent activity" class="sheet task-detail">'+

@@ -284,24 +284,26 @@ button.identity{width:100%;min-height:42px}.identity .mono{flex:none;white-space
 .team{margin:16px 0}
 .team summary{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--soft);min-height:40px}
 .team summary:after{content:"";flex:1;border-top:1px solid var(--b);margin-left:7px}
-.task-row{width:100%;min-height:60px;padding:8px 0;gap:12px}
+.task-row{width:100%;min-height:60px;padding:8px 12px;gap:10px;background:var(--bar);border:1px solid var(--b);border-radius:12px;margin:6px 0}
 .task-row .g>.clip{font-weight:550;display:block}
 .task-row>i,.task-state{color:var(--mut)}
 .task-state.live{color:var(--blue)}.task-state.done{color:var(--green)}
-.task-state.waiting{color:var(--amber)}.task-state.error,.task-detail li.issue i{color:var(--red)}
+.task-state.waiting{color:var(--amber)}.task-state.error,.task-steps li.issue i{color:var(--red)}
 .sheet.task-detail{height:100%;max-height:100%;border-radius:0;background:var(--bg);padding-top:env(safe-area-inset-top);box-shadow:none}
 .sheet.task-detail:before{display:none}
 .task-detail .task-bar{gap:6px;min-height:56px;border-bottom:1px solid var(--b);font-size:14px}
 .task-bar .ic:first-child{margin-left:-12px}
-.task-bar i,.task-detail li i{font-size:17px}
+.task-bar i,.task-steps li i{font-size:17px}
 .task-detail .scroll{padding-top:14px;overflow-wrap:anywhere;line-height:1.55}
 .task-detail .scroll>.row{font-size:14px}
 .task-detail h2{font-size:21px;line-height:1.3;letter-spacing:-.04em;margin:10px 0 5px}
-.sheet.task-detail p{white-space:pre-wrap;color:var(--fg);margin:10px 0 16px}
-.task-detail section{border-top:1px solid var(--b);padding-top:16px;margin-top:18px}
-.task-detail section>b{font-size:14px}
-.task-detail ol{margin:12px 0 0;padding:0}
-.task-detail li{display:flex;gap:11px;position:relative;padding-bottom:16px;white-space:pre-wrap}
-.task-detail li i{color:var(--mut);margin-top:3px}
-.task-detail li.working i{color:var(--blue)}
-.task-detail li:not(:last-child):after{content:"";position:absolute;top:24px;left:8px;bottom:3px;border-left:1px solid var(--line)}
+.task-detail .by{margin:22px 0 8px;gap:8px;font-weight:550;font-size:14px}
+.task-detail .parent{justify-content:flex-end}
+.task-detail .bubble{margin-top:0;max-width:94%}
+.task-detail .answer{margin-bottom:18px}
+.task-detail .steps{margin-top:16px}
+.task-steps{margin:12px 0 0;padding:0}
+.task-steps li{display:flex;gap:11px;position:relative;padding-bottom:16px;white-space:pre-wrap}
+.task-steps li i{color:var(--mut);margin-top:3px}
+.task-steps li.working i{color:var(--blue)}
+.task-steps li:not(:last-child):after{content:"";position:absolute;top:24px;left:8px;bottom:3px;border-left:1px solid var(--line)}

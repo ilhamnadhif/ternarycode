@@ -521,6 +521,9 @@ impl PaneMode {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChatPaneSave {
+    /// Bounded local events that provider transcripts cannot replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub draft: String,
     /// Redacted, bounded context waiting for the first message on a branch or handoff.

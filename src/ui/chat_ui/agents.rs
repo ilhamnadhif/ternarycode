@@ -23,7 +23,7 @@ pub(super) fn group(ui: &mut Ui, view: &mut AgentView, tasks: &[Task], p: &style
         let paint = ui.painter_at(r);
         paint.text(r.left_center()+vec2(8.0,0.0), Align2::CENTER_CENTER,
             if folded { icons::CARET_RIGHT } else { icons::CARET_DOWN }, style::icon_font(13.0), p.text_muted);
-        let label = tf("Agents · {} of {} completed", &[&done.to_string(), &tasks.len().to_string()]);
+        let label = tf("Delegated tasks · {} of {} completed", &[&done.to_string(), &tasks.len().to_string()]);
         let text = paint.text(r.left_center()+vec2(23.0,0.0), Align2::LEFT_CENTER, label, style::medium(12.5), p.text_muted);
         if text.right()+14.0 < r.right() {
             paint.hline(text.right()+14.0..=r.right(),r.center().y,Stroke::new(1.0,p.border));
@@ -34,26 +34,26 @@ pub(super) fn group(ui: &mut Ui, view: &mut AgentView, tasks: &[Task], p: &style
         }
         if folded { return; }
     }
-    for a in tasks {
+    for (index,a) in tasks.iter().enumerate() {
+        if index > 0 { ui.add_space(5.0); }
         let (r, response) = ui.allocate_exact_size(vec2(w, 55.0), Sense::click());
         if !ui.is_rect_visible(r) { continue; }
         #[cfg(debug_assertions)]
         crate::devtest::record(format!("chat-agent:{}", a.key), r);
         let paint = ui.painter_at(r);
         let active = view.selected.as_deref() == Some(a.key.as_str());
-        if response.hovered() || active { paint.rect_filled(r, 8, p.hover); }
+        let fill = if active { style::soft(p.accent_text, 0.08) } else if response.hovered() { p.hover } else { p.surface };
+        paint.rect_filled(r, 10, fill);
+        paint.rect_stroke(r.shrink(0.5), 10, Stroke::new(1.0, if active { p.accent_text } else { p.border }), StrokeKind::Inside);
         let pos = r.left_top();
-        agent_logo::paint(&paint, Rect::from_min_size(pos+vec2(8.0,10.0),vec2(18.0,18.0)),a.agent,p.text,false);
-        let provider = if a.native { tf("{} subagent", &[a.agent.label()]) } else { a.agent.label().to_owned() };
+        agent_logo::paint(&paint, Rect::from_min_size(pos+vec2(12.0,18.0),vec2(18.0,18.0)),a.agent,p.text,false);
+        let kind = if a.native { t("Subagent") } else { t("Sub-session") };
+        let provider = format!("{kind} · {}", a.agent.label());
         let compact = w < 480.0;
-        let width = w - if compact { 63.0 } else { 204.0 };
-        truncated_label(&paint, pos+vec2(36.0,18.0), width, &a.title, style::medium(13.5), p.text);
-        let description = if compact { format!("{provider} · {}",a.label()) } else {
-            let last = a.activity.last().map_or("", |s| s.label.as_str());
-            let info = if !a.report.is_empty() { &a.report } else { last };
-            if info.is_empty() { provider } else { format!("{provider} · {info}") }
-        };
-        truncated_label(&paint, pos+vec2(36.0,38.0),width,&description,FontId::proportional(12.0),p.text_muted);
+        let width = w - if compact { 80.0 } else { 204.0 };
+        truncated_label(&paint, pos+vec2(41.0,18.0), width, &a.title, style::medium(13.5), p.text);
+        let description = if compact { format!("{kind} · {}",a.label()) } else { provider };
+        truncated_label(&paint, pos+vec2(41.0,38.0),width,&description,FontId::proportional(12.0),p.text_muted);
         if !compact {
             truncated_label(&paint, r.right_center()-vec2(142.0,0.0),117.0,a.label(),style::medium(12.0),p.text_muted);
         }
@@ -66,12 +66,15 @@ pub(super) fn group(ui: &mut Ui, view: &mut AgentView, tasks: &[Task], p: &style
     }
 }
 
-pub(super) fn inspector(ui: &mut Ui, rect: Rect, parent: AgentKind, tasks: &[Task], view: &mut AgentView, focused: bool) -> Rect {
+pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: &[Task],
+    focused: bool, font: f32, link: &mut Option<String>) -> Rect {
+    let view = &mut chat.agents;
+    let parent = chat.agent;
     let Some(key) = &view.selected else { return rect };
     let Some(index) = tasks.iter().position(|a| &a.key == key) else { view.selected = None; return rect };
     let task = &tasks[index];
     let mut detail = rect;
-    if rect.width() >= 780.0 { detail.min.x = rect.right() - (rect.width()*0.34).clamp(330.0,460.0); }
+    if rect.width() >= 870.0 { detail.min.x = rect.right() - (rect.width()*0.40).clamp(390.0,560.0); }
     let p = style::pal(ui);
     ui.painter().rect_filled(detail,0,p.surface);
     ui.painter().vline(detail.left(),detail.y_range(),Stroke::new(1.0,p.border));
@@ -82,7 +85,8 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, parent: AgentKind, tasks: &[Tas
         ui.horizontal(|ui| {
             if detail.width() >= 270.0 {
                 ui.label(RichText::new(icons::LOCK_SIMPLE).font(style::icon_font(15.0)).color(p.text_muted));
-                ui.label(t("Read only"));
+                ui.label(RichText::new(if task.native { t("Subagent") } else { t("Sub-session") }).font(style::medium(13.0)));
+                if detail.width() > 390.0 { ui.weak(t("Read only")); }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let exit = kit::icon_button_ex(ui, icons::X, t("Close"), false, 28.0);
@@ -102,46 +106,72 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, parent: AgentKind, tasks: &[Tas
         });
         ui.separator();
         ScrollArea::vertical().id_salt(("agent-detail",&task.key)).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 9.0;
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                let logo = ui.allocate_exact_size(vec2(18.0,18.0),Sense::hover()).0;
-                agent_logo::paint(ui.painter(),logo,task.agent,p.text,false);
-                ui.label(task.agent.label());
-                ui.colored_label(color(task,&p),task.label());
-            });
-            ui.label(RichText::new(&task.title).font(style::medium(18.0)));
-            let duration = task.seconds.map(|s| format!("{}:{:02}", s/60, s%60));
-            let meta = [Some(task.model.as_str()).filter(|s| !s.is_empty()), duration.as_deref()]
-                .into_iter().flatten().collect::<Vec<_>>().join(" · ");
-            if !meta.is_empty() { ui.weak(meta); }
-            if !task.brief.is_empty() && task.brief != task.title { ui.label(&task.brief); }
-            if !task.question.is_empty() {
-                ui.separator();
-                ui.strong(format!("{} → {}",task.agent.label(),parent.label()));
-                ui.label(&task.question);
-                if !task.answer.is_empty() {
-                    ui.strong(parent.label());
-                    ui.label(&task.answer);
-                }
-            }
-            if !task.report.is_empty() {
-                ui.separator();
-                ui.strong(t("Last report"));
-                ui.label(&task.report);
-            }
-            if !task.activity.is_empty() {
-                ui.separator();
-                ui.strong(t("Activity"));
-                for step in &task.activity {
-                    ui.horizontal_top(|ui| {
-                        let (glyph,ink) = if step.failed { (icons::WARNING,p.warn) }
-                            else if step.running { (icons::CLOCK,p.accent_text) } else { (icons::CHECK,p.text_muted) };
-                        ui.label(RichText::new(glyph).font(style::icon_font(15.0)).color(ink));
-                        ui.add(egui::Label::new(&step.label).wrap());
+            let width = ui.available_width().min(MAX_COL_W);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+                ui.vertical(|ui| {
+                    ui.set_width((width - 8.0).max(1.0));
+                    ui.spacing_mut().item_spacing.y = 9.0;
+                    ui.add(egui::Label::new(RichText::new(&task.title).font(style::medium(17.0))).wrap());
+                    let duration = task.seconds.map(|s| format!("{}:{:02}", s/60, s%60));
+                    let meta = [Some(task.model.as_str()).filter(|s| !s.is_empty()), duration.as_deref()]
+                        .into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(color(task,&p),task.label());
+                        if !meta.is_empty() { ui.weak(meta); }
                     });
-                }
-            }
+                    ui.add_space(5.0);
+                    ui.separator();
+                    let mut message = |ui: &mut Ui, from_parent: bool, text: &str, key: u64| {
+                        if text.is_empty() { return; }
+                        ui.add_space(7.0);
+                        let agent = if from_parent { parent } else { task.agent };
+                        let summary = key == 4 && !task.response.is_empty();
+                        ui.with_layout(if from_parent { Layout::right_to_left(Align::Center) }
+                            else { Layout::left_to_right(Align::Center) }, |ui| {
+                            if summary {
+                                ui.weak(t("Report"));
+                                return;
+                            }
+                            let logo = ui.allocate_exact_size(vec2(17.0,17.0),Sense::hover()).0;
+                            agent_logo::paint(ui.painter(),logo,agent,p.text,false);
+                            ui.label(RichText::new(agent.label()).font(style::medium(13.0)));
+                            if from_parent { ui.weak(t("Main session")); }
+                        });
+                        ui.push_id((&task.key, key), |ui| {
+                            if from_parent && ui.available_width() >= 125.0 {
+                                rich_text::user_bubble(ui, text, ui.available_width(), font, &p, link);
+                            } else {
+                                render_markdown_prose(ui, ui.id().value(), text, font, &p, &mut chat.copied_code_key, link);
+                            }
+                        });
+                    };
+                    for (i, (parent, text)) in task.history.iter().enumerate() {
+                        message(ui, *parent, text, 10 + i as u64);
+                    }
+                    message(ui, true, &task.brief, 1);
+                    if !task.activity.is_empty() {
+                        let count = crate::i18n::count(task.activity.len(),t("1 step"),t("{} steps"));
+                        egui::CollapsingHeader::new(RichText::new(count).color(p.text_muted))
+                            .id_salt(("activity",&task.key)).default_open(task.active()).show(ui, |ui| {
+                            for step in &task.activity {
+                                ui.horizontal_top(|ui| {
+                                    let (glyph,ink) = if step.failed { (icons::WARNING,p.warn) }
+                                        else if step.running { (icons::CLOCK,p.accent_text) } else { (icons::CHECK,p.text_muted) };
+                                    ui.label(RichText::new(glyph).font(style::icon_font(15.0)).color(ink));
+                                    ui.add(egui::Label::new(RichText::new(&step.label).size(12.0).color(p.text_muted)).wrap());
+                                });
+                            }
+                        });
+                    }
+                    message(ui, false, &task.question, 2);
+                    message(ui, true, &task.answer, 3);
+                    message(ui, false, &task.response, 5);
+                    if task.report != task.question { message(ui, false, &task.report, 4); }
+                    ui.add_space(20.0);
+                });
+            });
         });
     });
     if close { view.selected = None; }

@@ -1,7 +1,7 @@
 //! One read-only view of delegated work, shared by native chat and Companion.
 //! Never project the worker's draft, wire instructions, thinking, raw tool input or session ID.
 use crate::{app::App, i18n::t};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tc_chat::{ChatItem, ToolStatus};
 use tc_core::{PaneId, agent::AgentKind};
 
@@ -10,21 +10,26 @@ pub(crate) struct AgentView {
     pub selected: Option<String>,
     pub folded: std::collections::HashMap<Option<u64>, bool>,
     archived: Vec<Task>,
+    pending: Vec<Note>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Task {
     pub anchor: Option<u64>,
     pub key: String,
     pub title: String,
-    pub provider: &'static str,
-    #[serde(skip)]
+    #[serde(rename = "provider")]
     pub agent: AgentKind,
     pub native: bool,
     pub model: String,
-    #[serde(skip)]
+    #[serde(default)]
+    position: Option<Position>,
     pub state: String,
+    #[serde(default)]
+    pub history: Vec<(bool, String)>,
     pub brief: String,
+    #[serde(default)]
+    pub response: String,
     pub question: String,
     pub answer: String,
     pub report: String,
@@ -32,7 +37,7 @@ pub(crate) struct Task {
     pub seconds: Option<u64>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Step {
     pub label: String,
     pub failed: bool,
@@ -47,15 +52,23 @@ fn preview(value: &str, limit: usize, secrets: Option<&[String]>) -> String {
     format!("{}…", &value[..value.floor_char_boundary(limit)])
 }
 
+fn visible_prompt(text: &str) -> &str {
+    let text = text.trim();
+    if text.starts_with("<conversation_handoff ") {
+        return text.split_once("</conversation_handoff>").map_or("", |(_, prompt)| prompt.trim());
+    }
+    text
+}
+
 fn progress(items: &[ChatItem], secrets: Option<&[String]>) -> Vec<Step> {
     let clipped = |value: &str, limit| preview(value, limit, secrets);
     let mut rows: Vec<_> = items.iter().rev().take(100).filter_map(|item| {
         let (label, failed, running) = match item {
             ChatItem::ToolCall { title, target, status, .. } => (
-                format!("{} {}", clipped(title, 100), clipped(target, 180)),
+                if title.trim() == target.trim() || target.trim().is_empty() { clipped(title, 180) }
+                else { format!("{} {}", clipped(title, 100), clipped(target, 180)) },
                 *status == ToolStatus::Error, *status == ToolStatus::Running),
             ChatItem::ResolvedTrace { label, ok, .. } => (clipped(label, 280), !ok, false),
-            ChatItem::Assistant { text, done, .. } if !text.trim().is_empty() => (clipped(text, 500), false, !*done),
             ChatItem::SystemNote { text, is_error: true, .. } => (clipped(text, 280), true, false),
             _ => return None,
         };
@@ -102,8 +115,12 @@ impl App {
             && let Some(mut row) = self.worker_task(child, Some(&self.known_profile_secrets()))
             && let Some(c) = self.chats.get_mut(&parent)
         {
+            if matches!(row.state.as_str(), "ready" | "restored") && c.agents.archived.iter().any(|t| t.key == row.key) {
+                return;
+            }
             if !row.finished() && !row.failed() { row.state = "closed".into(); }
-            if c.agents.archived.len() >= 32 { c.agents.archived.remove(0); }
+            c.agents.archived.retain(|t| t.key != row.key);
+            if c.agents.archived.len() >= 64 { c.agents.archived.remove(0); }
             c.agents.archived.push(row);
         }
     }
@@ -124,17 +141,41 @@ impl App {
             else if c.pending_question.is_some() || (!question.is_empty() && answer.is_none()) { "asking_parent" }
             else { self.team.state(id)? };
         let model = self.team.observed_model(id).or(c.model.as_deref()).or(link.model.as_deref());
-        let brief = c.items.iter().find_map(|m| match m {
-            ChatItem::User { text, .. } => Some(clipped(text.split("\n\nYou are a TernaryCode worker.").next().unwrap_or(text).trim_start_matches("Task: "), 800)), _ => None,
-        }).unwrap_or_default();
+        // Keep recent dialogue separate from tool activity. The report to the
+        // parent can be a short summary, distinct from the full assistant reply.
+        let mut history = Vec::new();
+        let mut remaining = 32_000usize;
+        for item in c.items.iter().rev() {
+            let (parent, text) = match item {
+                ChatItem::User { text, .. } => {
+                    let prompt = visible_prompt(text);
+                    (true, prompt.split_once("\n\nYou are a TernaryCode worker.")
+                        .map_or(prompt, |(task, _)| task.trim_start_matches("Task: ")))
+                }
+                ChatItem::Assistant { text, .. } => (false, text.as_str()),
+                _ => continue,
+            };
+            if text.trim().is_empty() { continue; }
+            let value = clipped(text, remaining.min(if parent { 12000 } else { 16000 }));
+            remaining = remaining.saturating_sub(value.len());
+            history.push((parent, value));
+            if remaining == 0 || history.len() == 24 { break; }
+        }
+        history.reverse();
+        let start = history.iter().rposition(|(parent, _)| *parent).unwrap_or(0);
+        let mut current = history.drain(start..).peekable();
+        let brief = current.next_if(|(parent, _)| *parent).map(|v| v.1).unwrap_or_default();
+        let response = current.map(|v| v.1).collect::<Vec<_>>().join("\n\n");
+        let report = clipped(self.team.report(id).or(c.last_error.as_deref()).unwrap_or_default(), 16000);
         Some(Task {
             anchor: self.team.anchor(id),
             key: format!("worker-{id}"), native: false,
             title: clipped(self.panes.get(&id)?.title.as_deref().unwrap_or(c.agent.label()), 180),
-            agent: c.agent, provider: c.agent.slug(), state: state.into(),
+            agent: c.agent, position: None, state: state.into(),
             model: [model, c.effort.as_deref().or(link.effort.as_deref())].into_iter().flatten().collect::<Vec<_>>().join(" · "),
-            brief, question: clipped(question, 900), answer: clipped(answer.unwrap_or_default(), 900),
-            report: clipped(self.team.report(id).or(c.last_error.as_deref()).unwrap_or_default(), 4000),
+            history, brief, question: clipped(question, 900), answer: clipped(answer.unwrap_or_default(), 900),
+            response: if response == report || response == question { String::new() } else { response },
+            report,
             activity: progress(&c.items, secrets),
             seconds: c.turn_started_at.map(|start| start.elapsed().as_secs()).or_else(|| {
                 c.items.iter().rev().find_map(|m| match m {
@@ -153,15 +194,23 @@ impl App {
         let clipped = |value: &str, limit| preview(value, limit, secrets);
         let Some(c) = self.chats.get(&parent) else { return Vec::new() };
         let mut tasks = c.agents.archived.clone();
-        tasks.extend(self.team.children(parent).filter(|&id| self.team.inline(id)).filter_map(|id| self.worker_task(id, secrets)));
+        for live in self.team.children(parent).filter(|&id| self.team.inline(id)).filter_map(|id| self.worker_task(id, secrets)) {
+            if let Some(saved) = tasks.iter_mut().find(|t| t.key == live.key) {
+                if !matches!(live.state.as_str(), "restored" | "ready") {
+                    *saved = Task { anchor: live.anchor.or(saved.anchor), position: saved.position.clone(), ..live };
+                }
+            } else { tasks.push(live); }
+        }
         for (key, a) in &c.subagents {
-            use std::hash::{BuildHasher, RandomState};
-            static IDS: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(key.as_bytes());
+            let key = format!("native-{:032x}", u128::from_be_bytes(digest[..16].try_into().unwrap()));
+            let previous = tasks.iter().position(|t| t.key == key).map(|i| tasks.remove(i));
             tasks.push(Task {
-                anchor: a.anchor, seconds: None,
-                key: format!("native-{:016x}", IDS.hash_one(key)), native: true,
+                anchor: a.anchor.or_else(|| previous.as_ref()?.anchor), seconds: None,
+                key, native: true, history: vec![], response: String::new(),
                 title: clipped(a.task.as_deref().filter(|v| !v.trim().is_empty()).unwrap_or(t("Subagent")), 180),
-                agent: c.agent, provider: c.agent.slug(), state: a.status.clone().unwrap_or_default(),
+                agent: c.agent, position: previous.and_then(|t| t.position), state: a.status.clone().unwrap_or_default(),
                 model: String::new(), question: String::new(), answer: String::new(), activity: vec![],
                 brief: clipped(a.task.as_deref().unwrap_or_default(), 800),
                 report: clipped(a.message.as_deref().unwrap_or_default(), 1600),
@@ -176,6 +225,126 @@ impl App {
             tasks.sort_by_key(|task| task.anchor);
         }
         tasks
+    }
+}
+
+// Item IDs are allocated afresh by each provider replay. Anchor to the visible
+// user message and its occurrence, without duplicating the prompt on disk.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+struct Position {
+    digest: [u8; 32],
+    occurrence: usize,
+}
+
+fn positions(items: &[ChatItem]) -> Vec<(usize, u64, Position)> {
+    use sha2::{Digest, Sha256};
+    let mut seen = std::collections::HashMap::new();
+    items.iter().enumerate().filter_map(|(index, item)| {
+        let ChatItem::User { id, text, .. } = item else { return None };
+        let digest: [u8; 32] = Sha256::digest(visible_prompt(text).as_bytes()).into();
+        let count = seen.entry(digest).or_insert(0);
+        *count += 1;
+        Some((index, *id, Position { digest, occurrence: *count }))
+    }).collect()
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Note {
+    after: Option<Position>,
+    text: String,
+    error: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Timeline {
+    notes: Vec<Note>,
+    tasks: Vec<Task>,
+}
+
+pub(crate) fn restore(value: Option<&serde_json::Value>) -> (AgentView, Vec<ChatItem>) {
+    let mut timeline: Timeline = value.and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    for row in &mut timeline.tasks {
+        row.anchor = None;
+        if row.active() || matches!(row.state.as_str(), "asking_parent" | "needs_input") {
+            row.state = "interrupted".into();
+        }
+        for step in &mut row.activity { step.running = false; }
+    }
+    let items = timeline.notes.iter().enumerate().map(|(i,n)| ChatItem::SystemNote {
+        id: i as u64 + 1, text: n.text.clone(), is_error: n.error,
+    }).collect();
+    (AgentView { archived: timeline.tasks, pending: timeline.notes, ..Default::default() }, items)
+}
+
+impl AgentView {
+    pub(crate) fn completed_report(&self, id: PaneId) -> Option<&str> {
+        let key = format!("worker-{id}");
+        self.archived.iter().find(|t| t.key == key && t.finished() && !t.report.is_empty()).map(|t| t.report.as_str())
+    }
+
+    fn notes(&self, items: &[ChatItem], prompts: &[(usize, u64, Position)]) -> Vec<Note> {
+        let mut notes = Vec::new();
+        for (index,item) in items.iter().enumerate().rev() {
+            let ChatItem::SystemNote { text, is_error, .. } = item else { continue };
+            let after = self.pending.get(index).filter(|n| n.text == *text).and_then(|n| n.after.clone())
+                .or_else(|| prompts.iter().rev().find(|p| p.0 < index).map(|p| p.2.clone()));
+            notes.push(Note { after, text: text.clone(), error: *is_error });
+            if notes.len() == 64 { break; }
+        }
+        notes.reverse();
+        notes
+    }
+
+    pub(crate) fn replay(&mut self, old: &[ChatItem], mut items: Vec<ChatItem>) -> Vec<ChatItem> {
+        if items.is_empty() { return old.to_owned(); }
+        if self.archived.is_empty() && !old.iter().any(|item| matches!(item, ChatItem::SystemNote { .. })) {
+            return crate::chat::merge_hydrated_items(old, items);
+        }
+        let old_prompts = positions(old);
+        let notes = self.notes(old, &old_prompts);
+        let prompts = positions(&items);
+        self.pending.clear();
+        let mut extra = Vec::new();
+        for n in notes {
+            let start = match n.after {
+                None => 0,
+                Some(pos) => prompts.iter().find(|p| p.2 == pos).map_or(items.len(), |p| p.0 + 1),
+            };
+            let end = prompts.iter().find(|p| p.0 >= start).map_or(items.len(), |p| p.0);
+            if !items[start..end].iter().any(|m| matches!(m,ChatItem::SystemNote { text, .. } if text == &n.text)) {
+                extra.push((end, ChatItem::SystemNote { id: 0, text: n.text, is_error: n.error }));
+            }
+        }
+        extra.sort_by_key(|e| e.0);
+        for (at, item) in extra.into_iter().rev() { items.insert(at, item); }
+        let merged = crate::chat::merge_hydrated_items(old, items);
+        let new_prompts = positions(&merged);
+        for task in &mut self.archived {
+            task.anchor = new_prompts.iter().find(|p| Some(&p.2) == task.position.as_ref()).map(|p| p.1);
+        }
+        merged
+    }
+}
+
+impl App {
+    pub(crate) fn save_chat_with_timeline(&self, id: PaneId, secrets: &[String]) -> Option<tc_core::model::ChatPaneSave> {
+        let c = self.chats.get(&id)?;
+        let mut save = c.to_save();
+        let mut tasks = self.project_tasks(id, Some(secrets));
+        if tasks.is_empty() && !c.items.iter().any(|m| matches!(m, ChatItem::SystemNote { .. })) {
+            return Some(save);
+        }
+        let prompts = positions(&c.items);
+        let mut notes = c.agents.notes(&c.items, &prompts);
+        for note in &mut notes { note.text = preview(&note.text, 2048, Some(secrets)); }
+        tasks.drain(..tasks.len().saturating_sub(64));
+        for task in &mut tasks {
+            if let Some(p) = prompts.iter().find(|p| Some(p.1) == task.anchor) {
+                task.position = Some(p.2.clone());
+            }
+        }
+        save.timeline = serde_json::to_value(Timeline { notes, tasks }).ok();
+        Some(save)
     }
 }
 
@@ -195,5 +364,39 @@ mod tests {
         assert_eq!(steps.len(), 1);
         assert!(steps[0].failed);
         assert_eq!(steps[0].label, "failure [REDACTED]");
+    }
+
+    #[test]
+    fn notes_and_tasks_follow_repeated_prompts_after_replay() {
+        assert_eq!(visible_prompt("<conversation_handoff from='agent'>prior</conversation_handoff>\nrepeat me"), "repeat me");
+        let prompt = |id| ChatItem::User { id, text: "repeat me".into(), attachments: vec![] };
+        let note = |id| ChatItem::SystemNote { id, text: "limit".into(), is_error: true };
+        let old = [prompt(7), prompt(12), note(13)];
+        let prompts = positions(&old);
+        let notes = AgentView::default().notes(&old, &prompts);
+        let value = serde_json::json!({"notes":notes, "tasks":[{
+            "provider":"codex","key":"worker-4","anchor":12,"native":false,"position":prompts[1].2,
+            "state":"working","title":"Review","model":"","brief":"","question":"","answer":"",
+            "report":"","activity":[],"seconds":null
+        }]});
+        assert!(!value.to_string().contains("repeat me"));
+        let (mut view, start) = restore(Some(&value));
+        assert_eq!(view.archived[0].state, "interrupted");
+        assert_eq!(view.replay(&start, vec![]).len(), 1);
+        let items = view.replay(&start, vec![prompt(40),prompt(41),prompt(42)]);
+        assert_eq!(view.archived[0].anchor, Some(2));
+        assert!(matches!(items[2], ChatItem::SystemNote { id:3, is_error:true, .. }));
+        let items = view.replay(&items, vec![prompt(99),prompt(100),note(101),prompt(102)]);
+        assert_eq!(items.len(), 4);
+        assert_eq!(view.archived[0].anchor, Some(2));
+    }
+
+    #[test]
+    fn replay_keeps_local_switch_if_provider_omits_original_turn() {
+        let old = [ChatItem::User { id: 1, text: "old".into(), attachments: vec![] },
+            ChatItem::SystemNote { id: 2, text: "switched".into(), is_error: false }];
+        let new = vec![ChatItem::User { id: 5, text: "recent".into(), attachments: vec![] }];
+        let items = AgentView::default().replay(&old, new);
+        assert!(matches!(&items[1], ChatItem::SystemNote { id: 2, text, .. } if text == "switched"));
     }
 }

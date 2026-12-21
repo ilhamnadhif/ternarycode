@@ -86,11 +86,13 @@ Buka **⋯ → Session tree** di chat utama atau klik kanan sesi di sidebar. Gun
 | --- | --- |
 | **Session** | Percakapan utama. Klik panah di kiri untuk menampilkan atau menyembunyikan sesi terkait. |
 | **Subagent** | Agent internal provider. Buka baris tugas di chat untuk melihat status terakhir yang dilaporkan. |
-| **Child Session** | Pilih **Delegate to agent**. Klik tugas di chat utama untuk melihat aktivitas, tanya jawab, dan laporan. |
+| **Sub-session (Child Session)** | Pilih **Delegate to agent**. Klik tugas di chat utama untuk melihat aktivitas, tanya jawab, dan laporan. |
 | **Branch Session** | Setelah giliran chat selesai, pilih **Branch with context**. Pesan pertama membawa cuplikan konteks tanpa draf. Percakapan berjalan sendiri di folder yang sama. |
 | **Worktree** | Pilih **New worktree…** pada proyek Git untuk bekerja di folder terpisah. Sesi di dalamnya dikelompokkan menurut folder. |
 
-Di desktop dan Companion, detail tugas hanya bisa dibaca. Sesi utama menjawab pertanyaan berdasarkan konteks dan meminta keputusan Anda di chat utama jika diperlukan. Permintaan izin tetap perlu Anda tinjau. Menutup atau membersihkan chat utama dengan `/clear` juga menutup tugas yang terikat padanya. Branch tetap bisa digunakan secara mandiri.
+Di desktop dan Companion, detail tugas hanya bisa dibaca. Sesi utama menjawab pertanyaan berdasarkan konteks dan meminta keputusan Anda di chat utama jika diperlukan. Permintaan izin tetap perlu Anda tinjau. Menutup atau membersihkan chat utama dengan `/clear` juga menutup tugas yang terikat padanya. Anda bisa menghentikan atau melanjutkan branch dari tabnya. Sesi utama bisa memakai `agent_branch` untuk membuka branch, memantau balasan, dan mengirim tugas lanjutan saat branch sedang kosong. Draf, lampiran, dan antrean Anda tetap terlindungi.
+
+Saat aplikasi dibuka kembali, setiap chat memuat hingga 64 catatan lokal, termasuk perpindahan akun dan error limit, serta hingga 64 tugas terbaru. Tugas yang masih berjalan saat aplikasi ditutup ditandai terputus sampai ada pembaruan dari agen.
 
 **Gunakan delegasi hanya di proyek tepercaya.** Sesi anak otomatis meminta akses penuh, termasuk menjalankan perintah, mengubah file, dan membuka situs tanpa konfirmasi. Codex di sesi anak berjalan tanpa sandbox. Izin sesi utama tidak berubah.
 

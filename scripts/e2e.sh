@@ -64,14 +64,14 @@ printf '#!/bin/sh\nprintf "  Local:   http://localhost:%%s/\\n" "$1"\nexec nc -l
 printf 'png' > "$WORK/drop me.png"
 
 # Native panes use isolated JSON protocol processes and never invoke installed agents.
-if [ -z "$ONLY" ] || [[ "native-chat native-chat-find native-chat-panels native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-limit native-chat-limit-late native-chat-limit-missing native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close companion-web-chat companion-web-links companion-web-rich companion-web-agents companion-web-usage grid-resume-2 grid-resume-3 quit-restore-2" == *"$ONLY"* ]]; then
+if [ -z "$ONLY" ] || [[ "native-chat native-chat-find native-chat-managed native-chat-timeline native-chat-panels native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-limit native-chat-limit-late native-chat-limit-missing native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close companion-web-chat companion-web-links companion-web-rich companion-web-agents companion-web-usage grid-resume-2 grid-resume-3 quit-restore-2" == *"$ONLY"* ]]; then
     export TERNARYCODE_DEV_CHAT_BIN="$WORK/native"
     mkdir -p "$WORK/native"
     for cli in codex claude agy; do
         cp scripts/e2e-native-chat.py "$WORK/native/$cli"
         chmod +x "$WORK/native/$cli"
     done
-    for scenario in native-chat native-chat-find native-chat-panels native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close companion-web-chat companion-web-links companion-web-rich companion-web-agents companion-web-usage grid-resume-2 grid-resume-3 quit-restore-2; do
+    for scenario in native-chat native-chat-find native-chat-managed native-chat-timeline native-chat-panels native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close companion-web-chat companion-web-links companion-web-rich companion-web-agents companion-web-usage grid-resume-2 grid-resume-3 quit-restore-2; do
         mkdir -p "$WORK/data-$scenario"
         cat > "$WORK/data-$scenario/settings.json" <<JSON
 {"presets":[
@@ -220,7 +220,7 @@ JSON
     cat > "$WORK/data-native-chat-limit/profile_sdk_cache.json" <<JSON
 {"codex:two":{"default_model":"gpt-6-luna","models":[{"id":"gpt-6-luna","label":"Luna","tag":null,"efforts":["low"]}],"efforts":["low"]}}
 JSON
-    TERNARYCODE_AGENT_HOME="$auto" run native-chat-limit 50 "$limit_turn;; expect-native-chat codex 11111111-2222-3333-4444-555555555555;; expect-chat-contains Resumed on two;; expect-chat-settings model=gpt-6.3-astra effort=high;; expect-chat-composer unsent draft;; quit"
+    TERNARYCODE_AGENT_HOME="$auto" run native-chat-limit 50 "$limit_turn;; expect-native-chat codex 11111111-2222-3333-4444-555555555555;; expect-chat-contains Resumed on two;; expect-chat-contains Auto-switched from one to two;; expect-chat-settings model=gpt-6.3-astra effort=high;; expect-chat-composer unsent draft;; restart-in-place;; sleep 2400;; wait-chat-ready;; expect-chat-contains Auto-switched from one to two;; expect-chat-contains out of credits;; quit"
     mkdir -p "$WORK/data-native-chat-limit-late"
     cp "$WORK/data-native-chat-limit/settings.json" "$WORK/data-native-chat-limit-late/"
     late="$launch;; set-failover manual;; sleep 1400;; chat-send continue work;; wait-chat-state running;; $draft;; wait-chat-state idle;; expect-chat-profile one;; expect-chat-contains out of credits"
@@ -266,6 +266,8 @@ PYAGENT
         resolve="chat-send choose HTML;; wait-web document.querySelector('.task-row')?.innerText.includes('Completed') => true;; web-click document.querySelector('.task-row');; wait-web document.querySelector('.task-detail')?.innerText.includes('Export format confirmed') => true"
         TERNARYCODE_AGENT_HOME="$WORK/native" TERNARYCODE_DEV_WAIT=10 run companion-web-agents 75 "$tree;; $remote;; $detail;; $navigate;; $escalate;; $resolve;; action toggle-companion;; quit"
     fi
+    run native-chat-managed 60 "$turn;; chat-send manage branch fixture;; wait-chat-reply Managed branch 4;; wait-shown session-pane:4;; expect-chat-contains Managed branch 4;; click session-pane:4;; wait-chat-ready;; wait-shown chat-composer;; expect-chat-contains Inspect branch;; expect-chat-contains Follow up;; wait-shown chat-tree;; click chat-more;; wait-shown chat-export;; expect-hidden chat-branch;; expect-hidden chat-worktree;; expect-hidden chat-manage;; click chat-more;; wait-hidden chat-export;; chat-send wait-for-branch-stop;; wait-chat-state running;; sleep 400;; click chat-send;; wait-chat-state idle;; quit"
+    TERNARYCODE_AGENT_HOME="$WORK/native" TERNARYCODE_DEV_WAIT=10 run native-chat-timeline 65 "$tree;; restart-in-place;; sleep 2400;; wait-chat-ready;; expect-hidden session-pane:4;; wait-shown chat-agent:worker-4;; click chat-agent:worker-4;; wait-shown chat-agent-close;; expect-task-report Reviewed layout;; shot timeline-restored;; quit"
     run native-chat-branch 45 "$turn;; $draft;; click chat-btn-plus;; wait-shown chat-branch;; click chat-branch;; sleep 500;; wait-chat-ready;; expect-native-chat codex;; expect-chat-branch;; restart-in-place;; sleep 2400;; wait-chat-ready;; expect-chat-branch;; quit"
     run native-chat 55 "$turn;; $draft;; $change;; shot e2e-native-model;; expect-chat-picker-layout;; click chat-provider:claude;; sleep 500;; wait-chat-ready;; expect-native-chat claude;; expect-chat-composer unsent draft;; wait-shown chat-provider:antigravity;; click chat-provider:antigravity;; sleep 500;; wait-chat-ready;; expect-native-chat antigravity;; expect-chat-composer unsent draft;; shot e2e-native-handoff;; quit"
     run native-chat-close 40 "$launch;; click chat-composer;; keys hold-for-close-audit;; click chat-send;; sleep 250;; wait-chat-state running;; click tab-close:1;; expect-dialog open;; key esc;; sleep 250;; expect-dialog closed;; wait-chat-state running;; sleep 2200;; wait-chat-state idle;; click chat-composer;; keys unsent close draft;; sleep 250;; click tab-close:1;; expect-dialog open;; key esc;; sleep 250;; expect-dialog closed;; expect-chat-composer unsent close draft;; quit"
