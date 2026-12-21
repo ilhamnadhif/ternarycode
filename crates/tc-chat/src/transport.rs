@@ -267,19 +267,9 @@ pub fn std_command(program: &str, args: &[&str], env_path: Option<&str>) -> std:
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
-        let is_batch = resolved
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
-        let mut c = if is_batch {
-            let mut batch = std::process::Command::new("cmd.exe");
-            batch.arg("/C").arg(&resolved).args(args);
-            batch
-        } else {
-            let mut direct = std::process::Command::new(&resolved);
-            direct.args(args);
-            direct
-        };
+        // Command handles .cmd/.bat quoting, including a spaced path AND spaced arguments.
+        let mut c = windows_command(&resolved, &merged_path);
+        c.args(args);
         c.creation_flags(0x0800_0000);
         c
     };
@@ -323,7 +313,7 @@ impl NdjsonProcess {
         };
         let resolved = resolve_executable(program, Some(&merged_path));
 
-        let mut cmd = build_command(&resolved, args);
+        let mut cmd = build_command(&resolved, args, &merged_path);
         cmd.current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -448,28 +438,11 @@ pub fn resolve_executable(program: &str, path_env: Option<&str>) -> PathBuf {
         return p.to_path_buf();
     };
     #[cfg(windows)]
-    let exts: Vec<String> = std::env::var("PATHEXT")
-        .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into())
-        .split(';')
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
-
+    if let Some(found) = tc_core::agent::windows_agent_path(program, path_str) {
+        return found;
+    }
+    #[cfg(not(windows))]
     for dir in std::env::split_paths(&OsString::from(path_str)) {
-        #[cfg(windows)]
-        {
-            let direct = dir.join(program);
-            if direct.is_file() {
-                return direct;
-            }
-            for ext in &exts {
-                let candidate = dir.join(format!("{program}{ext}"));
-                if candidate.is_file() {
-                    return candidate;
-                }
-            }
-        }
-        #[cfg(not(windows))]
         {
             let candidate = dir.join(program);
             if is_executable_file(&candidate) {
@@ -502,19 +475,35 @@ fn is_executable_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn build_command(resolved: &Path, args: &[String]) -> Command {
-    #[cfg(windows)]
+// Rust rejects multiline arguments to batch files. The npm launchers forward to Node
+// anyway, so pass the original argv directly for known provider entry points. Keep
+// custom shims and native installers on their own launch paths.
+#[cfg(windows)]
+fn windows_command(resolved: &Path, path: &str) -> std::process::Command {
+    use std::process::Command as StdCommand;
+    let name = resolved.file_name().and_then(OsStr::to_str).unwrap_or_default();
+    let entry = match name.to_ascii_lowercase().as_str() {
+        "codex.cmd" => r"node_modules\@openai\codex\bin\codex.js",
+        "claude.cmd" => r"node_modules\@anthropic-ai\claude-code\cli.js",
+        _ => return StdCommand::new(resolved),
+    };
+    if let Some(dir) = resolved.parent()
+        && dir.join(entry).is_file()
+        && std::fs::read_to_string(resolved).is_ok_and(|s| s.contains(&format!(r#""%dp0%\{entry}" %*"#)))
     {
-        let is_batch = resolved
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
-        if is_batch {
-            let mut cmd = Command::new("cmd.exe");
-            cmd.arg("/C").arg(resolved).args(args);
-            return cmd;
-        }
+        let local = dir.join("node.exe");
+        let node = if local.is_file() { local } else { resolve_executable("node.exe", Some(path)) };
+        let mut cmd = StdCommand::new(node);
+        cmd.arg(dir.join(entry));
+        return cmd;
     }
+    StdCommand::new(resolved)
+}
+
+fn build_command(resolved: &Path, args: &[String], _path: &str) -> Command {
+    #[cfg(windows)]
+    let mut cmd = Command::from(windows_command(resolved, _path));
+    #[cfg(not(windows))]
     let mut cmd = Command::new(resolved);
     cmd.args(args);
     cmd
@@ -525,6 +514,49 @@ pub use tc_core::agent::split_command_line;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn npm_node_launch_preserves_multiline_config_and_leaves_custom_shims_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("node tools");
+        let entry = r"node_modules\@openai\codex\bin\codex.js";
+        let js = bin.join(entry);
+        std::fs::create_dir_all(js.parent().unwrap()).unwrap();
+        std::fs::write(&js, "").unwrap();
+        let shim = bin.join("codex.cmd");
+        std::fs::write(&shim, "@echo custom").unwrap();
+        assert_eq!(windows_command(&shim, "").get_program(), shim);
+        std::fs::write(&shim, format!(r#""%_prog%" "%dp0%\{entry}" %*"#)).unwrap();
+        let node = bin.join("node.exe");
+        std::fs::write(&node, "").unwrap();
+        let config = "developer_instructions=\"\"\"one\nline & two\"\"\"";
+        let cmd = std_command(shim.to_str().unwrap(), &["-c", config], None);
+        assert_eq!(cmd.get_program(), node);
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), [js.as_os_str(), OsStr::new("-c"), OsStr::new(config)]);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn npm_shims_win_over_shell_scripts_and_preserve_spaced_arguments() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("node tools");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("tc-test-cli"), "#!/bin/sh\nexit 1").unwrap();
+        let path = bin.to_str().unwrap();
+        for ext in ["cmd", "bat"] {
+            let shim = bin.join(format!("tc-test-cli.{ext}"));
+            std::fs::write(&shim, "@echo off\r\necho %~1\r\n").unwrap();
+            assert_eq!(resolve_executable("tc-test-cli", Some(path)), shim);
+            let blocking = std_command("tc-test-cli", &["two words"], Some(path)).output().unwrap();
+            let asynchronous = build_command(&shim, &["two words".into()], path).output().await.unwrap();
+            for output in [blocking, asynchronous] {
+                assert!(output.status.success(), "{output:?}");
+                assert_eq!(output.stdout, b"two words\r\n");
+            }
+            std::fs::remove_file(shim).unwrap();
+        }
+    }
 
     #[test]
     fn splits_command_lines_with_quotes() {

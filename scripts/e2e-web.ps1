@@ -2,8 +2,9 @@
 # WebView2. Run it in the signed-in desktop (not over ssh: a window must show), after
 # `cargo build` (target\debug\ternarycode.exe and ternarycode-hook.exe), from the repository:
 #
-#   powershell -ExecutionPolicy Bypass -File scripts\e2e-web.ps1 [-Only NAME] [-Bin DIR] [-Pwsh DIR]
-param([string]$Only = "", [string]$Bin = "", [string]$Pwsh = "")
+#   powershell -ExecutionPolicy Bypass -File scripts\e2e-web.ps1 [-Only NAME] [-Bin DIR] [-Pwsh DIR] [-Unattended]
+# The automation fixture requires Python 3 on PATH. -Unattended excludes foreground keys and live CLIs.
+param([string]$Only = "", [string]$Bin = "", [string]$Pwsh = "", [switch]$Unattended)
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 if (-not $Bin) { $Bin = Join-Path $Root "target\debug" }
@@ -11,12 +12,17 @@ $App = Join-Path $Bin "ternarycode.exe"
 $Hook = Join-Path $Bin "ternarycode-hook.exe"
 $Work = Join-Path $env:TEMP ("tc-e2e-web-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 New-Item -ItemType Directory -Force $Work | Out-Null
+$env:TERNARYCODE_DEV_FAIL_FAST = "1"
+$env:TERNARYCODE_DEV_KEYRING_DIR = Join-Path $Work "keyring"
 $script:Pass = 0; $script:Fail = 0
 
 function Write-Text($path, $text) { [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding $false)) }
 
 function Run($name, $secs, $steps) {
     if ($Only -and -not $name.Contains($Only)) { return }
+    # SendKeys targets the foreground window. Never inject input into another desktop app
+    # during an unattended run. Live agents have their own opt-in native chat suite.
+    if ($Unattended -and $name -match '^(web-keys|web-focus|codex-flags|run-agent-)') { return }
     $data = Join-Path $Work "data-$name"
     New-Item -ItemType Directory -Force $data | Out-Null
     $env:TERNARYCODE_DATA_DIR = $data
@@ -27,19 +33,24 @@ function Run($name, $secs, $steps) {
     $env:TERNARYCODE_DEV_WAIT = "40"
     $log = Join-Path $Work "$name.log"
     $p = Start-Process -FilePath $App -PassThru -RedirectStandardError $log -RedirectStandardOutput "$log.out"
-    if (-not $p.WaitForExit($secs * 4000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; Start-Sleep 1 }
-    Get-Process -Name ternarycode -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    # Windows PowerShell 5.1 needs an open handle before exit to read ExitCode.
+    $null = $p.Handle
+    $finished = $p.WaitForExit($secs * 4000)
+    if (-not $finished) {
+        $p | Stop-Process -Force -ErrorAction SilentlyContinue
+        $p.WaitForExit()
+    }
     $text = if (Test-Path $log) { Get-Content $log -Raw } else { "" }
     if ($null -eq $text) { $text = "" }
     $p1 = ([regex]::Matches($text, "DEVTEST PASS")).Count
     $f1 = ([regex]::Matches($text, "DEVTEST FAIL")).Count
-    $done = ([regex]::Matches($text, "DEVTEST DONE")).Count
+    $done = ([regex]::Matches($text, '(?m)^DEVTEST DONE passed=[1-9][0-9]* failed=0\r?$')).Count
     $script:Pass += $p1; $script:Fail += $f1
-    if ($f1 -eq 0 -and $done -gt 0) { "ok    $name ($p1 checks)" }
+    if ($finished -and $p.ExitCode -eq 0 -and $f1 -eq 0 -and $done -gt 0 -and $p1 -gt 0) { "ok    $name ($p1 checks)" }
     else {
-        "FAIL  $name ($p1 passed, $f1 failed, done=$done)"
+        "FAIL  $name ($p1 passed, $f1 failed, done=$done, exit=$($p.ExitCode))"
         ($text -split "`n") | Where-Object { $_ -match "DEVTEST FAIL" } | ForEach-Object { "        $_" }
-        if ($done -eq 0) { $script:Fail += 1 }
+        if ($f1 -eq 0) { $script:Fail += 1 }
     }
 }
 
@@ -98,6 +109,7 @@ while ($true) {
 }
 '@
 $server = Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $serverScript, $Port, $Site -WindowStyle Hidden -PassThru
+try {
 Start-Sleep 2
 $W = "http://localhost:$Port"
 
@@ -193,7 +205,7 @@ Call "ssnap" "browser_snapshot" '{}'
 Call "ssnap2" "browser_snapshot" '{}'
 Call "ssnapb" "browser_snapshot" '{}'
 Preset "web-agent-show" "show" @("snav", "until go", "ssnap", "until go2", "ssnapb", "read", "ssnap2") -Ask false
-Run "web-agent-show" 90 "sleep 1000;; action add-project $P1;; sleep 1500;; wait-screen PS C:;; action run show;; wait-screen ok-snav;; wait-panel float;; action show-browser;; wait-panel hidden;; write-file $Mcp\go go;; wait-screen ok-ssnap;; sleep 1000;; wait-panel hidden;; expect-file $Mcp\ssnap.out Page: Agent Page;; keys typed;; sleep 500;; write-file $Mcp\go2 go;; wait-screen ok-ssnapb;; sleep 1000;; wait-panel hidden;; keys again\r;; wait-screen ok-ssnap2;; wait-panel float;; quit"
+Run "web-agent-show" 90 "sleep 1000;; action add-project $P1;; sleep 1500;; wait-screen PS C:;; action run show;; wait-screen ok-snav;; wait-panel shown;; action show-browser;; wait-panel hidden;; write-file $Mcp\go go;; wait-screen ok-ssnap;; sleep 1000;; wait-panel hidden;; expect-file $Mcp\ssnap.out Page: Agent Page;; keys typed;; sleep 500;; write-file $Mcp\go2 go;; wait-screen ok-ssnapb;; sleep 1000;; wait-panel hidden;; keys again\r;; wait-screen ok-ssnap2;; wait-panel shown;; quit"
 
 # The update dialog (a release from a test feed; Later at launch, then Update in the status bar)
 # covers the page: its web view hides under it and comes back after Later.
@@ -212,7 +224,7 @@ $bw.Write([Text.Encoding]::ASCII.GetBytes("RIFF")); $bw.Write([int](36 + 16000))
 Write-Text "$Site\sound.html" '<!doctype html><title>Sound Page</title><audio id="s" loop src="/tone.wav"></audio><button id="play" onclick="document.getElementById(&quot;s&quot;).play()" style="font:30px sans-serif;margin:40px">Play</button>'
 Write-Text "$Site\form.html" '<!doctype html><title>Form Page</title><form><textarea id="msg" name="msg"></textarea></form>'
 $env:TERNARYCODE_SLEEP_SECS = "4"
-Run "web-page-life" 120 "sleep 1000;; action add-project $P1;; sleep 1500;; action open-web $W/sound.html;; wait-browser Sound Page;; wait-pages 3*;; sleep 800;; web-log document.getElementById('s').play().then(() => 'playing');; wait-page 3 audible;; action new-browser-tab;; wait-pages 3,4*;; action browser-address;; sleep 300;; keys $W/form.html\r;; wait-browser Form Page;; sleep 500;; web-log (() => { const m = document.getElementById('msg'); m.value = 'half a message'; m.dispatchEvent(new Event('input', { bubbles: true })); return 'typed'; })();; wait-page 4 editing;; action new-browser-tab;; wait-pages 3,4,5*;; action browser-address;; sleep 300;; keys $W/second.html\r;; wait-browser Second;; click panel-hide;; wait-panel hidden;; wait-page 5 asleep;; sleep 2000;; wait-page 3 awake;; wait-page 4 awake;; action show-browser;; click page-tab:3;; wait-pages 3*,4,5;; wait-shown page-mute:3;; click page-mute:3;; wait-page 3 muted;; click page-mute:3;; wait-page 3 unmuted;; wait-page 3 audible;; click page-tab:5;; wait-browser Second;; click page-close:5;; wait-page 5 gone;; action reopen-page;; wait-browser Second;; wait-page front user;; quit"
+Run "web-page-life" 120 "sleep 1000;; action add-project $P1;; sleep 1500;; action open-web $W/sound.html;; wait-browser Sound Page;; wait-pages 3*;; sleep 800;; web-log document.getElementById('s').play().then(() => 'playing');; wait-page 3 audible;; action new-browser-tab;; wait-pages 3,4*;; action browser-address;; sleep 300;; keys $W/form.html\r;; wait-browser Form Page;; sleep 500;; web-log (() => { const m = document.getElementById('msg'); m.value = 'half a message'; m.dispatchEvent(new Event('input', { bubbles: true })); return 'typed'; })();; wait-page 4 editing;; action new-browser-tab;; wait-pages 3,4,5*;; action browser-address;; sleep 300;; keys $W/second.html\r;; wait-browser Second;; click panel-close;; wait-panel hidden;; wait-page 5 asleep;; sleep 2000;; wait-page 3 awake;; wait-page 4 awake;; action show-browser;; wait-panel shown;; click page-tab:3;; wait-pages 3*,4,5;; wait-shown page-mute:3;; click page-mute:3;; wait-page 3 muted;; click page-mute:3;; wait-page 3 unmuted;; wait-page 3 audible;; click page-tab:5;; wait-browser Second;; click page-close:5;; wait-page 5 gone;; action reopen-page;; wait-browser Second;; wait-page front user;; quit"
 Remove-Item Env:TERNARYCODE_SLEEP_SECS
 
 # An agent works in a page of the user's already on the site it opens (idle); browser_tabs;
@@ -242,34 +254,54 @@ Remove-Item Env:TERNARYCODE_SLEEP_SECS, Env:TERNARYCODE_AGENT_PAGE_SECS
 
 # The app's keys pressed while a page has the keyboard: typed as a person (SendKeys), Ctrl+F
 # opens the page's find bar; other keys stay the page's.
+# The helper is spawned by the test app. Never select by window title, which may
+# also match the developer's real workspace. Abort on loss of foreground focus.
+$focusGuard = @'
+$ErrorActionPreference = "Stop"
+Add-Type -Namespace Tc -Name Focus -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();'
+$parent = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID").ParentProcessId
+$app = Get-Process -Id $parent
+if ($app.ProcessName -ne "ternarycode") { throw "Missing test process" }
+function Assert-TestFocus {
+    $app.Refresh()
+    if ($app.HasExited -or $app.MainWindowHandle -eq 0 -or [Tc.Focus]::GetForegroundWindow() -ne $app.MainWindowHandle) {
+        throw "Test window lost focus"
+    }
+}
+'@
 $keys = Join-Path $Work "keys.ps1"
-Write-Text $keys @'
+Write-Text $keys ($focusGuard + [Environment]::NewLine + @'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -Namespace Tc -Name Keys -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIntPtr extra);'
 Start-Sleep 3
-(New-Object -ComObject WScript.Shell).AppActivate('TernaryCode') | Out-Null
+(New-Object -ComObject WScript.Shell).AppActivate([int]$parent) | Out-Null
 Start-Sleep 2
+Assert-TestFocus
 [System.Windows.Forms.SendKeys]::SendWait('abc')
 Start-Sleep 1
+Assert-TestFocus
 # Ctrl+F a key at a time, held as a person holds it.
 [Tc.Keys]::keybd_event(0x11, 0x1d, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 150
 [Tc.Keys]::keybd_event(0x46, 0x21, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 100
 [Tc.Keys]::keybd_event(0x46, 0x21, 2, [UIntPtr]::Zero); Start-Sleep -Milliseconds 100
 [Tc.Keys]::keybd_event(0x11, 0x1d, 2, [UIntPtr]::Zero)
 '@
+)
 Run "web-keys" 60 "sleep 1000;; action add-project $P1;; sleep 1500;; action open-web $W/keys.html;; wait-browser Keys Page;; wait-pages 3*;; sleep 800;; web-click document.getElementById('k');; page-focus;; sleep 500;; spawn & '$keys';; wait-browser Keys: abc;; wait-shown browser-find:3;; quit"
 
 # The user's keyboard moved to a terminal by a key (not a click): the page they typed in lets go
 # of it, and the user's real keys (SendKeys) go to the terminal, not into the page (it once kept
 # the keyboard, and the window coming to the front gave it back to the page).
 $type = Join-Path $Work "type.ps1"
-Write-Text $type @'
+Write-Text $type ($focusGuard + [Environment]::NewLine + @'
 Add-Type -AssemblyName System.Windows.Forms
 Start-Sleep 2
-(New-Object -ComObject WScript.Shell).AppActivate('TernaryCode') | Out-Null
+(New-Object -ComObject WScript.Shell).AppActivate([int]$parent) | Out-Null
 Start-Sleep 2
+Assert-TestFocus
 [System.Windows.Forms.SendKeys]::SendWait('echo kept-${(}40{+}2{)}{ENTER}')
 '@
+)
 Run "web-focus" 60 "sleep 1000;; action add-project $P1;; sleep 1500;; action open-web $W/keys.html;; wait-browser Keys Page;; wait-pages 3*;; sleep 800;; web-click document.getElementById('k');; page-focus;; wait-page-focus;; sleep 600;; expect-page-keyboard yes;; focus-pane 0;; sleep 800;; expect-page-focus no;; expect-page-keyboard no;; spawn & '$type';; wait-screen kept-42;; wait-web document.getElementById('k').value === '' => true;; quit"
 
 # Codex from Run Agent: the settings it gets for the run (hooks, notify, browser tools, guide)
@@ -277,7 +309,7 @@ Run "web-focus" 60 "sleep 1000;; action add-project $P1;; sleep 1500;; action op
 # the browser tools' server, and Run Agent starts it. Only where Codex is installed.
 if (Get-Command codex -ErrorAction SilentlyContinue) {
     $flags = '-c "$env:TC_CODEX_HOOKS" -c "$env:TC_CODEX_NOTIFY" -c "$env:TC_CODEX_MCP" -c "$env:TC_CODEX_GUIDE"'
-    Run "codex-flags" 90 "sleep 1000;; action add-project $P1;; sleep 1500;; wait-screen PS C:;; keys codex $flags mcp list\r;; wait-screen mcp codex;; expect-screen-count invalid type 0;; keys cls\r;; sleep 1500;; action run-agent codex;; wait-screen OpenAI;; expect-screen-count invalid type 0;; expect-screen-count failed to load 0;; quit"
+    Run "codex-flags" 90 "sleep 1000;; action add-project $P1;; sleep 1500;; wait-screen PS C:;; keys codex $flags mcp list\r;; wait-screen mcp codex;; expect-screen-count invalid type 0;; keys cls\r;; sleep 1500;; action run-agent codex;; wait-chat-ready;; expect-native-chat codex;; quit"
 } else { "skip  codex-flags (Codex is not installed)" }
 
 # Browser profiles (as in scripts/e2e-web.sh): WebView2 profiles in one data folder; the
@@ -288,7 +320,7 @@ Write-Text (Join-Path $Site "whopopup.html") '<!doctype html><title>Who Popup</t
 Call "wnav" "browser_navigate" ('{"url":"localhost:' + $Port + '/who.html"}')
 Preset "web-profiles" "prof" @("wnav") -Ask "false"
 $AcmeId = Join-Path $Work "acme-id.txt"
-Run "web-profiles" 150 "sleep 1000;; action add-project $P1;; sleep 1500;; action web-profile-clear default;; sleep 1500;; action open-web $W/who.html?set=a;; wait-pages 3*;; wait-browser Who: a / a;; wait-store default;; expect-hidden browser-profile:3;; action web-profile-new Client Acme;; wait-store Client Acme;; wait-browser Who: none / none;; sleep 500;; expect-shown browser-profile:3;; save-web-profile-id Client Acme $AcmeId;; action browser-address;; sleep 300;; keys $W/who.html?set=b\r;; wait-browser Who: b / b;; action web-profile-use default;; wait-store default;; wait-browser Who: a / a;; click browser-profile:3;; sleep 800;; shot web-profile-menu;; click-web-profile Client Acme;; wait-store Client Acme;; wait-browser Who: b / b;; action browser-address;; sleep 300;; keys $W/whopop.html\r;; wait-browser Popup Who;; sleep 1000;; web-click document.getElementById('go');; wait-browser Popup saw: b;; wait-screen PS C:;; action run prof;; wait-screen ok-wnav;; expect-file $Mcp\wnav.out Who: b / b;; quit"
+Run "web-profiles" 150 "sleep 1000;; action add-project $P1;; sleep 1500;; action web-profile-clear default;; sleep 1500;; action open-web $W/who.html?set=a;; wait-pages 3*;; wait-browser Who: a / a;; wait-store default;; expect-shown browser-profile:3;; action web-profile-new Client Acme;; wait-store Client Acme;; wait-browser Who: none / none;; sleep 500;; expect-shown browser-profile:3;; save-web-profile-id Client Acme $AcmeId;; action browser-address;; sleep 300;; keys $W/who.html?set=b\r;; wait-browser Who: b / b;; action web-profile-use default;; wait-store default;; wait-browser Who: a / a;; click browser-profile:3;; sleep 800;; shot web-profile-menu;; click-web-profile Client Acme;; wait-store Client Acme;; wait-browser Who: b / b;; action browser-address;; sleep 300;; keys $W/whopop.html\r;; wait-browser Popup Who;; sleep 1000;; web-click document.getElementById('go');; wait-browser Popup saw: b;; wait-screen PS C:;; action run prof;; wait-screen ok-wnav;; expect-file $Mcp\wnav.out Who: b / b;; quit"
 # The whole data folder (the WebView2 profiles are in it), once WebView2's processes are gone.
 function Copy-Data($from, $to) {
     # WebView2's browser process writes its last cookies and storage as it ends, after the app.
@@ -299,40 +331,32 @@ function Copy-Data($from, $to) {
     Copy-Item -Recurse -Force (Join-Path $Work $from) (Join-Path $Work $to) -ErrorAction SilentlyContinue
 }
 Copy-Data "data-web-profiles" "data-web-profiles-2"
-Run "web-profiles-2" 120 "sleep 2000;; wait-pages 3*;; wait-store Client Acme;; sleep 3000;; web-log document.title + ' @ ' + location.href + ' @ ' + document.cookie;; wait-browser Who: b / b;; expect-web-store-dir $AcmeId yes;; action web-profile-clear Client Acme;; sleep 2500;; action browser-reload;; wait-browser Who: none / none;; action web-profile-use default;; wait-store default;; wait-browser Who: a / a;; action web-profile-delete Client Acme;; wait-store default;; expect-web-profiles 0 1;; expect-hidden browser-profile:3;; sleep 1500;; quit"
+Run "web-profiles-2" 120 "sleep 2000;; wait-pages 3*;; wait-store Client Acme;; sleep 3000;; web-log document.title + ' @ ' + location.href + ' @ ' + document.cookie;; wait-browser Who: b / b;; expect-web-store-dir $AcmeId yes;; action web-profile-clear Client Acme;; sleep 2500;; action browser-reload;; wait-browser Who: none / none;; action web-profile-use default;; wait-store default;; wait-browser Who: a / a;; action web-profile-delete Client Acme;; wait-store default;; expect-web-profiles 0 1;; expect-shown browser-profile:3;; sleep 1500;; quit"
 Copy-Data "data-web-profiles-2" "data-web-profiles-3"
 Run "web-profiles-3" 60 "sleep 2000;; wait-doomed 0;; expect-web-store-dir $AcmeId no;; wait-pages 3*;; wait-store default;; sleep 3000;; web-log document.title + ' @ ' + location.href + ' @ ' + document.cookie;; wait-browser Who: a / a;; quit"
 
-# Run Agent starts each agent and its own screen opens: the pane's program is that agent, still
+# Run Agent opens a native chat or, for OpenCode, a terminal with the program still
 # running seconds later (it did not stop at once on an error), and nothing "not recognized". The
 # agents run as installed here, with your sign-ins; nothing is typed into them, but a first run
 # makes an agent's usual files. Only the agents installed here.
 foreach ($pair in @("claude:claude", "codex:codex", "opencode:opencode", "antigravity:agy")) {
     $id, $program = $pair -split ":"
     if (Get-Command $program -ErrorAction SilentlyContinue) {
-        Run "run-agent-$id" 60 "sleep 1000;; action add-project $P1;; sleep 1500;; wait-screen PS C:;; action run-agent $id;; wait-agent $id;; sleep 6000;; wait-agent $id;; expect-screen-count not recognized 0;; shot agent-$id;; quit"
+        $check = if ($id -eq "opencode") { "keys opencode\r;; wait-agent $id;; sleep 6000;; wait-agent $id;; expect-screen-count not recognized 0" }
+                 else { "action run-agent $id;; wait-chat-ready;; expect-native-chat $id" }
+        Run "run-agent-$id" 60 "sleep 1000;; action add-project $P1;; sleep 1500;; wait-screen PS C:;; $check;; shot agent-$id;; quit"
     } else { "skip  run-agent-$id ($program is not installed)" }
 }
 
-# Automations. A live Antigravity automation's prompt with double quotes and two lines reaches
-# agy as ONE argument from Windows PowerShell: 5.1 split `Buat video "Tutorial di Remotion"`
-# into three (`unexpected argument "di"`, 0.3.32). A stand-in agy.exe writes the arguments it got.
-# A background shell command keeps its quotes (cmd /S /C), and a live script of two lines runs
-# whole (Invoke-Expression).
+# Exercise the live Antigravity automation through the same isolated ACP fixture as
+# e2e.sh. The two shell cases still go through cmd /S /C and PowerShell.
+if ("automations-win".Contains($Only) -or ($Pwsh -and "automations-win-pwsh".Contains($Only))) {
 $Auto = Join-Path $Work "auto"; $AgyDir = Join-Path $Work "fakeagy"
 New-Item -ItemType Directory -Force $Auto, $AgyDir | Out-Null
-$AgyExe = Join-Path $AgyDir "agy.exe"
-Add-Type -OutputAssembly $AgyExe -OutputType ConsoleApplication -TypeDefinition @'
-using System; using System.IO; using System.Text;
-public static class FakeAgy {
-    public static int Main(string[] args) {
-        string dir = Path.GetDirectoryName(typeof(FakeAgy).Assembly.Location);
-        File.WriteAllText(Path.Combine(dir, "agy-args.txt"), string.Join("\u0001", args), new UTF8Encoding(false));
-        Console.WriteLine("FAKE_AGY_DONE");
-        return 0;
-    }
-}
-'@
+$AgyExe = Join-Path $AgyDir "agy.cmd"
+$Python = (Get-Command python.exe -ErrorAction Stop).Source
+Copy-Item (Join-Path $PSScriptRoot "e2e-native-chat.py") (Join-Path $AgyDir "agy")
+Write-Text $AgyExe ('@echo off' + [Environment]::NewLine + '"' + $Python + '" -u "%~dp0agy" %*')
 $q1 = 'Buat video "Tutorial di Remotion" pendek $env:PATH `t ''q'' \x'
 $q2 = 'lalu "upload" ke fb'
 $out = Join-Path $Auto "out.txt"; $multi = Join-Path $Auto "multi.txt"
@@ -344,29 +368,36 @@ if ($Pwsh) { $shells += @{ Name = "automations-win-pwsh"; Path = "$Pwsh;$env:Pat
 foreach ($sh in $shells) {
     $name = $sh.Name
     if ($Only -and -not $name.Contains($Only)) { continue }
-    Remove-Item (Join-Path $AgyDir "agy-args.txt"), $out, $multi -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $AgyDir "prompt.txt"), $out, $multi -ErrorAction SilentlyContinue
     $d = Join-Path $Work "data-$name"; New-Item -ItemType Directory -Force $d | Out-Null
     Write-Text (Join-Path $d "settings.json") ('{"presets":[{"id":"antigravity","name":"Antigravity CLI","agent":"antigravity","command":"' + ($AgyExe -replace '\\', '\\') + '"}]}')
     $cache = Join-Path $AgyDir ".gemini\antigravity-cli\cache"
     New-Item -ItemType Directory -Force $cache | Out-Null
     Write-Text (Join-Path $cache "onboarding.json") '{"onboardingComplete":true}'
     $before = $env:Path
+    $beforeBin = $env:TERNARYCODE_DEV_CHAT_BIN
     $beforeHome = $env:TERNARYCODE_AGENT_HOME
     try {
         $env:Path = $sh.Path
+        $env:TERNARYCODE_DEV_CHAT_BIN = $AgyDir
         $env:TERNARYCODE_AGENT_HOME = $AgyDir
         Run $name 240 "sleep 1000;; action add-project $Auto;; sleep 1500;; wait-screen PS C:;; action automations;; sleep 800;; automation-add Quoted Prompt|antigravity|live|project|$q1\n$q2;; wait-automation Quoted Prompt|clean;; automation-add Quoted Shell|shell|bg|project|echo `"quoted words`" > out.txt;; wait-automation Quoted Shell|clean;; expect-file $out `"quoted words`";; automation-add Two Lines|shell|live|project|Start-Sleep 2\nSet-Content multi.txt done-two;; wait-automation Two Lines|clean;; expect-file $multi done-two;; quit"
     } finally {
         $env:Path = $before
+        $env:TERNARYCODE_DEV_CHAT_BIN = $beforeBin
         $env:TERNARYCODE_AGENT_HOME = $beforeHome
     }
-    $got = Join-Path $AgyDir "agy-args.txt"
-    $want = (@("--dangerously-skip-permissions", "--prompt-interactive", "$q1`n$q2") -join [char]1)
-    $have = if (Test-Path $got) { [IO.File]::ReadAllText($got, [Text.Encoding]::UTF8) } else { "<none>" }
-    if ($have -ceq $want) { "ok    ${name}: agy got the prompt as one argument"; $script:Pass += 1 }
-    else { "FAIL  ${name}: agy arguments differ"; "        want: " + ($want -replace [char]1, ' | '); "        got:  " + ($have -replace [char]1, ' | '); $script:Fail += 1 }
+    $got = Join-Path $AgyDir "prompt.txt"
+    $want = "$q1`n$q2"
+    $have = if (Test-Path $got) { [IO.File]::ReadAllText($got).Replace("`r`n", "`n") } else { "<none>" }
+    if ($have -ceq $want) { "ok    ${name}: agy got the exact prompt over ACP"; $script:Pass += 1 }
+    else { "FAIL  ${name}: agy prompt differs"; $script:Fail += 1 }
+}
 }
 
-Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+} finally {
+    $server | Stop-Process -Force -ErrorAction SilentlyContinue
+}
+if ($script:Pass + $script:Fail -eq 0) { throw "No checks ran for '$Only'" }
 "== $($script:Pass) checks passed, $($script:Fail) failed (logs in $Work)"
 if ($script:Fail -ne 0) { exit 1 }

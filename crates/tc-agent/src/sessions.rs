@@ -2914,19 +2914,9 @@ pub fn fetch_agy_usage_live(
     let mut cmd = {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let is_batch = resolved
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
-        let mut c = if is_batch {
-            let mut batch = Command::new("cmd.exe");
-            batch.arg("/C").arg(&resolved).args(["usage", "--json"]);
-            batch
-        } else {
-            let mut direct = Command::new(&resolved);
-            direct.args(["usage", "--json"]);
-            direct
-        };
+        // Command handles .cmd/.bat quoting, including a spaced path AND spaced arguments.
+        let mut c = Command::new(&resolved);
+        c.args(["usage", "--json"]);
         c.creation_flags(CREATE_NO_WINDOW);
         c
     };
@@ -3064,28 +3054,11 @@ fn resolve_agy_executable(program: &str, path_env: &str) -> PathBuf {
         return p.to_path_buf();
     }
     #[cfg(windows)]
-    let exts: Vec<String> = std::env::var("PATHEXT")
-        .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into())
-        .split(';')
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
-
+    if let Some(found) = tc_core::agent::windows_agent_path(program, path_env) {
+        return found;
+    }
+    #[cfg(not(windows))]
     for dir in std::env::split_paths(std::ffi::OsStr::new(path_env)) {
-        #[cfg(windows)]
-        {
-            let direct = dir.join(program);
-            if direct.is_file() {
-                return direct;
-            }
-            for ext in &exts {
-                let candidate = dir.join(format!("{program}{ext}"));
-                if candidate.is_file() {
-                    return candidate;
-                }
-            }
-        }
-        #[cfg(not(windows))]
         {
             use std::os::unix::fs::PermissionsExt;
             let candidate = dir.join(program);
@@ -3675,6 +3648,20 @@ mod tests {
         assert!((uw - 27.70).abs() < 0.1, "got {uw}");
         assert!(report.window_5h.resets_at_unix.is_some());
         assert!(report.window_weekly.resets_at_unix.is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn usage_runs_the_windows_launcher_beside_an_npm_script() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("agy tools");
+        write(&bin.join("test-agy"), "#!/bin/sh\nexit 1");
+        write(&bin.join("test-agy.cmd"), r#"@echo off
+if not "%1 %2"=="usage --json" exit /b 1
+echo {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.7,"reset_time":"2099-12-15T10:00:00Z"}]}]}}}
+"#);
+        let env = [("PATH".into(), bin.to_string_lossy().into_owned())];
+        fetch_agy_usage_live("test-agy", &env, &[]).unwrap();
     }
 
     #[cfg(unix)]
