@@ -284,7 +284,7 @@ impl App {
         let mut nav = |icon: &str, tip: &str| {
             let r = Rect::from_min_size(pos2(x, cy - ICON_S / 2.0), vec2(ICON_S, ICON_S));
             x += ICON_S + BAR_GAP;
-            ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| kit::icon_button_ex(ui, icon, tip, false, ICON_S)).inner.clicked()
+            ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| kit::browser_toolbar_button(ui, icon, tip, false, ICON_S)).inner.clicked()
         };
         let back = nav(icons::ARROW_LEFT, t("Back"));
         let forward = nav(icons::ARROW_RIGHT, t("Forward"));
@@ -330,7 +330,7 @@ impl App {
         }
         let pick_btn = ui
             .scope_builder(egui::UiBuilder::new().max_rect(pick_r), |ui| {
-                kit::icon_button_ex(
+                kit::browser_toolbar_button(
                     ui,
                     icons::SELECTION,
                     if picker_on { t("Cancel element picker") } else { t("Pick element for agent") },
@@ -344,7 +344,7 @@ impl App {
         if pick_btn.clicked() {
             self.toggle_element_picker(id);
         }
-        let more = ui.scope_builder(egui::UiBuilder::new().max_rect(more_r), |ui| kit::icon_button_ex(ui, icons::DOTS_THREE, t("More"), false, ICON_S)).inner;
+        let more = ui.scope_builder(egui::UiBuilder::new().max_rect(more_r), |ui| kit::browser_toolbar_button(ui, icons::DOTS_THREE, t("More"), false, ICON_S)).inner;
         #[cfg(debug_assertions)]
         crate::devtest::record(format!("browser-more:{id}"), more.rect);
         egui::Popup::menu(&more).align(egui::RectAlign::BOTTOM_END).width(250.0).show(|ui| self.browser_menu(ui, id));
@@ -365,7 +365,7 @@ impl App {
             paint_chip(ui, r, resp.hovered() || console_open, icon, issues > 0, c, (issues > 0).then(|| issues.to_string()).as_deref());
             #[cfg(debug_assertions)]
             crate::devtest::record(format!("browser-console:{id}"), r);
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t("Console")).clicked()
+            if kit::browser_toolbar_tip(resp.on_hover_cursor(egui::CursorIcon::PointingHand), t("Console")).clicked()
                 && let Some(b) = self.browsers.get_mut(&id)
             {
                 b.console_open = !b.console_open;
@@ -383,7 +383,7 @@ impl App {
             }
             #[cfg(debug_assertions)]
             crate::devtest::record(format!("browser-downloads:{id}"), r);
-            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t("Downloads"));
+            let resp = kit::browser_toolbar_tip(resp.on_hover_cursor(egui::CursorIcon::PointingHand), t("Downloads"));
             if resp.clicked() {
                 egui::Popup::toggle_id(ui.ctx(), dl_pop);
             }
@@ -408,7 +408,7 @@ impl App {
             ui.painter().text(r.center(), Align2::CENTER_CENTER, zoom_text, style::mono(style::DATA), if resp.hovered() { p.text } else { p.text_muted });
             #[cfg(debug_assertions)]
             crate::devtest::record(format!("browser-zoom:{id}"), r);
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t("Actual size")).clicked()
+            if kit::browser_toolbar_tip(resp.on_hover_cursor(egui::CursorIcon::PointingHand), t("Actual size")).clicked()
                 && let Some(b) = self.browsers.get_mut(&id)
             {
                 b.user_zoom = 1.0;
@@ -1870,6 +1870,7 @@ impl App {
         // Pages agents use stay up out of view (outside the window, where they keep drawing).
         let in_use = self.browsers_in_use();
         let now = std::time::Instant::now();
+        let menu_open = egui::Popup::is_any_open(ctx);
         let covered = self.dialog.is_some()
             || self.automation_draft.is_some()
             || self.updater.dialog_open
@@ -1877,7 +1878,7 @@ impl App {
             || self.review_full()
             || self.attention_open
             || self.monitor_popover
-            || egui::Popup::is_any_open(ctx);
+            || menu_open;
         let dragging_layout = self.divider_dragging
             || ctx.input(|i| i.pointer.any_down())
             || crate::platform::window_in_live_resize();
@@ -1925,7 +1926,8 @@ impl App {
                             if !pictured {
                                 b.ask_picture(ctx, None);
                             }
-                            if pictured || now.duration_since(since) > Duration::from_millis(250) {
+                            // A menu must be visible and clickable on its very first frame.
+                            if menu_open || pictured || now.duration_since(since) > Duration::from_millis(250) {
                                 if let Some(v) = &b.view {
                                     if in_use.contains(&b.id) {
                                         // An agent works in it: it keeps drawing, out of the window.

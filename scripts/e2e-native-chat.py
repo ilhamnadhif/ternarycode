@@ -270,6 +270,27 @@ for line in sys.stdin:
             time.sleep(1.5)
             emit(method="thread/name/updated", params=dict(threadName="Renamed while waiting"))
             continue
+        if "rich-case" in line:
+            for n in range(65):
+                item = dict(type="commandExecution", id=f"cmd{n}", command=f"echo {n}", status="completed", exitCode=0)
+                emit(method="item/started", params=dict(item=item))
+                emit(method="item/completed", params=dict(item=item))
+            emit(method="item/agentMessage/delta", params=dict(
+                delta="""## Release checks
+> Review the **results** before publishing.
+- [x] Build passed
+- [ ] Verify on device
+1. Inspect the diff
+2. Run the tests
+| Platform | Result | Time |
+| --- | --- | ---: |
+| macOS | Passed without warnings | 25s |
+```js
+const note = "<img src=x onerror=alert(1)>"; // literal
+```
+[Notes](notes.txt) ![Preview](proof.png)"""))
+            emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
+            continue
         if match := re.search(r"link-case (\d+)", line):
             base = f"http://localhost:{match[1]}/"
             emit(method="item/agentMessage/delta", params=dict(

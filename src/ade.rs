@@ -2168,6 +2168,14 @@ impl App {
     /// Handles a remote command sent from a paired smartphone via the Mobile Companion API.
     pub fn handle_companion_cmd(&mut self, ctx: &egui::Context, cmd: CompanionCmd) {
         match cmd {
+            CompanionCmd::ReadChat { pane, thread, query, reply } => {
+                if self.panes.get(&pane).is_some_and(|p| p.is_companion_active() && p.mode == tc_core::model::PaneMode::Chat)
+                    && let Some(chat) = self.chats.get(&pane)
+                {
+                    let page = crate::companion::native::read(chat, &self.known_profile_secrets(), &thread, query);
+                    let _ = reply.send(page);
+                }
+            }
             CompanionCmd::EditDraft { pane, version, text, operation, files, reply } => {
                 let result = self.edit_companion_draft(pane, version, text, &operation, files.clone());
                 if result.get("draft").is_none() {

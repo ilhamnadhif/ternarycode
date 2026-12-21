@@ -413,13 +413,34 @@ pub fn paint_close_x(painter: &egui::Painter, center: egui::Pos2, half: f32, col
 }
 
 pub fn icon_button_ex(ui: &mut Ui, icon: &str, tooltip: &str, on: bool, side: f32) -> Response {
+    let resp = icon_button_base(ui, icon, tooltip, on, side);
+    if tooltip.is_empty() { resp } else { resp.on_hover_text(tooltip) }
+}
+
+// A native web view paints over egui below its toolbar. Keep passive hints on
+// the app side of that boundary, even when the button is next to a window edge.
+pub fn browser_toolbar_tip(resp: Response, text: &str) -> Response {
+    let mut tip = egui::Tooltip::for_enabled(&resp);
+    tip.popup = tip.popup.align(egui::RectAlign::TOP)
+        .align_alternatives(&[egui::RectAlign::TOP_END, egui::RectAlign::TOP_START]);
+    let _shown = tip.show(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.label(text);
+    });
+    #[cfg(debug_assertions)]
+    if let Some(shown) = _shown {
+        crate::devtest::record("browser-toolbar-tip", shown.response.rect);
+    }
+    resp
+}
+
+pub fn browser_toolbar_button(ui: &mut Ui, icon: &str, tooltip: &str, on: bool, side: f32) -> Response {
+    browser_toolbar_tip(icon_button_base(ui, icon, tooltip, on, side), tooltip)
+}
+
+fn icon_button_base(ui: &mut Ui, icon: &str, tooltip: &str, on: bool, side: f32) -> Response {
     let p = style::pal(ui);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
-    let resp = if tooltip.is_empty() {
-        resp
-    } else {
-        resp.on_hover_text(tooltip)
-    };
     let enabled = ui.is_enabled();
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

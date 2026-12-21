@@ -410,7 +410,7 @@ impl App {
         }
         let caret = if open { icons::CARET_UP } else { icons::CARET_DOWN };
         painter.text(pos2(caret_x, cy), Align2::CENTER_CENTER, caret, style::icon_font(CHIP_CARET), ink);
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tf("Browser profile: {}", &[&name]));
+        let resp = kit::browser_toolbar_tip(resp.on_hover_cursor(egui::CursorIcon::PointingHand), &tf("Browser profile: {}", &[&name]));
         egui::Popup::menu(&resp).align(egui::RectAlign::BOTTOM_END).width(280.0).show(|ui| self.web_profile_menu(ui, project, true));
     }
 

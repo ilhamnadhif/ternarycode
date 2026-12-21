@@ -71,10 +71,12 @@ function webLink(label,url){
   return `<button type="button" class="web-link" data-act="open-link" data-url="${esc(url)}" title="Open in TernaryCode · ${esc(url)}">${esc(label)}</button>`;
 }
 function inline(s,links=true){
-  return s.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\/(?:[^()\s]|\([^()\s]*\))+\)|\bhttps?:\/\/[^\s<>"`]+)/gi).map((t,i)=>{
+  return s.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\*[^*\n]+\*|\[[^\]\n]+\]\(https?:\/\/(?:[^()\s]|\([^()\s]*\))+\)|\bhttps?:\/\/[^\s<>"`]+)/gi).map((t,i)=>{
     if(i%2===0)return esc(t);
     if(t[0]==="`")return "<code>"+esc(t.slice(1,-1))+"</code>";
-    if(t[0]==="*")return "<strong>"+inline(t.slice(2,-2),links)+"</strong>";
+    if(t.startsWith("**"))return "<strong>"+inline(t.slice(2,-2),links)+"</strong>";
+    if(t[0]==="*")return "<em>"+inline(t.slice(1,-1),links)+"</em>";
+    if(t[0]==="~")return "<del>"+inline(t.slice(2,-2),links)+"</del>";
     if(t[0]==="["){
       const end=t.indexOf("]("),label=t.slice(1,end);
       return links?webLink(label,t.slice(end+2,-1)):esc(label);
@@ -85,44 +87,124 @@ function inline(s,links=true){
     return webLink(url,url)+esc(t.slice(url.length));
   }).join("");
 }
-function markdown(s){
-  const lines=String(s||"").split("\n"), out=[];
-  const cells=l=>l.trim().replace(/^\||\|$/g,"").split("|").map(v=>inline(v.trim()));
+function richBlock(title,body){
+  return '<div class="rich-block"><div class="row"><span class="clip">'+esc(title)+'</span>'+
+    icon("copy-block","COPY","Copy "+title,"copy")+'</div>'+body+'</div>';
+}
+function codeText(text,lang){
+  if(/^(diff|patch)$/i.test(lang))return text.split("\n").map(line=>{
+    const tone=line.startsWith("+")?"green":line.startsWith("-")?"red":"";
+    return '<span class="'+tone+'">'+esc(line)+'</span>';
+  }).join("\n");
+  if(!/^(js|jsx|ts|tsx|javascript|typescript|py|python|go|rust|rs|json|java|c|cpp|css|sql|bash|sh)$/i.test(lang))return esc(text);
+  return text.split(/(\/\/[^\n]*|#[^\n]*|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\b(?:const|let|var|func|function|return|def|class|import|from|async|await|if|else|for|while|match|fn|pub|use|type|interface|export|true|false|null|select|where|join|\d+)\b)/gi)
+    .map((t,j)=>j%2?'<span class="'+(/^(\/\/|#)/.test(t)?"soft":/^['"]/.test(t)?"green":"blue")+'">'+esc(t)+'</span>':esc(t)).join("");
+}
+const taskMark=done=>'<span class="'+(done?"green":"muted")+'">'+i(done?"CHECK_CIRCLE":"CIRCLE")+'</span>';
+function markdown(s,files=[]){
+  // File cards below the answer already open these published local targets.
+  if(files.length)s=s.replace(/(```[\s\S]*?```|`[^`\n]*`)|(!?)\[([^\]\n]*)\]\(([^)\n]+)\)/g,
+    (all,code,image,label,url)=>code||!files.some(f=>f.url===url)?all:image?"":label);
+  const lines=String(s||"").replace(/\r\n/g,"\n").split("\n"), out=[];
+  const cells=l=>l.trim().replace(/^\||\|$/g,"").split(/(?<!\\)\|/).map(v=>inline(v.trim().replace(/\\\|/g,"|")));
+  const bullet=/^\s*([-*+]|\d+[.)])\s+(.+)$/;
   for(let i=0;i<lines.length;i++){
-    const line=lines[i];
-    if(/^\s*```/.test(line)){
+    const line=lines[i], fence=line.match(/^\s*(```|~~~)\s*(\S*)/), list=line.match(bullet);
+    if(fence){
       const code=[];
-      while(++i<lines.length&&!/^\s*```/.test(lines[i]))code.push(lines[i]);
-      out.push("<pre>"+esc(code.join("\n"))+"</pre>");
+      while(++i<lines.length&&!lines[i].trimStart().startsWith(fence[1]))code.push(lines[i]);
+      out.push(richBlock(fence[2]||"Code","<pre>"+codeText(code.join("\n"),fence[2])+"</pre>"));
     }else if(line.includes("|")&&/^\s*\|?\s*:?-{3,}:?\s*\|/.test(lines[i+1]||"")){
-      let html="<div style='overflow:auto'><table><tr><th>"+cells(line).join("</th><th>")+"</th></tr>";
-      i++;
-      while(lines[i+1]?.includes("|"))html+="<tr><td>"+cells(lines[++i]).join("</td><td>")+"</td></tr>";
-      out.push(html+"</table></div>");
-    }else if(/^#{1,6} /.test(line))out.push("<h3>"+inline(line.replace(/^#+ /,""))+"</h3>");
-    else if(/^\s*[-*] /.test(line)){
-      const items=[];
-      do{items.push("<li>"+inline(lines[i].replace(/^\s*[-*] /,""))+"</li>");i++;}while(/^\s*[-*] /.test(lines[i]||""));
-      i--;out.push("<ul>"+items.join("")+"</ul>");
+      const align=cells(lines[++i]).map(c=>c.endsWith(":")?c.startsWith(":")?"center":"right":"left");
+      const tr=(l,tag)=>"<tr>"+cells(l).map((v,j)=>"<"+tag+' style="text-align:'+(align[j]||"left")+'">'+v+"</"+tag+">").join("")+"</tr>";
+      let html='<div class="table-scroll"><table><thead>'+tr(line,"th")+"</thead><tbody>";
+      while(lines[i+1]?.includes("|"))html+=tr(lines[++i],"td");
+      out.push(richBlock("Table",html+"</tbody></table></div>"));
+    }else if(/^#{1,6} /.test(line)){
+      const h=Math.min(4,line.indexOf(" ")+1);
+      out.push("<h"+h+">"+inline(line.replace(/^#+ /,""))+"</h"+h+">");
+    }else if(/^\s*>/.test(line)){
+      const quote=[];
+      do{quote.push(inline(lines[i++].replace(/^\s*> ?/,"")));}while(/^\s*>/.test(lines[i]||""));
+      i--;out.push("<blockquote>"+quote.join("<br>")+"</blockquote>");
+    }else if(/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)){
+      out.push("<hr>");
+    }else if(list){
+      const ordered=/^\d/.test(list[1]), items=[];
+      let match=list;
+      do{
+        const task=match[2].match(/^\[([xX ])\]\s+(.+)$/);
+        items.push(task?'<li class="task">'+taskMark(task[1]!==" ")+'<span>'+inline(task[2])+'</span></li>':
+          "<li>"+inline(match[2])+"</li>");
+        match=lines[i+1]?.match(bullet);
+        if(!match||/^\d/.test(match[1])!==ordered)break;
+        i++;
+      }while(true);
+      out.push((ordered?'<ol start="'+parseInt(list[1],10)+'">':"<ul>")+items.join("")+(ordered?"</ol>":"</ul>"));
     }else if(line.trim())out.push("<p>"+inline(line)+"</p>");
   }
-  return `<div class="message">${out.join("")}</div>`;
+  return '<div class="message">'+out.join("")+'</div>';
 }
 function diffView(text){
   return '<details><summary>Changes</summary><pre>'+text.split("\n").map(l=>
     '<span class="'+(l.startsWith("+")?"green":l.startsWith("-")?"red":"")+'">'+esc(l)+'</span>').join("\n")+'</pre></details>';
 }
+// Keep the live tail small. Only retain scrollback for the conversation being read.
+let reading;
+function mergeTail(p){
+  const c=p.chat;
+  if(!c){reading=null;return;}
+  if(reading?.pane===p.id&&reading.thread===c.thread&&c.older){
+    const start=reading.items.findIndex(m=>m.id===c.items[0]?.id);
+    if(start>=0){
+      reading.items=reading.items.slice(0,start).concat(c.items);
+      return;
+    }
+  }
+  reading={pane:p.id,thread:c.thread,items:c.items,older:c.older};
+}
+async function earlier(){
+  const r=reading;
+  if(!r?.older||r.loading||!r.items.length)return;
+  r.loading=true;
+  r.failed=false;
+  const message=r.items[0].id;
+  const button=$("earlier");
+  if(button)button.textContent="Loading…";
+  try{
+    const data=await post("/api/chat/history",{pane:r.pane,thread:r.thread,message});
+    if(reading!==r||r.items[0]?.id!==message)return;
+    const feed=$("term-body"), bottom=feed.scrollHeight-feed.scrollTop;
+    r.items=data.items.concat(r.items);
+    r.older=data.older;
+    r.loading=false;
+    render();
+    feed.scrollTop=feed.scrollHeight-bottom;
+    scrollState();
+  }catch{
+    r.failed=true;
+    if(reading===r&&$("earlier"))$("earlier").textContent="Retry loading earlier messages";
+  }finally{r.loading=false;}
+}
+// Already paged-in objects are immutable. Don't parse the whole history again
+// for each live token, quota update or draft keystroke.
+const renderedMessages=new WeakMap();
+function messageBody(m){
+  if(!renderedMessages.has(m))renderedMessages.set(m,markdown(m.text,m.outputs));
+  return renderedMessages.get(m);
+}
 function chatBody(p){
-  const c=p.chat, items=c.items, parts=[];
+  const c=p.chat, items=reading.items, parts=[];
+  if(reading.older)parts.push(`<button id="earlier" data-act="earlier">${reading.loading?"Loading…":reading.failed?"Retry loading earlier messages":"Load earlier messages"}</button>`);
   for(let i=0;i<items.length;i++){
     const m=items[i];
     parts.push(`<span id="msg-${m.id}"></span>`);
     if(m.role==="user"){
-      parts.push(`<div class="bubble user">${inline(m.text)}${m.files.map(f=>`<div class="small">${esc(f)}</div>`).join("")}</div>`);
+      parts.push(`<div class="bubble user">${messageBody(m)}${m.files.map((f,j)=>m.images?.[j]?photo(m,j,f):`<div class="small">${esc(f)}</div>`).join("")}</div>`);
     }else if(m.role==="assistant"){
       const stats=[m.model,m.ms?Math.round(m.ms/100)/10+"s":"",m.tokens?fmtTokens(m.tokens)+" tok":""].filter(Boolean).join(" · ");
       parts.push(`<article class="answer"><div class="byline row by">${agentTile(paneAgentKey(p))}${esc(agentName(p))}<span class="small clip">${esc(stats)}</span>
-        <button class="ic copy" data-act="copy" data-id="${m.id}" aria-label="Copy response">${ic("copy")}</button></div>${markdown(m.text)}${outputs(m)}</article>`);
+        <button class="ic copy" data-act="copy" data-id="${m.id}" aria-label="Copy response">${ic("copy")}</button></div>${messageBody(m)}${outputs(m)}</article>`);
     }else if(m.role==="tool"){
       const tools=[m];
       while(items[i+1]?.role==="tool")tools.push(items[++i]);
@@ -177,11 +259,24 @@ function patch(el,html,key=""){
   if(!el||el._html===html&&el._key===key)return false;
   const keep=el._key===key;
   const details=new Map();
+  const offsets=new Map();
+  if(keep&&el.id==="term-body")el.querySelectorAll(".message").forEach(msg=>{
+    const id=msg.parentElement.previousElementSibling?.id;
+    msg.querySelectorAll(".rich-block pre,.table-scroll").forEach((block,j)=>{
+      if(block.scrollLeft)offsets.set(id+"-"+j,block.scrollLeft);
+    });
+  });
   if(keep)el.querySelectorAll("details[data-keep]").forEach(d=>details.set(d.dataset.keep,d.open));
   const y=keep?el.scrollTop:0, x=keep?el.scrollLeft:0;
   el.innerHTML=html;el._html=html;el._key=key;
-  el.scrollTop=y;el.scrollLeft=x;
   el.querySelectorAll("details[data-keep]").forEach(d=>{if(details.has(d.dataset.keep))d.open=details.get(d.dataset.keep);});
+  if(offsets.size)el.querySelectorAll(".message").forEach(msg=>{
+    const id=msg.parentElement.previousElementSibling?.id;
+    msg.querySelectorAll(".rich-block pre,.table-scroll").forEach((block,j)=>{
+      block.scrollLeft=offsets.get(id+"-"+j)||0;
+    });
+  });
+  el.scrollTop=y;el.scrollLeft=x;
   return true;
 }
 function scrollState(){
@@ -192,7 +287,7 @@ function fitInput(){
   const inp=$("prompt-input");
   if(inp){inp.style.height="auto";inp.style.height=inp.scrollHeight+"px";}
 }
-const folder=c=>`<svg class="folder" viewBox="0 0 26 23" fill="none" aria-hidden="true"><path d="M1 5Q1 2 4 2H9L12 5H22Q25 5 25 8V17Q25 20 22 20H4Q1 20 1 17Z" fill="${c}" opacity=".59"/><rect x="1" y="7" width="24" height="13.5" rx="2.7" fill="${c}"/><path d="M2 8H24" stroke="#fff" opacity=".25"/></svg>`;
+const folder=()=>`<svg class="folder" viewBox="0 0 26 23" fill="none" aria-hidden="true"><path d="M1 5Q1 2 4 2H9L12 5H22Q25 5 25 8V17Q25 20 22 20H4Q1 20 1 17Z" fill="currentColor" opacity=".59"/><rect x="1" y="7" width="24" height="13.5" rx="2.7" fill="currentColor"/><path d="M2 8H24" stroke="#fff" opacity=".25"/></svg>`;
 const tabs=['Projects','Inbox','Accounts'],navs=['FOLDERS','TRAY','USER_CIRCLE'];
 
 const i=k=>`<i aria-hidden="true">${icons[k]||""}</i>`;
@@ -204,7 +299,6 @@ const lbl=t=>`<div class="label">${esc(t)}</div>`, box=t=>`<div class="box">${t}
 const btn=(a,t,c="",id="",off=false)=>B(a,t,"btn "+c,id,"",off);
 const item=(a,k,t,id="",desc="",right=i("CARET_RIGHT"),off=false)=>B(a,(k?i(k):"")+g(esc(t)+(desc?sub(desc):""))+right,"item",id,"",off);
 const seg=(act,opts,key)=>`<div class="seg">${opts.map(([id,t])=>B(act,t,on(id===key),id)).join("")}</div>`;
-const colors=["#89afff","#73cec1","#cfacf8","#edb77b","#96a1bc"];
 const folded=new Set(), pendingConfig=new Map(), filesFor=new Map();
 const types=Object.keys(providers).slice(0,3);
 const providerTabs=(act,selected,shell=false)=>seg(act,(shell?types.concat("shell"):types).map(k=>[k,agentTile(k,20)+(k==="antigravity"?"Agy":k==="claude"?"Claude":providers[k])]),selected);
@@ -243,12 +337,12 @@ const pencil=p=>icon("open-spawn","NOTE_PENCIL","New or resume in "+p.name,"writ
 function projects(){
   const panes=pr=>state.panes.filter(s=>s.project_id===pr.id);
   const groups={active:[],idle:[]};
-  for(const [index,p] of state.projects.entries()){
-    groups[p.active?"active":"idle"].push({p,index});
+  for(const p of state.projects){
+    groups[p.active?"active":"idle"].push(p);
   }
-  function repo({p,index}){
+  function repo(p){
     const list=panes(p), w=p.worktrees||[], has=list.length||w.length;
-    const head=folder(colors[index%colors.length])+'<b class="clip">'+esc(p.name)+'</b>'+git(p.branch)+gap;
+    const head=folder()+'<b class="clip">'+esc(p.name)+'</b>'+git(p.branch)+gap;
     return '<section class="repo">'+row((has?B("fold",head+i(folded.has(p.id)?"CARET_RIGHT":"CARET_DOWN"),"g",p.id):row(head,"g"))+pencil(p),"repohead")+
       (folded.has(p.id)?"":tree(list)+w.map(t=>row(git(t.branch||t.name)+sub("Worktree")+gap+pencil(t),"workhead")+tree(panes(t))).join(""))+'</section>';
   }
@@ -412,10 +506,54 @@ async function send(op="send"){
   }finally{d.submitting=false;}
 }
 
+// Keep binary data out of state and load only images in or near the visible chat.
+// Streaming replaces the message DOM, so retain requests across patches of this pane.
+function photo(m,j,name){
+  return B("preview",`<img alt="${esc(name)}" decoding="async"><span class="clip">${esc(name)}</span>`,
+    "photo",m.id+"-"+j,"View "+name);
+}
+const thumbs=new Map();
+let observing;
+function observeImages(feed,p){
+  observing?.disconnect();
+  thumbs.forEach((entry,key)=>{
+    if(!feed||entry.pane!==p.id||entry.thread!==p.chat?.thread||!feed.querySelector('.photo[data-id="'+key+'"]')){
+      entry.abort.abort();
+      if(entry.url)URL.revokeObjectURL(entry.url);
+      thumbs.delete(key);
+    }
+  });
+  if(!feed||!p.chat)return;
+  observing=new IntersectionObserver(entries=>{
+    for(const {isIntersecting,target} of entries){
+      if(!target.isConnected||!isIntersecting)continue;
+      observing.unobserve(target);
+      const key=target.dataset.id;
+      let entry=thumbs.get(key);
+      if(!entry){
+        entry={pane:p.id,thread:p.chat.thread,abort:new AbortController()};
+        thumbs.set(key,entry);
+        entry.ready=fetchFile(p,key,true,entry.abort.signal).then(({blob})=>{
+          if(!entry.abort.signal.aborted)entry.url=URL.createObjectURL(blob);
+        }).catch(()=>{ /* Missing or unsupported images retain a tappable filename. */ });
+      }
+      entry.ready.then(()=>{
+        if(!target.isConnected)return;
+        const img=target.querySelector("img");
+        if(!entry.url){target.classList.add("missing");return;}
+        img.onerror=()=>target.classList.add("missing");
+        img.onload=()=>target.classList.add("loaded");
+        img.src=entry.url;
+      });
+    }
+  },{root:feed,rootMargin:"160px"});
+  feed.querySelectorAll(".photo").forEach(el=>observing.observe(el));
+}
 function outputs(m){
   if(!m.outputs?.length)return "";
   return '<div class="outputs">'+m.outputs.map((file,j)=>{
     const id=m.id+"-"+j, kind=file.name.split(".").pop().toLowerCase();
+    if(["png","jpg","jpeg","gif","webp"].includes(kind))return photo(m,j,file.name);
     return row(B("preview",'<span class="type">'+i(kind==="pdf"?"FILE_PDF":"FILE")+'</span>'+g(clip(file.name)+sub(kind.toUpperCase())),"g",id)+
       icon("download","DOWNLOAD_SIMPLE","Download "+file.name,"blue",id),"file");
   }).join("")+'</div>';
@@ -425,11 +563,13 @@ function saveBlob(blob,name){
   a.href=URL.createObjectURL(blob);a.download=name;a.click();
   setTimeout(()=>URL.revokeObjectURL(a.href),60000);
 }
-async function download(p,id,preview){
+async function fetchFile(p,id,thumbnail=false,signal){
   const [message,index]=id.split("-").map(Number), chunks=[];
+  const handle=reading.items.find(m=>m.id===message)?.images?.[index];
   let offset=0,total,name;
   do{
-    const data=await post("/api/download",{pane:p.id,message,index,offset});
+    const body=JSON.stringify({pane:p.id,message,index,offset,id:handle,thread:p.chat.thread,thumbnail});
+    const data=await api("/api/download",{method:"POST",body,signal},thumbnail);
     if(total!=null&&(total!==data.size||name!==data.name))throw Error("File changed. Try again.");
     total=data.size;name=data.name;
     const bytes=Uint8Array.from(atob(data.data),x=>x.charCodeAt(0));
@@ -439,8 +579,12 @@ async function download(p,id,preview){
   const ext=name.split(".").pop().toLowerCase();
   const type=({png:"image/png",jpg:"image/jpeg",jpeg:"image/jpeg",gif:"image/gif",webp:"image/webp",pdf:"application/pdf"})[ext];
   const blob=new Blob(chunks,{type:type||"application/octet-stream"});
+  return {blob,name,type,ext};
+}
+async function download(p,id,preview){
+  const {blob,name,type,ext}=await fetchFile(p,id);
   if(!preview)return saveBlob(blob,name);
-  if(currentPane()?.id!==p.id)return;
+  if(reading?.pane!==p.id||reading.thread!==p.chat.thread)return;
   modal={type:"preview",pane:p.id,name,blob,url:type?URL.createObjectURL(blob):"",
     text:/^(csv|txt|tsv|md|json)$/.test(ext)?await blob.slice(0,16384).text():""};
 }
@@ -464,6 +608,7 @@ function chatHead(p){
   const picker=p.chat&&!p.read_only&&p.supports_profiles&&choices(p,agent).length;
   return '<header class="chathead">'+icon(full?"fullscreen":"back",full?"CORNERS_IN":"CARET_LEFT","Back")+
     g("<b>"+clip(paneName(p))+"</b>"+sub([p.project_name,p.branch,p.parent_pane?"Branch":""].filter(Boolean).join(" · ")))+
+    '<button class="ic" data-act="latest" id="latest" aria-label="Latest">'+i("CARET_DOWN")+'</button>'+
     (p.chat?icon("tree","TREE_STRUCTURE","Session tree","blue"):"")+icon("more","DOTS_THREE","Session actions")+'</header>'+
     (!full&&p.chat?(picker?B("open-accounts",identity+i("CARET_DOWN"),"identity"):row(identity,"identity")):"");
 }
@@ -515,7 +660,7 @@ function spawnSheet(){
   if(!pr)return empty("folder","Project unavailable");
   const accounts=state.profiles.filter(a=>accountReady(a)&&normalizeAgent(a.provider)===modal.agent);
   const sessions=(pr.sessions||[]).filter(s=>types.includes(normalizeAgent(s.agent)));
-  return row(folder(colors[0])+g(clip(pr.name))+git(pr.branch),"scope")+
+  return row(folder()+g(clip(pr.name))+git(pr.branch),"scope")+
     seg("launch-kind",[["new","New"],["resume","Resume"]],modal.kind||"new")+
     (modal.kind==="resume"?row(lbl("Recent sessions")+gap+icon("refresh","ARROWS_CLOCKWISE","Refresh"))+
       (sessions.map(s=>B("resume",agentTile(s.agent)+g(clip(s.title||s.id)+sub([s.profile,s.age].filter(Boolean).join(" · ")))+i("CARET_RIGHT"),"item",s.id)).join("")||sub("No recent sessions")):
@@ -582,7 +727,7 @@ function sheet(){
   switch(m.type){
     case "spawn":return panel("Session",spawnSheet());
     case "settings":return panel("Settings",settingsSheet());
-    case "search":return panel("Search",searchBox("Projects and sessions")+state.projects.filter(t=>matches(t.name)).map(t=>row(folder(colors[0])+g(clip(t.name))+pencil(t))).join("")+state.panes.filter(x=>matches([x.project_name,paneName(x),x.branch].join(" "))).map(hit).join(""));
+    case "search":return panel("Search",searchBox("Projects and sessions")+state.projects.filter(t=>matches(t.name)).map(t=>row(folder()+g(clip(t.name))+pencil(t))).join("")+state.panes.filter(x=>matches([x.project_name,paneName(x),x.branch].join(" "))).map(hit).join(""));
     case "events":return panel("Recent activity",(state.alerts||[]).slice().reverse().map(a=>box(sub(a.time+" · "+a.profile)+esc(a.message))).join("")||sub("No recent activity"));
     case "disconnect":return panel("Disconnect?",'<p>Pair again to regain access.</p>'+btn("unpair","Disconnect","danger"));
     case "close":return panel("Close session?",'<p>'+esc(paneName(p))+' will close on desktop too.</p>'+btn("confirm-close","Close session","danger"));
@@ -603,11 +748,11 @@ function sheet(){
     case "queue":return panel("Queue",c.queue.map((v,j)=>row(g(esc(v||"Attachment"))+(c.editable_queue[j]?icon("edit-queue","PENCIL_SIMPLE","Edit queued prompt","",j):"")+(!v.endsWith("…")?icon("unqueue","X","Remove","",j):""),"item")).join("")||sub("Queue empty"));
     case "budget":return panel("Context usage",box(row(g("Current context")+clip(fmtTokens(c.context.used)+" / "+(c.context.window?fmtTokens(c.context.window):"—")))+row(g("Session tokens")+clip(fmtTokens(c.context.total))))+btn("compact","Compact context","", "",!c.ready||!!d.text));
     case "attach":return panel("Add context",item("pick-files","PAPERCLIP","Attach files","","Up to 8 files · 12 MB total")+item("insert","AT","Mention project file","@")+item("insert","COMMAND","Commands","/"));
-    case "preview":return panel(m.name,(m.url?(m.blob.type==="application/pdf"?`<iframe class="report" src="${m.url}" title="PDF"></iframe>`:`<img class="report" src="${m.url}" alt="">`):m.text?"<pre>"+esc(m.text)+"</pre>":sub("Download to view this file."))+btn("save","Download","act"));
+    case "preview":return panel(m.name,(m.url?(m.blob.type==="application/pdf"?`<iframe class="report" src="${m.url}" title="PDF"></iframe>`:`<img class="report" src="${m.url}" alt="${esc(m.name)}">`):m.text?"<pre>"+esc(m.text)+"</pre>":sub("Download to view this file."))+btn("save","Download","act"));
     case "history":return panel("Scrollback",'<pre class="terminal wrap">'+renderTerminalHtml(m.history||"Loading…",true)+'</pre>');
     case "conflict":return panel("Review draft",lbl("Desktop")+box(esc(d.conflict?.text))+lbl("This device")+box(esc(d.text))+btn("keep-remote","Use desktop draft","act")+btn("keep-local","Keep this device’s draft"));
     case "worktree":return panel("New worktree",'<p>Start a new session from HEAD in '+esc(p.project_name)+'.</p><input id="branch-name" placeholder="Branch name">'+btn("create-worktree","Create worktree","act"));
-    case "find":return panel("Find in chat",searchBox("Search visible messages")+c.items.filter(x=>x.text&&matches(x.text)).map(x=>item("jump","CHAT_CIRCLE",x.text.slice(0,110),x.id)).join(""));
+    case "find":return panel("Find in chat",searchBox("Search loaded messages")+reading.items.filter(x=>x.text&&matches(x.text)).map(x=>item("jump","CHAT_CIRCLE",x.text.slice(0,110),x.id)).join(""));
     default:return "";
   }
 }
@@ -618,28 +763,37 @@ function render(){
     if(lastSheet?.url)URL.revokeObjectURL(lastSheet.url);
     lastSheet=null;
     rendered="";
+    reading=null;observeImages(null);
     root.innerHTML=!token?pairingScreen():empty("notch",reconnecting?"Reconnecting…":"Connecting…")+btn("unpair","Use a different pairing code");
     return;
   }
   const p=currentPane(), live=tab==="live"&&p, key=live?"pane-"+p.id:tab, fresh=rendered!==key;
   if(fresh){
+    if(!live){reading=null;observeImages(null);}
     rendered=key;
     root.innerHTML='<div id="screen">'+(live?
-      '<div id="header"></div><main id="term-body"></main><button class="ic" data-act="latest" id="latest" aria-label="Latest">'+i("CARET_DOWN")+'</button><footer id="dock"></footer>':
+      '<div id="header"></div><main id="term-body"></main><footer id="dock"></footer>':
       '<div id="header"></div><main id="list"></main><nav class="bnav"></nav>')+'</div><div id="overlay"></div>';
-    if(live)$("term-body").onscroll=scrollState;
+    if(live)$("term-body").onscroll=event=>{
+      scrollState();
+      const feed=event.currentTarget;
+      if(feed.scrollTop<96&&feed.scrollHeight>feed.clientHeight+96&&!reading?.failed)earlier();
+    };
   }
   if(live){
+    mergeTail(p);
     patch($("header"),chatHead(p));
     const feed=$("term-body"), follow=fresh||feed.scrollHeight-feed.scrollTop-feed.clientHeight<65;
     feed.className=p.chat?"chat":"terminal"+(prefs.wrap?" wrap":"");
     const notice=(p.rate_limit?box(esc(p.rate_limit.reason)+(!p.read_only?B("dismiss_limit","Dismiss limit","chip blue",p.id):"")):"");
     const content=p.chat?chatBody(p)+(p.chat.error&&!busy(p)&&!p.read_only?btn("retry","Retry"):""):renderTerminalHtml(p.output,prefs.wrap);
-    patch(feed,notice+content);
+    if(patch(feed,notice+content,p.chat?.thread))observeImages(feed,p);
     patch($("dock"),compose(p),p.prompt?.id||key);
     updateComposer(p);
     if(follow)feed.scrollTop=feed.scrollHeight;
     scrollState();
+    // Tool-only pages can collapse to a single line with no room to scroll.
+    if(reading?.older&&!reading.failed&&feed.scrollHeight<=feed.clientHeight)earlier();
   }else{
     patch($("header"),topBar());
     $("list").className=tab==="projects"?"":"pad";
@@ -720,8 +874,12 @@ async function action(button){
   else if(act==="more"||act==="close"||act==="disconnect")modal={type:act,pane};
   else if(act==="confirm-close"){
     await post(`/api/pane/${pane}/close`);modal=null;drafts.delete(pane);
+  }else if(act==="copy-block"){
+    const block=button.closest(".rich-block"), table=block.querySelector("table");
+    copyText(table?[...table.rows].map(r=>[...r.cells].map(c=>c.textContent).join("\t")).join("\n"):block.querySelector("pre").textContent);
+    return;
   }else if(act==="copy"){
-    const message=p.chat?.items.find(m=>String(m.id)===id);
+    const message=reading?.items.find(m=>String(m.id)===id);
     copyText(message?.text||p.output);modal=null;
   }else if(act==="history"){
     const current={type:"history",pane};
@@ -740,6 +898,7 @@ async function action(button){
   else if(act==="fullscreen"){full=!full;modal=null;}
   else if(act==="key")await input(pane,"",keys[id],false);
   else if(act==="send-prompt"||act==="steer"){modal=null;render();await send(act==="steer"?"steer":"send");return;}
+  else if(act==="earlier")return earlier();
   else if(act==="latest"){$("term-body").scrollTop=$("term-body").scrollHeight;return;}
   else if(act==="provider")provider=id;
   else if(act==="seen"||act==="dismiss_limit"){await input(Number(id||pane),act);modal=null;}
@@ -828,7 +987,7 @@ async function action(button){
   else if(act==="unqueue"){await input(pane,"unqueue",JSON.stringify([+id,p.chat.queue[+id]]));}
   else if(act==="jump"){modal=null;render();$("msg-"+id)?.scrollIntoView({block:"center"});return;}
   else if(act==="export"){
-    const md=p.chat.items.map(x=>"## "+x.role+"\n\n"+x.text).join("\n\n");
+    const md=reading.items.map(x=>"## "+x.role+"\n\n"+x.text).join("\n\n");
     saveBlob(new Blob([md],{type:"text/markdown"}),"chat-"+pane+".md");modal=null;
   }
   else if(act==="download"||act==="preview")await download(p,id,act==="preview");

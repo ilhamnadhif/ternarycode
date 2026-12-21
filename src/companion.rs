@@ -64,6 +64,7 @@ pub enum QuickRemoteAction {
 #[derive(Clone, Debug)]
 pub enum CompanionCmd {
     SendInput { pane: PaneId, text: String, enter: bool },
+    ReadChat { pane: PaneId, thread: String, query: native::Query, reply: watch::Sender<Option<native::Page>> },
     EditDraft { pane: PaneId, version: u64, text: String, operation: String,
         files: Vec<tc_chat::ChatAttachment>, reply: watch::Sender<serde_json::Value> },
     ChatAction { pane: PaneId, action: String, value: String },
@@ -1248,7 +1249,7 @@ pub(crate) async fn dispatch_http_request(
     }));
 
     match (method, path) {
-        ("POST", "/api/download" | "/api/upload" | "/api/draft") =>
+        ("POST", "/api/download" | "/api/upload" | "/api/draft" | "/api/chat/history") =>
             files::dispatch(state, path, body, &dev_id).await,
         ("GET", "/api/state") => {
             state.ensure_fresh_snapshot().await;

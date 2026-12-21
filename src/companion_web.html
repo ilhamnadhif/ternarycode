@@ -444,7 +444,7 @@ function clearAuth(isRevoked) {
   closeStreams();
   render();
 }
-async function api(subPath, opts = {}) {
+async function api(subPath, opts = {}, quiet = false) {
   const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
   if (token) headers["Authorization"] = "Bearer " + token;
   const res = await fetch(BASE + subPath, Object.assign({}, opts, { headers }));
@@ -455,7 +455,7 @@ async function api(subPath, opts = {}) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = data.error || `HTTP ${res.status}`;
-    showToast(err);
+    if (!quiet) showToast(err);
     throw new Error(err);
   }
   return data;

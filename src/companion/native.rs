@@ -57,13 +57,52 @@ fn draft(c: &ChatSession, secrets: &[String], force: bool) -> Value {
     json!({"version":revision,"text":text,"local_files":c.attachments.len()})
 }
 
-pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String], writable: bool) -> Value {
-    // Bound each pane's contribution to the live stream. Stop at whole messages.
+#[derive(Clone, Copy, Debug)]
+pub enum Query {
+    Before(u64),
+    Message(u64),
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Page {
+    pub items: Vec<Value>,
+    pub older: bool,
+    #[serde(skip)]
+    pub images: std::collections::HashMap<String, std::path::PathBuf>,
+}
+
+fn handle(value: impl std::hash::Hash) -> String {
+    use std::hash::{BuildHasher, RandomState};
+    static IDS: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+    format!("{:016x}", IDS.hash_one(value))
+}
+
+fn thread_id(chat: &ChatSession) -> String {
+    handle((chat.driver_gen, &chat.session_id))
+}
+
+// Cursor IDs belong to one native session. Reject stale requests when the pane
+// switches sessions or is cleared while the phone is reading a previous page.
+pub(crate) fn read(chat: &ChatSession, secrets: &[String], thread: &str, query: Query) -> Option<Page> {
+    if thread != thread_id(chat) { return None; }
+    let (Query::Before(id) | Query::Message(id)) = query;
+    let cursor = chat.items.iter().rposition(|item| item.id() == id)?;
+    let slice = match query {
+        Query::Before(_) => &chat.items[..cursor],
+        Query::Message(_) => &chat.items[cursor..=cursor],
+    };
+    Some(page(slice, secrets, 96 * 1024))
+}
+
+fn page(items: &[ChatItem], secrets: &[String], budget: usize) -> Page {
     let mut messages = Vec::new();
-    let mut remaining = 24 * 1024;
-    for item in chat.items.iter().rev() {
-        if messages.len() >= 60 || remaining < 128 { break; }
-        let clean = |text: &str| clipped(text, remaining, secrets);
+    let mut images = std::collections::HashMap::new();
+    let mut remaining = budget;
+    let mut older = false;
+    for item in items.iter().rev() {
+        if matches!(item, ChatItem::Thinking { .. }) { continue; }
+        if messages.len() >= 60 || remaining < 128 { older = true; break; }
+        let clean = |text: &str| clipped(text, budget, secrets);
         let mut row = match item {
             ChatItem::Thinking { .. } => continue,
             ChatItem::User { text, attachments, .. } => json!({
@@ -76,7 +115,7 @@ pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String], writable: bool) -
                 "model":metrics.as_ref().and_then(|m| m.model_label.as_deref())
             }),
             ChatItem::ToolCall { title, target, status, diff, .. } => json!({
-                "diff":diff.as_deref().map(|d| clipped(d, remaining.min(4096), secrets)),
+                "diff":diff.as_deref().map(|d| clipped(d, 4096, secrets)),
                 "role":"tool", "text":clipped(title, 160, secrets), "target":clipped(target, 360, secrets),
                 "state":match status { ToolStatus::Running=>"running", ToolStatus::Done=>"done", ToolStatus::Error=>"failed" }
             }),
@@ -85,13 +124,30 @@ pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String], writable: bool) -
             ChatItem::UsageCard { title, subtitle, .. } => json!({"role":"note", "text":clean(&format!("{title} · {subtitle}"))}),
         };
         row["id"] = json!(item.id());
+        // Only sent, visible images get a stable, process-local handle. Never publish a
+        // path, include draft images, or put image bytes in the live event stream.
+        if let ChatItem::User { attachments, .. } = item {
+            for (i, file) in attachments.iter().take(16).enumerate().filter(|(_, f)| f.is_image) {
+                let id = handle(&file.path);
+                images.insert(id.clone(), file.path.clone());
+                row["images"][i.to_string()] = json!(id);
+            }
+        }
         if row["role"] == "assistant" {
             row["outputs"] = json!(super::files::links(row["text"].as_str().unwrap_or_default()));
         }
-        remaining = remaining.saturating_sub(row.to_string().len());
+        // Push a boundary message to the next page instead of silently cutting it in half.
+        let cost = row.to_string().len();
+        if !messages.is_empty() && cost > remaining { older = true; break; }
+        remaining = remaining.saturating_sub(cost);
         messages.push(row);
     }
     messages.reverse();
+    Page { items: messages, older, images }
+}
+
+pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String], writable: bool) -> Value {
+    let messages = page(&chat.items, secrets, 24 * 1024);
     let plan: Vec<_> = chat.plan.iter().take(40).map(|step| json!({
         "label":clipped(&step.label, 320, secrets),
         "status":match step.status {
@@ -111,7 +167,8 @@ pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String], writable: bool) -
             .map(|q| q.attachments.is_empty() && q.text.len()<=256 && shareable(&q.text,secrets)).collect::<Vec<_>>(),
         "commands":chat.commands, "queue":queue, "bypass":tc_chat::is_bypass_mode(chat.agent, chat.mode.as_deref()),
         "steer":chat.capabilities.supports_steer && chat.turn_state == TurnState::Running,
-        "items":messages, "model":chat.model, "model_label":chat.current_model_label(),
+        "items":messages.items, "older":messages.older, "thread":thread_id(chat),
+        "model":chat.model, "model_label":chat.current_model_label(),
         "effort":chat.effort, "mode":chat.mode, "mode_label":chat.current_mode_label(),
         "models":chat.models, "efforts":chat.efforts, "modes":modes,
         "ready":chat.driver_ready && chat.turn_state == TurnState::Idle,
@@ -292,6 +349,55 @@ mod tests {
         assert_eq!(snapshot["items"][0]["text"], "Hello [REDACTED]");
         assert!(!snapshot.to_string().contains("private"));
         assert_eq!(clipped("hello 🌙", 8, &[]), "hello …");
+    }
+
+    #[test]
+    fn history_pages_reach_the_oldest_visible_item_without_repeating_or_exposing_private_data() {
+        let mut c = ChatSession::new(AgentKind::Codex, None, None);
+        let file = tc_chat::ChatAttachment::from_path("private/sent.png".into());
+        c.attachments.push(tc_chat::ChatAttachment::from_path("private/draft.png".into()));
+        c.items.push(ChatItem::User { id:1, text:"secret-value".into(), attachments:vec![file] });
+        for id in 2..=145 {
+            if id % 10 == 0 {
+                c.items.push(ChatItem::Thinking { id, text:"private".into(), done:true, duration_ms:None });
+            } else {
+                c.items.push(ChatItem::User { id, text:format!("Message {id}"), attachments:vec![] });
+            }
+        }
+        let secrets = ["secret-value".into()];
+        let snap = snapshot(&c, &secrets, true);
+        let thread = snap["thread"].as_str().unwrap();
+        assert_eq!(snap["older"], true);
+        let mut items = snap["items"].as_array().unwrap().clone();
+        assert_eq!(items.len(), 60);
+        loop {
+            let cursor = items[0]["id"].as_u64().unwrap();
+            let page = read(&c, &secrets, thread, Query::Before(cursor)).unwrap();
+            assert!(!json!(page).to_string().contains("private"));
+            items.splice(0..0, page.items);
+            if !page.older { break; }
+        }
+        assert_eq!(items.iter().map(|m| m["id"].as_u64().unwrap()).collect::<Vec<_>>(),
+            (1..=145).filter(|i| i%10 != 0).collect::<Vec<_>>());
+        assert_eq!(items[0]["text"], "[REDACTED]");
+        let image = read(&c, &secrets, thread, Query::Message(1)).unwrap();
+        let id = items[0]["images"]["0"].as_str().unwrap();
+        assert_eq!(image.images[id], std::path::Path::new("private/sent.png"));
+        assert!(read(&c, &secrets, thread, Query::Before(404)).is_none());
+        c.session_id = Some("other".into());
+        assert!(read(&c, &secrets, thread, Query::Message(1)).is_none());
+    }
+
+    #[test]
+    fn page_boundary_preserves_the_whole_previous_message() {
+        let items = vec![
+            ChatItem::User { id:1, text:"a".repeat(18_000), attachments:vec![] },
+            ChatItem::User { id:2, text:"b".repeat(12_000), attachments:vec![] },
+        ];
+        let latest = page(&items, &[], 24*1024);
+        assert!(latest.older);
+        assert_eq!(latest.items.len(), 1);
+        assert_eq!(page(&items[..1], &[], 96*1024).items[0]["text"].as_str().unwrap().len(), 18_000);
     }
 
     #[test]

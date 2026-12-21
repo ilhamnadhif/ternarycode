@@ -1,5 +1,5 @@
 //! Bounded, authenticated Companion transfers. A download names a published
-//! assistant link, never a path supplied by the HTTP client.
+//! assistant link or sent image, never a path supplied by the HTTP client.
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -26,6 +26,8 @@ struct Request {
     name: String,
     offset: usize,
     id: String,
+    thread: String,
+    thumbnail: bool,
     message: u64,
     index: usize,
 }
@@ -48,7 +50,7 @@ pub(super) fn links(text: &str) -> Vec<Value> {
     }).take(12).collect()
 }
 
-fn read_chunk(root: &Path, url: &str, offset: usize) -> Option<Value> {
+fn read_chunk(root: &Path, url: &str, offset: usize, thumbnail: bool) -> Option<Value> {
     use crate::ui::chat_autocomplete::{ResolvedLink, resolve_markdown_link};
     let ResolvedLink::OpenFile { path, .. } = resolve_markdown_link(url, root)? else { return None };
     // Reject traversal, hidden files, symlinks (including intermediate ones) and devices.
@@ -61,9 +63,40 @@ fn read_chunk(root: &Path, url: &str, offset: usize) -> Option<Value> {
     }
     let name = checked.file_name()?.to_str()?;
     if !allowed(name) || !checked.canonicalize().ok()?.starts_with(root.canonicalize().ok()?) || !checked.is_file() { return None; }
-    let mut f = std::fs::File::open(&checked).ok()?;
+    transfer(&checked, name, offset, thumbnail, false)
+}
+
+fn transfer(path: &Path, name: &str, offset: usize, thumbnail: bool, attachment: bool) -> Option<Value> {
+    if !path.symlink_metadata().ok()?.is_file() { return None; }
+    let mut f = std::fs::File::open(path).ok()?;
     let size = usize::try_from(f.metadata().ok()?.len()).ok()?;
     if size > MAX || offset > size { return None; }
+    if thumbnail || attachment {
+        use image::ImageFormat;
+        let format = ImageFormat::from_path(name).ok()?;
+        if !matches!(format, ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif) {
+            return None;
+        }
+        let mut header = [0; 16];
+        f.read_exact(&mut header).ok()?;
+        if image::guess_format(&header).ok()? != format { return None; }
+        // Only a tap requests the original. Keep automatic previews small enough
+        // for a single relay response, and bound decoder memory for untrusted files.
+        if thumbnail && size > 128*1024 {
+            if offset != 0 { return None; }
+            f.rewind().ok()?;
+            let mut decoder = image::ImageReader::with_format(std::io::BufReader::new(f), format);
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(12000);
+            limits.max_image_height = Some(12000);
+            limits.max_alloc = Some(96*1024*1024);
+            decoder.limits(limits);
+            let thumb = decoder.decode().ok()?.thumbnail(480, 480).to_rgb8();
+            let mut bytes = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 82).encode_image(&thumb).ok()?;
+            return Some(json!({"size":bytes.len(),"name":"preview.jpg","data":STANDARD.encode(bytes)}));
+        }
+    }
     f.seek(SeekFrom::Start(offset as u64)).ok()?;
     let mut bytes = vec![0; (size-offset).min(192*1024)];
     f.read_exact(&mut bytes).ok()?;
@@ -128,13 +161,35 @@ fn save_files(state: &ServerState, req: &Request, device: &str) -> Option<Staged
 async fn route(state: &Arc<ServerState>, path: &str, body: &[u8], device: &str) -> Option<Value> {
     let req: Request = serde_json::from_slice(body).ok()?;
     if path == "/api/upload" { return upload(state, req, device); }
-    if path == "/api/download" {
+    if matches!(path, "/api/download" | "/api/chat/history") {
         let root = state.history.read().roots.get(&req.pane)?.clone();
-        let snap: Value = serde_json::from_str(&state.snapshot.read()).ok()?;
-        let pane = snap["panes"].as_array()?.iter().find(|p| p["id"] == req.pane)?;
-        let msg = pane["chat"]["items"].as_array()?.iter().find(|m| m["id"] == req.message)?;
+        let history = path == "/api/chat/history";
+        let query = if history { native::Query::Before(req.message) } else { native::Query::Message(req.message) };
+        let (reply, mut rx) = watch::channel(None);
+        state.tx.send(AppMsg::Companion(CompanionCmd::ReadChat { pane:req.pane, thread:req.thread, query, reply })).ok()?;
+        state.ctx.request_repaint();
+        tokio::time::timeout(Duration::from_secs(8), rx.changed()).await.ok()?.ok()?;
+        let page = rx.borrow_and_update().clone()?;
+        if history { return Some(json!(page)); }
+        let msg = page.items.first()?;
+        // A phone may bring multiple photos into view at once. Bound concurrent decodes.
+        static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let permit = if req.thumbnail { Some(DECODERS.acquire().await.ok()?) } else { None };
+        if msg["role"] == "user" {
+            let id = msg["images"][req.index.to_string()].as_str()?;
+            if id != req.id { return None; }
+            let path = page.images.get(id)?.clone();
+            let name = msg["files"][req.index].as_str()?.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                transfer(&path, &name, req.offset, req.thumbnail, true)
+            }).await.ok()?;
+        }
         let url = msg["outputs"][req.index]["url"].as_str()?.to_owned();
-        return tokio::task::spawn_blocking(move || read_chunk(&root, &url, req.offset)).await.ok()?;
+        return tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            read_chunk(&root, &url, req.offset, req.thumbnail)
+        }).await.ok()?;
     }
     let (req, mut staged) = if req.files.is_empty() { (req, StagedFiles::default()) } else {
         let server = state.clone();
@@ -175,12 +230,14 @@ mod tests {
         let root = std::env::temp_dir().join(random_token(20));
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("result.pdf"), b"document").unwrap();
-        assert_eq!(read_chunk(&root, "result.pdf", 3).unwrap()["data"], STANDARD.encode(b"ument"));
-        assert!(read_chunk(&root, "../result.pdf", 0).is_none());
-        assert!(read_chunk(&root, "result.pdf", 50).is_none());
+        assert_eq!(read_chunk(&root, "result.pdf", 3, false).unwrap()["data"], STANDARD.encode(b"ument"));
+        assert!(transfer(&root.join("result.pdf"), "fake.png", 0, false, true).is_none());
+        assert!(transfer(&root.join("result.pdf"), "result.pdf", 0, false, true).is_none());
+        assert!(read_chunk(&root, "../result.pdf", 0, false).is_none());
+        assert!(read_chunk(&root, "result.pdf", 50, false).is_none());
         #[cfg(unix)] {
             std::os::unix::fs::symlink(root.join("result.pdf"), root.join("link.pdf")).unwrap();
-            assert!(read_chunk(&root, "link.pdf", 0).is_none());
+            assert!(read_chunk(&root, "link.pdf", 0, false).is_none());
         }
         std::fs::remove_dir_all(root).unwrap();
     }
