@@ -10,13 +10,143 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import socket
+import time
+from concurrent.futures import ThreadPoolExecutor
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler, Request, build_opener
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "target/debug"
 PROVIDERS = dict(codex="codex", claude="claude", antigravity="agy", gemini="gemini", opencode="opencode")
 
 
+def failovers():
+    providers = ("codex", "claude", "antigravity")
+    for src in providers:
+        for dst in providers:
+            if src == dst == "antigravity":
+                continue
+            guards = [""]
+            if src == dst:
+                guards += ["-draft", "-rollback"]
+            if src == dst == "codex":
+                guards.append("-conflict")
+            if (src, dst) == ("codex", "claude"):
+                guards += ["-draft", "-no-cross"]
+            if (src, dst) == ("antigravity", "codex"):
+                guards.append("-draft")
+            for guard in guards:
+                steps = (f"action run-agent {src};; wait-chat-ready;; expect-native-chat {src};; "
+                         "expect-chat-profile first;; chat-send fix checkout;; wait-chat-state running;; ")
+                draft = "expect-chat-composer unsent-783"
+                if guard in ("-draft", "-rollback"):
+                    steps += f"click chat-composer;; keys unsent-783;; {draft};; "
+                steps += "write-file {fixtures}/fire now;; wait-file {fixtures}/limited;; "
+                if guard == "-rollback":
+                    steps += ("wait-file {fixtures}/target-started;; sleep 1300;; wait-chat-ready;; "
+                              f"expect-native-chat {src} {{sid}};; expect-chat-profile first;; "
+                              f"expect-chat-contains without resending;; {draft}")
+                elif guard in ("-conflict", "-no-cross"):
+                    steps += "wait-chat-state idle;; sleep 1200;; expect-chat-profile first"
+                else:
+                    steps += ("wait-chat-failover first second;; wait-chat-ready;; "
+                              f"wait-chat-reply Transfer verified;; expect-native-chat {dst};; expect-chat-profile second")
+                    if guard:
+                        steps += ";; " + draft
+                yield f"failover-{src}-{dst}{guard}", steps
+
+
+def prepare_failover(name, fixtures, repo, settings, env):
+    _, src, dst, *_ = name.split("-")
+    env["TC_TEST_FAILOVER"] = name
+    settings.update(profiles=[], integrations=dict.fromkeys(("claude", "codex", "antigravity"), "off"),
+                    failover=dict(mode="auto", cross_provider=not name.endswith("-no-cross")))
+    for order, (account, agent) in enumerate([("first", src), ("second", dst)], 1):
+        directory = fixtures.parent / account
+        directory.mkdir()
+        settings["profiles"].append(dict(id=account, agent=agent, config_dir=str(directory),
+                                         api_key=f"{account}-fixture", fallback_order=order))
+        if agent == "antigravity":
+            settings["agy_active_account"] = account
+            keyring = Path(env["TERNARYCODE_DEV_KEYRING_DIR"])
+            keyring.mkdir()
+            (keyring / "gemini__antigravity.bin").write_text(json.dumps(dict(fixture=account)))
+    sid = "11111111-2222-3333-4444-555555555555"
+    history = f"sessions/2026/12/01/rollout-{sid}.jsonl"
+    if src == "claude":
+        sid = "test-claude"
+        history = f"projects/{re.sub('[^A-Za-z0-9]', '-', str(repo))}/{sid}.jsonl"
+    original, copy = (fixtures.parent / a / history for a in ("first", "second"))
+    if src == dst:
+        original.parent.mkdir(parents=True)
+        original.write_text(json.dumps(dict(type="session_meta", payload=dict(id=sid, cwd=str(repo)))) +
+                            '\n{"type":"user","message":{"content":"prior-turn"}}\n')
+        if name.endswith("-conflict"):
+            copy.parent.mkdir(parents=True)
+            copy.write_text("divergent-history")
+
+    def verify(data):
+        started = (fixtures / "target-started").exists()
+        handoffs = data / "handoffs"
+        if name.endswith(("-conflict", "-no-cross")):
+            return not started and not handoffs.exists() and (
+                src != dst or copy.read_text() == "divergent-history")
+        if src == dst:
+            return started and not handoffs.exists() and copy.is_file() and original.read_bytes() == copy.read_bytes()
+        path = handoffs / "pane-3.md"
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
+        return (started and "Prior work" in text and "fix checkout" in text
+                and "private-fixture-value" not in text and "unsent-783" not in text)
+
+    return sid, verify
+
+
+def check_companion(info):
+    # The token is generated inside the test app. Keep all requests on loopback.
+    for _ in range(100):
+        if info.is_file() and info.stat().st_size:
+            break
+        time.sleep(.15)
+    config = json.loads(info.read_text(encoding="utf-8"))
+    info.unlink()
+    base = f"http://127.0.0.1:{config['port']}"
+    client = build_opener(ProxyHandler({}))
+
+    def request(path, body=None, token=None, expected=200):
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        data = json.dumps(body).encode() if body else None
+        try:
+            with client.open(Request(base + path, data, headers), timeout=4) as response:
+                if response.status != expected:
+                    raise ValueError(f"unexpected HTTP {response.status}")
+                if path.startswith("/api/events"):
+                    return json.loads(response.readline().decode().removeprefix("data: "))
+                return json.load(response)
+        except HTTPError as error:
+            if error.code != expected:
+                raise
+
+    request("/api/state", expected=401)
+    request("/api/pair", dict(token="XXXX-YYYY-ZZZZ", device_name="Fixture"), expected=403)
+    paired = request("/api/pair", dict(token=config["token"], device_name="Windows fixture"))
+    bearer = paired["device_token"]
+    for state in (request("/api/state", token=bearer), request("/api/events?token=" + bearer)):
+        if not any(project["name"] == "alpha" for project in state["projects"]):
+            raise ValueError("missing project")
+    request("/api/pane/2/input", dict(action="invalid_action"), bearer, 400)
+    request("/api/pane/2/input", dict(text="Write-Output (652 * 17)", enter=True), bearer)
+
+
 def scenarios():
+    yield from failovers()
+    yield "pairing", ("action pairing;; sleep 600;; expect-dialog open;; wait-relay off;; "
+                      "action toggle-companion;; wait-shown pairing-qr;; expect-shown pairing-endpoint;; "
+                      "expect-companion-url {info};; key esc;; sleep 400;; wait-screen 11084;; "
+                      "action pairing;; sleep 500;; action toggle-companion;; sleep 600;; "
+                      "expect-hidden pairing-qr;; wait-relay off;; key esc")
     chat = "action new-chat;; wait-chat-ready;; expect-native-chat codex;; wait-shown chat-composer;; "
     turn = chat + "click chat-composer;; keys hello;; click chat-send;; wait-chat-reply Native chat reply;; "
     draft = "click chat-composer;; keys unsent draft;; expect-chat-composer unsent draft;; "
@@ -38,6 +168,13 @@ def scenarios():
     yield "native-chat-worktree", (chat + "click chat-btn-plus;; wait-shown chat-worktree;; click chat-worktree;; "
                                    "wait-shown dialog-ok;; click dialog-ok;; sleep 2000;; wait-chat-ready;; "
                                    "expect-native-chat codex;; expect-chat-worktree")
+    # Activate only the parent test process. A background window must keep its unread badge.
+    yield "native-chat-foreground", (chat + "mark-pane;; chat-set-mode untrusted;; chat-send inbox-allow;; "
+                                     "wait-chat-state approval;; click nav:inbox;; wait-shown inbox-approve;; "
+                                     "key enter;; wait-shown att-review:3;; wait-queue 1;; click inbox-open;; "
+                                     "wait-shown chat-composer;; expect-focused-marked;; wait-chat-reply Resolved 702;; "
+                                     "spawn & '{focus}';; sleep 3500;; "
+                                     "expect-looked-at yes;; wait-queue 0")
     # A finished turn stays unread while another window has OS focus. Exercise the
     # explicit Seen action so an unattended run also checks that the queue empties.
     yield "native-chat-approvals", (chat + "mark-pane;; chat-send inbox-question;; wait-chat-state question;; "
@@ -134,8 +271,8 @@ def run(work, name, steps, agent=None):
     if not agent:
         env.update(TERNARYCODE_DEV_KEYRING_DIR=str(case / "keyring"), TERNARYCODE_AGENT_HOME=str(case / "home"),
                    TERNARYCODE_LSP_OVERRIDE=str(BIN / "tc-fake-lsp.exe"))
-    if name.startswith("native-chat"):
-        fixtures = case / "home/native tools"
+    fixtures = case / "home" / ("bin" if name.startswith("failover-") else "native tools")
+    if name.startswith(("native-chat", "failover-")):
         fixtures.mkdir(parents=True)
         env["TERNARYCODE_DEV_CHAT_BIN"] = str(fixtures)
         env["PYTHONUTF8"] = "1"
@@ -146,17 +283,47 @@ def run(work, name, steps, agent=None):
             shim = fixtures / f"{cli}.cmd"
             shim.write_text(f'@echo off\n"{sys.executable}" -u "%~dp0{cli}" %*\n')
             settings["presets"].append(dict(id=slug, name=slug, agent=slug, command=f'"{shim}"'))
+    focus = case / "focus.ps1"
+    if name == "native-chat-foreground":
+        focus.write_text(r"""
+$ErrorActionPreference = "Stop"
+Add-Type -Namespace Tc -Name Focus -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr handle);'
+$parent = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID").ParentProcessId
+$app = Get-Process -Id $parent
+if ($app.ProcessName -ne "ternarycode") { throw "Missing test process" }
+Start-Sleep 1
+(New-Object -ComObject WScript.Shell).AppActivate([int]$parent) | Out-Null
+[Tc.Focus]::SetForegroundWindow($app.MainWindowHandle)
+""")
+    info = case / "pair.json"
+    if name == "pairing":
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            settings["companion"] = dict(enabled=False, relay_enabled=False, port=sock.getsockname()[1])
+    sid, verify = "", None
+    if name.startswith("failover-"):
+        sid, verify = prepare_failover(name, fixtures, repo, settings, env)
     (data / "settings.json").write_text(json.dumps(settings))
-    steps = steps.format(repo=repo.as_posix(), beta=beta.as_posix())
+    steps = steps.format(focus=focus.as_posix().replace("'", "''"), info=info.as_posix(),
+                         fixtures=fixtures.as_posix(), sid=sid, repo=repo.as_posix(), beta=beta.as_posix())
     steps = f"sleep 1100;; action add-project {repo.as_posix()};; sleep 1600;; {steps}"
     checks = 0
     for index, phase in enumerate(steps.split(";; relaunch;; ")):
         env["TERNARYCODE_DEV_SCRIPT"] = f"{phase};; shot result-{index};; quit"
         log = case / ("app.log" if not index else "restore.log")
-        status, detail = launch(repo, env, log, data, agent)
+        if name == "pairing":
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                peer = pool.submit(check_companion, info)
+                status, detail = launch(repo, env, log, data, agent)
+                if peer.exception():
+                    return "FAIL", f"Companion client {type(peer.exception()).__name__}, see {log}"
+        else:
+            status, detail = launch(repo, env, log, data, agent)
         if status != "PASS":
             return status, detail
         checks += detail
+    if verify and not verify(data):
+        return "FAIL", "incorrect failover history, target or handoff"
     return "PASS", f"{checks} checks"
 
 
@@ -169,6 +336,8 @@ def launch(repo, env, log, data, agent):
             return "FAIL", "timeout"
     text = log.read_text(encoding="utf-8", errors="replace")
     done = re.search(r"^DEVTEST DONE passed=([1-9]\d*) failed=0$", text, re.M)
+    if log.parent.name == "native-chat-foreground" and "DEVTEST FAIL: expect-looked-at yes (got false)" in text:
+        return "BLOCKED", "No foreground focus. Activate the test window and rerun on a dedicated desktop."
     if agent == "claude" and not result.returncode and not done and "Not logged in" in text and "Please run /login" in text:
         return "BLOCKED", "Claude CLI login required"
     if result.returncode or not done or "DEVTEST FAIL" in text or list(data.glob("*.broken*")):
