@@ -179,7 +179,40 @@ pub fn node_install_command(brew: bool) -> Option<&'static str> {
 
 /// The program a preset's command starts: its first word.
 pub fn command_program(command: &str) -> Option<&str> {
+    // Windows installation checks must resolve the same quoted path as the chat driver.
+    #[cfg(windows)]
+    if let Some(rest) = command.trim_start().strip_prefix(['"', '\'']) {
+        let quote = command.trim_start().chars().next()?;
+        return rest.split(quote).next().filter(|program| !program.is_empty());
+    }
     command.split_whitespace().next()
+}
+
+/// npm places a Unix shell script beside the Windows launcher. Never select the bare
+/// script as a Win32 executable. Keep directory priority and the user's PATHEXT order.
+#[cfg(windows)]
+pub fn windows_agent_path(program: &str, path: &str) -> Option<std::path::PathBuf> {
+    let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into());
+    let extensions: Vec<_> = extensions.split(';')
+        .map(str::to_ascii_lowercase)
+        .filter(|e| matches!(e.as_str(), ".exe" | ".cmd" | ".bat" | ".com"))
+        .collect();
+    for dir in std::env::split_paths(path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let direct = dir.join(program);
+        if direct.extension().is_some() && direct.is_file() {
+            return Some(direct);
+        }
+        for ext in &extensions {
+            let candidate = dir.join(format!("{program}{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// A preset's command as its program and its arguments, single and double quotes keeping a
@@ -308,6 +341,16 @@ mod tests {
 
     fn v(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quoted_windows_presets_use_the_full_program_for_install_checks() {
+        for command in [r#"  "C:\Program Files\Claude\claude.exe" --verbose"#,
+                        r"'C:\Program Files\Claude\claude.exe' --verbose"] {
+            let (program, _) = split_command_line(command).unwrap();
+            assert_eq!(command_program(command), Some(program.as_str()));
+        }
     }
 
     #[test]
