@@ -73,6 +73,20 @@ impl Batch {
     }
 }
 
+// A resumed provider may still carry the old guide that only advertised agent_spawn.
+// Only recognize explicit creation commands, never prose, quoted examples or Git branches.
+fn branch_request(text: &str) -> bool {
+    let normalized = text.trim().to_ascii_lowercase().replace(['-', '_'], " ");
+    let mut words = normalized.split_whitespace().peekable();
+    while matches!(words.peek(), Some(&("tolong" | "coba" | "please" | "bisa" | "anda"))) { words.next(); }
+    if !matches!(words.next(), Some("buka" | "bukakan" | "bikin" | "buat" | "buatkan" | "jalankan" |
+        "pakai" | "gunakan" | "open" | "create" | "start" | "run" | "use")) { return false; }
+    while matches!(words.peek(), Some(&("a" | "new" | "the" | "satu"))) { words.next(); }
+    let first = words.next();
+    let second = words.next().map(|w| w.trim_end_matches(['.', ',', ':', '?', '!']));
+    matches!((first, second), (Some("branch"), Some("session" | "sesi")) | (Some("sesi"), Some("cabang" | "branch")))
+}
+
 fn valid_prompt(text: &str) -> bool {
     text.len() <= 12_000 && !text.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
 }
@@ -185,6 +199,8 @@ fn question_text(s: &str) -> bool {
 struct Worker {
     link: WorkerLink,
     inline: bool,
+    // Reconnecting the driver is not a new assignment.
+    restored: bool,
     anchor: Option<u64>,
     notified: Option<String>,
     exchange: Option<(String, String)>,
@@ -212,7 +228,7 @@ struct Worker {
 
 impl Worker {
     fn new(link: WorkerLink, state: &'static str) -> Self {
-        Self { link, inline: false, anchor: None, notified: None, exchange: None, manual: false, profile: None, state, report: None, error: None, mcp_observed: false, last_status: None, started: false,
+        Self { link, inline: false, restored: state == "restored", anchor: None, notified: None, exchange: None, manual: false, profile: None, state, report: None, error: None, mcp_observed: false, last_status: None, started: false,
             empty: false, initial: None, submit: None, observed: None, chat_ready: false, chat_mismatch: false, pending_model: None, scanned: 0,
             question: None, native: None, native_scan: None }
     }
@@ -428,6 +444,10 @@ impl Team {
         self.workers.get(&id).is_some_and(|w| w.inline)
     }
 
+    pub(crate) fn restored_worker(&self, id: PaneId) -> bool {
+        self.workers.get(&id).is_some_and(|w| w.restored)
+    }
+
     pub(crate) fn anchor(&self, id: PaneId) -> Option<u64> {
         self.workers.get(&id)?.anchor
     }
@@ -548,6 +568,7 @@ impl Team {
 
     pub fn started(&mut self, id: PaneId) {
         if let Some(worker) = self.workers.get_mut(&id) {
+            worker.restored = false;
             worker.empty = false;
             worker.chat_ready = false;
             worker.report = None;
@@ -1188,7 +1209,7 @@ impl App {
             let c = &self.chats[&id];
             let pane = &self.panes[&id];
             let clean = |s: &str| profiles::redact_secrets(s, &secrets).chars().take(4000).collect::<String>();
-            let mut row = json!({"id":id, "title":clean(&pane.name()), "provider":c.agent.slug(),
+            let mut row = json!({"id":id, "kind":"branch", "title":clean(&pane.name()), "provider":c.agent.slug(),
                 "model":c.model,"effort":c.effort, "state":format!("{:?}", c.turn_state),
                 "control":"user", "error":c.last_error.as_deref().map(clean)});
             if detail {
@@ -1211,7 +1232,7 @@ impl App {
             }
             let id = self.create_chat_branch(ctx, parent, true).ok_or("Cannot branch this conversation yet.")?;
             if let Some(t) = title { self.panes.get_mut(&id).unwrap().title = Some(t.into()); }
-            if prompt.is_none() { return Ok(json!({"created":id})); }
+            if prompt.is_none() { return Ok(json!({"created":id,"kind":"branch","control":"user"})); }
             id
         } else {
             let id = args["id"].as_u64().filter(|id| ids.contains(id)).ok_or("Not a direct branch of this session.")?;
@@ -1236,7 +1257,7 @@ impl App {
         if !self.send_background_chat_turn(id, text.clone(), text) {
             return Err(format!("Branch {id} exists but did not accept the prompt. Check its status."));
         }
-        Ok(json!({"submitted":id,"state":"Running"}))
+        Ok(json!({"submitted":id,"kind":"branch","control":"user","state":"Running"}))
     }
 
     pub(crate) fn team_call(&mut self, ctx: &egui::Context, mut call: CallMsg, reply: Reply) {
@@ -1261,6 +1282,12 @@ impl App {
             && worker.link.provider != AgentKind::Custom && call.agent.as_deref() == Some(worker.link.provider.slug())
         {
             worker.mcp_observed = true;
+        }
+        if call.call == "agent_spawn" && self.chats.get(&id)
+            .and_then(|chat| tc_chat::transcript::delegation_prompt(&chat.items))
+            .is_some_and(|(_, text)| branch_request(text))
+        {
+            return send(reply, Err("No session created. This turn requests an editable branch. Call agent_branch with action=create, title and optional prompt. It inherits the parent provider and model. If a different provider is required, ask the user instead. If the tool is missing run ternarycode tools, then ternarycode call agent_branch with the same JSON. Confirm the returned branch ID via agent_branch status.".into()));
         }
         if legacy || matches!(call.call.as_str(), "agent_models" | "agent_spawn") {
             if self.team.pending.len() >= MAX_TOTAL {
@@ -1511,6 +1538,7 @@ impl App {
             self.toast(count(created.len(), t("1 child session opened"), t("{} child sessions opened")));
         }
         let mut data = self.team.snapshot(parent, &self.panes, 0);
+        data["kind"] = json!("sub-session");
         data["created"] = json!(created);
         Ok(data)
     }
@@ -1519,6 +1547,18 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_branch_commands_exclude_git_and_discussion() {
+        for request in ["tolong buka branch session cari berita di luar negeri", "jalankan branch session",
+            "Please create a new branch-session", "Buatkan sesi cabang: riset"] {
+            assert!(branch_request(request));
+        }
+        for request in ["kenapa branch session gagal?", "tolong buat branch git", "jangan buka branch session",
+            "open a sub-session", "review this: buka branch session", "create a branch named session"] {
+            assert!(!branch_request(request));
+        }
+    }
 
     fn batch() -> Batch {
         serde_json::from_value(json!({"provider":"claude","model":"sonnet","effort":"high",

@@ -65,6 +65,7 @@ pub enum ChatMsg {
         event: ChatEvent,
     },
     Hydrated {
+        delegations: Vec<tc_chat::transcript::Delegation>,
         pane: PaneId,
         session_id: String,
         items: Vec<ChatItem>,
@@ -425,10 +426,7 @@ impl ChatSession {
     }
 
     pub(crate) fn task_anchor(&self) -> Option<u64> {
-        self.items.iter().rev().find_map(|item| match item {
-            ChatItem::User { id, .. } => Some(*id),
-            _ => None,
-        })
+        tc_chat::transcript::delegation_prompt(&self.items).map(|(id, _)| id)
     }
 
     pub fn alloc_id(&mut self) -> u64 {
@@ -1772,9 +1770,14 @@ impl App {
             let session_id = session_id.clone();
             let tx = self.app_tx.clone();
             let ctx = self.ctx.clone();
+            let recover = agent == AgentKind::Codex && self.team.children(pane_id).any(|id| self.team.inline(id));
             self.rt.spawn_blocking(move || {
-                let items = tc_chat::hydrate_session(agent, &roots, &cwd, &session_id);
-                let _ = tx.send(AppMsg::Chat(ChatMsg::Hydrated { pane: pane_id, session_id, items }));
+                let (items, delegations) = if recover {
+                    tc_chat::transcript::hydrate_delegations(&roots, &cwd, &session_id)
+                } else {
+                    (tc_chat::hydrate_session(agent, &roots, &cwd, &session_id), vec![])
+                };
+                let _ = tx.send(AppMsg::Chat(ChatMsg::Hydrated { pane: pane_id, session_id, items, delegations }));
                 ctx.request_repaint();
             });
         }
@@ -2057,6 +2060,7 @@ impl App {
                 self.rt.spawn_blocking(move || {
                     let items = tc_chat::hydrate_session(agent, &roots, &cwd, &sid);
                     let _ = tx.send(AppMsg::Chat(ChatMsg::Hydrated {
+                        delegations: vec![],
                         pane: pane_id,
                         session_id: sid,
                         items,
@@ -2722,6 +2726,7 @@ impl App {
         self.rt.spawn_blocking(move || {
             let items = tc_chat::hydrate_session(agent, &roots, &cwd, &sid_clone);
             let _ = tx.send(AppMsg::Chat(ChatMsg::Hydrated {
+                delegations: vec![],
                 pane: pane_id,
                 session_id: sid_clone,
                 items,
@@ -3597,11 +3602,13 @@ impl App {
     /// Handles incoming async `ChatMsg` events during `App::process_messages`.
     pub(crate) fn handle_chat_msg(&mut self, ctx: &egui::Context, msg: ChatMsg) {
         match msg {
-            ChatMsg::Hydrated {
-                pane,
-                session_id,
-                items,
-            } => {
+            ChatMsg::Hydrated { pane, session_id, items, delegations } => {
+                // The driver may have already replayed a richer copy of this session.
+                if !delegations.is_empty() && self.chats.get(&pane).is_some_and(|c|
+                    c.agent == AgentKind::Codex && c.session_id.as_deref() == Some(&session_id))
+                {
+                    self.recover_delegations(pane, &items, delegations);
+                }
                 if let Some(chat) = self.chats.get_mut(&pane)
                     && chat.session_id.as_deref() == Some(session_id.as_str())
                     && (chat.items.is_empty() || chat.needs_rehydrate)

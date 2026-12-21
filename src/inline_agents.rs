@@ -105,6 +105,40 @@ impl Task {
 }
 
 impl App {
+    // Pre-timeline workspaces only saved the worker link. Restore placement
+    // from a successful launch in this parent's log, never from title similarity.
+    pub(crate) fn recover_delegations(&mut self, parent: PaneId, items: &[ChatItem], records: Vec<tc_chat::transcript::Delegation>) {
+        let source = positions(items);
+        let current = positions(&self.chats[&parent].items);
+        let secrets = self.known_profile_secrets();
+        for record in records {
+            let id = record.id;
+            if !self.team.inline(id) || self.team.link(id).is_none_or(|w| w.parent != parent)
+                || !self.chats[&parent].agents.needs_position(id)
+                || self.panes.get(&id).and_then(|p| p.title.as_deref()) != Some(record.title.as_str())
+                || !self.team.restored_worker(id) { continue; }
+            let Some((_, _, pos)) = source.iter().find(|(_, item, _)| *item == record.prompt_id) else { continue };
+            let Some(mut live) = self.worker_task(id, Some(&secrets)) else { continue };
+            if live.anchor.is_some() { continue; }
+            let view = &mut self.chats.get_mut(&parent).unwrap().agents;
+            let archived = view.archived.iter().position(|t| t.key == live.key);
+            if let Some(i) = archived {
+                live = view.archived.remove(i);
+            }
+            live.position = Some(pos.clone());
+            live.anchor = current.iter().find(|p| &p.2 == pos).map(|p| p.1);
+            if let Some(report) = record.report.filter(|s| !s.trim().is_empty())
+                && (archived.is_none() || matches!(live.state.as_str(), "ready" | "restored"))
+            {
+                live.state = "done".into();
+                live.report = preview(&report, 16000, Some(&secrets));
+                self.team.hide_worker(id, Some(&live.report));
+            }
+            view.archived.push(live);
+            self.mark_dirty();
+        }
+    }
+
     pub(crate) fn drop_inline_children(&mut self, parent: PaneId) {
         let children: Vec<_> = self.team.children(parent).filter(|&id| self.team.inline(id)).collect();
         for child in children { self.drop_pane(child); }
@@ -115,7 +149,10 @@ impl App {
             && let Some(mut row) = self.worker_task(child, Some(&self.known_profile_secrets()))
             && let Some(c) = self.chats.get_mut(&parent)
         {
-            if matches!(row.state.as_str(), "ready" | "restored") && c.agents.archived.iter().any(|t| t.key == row.key) {
+            if let Some(saved) = c.agents.archived.iter().find(|t| t.key == row.key)
+                && (matches!(row.state.as_str(), "ready" | "restored")
+                    || (saved.finished() && self.team.restored_worker(child)))
+            {
                 return;
             }
             if !row.finished() && !row.failed() { row.state = "closed".into(); }
@@ -194,10 +231,19 @@ impl App {
         let clipped = |value: &str, limit| preview(value, limit, secrets);
         let Some(c) = self.chats.get(&parent) else { return Vec::new() };
         let mut tasks = c.agents.archived.clone();
-        for live in self.team.children(parent).filter(|&id| self.team.inline(id)).filter_map(|id| self.worker_task(id, secrets)) {
+        for id in self.team.children(parent).filter(|&id| self.team.inline(id)) {
+            let Some(live) = self.worker_task(id, secrets) else { continue };
             if let Some(saved) = tasks.iter_mut().find(|t| t.key == live.key) {
-                if !matches!(live.state.as_str(), "restored" | "ready") {
+                // A resume error belongs to the connection, not to the completed turn.
+                let keep_result = saved.finished() && self.team.restored_worker(id);
+                if !keep_result && !matches!(live.state.as_str(), "restored" | "ready") {
                     *saved = Task { anchor: live.anchor.or(saved.anchor), position: saved.position.clone(), ..live };
+                } else if saved.brief.is_empty() && !live.brief.is_empty() {
+                    // The worker's own transcript can arrive after the parent.
+                    saved.brief = live.brief;
+                    saved.history = live.history;
+                    saved.response = live.response;
+                    saved.activity = live.activity;
                 }
             } else { tasks.push(live); }
         }
@@ -277,6 +323,11 @@ pub(crate) fn restore(value: Option<&serde_json::Value>) -> (AgentView, Vec<Chat
 }
 
 impl AgentView {
+    pub(crate) fn needs_position(&self, id: PaneId) -> bool {
+        let key = format!("worker-{id}");
+        !self.archived.iter().any(|t| t.key == key && t.position.is_some())
+    }
+
     pub(crate) fn completed_report(&self, id: PaneId) -> Option<&str> {
         let key = format!("worker-{id}");
         self.archived.iter().find(|t| t.key == key && t.finished() && !t.report.is_empty()).map(|t| t.report.as_str())

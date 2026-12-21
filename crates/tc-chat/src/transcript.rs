@@ -16,6 +16,65 @@ const HYDRATE_BUDGET: u64 = 384 * 1024;
 /// Maximum items hydrated so giant multi-day transcripts stay instant to render.
 const MAX_HYDRATED_ITEMS: usize = 120;
 
+/// Keep delegation attached to the original request across automatic limit retries.
+pub fn delegation_prompt(items: &[ChatItem]) -> Option<(u64, &str)> {
+    let mut prompts = items.iter().rev().filter_map(|item| match item {
+        ChatItem::User { id, text, .. } => Some((*id, text.trim())),
+        _ => None,
+    });
+    let latest = prompts.clone().next()?;
+    prompts.find(|(_, text)| !matches!(*text, "Continue the interrupted task" |
+        "Continue the last task interrupted by the usage limit. Check what already completed and do not repeat completed actions."))
+        .or(Some(latest))
+}
+
+/// Only structured TernaryCode tool results can restore legacy task placement.
+/// The prompt ID refers to the returned item list, never to a saved UI item ID.
+#[derive(Debug)]
+pub struct Delegation {
+    pub id: u64,
+    pub title: String,
+    pub prompt_id: u64,
+    pub report: Option<String>,
+}
+
+pub fn hydrate_delegations(roots: &Roots, cwd: &Path, session_id: &str) -> (Vec<ChatItem>, Vec<Delegation>) {
+    let Some(path) = tc_agent::transcript::find(AgentKind::Codex, roots, cwd, session_id) else {
+        return Default::default();
+    };
+    // Only needed for legacy parent chats. Tool outputs often dwarf visible messages.
+    let records = read_tail_jsonl(&path, 8 * 1024 * 1024);
+    let mut tasks = Vec::new();
+    let mut items = codex_history(&records, Some(&mut tasks));
+    items.drain(..items.len().saturating_sub(MAX_HYDRATED_ITEMS));
+    (items, tasks)
+}
+
+fn delegation_event(item: &Value, items: &[ChatItem], tasks: &mut Vec<Delegation>) {
+    if item["type"] != "McpToolCall" || item["server"] != "ternarycode"
+        || item["status"] != "completed" || item["result"]["isError"] == true
+        || !matches!(item["tool"].as_str(), Some("agent_spawn" | "agent_status")) { return; }
+    let Some(text) = item["result"]["content"][0]["text"].as_str() else { return };
+    let Ok(data) = serde_json::from_str::<Value>(text) else { return };
+    let Some(workers) = data["workers"].as_array() else { return };
+    for worker in workers {
+        let Some(id) = worker["id"].as_u64() else { continue };
+        if item["tool"] == "agent_spawn" && data["created"].as_array().is_some_and(|ids| ids.contains(&worker["id"]))
+            && let Some((prompt_id, _)) = delegation_prompt(items)
+            && let Some(title) = worker["title"].as_str()
+        {
+            tasks.push(Delegation { id, title: title.into(), prompt_id, report: None });
+        }
+        if let Some(task) = tasks.iter_mut().rev().find(|t| t.id == id) {
+            match worker["state"].as_str() {
+                Some("done") => task.report = worker["report"].as_str().map(str::to_owned),
+                Some("working" | "failed" | "blocked" | "rate_limited") => task.report = None,
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Loads recent structured items for `(agent, cwd, session_id)` if a local transcript exists.
 pub fn hydrate_session(
     agent: AgentKind,
@@ -295,14 +354,16 @@ fn read_tail_jsonl(path: &Path, budget: u64) -> Vec<Value> {
     if start > 0 && f.seek(SeekFrom::Start(start)).is_err() {
         return Vec::new();
     }
-    let mut raw = String::new();
-    if f.read_to_string(&mut raw).is_err() {
+    // A byte window can start in the middle of a UTF-8 code point.
+    let mut bytes = Vec::new();
+    if f.take(budget).read_to_end(&mut bytes).is_err() {
         return Vec::new();
     }
+    let raw = String::from_utf8_lossy(&bytes);
     let slice = if start > 0 {
         raw.split_once('\n').map_or("", |(_, rest)| rest)
     } else {
-        raw.as_str()
+        raw.as_ref()
     };
     slice
         .lines()
@@ -448,6 +509,10 @@ fn is_codex_synthetic_user_block(t: &str) -> bool {
 }
 
 fn parse_codex_records(records: &[Value]) -> Vec<ChatItem> {
+    codex_history(records, None)
+}
+
+fn codex_history(records: &[Value], mut tasks: Option<&mut Vec<Delegation>>) -> Vec<ChatItem> {
     let mut out = Vec::new();
     let mut next_id = 1u64;
     let mut next = || {
@@ -478,6 +543,9 @@ fn parse_codex_records(records: &[Value]) -> Vec<ChatItem> {
             && let Some(payload) = rec.get("payload")
         {
             let ptype = payload.get("type").and_then(Value::as_str).unwrap_or("");
+            if ptype == "item_completed" && let Some(tasks) = tasks.as_deref_mut() {
+                delegation_event(&payload["item"], &out, tasks);
+            }
             if ptype == "user_message"
                 && let Some(msg) = payload.get("message").and_then(Value::as_str)
             {
@@ -1192,6 +1260,27 @@ pub fn extract_session_settings(
 mod transcript_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn recover_only_confirmed_launches_and_their_latest_report() {
+        let user = |message: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":message}});
+        let tool = |server: &str, tool: &str, result: Value| json!({"type":"event_msg","payload":{
+            "type":"item_completed","item":{"type":"McpToolCall","status":"completed","server":server,
+                "tool":tool,"result":{"content":[{"type":"text","text":result.to_string()}]}}}});
+        let launch = json!({"created":[7],"workers":[{"id":6,"title":"Other"},{"id":7,"title":"Review"}]});
+        let records = [
+            user("First"), tool("other","agent_spawn",launch.clone()), user("Review this"),
+            user("Continue the interrupted task"), tool("ternarycode","agent_spawn",launch),
+            user("Later"), tool("ternarycode","agent_status",json!({"workers":[{"id":7,"state":"done","report":"OK"}]})),
+            tool("ternarycode","agent_status",json!({"workers":[{"id":7,"state":"ready"}]})),
+        ];
+        let mut tasks = vec![];
+        let items = codex_history(&records, Some(&mut tasks));
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, 7);
+        assert_eq!(tasks[0].report.as_deref(), Some("OK"));
+        assert!(matches!(&items[1],ChatItem::User {id, text, ..} if *id == tasks[0].prompt_id && text == "Review this"));
+    }
 
     #[test]
     fn parses_real_agy_transcript_records() {

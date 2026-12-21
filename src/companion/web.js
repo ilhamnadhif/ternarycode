@@ -244,6 +244,9 @@ function chatBody(p){
     groups.get(task.anchor).push(task);
   }
   if(reading.older)parts.push(`<button id="earlier" data-act="earlier">${reading.loading?"Loading…":reading.failed?"Retry loading earlier messages":"Load earlier messages"}</button>`);
+  // A known anchor may still be on an older page. Render it only with its message.
+  const earlier=[...groups].filter(([anchor])=>anchor==null||(!reading.older&&!items.some(m=>m.id===anchor))).flatMap(([,tasks])=>tasks);
+  if(earlier.length)parts.push('<small>Earlier tasks</small>'+taskRows(earlier));
   for(let i=0;i<items.length;i++){
     const m=items[i];
     parts.push(`<span id="msg-${m.id}"></span>`);
@@ -262,7 +265,6 @@ function chatBody(p){
         ${tools.map(t=>`<div class="tool"><span class="${stInfo(t.state)[1]}">${esc(t.text)}</span> <span class="mono">${esc(t.target)}</span>${t.diff?diffView(t.diff):""}</div>`).join("")}</details>`);
     }else parts.push(`<div class="note ${m.role==="error"?"error":""}">${esc(m.text)}</div>`);
   }
-  for(const tasks of groups.values())parts.push(taskRows(tasks));
   if(c.plan.length||c.proposal){
     parts.push(`<details class="box" data-keep="plan" open><summary>${ic("right","s14 arrow")}<b>Plan</b>${c.plan.length?`<span class="muted">${c.plan.filter(s=>s.status==="done").length} / ${c.plan.length}</span>`:""}</summary>
       ${markdown(c.proposal)}${c.plan.map(s=>`<div class="row">${ic(stInfo(s.status)[0],"s14 "+stInfo(s.status)[1])}${esc(s.label)}</div>`).join("")}

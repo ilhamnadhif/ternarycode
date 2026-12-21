@@ -2235,6 +2235,17 @@ Fitur apa saja yang ingin disertakan?
                     && row.is_some_and(|row| (row.height() < 32.0) == compact);
                 self.devtest.check(ok, &format!("session row density {arg}"));
             }
+            "expect-anchored-task" => {
+                let ok = arg.split_once(' ').is_some_and(|(id, prompt)| {
+                    let Some(parent) = self.current_pane() else { return false };
+                    let Some(chat) = self.chats.get(&parent) else { return false };
+                    self.inline_tasks(parent).iter().any(|task| task.key == format!("worker-{id}")
+                        && task.finished() && !task.report.is_empty() && chat.items.iter().any(|item|
+                            matches!(item, tc_chat::ChatItem::User { id, text, .. }
+                                if Some(*id) == task.anchor && text == prompt)))
+                });
+                self.devtest.check(ok, "completed worker attached to its original prompt");
+            }
             "expect-task-report" => {
                 let ok = self.current_pane().is_some_and(|parent| {
                     let tasks = self.inline_tasks(parent);

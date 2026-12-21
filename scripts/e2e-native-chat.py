@@ -347,8 +347,15 @@ const note = "<img src=x onerror=alert(1)>"; // literal
             assert ("unsent draft" in line) == manual
             assert params["model"] == settings["model"] == ("gpt-6-luna" if manual else "gpt-6.3-astra")
             assert params["effort"] == settings["reasoning_effort"] == "high"
-        if "manage branch fixture" in line and "conversation_handoff" not in line:
+        if "tolong buka branch session cari berita di luar negeri" in line and "conversation_handoff" not in line:
+            try:
+                team("agent_spawn", provider="antigravity", tasks=[dict(title="Wrong type")])
+            except RuntimeError as err:
+                assert "agent_branch" in str(err) and "No session created" in str(err)
+            else:
+                raise AssertionError("A branch request created a read-only worker")
             new = team("agent_branch", action="create", title="Audit", prompt="Inspect branch")
+            assert new["control"] == "user" and new["kind"] == "branch"
             branch = new["submitted"]
             try:
                 team("agent_branch", action="status", id=3)

@@ -18,7 +18,8 @@ use crate::{ENV_PANE, ENV_SOCK, ENV_TOKEN};
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 pub const TEAM_GUIDE: &str = "For user-requested sessions use TernaryCode tools, not internal subagents. \
-Before each batch call agent_providers to inspect installation, profile and configuration, then agent_models for that CLI and account. \
+For a branch session (sesi cabang) use agent_branch action=create. Verify via agent_branch status. Never substitute agent_spawn or report a worker as a branch. Branches inherit the parent provider and model. Respect manual interruptions. \
+Before each sub-session batch call agent_providers to inspect installation, profile and configuration, then agent_models for that CLI and account. \
 Use a focused query for large catalogs. If MCP tools are missing or stale, use `ternarycode tools` and \
 `ternarycode call TOOL JSON` in this same terminal instead, including for discovery. Never print pane credentials. \
 Before spawning, decide whether the task needs tools. Inspect cli.commands/flags, the model's tool_calls, \
@@ -28,7 +29,7 @@ If a required tool is unsupported, explain the blocker and offer compatible opti
 For unlisted CLIs pass the requested provider name to agent_providers. Report missing tools; never silently install or substitute. \
 Match the exact model and effort; never guess IDs, \
 silently change tier, or ask the user to find an ID. Offer listed choices if ambiguous. \
-For an explicit branch session use agent_branch instead. Branches are separate user-editable conversations. Only send when requested, and respect manual interruptions. Use agent_spawn with one title per native chat. Choose only providers with native_chat=true. To only open a session OMIT prompt; do not invent a task. \
+For read-only sub-sessions only, use agent_spawn with one title per native chat. Choose only providers with native_chat=true. To only open a session OMIT prompt; do not invent a task. \
 For 'tell it', 'give it a task', etc., find the existing child via agent_status and use agent_send, \
 not instructions for the user to type or a second spawn. Use agent_focus to show a child, agent_close \
 only when requested. Monitor assigned tasks via agent_status with after and wait_seconds=25. \
@@ -94,7 +95,7 @@ fn team_tools() -> Value {
     json!([
         {
             "name":"agent_spawn",
-            "description":"First inspect agent_providers and agent_models for tool support and exact model/effort. Never silently drop a requested effort. Start native child chats in the same project using Codex, Claude Code or Antigravity. Omit prompt for a blank session. Returns IDs and a cursor, not confirmation of the live model.",
+            "description":"Read-only sub-sessions ONLY. For editable branch sessions use agent_branch. First inspect agent_providers and agent_models for tool support and exact model/effort. Never silently drop a requested effort. Start native child chats in the same project using Codex, Claude Code or Antigravity. Omit prompt for a blank session. Returns IDs and a cursor, not confirmation of the live model.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["provider","tasks"],"properties":{
                 "provider":{"type":"string","minLength":1,"maxLength":64,"description":"Provider ID returned by agent_providers or agent_models."},
                 "model":{"type":"string","description":"Exact ID from agent_models, including any variant suffix. Omit for the preset default."},
@@ -106,7 +107,7 @@ fn team_tools() -> Value {
         },
         {
             "name":"agent_branch",
-            "description":"Manage your direct, user-editable branch sessions. list returns IDs and status. create forks your context in a background tab using the same provider and model. status reads the latest reply. send gives an idle branch a prompt. focus opens its tab. Users can interrupt or continue branches manually. Never retry after manual interruption without user direction.",
+            "description":"Open an editable branch session (sesi cabang) using action=create. Manage direct branches. list returns IDs and status. create forks your context in a background tab using the same provider and model. status reads the latest reply. send gives an idle branch a prompt. focus opens its tab. Users can interrupt or continue branches manually. Never retry after manual interruption without user direction.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["action"],"properties":{
                 "action":{"type":"string","enum":["list","create","status","send","focus"]},
                 "id":{"type":"integer","minimum":1,"description":"Direct branch ID for status, send or focus."},

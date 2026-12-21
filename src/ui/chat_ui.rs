@@ -924,8 +924,6 @@ impl App {
                             &mut feed_actions,
                             tasks,
                         );
-                        let unanchored = tasks.partition_point(|a| a.anchor.is_none());
-                        agents::group(ui, &mut chat.agents, &tasks[..unanchored], &p);
                         if !chat.plan.is_empty() || chat.plan_execution_mode().is_some() {
                             ui.add_space(18.0);
                             feed_actions.approve_plan = Self::render_plan_card(ui, chat, col_w, &p);
@@ -4897,7 +4895,15 @@ fn render_chat_items(
     let width_key = col_w.round() as u32;
     let rows = build_feed_rows(chat, col_w, width_key, font_size);
     let rows_len = rows.len();
-    let mut y = 24.0_f32;
+    // Unknown origins belong before the transcript, never under the latest turn.
+    let earlier = tasks.partition_point(|a| a.anchor.is_none());
+    let top = ui.cursor().top();
+    if earlier > 0 {
+        ui.weak(t("Earlier tasks"));
+        agents::group(ui, &mut chat.agents, &tasks[..earlier], p);
+        ui.add_space(ROW_GAP);
+    }
+    let mut y = 24.0 + (ui.cursor().top() - top);
     let mut skip_h = 0.0_f32;
 
     for (row_idx, row) in rows.iter().enumerate() {
