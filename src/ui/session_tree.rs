@@ -10,7 +10,7 @@ use crate::actions::Action;
 use crate::i18n::{t, tf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Role { Session, Child, Branch, Subagent, Worktree, Terminal }
+pub(super) enum Role { Session, Child, Branch, Worktree, Terminal }
 
 impl Role {
     pub fn label(self) -> &'static str {
@@ -18,7 +18,6 @@ impl Role {
             Self::Session => t("Session"),
             Self::Child => t("Child Session"),
             Self::Branch => t("Branch Session"),
-            Self::Subagent => t("Subagent"),
             Self::Worktree => t("Worktree"),
             Self::Terminal => t("Terminal"),
         }
@@ -29,7 +28,6 @@ impl Role {
             Self::Session => icons::CHAT_CENTERED_TEXT,
             Self::Child => icons::ARROW_ELBOW_DOWN_RIGHT,
             Self::Branch => icons::GIT_BRANCH,
-            Self::Subagent => icons::SPARKLE,
             Self::Worktree => icons::GIT_FORK,
             Self::Terminal => icons::TERMINAL,
         }
@@ -44,8 +42,6 @@ impl Role {
             Self::Child => Color32::from_rgb(12, 115, 94),
             Self::Branch if p.is_dark() => Color32::from_rgb(240, 178, 120),
             Self::Branch => Color32::from_rgb(158, 82, 15),
-            Self::Subagent if p.is_dark() => Color32::from_rgb(193, 162, 255),
-            Self::Subagent => Color32::from_rgb(117, 66, 183),
         }
     }
 }
@@ -104,11 +100,6 @@ impl App {
                 origin.source = None;
             }
         }
-    }
-
-    pub(super) fn subagent_summary(&self, id: PaneId) -> Option<(usize, usize)> {
-        let agents = &self.chats.get(&id)?.subagents;
-        (!agents.is_empty()).then(|| (agents.values().filter(|a| a.completed()).count(), agents.len()))
     }
 
     pub(super) fn session_name(&self, id: PaneId) -> String {
@@ -221,26 +212,8 @@ impl App {
                         }
                     }
                 });
-                if let Some((done, total)) = self.subagent_summary(id) {
-                    ui.separator();
-                    ui.colored_label(Role::Subagent.color(&p), tf("Provider subagents · {} / {} completed",
-                        &[&done.to_string(), &total.to_string()]));
-                    ui.weak(t("Last reported by the provider. Send instructions in the main chat."));
-                    for (key, agent) in &self.chats[&id].subagents {
-                        ui.push_id(key, |ui| {
-                            let task = agent.task.as_deref().filter(|v| !v.is_empty()).unwrap_or(key);
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(agent.label()).color(p.text_muted).small());
-                                ui.add(egui::Label::new(task).truncate()).on_hover_text(task);
-                            });
-                            if let Some(message) = &agent.message {
-                                ui.collapsing(t("Last message"), |ui| { ui.label(message); });
-                            }
-                        });
-                    }
-                }
-                if members.is_empty() && self.subagent_summary(id).is_none() && trees.is_empty() && role != Role::Child {
-                    ui.weak(t("Branches, delegated sessions and provider subagents will appear here."));
+                if members.is_empty() && trees.is_empty() && role != Role::Child {
+                    ui.weak(t("Branches and worktrees will appear here."));
                 }
                 for child in members {
                     let kind = self.session_role(child);

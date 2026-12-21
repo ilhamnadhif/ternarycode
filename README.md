@@ -86,7 +86,9 @@ TernaryCode updates itself (the `.deb`, `.rpm`, and portable `.zip` through a ne
 
 Check `agent_providers` for installed CLIs, profile scope and worker settings. Before launching, use `agent_models` to compare CLI commands, MCP configuration, model tool support and reasoning levels with the task. Unknown support is not a successful tool test. Workers can ask for clarification with `agent_ask`; the parent sees questions in `agent_status` and replies with `agent_answer` without switching tabs.
 
-Ask your main agent: **“Use TernaryCode `agent_spawn` to make three videos in three Claude Code sessions, Sonnet with high effort. Give each its own output folder. Watch for limits and report the results.”** Each child opens in a native chat under its parent in the sidebar. Select **Take control** to use the composer and **Return control** to let the parent assign more work. Click to open it, or right-click to go back to its parent or close it. They share the working directory, not separate worktrees.
+Ask your main agent: **“Use TernaryCode `agent_spawn` to make three videos in three Claude Code sessions, Sonnet with high effort. Give each its own output folder. Watch for limits and report the results.”**
+
+In native chats, delegated work and provider subagents appear alongside the request in the main conversation. Open a task for a read-only view on desktop or in the mobile Companion. The parent handles questions it can answer from the conversation and asks you for missing decisions. Review permission requests in the main chat. The tasks share the project folder. Use a branch for an independent conversation or a worktree for a separate checkout.
 
 Use the chat model picker or `agent_models` to find the provider's model IDs. Omit the prompt in `agent_spawn` to open a blank session. The parent can monitor with `agent_status`, send follow-ups with `agent_send`, show a chat with `agent_focus` and close it with `agent_close`. Children return results with `agent_report`. The hierarchy survives restart; TernaryCode offers to resume a worker when its exact conversation ID is known. [Tool examples, supported CLIs and limits](docs/terminal-agents.md).
 

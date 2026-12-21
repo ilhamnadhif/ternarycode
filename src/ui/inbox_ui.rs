@@ -136,6 +136,7 @@ impl App {
             .panes
             .values()
             .filter_map(|p| {
+                if self.team.inline(p.id) { return None; }
                 let b = p.rate_limit.as_ref().filter(|b| b.auto_switched_to.is_none())?;
                 Some(InboxItem { pane: p.id, kind: InboxKind::Limited, since: b.created_at })
             })
@@ -164,7 +165,7 @@ impl App {
 
     /// Count each pane once, including a paused limit that outlives its attention flag.
     pub(super) fn inbox_count(&self) -> usize {
-        self.panes.values().filter(|p| {
+        self.panes.values().filter(|p| !self.team.inline(p.id)).filter(|p| {
             p.tracker.wants_attention() || p.rate_limit.as_ref().is_some_and(|b| b.auto_switched_to.is_none())
         }).count() + self.unreviewed_automation_alerts_count()
     }

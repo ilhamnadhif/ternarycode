@@ -28,27 +28,11 @@ use crate::i18n::t;
 /// Bounded, in-memory progress reported by the provider, keyed by receiver thread ID.
 #[derive(Default)]
 pub(crate) struct Subagent {
+    pub anchor: Option<u64>,
     pub task: Option<String>,
     pub status: Option<String>,
     pub message: Option<String>,
     background: bool,
-}
-
-impl Subagent {
-    pub fn completed(&self) -> bool { self.status.as_deref() == Some("completed") }
-    pub fn label(&self) -> &'static str {
-        match self.status.as_deref() {
-            Some("completed") => t("Completed"),
-            Some("running") => t("Running"),
-            Some("pendingInit") => t("Starting"),
-            Some("errored") => t("Failed"),
-            Some("shutdown") => t("Closed"),
-            Some("interrupted") => t("Interrupted"),
-            Some("notFound") => t("Unavailable"),
-            Some("background") => t("Background task"),
-            _ => t("Unknown"),
-        }
-    }
 }
 
 /// Which floating popover is currently open in a Chat pane.
@@ -193,6 +177,7 @@ pub struct ChatSession {
     pub copied_item: Option<(u64, Instant)>,
     pub copied_code_key: Option<(u64, Instant)>,
     pub items: Vec<ChatItem>,
+    pub(crate) agents: crate::inline_agents::AgentView,
     pub(crate) subagents: BTreeMap<String, Subagent>,
     pub next_item_id: u64,
     pub pending_approval: Option<PendingApproval>,
@@ -317,6 +302,7 @@ impl ChatSession {
             copied_item: None,
             copied_code_key: None,
             items: Vec::new(),
+            agents: Default::default(),
             subagents: BTreeMap::new(),
             next_item_id: 1,
             pending_approval: None,
@@ -436,6 +422,13 @@ impl ChatSession {
             pending_context: self.pending_handoff.as_ref().map(|h| (h.from_agent, h.from_profile.clone(), h.inline_context.clone())),
             ..self.fresh_settings()
         }
+    }
+
+    pub(crate) fn task_anchor(&self) -> Option<u64> {
+        self.items.iter().rev().find_map(|item| match item {
+            ChatItem::User { id, .. } => Some(*id),
+            _ => None,
+        })
     }
 
     pub fn alloc_id(&mut self) -> u64 {
@@ -922,7 +915,8 @@ impl ChatSession {
             }
             ChatEvent::Subagent { thread, task, status, message } => {
                 if self.subagents.len() < 128 || self.subagents.contains_key(&thread) {
-                    let agent = self.subagents.entry(thread).or_default();
+                    let anchor = self.task_anchor();
+                    let agent = self.subagents.entry(thread).or_insert_with(|| Subagent { anchor, ..Default::default() });
                     if task.is_some() { agent.task = task; }
                     if status.is_some() {
                         agent.status = status;
@@ -943,7 +937,8 @@ impl ChatSession {
                 if self.agent != AgentKind::Codex && kind == tc_chat::ToolKind::Subagent && !call_id.is_empty()
                     && (self.subagents.len() < 128 || self.subagents.contains_key(&call_id))
                 {
-                    let a = self.subagents.entry(call_id.clone()).or_default();
+                    let anchor = self.task_anchor();
+                    let a = self.subagents.entry(call_id.clone()).or_insert_with(|| Subagent { anchor, ..Default::default() });
                     let input = input_preview.as_deref().and_then(|v| serde_json::from_str::<Value>(v).ok());
                     if let Some(input) = input {
                         a.background = input["run_in_background"] == true;
@@ -2338,13 +2333,23 @@ impl App {
         }
     }
 
-    fn send_chat_turn_with(
+    pub(crate) fn coordinate_chat_turn(&mut self, pane: PaneId, prompt: String) -> bool {
+        self.submit_chat_turn(pane, t("Agent clarification").into(), prompt, Some(Vec::new()), false, true)
+    }
+
+    fn send_chat_turn_with(&mut self, pane: PaneId, display_text: String, wire_text: String,
+        attachments: Option<Vec<ChatAttachment>>, clear_composer: bool) -> bool {
+        self.submit_chat_turn(pane, display_text, wire_text, attachments, clear_composer, false)
+    }
+
+    fn submit_chat_turn(
         &mut self,
         pane_id: PaneId,
         display_text: String,
         mut wire_text: String,
         explicit_attachments: Option<Vec<ChatAttachment>>,
         clear_composer: bool,
+        coordination: bool,
     ) -> bool {
         self.ensure_chat_driver(pane_id);
         let Some(chat) = self.chats.get_mut(&pane_id) else {
@@ -2409,7 +2414,11 @@ impl App {
             chat.clear_plan();
         }
         let first_turn = !chat.has_turns;
-        chat.push_user_with_attachments(display_text.clone(), attachments);
+        if coordination {
+            chat.push_system(display_text.clone(), false);
+        } else {
+            chat.push_user_with_attachments(display_text.clone(), attachments);
+        }
         if clear_composer {
             chat.composer_text.clear();
             chat.attachments.clear();
@@ -2439,7 +2448,9 @@ impl App {
             pane.tracker.unseen = false;
             pane.last_prompt = Some(now);
             pane.last_agent = Some(agent);
-            pane.task = display_text.lines().next().map(|l| l.chars().take(120).collect());
+            if !coordination {
+                pane.task = display_text.lines().next().map(|l| l.chars().take(120).collect());
+            }
             if pane.run_snapshot.is_none() {
                 pane.snapshot_armed = true;
             }
@@ -2459,6 +2470,8 @@ impl App {
     fn detach_chat_relationships(&mut self, pane_id: PaneId) {
         if !self.chats.contains_key(&pane_id) { return; }
         self.detach_branch_links(pane_id);
+        self.drop_inline_children(pane_id);
+        if let Some(chat) = self.chats.get_mut(&pane_id) { chat.agents = Default::default(); }
         let had_children = self.team.children(pane_id).next().is_some();
         self.team.remove(pane_id);
         if had_children {
@@ -4598,7 +4611,7 @@ mod handoff_merge_tests {
             });
         }
         assert_eq!(chat.subagents.len(), 1);
-        assert!(chat.subagents["worker"].completed());
+        assert_eq!(chat.subagents["worker"].status.as_deref(), Some("completed"));
         let mut claude = ChatSession::new(AgentKind::Claude, None, None);
         claude.apply_event(ChatEvent::ToolStarted {
             call_id: "c1".into(), kind: tc_chat::ToolKind::Subagent, title: "Agent".into(),
@@ -4607,7 +4620,7 @@ mod handoff_merge_tests {
         claude.apply_event(ChatEvent::ToolCompleted {
             call_id: "c1".into(), output: None, diff: None, status: ToolStatus::Done,
         });
-        assert!(!claude.subagents["c1"].completed());
+        assert_ne!(claude.subagents["c1"].status.as_deref(), Some("completed"));
         assert_eq!(claude.subagents["c1"].task.as_deref(), Some("UI"));
     }
 

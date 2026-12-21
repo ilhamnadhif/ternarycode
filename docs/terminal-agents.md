@@ -7,12 +7,12 @@
 Open **⋯ → Session tree** in a native chat, or right-click a session in the sidebar. The tree icon also appears in chat when there are related sessions. Switch between **Detail** and **Compact** under **Settings → Appearance → Sidebar → Session rows**.
 
 - **Session** is the main conversation. The sidebar groups related sessions without changing tab order. Opening a live session focuses its existing pane.
-- **Subagents** belong to the provider. The purple row shows completed tasks over total tasks reported during the current chat runtime. Open it for the last reported state. Give instructions in the main chat. A background launch alone does not count as completion.
-- **Child Session** opens a native chat in the same working folder. Choose **Delegate to agent**, specify the task and review the model and permissions. The parent can inspect the report, answer a message question, send a follow-up when the CLI is ready, or close the child with confirmation.
+- **Subagents** belong to the provider. The main chat shows their last reported status alongside delegated tasks. A background launch alone does not count as completion.
+- **Child Session** runs a task in the same working folder. Choose **Delegate to agent**, specify the task and review the model and permissions. Open the task in the main conversation for recent activity, the latest question and answer, and the last report. Use the arrows to move between tasks.
 - **Branch Session** starts a separate conversation in the same project. **Branch with context** attaches an excerpt to the first message and leaves unsent drafts in the source. A branch can have children of its own.
 - **Worktree** is a separate Git working directory. Choose **New worktree…** in a Git project for file isolation. Worktrees belong to the project and have their own sessions.
 
-A child chat starts in **Read only**. **Take control** lets the user type directly. While `agent_status` reports `control: "user"`, the parent can monitor or focus the child. Sending, answering and closing through the parent tools resume after **Return control**. Submit or clear any drafts and pending attachments first. Closing a parent or using `/clear` leaves its child chats open independently and disconnects its branches.
+The detail view is read-only on desktop and mobile. The parent manages follow-ups and answers questions from the available context. If a decision is missing, the parent asks in the main chat. A provider permission request appears in that chat for your review. Closing the parent, switching conversations or using `/clear` closes its attached tasks and disconnects independent branches. Shell-owned workers and older split layouts keep their existing controls.
 
 ## Delegating from the app or a shell
 
@@ -71,7 +71,7 @@ ternarycode call agent_send '{"id":4,"prompt":"Find the latest news and include 
 ternarycode call agent_focus '{"id":4}'
 ```
 
-Wait for `can_send`. A submission starts a turn in the existing child chat. Check the result with `agent_status` and inspect the deliverable. A busy child cannot accept a follow-up. Use **Take control** to handle permission requests yourself.
+Wait for `can_send`. A submission starts a turn in the existing child chat. Check the result with `agent_status` and inspect the deliverable. A busy child cannot accept a follow-up.
 
 The parent can send the initial task once the driver is ready and its selection matches the requested model and effort. For example, Antigravity can expose `gemini-4-hydrogen-low` as `gemini-hydrogen` with a separate `low` effort. A different effort or an ambiguous generation blocks the assignment. Inspect the child after a timeout or mismatch before sending another request.
 

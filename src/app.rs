@@ -1533,6 +1533,18 @@ impl App {
             }
             project.active_tab = restored.active.min(project.tabs.len() - 1);
             self.team.restore(&project, &pane_info);
+            // Keep the old workspace format on disk, but don't mount a child as a tab.
+            // Preserve unusual legacy splits and shell-owned workers as-is.
+            let mut focus = project.tabs[project.active_tab].focused;
+            project.tabs.retain(|tab| {
+                let Layout::Pane(id) = tab.layout else { return true };
+                let Some(parent) = self.team.link(id).map(|w| w.parent) else { return true };
+                if !self.chats.contains_key(&parent) || !self.chats.contains_key(&id) { return true; }
+                self.team.hide_worker(id);
+                if focus == id { focus = parent; }
+                false
+            });
+            project.active_tab = project.tab_of(focus).unwrap_or(0);
             self.restore_branch_links(&project);
             // The panel's pages, asleep until shown: those saved in it (in its order), then those
             // taken out of tabs.
@@ -1590,9 +1602,11 @@ impl App {
                 .iter()
                 .map(|p| {
                     // Its terminals, then its Browser panel's pages (in the panel's order).
+                    let hidden: Vec<_> = p.panes().into_iter().flat_map(|parent| self.team.children(parent))
+                        .filter(|&id| self.team.inline(id)).collect();
                     let mut panes: Vec<PaneSave> = p
                         .panes()
-                        .into_iter()
+                        .into_iter().chain(hidden.iter().copied())
                         .filter_map(|id| self.panes.get(&id))
                         .map(|pane| PaneSave {
                             id: pane.id,
@@ -1617,6 +1631,9 @@ impl App {
                         ..Default::default()
                     }));
                     let mut saved = p.save(panes);
+                    saved.tabs.extend(hidden.into_iter().map(|id| tc_core::model::TabSave {
+                        layout: tc_core::model::SavedLayout::Pane(id), focused: id, title: None,
+                    }));
                     saved.editor_width = self.editors.get(&p.id).map_or(0.0, |e| e.width);
                     saved
                 })
@@ -2172,7 +2189,7 @@ impl App {
         let mut q: Vec<Entry> = self
             .panes
             .values()
-            .filter(|p| p.tracker.wants_attention())
+            .filter(|p| !self.team.inline(p.id) && p.tracker.wants_attention())
             .map(|p| Entry {
                 pane: p.id,
                 status: p.tracker.status,
@@ -2210,6 +2227,12 @@ impl App {
     }
 
     pub fn focus_pane(&mut self, pane: PaneId) {
+        let pane = if self.team.inline(pane) && let Some(link) = self.team.link(pane) {
+            if let Some(chat) = self.chats.get_mut(&link.parent) {
+                chat.agents.selected = Some(format!("worker-{pane}"));
+            }
+            link.parent
+        } else { pane };
         if let Some(fid) = self.ctx.memory(|m| m.focused())
             && self.is_files_tree_widget(fid)
         {
@@ -3373,6 +3396,7 @@ impl App {
                 self.notified.insert(pane.id, pane.tracker.ask);
                 continue;
             }
+            if self.team.inline(pane.id) && !self.chats.get(&pane.id).is_some_and(|c| c.pending_approval.is_some()) { continue; }
             if !pane.tracker.wants_attention() {
                 continue;
             }
@@ -3417,7 +3441,7 @@ impl App {
         let badge = if self.settings.notifications.dock_badge {
             self.panes
                 .values()
-                .filter(|p| p.tracker.wants_attention() && p.tracker.status == Status::NeedsInput)
+                .filter(|p| !self.team.inline(p.id) && p.tracker.wants_attention() && p.tracker.status == Status::NeedsInput)
                 .count()
         } else {
             0
@@ -3597,6 +3621,7 @@ impl App {
     }
 
     pub(crate) fn drop_pane(&mut self, id: PaneId) {
+        self.drop_inline_children(id);
         self.detach_branch_links(id);
         self.team.remove(id);
         if let Some(mut chat) = self.chats.remove(&id) {
@@ -3767,6 +3792,12 @@ impl App {
     }
 
     pub(crate) fn close_pane(&mut self, ctx: &egui::Context, id: PaneId) {
+        if self.team.inline(id) {
+            self.archive_inline(id);
+            self.drop_pane(id);
+            self.mark_dirty();
+            return;
+        }
         // A page of a Browser panel.
         if self.browsers.contains_key(&id) {
             self.close_page(id);
@@ -6840,6 +6871,7 @@ impl App {
         self.finish_model_calls(ctx);
         self.sync_worker_questions();
         self.sync_chat_workers(ctx);
+        self.coordinate_children();
         self.team.tick(ctx, &mut self.panes);
         self.chat_tick(ctx);
         self.answer_jobs_tick(ctx);

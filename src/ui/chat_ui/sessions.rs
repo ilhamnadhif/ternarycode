@@ -58,7 +58,9 @@ impl App {
                 };
             }
         }
-        rows.extend(chat.recent_sessions.iter().map(|s| ProjectSessionItem {
+        let hidden: HashSet<_> = self.chats.iter().filter(|(id, c)| self.team.inline(**id) && c.agent == chat.agent)
+            .filter_map(|(_, c)| c.session_id.as_deref()).collect();
+        rows.extend(chat.recent_sessions.iter().filter(|s| !hidden.contains(s.id.as_str())).map(|s| ProjectSessionItem {
             agent: chat.agent, id: s.id.clone(), title: s.title.clone(),
             profile_id: source.active_profile.clone(), updated: s.updated,
             live_pane: None, branch: s.branch.clone(), status: Status::Idle,

@@ -135,8 +135,20 @@ for line in sys.stdin:
             reply = f"CLAUDE-ROOT:{root.name}"
             emit(type="assistant", message=dict(content=[dict(type="text", text=reply)]))
             emit(type="result", subtype="success", result=reply, is_error=False)
+        elif req.get("type") == "user" and "Check export format" in line:
+            question = dict(header="Format", question="Which export format?", options=[
+                dict(label="PDF", description="Print"), dict(label="HTML", description="Web")])
+            emit(type="control_request", request_id="export-choice", request=dict(
+                subtype="can_use_tool", tool_name="AskUserQuestion", input=dict(questions=[question])))
+        elif req.get("type") == "control_response" and req["response"]["request_id"] == "export-choice":
+            answers = req["response"]["response"]["updatedInput"]["answers"]
+            assert list(answers.values()) == ["HTML"]
+            team("agent_report", state="done", message="Export format confirmed")
+            emit(type="assistant", message=dict(content=[dict(type="text", text="Selected HTML")]))
+            emit(type="result", subtype="success", result="Selected HTML", is_error=False)
         elif req.get("type") == "user" and "Review layout" in line:
             assert "--input-format" in sys.argv and "TC_WORKER_TASK" not in os.environ
+            time.sleep(1.2)  # Let the parent finish and leave an unsent draft.
             question = team("agent_ask", question="Which layout should I inspect?", wait_seconds=0)
             while question["pending"]:
                 question = team("agent_ask", question_id=question["question_id"], wait_seconds=5)
@@ -355,14 +367,25 @@ const note = "<img src=x onerror=alert(1)>"; // literal
                 emit(method="item/started", params=dict(item=item))
                 emit(method="item/completed", params=dict(item=item))
             emit(method="item/agentMessage/delta", params=dict(delta=f"Tree ready {child}"))
-        if "check takeover" in line:
+        if "export fixture" in line:
             row = team("agent_status")["workers"][0]
-            assert row["control"] == "user" and not row["can_send"]
-            for method in ("agent_close", "agent_send"):
-                args = json.dumps(dict(id=row["id"], prompt="Should be blocked", confirm_interrupt=True))
-                result = subprocess.run([os.environ["TERNARYCODE_HOOK"], "call", method, args], capture_output=True, timeout=10)
-                assert result.returncode != 0
-            emit(method="item/agentMessage/delta", params=dict(delta="Control protected"))
+            assert row["can_send"]
+            team("agent_send", id=row["id"], prompt="Check export format")
+        if "choose HTML" in line:
+            row = team("agent_status")["workers"][0]
+            assert row["question"]["source"] == "chat"
+            team("agent_answer", id=row["id"], question_id=row["question"]["question_id"], option=1)
+        if "TernaryCode coordination event" in line:
+            row = team("agent_status")["workers"][0]
+            if row["question"]["source"] == "chat":
+                assert row["control"] == "parent" and "export format" in row["question"]["text"]
+                emit(method="item/agentMessage/delta", params=dict(delta="Please choose PDF or HTML"))
+                emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
+                continue
+            assert row["control"] == "parent" and row["question"]["text"] == "Which layout should I inspect?"
+            assert "Which layout should I inspect?" not in line and "unsent draft" not in line
+            team("agent_answer", id=row["id"], question_id=row["question"]["question_id"], answer="Sidebar")
+            emit(method="item/agentMessage/delta", params=dict(delta="Parent answered"))
         emit(method="item/agentMessage/delta", params=dict(delta="Resumed on two" if limit_test else "Native chat reply"))
         emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
     elif rid is not None:

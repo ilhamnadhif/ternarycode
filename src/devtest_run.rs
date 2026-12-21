@@ -2224,13 +2224,29 @@ Fitur apa saja yang ingin disertakan?
                     && row.is_some_and(|row| (row.height() < 32.0) == compact);
                 self.devtest.check(ok, &format!("session row density {arg}"));
             }
+            "expect-inline" => {
+                let ok = arg.split_once(' ').is_some_and(|(child, needle)| {
+                    let Ok(id) = child.parse() else { return false };
+                    let Some(parent) = self.current_pane() else { return false };
+                    let Some(chat) = self.chats.get(&id) else { return false };
+                    let Some(task) = self.inline_tasks(parent).into_iter().find(|t| t.key == format!("worker-{id}")) else { return false };
+                    self.team.inline(id) && self.team.read_only(id) && chat.driver_ready && chat.last_error.is_none()
+                        && !self.projects.iter().any(|p| p.panes().contains(&id))
+                        && self.chats[&parent].agents.selected.as_deref() == Some(task.key.as_str())
+                        && (if task.agent == tc_core::agent::AgentKind::Antigravity {
+                            chat.model.as_deref() == Some("gemini-hydrogen") && chat.effort.as_deref() == Some("low")
+                        } else { task.answer == "Sidebar" && task.report == "Reviewed layout" })
+                        && (chat.session_id.as_deref() == Some(needle) || task.activity.iter().any(|s| s.label.contains(needle)))
+                });
+                self.devtest.check(ok, &format!("read-only agent in parent chat: {arg}"));
+            }
             "expect-tree-detached" => {
                 let ok = arg.split_once(' ').is_some_and(|(child, branch)| {
                     let (Ok(child), Ok(branch)) = (child.parse(), branch.parse()) else { return false };
                     self.panes.get(&branch).and_then(|p| p.branch).is_some_and(|b| b.source.is_none())
-                        && self.panes.contains_key(&child) && self.team.link(child).is_none() && !self.team.read_only(child)
+                        && !self.panes.contains_key(&child) && !self.chats.contains_key(&child) && self.team.link(child).is_none()
                 });
-                self.devtest.check(ok, "clearing the parent detaches the child and preserves the independent branch");
+                self.devtest.check(ok, "clearing the parent removes the inline task and preserves the independent branch");
             }
             "expect-chat-branch" => {
                 let ok = self.current_pane().is_some_and(|id| self.panes[&id].branch.and_then(|b| b.source)

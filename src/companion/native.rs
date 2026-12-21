@@ -12,6 +12,33 @@ fn clipped(text: &str, limit: usize, secrets: &[String]) -> String {
     format!("{}…", &clean[..end])
 }
 
+// Only send display fields. Bound the combined detail payload independently of
+// transcript pagination, keeping the task list available even for large teams.
+pub(crate) fn agent_rows(tasks: Vec<crate::inline_agents::Task>, secrets: &[String]) -> Value {
+    let mut budget = 96 * 1024usize;
+    Value::Array(tasks.into_iter().map(|mut task| {
+        for value in [&mut task.title, &mut task.model, &mut task.brief, &mut task.question,
+            &mut task.answer, &mut task.report].into_iter().chain(task.activity.iter_mut().map(|s| &mut s.label)) {
+            *value = clipped(value, 4000, secrets);
+        }
+        let mut row = json!(&task);
+        row["label"] = json!(task.label());
+        row["tone"] = json!(if task.failed() { "error" } else if task.finished() { "done" }
+            else if task.active() { "live" } else if matches!(task.state.as_str(), "asking_parent" | "needs_input") {
+                "waiting"
+            } else { "quiet" });
+        let size = row.to_string().len();
+        if size > budget {
+            row["activity"] = json!([]);
+            row["brief"] = json!("");
+            row["report"] = json!(clipped(&task.report, 240, secrets));
+            row["partial"] = json!(true);
+        }
+        budget = budget.saturating_sub(size);
+        row
+    }).collect())
+}
+
 // A newly connected driver may reuse request IDs from a previous account.
 pub(crate) fn approval_id(generation: u64, request: &str) -> String {
     format!("chat-app-{generation}-{request}")
@@ -301,7 +328,15 @@ impl App {
         text: Option<String>, checked: Option<Vec<usize>>, cancel: bool)
     {
         use tc_chat::ApprovalDecision::{AllowOnce, AllowSession, Deny};
-        if self.team.read_only(pane) { return; }
+        if self.team.read_only(pane) || self.team.inline(pane) { return; }
+        // Only the current child approval may be resolved via its parent. Other
+        // inputs (including an ordinary child question) never take this path.
+        let (pane, id) = if id.starts_with("worker-") {
+            let Some(child) = self.inline_approval(pane) else { return };
+            let Some(token) = id.strip_prefix(&format!("worker-{child}-")) else { return };
+            if !token.starts_with("chat-app-") { return; }
+            (child, token)
+        } else { (pane, id) };
         let Some(c) = self.chats.get_mut(&pane) else { return };
         if let Some(app) = &c.pending_approval {
             if id != approval_id(c.driver_gen, &app.request_id) { return; }

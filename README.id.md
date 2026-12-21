@@ -85,18 +85,18 @@ Buka **⋯ → Session tree** di chat utama atau klik kanan sesi di sidebar. Gun
 | Jenis | Cara pakai |
 | --- | --- |
 | **Session** | Percakapan utama. Klik panah di kiri untuk menampilkan atau menyembunyikan sesi terkait. |
-| **Subagent** | Agent internal provider. Klik baris ungu untuk melihat tugas dan status terakhir yang dilaporkan. Beri arahan lewat chat utama. |
-| **Child Session** | Pilih **Delegate to agent**. Di **Session tree**, baca laporan, jawab pertanyaan, kirim tugas lanjutan saat siap, atau buka chat anak. |
+| **Subagent** | Agent internal provider. Buka baris tugas di chat untuk melihat status terakhir yang dilaporkan. |
+| **Child Session** | Pilih **Delegate to agent**. Klik tugas di chat utama untuk melihat aktivitas, tanya jawab, dan laporan. |
 | **Branch Session** | Setelah giliran chat selesai, pilih **Branch with context**. Pesan pertama membawa cuplikan konteks tanpa draf. Percakapan berjalan sendiri di folder yang sama. |
 | **Worktree** | Pilih **New worktree…** pada proyek Git untuk bekerja di folder terpisah. Sesi di dalamnya dikelompokkan menurut folder. |
 
-Chat anak awalnya hanya bisa dibaca. **Take control** memberi Anda kendali input dan menghentikan pengiriman tugas dari induk. Selesaikan atau hapus draf lalu pilih **Return control**. Jika induk ditutup atau dibersihkan dengan `/clear`, chat anak tetap terbuka secara mandiri. Branch tetap bisa digunakan walau sumbernya ditutup.
+Di desktop dan Companion, detail tugas hanya bisa dibaca. Sesi utama menjawab pertanyaan berdasarkan konteks dan meminta keputusan Anda di chat utama jika diperlukan. Permintaan izin tetap perlu Anda tinjau. Menutup atau membersihkan chat utama dengan `/clear` juga menutup tugas yang terikat padanya. Branch tetap bisa digunakan secara mandiri.
 
 **Gunakan delegasi hanya di proyek tepercaya.** Sesi anak otomatis meminta akses penuh, termasuk menjalankan perintah, mengubah file, dan membuka situs tanpa konfirmasi. Codex di sesi anak berjalan tanpa sandbox. Izin sesi utama tidak berubah.
 
 Gunakan `agent_providers` untuk memeriksa CLI yang terpasang, cakupan profil, dan pengaturan sesi anak. Sebelum membuka sesi, gunakan `agent_models` untuk mencocokkan perintah CLI, konfigurasi MCP, dukungan tool pada model, dan pilihan effort dengan tugasnya. Dukungan yang belum diketahui bukan bukti bahwa tool bisa digunakan. Anak bisa bertanya lewat `agent_ask`; induk melihat pertanyaan lewat `agent_status` dan membalas lewat `agent_answer` tanpa berpindah tab.
 
-Coba minta ke agent utama: **“Pakai `agent_spawn` TernaryCode untuk membuat tiga video dengan tiga sesi Claude Code, model Sonnet dan effort high. Pakai folder output berbeda. Pantau limit dan laporkan hasilnya.”** Setiap sesi anak punya tab chat sendiri di bawah induknya di sidebar. Klik untuk membuka, atau klik kanan untuk kembali ke induk atau menutup sesi. Semua memakai folder kerja yang sama, bukan worktree terpisah.
+Coba minta ke agent utama: **“Pakai `agent_spawn` TernaryCode untuk membuat tiga video dengan tiga sesi Claude Code, model Sonnet dan effort high. Pakai folder output berbeda. Pantau limit dan laporkan hasilnya.”** Semua tugas memakai folder kerja yang sama.
 
 Cari ID model lewat pemilih model di chat atau `agent_models`. Untuk membuka sesi kosong, panggil `agent_spawn` tanpa `prompt`. Induk bisa memantau lewat `agent_status`, mengirim tugas lanjutan lewat `agent_send`, membuka chat anak lewat `agent_focus`, dan menutupnya lewat `agent_close`. Anak mengirim hasil dengan `agent_report`. Setelah restart, hierarki dipulihkan dan sesi anak bisa dilanjutkan jika ID percakapannya diketahui. [Contoh perintah dan batasan](docs/terminal-agents.md).
 

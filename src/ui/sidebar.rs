@@ -101,7 +101,7 @@ enum Line {
         path: TreePath,
         expandable: bool,
     },
-    Subagents { parent: PaneId, path: TreePath, done: usize, total: usize },
+
     /// A worktree under its project.
     Worktree {
         idx: usize,
@@ -751,17 +751,6 @@ impl App {
                                 let resp = resp.on_hover_ui(|ui| self.worktree_tooltip(ui, id));
                                 resp.context_menu(|ui| self.worktree_menu(ui, id));
                             }
-                            Line::Subagents { parent, path, done, total } => {
-                                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), sc.session_h + 2.0), Sense::click());
-                                if !ui.is_rect_visible(rect) { continue; }
-                                let body = cols.guides(ui, rect, path, &p);
-                                paint_subagents(ui, body, resp.hovered(), *done, *total, cols, &p);
-                                #[cfg(debug_assertions)]
-                                crate::devtest::record(format!("subagents:{parent}"), rect);
-                                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t("View provider subagents")).clicked() {
-                                    self.dialog = Some(Dialog::SessionTree(*parent));
-                                }
-                            }
                             Line::Session { project, tab, pane, first_in_tab, path, expandable } => {
                                 let _ = first_in_tab;
                                 let terminal = self.session_role(*pane) == Role::Terminal;
@@ -988,7 +977,7 @@ impl App {
             };
         }
         let server = pane.and_then(|p| p.live_servers().min_by_key(|s| s.port).map(|s| s.url.as_str()));
-        let n = self.team.children(pane_id).count();
+        let n = self.team.children(pane_id).filter(|&id| !self.team.inline(id)).count();
         let manual = link.is_some() && !self.team.read_only(pane_id);
         // Keep the full notice in Detail and the tooltip, even on a narrow sidebar.
         let notice = match state {
@@ -1668,7 +1657,7 @@ fn paint_worktree_row(ui: &Ui, body: Rect, cols: Columns, w: &WorktreeRowInfo<'_
 
 #[path = "sidebar_sessions.rs"]
 mod sessions;
-use sessions::{Columns, TreePath, fold_button, paint_session_row, paint_subagents, role_badge};
+use sessions::{Columns, TreePath, fold_button, paint_session_row, role_badge};
 /// A name with the letters the search found set in the accent (medium).
 fn name_job(name: &str, marks: &[bool], font: egui::FontId, color: egui::Color32, p: &style::Palette) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();

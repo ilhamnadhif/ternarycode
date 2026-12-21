@@ -954,7 +954,9 @@ impl App {
     /// Merged live panes + historical disk sessions for `project_id`, newest / live first.
     pub fn merged_project_sessions(&self, project_id: ProjectId) -> Vec<ProjectSessionItem> {
         let mut out: Vec<ProjectSessionItem> = Vec::new();
-        let mut live_ids: HashSet<(AgentKind, String)> = HashSet::new();
+        let mut live_ids: HashSet<(AgentKind, String)> = self.chats.iter().filter_map(|(&id, c)| {
+            self.team.inline(id).then_some((c.agent, c.session_id.clone()?))
+        }).collect();
         let profiles = self.effective_profiles();
         if let Some(proj) = self.project(project_id) {
             let branch = proj.git.as_ref().map(|g| g.branch.clone());
@@ -1610,6 +1612,10 @@ impl App {
     /// while the user is looking at another tab. Reveal it after a successful
     /// transfer only. Automatic failover must never move focus.
     pub(crate) fn reveal_open_session(&mut self, ctx: &egui::Context, id: PaneId, profile: Option<&str>) {
+        if self.team.inline(id) {
+            self.focus_pane(id);
+            return;
+        }
         let Some(pane) = self.panes.get(&id) else { return };
         if pane.tracker.agent.or(pane.last_agent) == Some(AgentKind::Codex)
             && let Some(dest) = profile
@@ -2169,7 +2175,7 @@ impl App {
     pub fn handle_companion_cmd(&mut self, ctx: &egui::Context, cmd: CompanionCmd) {
         match cmd {
             CompanionCmd::ReadChat { pane, thread, query, reply } => {
-                if self.panes.get(&pane).is_some_and(|p| p.is_companion_active() && p.mode == tc_core::model::PaneMode::Chat)
+                if !self.team.inline(pane) && self.panes.get(&pane).is_some_and(|p| p.is_companion_active() && p.mode == tc_core::model::PaneMode::Chat)
                     && let Some(chat) = self.chats.get(&pane)
                 {
                     let page = crate::companion::native::read(chat, &self.known_profile_secrets(), &thread, query);
@@ -2441,7 +2447,7 @@ impl App {
                             .panes()
                             .into_iter()
                             .filter_map(|pid| self.panes.get(&pid))
-                            .filter(|p| p.is_companion_active())
+                            .filter(|p| p.is_companion_active() && !self.team.inline(p.id))
                             .map(|p| p.tracker.status)
                             .min_by_key(|s| match s {
                                 Status::NeedsInput => 0,
@@ -2478,7 +2484,7 @@ impl App {
         let mut panes: Vec<CompanionPane> = self
             .panes
             .values()
-            .filter(|p| p.is_companion_active())
+            .filter(|p| p.is_companion_active() && !self.team.inline(p.id))
             .map(|p| {
                 let proj = self.project(p.project);
                 let rate_limit = p
@@ -2505,7 +2511,16 @@ impl App {
                 let (output, prompt, activity) = if p.mode == tc_core::model::PaneMode::Chat {
                     let tail = self.chat_preview_lines(p.id, 45).join("\n");
                     let output = profiles::redact_secrets(&tail, &secrets);
-                    let (prompt, activity) = self.chat_companion_prompt_and_activity(p.id, &secrets);
+                    let (mut prompt, activity) = self.chat_companion_prompt_and_activity(p.id, &secrets);
+                    if let Some(child) = self.inline_approval(p.id) {
+                        prompt = self.chat_companion_prompt_and_activity(child, &secrets).0.map(|mut q| {
+                            let title = profiles::redact_secrets(&self.panes[&child].name(), &secrets);
+                            q.title = format!("{title} · {}", q.title);
+                            q.id = format!("worker-{child}-{}", q.id);
+                            q.form_id = q.id.clone();
+                            q
+                        });
+                    }
                     (output, prompt, activity)
                 } else if wrapped.is_some() || p.tracker.status == Status::NeedsInput {
                     let (screen, cols) = p.screen_and_cols();
@@ -2532,7 +2547,14 @@ impl App {
                     .filter(|s| !s.is_empty());
                 CompanionPane {
                     chat: self.chats.get(&p.id).filter(|_| p.mode == tc_core::model::PaneMode::Chat)
-                        .map(|chat| crate::companion::native::snapshot(chat, &secrets, !self.team.read_only(p.id))),
+                        .map(|chat| {
+                            let mut v = crate::companion::native::snapshot(chat, &secrets, !self.team.read_only(p.id));
+                            let tasks = self.project_tasks(p.id, Some(&secrets));
+                            if !tasks.is_empty() {
+                                v["agents"] = crate::companion::native::agent_rows(tasks, &secrets);
+                            }
+                            v
+                        }),
                     read_only: self.team.read_only(p.id),
                     parent_pane: self.team.link(p.id).map(|link| link.parent).or_else(|| p.branch.as_ref()?.source),
                     attention: p.tracker.wants_attention() || rate_limit.is_some() || prompt.is_some(),
@@ -2572,7 +2594,7 @@ impl App {
                         let profile = p.active_profile.as_deref().and_then(|id| profiles_cfg.iter().find(|x| x.id == id && x.agent == agent));
                         // Without the id a hook tells, the conversation written to last in the
                         // folder: only when no other pane runs this agent there.
-                        let alone = shown.iter().filter(|o| agent_of(o) == Some(agent) && o.cwd == p.cwd).count() == 1;
+                        let alone = self.panes.values().filter(|o| agent_of(o) == Some(agent) && o.cwd == p.cwd).count() == 1;
                         crate::companion::TranscriptRef {
                             agent,
                             session: p.agent_session.clone().filter(|s| tc_agent::sessions::valid_session_id(s)),

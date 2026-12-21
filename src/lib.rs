@@ -58,6 +58,7 @@ pub mod model_catalog;
 pub mod notify_native;
 pub mod onboarding;
 mod orchestration;
+mod inline_agents;
 pub mod pane;
 pub mod paths;
 pub mod platform;

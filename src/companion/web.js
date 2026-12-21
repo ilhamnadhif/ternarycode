@@ -193,14 +193,60 @@ function messageBody(m){
   if(!renderedMessages.has(m))renderedMessages.set(m,markdown(m.text,m.outputs));
   return renderedMessages.get(m);
 }
+function agentState(task){
+  const tone=["live","error","done","waiting"].includes(task.tone)?task.tone:"quiet";
+  return '<span class="task-state '+tone+'">'+esc(task.label)+'</span>';
+}
+function taskRows(tasks){
+  const done=tasks.filter(a=>a.tone==="done").length;
+  const rows=tasks.map(a=>B("agent-detail",agentTile(a.provider,19)+
+    g(clip(a.title)+'<small>'+esc(providers[a.provider]||a.provider)+(a.native?" subagent":"")+
+    ' · '+agentState(a)+'</small>')+i("CARET_RIGHT"),"task-row",a.key)).join("");
+  if(tasks.length===1)return rows;
+  return '<details class="team" data-keep="agents-'+esc(tasks[0].key)+'"'+(done===tasks.length?"":" open")+'><summary>'+
+    ic("right","s14 arrow")+'Agents · '+done+' of '+tasks.length+' completed</summary>'+rows+'</details>';
+}
+function taskDetail(p,m){
+  const tasks=p.chat?.thread===m.thread?p.chat.agents||[]:[];
+  const index=tasks.findIndex(a=>a.key===m.key), task=tasks[index], n=tasks.length;
+  const nav=task&&n>1?'<small class="mono">'+(index+1)+' / '+n+'</small>'+
+    icon("agent-detail","CARET_LEFT","Previous task","",tasks[(index+n-1)%n].key)+
+    icon("agent-detail","CARET_RIGHT","Next task","",tasks[(index+1)%n].key):"";
+  const bar=icon("close-settings","CARET_LEFT","Back to chat")+i("LOCK_SIMPLE")+g("Read only")+nav;
+  const block=(title,content)=>'<section><b>'+esc(title)+'</b><p>'+esc(content)+'</p></section>';
+  let body="";
+  if(task){
+    const provider=providers[task.provider]||task.provider;
+    const time=task.seconds==null?"":Math.floor(task.seconds/60)+":"+String(task.seconds%60).padStart(2,"0");
+    const meta=[task.model,time].filter(Boolean).join(" · ");
+    body=row(agentTile(task.provider,20)+g(clip(provider))+agentState(task))+'<h2>'+esc(task.title)+'</h2>'+
+      (meta?'<small>'+esc(meta)+'</small>':"")+
+      (task.brief&&task.brief!==task.title?'<p>'+esc(task.brief)+'</p>':"");
+    if(task.activity.length)body+='<section><b>Activity</b><ol>'+task.activity.map(step=>
+      '<li class="'+(step.failed?"issue":step.running?"working":"")+'">'+
+      i(step.failed?"WARNING":step.running?"CLOCK":"CHECK")+'<span>'+esc(step.label)+'</span></li>').join("")+'</ol></section>';
+    if(task.question)body+=block(provider+" → "+agentName(p),task.question);
+    if(task.answer)body+=block(agentName(p),task.answer);
+    if(task.report)body+=block("Last report",task.report);
+    if(task.partial)body+='<small>More detail on desktop</small>';
+  }else body=sub("This task is no longer available.");
+  return '<section role="dialog" aria-modal="true" aria-label="Agent activity" class="sheet task-detail">'+
+    row(bar,"task-bar")+'<div class="scroll">'+body+'</div></section>';
+}
 function chatBody(p){
   const c=p.chat, items=reading.items, parts=[];
+  const groups=new Map();
+  for(const task of c.agents||[]){
+    if(!groups.has(task.anchor))groups.set(task.anchor,[]);
+    groups.get(task.anchor).push(task);
+  }
   if(reading.older)parts.push(`<button id="earlier" data-act="earlier">${reading.loading?"Loading…":reading.failed?"Retry loading earlier messages":"Load earlier messages"}</button>`);
   for(let i=0;i<items.length;i++){
     const m=items[i];
     parts.push(`<span id="msg-${m.id}"></span>`);
     if(m.role==="user"){
       parts.push(`<div class="bubble user">${messageBody(m)}${m.files.map((f,j)=>m.images?.[j]?photo(m,j,f):`<div class="small">${esc(f)}</div>`).join("")}</div>`);
+      if(groups.has(m.id)){parts.push(taskRows(groups.get(m.id)));groups.delete(m.id);}
     }else if(m.role==="assistant"){
       const stats=[m.model,m.ms?Math.round(m.ms/100)/10+"s":"",m.tokens?fmtTokens(m.tokens)+" tok":""].filter(Boolean).join(" · ");
       parts.push(`<article class="answer"><div class="byline row by">${agentTile(paneAgentKey(p))}${esc(agentName(p))}<span class="small clip">${esc(stats)}</span>
@@ -213,6 +259,7 @@ function chatBody(p){
         ${tools.map(t=>`<div class="tool"><span class="${stInfo(t.state)[1]}">${esc(t.text)}</span> <span class="mono">${esc(t.target)}</span>${t.diff?diffView(t.diff):""}</div>`).join("")}</details>`);
     }else parts.push(`<div class="note ${m.role==="error"?"error":""}">${esc(m.text)}</div>`);
   }
+  for(const tasks of groups.values())parts.push(taskRows(tasks));
   if(c.plan.length||c.proposal){
     parts.push(`<details class="box" data-keep="plan" open><summary>${ic("right","s14 arrow")}<b>Plan</b>${c.plan.length?`<span class="muted">${c.plan.filter(s=>s.status==="done").length} / ${c.plan.length}</span>`:""}</summary>
       ${markdown(c.proposal)}${c.plan.map(s=>`<div class="row">${ic(stInfo(s.status)[0],"s14 "+stInfo(s.status)[1])}${esc(s.label)}</div>`).join("")}
@@ -725,6 +772,7 @@ function sheet(){
   const panel=(title,html)=>`<section role="dialog" aria-modal="true" aria-label="${esc(title)}" class="sheet">${row(g("<h2>"+clip(title)+"</h2>")+icon("close-settings","X","Close"))}<div class="scroll">${html}</div></section>`;
   if(m.pane&&!p)return panel("Session closed",sub("Return to Projects."));
   switch(m.type){
+    case "agent-detail":return taskDetail(p,m);
     case "spawn":return panel("Session",spawnSheet());
     case "settings":return panel("Settings",settingsSheet());
     case "search":return panel("Search",searchBox("Projects and sessions")+state.projects.filter(t=>matches(t.name)).map(t=>row(folder()+g(clip(t.name))+pencil(t))).join("")+state.panes.filter(x=>matches([x.project_name,paneName(x),x.branch].join(" "))).map(hit).join(""));
@@ -732,9 +780,9 @@ function sheet(){
     case "disconnect":return panel("Disconnect?",'<p>Pair again to regain access.</p>'+btn("unpair","Disconnect","danger"));
     case "close":return panel("Close session?",'<p>'+esc(paneName(p))+' will close on desktop too.</p>'+btn("confirm-close","Close session","danger"));
     case "tree":return panel("Session tree",sub(p.project_name)+tree(state.panes.filter(x=>x.project_id===p.project_id))+
-      (!p.read_only&&!p.prompt?item("delegate","GIT_FORK","Delegate a branch"):""));
-    case "delegate":return panel("Delegate a branch",sub("Parent · "+paneName(p))+lbl("Task")+
-      '<textarea class="field" rows="3" id="task" placeholder="What should this branch do?">'+esc(m.task)+'</textarea>'+
+      (!p.read_only&&!p.prompt?item("delegate","GIT_FORK","Delegate a task"):""));
+    case "delegate":return panel("Delegate a task",sub("Parent · "+paneName(p))+lbl("Task")+
+      '<textarea class="field" rows="3" id="task" placeholder="What should the agent do?">'+esc(m.task)+'</textarea>'+
       lbl("Provider")+providerTabs("delegate-type",m.agent)+row(i("WARNING")+"Shared folder · Full access","amber item")+
       "<p>Review the request in the parent chat before sending it.</p>"+btn("prepare","Prepare draft","act"));
     case "more":return panel("Session actions",sessionMenu(p));
@@ -865,6 +913,7 @@ async function action(button){
     await input(pane,"open_link",button.dataset.url);
     showToast("Sent to TernaryCode Browser");
   }
+  else if(act==="agent-detail"&&p?.chat?.agents?.some(a=>a.key===id))modal={type:act,pane,thread:p.chat.thread,key:id};
   else if(act==="open-settings")modal={type:"settings"};
   else if(act==="close-settings")modal=null;
   else if(act==="open-spawn")openSpawn(id||p?.project_id);
@@ -967,7 +1016,7 @@ async function action(button){
   else if(act==="prepare"){
     const task=$("task").value.trim();
     if(!task){showToast("Describe the task first");return;}
-    const request="Delegate a branch to "+providers[modal.agent]+". "+task;
+    const request="Use TernaryCode agent_spawn to delegate this task to "+providers[modal.agent]+". Handle clarifications here, then report the result. "+task;
     modal=null;render();
     const el=$("prompt-input");
     if(el){el.value+=(el.value?"\n":"")+request;el.focus();edited(el);}

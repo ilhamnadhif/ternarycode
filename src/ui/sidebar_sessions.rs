@@ -51,13 +51,9 @@ impl App {
         }
         while let Some(((tab, pane, first_in_tab), path)) = stack.pop() {
             let nested = children.remove(&pane).unwrap_or_default();
-            let sub = self.subagent_summary(pane);
-            let expandable = !nested.is_empty() || sub.is_some();
+            let expandable = !nested.is_empty();
             lines.push(Line::Session { project, tab, pane, first_in_tab, path: path.clone(), expandable });
             if !expandable || self.sidebar_folded.contains(&format!("session:{pane}")) { continue; }
-            if let Some((done, total)) = sub {
-                lines.push(Line::Subagents { parent: pane, path: path.child(nested.is_empty()), done, total });
-            }
             for (i, &row) in nested.iter().enumerate().rev() {
                 stack.push((row, path.child(i+1 == nested.len())));
             }
@@ -265,31 +261,6 @@ pub(super) fn paint_session_row(ui: &Ui, body: Rect, s: &SessionRow, hover: bool
     let ink = if s.on || hover { p.text } else if terminal { p.text_muted } else { style::over(p.text, p.text_muted, 0.25) };
     let font = if terminal { style::mono(cols.title-0.5) } else { style::medium(cols.title) };
     clipped(&painter, x, right, title_y, &s.title, font, ink);
-}
-
-pub(super) fn paint_subagents(ui: &Ui, body: Rect, hover: bool, done: usize, total: usize, cols: Columns, p: &style::Palette) {
-    let painter = ui.painter_at(body);
-    if hover { painter.rect_filled(body, 7, p.hover); }
-    let color = Role::Subagent.color(p);
-    let av = cols.avatar(body);
-    let cy = av.center().y;
-    painter.text(av.center(), Align2::CENTER_CENTER, icons::SPARKLE, style::icon_font(cols.icon), color);
-    let x = av.right()+cols.gap;
-    let count = painter.text(body.right_center()-vec2(cols.pad,0.0), Align2::RIGHT_CENTER,
-        format!("{done}/{total}"), style::mono(cols.data), p.text_muted);
-    let mut end = count.left()-7.0;
-    let w = if cols.wide { 32.0 } else { 22.0 };
-    if end-x >= w + cols.title*6.0 {
-        let mut track = Rect::from_min_size(pos2(end-w,cy-2.0),vec2(w,4.0));
-        painter.rect_filled(track, 2, style::soft(color, 0.2));
-        if done > 0 {
-            track.max.x = track.min.x + w * done as f32 / total as f32;
-            painter.rect_filled(track, 2, color);
-        }
-        end -= w+7.0;
-    }
-    let label = if total == 1 { t("Subagent") } else { t("Subagents") };
-    clipped(&painter, x, end, cy, label, style::medium(cols.title), color);
 }
 
 #[cfg(test)]

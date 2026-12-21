@@ -24,6 +24,7 @@ use crate::ui::chat_autocomplete::{
 };
 use crate::ui::{agent_logo, icons, style};
 
+mod agents;
 mod models;
 mod overview;
 mod rich_text;
@@ -91,9 +92,8 @@ impl App {
             self.render_chat_search_bar(ui, pane, rect);
             return;
         }
-        let show_tree = self.session_parent(pane).is_some() || self.team.children(pane).next().is_some()
-            || self.panes.values().any(|p| p.branch.is_some_and(|b| b.source == Some(pane)))
-            || self.subagent_summary(pane).is_some();
+        let show_tree = self.session_parent(pane).is_some()
+            || self.panes.values().any(|p| p.branch.is_some_and(|b| b.source == Some(pane)));
         let Some(chat) = self.chats.get_mut(&pane) else { return };
         let button = |r: Rect, tag: &str, tip: &str, raised: bool| {
             let response = ui.interact(r, Id::new((pane, tag)), Sense::click())
@@ -175,6 +175,18 @@ impl App {
             self.ensure_chat_driver(pane_id);
         }
 
+        // A restored worker has no tab of its own to reconnect its driver.
+        let restored: Vec<_> = self.team.children(pane_id).filter(|&id| self.team.inline(id)
+            && self.team.state(id) == Some("restored")
+            && self.chats.get(&id).is_some_and(|c| c.driver.is_none() && c.last_error.is_none()
+                && c.session_id.is_some() && !c.handoff_syncing)).collect();
+        for child in restored { self.ensure_chat_driver(child); }
+        let tasks = self.inline_tasks(pane_id);
+        let rect = if let Some(chat) = self.chats.get_mut(&pane_id) {
+            agents::inspector(ui, rect, chat.agent, &tasks, &mut chat.agents, is_focused)
+        } else { rect };
+        if rect.width() < 1.0 { return; }
+
         // The worker stays connected while the parent controls it. Render the native feed
         // without composer, retry buttons, shortcuts or attachment drop targets.
         if self.team.read_only(pane_id) {
@@ -195,7 +207,7 @@ impl App {
                     else if self.chats[&pane_id].driver_ready { t("Waiting for a task") } else { t("Connecting…") };
                 ui.painter_at(feed).text(feed.center(), Align2::CENTER_CENTER, label, style::medium(14.0), style::pal(ui).text_muted);
             } else {
-                self.render_chat_feed(ui, pane_id, feed, pad, width);
+                self.render_chat_feed(ui, pane_id, feed, pad, width, &tasks);
             }
             return;
         }
@@ -268,6 +280,13 @@ impl App {
             })
             .unwrap_or((None, None, MIN_INPUT_H, false, false, false));
 
+        let owner = self.inline_approval(pane_id).unwrap_or(pane_id);
+        let approval = if owner == pane_id { approval } else {
+            self.chats.get(&owner).and_then(|child| child.pending_approval.clone()).map(|mut app| {
+                app.title = format!("{} · {}", self.panes[&owner].name(), app.title);
+                app
+            })
+        };
         let bar_h = 32.0;
         let chips_h = if has_img_attachments {
             50.0
@@ -342,7 +361,7 @@ impl App {
                 .layout(format!("$ {}", app.detail.trim()), style::mono(12.0), p.text, cmd_wrap_w);
             let est = (16.0 + 22.0 + 10.0 + (cmd_g.size().y.ceil() + 22.0).clamp(40.0, 100.0) + 12.0 + 32.0 + 16.0)
                 .clamp(146.0, 260.0);
-            Some((Id::new(("chat-card-h-app", pane_id, &app.request_id)), est))
+            Some((Id::new(("chat-card-h-app", owner, &app.request_id)), est))
         } else if let Some(ref q) = question {
             let step = active_q_step.min(q.questions.len().saturating_sub(1));
             let opt_n = q.questions.get(step).map_or(1, |qi| qi.options.len().clamp(1, 6));
@@ -386,7 +405,7 @@ impl App {
         }
 
         // 2. Editorial Message Feed (pixel-aligned to `col_left..col_right`!)
-        self.render_chat_feed(ui, pane_id, feed_rect, side_pad, col_w);
+        self.render_chat_feed(ui, pane_id, feed_rect, side_pad, col_w, &tasks);
 
         // Very short split panes do not have a header.
         if body.top() == rect.top() && self.chats.get(&pane_id).is_some_and(|c| c.search_open) {
@@ -394,7 +413,7 @@ impl App {
         }
 
         if let (Some(app), Some(cr), Some((cid, _))) = (approval.as_ref(), card_rect, card_key_and_est) {
-            self.render_approval_card(ui, pane_id, cr, cid, app);
+            self.render_approval_card(ui, owner, cr, cid, app);
         } else if let (Some(q), Some(cr), Some((cid, _))) = (question.as_ref(), card_rect, card_key_and_est) {
             let kb_nav = is_focused
                 && !self.overlay_open()
@@ -736,9 +755,10 @@ impl App {
         feed_rect: Rect,
         side_pad: f32,
         col_w: f32,
+        tasks: &[crate::inline_agents::Task],
     ) {
         let p = style::pal(ui);
-        let is_empty = self.chats.get(&pane_id).is_some_and(|c| c.items.is_empty() && c.plan.is_empty());
+        let is_empty = tasks.is_empty() && self.chats.get(&pane_id).is_some_and(|c| c.items.is_empty() && c.plan.is_empty());
 
         if is_empty {
             let Some(chat) = self.chats.get_mut(&pane_id) else { return };
@@ -899,7 +919,10 @@ impl App {
                             &p,
                             &feed_thumbs,
                             &mut feed_actions,
+                            tasks,
                         );
+                        let unanchored = tasks.partition_point(|a| a.anchor.is_none());
+                        agents::group(ui, &mut chat.agents, &tasks[..unanchored], &p);
                         if !chat.plan.is_empty() || chat.plan_execution_mode().is_some() {
                             ui.add_space(18.0);
                             feed_actions.approve_plan = Self::render_plan_card(ui, chat, col_w, &p);
@@ -2604,12 +2627,14 @@ impl App {
                         #[cfg(not(debug_assertions))]
                         let _ = tag;
                         if resp.clicked() {
-                            self.actions.push(Action::ChatResolveApproval {
-                                pane: pane_id,
-                                request_id: app.request_id.clone(),
-                                decision,
-                                option_id: option.map(|o| o.id.clone()),
-                            });
+                            let opt = option.map(|o| o.id.clone());
+                            if self.team.inline(pane_id) {
+                                self.chat_resolve_approval(pane_id, app.request_id.clone(), decision, opt);
+                            } else {
+                                self.actions.push(Action::ChatResolveApproval {
+                                    pane: pane_id, request_id: app.request_id.clone(), decision, option_id: opt,
+                                });
+                            }
                         }
                     }
                 });
@@ -4838,6 +4863,7 @@ fn render_chat_items(
     p: &style::Palette,
     thumbs: &std::collections::HashMap<std::path::PathBuf, (egui::TextureId, [usize; 2])>,
     actions_out: &mut FeedActions,
+    tasks: &[crate::inline_agents::Task],
 ) {
     const ROW_GAP: f32 = 16.0;
     const OVERSCAN: f32 = 320.0;
@@ -4866,8 +4892,11 @@ fn render_chat_items(
     let mut skip_h = 0.0_f32;
 
     for (row_idx, row) in rows.iter().enumerate() {
+        let key = Some(row.key);
+        let group = &tasks[tasks.partition_point(|a| a.anchor < key)..tasks.partition_point(|a| a.anchor <= key)];
         let gap_after = if row_idx + 1 < rows_len { ROW_GAP } else { 0.0 };
         let visible = (y + row.est_h >= vp_min_y - OVERSCAN && y <= vp_max_y + OVERSCAN)
+            || !group.is_empty()
             || row.has_search_target
             || (row_idx + 1 == rows_len && (stick || !chat.scrolled_up))
             || (cfg!(debug_assertions) && row_idx == 0);
@@ -4909,6 +4938,7 @@ fn render_chat_items(
                     thumbs,
                     actions_out,
                 );
+                agents::group(ui, &mut chat.agents, group, p);
             },
         );
         let actual_h = row_resp.response.rect.height().max(1.0);
