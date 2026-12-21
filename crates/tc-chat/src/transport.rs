@@ -268,7 +268,7 @@ pub fn std_command(program: &str, args: &[&str], env_path: Option<&str>) -> std:
     let mut cmd = {
         use std::os::windows::process::CommandExt;
         // Command handles .cmd/.bat quoting, including a spaced path AND spaced arguments.
-        let mut c = std::process::Command::new(&resolved);
+        let mut c = windows_command(&resolved, &merged_path);
         c.args(args);
         c.creation_flags(0x0800_0000);
         c
@@ -313,7 +313,7 @@ impl NdjsonProcess {
         };
         let resolved = resolve_executable(program, Some(&merged_path));
 
-        let mut cmd = build_command(&resolved, args);
+        let mut cmd = build_command(&resolved, args, &merged_path);
         cmd.current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -475,7 +475,35 @@ fn is_executable_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn build_command(resolved: &Path, args: &[String]) -> Command {
+// Rust rejects multiline arguments to batch files. The npm launchers forward to Node
+// anyway, so pass the original argv directly for known provider entry points. Keep
+// custom shims and native installers on their own launch paths.
+#[cfg(windows)]
+fn windows_command(resolved: &Path, path: &str) -> std::process::Command {
+    use std::process::Command as StdCommand;
+    let name = resolved.file_name().and_then(OsStr::to_str).unwrap_or_default();
+    let entry = match name.to_ascii_lowercase().as_str() {
+        "codex.cmd" => r"node_modules\@openai\codex\bin\codex.js",
+        "claude.cmd" => r"node_modules\@anthropic-ai\claude-code\cli.js",
+        _ => return StdCommand::new(resolved),
+    };
+    if let Some(dir) = resolved.parent()
+        && dir.join(entry).is_file()
+        && std::fs::read_to_string(resolved).is_ok_and(|s| s.contains(&format!(r#""%dp0%\{entry}" %*"#)))
+    {
+        let local = dir.join("node.exe");
+        let node = if local.is_file() { local } else { resolve_executable("node.exe", Some(path)) };
+        let mut cmd = StdCommand::new(node);
+        cmd.arg(dir.join(entry));
+        return cmd;
+    }
+    StdCommand::new(resolved)
+}
+
+fn build_command(resolved: &Path, args: &[String], _path: &str) -> Command {
+    #[cfg(windows)]
+    let mut cmd = Command::from(windows_command(resolved, _path));
+    #[cfg(not(windows))]
     let mut cmd = Command::new(resolved);
     cmd.args(args);
     cmd
@@ -486,6 +514,27 @@ pub use tc_core::agent::split_command_line;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn npm_node_launch_preserves_multiline_config_and_leaves_custom_shims_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("node tools");
+        let entry = r"node_modules\@openai\codex\bin\codex.js";
+        let js = bin.join(entry);
+        std::fs::create_dir_all(js.parent().unwrap()).unwrap();
+        std::fs::write(&js, "").unwrap();
+        let shim = bin.join("codex.cmd");
+        std::fs::write(&shim, "@echo custom").unwrap();
+        assert_eq!(windows_command(&shim, "").get_program(), shim);
+        std::fs::write(&shim, format!(r#""%_prog%" "%dp0%\{entry}" %*"#)).unwrap();
+        let node = bin.join("node.exe");
+        std::fs::write(&node, "").unwrap();
+        let config = "developer_instructions=\"\"\"one\nline & two\"\"\"";
+        let cmd = std_command(shim.to_str().unwrap(), &["-c", config], None);
+        assert_eq!(cmd.get_program(), node);
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), [js.as_os_str(), OsStr::new("-c"), OsStr::new(config)]);
+    }
 
     #[cfg(windows)]
     #[tokio::test]
@@ -500,7 +549,7 @@ mod tests {
             std::fs::write(&shim, "@echo off\r\necho %~1\r\n").unwrap();
             assert_eq!(resolve_executable("tc-test-cli", Some(path)), shim);
             let blocking = std_command("tc-test-cli", &["two words"], Some(path)).output().unwrap();
-            let asynchronous = build_command(&shim, &["two words".into()]).output().await.unwrap();
+            let asynchronous = build_command(&shim, &["two words".into()], path).output().await.unwrap();
             for output in [blocking, asynchronous] {
                 assert!(output.status.success(), "{output:?}");
                 assert_eq!(output.stdout, b"two words\r\n");
