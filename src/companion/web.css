@@ -236,3 +236,21 @@ details[open]>summary>.arrow{transform:rotate(90deg)}
 .question .primary{white-space:nowrap;flex:none}#write-in{min-width:0;flex:1}
 #task{padding:12px;display:block}.sheet .item .g{overflow-wrap:anywhere}
 .engine .muted,.seg button[data-act=effort]{text-transform:capitalize}
+
+.project-group>[data-act=group]{width:100%;min-height:44px;gap:7px;padding:8px 18px 5px;font-size:14px;font-weight:600;color:var(--soft)}
+.project-group>[data-act=group] i{font-size:14px}
+.project-group>[data-act=group] span{color:var(--mut);font-weight:400;font-variant-numeric:tabular-nums}
+.project-group+.project-group{border-top:1px solid var(--b)}
+.project-group .repo:last-child{border-bottom:0}
+.usage-heading{color:var(--mut);font-size:12px;font-weight:500;padding:6px 9px 9px}
+.sheet .usage-option{min-height:68px;padding:10px 9px;gap:8px;border-radius:10px;border:0}
+.sheet .usage-option:not(.on){border-radius:0}.usage-option:not(.on)+.usage-option:not(.on){box-shadow:0 -1px var(--b)}
+.sheet .usage-option.on{color:var(--blue);background:color-mix(in srgb,var(--action) 14%,var(--panel))}
+.usage-name{font-weight:550;gap:5px}.usage-name i{font-size:16px}
+.usage-windows{flex:none;display:grid;gap:4px;font-variant-numeric:tabular-nums;font-size:12px;color:var(--mut);text-align:right}
+.usage-window{display:grid;grid-template-columns:auto 14px 36px;gap:5px;align-items:center}
+.usage-window b:not(.amber){color:var(--fg)}
+.usage-window .ring{width:14px;height:14px;background:conic-gradient(var(--blue) var(--pct),var(--line) 0)}
+.usage-window:has(.amber) .ring{background:conic-gradient(var(--amber) var(--pct),var(--line) 0)}
+@container(max-width:365px){.project-group>[data-act=group]{padding-inline:12px}.usage-option small{font-size:12px}.sheet .usage-option,.usage-heading{padding-inline:5px}}
+button.identity{width:100%;min-height:42px}.identity .mono{flex:none;white-space:nowrap}.identity>i{font-size:14px;color:var(--mut)}

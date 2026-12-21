@@ -129,7 +129,7 @@ pub(super) struct Meter {
 }
 
 /// The bar's colour: the rate-limit colour from 90 %, amber from 70 % (`amber`), else the accent.
-fn meter_color(pct: f32, amber: bool, p: &style::Palette) -> Color32 {
+pub(super) fn meter_color(pct: f32, amber: bool, p: &style::Palette) -> Color32 {
     if pct >= 90.0 {
         p.rate_limited
     } else if amber && pct >= 70.0 {

@@ -95,6 +95,7 @@ pub struct CompanionSnapshot {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct CompanionProject {
+    pub active: bool,
     pub id: ProjectId,
     pub name: String,
     pub branch: Option<String>,

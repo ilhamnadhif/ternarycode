@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::profiles_ui::{Meter, meter_color, profile_meters};
 use tc_chat::ModelOption;
 
 const PROVIDERS: [AgentKind; 3] = [AgentKind::Codex, AgentKind::Claude, AgentKind::Antigravity];
@@ -22,7 +23,7 @@ struct Provider {
 
 struct Account {
     id: String,
-    remaining: [Option<f32>; 2],
+    meters: Vec<Meter>,
 }
 
 impl App {
@@ -43,12 +44,11 @@ impl App {
                 self.preferred_profile_for(kind, Some(source.project)).map(|pr| pr.id)
             };
             let accounts = profiles.iter().filter(|pr| pr.agent == kind && pr.enabled).map(|pr| {
-                let remaining = self.profiles_rt.get(&pr.id)
-                    .filter(|rt| rt.fresh_quota(crate::profiles::now_unix_secs()))
+                let meters = self.profiles_rt.get(&pr.id)
                     .filter(|_| kind != AgentKind::Antigravity || self.is_agy_profile_active(&pr.id))
-                    .map(|rt| [rt.quota_5h_used_pct(pr),rt.quota_weekly_used_pct(pr)])
-                    .unwrap_or_default().map(|used| used.map(|pct| 100.0-pct));
-                Account { id: pr.id.clone(), remaining }
+                    .map(|rt| profile_meters(pr, rt, crate::profiles::now_unix_secs()))
+                    .unwrap_or_default();
+                Account { id: pr.id.clone(), meters }
             }).collect();
             Provider { agent: kind, profile, accounts }
         });
@@ -143,7 +143,7 @@ impl App {
                         if show_heading {
                             ui.painter().text(pos2(right.left()+8.0,heading),Align2::LEFT_CENTER,t("Account"),style::medium(12.0),p.text_muted);
                             if right.width() > 195.0 {
-                                ui.painter().text(pos2(right.right()-10.0,heading),Align2::RIGHT_CENTER,t("5h left      Week left"),FontId::proportional(11.0),p.text_muted);
+                                ui.painter().text(pos2(right.right()-10.0,heading),Align2::RIGHT_CENTER,t("Used"),FontId::proportional(11.0),p.text_muted);
                             }
                         }
                         ScrollArea::vertical().id_salt(("chat-accounts",pane,provider.agent)).auto_shrink([false,true]).show(&mut column, |ui| {
@@ -161,17 +161,25 @@ impl App {
                                 truncated_label(&painter,r.left_center()+vec2(9.0,0.0),r.width()-if meters { 147.0 } else { 34.0 },&account.id,style::medium(12.0),fg);
                                 if selected { painter.text(r.right_center()-vec2(if meters { 126.0 } else { 12.0 },0.0),Align2::CENTER_CENTER,icons::CHECK,style::icon_font(12.0),fg); }
                                 if meters {
-                                    for (i,left) in account.remaining.iter().enumerate() {
-                                        let x = r.right()-if i == 0 { 83.0 } else { 32.0 };
-                                        let color = if left.is_some_and(|v| v <= 15.0) { p.warn } else { p.text_muted };
-                                        painter.text(pos2(x,r.center().y-3.0),Align2::CENTER_CENTER,
-                                            left.map_or_else(|| "—".into(),|v| format!("{v:.0}%")),style::medium(11.0),color);
-                                        if let Some(v) = left {
-                                            let mut track = Rect::from_min_size(pos2(x-19.0,r.bottom()-8.0),vec2(38.0,2.5));
-                                            painter.rect_filled(track,2,p.border);
-                                            track.set_width(38.0*v/100.0);
-                                            painter.rect_filled(track,2,if *v <= 15.0 { p.warn } else { p.ok });
+                                    let mut x = r.right() - 6.0;
+                                    if account.meters.is_empty() {
+                                        painter.text(pos2(x, r.center().y), Align2::RIGHT_CENTER, "—", style::medium(11.0), p.text_muted);
+                                    }
+                                    for meter in account.meters.iter().rev() {
+                                        let label = &meter.label;
+                                        let value = meter.pct.map_or_else(|| "—".into(), |v| format!("{}%", crate::profiles::quota_percent(v)));
+                                        let color = if meter.pct.is_some_and(|v| v >= 90.0) { p.rate_limited } else { p.text_muted };
+                                        painter.text(pos2(x-27.0, r.center().y-3.0), Align2::CENTER_CENTER,
+                                            format!("{label} {value}"), style::medium(11.0), color);
+                                        if let Some(used) = meter.pct {
+                                            let mut track = Rect::from_min_size(pos2(x-49.0, r.bottom()-8.0), vec2(44.0, 2.5));
+                                            painter.rect_filled(track, 2, p.border);
+                                            if used > 0.0 {
+                                                track.set_width(44.0 * used / 100.0);
+                                                painter.rect_filled(track, 2, meter_color(used, false, p));
+                                            }
                                         }
+                                        x -= 57.0;
                                     }
                                 }
                                 if response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&account.id).clicked() {

@@ -2395,7 +2395,8 @@ impl App {
 
     /// Builds a JSON-serializable snapshot of workspace projects, sessions, live streaming output,
     /// profile telemetry, and alerts for the Mobile Companion.
-    pub fn build_companion_snapshot(&self) -> CompanionSnapshot {
+    pub fn build_companion_snapshot(&mut self) -> CompanionSnapshot {
+        self.refresh_active_projects();
         let now = Instant::now();
         let profiles_cfg = self.effective_profiles();
         let secrets = self.known_profile_secrets();
@@ -2455,6 +2456,7 @@ impl App {
                     })
                     .collect();
                 CompanionProject {
+                    active: self.sidebar_active_until.contains_key(&pr.id),
                     id: pr.id,
                     name: pr.name.clone(),
                     branch: pr.git.as_ref().map(|g| g.branch.clone()),

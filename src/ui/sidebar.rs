@@ -872,9 +872,8 @@ impl App {
 
     /// Root projects currently under the sidebar's Active group: something runs, waits, or can be
     /// resumed in them or their worktrees now (the Grid's rule), or did less than `active_linger`
-    /// ago. While `hold` (pointer over the list, or typing in search) the set stays put so rows
-    /// never jump under the cursor.
-    fn sidebar_active(&mut self, hold: bool) -> std::collections::HashSet<tc_core::ProjectId> {
+    /// ago. Companion also refreshes this when the desktop sidebar is hidden.
+    pub(crate) fn refresh_active_projects(&mut self) {
         use super::grid::Activity;
         let now = std::time::Instant::now();
         let linger = active_linger();
@@ -899,6 +898,11 @@ impl App {
         if let Some(d) = wake {
             self.ctx.request_repaint_after(d);
         }
+    }
+
+    // Freeze grouping during pointing and search only on the desktop.
+    fn sidebar_active(&mut self, hold: bool) -> std::collections::HashSet<tc_core::ProjectId> {
+        self.refresh_active_projects();
         let live: std::collections::HashSet<tc_core::ProjectId> = self.sidebar_active_until.keys().copied().collect();
         if hold {
             self.sidebar_hold.get_or_insert(live).clone()

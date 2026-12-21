@@ -64,14 +64,14 @@ printf '#!/bin/sh\nprintf "  Local:   http://localhost:%%s/\\n" "$1"\nexec nc -l
 printf 'png' > "$WORK/drop me.png"
 
 # Native panes use isolated JSON protocol processes and never invoke installed agents.
-if [ -z "$ONLY" ] || [[ "native-chat native-chat-find native-chat-panels native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-limit native-chat-limit-late native-chat-limit-missing native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close companion-web-chat companion-web-links grid-resume-2 grid-resume-3 quit-restore-2" == *"$ONLY"* ]]; then
+if [ -z "$ONLY" ] || [[ "native-chat native-chat-find native-chat-panels native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-limit native-chat-limit-late native-chat-limit-missing native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close companion-web-chat companion-web-links companion-web-usage grid-resume-2 grid-resume-3 quit-restore-2" == *"$ONLY"* ]]; then
     export TERNARYCODE_DEV_CHAT_BIN="$WORK/native"
     mkdir -p "$WORK/native"
     for cli in codex claude agy; do
         cp scripts/e2e-native-chat.py "$WORK/native/$cli"
         chmod +x "$WORK/native/$cli"
     done
-    for scenario in native-chat native-chat-find native-chat-panels native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close companion-web-chat companion-web-links grid-resume-2 grid-resume-3 quit-restore-2; do
+    for scenario in native-chat native-chat-find native-chat-panels native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close companion-web-chat companion-web-links companion-web-usage grid-resume-2 grid-resume-3 quit-restore-2; do
         mkdir -p "$WORK/data-$scenario"
         cat > "$WORK/data-$scenario/settings.json" <<JSON
 {"presets":[
@@ -114,6 +114,39 @@ PYLINK
         links="click chat-link-0;; wait-panel shown;; wait-browser ?source=word&v=1#cite;; action show-browser;; wait-panel hidden;; click chat-link-1;; wait-browser ?source=mendeley;; wait-page-count 1"
         remote="action open-companion-web;; wait-browser TernaryCode Companion;; wait-web !!document.querySelector('[data-act=focus]') => true;; web-click document.querySelector('[data-act=focus]');; wait-web document.querySelectorAll('.answer .web-link').length === 2 => true;; web-click document.querySelector('[data-act=preview]');; wait-web document.querySelector('.sheet pre')?.innerText.includes('notes v1') => true;; web-click document.querySelector('[data-act=close-settings]');; web-click document.querySelector('.answer .web-link');; wait-browser ?source=word&v=1#cite;; wait-page-count 2"
         run companion-web-links 65 "$reply;; $links;; $remote;; action toggle-companion;; quit"
+    fi
+    if [ "$(uname)" = Darwin ] && { [ -z "$ONLY" ] || [[ "companion-web-usage" == *"$ONLY"* ]]; }; then
+        # Start the chat in beta after opening idle alpha. Compare usage in both account pickers.
+        uhome="$WORK/companion-accounts"
+        python3 - "$WORK/data-companion-web-usage/settings.json" "$uhome" <<'PYUSAGE'
+import json, pathlib, socket, sys, time
+data = json.load(open(sys.argv[1]))
+data["profiles"] = []
+now = int(time.time())
+samples = [[(300, 0), (10080, 21)], [(43200, 96)], [(300, 20), (10080, 46)]]
+for idx, windows in enumerate(samples + [[]] * 8):
+    home = pathlib.Path(sys.argv[2]) / f"chatgpt{idx+1}"
+    folder = home / "sessions/2026/12/01"
+    folder.mkdir(parents=True)
+    (home / "auth.json").write_text(json.dumps(dict(access_token="fixture")))
+    limits = dict(plan_type="free" if len(windows)==1 else "team")
+    for key, (minutes, used) in zip(["primary", "secondary"], windows):
+        limits[key] = dict(used_percent=used, window_minutes=minutes, resets_at=now+minutes*60)
+    (folder / "rollout.jsonl").write_text(json.dumps(dict(payload=dict(rate_limits=limits))))
+    data["profiles"].append(dict(id=home.name, name=f"ChatGPT / Codex {idx+1}", account_hint=f"long-example-address-{idx+1}@example.test", agent="codex",config_dir=str(home),fallback_order=idx+1))
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    data["companion"] = dict(port=sock.getsockname()[1],relay_enabled=False,enabled=False)
+with open(sys.argv[1],"w") as f:
+    json.dump(data,f)
+PYUSAGE
+        desktop="$start;; action add-project $P2;; sleep 1300;; action new-chat;; wait-chat-ready;; expect-chat-profile chatgpt1;; wait-shown usage-peak:chatgpt1:21;; wait-shown chat-trigger-model;; sleep 750;; click chat-trigger-model;; wait-shown chat-account;; sleep 400;; click chat-account;; wait-shown chat-option-chatgpt3;; sleep 350;; shot usage-desktop-picker;; key esc"
+        connect="action toggle-companion;; sleep 900;; action open-companion-web;; wait-browser TernaryCode Companion;; wait-web document.querySelector('.project-group .repohead b')?.textContent === 'beta' => true;; wait-web document.querySelector('[data-group=idle] .repohead b')?.textContent === 'alpha' => true;; web-shot usage-projects"
+        groups="web-click document.querySelector('[data-act=group][data-id=idle]');; wait-web !document.querySelector('[data-group=idle] .repo') => true;; web-click document.querySelector('[data-act=group][data-id=idle]');; wait-web !!document.querySelector('[data-group=idle] .repo') => true"
+        picker="web-click document.querySelector('[data-group=active] [data-act=focus]');; wait-web !!document.querySelector('[data-act=engine]') => true;; web-click document.querySelector('[data-act=engine]');; wait-web !!document.querySelector('[data-act=profiles]') => true;; web-click document.querySelector('[data-act=profiles]');; wait-web document.querySelectorAll('.usage-option').length === 11 => true"
+        meters="wait-web document.querySelector('.usage-option.on .usage-windows')?.textContent === '5h0%Wk21%' => true;; wait-web document.querySelector('.usage-option[data-id=chatgpt2] .usage-windows')?.textContent === '30d96%' => true;; wait-web usedPercent(99.99) === 99 && usedPercent(100) === 100 && usageSummary({}) === '' => true;; sleep 350;; web-shot usage-phone-picker;; web-click document.querySelector('[data-act=close-settings]');; wait-web !!document.querySelector('[data-act=open-accounts]') => true;; web-click document.querySelector('[data-act=open-accounts]');; wait-web document.querySelectorAll('.usage-option').length === 11 => true"
+        narrow="web-log document.getElementById('phone').style.width='320px';; wait-web [...document.querySelectorAll('.usage-option')].every(el=>el.clientWidth>=240 && el.scrollWidth<=el.clientWidth) => true;; wait-web document.querySelector('.usage-option[data-id=chatgpt11] .usage-windows').textContent === '—' => true;; web-shot usage-narrow;; web-click document.querySelector('.usage-option[data-id=chatgpt2]');; wait-web document.querySelector('[data-act=profiles]')?.innerText.includes('30d 96%') => true"
+        TERNARYCODE_AGENT_HOME="$uhome" run companion-web-usage 75 "$desktop;; $connect;; $groups;; $picker;; $meters;; $narrow;; action toggle-companion;; quit"
     fi
     if [ "$(uname)" = Darwin ] && { [ -z "$ONLY" ] || [[ "companion-web-chat" == *"$ONLY"* ]]; }; then
         # The installed WebKit view connects to an isolated desktop, including

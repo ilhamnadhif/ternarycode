@@ -242,12 +242,25 @@ const git=name=>name?'<span class="row tiny git">'+i("GIT_BRANCH")+clip(name)+'<
 const pencil=p=>icon("open-spawn","NOTE_PENCIL","New or resume in "+p.name,"write",p.id);
 function projects(){
   const panes=pr=>state.panes.filter(s=>s.project_id===pr.id);
-  return state.projects.map((p,j)=>{
+  const groups={active:[],idle:[]};
+  for(const [index,p] of state.projects.entries()){
+    groups[p.active?"active":"idle"].push({p,index});
+  }
+  function repo({p,index}){
     const list=panes(p), w=p.worktrees||[], has=list.length||w.length;
-    const head=folder(colors[Math.min(j,4)])+'<b class="clip">'+esc(p.name)+'</b>'+git(p.branch)+gap;
+    const head=folder(colors[index%colors.length])+'<b class="clip">'+esc(p.name)+'</b>'+git(p.branch)+gap;
     return '<section class="repo">'+row((has?B("fold",head+i(folded.has(p.id)?"CARET_RIGHT":"CARET_DOWN"),"g",p.id):row(head,"g"))+pencil(p),"repohead")+
       (folded.has(p.id)?"":tree(list)+w.map(t=>row(git(t.branch||t.name)+sub("Worktree")+gap+pencil(t),"workhead")+tree(panes(t))).join(""))+'</section>';
-  }).join("")||empty("folder","No projects","Open a project on your desktop.");
+  }
+  function group(key,title){
+    const entries=groups[key], closed=folded.has(key);
+    if(!entries.length)return "";
+    return `<section class="project-group" data-group="${key}">
+      <button type="button" data-act="group" data-id="${key}" aria-expanded="${!closed}">
+        ${i(closed?"CARET_RIGHT":"CARET_DOWN")}${title}<span>${entries.length}</span>
+      </button>${closed?"":entries.map(repo).join("")}</section>`;
+  }
+  return group("active","Active")+group("idle","Idle")||empty("folder","No projects","Open a project on your desktop.");
 }
 function inbox(){
   return state.panes.filter(attn).map(p=>'<section class="notice">'+hit(p)+
@@ -255,9 +268,29 @@ function inbox(){
     (p.prompt||p.read_only?"":B(p.rate_limit?"dismiss_limit":"seen",p.rate_limit?"Dismiss limit":"Mark seen","chip blue",p.id))+'</section>').join("")||
     empty("tray","You're all caught up","Questions, approvals and results will appear here.");
 }
+// Match the desktop's quota_percent. Only a fully spent window reads 100%.
+const usedPercent=v=>v>=100?100:Math.min(99,Math.max(0,Math.round(v)));
+function usageWindows(a){
+  return [a?.window_5h,a?.window_weekly].filter(w=>Number.isFinite(w?.used_pct))
+    .map(w=>({label:w.label==="Weekly"?"Wk":w.label,pct:usedPercent(w.used_pct)}));
+}
+const usageSummary=a=>usageWindows(a).map(w=>w.label+" "+w.pct+"%").join(" · ");
+function accountPicker(p,m){
+  const options=choices(p,m.agent).sort((a,b)=>Number(b.id===m.account)-Number(a.id===m.account));
+  if(!options.length)return sub("No available accounts.");
+  return row(g("Account")+clip("Quota used"),"usage-heading")+options.map(a=>{
+    const selected=a.id===m.account, name=a.name||a.id;
+    const hint=[a.account_hint,a.id].find(t=>t&&t!==name);
+    const meters=usageWindows(a).map(({label,pct})=>
+      `<span class="usage-window"><span>${esc(label)}</span><span aria-hidden="true" class="ring" style="--pct:${pct}%"></span><b class="${pct>=90?"amber":""}">${pct}%</b></span>`).join("");
+    return B("account",g(row(clip(name)+tick(selected),"usage-name")+(hint?sub(hint):""))+
+      '<span class="usage-windows">'+(meters||'<span aria-label="Usage unavailable">—</span>')+'</span>',
+      "item usage-option"+on(selected),a.id,[name,hint,selected?"Selected":"",meters?usageSummary(a)+" used":"Usage unavailable"].filter(Boolean).join(", "));
+  }).join("");
+}
 function meter(w){
   if(!w)return "";
-  const pct=w.used_pct==null?null:Math.round(w.used_pct);
+  const pct=w.used_pct==null?null:usedPercent(w.used_pct);
   return '<div class="cap">'+row(sub(w.label)+gap+sub(fmtReset(w.resets_at_unix)||"")+clip(pct==null?fmtTokens(w.tokens)+" tok":pct+"%"))+
     (pct==null?"":`<div class="rail"><div class="${pct>=90?'amber':'blue'}" style="width:${Math.max(0,Math.min(100,pct))}%"></div></div>`)+'</div>';
 }
@@ -268,7 +301,7 @@ function accounts(){
       const panes=state.panes.filter(p=>p.profile===a.id);
       return '<section class="quota">'+row(agentTile(provider)+g('<b class="clip">'+esc(a.name)+'</b>')+sub(a.plan_type)+`<span class="stat ${stInfo(s)[1]}">${esc(label)}</span>`)+
         sub([a.account_hint,a.tokens_in+a.tokens_out?fmtTokens(a.tokens_in+a.tokens_out)+" tok":""].filter(Boolean).join(" · "))+
-        (meter(a.window_5h)+meter(a.window_weekly)||sub(a.quota_pct!=null?Math.round(a.quota_pct)+"% remaining":"Usage unavailable"))+
+        (meter(a.window_5h)+meter(a.window_weekly)||sub(a.quota_pct!=null?usedPercent(100-a.quota_pct)+"% used":"Usage unavailable"))+
         panes.map(p=>B("focus",clip(p.project_name+" / "+paneName(p))+i("ARROW_UP_RIGHT"),"chip blue",p.id)).join("")+'</section>';
     }).join("")||empty("user","No connected accounts","Add accounts in desktop settings."));
 }
@@ -426,11 +459,13 @@ async function uploadFiles(pane,files){
 
 function chatHead(p){
   const a=profile(p.profile);
-  const quota=[a?.window_5h,a?.window_weekly].filter(w=>w?.used_pct!=null).map(w=>(/^weekly$/i.test(w.label)?"Wk":w.label)+" "+Math.round(w.used_pct)+"%").join(" · ");
+  const quota=usageSummary(a), agent=paneAgentKey(p);
+  const identity=agentTile(agent)+sub(accountName(p))+gap+`<small class="mono">${esc(connected?quota:"Reconnecting…")}</small>`;
+  const picker=p.chat&&!p.read_only&&p.supports_profiles&&choices(p,agent).length;
   return '<header class="chathead">'+icon(full?"fullscreen":"back",full?"CORNERS_IN":"CARET_LEFT","Back")+
     g("<b>"+clip(paneName(p))+"</b>"+sub([p.project_name,p.branch,p.parent_pane?"Branch":""].filter(Boolean).join(" · ")))+
     (p.chat?icon("tree","TREE_STRUCTURE","Session tree","blue"):"")+icon("more","DOTS_THREE","Session actions")+'</header>'+
-    (!full&&p.chat?row(agentTile(paneAgentKey(p))+sub(accountName(p))+gap+`<small class="mono">${esc(connected?quota:"Reconnecting…")}</small>`,"identity"):"");
+    (!full&&p.chat?(picker?B("open-accounts",identity+i("CARET_DOWN"),"identity"):row(identity,"identity")):"");
 }
 function compose(p){
   if(p.read_only)return row(i("LOCK_SIMPLE")+g("Read-only branch")+(byId(p.parent_pane)?B("focus","Open parent"+i("ARROW_UP_RIGHT"),"chip blue",p.parent_pane):""),"box");
@@ -485,11 +520,12 @@ function spawnSheet(){
     (modal.kind==="resume"?row(lbl("Recent sessions")+gap+icon("refresh","ARROWS_CLOCKWISE","Refresh"))+
       (sessions.map(s=>B("resume",agentTile(s.agent)+g(clip(s.title||s.id)+sub([s.profile,s.age].filter(Boolean).join(" · ")))+i("CARET_RIGHT"),"item",s.id)).join("")||sub("No recent sessions")):
       Object.entries(providers).map(([k,name])=>B("choose",agentTile(k)+g(name)+tick(k===modal.agent),"item",k)).join("")+
-      (accounts.length?lbl("Account")+`<select id="account"><option value="">Desktop default</option>${accounts.map(a=>`<option value="${esc(a.id)}" ${a.id===modal.account?"selected":""}>${esc(a.name)}</option>`).join("")}</select>`:"")+
+      (accounts.length?lbl("Account")+`<select id="account"><option value="">Desktop default</option>${accounts.map(a=>`<option value="${esc(a.id)}" ${a.id===modal.account?"selected":""}>${esc([a.name,usageSummary(a)].filter(Boolean).join(" · "))}</option>`).join("")}</select>`:"")+
       row(btn("spawn",modal.agent==="shell"?"Open terminal":"Start "+providers[modal.agent]+" chat","act"),"actions"));
 }
 function choices(p,agent){
-  return state.profiles.filter(a=>normalizeAgent(a.provider)===agent&&(a.id===p.profile||healthyProfilesFor(p).includes(a)));
+  const ready=new Set(healthyProfilesFor(p));
+  return state.profiles.filter(a=>normalizeAgent(a.provider)===agent&&(a.id===p.profile||ready.has(a)));
 }
 function catalog(p,a){
   return a===p.profile||!a?p.chat.models:profile(a)?.models?.length?profile(a).models:normalizeAgent(profile(a)?.provider)===paneAgentKey(p)?p.chat.models:[];
@@ -507,7 +543,7 @@ function engineSheet(p){
   }).join("");
   return searchBox("Search across providers")+providerTabs("engine-type",m.agent)+
     (!allowed?sub("No available account for this provider."):
-    item("profiles","USER_CIRCLE",a?.name||"Desktop default","",[a?.window_5h,a?.window_weekly].filter(w=>w?.used_pct!=null).map(w=>w.label+" "+Math.round(w.used_pct)+"%").join(" · "),opts.length?i("CARET_RIGHT"):"",!opts.length)+
+    item("profiles","USER_CIRCLE",a?.name||"Desktop default","",usageSummary(a),opts.length?i("CARET_RIGHT"):"",!opts.length)+
     lbl("Model")+'<div id="modelset">'+(list||sub(m.query?"No matching models":"Connect this account to load its catalog."))+'</div>'+
     (efforts.length?lbl("Reasoning effort")+seg("effort",efforts.map(t=>[t,esc(t)]),m.effort):"")+
     (moved?'<p>'+(same?"Keeps the conversation and draft.":"Shares recent context with "+esc(providers[m.agent])+".")+'</p>':"")+
@@ -558,7 +594,7 @@ function sheet(){
       "<p>Review the request in the parent chat before sending it.</p>"+btn("prepare","Prepare draft","act"));
     case "more":return panel("Session actions",sessionMenu(p));
     case "engine":return panel("Model & account",engineSheet(p));
-    case "profiles":return panel("Account",choices(p,m.agent).map(a=>item("account","USER_CIRCLE",a.name,a.id,a.account_hint,tick(a.id===m.account))).join(""));
+    case "profiles":return panel("Choose account",accountPicker(p,m));
     case "confirm":return panel("Change account?",'<p>'+esc(m.agent===paneAgentKey(p)?"Resume this conversation":"Share recent context")+" on "+esc(profile(m.account)?.name)+"?</p>"+btn("commit-config","Continue","act"));
     case "mode":return panel("Mode",c.modes.filter(x=>!x.bypass).map(x=>item("set-mode",x.id==="plan"?"MAP_TRIFOLD":"LIGHTNING",x.id==="plan"?"Plan":"Agent",x.id,"",tick(x.id===c.mode))).join(""));
     case "permission":return panel("Permissions",c.modes.filter(x=>x.id!=="plan").map(x=>item(x.bypass?"bypass":"set-mode",x.bypass?"SHIELD_WARNING":"SHIELD_CHECK",x.bypass?"Bypass":"Ask first",x.id,"",tick(x.id===c.mode))).join(""));
@@ -614,8 +650,9 @@ function render(){
   const overlay=$("overlay"), focus=document.activeElement, query=focus?.id==="search", pos=focus?.selectionStart;
   const sy=overlay.querySelector(".scroll")?.scrollTop||0;
   $("screen").inert=!!modal;
+  const sameSheet=overlay._key===modal?.type;
   if(patch(overlay,sheet(),modal?.type)){
-    if(lastSheet===modal&&modal){
+    if(lastSheet===modal&&modal&&sameSheet){
       overlay.querySelector(".scroll").scrollTop=sy;
       if(query&&$("search")){$("search").focus();$("search").setSelectionRange(pos,pos);}
     }else if($("search")&&modal?.type!=="engine")$("search").focus();
@@ -721,13 +758,19 @@ async function action(button){
     await post(`/api/pane/${pane}/answer`,payload);
   }
   else if(act==="back"){tab=previous;full=false;opening=null;}
-  else if(act==="fold"){if(folded.has(+id))folded.delete(+id);else folded.add(+id);}
+  else if(act==="fold"||act==="group"){
+    const key=act==="fold"?+id:id;
+    if(folded.has(key))folded.delete(key);else folded.add(key);
+  }
   else if(act==="launch-kind")modal.kind=id;
   else if(act==="seen-all"){
     for(const x of state.panes.filter(x=>attn(x)&&!x.prompt&&!x.read_only&&!x.rate_limit))await input(x.id,"seen");
   }
   else if(["events","search","find","budget","attach","tree","permission","post","queue","conflict","worktree","mode"].includes(act))modal={type:act,pane,query:""};
-  else if(act==="engine"){modal={type:act,pane,query:""};selectProvider(p,paneAgentKey(p));}
+  else if(act==="engine"||act==="open-accounts"){
+    modal={type:act==="engine"?"engine":"profiles",pane,query:""};
+    selectProvider(p,paneAgentKey(p));
+  }
   else if(act==="engine-type"){selectProvider(p,id);modal.query="";}
   else if(act==="profiles")modal.type="profiles";
   else if(act==="account"){
