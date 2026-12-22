@@ -2211,8 +2211,8 @@ Fitur apa saja yang ingin disertakan?
                 let ok_align = matches!((feed, dock), (Some(f), Some(d)) if (f.left() - d.left()).abs() < 2.0 && (f.right() - d.right()).abs() < 2.0);
                 let compact = matches!((dock, devtest::rect_of("chat-composer"), devtest::rect_of("chat-btn-plus")),
                     (Some(d), Some(input), Some(plus)) if d.contains_rect(input) && d.contains_rect(plus)
-                        && (input.height()-25.0).abs() < 1.0
-                        && (plus.top()-input.bottom()-if d.width()<=570.0 {22.0} else {28.0}).abs() < 1.0);
+                        && (input.height()-21.0).abs() < 1.0
+                        && (plus.top()-input.bottom()-if d.width()<=570.0 {10.0} else {12.0}).abs() < 1.0);
                 let layout = matches!((dock,devtest::rect_of("chat-trigger-model"),devtest::rect_of("chat-trigger-effort"),
                     devtest::rect_of("chat-mic"),devtest::rect_of("chat-send"),devtest::rect_of("chat-context-ring")),
                     (Some(d),Some(model),Some(effort),Some(mic),Some(send),Some(context))

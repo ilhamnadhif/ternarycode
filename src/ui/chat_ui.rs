@@ -246,13 +246,13 @@ impl App {
 
         // Measure composer input height, optional attachment chip strip & optional floating Action Card.
         let dock = Dock::new(col_w, body.height());
-        let font_size = self.settings.chat_font_size + 2.0;
+        let font_size = self.settings.chat_font_size;
         let min_input = dock.line_height(font_size);
         let (approval, question, input_height, has_attachments, has_img_attachments, has_handoff) = self
             .chats
             .get(&pane_id)
             .map(|c| {
-                let wrap_w = (col_w - 40.0).max(1.0);
+                let wrap_w = dock.text_width(col_w);
                 let text_for_measure = if let Some(d) = &c.dictation {
                     d.text(&c.composer_text)
                 } else if c.composer_text.is_empty() {
@@ -1059,7 +1059,7 @@ impl App {
         dock: Dock,
     ) -> Option<ActiveAutocomplete> {
         let p = style::pal(ui);
-        let font_size = self.settings.chat_font_size + 2.0;
+        let font_size = self.settings.chat_font_size;
         let composer_focused = ui.ctx().memory(|m| m.has_focus(composer_id));
         let recording = self.chats.get(&pane_id).is_some_and(|c| c.dictation.is_some());
         dock.paint(ui, dock_rect, &p, composer_focused || recording, is_dragging_files);

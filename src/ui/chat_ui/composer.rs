@@ -11,17 +11,22 @@ pub(super) struct Dock {
 }
 
 impl Dock {
+    const BAR_HEIGHT: f32 = 34.0;
+    const INSET: f32 = 16.0;
+
+    pub fn text_width(self, width: f32) -> f32 { (width - 2.0 * Self::INSET).max(1.0) }
+
     pub fn new(width: f32, height: f32) -> Self {
         if height < 260.0 {
             Self { top: 5.0, gap: 3.0, bottom: 2.0, footer: 33.0, margin: 2.0 }
         } else {
-            Self { top: 18.0, gap: if width <= 570.0 { 19.0 } else { 25.0 },
-                bottom: 13.0, footer: if width <= 570.0 { 38.0 } else { 39.0 }, margin: 10.0 }
+            Self { top: 14.0, gap: if width <= 570.0 { 9.0 } else { 11.0 },
+                bottom: 10.0, footer: 35.0, margin: 8.0 }
         }
     }
 
-    pub fn fixed_height(self) -> f32 { self.top + self.gap + 40.0 + self.bottom }
-    pub fn line_height(self, size: f32) -> f32 { (size * 25.0 / 16.0).round() }
+    pub fn fixed_height(self) -> f32 { self.top + self.gap + Self::BAR_HEIGHT + self.bottom }
+    pub fn line_height(self, size: f32) -> f32 { (size * 1.5).round() }
 
     pub fn text(self, ui: &Ui, text: String, size: f32, width: f32) -> std::sync::Arc<egui::Galley> {
         let mut job = egui::text::LayoutJob::simple(text, FontId::proportional(size), style::pal(ui).text, width);
@@ -30,8 +35,8 @@ impl Dock {
     }
 
     pub fn zones(self, r: Rect, chips: f32) -> (Rect, Rect, Rect) {
-        let bar = Rect::from_min_max(r.left_bottom()+vec2(13.0,-self.bottom-40.0),r.max-vec2(13.0,self.bottom));
-        let input = Rect::from_min_max(r.min+vec2(20.0,self.top+chips),pos2(r.right()-20.0,bar.top()-self.gap));
+        let bar = Rect::from_min_max(r.left_bottom()+vec2(10.0,-self.bottom-Self::BAR_HEIGHT),r.max-vec2(10.0,self.bottom));
+        let input = Rect::from_min_max(r.min+vec2(Self::INSET,self.top+chips),pos2(r.right()-Self::INSET,bar.top()-self.gap));
         let side = if r.width() <= 570.0 { 0.0 } else { 3.0 };
         let footer = Rect::from_min_max(r.left_bottom()+vec2(side,self.footer-32.0),r.max+vec2(-side,self.footer));
         (input,bar,footer)
@@ -42,11 +47,11 @@ impl Dock {
         let edge = if drag { p.accent } else if focus { Color32::from_rgb(88,132,201) }
             else if p.is_dark() { Color32::from_rgb(57,58,65) } else { p.border_strong };
         let shadow = egui::Shadow { offset: [0,4], blur: 9, spread: 0, color: Color32::from_black_alpha(30) };
-        painter.add(shadow.as_shape(r, CornerRadius::same(20)));
-        if focus { painter.rect_stroke(r,20,Stroke::new(2.0,style::soft(p.accent,0.09)),StrokeKind::Outside); }
+        painter.add(shadow.as_shape(r, CornerRadius::same(16)));
+        if focus { painter.rect_stroke(r,16,Stroke::new(2.0,style::soft(p.accent,0.09)),StrokeKind::Outside); }
         let fill = if p.is_dark() && !style::is_translucent() { Color32::from_rgb(29,30,34) } else { dock_surface_fill(p) };
-        painter.rect_filled(r,20,fill);
-        painter.rect_stroke(r,20,Stroke::new(if drag { 1.5 } else { 1.0 },edge),StrokeKind::Inside);
+        painter.rect_filled(r,16,fill);
+        painter.rect_stroke(r,16,Stroke::new(if drag { 1.5 } else { 1.0 },edge),StrokeKind::Inside);
     }
 }
 
@@ -98,17 +103,17 @@ pub(super) fn toolbar(ui: &Ui, pane: PaneId, c: &ChatSession, bar: Rect, tr: &mu
     let y = bar.center().y;
     let narrow = bar.width() <= 544.0;
     let gap = if narrow { 2.0 } else { 4.0 };
-    let size = if narrow { 12.0 } else { 13.0 };
+    let size = 12.0;
     let fg = p.text_muted;
     let compact = bar.width() < 230.0;
-    let side = if compact { 28.0 } else { 36.0 };
+    let side = if compact { 28.0 } else { 32.0 };
     let send = centered(bar.right()-side,y,side,side);
     let resp = button(ui,pane,"chat-send",send,false);
     let fill = if running || !can_send { p.subtle } else if resp.hovered() { p.accent }
         else if p.is_dark() { Color32::from_rgb(40,117,239) } else { Color32::from_rgb(23,102,233) };
-    pt.rect_filled(send,12,fill);
+    pt.rect_filled(send,10,fill);
     if running {
-        pt.rect_filled(Rect::from_center_size(send.center(),vec2(11.0,11.0)),2,if resp.hovered(){p.err}else{p.text});
+        pt.rect_filled(Rect::from_center_size(send.center(),vec2(10.0,10.0)),2,if resp.hovered(){p.err}else{p.text});
     } else {
         let color = if can_send { Color32::WHITE } else { p.text_faint };
         let mid = send.center();
@@ -119,7 +124,7 @@ pub(super) fn toolbar(ui: &Ui, pane: PaneId, c: &ChatSession, bar: Rect, tr: &mu
         for end in head.into_iter().chain([mid+vec2(0.0,6.6)]) { pt.circle_filled(end,0.95,color); }
     }
     clicked.send = resp.on_hover_text(if running { t("Stop turn") } else { t("Send (Enter)") }).clicked();
-    let mut end = send.left()-gap-4.0;
+    let mut end = send.left()-gap-2.0;
     if crate::dictation::AVAILABLE && bar.width() >= 136.0 {
         let mic = centered(end-side,y,side,side);
         clicked.mic = button(ui,pane,"chat-mic",mic,false).on_hover_text(t("Start dictation")).clicked();
@@ -137,21 +142,21 @@ pub(super) fn toolbar(ui: &Ui, pane: PaneId, c: &ChatSession, bar: Rect, tr: &mu
     if running && can_send && bar.width() >= 207.0 {
         let label = if steer { t("Steer") } else { t("Queue") };
         let w = (pt.layout_no_wrap(label.into(),style::medium(12.0),p.text).size().x+16.0).min(76.0);
-        let r = centered(end-w,y,w,30.0);
+        let r = centered(end-w,y,w,28.0);
         clicked.queue = button(ui,pane,"chat-btn-queue",r,false).on_hover_text(label).clicked();
         pt.rect_filled(r,8,p.accent_tint);
         truncated_label(&pt,r.left_center()+vec2(8.0,0.0),w-14.0,label,style::medium(12.0),p.accent_text);
         end = r.left()-gap;
     }
-    tr.attach = centered(bar.left(),y,if compact { 27.0 } else { 34.0 },34.0);
+    tr.attach = centered(bar.left(),y,if compact { 27.0 } else { 30.0 },32.0);
     clicked.add = button(ui,pane,"chat-btn-plus",tr.attach,c.active_popover==ChatPopover::Attach)
         .on_hover_text(t("Add files or context")).clicked();
-    for v in [vec2(7.4,0.0),vec2(0.0,7.4)] {
+    for v in [vec2(6.5,0.0),vec2(0.0,6.5)] {
         pt.line_segment([tr.attach.center()-v,tr.attach.center()+v],Stroke::new(1.6,fg));
     }
     let mut x = tr.attach.right()+gap;
     if !narrow {
-        pt.vline(x+2.5,y-9.0..=y+9.0,Stroke::new(1.0,p.border_strong));
+        pt.vline(x+2.5,y-8.0..=y+8.0,Stroke::new(1.0,p.border_strong));
         x += 9.0;
     }
     let available = end-x;
@@ -160,7 +165,7 @@ pub(super) fn toolbar(ui: &Ui, pane: PaneId, c: &ChatSession, bar: Rect, tr: &mu
     let label_w = pt.layout_no_wrap(short.into(),style::medium(size),fg).size().x;
     let effort_btn = c.capabilities.supports_effort && !c.efforts.is_empty() && available >= 61.0;
     let bars = if c.efforts.len() >= 5 { 5 } else { 4 };
-    let bars_w = if bars==5 { 23.0 } else { 18.0 };
+    let bars_w = if bars==5 { 20.5 } else { 16.0 };
     let show_level = available >= label_w+85.0;
     let show_bars = bar.width() > 359.0 || !show_level;
     let ew = if effort_btn {
@@ -170,8 +175,8 @@ pub(super) fn toolbar(ui: &Ui, pane: PaneId, c: &ChatSession, bar: Rect, tr: &mu
     let room = (available-ew-gap).max(1.0);
     let logo = bar.width()>334.0 || room < 46.0;
     let pad = if narrow { 5.0 } else { 8.0 };
-    let lead = if logo { if narrow { 27.0 } else { 34.0 } } else { pad };
-    let tail = if room >= 75.0 { if narrow { 23.0 } else { 30.0 } } else { pad };
+    let lead = if logo { if narrow { 26.0 } else { 30.0 } } else { pad };
+    let tail = if room >= 75.0 { if narrow { 22.0 } else { 26.0 } } else { pad };
     let name = c.current_model_label();
     let name = name.strip_prefix("OpenCode/").unwrap_or(&name);
     let font = style::semibold(size);
@@ -182,8 +187,8 @@ pub(super) fn toolbar(ui: &Ui, pane: PaneId, c: &ChatSession, bar: Rect, tr: &mu
     let active = matches!(c.active_popover,ChatPopover::AgentModel | ChatPopover::Account(_));
     clicked.model = button(ui,pane,"chat-trigger-model",r,active).on_hover_text(tip).clicked();
     if logo {
-        let a = r.left_center()+vec2((pad+9.0).min(w*0.5),0.0);
-        agent_logo::paint(&pt.with_clip_rect(r),Rect::from_center_size(a,vec2(18.0,18.0)),c.agent,p.text,false);
+        let a = r.left_center()+vec2((pad+8.0).min(w*0.5),0.0);
+        agent_logo::paint(&pt.with_clip_rect(r),Rect::from_center_size(a,vec2(16.0,16.0)),c.agent,p.text,false);
     }
     if w-lead-tail > 12.0 { truncated_label(&pt,r.left_center()+vec2(lead,0.0),w-lead-tail+0.5,name,font,p.text); }
     if tail > pad { chevron(&pt,r.right_center()-vec2(pad+7.0,0.0),p.text_faint); }
@@ -194,7 +199,7 @@ pub(super) fn toolbar(ui: &Ui, pane: PaneId, c: &ChatSession, bar: Rect, tr: &mu
             .on_hover_text(t("Reasoning effort")).clicked();
         let mut x = r.left()+pad;
         if show_bars {
-            paint_effort_bars(&pt,pos2(x,y+7.0),effort_meter_level(&c.efforts,effort),bars,vec2(3.0,2.0),fg,p.border_strong);
+            paint_effort_bars(&pt,pos2(x,y+7.0),effort_meter_level(&c.efforts,effort),bars,vec2(2.5,2.0),fg,p.border_strong);
             x += bars_w+6.0;
         }
         if show_level { pt.text(pos2(x,y),Align2::LEFT_CENTER,short,style::medium(size),fg); }
@@ -227,7 +232,7 @@ pub(super) fn metadata(ui: &Ui, pane: PaneId, c: &ChatSession, r: Rect, tr: &mut
         ] {
             let editable = enabled && !(pop == ChatPopover::Mode && plan);
             let caret = !tiny && editable && r.width()>360.0;
-            let font = style::medium(if small { 12.0 } else { 13.0 });
+            let font = style::medium(12.0);
             let width = pt.layout_no_wrap(text.to_owned(),font.clone(),color).size().x;
             let trailing = if caret { 27.0 } else { 7.0 };
             let w = if tiny { 32.0 } else { (29.0+width+trailing).min((r.right()-left-38.0).max(32.0)) };
@@ -424,7 +429,7 @@ impl App {
         let pt = ui.painter_at(bar);
         let y = bar.center().y;
         let small = bar.width() < 240.0;
-        let side = (bar.width()/3.0-4.0).clamp(20.0,36.0);
+        let side = (bar.width()/3.0-4.0).clamp(20.0,32.0);
         let mut x = bar.right()-side;
         let accept = centered(x,y,side,side);
         x -= side+if small {2.0} else {8.0};
@@ -445,7 +450,7 @@ impl App {
                 pt.rect_filled(Rect::from_center_size(pause.center()+vec2(dx,0.0),vec2(3.0,13.0)),2,p.text);
             }
         }
-        pt.rect_filled(accept,12,if empty {p.subtle} else {p.accent});
+        pt.rect_filled(accept,10,if empty {p.subtle} else {p.accent});
         pt.text(accept.center(),Align2::CENTER_CENTER,icons::CHECK,style::icon_font(20.0),if empty {p.text_faint} else {Color32::WHITE});
         if x-bar.left() >= 65.0 {
             let dot = bar.left_center()+vec2(11.0,0.0);
@@ -453,12 +458,12 @@ impl App {
             pt.circle_filled(dot,8.0,style::soft(color,0.1));
             pt.circle_filled(dot,4.0,color);
             let secs = d.seconds();
-            pt.text(dot+vec2(13.0,0.0),Align2::LEFT_CENTER,format!("{:02}:{:02}",secs/60,secs%60),style::mono(if small {12.0}else{14.0}),p.text);
+            pt.text(dot+vec2(13.0,0.0),Align2::LEFT_CENTER,format!("{:02}:{:02}",secs/60,secs%60),style::mono(12.0),p.text);
             let n = (((x-bar.left()-90.0)/4.0) as usize).min(d.samples.len());
             let step = (x-bar.left()-90.0)/n.max(1) as f32;
             for (i,value) in d.samples[d.samples.len()-n..].iter().enumerate() {
                 let center = pos2(bar.left()+82.0+i as f32*step,y);
-                pt.rect_filled(Rect::from_center_size(center,vec2(2.5,2.0+value*31.0)),2,if paused {p.text_faint} else {p.accent_text});
+                pt.rect_filled(Rect::from_center_size(center,vec2(2.5,2.0+value*26.0)),2,if paused {p.text_faint} else {p.accent_text});
             }
         }
         if click_cancel || (empty && error.is_some()) || (done && !empty) {
