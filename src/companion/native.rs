@@ -137,6 +137,7 @@ fn page(items: &[ChatItem], secrets: &[String], budget: usize) -> Page {
         let clean = |text: &str| clipped(text, budget, secrets);
         let mut row = match item {
             ChatItem::Thinking { .. } => continue,
+            ChatItem::Steer { text, .. } => json!({"role":"user", "text":clean(text)}),
             ChatItem::User { text, attachments, .. } => json!({
                 "role":"user", "text":clean(text),
                 "files":attachments.iter().take(16).map(|f| clipped(&f.display_name, 180, secrets)).collect::<Vec<_>>()
@@ -178,6 +179,15 @@ fn page(items: &[ChatItem], secrets: &[String], budget: usize) -> Page {
     Page { items: messages, older, images }
 }
 
+// Bind a paired device's Resume action to the same session and queue head
+// it saw. Never expose attachment paths or use the clipped label as an ID.
+fn resume_token(chat: &ChatSession) -> Option<String> {
+    if chat.turn_state != TurnState::Idle || chat.queue_edit.is_some() { return None; }
+    let first = chat.queued_prompts.front()?;
+    let paths: Vec<_> = first.attachments.iter().map(|file| &file.path).collect();
+    Some(handle((thread_id(chat), chat.queued_prompts.len(), &first.text, paths)))
+}
+
 pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String], writable: bool) -> Value {
     let messages = page(&chat.items, secrets, 24 * 1024);
     let plan: Vec<_> = chat.plan.iter().take(40).map(|step| json!({
@@ -198,7 +208,9 @@ pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String], writable: bool) -
         "editable_queue":chat.queued_prompts.iter().take(10)
             .map(|q| q.attachments.is_empty() && q.text.len()<=256 && shareable(&q.text,secrets)).collect::<Vec<_>>(),
         "commands":chat.commands, "queue":queue, "bypass":tc_chat::is_bypass_mode(chat.agent, chat.mode.as_deref()),
-        "steer":chat.capabilities.supports_steer && chat.turn_state == TurnState::Running,
+        "steer":chat.can_steer(),
+        "queue_paused":chat.queue_paused || chat.turn_state == TurnState::Idle,
+        "resume_queue":if writable { resume_token(chat) } else { None },
         "items":messages.items, "older":messages.older, "thread":thread_id(chat),
         "model":chat.model, "model_label":chat.current_model_label(),
         "effort":chat.effort, "mode":chat.mode, "mode_label":chat.current_mode_label(),
@@ -242,7 +254,7 @@ impl App {
             return json!({"conflict":current});
         }
         match operation {
-            "edit-queue" => {
+            "edit-queue" if c.queue_edit.is_none() => {
                 let Ok((index, expected)) = serde_json::from_str::<(usize, String)>(&text) else { return unavailable };
                 let Some(q) = c.queued_prompts.get(index) else { return unavailable };
                 if !q.attachments.is_empty() || expected != q.text || !c.attachments.is_empty() { return unavailable; }
@@ -263,16 +275,16 @@ impl App {
                     return json!({"error":"Send or remove local attachments on desktop first."});
                 }
                 let prompt = crate::chat::QueuedPrompt { text, attachments: files };
-                if c.turn_state.is_busy() {
+                if c.should_queue() {
                     c.queued_prompts.push_back(prompt);
                 } else if !self.dispatch_detached_prompt(pane, prompt) {
                     return json!({"error":"Could not start turn. Your draft was kept."});
                 }
                 self.chats.get_mut(&pane).unwrap().composer_text.clear();
             }
-            "steer" if c.capabilities.supports_steer && c.turn_state == TurnState::Running
-                && c.driver.is_some() && !text.trim().is_empty() && files.is_empty() && c.attachments.is_empty() =>
-                self.chat_steer(pane, text),
+            "steer" if c.can_steer() && !text.trim().is_empty() && files.is_empty() => {
+                if !self.chat_steer(pane, text) { return unavailable; }
+            }
             _ => return json!({"error":"This action is no longer available."}),
         }
         let result = draft(&self.chats[&pane], &secrets, true);
@@ -284,7 +296,7 @@ impl App {
     pub(crate) fn companion_chat_action(&mut self, pane: PaneId, action: &str, value: String) {
         if self.team.read_only(pane) { return; }
         let Some(c) = self.chats.get(&pane) else { return };
-        if action == "unqueue" {
+        if action == "unqueue" && c.queue_edit.is_none() {
             if let Ok((index, text)) = serde_json::from_str::<(usize, String)>(&value)
                 && c.queued_prompts.get(index).is_some_and(|q| q.text == text)
             {
@@ -295,6 +307,8 @@ impl App {
         }
         if c.turn_state != TurnState::Idle { return; }
         match action {
+            "resume-queue" if resume_token(c).as_ref() == Some(&value)
+                && self.pane_mode(pane) == tc_core::model::PaneMode::Chat => self.resume_chat_queue(pane),
             "configure" if c.driver_ready => {
                 type Selection = (u64, Option<String>, String, Option<String>);
                 let Ok((generation, profile, model, effort)) = serde_json::from_str::<Selection>(&value) else { return };
@@ -366,6 +380,22 @@ impl App {
 mod tests {
     use super::*;
     use tc_core::agent::AgentKind;
+
+    #[test]
+    fn paired_resume_rejects_stale_or_busy_queue_heads() {
+        let mut c = ChatSession::new(AgentKind::Codex, None, None);
+        c.turn_state = TurnState::Idle;
+        c.queued_prompts.push_back(crate::chat::QueuedPrompt { text: "one".into(), attachments: vec![] });
+        let old = resume_token(&c).unwrap();
+        assert!(snapshot(&c, &[], false)["resume_queue"].is_null());
+        c.queued_prompts[0].text = "two".into();
+        assert_ne!(resume_token(&c).unwrap(), old);
+        c.queue_edit = Some((0, "three".into()));
+        assert!(resume_token(&c).is_none());
+        c.queue_edit = None;
+        c.turn_state = TurnState::Running;
+        assert!(resume_token(&c).is_none());
+    }
 
     #[test]
     fn snapshot_excludes_private_content_and_redacts_visible_text() {

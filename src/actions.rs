@@ -412,8 +412,6 @@ pub enum Action {
     ChatNewSession(PaneId),
     ChatCompact(PaneId),
     ChatPasteClipboard(PaneId),
-    /// Queues a prompt to send automatically once the currently running turn completes.
-    ChatQueuePrompt { pane: PaneId, text: String },
     /// Retries / regenerates the last user prompt in a Chat pane.
     ChatRetry(PaneId),
     /// Opens (or toggles) the in-Chat Session Switcher popover and refreshes recent sessions.

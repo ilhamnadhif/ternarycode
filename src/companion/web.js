@@ -692,16 +692,16 @@ function updateComposer(p){
     (c.effort?'<span class="muted">· '+esc(c.effort)+'</span>':"")+i("CARET_DOWN"),"engine g")+
     B("budget",`<span class="ring" style="--pct:${pct||0}%"></span>${pct==null?fmtTokens(ctx.used):pct+"%"}`,"budget","","Context usage"));
   patch($("shelf"),(d.conflict?B("conflict","Draft changed on desktop · Review","chip amber"):d.retry?B("sync","Not synced · Retry","chip amber"):"")+
-    (c.queued?B("queue",i("QUEUE")+c.queued+" queued"+i("CARET_UP"),"chip blue"):"")+
+    (c.queued?B("queue",i("QUEUE")+c.queued+(c.queue_paused?" paused":" queued")+i("CARET_UP"),c.queue_paused?"chip amber":"chip blue"):"")+
     (c.draft.local_files?sub(c.draft.local_files+" attachments on desktop"):"")+
     (files.length?row(files.map((f,j)=>B("remove-file",i("FILE")+clip(f.name)+i("X"),"chip",j)).join(""),"attachments"):""));
   const plan=c.mode==="plan", running=busy(p), bypass=c.bypass;
-  el.placeholder=running?"Follow up or steer…":"Ask anything, @ files, / commands";
+  el.placeholder=c.queued&&c.queue_paused?"Add to the paused queue…":running?"Add a follow-up…":"Ask anything, @ files, / commands";
   patch($("control"),icon("attach","PAPERCLIP","Attach or mention")+
     B("mode",(plan?"Plan":"Agent")+i("CARET_DOWN"),"chip","","Mode",!c.ready||!c.modes.some(m=>m.id==="plan"))+
     (plan?'<span class="chip soft">'+i("LOCK_SIMPLE")+"Read only</span>":
       B("permission",i(bypass?"SHIELD_WARNING":"SHIELD_CHECK")+(bypass?"Bypass":c.mode==="untrusted"?"Strict":"Ask first"),"chip permission"+(bypass?" amber":""),"","Permissions",!c.ready))+
-    gap+(running?icon("post","QUEUE","Queue or steer","act")+icon("interrupt","STOP","Stop turn","halt"):icon("send-prompt","ARROW_UP","Send","act")));
+    gap+(running?icon("post","QUEUE","Queue or steer","act")+icon("interrupt","STOP","Stop turn","halt"):c.queued?icon("send-prompt","QUEUE","Queue","act"):icon("send-prompt","ARROW_UP","Send","act")));
 }
 
 const tick=yes=>yes?i("CHECK"):"";
@@ -797,7 +797,7 @@ function sheet(){
     case "permission":return panel("Permissions",c.modes.filter(x=>x.id!=="plan").map(x=>item(x.bypass?"bypass":"set-mode",x.bypass?"SHIELD_WARNING":"SHIELD_CHECK",x.bypass?"Bypass":x.id==="untrusted"?"Strict":"Ask first",x.id,"",tick(x.id===c.mode))).join(""));
     case "bypass":return panel("Enable bypass?",'<p>Tools can edit files and run commands on your computer without asking. Only use this in trusted projects.</p>'+btn("allow-bypass","Enable bypass","danger"));
     case "post":return panel("Follow up",item("send-prompt","QUEUE","Queue","", "Send after this turn")+(c.steer&&!filesFor.has(p.id)?item("steer","LIGHTNING","Steer","","Guide the current turn"):""));
-    case "queue":return panel("Queue",c.queue.map((v,j)=>row(g(esc(v||"Attachment"))+(c.editable_queue[j]?icon("edit-queue","PENCIL_SIMPLE","Edit queued prompt","",j):"")+(!v.endsWith("…")?icon("unqueue","X","Remove","",j):""),"item")).join("")||sub("Queue empty"));
+    case "queue":return panel(c.queue_paused?"Queue paused":"Queue",(c.resume_queue?btn("resume-queue","Resume queue","act",c.resume_queue):"")+c.queue.map((v,j)=>row(g(esc(v||"Attachment"))+(c.editable_queue[j]?icon("edit-queue","PENCIL_SIMPLE","Edit queued prompt","",j):"")+(!v.endsWith("…")?icon("unqueue","X","Remove","",j):""),"item")).join("")||sub("Queue empty"));
     case "budget":return panel("Context usage",box(row(g("Current context")+clip(fmtTokens(c.context.used)+" / "+(c.context.window?fmtTokens(c.context.window):"—")))+row(g("Session tokens")+clip(fmtTokens(c.context.total))))+btn("compact","Compact context","", "",!c.ready||!!d.text));
     case "attach":return panel("Add context",item("pick-files","PAPERCLIP","Attach files","","Up to 8 files · 12 MB total")+item("insert","AT","Mention project file","@")+item("insert","COMMAND","Commands","/"));
     case "preview":return panel(m.name,(m.url?(m.blob.type==="application/pdf"?`<iframe class="report" src="${m.url}" title="PDF"></iframe>`:`<img class="report" src="${m.url}" alt="${esc(m.name)}">`):m.text?"<pre>"+esc(m.text)+"</pre>":sub("Download to view this file."))+btn("save","Download","act"));
@@ -1039,6 +1039,7 @@ async function action(button){
     if(data.draft)merge(d,data.draft);else showToast("Queue changed. Check the desktop.");
     modal=null;
   }
+  else if(act==="resume-queue"){await input(pane,"resume-queue",id);modal=null;}
   else if(act==="unqueue"){await input(pane,"unqueue",JSON.stringify([+id,p.chat.queue[+id]]));}
   else if(act==="jump"){modal=null;render();$("msg-"+id)?.scrollIntoView({block:"center"});return;}
   else if(act==="export"){

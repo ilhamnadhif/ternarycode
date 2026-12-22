@@ -91,12 +91,12 @@ pub(super) struct Buttons {
     pub effort: bool,
     pub mic: bool,
     pub send: bool,
-    pub queue: bool,
+    pub steer: bool,
+    pub stop: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn toolbar(ui: &Ui, pane: PaneId, c: &ChatSession, bar: Rect, tr: &mut ComposerTriggerRects,
-    tip: &str, running: bool, can_send: bool, steer: bool) -> Buttons {
+    tip: &str) -> Buttons {
     let mut clicked = Buttons::default();
     let p = style::pal(ui);
     let pt = ui.painter_at(bar);
@@ -107,25 +107,72 @@ pub(super) fn toolbar(ui: &Ui, pane: PaneId, c: &ChatSession, bar: Rect, tr: &mu
     let fg = p.text_muted;
     let compact = bar.width() < 230.0;
     let side = if compact { 28.0 } else { 32.0 };
-    let send = centered(bar.right()-side,y,side,side);
-    let resp = button(ui,pane,"chat-send",send,false);
-    let fill = if running || !can_send { p.subtle } else if resp.hovered() { p.accent }
-        else if p.is_dark() { Color32::from_rgb(40,117,239) } else { Color32::from_rgb(23,102,233) };
-    pt.rect_filled(send,10,fill);
-    if running {
-        pt.rect_filled(Rect::from_center_size(send.center(),vec2(10.0,10.0)),2,if resp.hovered(){p.err}else{p.text});
-    } else {
-        let color = if can_send { Color32::WHITE } else { p.text_faint };
-        let mid = send.center();
-        let stroke = Stroke::new(2.0,color);
-        pt.line_segment([mid-vec2(0.0,6.6),mid+vec2(0.0,6.6)],stroke);
-        let head = [mid-vec2(5.8,0.8),mid-vec2(0.0,6.6),mid+vec2(5.8,-0.8)];
-        pt.add(egui::Shape::line(head.to_vec(),stroke));
-        for end in head.into_iter().chain([mid+vec2(0.0,6.6)]) { pt.circle_filled(end,0.95,color); }
+    let running = c.turn_state.is_busy() && !c.can_reply_directly();
+    let queue = c.should_queue() && !c.can_reply_directly();
+    let can_send = !c.composer_text.trim().is_empty() || !c.attachments.is_empty();
+    let steer = c.can_steer() && !crate::chat::is_local_chat_command(&c.composer_text);
+    let blue = if p.is_dark() { Color32::from_rgb(46,115,237) } else { Color32::from_rgb(23,102,233) };
+    let mut end = bar.right();
+    if running || !queue {
+        let r = centered(end-side,y,side,side);
+        let resp = button(ui,pane,if running { "chat-stop" } else { "chat-send" },r,false);
+        pt.rect_filled(r,9,if running || !can_send { p.subtle } else { blue });
+        if running {
+            #[cfg(debug_assertions)]
+            crate::devtest::record("chat-send",r);
+            pt.rect_filled(Rect::from_center_size(r.center(),vec2(11.0,11.0)),2,if resp.hovered(){p.err}else{fg});
+            clicked.stop = resp.on_hover_text(t("Stop turn and pause queue")).clicked();
+        } else {
+            let mid = r.center();
+            let stroke = Stroke::new(2.0,if can_send { Color32::WHITE } else { p.text_faint });
+            pt.line_segment([mid-vec2(0.0,6.6),mid+vec2(0.0,6.6)],stroke);
+            pt.add(egui::Shape::line(vec![mid-vec2(5.8,0.8),mid-vec2(0.0,6.6),mid+vec2(5.8,-0.8)],stroke));
+            clicked.send = resp.on_hover_text(t("Send (Enter)")).clicked() && can_send;
+        }
+        end = r.left()-gap-2.0;
     }
-    clicked.send = resp.on_hover_text(if running { t("Stop turn") } else { t("Send (Enter)") }).clicked();
-    let mut end = send.left()-gap-2.0;
-    if crate::dictation::AVAILABLE && bar.width() >= 136.0 {
+    if queue {
+        let keys = bar.width() >= 470.0;
+        let mac = cfg!(target_os="macos");
+        for secondary in [false, true] {
+            if secondary && (!steer || bar.width() < 188.0) { break; }
+            let (tag, label, tip) = if secondary {
+                ("chat-btn-steer",t("Steer"),if mac { t("Guide this turn (Cmd+Enter)") } else { t("Guide this turn (Ctrl+Enter)") })
+            } else {
+                ("chat-btn-queue",t("Queue"),t("Add to the end of the queue (Enter)"))
+            };
+            let key_w = if !keys { 0.0 } else if !secondary { 21.0 } else if mac { 36.0 } else { 46.0 };
+            let w = (pt.layout_no_wrap(label.into(),style::medium(size),p.text).size().x+20.0+key_w)
+                .min((end-bar.left()-52.0).max(24.0));
+            let r = centered(end-w,y,w,side);
+            let resp = button(ui,pane,tag,r,false).on_hover_text(tip);
+            if secondary {
+                clicked.steer = resp.clicked() && can_send;
+            } else {
+                clicked.send = resp.clicked() && can_send;
+                pt.rect_filled(r,9,if can_send { blue } else { p.subtle });
+            }
+            let col = if !can_send { p.text_faint } else if secondary { p.text } else { Color32::WHITE };
+            if w < 48.0 {
+                pt.text(r.center(),Align2::CENTER_CENTER,if secondary { icons::LIGHTNING } else { icons::LIST },style::icon_font(16.0),col);
+            } else {
+                pt.text(r.left_center()+vec2(10.0,0.0),Align2::LEFT_CENTER,label,style::medium(size),col);
+            }
+            if keys {
+                let hint = if secondary && can_send { fg } else { col };
+                let at = r.right_center()-vec2(16.0,0.0);
+                if secondary {
+                    let (key,font) = if mac { (icons::COMMAND,style::icon_font(13.0)) } else { (t("Ctrl"),style::medium(10.0)) };
+                    pt.text(at-vec2(9.0,0.0),Align2::RIGHT_CENTER,key,font,hint);
+                }
+                let k = Stroke::new(1.4,hint);
+                pt.add(egui::Shape::line(vec![at+vec2(5.0,-4.5),at+vec2(5.0,1.5),at+vec2(-5.0,1.5)],k));
+                pt.add(egui::Shape::line(vec![at+vec2(-2.0,-1.5),at+vec2(-5.0,1.5),at+vec2(-2.0,4.5)],k));
+            }
+            end = r.left()-gap;
+        }
+    }
+    if crate::dictation::AVAILABLE && end-bar.left() >= (if queue { 215.0 } else { 98.0 }) {
         let mic = centered(end-side,y,side,side);
         clicked.mic = button(ui,pane,"chat-mic",mic,false).on_hover_text(t("Start dictation")).clicked();
         let m = mic.center();
@@ -138,15 +185,6 @@ pub(super) fn toolbar(ui: &Ui, pane: PaneId, c: &ChatSession, bar: Rect, tr: &mu
         pt.add(egui::Shape::line(arc,stroke));
         pt.line_segment([m+vec2(0.0,5.0),m+vec2(0.0,8.5)],stroke);
         end = mic.left()-gap;
-    }
-    if running && can_send && bar.width() >= 207.0 {
-        let label = if steer { t("Steer") } else { t("Queue") };
-        let w = (pt.layout_no_wrap(label.into(),style::medium(12.0),p.text).size().x+16.0).min(76.0);
-        let r = centered(end-w,y,w,28.0);
-        clicked.queue = button(ui,pane,"chat-btn-queue",r,false).on_hover_text(label).clicked();
-        pt.rect_filled(r,8,p.accent_tint);
-        truncated_label(&pt,r.left_center()+vec2(8.0,0.0),w-14.0,label,style::medium(12.0),p.accent_text);
-        end = r.left()-gap;
     }
     tr.attach = centered(bar.left(),y,if compact { 27.0 } else { 30.0 },32.0);
     clicked.add = button(ui,pane,"chat-btn-plus",tr.attach,c.active_popover==ChatPopover::Attach)
@@ -163,7 +201,7 @@ pub(super) fn toolbar(ui: &Ui, pane: PaneId, c: &ChatSession, bar: Rect, tr: &mu
     let effort = c.effort.as_deref().or_else(|| c.efforts.first().map(String::as_str)).unwrap_or_default();
     let short = effort_short_label(effort);
     let label_w = pt.layout_no_wrap(short.into(),style::medium(size),fg).size().x;
-    let effort_btn = c.capabilities.supports_effort && !c.efforts.is_empty() && available >= 61.0;
+    let effort_btn = c.capabilities.supports_effort && !c.efforts.is_empty() && available >= (if queue { 188.0 } else { 61.0 });
     let bars = if c.efforts.len() >= 5 { 5 } else { 4 };
     let bars_w = if bars==5 { 20.5 } else { 16.0 };
     let show_level = available >= label_w+85.0;
@@ -482,4 +520,127 @@ impl App {
         }
         if let Some(message) = error { self.toast_err(message.to_owned()); }
     }
+}
+
+/// The header stays put while the message list scrolls. Only the first message
+/// can be resumed, and editing never borrows the composer's text or files.
+pub(super) fn queue_shelf(ui: &mut Ui, pane: PaneId, c: &mut ChatSession, rect: Rect) -> bool {
+    let p = style::pal(ui);
+    let pt = ui.painter_at(rect);
+    let fill = if p.is_dark() && !style::is_translucent() { Color32::from_rgb(25,26,30) } else { dock_surface_fill(&p) };
+    let radius = CornerRadius { nw: 14, ne: 14, sw: 4, se: 4 };
+    pt.rect_filled(rect,radius,fill);
+    pt.rect_stroke(rect,radius,Stroke::new(1.0,p.border),StrokeKind::Inside);
+    let paused = c.queue_paused || !c.turn_state.is_busy() || c.can_reply_directly();
+    let can_resume = !c.turn_state.is_busy() && c.queue_edit.is_none();
+    let y = rect.top()+19.0;
+    let fg = if paused { p.warn } else { p.text };
+    let mut resume = false;
+    let mut right = rect.right()-6.0;
+    if paused {
+        let full = rect.width() > 278.0;
+        let w = if full { 118.0 } else { 28.0 };
+        let r = centered(right-w,y,w,28.0);
+        let color = if can_resume { p.accent_text } else { p.text_faint };
+        if can_resume {
+            resume = button(ui,pane,"chat-queue-resume",r,false).on_hover_text(t("Resume queue")).clicked();
+        }
+        pt.text(r.left_center()+vec2(14.0,0.0),Align2::CENTER_CENTER,icons::PLAY,style::icon_font(13.0),color);
+        if full { pt.text(r.left_center()+vec2(26.0,0.0),Align2::LEFT_CENTER,t("Resume queue"),style::medium(12.0),color); }
+        right = r.left()-2.0;
+    }
+    let fold = centered(rect.left()+6.0,y,(right-rect.left()-6.0).min(160.0),30.0);
+    if button(ui,pane,"chat-queue-fold",fold,false).clicked() { c.queue_collapsed = !c.queue_collapsed; }
+    let mid = fold.left_center()+vec2(14.0,0.0);
+    if paused {
+        for dx in [-3.0,3.0] {
+            pt.rect_stroke(Rect::from_center_size(mid+vec2(dx,0.0),vec2(3.0,11.0)),1,Stroke::new(1.2,fg),StrokeKind::Middle);
+        }
+    } else {
+        for dy in [-4.0,0.0,4.0] {
+            pt.hline(mid.x-6.0..=mid.x+if dy < 0.0 { 6.0 } else { 1.0 },y+dy,Stroke::new(1.2,p.text_muted));
+        }
+        pt.text(mid+vec2(5.0,2.0),Align2::CENTER_CENTER,icons::PLAY,style::icon_font(8.0),p.text_muted);
+    }
+    let mut x = mid.x+13.0;
+    if fold.width() > 140.0 {
+        let title = if paused { t("Queue paused") } else { t("Up next") };
+        x = pt.text(pos2(x,y),Align2::LEFT_CENTER,title,style::semibold(12.0),fg).right()+7.0;
+    }
+    let count = pt.layout_no_wrap(c.queued_prompts.len().to_string(),style::medium(11.0),p.text_muted);
+    let badge = centered(x,y,(count.size().x+8.0).max(17.0),17.0);
+    pt.rect_filled(badge,5,p.subtle);
+    pt.galley(badge.center()-count.size()*0.5,count,p.text_muted);
+    pt.text(badge.right_center()+vec2(13.0,0.0),Align2::CENTER_CENTER,
+        if c.queue_collapsed { icons::CARET_DOWN } else { icons::CARET_UP },style::icon_font(12.0),p.text_faint);
+    if c.queue_collapsed || rect.height() <= 38.0 { return resume; }
+
+    let area = Rect::from_min_max(rect.min+vec2(6.0,36.0),rect.max-vec2(6.0,2.0));
+    let mut rows = ui.new_child(UiBuilder::new().max_rect(area).layout(Layout::top_down(Align::Min)));
+    rows.set_clip_rect(ui.clip_rect().intersect(area));
+    let scroll = ScrollArea::vertical().id_salt(("chat-queue",pane)).auto_shrink([false,false]).min_scrolled_height(1.0);
+    let mut remove = None;
+    let mut finish = None;
+    crate::ui::kit::show_rows(scroll,&mut rows,35.0,c.queued_prompts.len(),|ui, range| {
+        for ix in range {
+            let q = &c.queued_prompts[ix];
+            let (r,_) = ui.allocate_exact_size(vec2(ui.available_width(),35.0),Sense::hover());
+            let pt = ui.painter_at(r);
+            let editing = c.queue_edit.as_ref().is_some_and(|(i,_)| *i==ix);
+            if editing || ui.rect_contains_pointer(r) { pt.rect_filled(r.shrink2(vec2(0.0,2.0)),7,p.hover); }
+            let y = r.center().y;
+            pt.text(r.left_center()+vec2(15.0,0.0),Align2::CENTER_CENTER,(ix+1).to_string(),style::mono(11.0),p.text_faint);
+            let mut x = r.left()+31.0;
+            if !q.attachments.is_empty() && r.width() > 170.0 {
+                pt.text(pos2(x+6.0,y),Align2::CENTER_CENTER,icons::FILE,style::icon_font(14.0),p.text_muted);
+                x += 19.0;
+            }
+            let close = centered(r.right()-30.0,y,27.0,27.0);
+            let edit = centered(close.left()-30.0,y,27.0,27.0);
+            let body = centered(x,y,(edit.left()-x-3.0).max(1.0),26.0);
+            let row_button = |ui: &Ui, tag: &str, rect, icon, tip, color| {
+                let resp = button(ui,pane,&format!("chat-queue-{tag}-{ix}"),rect,false).on_hover_text(tip);
+                pt.text(rect.center(),Align2::CENTER_CENTER,icon,style::icon_font(15.0),
+                    if resp.hovered() { color } else { p.text_faint });
+                resp.clicked()
+            };
+            if let Some((_,text)) = c.queue_edit.as_mut().filter(|(i,_)| *i==ix) {
+                let id = Id::new(("queue-input",pane,ix));
+                let focused = ui.memory(|m| m.has_focus(id));
+                let cancel = (focused || ui.memory(|m| m.had_focus_last_frame(id)))
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE,Key::Escape));
+                let save = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE,Key::Enter));
+                let mut field = ui.new_child(UiBuilder::new().max_rect(body));
+                field.set_clip_rect(ui.clip_rect().intersect(body));
+                field.put(body,TextEdit::singleline(text).id(id).font(FontId::proportional(13.0))
+                    .frame(egui::Frame::NONE).desired_width(body.width()));
+                pt.hline(body.x_range(),body.bottom(),Stroke::new(1.0,p.accent));
+                if row_button(ui,"cancel",close,icons::X,t("Cancel"),p.text) || cancel {
+                    finish = Some(false);
+                } else if (row_button(ui,"save",edit,icons::CHECK,t("Save"),p.accent_text) || save)
+                    && (!text.trim().is_empty() || !q.attachments.is_empty())
+                {
+                    finish = Some(true);
+                }
+            } else {
+                let label = if q.text.is_empty() { q.attachments.first().map_or(t("Attachment"),|a| a.display_name.as_str()) } else { &q.text };
+                truncated_label(&pt,body.left_center(),body.width(),label,FontId::proportional(13.0),p.text);
+                if c.queue_edit.is_none() {
+                    let text = ui.interact(body,Id::new(("queue-label",pane,ix)),Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label);
+                    if row_button(ui,"remove",close,icons::X,t("Remove from queue"),p.err) {
+                        remove = Some(ix);
+                    } else if row_button(ui,"edit",edit,icons::PENCIL_SIMPLE,t("Edit queued message"),p.text) || text.clicked() {
+                        c.queue_edit = Some((ix,q.text.clone()));
+                        ui.memory_mut(|m| m.request_focus(Id::new(("queue-input",pane,ix))));
+                    }
+                }
+            }
+        }
+    });
+    if let Some(ix) = remove { c.queued_prompts.remove(ix); }
+    if let Some(save) = finish && let Some((ix,text)) = c.queue_edit.take() && save {
+        c.queued_prompts[ix].text = text.trim().to_owned();
+    }
+    resume
 }

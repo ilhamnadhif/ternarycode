@@ -1314,7 +1314,7 @@ pub(crate) async fn dispatch_http_request(
                 return json(400, r#"{"error":"invalid JSON"}"#.into());
             };
             let cmd = match req.action.as_str() {
-                "model" | "effort" | "mode" | "retry" | "implement" | "configure" | "confirm-bypass" | "branch" | "unqueue" =>
+                "model" | "effort" | "mode" | "retry" | "implement" | "configure" | "confirm-bypass" | "branch" | "unqueue" | "resume-queue" =>
                     CompanionCmd::ChatAction { pane, action: req.action, value: req.text },
                 "seen" => CompanionCmd::MarkSeen(pane),
                 "open_link" => {

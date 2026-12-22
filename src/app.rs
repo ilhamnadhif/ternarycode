@@ -4596,7 +4596,7 @@ impl App {
             Action::ChatSend { pane, .. } | Action::ChatSteer { pane, .. }
             | Action::ChatSelectModel { pane, .. } | Action::ChatSelectEffort { pane, .. }
             | Action::ChatSelectMode { pane, .. } | Action::ChatResolveApproval { pane, .. }
-            | Action::ChatResolveQuestion { pane, .. } | Action::ChatQueuePrompt { pane, .. }
+            | Action::ChatResolveQuestion { pane, .. }
             | Action::ChatDismissQuestion(pane) | Action::ChatPickAttachment(pane)
             | Action::ChatCompact(pane) | Action::ChatPasteClipboard(pane)
             | Action::ChatRetry(pane) | Action::ChatOpenSessions(pane)
@@ -6309,9 +6309,6 @@ impl App {
             }
             Action::ChatPasteClipboard(pane) => {
                 self.chat_paste_clipboard(pane);
-            }
-            Action::ChatQueuePrompt { pane, text } => {
-                self.chat_queue_prompt(pane, text);
             }
             Action::ChatRetry(pane) => {
                 self.chat_retry_last(pane);

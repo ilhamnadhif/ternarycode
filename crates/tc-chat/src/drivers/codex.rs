@@ -94,6 +94,8 @@ pub async fn run(
 
     let mut thread_id: Option<String> = cfg.resume_session_id.clone();
     let mut thread_attached = false;
+    let mut steer_request_id = None;
+    let mut start_request_id = None;
     let mut current_turn_id: Option<String> = None;
     let mut current_model: Option<String> = cfg.model.clone();
     let mut current_effort: Option<String> = cfg.effort.clone();
@@ -156,7 +158,12 @@ pub async fn run(
                 });
             } else {
                 routed_model = None;
-                send_turn_start(&proc, next_id(), tid, &pp, &cwd_str);
+                let id = next_id();
+                if send_turn_start(&proc, id, tid, &pp, &cwd_str) {
+                    start_request_id = Some(id);
+                } else {
+                    emit(ChatEvent::TurnCompleted { error: Some("Could not start Codex turn.".into()), usage: None });
+                }
             }
         }
         tokio::select! {
@@ -359,6 +366,23 @@ pub async fn run(
                 // 2. Response to one of our Client Requests (has id, no method)
                 if has_id && !has_method {
                     let id_num = v.get("id").and_then(Value::as_i64);
+                    if id_num.is_some() && id_num == start_request_id {
+                        start_request_id = None;
+                        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                            let msg = err["message"].as_str().unwrap_or("Could not start Codex turn.");
+                            emit(ChatEvent::TurnCompleted { error: Some(msg.into()), usage: None });
+                        }
+                        continue;
+                    }
+                    if id_num.is_some() && id_num == steer_request_id {
+                        steer_request_id = None;
+                        if let Some(turn_id) = current_turn_id.clone() {
+                            let accepted = v.get("result").is_some() && v["error"].is_null()
+                                && v["result"]["turnId"].as_str().is_none_or(|id| id == turn_id);
+                            emit(ChatEvent::SteerResult { turn_id, accepted });
+                        }
+                        continue;
+                    }
                     if id_num.is_some() && id_num == compact_request_id {
                         compact_request_id = None;
                         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
@@ -805,7 +829,9 @@ pub async fn run(
                             emit(ChatEvent::Compacted { summary: None });
                         }
                         "turn/completed" => {
+                            start_request_id = None;
                             current_turn_id = None;
+                            steer_request_id = None;
                             streamed_item_text = false;
                             active_text_item_id = None;
                             streamed_text_ids.clear();
@@ -814,6 +840,9 @@ pub async fn run(
                             emitted_turn_thinking = false;
                             let turn = params.get("turn");
                             let status = turn.and_then(|t| t.get("status")).and_then(Value::as_str).unwrap_or("");
+                            if matches!(status, "interrupted" | "cancelled" | "canceled") {
+                                emit(ChatEvent::TurnInterrupted);
+                            }
                             let err = if status == "failed" {
                                 turn.and_then(|t| t.get("error"))
                                     .and_then(|e| e.get("message").or(Some(e)))
@@ -910,18 +939,22 @@ pub async fn run(
                             }));
                         }
                     }
-                    ChatCommand::Steer { text } => {
-                        if let (Some(tid), Some(turn_id)) = (thread_id.as_deref(), current_turn_id.as_deref()) {
-                            let _ = proc.send_json(&json!({
-                                "jsonrpc": "2.0",
-                                "id": next_id(),
-                                "method": "turn/steer",
+                    ChatCommand::Steer { turn_id, text } => {
+                        let id = next_id();
+                        if let Some(tid) = thread_id.as_deref()
+                            && current_turn_id.as_ref() == Some(&turn_id)
+                            && steer_request_id.is_none()
+                            && proc.send_json(&json!({
+                                "jsonrpc": "2.0", "id": id, "method": "turn/steer",
                                 "params": {
-                                    "threadId": tid,
-                                    "expectedTurnId": turn_id,
+                                    "threadId": tid, "expectedTurnId": turn_id,
                                     "input": [{ "type": "text", "text": text }]
                                 }
-                            }));
+                            }))
+                        {
+                            steer_request_id = Some(id);
+                        } else {
+                            emit(ChatEvent::SteerResult { turn_id, accepted: false });
                         }
                     }
                     ChatCommand::Compact => {
@@ -1065,7 +1098,7 @@ fn send_turn_start(
     thread_id: &str,
     pp: &PendingPrompt,
     cwd: &str,
-) {
+) -> bool {
     let mut input_items = Vec::new();
     let mut extra_files = Vec::new();
     for att in &pp.attachments {
@@ -1144,12 +1177,12 @@ fn send_turn_start(
             params["approvalPolicy"] = json!(ap);
         }
     }
-    let _ = proc.send_json(&json!({
+    proc.send_json(&json!({
         "jsonrpc": "2.0",
         "id": id,
         "method": "turn/start",
         "params": params
-    }));
+    }))
 }
 
 fn codex_approval_options(allow_session: bool) -> Vec<ApprovalOption> {

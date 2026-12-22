@@ -1497,6 +1497,9 @@ impl App {
                 fresh.composer_text = std::mem::take(&mut old.composer_text);
                 fresh.attachments = std::mem::take(&mut old.attachments);
                 fresh.queued_prompts = std::mem::take(&mut old.queued_prompts);
+                fresh.queue_paused = old.queue_paused;
+                fresh.queue_edit = old.queue_edit.take();
+                fresh.queue_collapsed = old.queue_collapsed;
                 fresh.driver_gen = old.driver_gen;
             }
             fresh.items = carried_items;

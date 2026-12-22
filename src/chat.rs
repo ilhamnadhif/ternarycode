@@ -162,6 +162,12 @@ pub struct ChatSession {
     pub plan_dismissed: bool,
     /// Prompts queued while a turn is running (sent automatically when turn completes cleanly).
     pub queued_prompts: VecDeque<QueuedPrompt>,
+    pub queue_collapsed: bool,
+    pub queue_edit: Option<(usize, String)>,
+    pub queue_paused: bool,
+    stop_requested: bool,
+    active_turn_id: Option<String>,
+    pending_steer: Option<String>,
     /// Recent past sessions for this `(agent, cwd)` loaded for the in-Chat Session Switcher.
     pub recent_sessions: Vec<tc_agent::sessions::Session>,
     pub sessions_loading: bool,
@@ -297,6 +303,12 @@ impl ChatSession {
             plan_collapsed: false,
             plan_dismissed: false,
             queued_prompts: VecDeque::new(),
+            queue_collapsed: false,
+            queue_edit: None,
+            queue_paused: false,
+            stop_requested: false,
+            active_turn_id: None,
+            pending_steer: None,
             recent_sessions: Vec::new(),
             sessions_loading: false,
             session_filter: String::new(),
@@ -403,6 +415,7 @@ impl ChatSession {
             let locate = |s: &str| s.to_ascii_lowercase().find(&q);
             match it {
                 ChatItem::User { id, text, .. }
+                | ChatItem::Steer { id, text }
                 | ChatItem::Assistant { id, text, .. }
                 | ChatItem::Thinking { id, text, .. }
                 | ChatItem::SystemNote { id, text, .. } => {
@@ -447,7 +460,46 @@ impl ChatSession {
         id
     }
 
+    pub(crate) fn can_reply_directly(&self) -> bool {
+        self.turn_state == TurnState::WaitingQuestion && self.turn_started_at.is_none()
+            && self.pending_question.as_ref().is_some_and(|q| q.submit_mode == QuestionSubmitMode::ReplyMessage)
+    }
+
+    pub(crate) fn should_queue(&self) -> bool {
+        self.turn_state.is_busy() || self.pending_approval.is_some() || !self.queued_prompts.is_empty()
+    }
+
+    pub(crate) fn can_steer(&self) -> bool {
+        self.turn_state == TurnState::Running && self.capabilities.supports_steer
+            && self.active_turn_id.is_some() && self.driver.is_some()
+            && self.pending_steer.is_none() && !self.stop_requested && !self.compact_requested
+            && self.pending_approval.is_none() && self.pending_question.is_none()
+            && self.attachments.is_empty()
+    }
+
+    fn finish_steer(&mut self, accepted: bool) {
+        let Some(text) = self.pending_steer.take() else { return };
+        if accepted {
+            let id = self.alloc_id();
+            self.items.push(ChatItem::Steer { id, text });
+            self.jump_to_bottom();
+        } else {
+            // A second draft may already exist by the time the RPC fails.
+            if !self.composer_text.is_empty() { self.composer_text.push('\n'); }
+            self.composer_text.push_str(&text);
+            self.cursor_to_end = true;
+            self.push_system(t("Steer was not confirmed. Your text is back in the composer.").into(), true);
+        }
+    }
+
+    fn end_turn_controls(&mut self) {
+        self.active_turn_id = None;
+        self.stop_requested = false;
+        self.finish_steer(false);
+    }
+
     pub fn stop_driver(&mut self) {
+        self.end_turn_controls();
         self.driver_gen = self.driver_gen.wrapping_add(1);
         if let Some(d) = self.driver.take() {
             d.shutdown();
@@ -872,7 +924,18 @@ impl ChatSession {
                 }
                 self.reconcile_model_and_effort(None);
             }
-            ChatEvent::TurnStarted { .. } => {
+            ChatEvent::SteerResult { turn_id, accepted } => {
+                if self.active_turn_id.as_ref() == Some(&turn_id) { self.finish_steer(accepted); }
+            }
+            ChatEvent::TurnInterrupted => self.queue_paused = true,
+            ChatEvent::TurnStarted { turn_id } => {
+                self.active_turn_id = turn_id.filter(|id| !id.is_empty());
+                // A click on Stop can precede Codex's first turn/started notification.
+                if self.stop_requested && self.agent == AgentKind::Codex
+                    && let Some(driver) = &self.driver
+                {
+                    driver.send(ChatCommand::Interrupt);
+                }
                 self.turn_state = TurnState::Running;
                 if self.turn_started_at.is_none() {
                     self.turn_started_at = Some(Instant::now());
@@ -880,7 +943,7 @@ impl ChatSession {
                 self.thinking_started_at = None;
                 self.tool_started_at.clear();
                 self.last_error = None;
-                self.plan_dismissed = false;
+                self.plan_dismissed = self.stop_requested;
                 if plan_all_done(&self.plan) {
                     self.plan.clear();
                     self.plan_explanation = None;
@@ -1165,6 +1228,10 @@ impl ChatSession {
                 }
             }
             ChatEvent::TurnCompleted { error, usage } => {
+                self.end_turn_controls();
+                if error.is_some() || self.queue_edit.is_some() {
+                    self.queue_paused = true;
+                }
                 if error.is_none() { self.compact_requested = false; }
                 let think_elapsed = self
                     .thinking_started_at
@@ -1313,6 +1380,7 @@ impl ChatSession {
                 }
             }
             ChatEvent::Error(msg) => {
+                if self.turn_state.is_busy() { self.queue_paused = true; }
                 self.sdk_syncing = false;
                 self.last_error = Some(msg.clone());
                 self.push_system(msg, true);
@@ -1332,6 +1400,8 @@ impl ChatSession {
                 }
             }
             ChatEvent::Exited { code, stderr_tail } => {
+                self.end_turn_controls();
+                self.queue_paused = true;
                 self.driver = None;
                 self.driver_ready = false;
                 self.driver_profile_id = None;
@@ -2168,6 +2238,18 @@ impl App {
         let text = trimmed.to_string();
         self.ensure_chat_session(pane_id);
 
+        // Keyboard, toolbar and programmatic sends follow the same FIFO rule.
+        if self.chats.get(&pane_id).is_some_and(|c| c.should_queue() && !c.can_reply_directly())
+            && (has_attachments || !is_local_chat_command(&text))
+        {
+            if !has_attachments && text.starts_with('/') && matches!(text.to_ascii_lowercase().as_str(), "/compact" | "/clear" | "/new" | "/review") {
+                self.toast(t("Finish or remove queued messages before running this command.").into());
+            } else {
+                self.chat_queue_prompt(pane_id, text);
+            }
+            return;
+        }
+
         // Record non-empty prompt history for Up/Down recall.
         if !text.is_empty()
             && let Some(chat) = self.chats.get_mut(&pane_id)
@@ -2283,14 +2365,6 @@ impl App {
             }
         }
 
-        // Never launch a concurrent turn while the driver is blocked on a pending approval card —
-        // queue the prompt cleanly so it sends automatically once the user resolves the approval.
-        if self.chats.get(&pane_id).is_some_and(|c| c.pending_approval.is_some()) {
-            self.chat_queue_prompt(pane_id, text);
-            self.toast(t("Prompt queued — respond to the pending approval first").into());
-            return;
-        }
-
         self.send_chat_turn_now(pane_id, text.clone(), text);
     }
 
@@ -2301,7 +2375,7 @@ impl App {
         let Some(chat) = self.chats.get_mut(&id) else { return false };
         if !tc_chat::supported(chat.agent) { return false; }
         let prompt = QueuedPrompt { text: text.trim().into(), attachments: vec![] };
-        if chat.turn_state.is_busy() {
+        if chat.should_queue() {
             chat.queued_prompts.push_back(prompt);
             return true;
         }
@@ -2309,14 +2383,16 @@ impl App {
     }
 
     /// Keep a queued item available for editing/retry if dispatch fails.
-    pub(crate) fn send_queued_at(&mut self, id: PaneId, index: usize) {
+    pub(crate) fn resume_chat_queue(&mut self, id: PaneId) {
         let Some(chat) = self.chats.get(&id) else { return };
-        if chat.turn_state.is_busy() || self.team.read_only(id) { return; }
-        let Some(prompt) = chat.queued_prompts.get(index).cloned() else { return };
+        if chat.turn_state.is_busy() || chat.pending_approval.is_some() || chat.queue_edit.is_some()
+            || self.team.read_only(id) { return; }
+        let Some(prompt) = chat.queued_prompts.front().cloned() else { return };
         if self.dispatch_detached_prompt(id, prompt)
             && let Some(chat) = self.chats.get_mut(&id)
         {
-            chat.queued_prompts.remove(index);
+            chat.queued_prompts.pop_front();
+            chat.queue_paused = false;
         }
     }
 
@@ -2441,6 +2517,7 @@ impl App {
             return false;
         }
         chat.pending_handoff = None;
+        if chat.queued_prompts.is_empty() { chat.queue_paused = false; }
         if chat.turn_state == TurnState::Idle {
             chat.clear_plan();
         }
@@ -2537,6 +2614,9 @@ impl App {
         chat.expanded_tools.clear();
         chat.clear_plan();
         chat.queued_prompts.clear();
+        chat.queue_edit = None;
+        chat.queue_paused = false;
+        chat.queue_collapsed = false;
         chat.last_error = None;
         chat.has_turns = false;
         chat.turn_state = TurnState::Idle;
@@ -2579,6 +2659,7 @@ impl App {
                 chat.prompt_history.remove(0);
             }
         }
+        chat.queue_collapsed = false;
         chat.queued_prompts.push_back(QueuedPrompt { text: trimmed, attachments });
         chat.composer_text.clear();
         chat.history_cursor = None;
@@ -2696,6 +2777,9 @@ impl App {
             chat.attachments.clear();
             chat.clear_plan();
             chat.queued_prompts.clear();
+            chat.queue_edit = None;
+            chat.queue_paused = false;
+            chat.queue_collapsed = false;
             chat.pending_approval = None;
             chat.pending_question = None;
             chat.question_draft = QuestionDraft::default();
@@ -2783,6 +2867,7 @@ impl App {
             chat.push_user("/compact".into());
         }
         let now = Instant::now();
+        if chat.queued_prompts.is_empty() { chat.queue_paused = false; }
         chat.compact_requested = chat.agent == AgentKind::Codex;
         chat.turn_state = TurnState::Running;
         chat.turn_started_at = Some(now);
@@ -2953,7 +3038,7 @@ impl App {
         md.push_str("\n---\n\n");
         for item in &chat.items {
             match item {
-                ChatItem::User { text, .. } => {
+                ChatItem::User { text, .. } | ChatItem::Steer { text, .. } => {
                     md.push_str(&format!("## User\n\n{text}\n\n"));
                 }
                 ChatItem::Assistant { text, .. } => {
@@ -3364,28 +3449,41 @@ impl App {
         }
     }
 
-    pub(crate) fn chat_steer(&mut self, pane_id: PaneId, text: String) {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        if let Some(chat) = self.chats.get_mut(&pane_id) {
-            chat.push_user(trimmed.to_string());
+    pub(crate) fn chat_steer(&mut self, pane_id: PaneId, text: String) -> bool {
+        let Some(chat) = self.chats.get_mut(&pane_id) else { return false };
+        let text = text.trim();
+        if self.team.read_only(pane_id) { return false; }
+        if text.is_empty() && chat.attachments.is_empty() { return false; }
+        if chat.can_steer()
+            && let (Some(driver), Some(turn_id)) = (&chat.driver, &chat.active_turn_id)
+            && driver.send(ChatCommand::Steer { turn_id: turn_id.clone(), text: text.into() })
+        {
+            chat.pending_steer = Some(text.into());
             chat.composer_text.clear();
-            if let Some(driver) = &chat.driver {
-                driver.send(ChatCommand::Steer {
-                    text: trimmed.to_string(),
-                });
-            }
+            chat.history_cursor = None;
+            chat.history_draft.clear();
+            chat.focus_composer = true;
+            return true;
         }
+        self.toast(t("Steer is unavailable. Your draft was kept.").into());
+        false
     }
 
     pub(crate) fn chat_stop(&mut self, pane_id: PaneId) {
+        if self.chats.get(&pane_id).is_some_and(ChatSession::can_reply_directly) {
+            self.chat_dismiss_question(pane_id);
+            return;
+        }
         if let Some(chat) = self.chats.get_mut(&pane_id)
+            && chat.turn_state.is_busy()
             && let Some(driver) = &chat.driver
         {
+            chat.queue_paused = true;
+            chat.stop_requested = true;
             chat.plan_dismissed = true;
-            driver.send(ChatCommand::Interrupt);
+            if chat.agent != AgentKind::Codex || chat.active_turn_id.is_some() {
+                driver.send(ChatCommand::Interrupt);
+            }
             self.toast(t("Stopping active turn…").to_string());
         }
     }
@@ -4016,9 +4114,9 @@ impl App {
                         && self
                             .chats
                             .get(&pane)
-                            .is_some_and(|c| c.last_error.is_none() && !c.queued_prompts.is_empty())
+                            .is_some_and(|c| had_turn && !c.queue_paused && c.last_error.is_none() && !c.queued_prompts.is_empty())
                     {
-                        self.send_queued_at(pane, 0);
+                        self.resume_chat_queue(pane);
                     }
                 }
                 if is_ready || is_config_models {
@@ -4130,7 +4228,7 @@ impl App {
                     break;
                 }
                 match item {
-                    ChatItem::User { text, .. } => {
+                    ChatItem::User { text, .. } | ChatItem::Steer { text, .. } => {
                         let mut block: Vec<String> = Vec::new();
                         for (ix, ln) in text.lines().enumerate() {
                             let t = ln.trim();
@@ -4329,11 +4427,9 @@ impl App {
 /// True for local-only built-in slash commands that do not start a new agent turn and can
 /// safely run immediately even while a turn is active (instead of being steered or queued).
 pub(crate) fn is_local_chat_command(text: &str) -> bool {
-    let cmd = text
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let text = text.trim();
+    if !text.starts_with('/') { return false; }
+    let cmd = text.to_ascii_lowercase();
     matches!(
         cmd.as_str(),
         "/usage"
@@ -4437,6 +4533,7 @@ pub(crate) fn merge_hydrated_items(existing: &[ChatItem], mut hydrated: Vec<Chat
         let nid = ix as u64 + 1;
         match item {
             ChatItem::User { id, .. }
+            | ChatItem::Steer { id, .. }
             | ChatItem::Thinking { id, .. }
             | ChatItem::ToolCall { id, .. }
             | ChatItem::Assistant { id, .. }
@@ -4480,6 +4577,10 @@ pub(crate) fn build_chat_handoff_transcript(
                 if !body.is_empty() {
                     blocks.push(format!("**User:**\n{body}"));
                 }
+            }
+            ChatItem::Steer { text, .. } => {
+                flush_tools(&mut pending_tools, &mut blocks);
+                blocks.push(format!("**User:**\n{}", truncate_handoff_chars(text.trim(), 1_400)));
             }
             ChatItem::Assistant { text, .. } => {
                 flush_tools(&mut pending_tools, &mut blocks);
@@ -5041,6 +5142,38 @@ mod handoff_merge_tests {
     }
 
     #[test]
+    fn queue_waits_for_resume_after_error_interrupt_or_edit() {
+        for reason in ["success", "error", "interrupted", "editing"] {
+            let mut chat = ChatSession::new(AgentKind::Codex, None, None);
+            assert!(!chat.should_queue());
+            chat.apply_event(ChatEvent::TurnStarted { turn_id: Some("active".into()) });
+            assert!(chat.should_queue());
+            chat.queued_prompts.push_back(QueuedPrompt { text: "later".into(), attachments: vec![] });
+            if reason == "interrupted" { chat.apply_event(ChatEvent::TurnInterrupted); }
+            if reason == "editing" { chat.queue_edit = Some((0, "unfinished".into())); }
+            let error = (reason == "error").then(|| "failure".into());
+            chat.apply_event(ChatEvent::TurnCompleted { error, usage: None });
+            assert!(chat.should_queue());
+            assert_eq!(chat.queue_paused, reason != "success");
+            assert!(chat.active_turn_id.is_none());
+        }
+    }
+
+    #[test]
+    fn stale_steer_ack_cannot_discard_a_new_draft_or_create_a_user_turn() {
+        let mut chat = ChatSession::new(AgentKind::Codex, None, None);
+        chat.apply_event(ChatEvent::TurnStarted { turn_id: Some("current".into()) });
+        chat.pending_steer = Some("update".into());
+        chat.composer_text = "new draft".into();
+        chat.apply_event(ChatEvent::SteerResult { turn_id: "previous".into(), accepted: true });
+        assert_eq!(chat.pending_steer.as_deref(), Some("update"));
+        chat.apply_event(ChatEvent::TurnCompleted { error: None, usage: None });
+        chat.apply_event(ChatEvent::SteerResult { turn_id: "current".into(), accepted: true });
+        assert_eq!(chat.composer_text, "new draft\nupdate");
+        assert!(!chat.items.iter().any(|i| matches!(i, ChatItem::Steer { .. } | ChatItem::User { .. })));
+    }
+
+    #[test]
     fn completion_closes_all_parallel_tools_in_the_current_turn() {
         for error in [None, Some("disconnected".to_owned())] {
             let mut chat = ChatSession::new(AgentKind::Codex, None, None);
@@ -5051,6 +5184,9 @@ mod handoff_merge_tests {
                     title: "Read".into(), target: format!("file-{n}"), input_preview: None, diff: None,
                 });
             }
+            chat.pending_steer = Some("use the sidebar".into());
+            chat.finish_steer(true);
+            assert_eq!(chat.matching_items("sidebar").count(), 1);
             let expected = if error.is_some() { ToolStatus::Error } else { ToolStatus::Done };
             chat.apply_event(ChatEvent::TurnCompleted { error, usage: None });
             assert_eq!(chat.items.iter().filter(|it| matches!(it,

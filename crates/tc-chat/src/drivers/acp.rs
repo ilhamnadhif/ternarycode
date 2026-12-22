@@ -569,6 +569,9 @@ pub async fn run(
                     } else if id_num == prompt_req_id {
                         prompt_req_id = None;
                         let usage = parse_acp_prompt_usage(result);
+                        if matches!(result["stopReason"].as_str(), Some("cancelled" | "canceled")) {
+                            emit(ChatEvent::TurnInterrupted);
+                        }
                         emit(ChatEvent::TurnCompleted { error: None, usage });
                         if active_config_req.is_none()
                             && pending_config_queue.is_empty()

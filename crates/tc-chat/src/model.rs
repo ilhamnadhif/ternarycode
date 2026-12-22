@@ -598,6 +598,8 @@ impl ContextUsage {
 /// A single structured timeline item rendered in the Chat feed.
 #[derive(Clone, Debug)]
 pub enum ChatItem {
+    /// An acknowledged instruction within a turn, not a new turn boundary.
+    Steer { id: u64, text: String },
     User {
         id: u64,
         text: String,
@@ -659,6 +661,7 @@ impl ChatItem {
     pub fn id(&self) -> u64 {
         match self {
             ChatItem::User { id, .. }
+            | ChatItem::Steer { id, .. }
             | ChatItem::Thinking { id, .. }
             | ChatItem::ToolCall { id, .. }
             | ChatItem::Assistant { id, .. }
@@ -887,6 +890,9 @@ pub enum ChatEvent {
     TurnStarted {
         turn_id: Option<String>,
     },
+    /// Result of turn/steer, independent of the original turn's success.
+    SteerResult { turn_id: String, accepted: bool },
+    TurnInterrupted,
     TextDelta(String),
     ThinkingDelta(String),
     ToolStarted {
@@ -936,6 +942,7 @@ pub enum ChatCommand {
         mode: Option<String>,
     },
     Steer {
+        turn_id: String,
         text: String,
     },
     Compact,

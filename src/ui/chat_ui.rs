@@ -249,6 +249,9 @@ impl App {
         // Handle keyboard shortcuts for Approval / Question cards.
         let composer_id = Id::new(("chat-composer", pane_id));
         let composer_focused = ui.ctx().memory(|m| m.has_focus(composer_id));
+        // Keep the editor's Enter, Escape and number keys away from question
+        // and permission shortcuts, even on the frame that ends the edit.
+        let editing_queue = self.chats.get(&pane_id).is_some_and(|c| c.queue_edit.is_some());
         let composer_empty = self
             .chats
             .get(&pane_id)
@@ -330,7 +333,7 @@ impl App {
             .map(|c| {
                 (
                     !c.queued_prompts.is_empty(),
-                    c.queued_prompts.len(),
+                    if c.queue_collapsed { 0 } else { c.queued_prompts.len() },
                     c.question_draft.active_step,
                 )
             })
@@ -354,10 +357,10 @@ impl App {
         };
 
         // A. Queued prompts shelf (tucked sleekly right above the composer when non-empty)
-        let queued_rect = if has_queued {
+        let queued_rect = if has_queued && stack_top >= body.top() + 60.0 {
             let visible_rows = queued_count.min(3) as f32;
-            let qh = (22.0 + visible_rows * 26.0 + 6.0).min((body.height() * 0.22).max(54.0));
-            let q_gap = 4.0;
+            let qh = (38.0 + visible_rows * 35.0).min((body.height() * 0.22).max(73.0));
+            let q_gap = if handoff_rect.is_some() { 5.0 } else { 0.0 };
             let inset_x = 10.0_f32.min((col_w - 160.0).max(0.0) * 0.5);
             let top = (stack_top - q_gap - qh).max(body.top() + 20.0);
             let r = Rect::from_min_max(
@@ -432,7 +435,7 @@ impl App {
         if let (Some(app), Some(cr), Some((cid, _))) = (approval.as_ref(), card_rect, card_key_and_est) {
             self.render_approval_card(ui, owner, cr, cid, app);
         } else if let (Some(q), Some(cr), Some((cid, _))) = (question.as_ref(), card_rect, card_key_and_est) {
-            let kb_nav = is_focused
+            let kb_nav = is_focused && !editing_queue
                 && !self.overlay_open()
                 && self
                     .chats
@@ -573,7 +576,7 @@ impl App {
 
         // 8. Tray keyboard shortcuts (Esc / 1-6) run last with strict priority so overlays,
         //    popovers, and autocomplete always consume Escape before approval/question/stop!
-        if is_focused && !self.overlay_open() && !had_autocomplete
+        if is_focused && !editing_queue && !self.overlay_open() && !had_autocomplete
             && !self.chats.get(&pane_id).is_some_and(|c| c.dictation.is_some()) {
             self.handle_chat_tray_keys(ui, pane_id, composer_focused, composer_empty);
         }
@@ -1281,15 +1284,8 @@ impl App {
 
         let mut submitted_text: Option<String> = None;
         let mut steer_text: Option<String> = None;
-        let mut queue_text: Option<String> = None;
         let mut paste_clipboard_now = false;
         let mut shift_tab_cycle_mode = false;
-        let (is_running, supports_steer) = self
-            .chats
-            .get(&pane_id)
-            .map(|c| (c.turn_state == TurnState::Running, c.capabilities.supports_steer))
-            .unwrap_or((false, false));
-
         // Request focus after the TextEdit processes a click on a starter or plan button.
         // Otherwise its clicked_elsewhere handler immediately cancels the request.
         let mut refocus = false;
@@ -1405,25 +1401,18 @@ impl App {
                         }
                     }
 
-                    // 4. Submit on Enter / Cmd+Enter (Shift+Enter inserts newline)
-                    let submit_pressed = ui.input_mut(|i| {
-                        let cmd_enter = i.consume_key(egui::Modifiers::COMMAND, Key::Enter);
-                        let plain_enter =
-                            !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, Key::Enter);
-                        cmd_enter || plain_enter
+                    // Shift+Enter belongs to the multiline editor. Never turn an
+                    // unavailable explicit Steer into a later send.
+                    let (steer, submit) = ui.input_mut(|i| {
+                        if i.modifiers.shift { return (false, false); }
+                        (i.consume_key(egui::Modifiers::COMMAND, Key::Enter),
+                            i.consume_key(egui::Modifiers::NONE, Key::Enter))
                     });
-                    if submit_pressed && (!chat.composer_text.trim().is_empty() || !chat.attachments.is_empty()) {
-                        let is_local_cmd = chat.attachments.is_empty()
-                            && crate::chat::is_local_chat_command(&chat.composer_text);
-                        if is_running && !is_local_cmd {
-                            if supports_steer
-                                && chat.attachments.is_empty()
-                                && !chat.composer_text.trim().is_empty()
-                            {
-                                steer_text = Some(chat.composer_text.clone());
-                            } else {
-                                queue_text = Some(chat.composer_text.clone());
-                            }
+                    if (submit || steer) && (!chat.composer_text.trim().is_empty() || !chat.attachments.is_empty()) {
+                        if steer && chat.should_queue() && !chat.can_reply_directly()
+                            && !(chat.attachments.is_empty() && crate::chat::is_local_chat_command(&chat.composer_text))
+                        {
+                            steer_text = Some(chat.composer_text.clone());
                         } else {
                             submitted_text = Some(chat.composer_text.clone());
                         }
@@ -1438,6 +1427,18 @@ impl App {
                         let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, width: f32| {
                             dock.text(ui, text.as_str().to_owned(), font_size, width)
                         };
+                        let hint = if chat.mode.as_deref() == Some("plan")
+                            && (!chat.plan.is_empty() || chat.proposed_plan.is_some()) {
+                            t("Suggest a change to the plan…")
+                        } else if chat.can_reply_directly() {
+                            t("Reply to the question…")
+                        } else if chat.turn_state.is_busy() {
+                            t("Add a follow-up…")
+                        } else if !chat.queued_prompts.is_empty() {
+                            t("Add to the paused queue…")
+                        } else {
+                            t("Ask anything, @ for context, / for commands")
+                        };
                         let edit = TextEdit::multiline(&mut chat.composer_text)
                             .layouter(&mut layouter)
                             .id(composer_id)
@@ -1447,12 +1448,7 @@ impl App {
                             .min_size(vec2(input_zone.width(), min_h))
                             .desired_width(input_zone.width())
                             .font(FontId::proportional(font_size))
-                            .hint_text(RichText::new(if chat.mode.as_deref() == Some("plan")
-                                && (!chat.plan.is_empty() || chat.proposed_plan.is_some()) {
-                                t("Suggest a change to the plan…")
-                            } else {
-                                t("Ask anything, @ for context, / for commands")
-                            }).color(p.text_faint).font(FontId::proportional(font_size)));
+                            .hint_text(RichText::new(hint).color(p.text_faint).font(FontId::proportional(font_size)));
                         let resp = ui.add(edit);
                         if resp.changed() {
                             draft_changed = true;
@@ -1500,14 +1496,6 @@ impl App {
             }
         }
 
-        if let Some(txt) = submitted_text {
-            self.actions.push(Action::ChatSend { pane: pane_id, text: txt });
-        } else if let Some(txt) = steer_text {
-            self.actions.push(Action::ChatSteer { pane: pane_id, text: txt });
-        } else if let Some(txt) = queue_text {
-            self.actions.push(Action::ChatQueuePrompt { pane: pane_id, text: txt });
-        }
-
         let prof_tip_info = self
             .panes
             .get(&pane_id)
@@ -1539,14 +1527,9 @@ impl App {
             ),
             None => compact_model_lbl.to_string(),
         };
-        let can_send = !chat.composer_text.trim().is_empty() || !chat.attachments.is_empty();
-        let steer = supports_steer && chat.attachments.is_empty() && can_send;
-        let buttons = composer::toolbar(ui, pane_id, chat, bar_rect, triggers, &model_tip, is_running, can_send, steer);
+        let buttons = composer::toolbar(ui, pane_id, chat, bar_rect, triggers, &model_tip);
         let meta = composer::metadata(ui, pane_id, chat, footer, triggers, &p, true);
-        let click_send = buttons.send;
         let click_attach = buttons.add;
-        let click_queue = buttons.queue && !steer;
-        let click_steer = buttons.queue && steer;
         let shift_click_effort = (buttons.model || buttons.effort) && ui.input(|i| i.modifiers.shift)
             && chat.capabilities.supports_effort && !chat.efforts.is_empty();
         let click_model = buttons.model && !shift_click_effort;
@@ -1599,19 +1582,14 @@ impl App {
             chat.active_popover = if chat.active_popover == target { ChatPopover::None } else { target };
         }
 
-        if click_steer {
-            let txt = chat.composer_text.clone();
-            self.actions.push(Action::ChatSteer { pane: pane_id, text: txt });
-        } else if click_queue {
-            let txt = chat.composer_text.clone();
-            self.actions.push(Action::ChatQueuePrompt { pane: pane_id, text: txt });
-        } else if click_send {
-            if is_running {
-                self.actions.push(Action::ChatStop(pane_id));
-            } else if !chat.composer_text.trim().is_empty() || !chat.attachments.is_empty() {
-                let txt = chat.composer_text.clone();
-                self.actions.push(Action::ChatSend { pane: pane_id, text: txt });
-            }
+        if buttons.stop {
+            self.actions.push(Action::ChatStop(pane_id));
+        } else if buttons.steer || steer_text.is_some() {
+            let text = steer_text.unwrap_or_else(|| chat.composer_text.clone());
+            self.actions.push(Action::ChatSteer { pane: pane_id, text });
+        } else if buttons.send || submitted_text.is_some() {
+            let text = submitted_text.unwrap_or_else(|| chat.composer_text.clone());
+            self.actions.push(Action::ChatSend { pane: pane_id, text });
         }
 
         active_ac
@@ -1867,251 +1845,10 @@ impl App {
         button(right-56.0,cy,112.0,"chat-plan-approve",t("Approve & run"),true)
     }
 
-    /// Sleek nested shelf tucked cleanly above the composer listing queued follow-up prompts.
     fn render_queued_card(&mut self, ui: &mut Ui, pane_id: PaneId, rect: Rect) {
-        let Some((queued, is_idle)) = self.chats.get(&pane_id).map(|c| {
-            (
-                c.queued_prompts.iter().cloned().collect::<Vec<_>>(),
-                c.turn_state == TurnState::Idle,
-            )
-        }) else {
-            return;
-        };
-        if queued.is_empty() {
-            return;
-        }
-        let p = style::pal(ui);
-        let dark = p.is_dark();
-        let rad = CornerRadius {
-            nw: 10,
-            ne: 10,
-            sw: 4,
-            se: 4,
-        };
-        let shelf_bg = if style::is_translucent() {
-            dock_surface_fill(&p)
-        } else if dark {
-            Color32::from_rgba_unmultiplied(
-                p.surface.r().saturating_sub(2),
-                p.surface.g().saturating_sub(2),
-                p.surface.b().saturating_sub(2),
-                255,
-            )
-        } else {
-            p.surface
-        };
-        ui.painter().rect_filled(rect, rad, shelf_bg);
-        ui.painter().rect_stroke(
-            rect,
-            rad,
-            Stroke::new(1.0, style::soft(p.border, 0.9)),
-            StrokeKind::Inside,
-        );
-
-        let mut edit_idx: Option<usize> = None;
-        let mut remove_idx: Option<usize> = None;
-        let mut send_now_idx: Option<usize> = None;
-        let mut clear_all = false;
-
-        let inner = rect.shrink2(vec2(12.0, 5.0));
-        ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
-            ui.set_clip_rect(inner.intersect(ui.clip_rect()));
-            ui.spacing_mut().item_spacing.y = 0.0;
-
-            // Ultra-clean slim header row
-            let (hdr_r, _) = ui.allocate_exact_size(vec2(inner.width(), 18.0), Sense::hover());
-            let hcy = hdr_r.center().y;
-            let mut hx = hdr_r.left() + 2.0;
-            ui.painter().text(
-                pos2(hx + 5.0, hcy),
-                Align2::CENTER_CENTER,
-                if is_idle { icons::WARNING_CIRCLE } else { icons::CLOCK },
-                style::icon_font(10.5),
-                if is_idle { p.warn } else { p.text_faint },
-            );
-            hx += 15.0;
-            let title_str = if is_idle { "Paused · Up next" } else { "Up next" };
-            let title_col = if is_idle { p.warn } else { p.text_faint };
-            let tg = ui.painter().layout_no_wrap(title_str.to_string(), style::medium(10.5), title_col);
-            let tw = tg.size().x;
-            ui.painter().galley(pos2(hx, hcy - tg.size().y * 0.5), tg, title_col);
-            hx += tw + 6.0;
-
-            // Compact count pill
-            let cnt_g = ui.painter().layout_no_wrap(queued.len().to_string(), style::mono(9.5), p.text_muted);
-            let cnt_w = (cnt_g.size().x + 9.0).max(16.0);
-            let cnt_r = Rect::from_center_size(pos2(hx + cnt_w * 0.5, hcy), vec2(cnt_w, 14.0));
-            ui.painter().rect_filled(cnt_r, CornerRadius::same(7), p.subtle);
-            ui.painter().galley(
-                pos2(cnt_r.center().x - cnt_g.size().x * 0.5, hcy - cnt_g.size().y * 0.5),
-                cnt_g,
-                p.text_muted,
-            );
-
-            if queued.len() > 1 {
-                let clr_g = ui.painter().layout_no_wrap("Clear".to_string(), style::medium(10.0), p.text_faint);
-                let clr_w = clr_g.size().x + 8.0;
-                let clr_r = Rect::from_center_size(pos2(hdr_r.right() - clr_w * 0.5, hcy), vec2(clr_w, 16.0));
-                let clr_resp = ui.interact(clr_r, Id::new(("chat-q-clear", pane_id)), Sense::click());
-                if clr_resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                let clr_col = if clr_resp.hovered() { p.text } else { p.text_faint };
-                let clr_draw = ui.painter().layout_no_wrap("Clear".to_string(), style::medium(10.0), clr_col);
-                ui.painter().galley(pos2(clr_r.left() + 4.0, hcy - clr_draw.size().y * 0.5), clr_draw, clr_col);
-                if clr_resp.clicked() {
-                    clear_all = true;
-                }
-            }
-
-            // Borderless hairline-separated rows (no nested box-inside-box!)
-            let visible = queued.len().min(3);
-            for (ix, qp) in queued.iter().take(visible).enumerate() {
-                ui.painter().hline(
-                    inner.left()..=inner.right(),
-                    ui.cursor().top() + 0.5,
-                    Stroke::new(1.0, style::soft(p.border, 0.55)),
-                );
-                let (rr, row_resp) = ui.allocate_exact_size(vec2(inner.width(), 25.0), Sense::hover());
-                let rcy = rr.center().y;
-                if row_resp.hovered() {
-                    ui.painter().rect_filled(rr.shrink2(vec2(0.0, 2.0)), CornerRadius::same(6), style::soft(p.hover, 0.75));
-                }
-
-                let mut rx = rr.right() - 2.0;
-                // Remove (`×`)
-                let rm_r = Rect::from_center_size(pos2(rx - 10.0, rcy), vec2(20.0, 20.0));
-                let rm = ui
-                    .interact(rm_r, Id::new(("chat-q-rm", pane_id, ix)), Sense::click())
-                    .on_hover_text(t("Remove from queue"));
-                if rm.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    ui.painter().rect_filled(rm_r, CornerRadius::same(5), style::soft(p.err, 0.14));
-                }
-                ui.painter().text(
-                    rm_r.center(),
-                    Align2::CENTER_CENTER,
-                    icons::X,
-                    style::icon_font(10.5),
-                    if rm.hovered() { p.err } else { p.text_faint },
-                );
-                if rm.clicked() {
-                    remove_idx = Some(ix);
-                }
-                rx -= 22.0;
-
-                // Edit back into composer (`↩`)
-                let ed_r = Rect::from_center_size(pos2(rx - 10.0, rcy), vec2(20.0, 20.0));
-                let ed = ui
-                    .interact(ed_r, Id::new(("chat-q-ed", pane_id, ix)), Sense::click())
-                    .on_hover_text(t("Move back to composer"));
-                if ed.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    ui.painter().rect_filled(ed_r, CornerRadius::same(5), p.subtle);
-                }
-                ui.painter().text(
-                    ed_r.center(),
-                    Align2::CENTER_CENTER,
-                    icons::ARROW_U_UP_LEFT,
-                    style::icon_font(10.5),
-                    if ed.hovered() { p.text } else { p.text_faint },
-                );
-                if ed.clicked() {
-                    edit_idx = Some(ix);
-                }
-                rx -= 24.0;
-
-                if is_idle && ix == 0 {
-                    let sg = ui.painter().layout_no_wrap("Send".to_string(), style::medium(10.5), p.accent_text);
-                    let sw = sg.size().x + 14.0;
-                    let sr = Rect::from_center_size(pos2(rx - sw * 0.5, rcy), vec2(sw, 19.0));
-                    let sresp = ui.interact(sr, Id::new(("chat-q-send", pane_id, ix)), Sense::click());
-                    if sresp.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    ui.painter().rect_filled(sr, CornerRadius::same(6), p.accent_tint);
-                    ui.painter().galley(
-                        pos2(sr.left() + 7.0, rcy - sg.size().y * 0.5),
-                        sg,
-                        p.accent_text,
-                    );
-                    if sresp.clicked() {
-                        send_now_idx = Some(ix);
-                    }
-                    rx = sr.left() - 6.0;
-                }
-
-                // Leading subtle arrow
-                let mut lx = rr.left() + 4.0;
-                ui.painter().text(
-                    pos2(lx + 4.0, rcy),
-                    Align2::CENTER_CENTER,
-                    icons::ARROW_RIGHT,
-                    style::icon_font(9.5),
-                    p.text_faint,
-                );
-                lx += 14.0;
-
-                // Optional compact attachment badge (`[🖼 1]` / `[📎 2]`)
-                if !qp.attachments.is_empty() {
-                    let has_img = qp.attachments.iter().any(|a| a.is_image);
-                    let badge_txt = format!("{}", qp.attachments.len());
-                    let bg_g = ui.painter().layout_no_wrap(badge_txt, style::mono(9.5), p.accent_text);
-                    let bw = 14.0 + bg_g.size().x + 7.0;
-                    if lx + bw + 24.0 < rx {
-                        let br = Rect::from_center_size(pos2(lx + bw * 0.5, rcy), vec2(bw, 16.0));
-                        ui.painter().rect_filled(br, CornerRadius::same(5), p.subtle);
-                        ui.painter().text(
-                            pos2(br.left() + 8.0, rcy),
-                            Align2::CENTER_CENTER,
-                            if has_img { icons::IMAGE } else { icons::FILE_TEXT },
-                            style::icon_font(9.5),
-                            p.accent_text,
-                        );
-                        ui.painter().galley(
-                            pos2(br.left() + 14.0, rcy - bg_g.size().y * 0.5),
-                            bg_g,
-                            p.accent_text,
-                        );
-                        lx = br.right() + 6.0;
-                    }
-                }
-
-                let preview = if qp.text.is_empty() {
-                    format!(
-                        "{} attachment{}",
-                        qp.attachments.len(),
-                        if qp.attachments.len() == 1 { "" } else { "s" }
-                    )
-                } else {
-                    qp.text.lines().next().unwrap_or(&qp.text).to_string()
-                };
-                let prev_room = (rx - lx - 6.0).max(20.0);
-                let mut pj = egui::text::LayoutJob::simple_singleline(preview, FontId::proportional(11.5), p.text);
-                pj.wrap = egui::text::TextWrapping::truncate_at_width(prev_room);
-                let pg = ui.painter().layout_job(pj);
-                let text_r = Rect::from_min_max(pos2(lx, rr.top()), pos2(rx, rr.bottom()));
-                ui.painter().galley(pos2(lx, rcy - pg.size().y * 0.5), pg, p.text);
-                if !qp.text.is_empty() {
-                    let _ = ui.interact(text_r, Id::new(("chat-q-tip", pane_id, ix)), Sense::hover())
-                        .on_hover_text(&qp.text);
-                }
-            }
-        });
-
-        if clear_all && let Some(c) = self.chats.get_mut(&pane_id) {
-            c.queued_prompts.clear();
-        } else if let Some(ix) = remove_idx
-            && let Some(c) = self.chats.get_mut(&pane_id)
-        {
-            c.queued_prompts.remove(ix);
-        } else if let Some(ix) = edit_idx
-            && let Some(c) = self.chats.get_mut(&pane_id)
-            && let Some(qp) = c.queued_prompts.remove(ix)
-        {
-            load_prompt_into_composer(c, qp.text, qp.attachments);
-        } else if let Some(ix) = send_now_idx {
-            self.send_queued_at(pane_id, ix);
+        let Some(chat) = self.chats.get_mut(&pane_id) else { return };
+        if composer::queue_shelf(ui, pane_id, chat, rect) {
+            self.resume_chat_queue(pane_id);
         }
     }
 
@@ -3950,6 +3687,8 @@ fn load_prompt_into_composer(
         && prev_atts.len() == attachments.len()
         && prev_atts.iter().zip(&attachments).all(|(a, b)| a.path == b.path);
     if (!prev_text.is_empty() || !prev_atts.is_empty()) && !same_draft {
+        // A displaced draft has never been submitted. Require explicit resume.
+        chat.queue_paused = true;
         chat.queued_prompts.push_back(crate::chat::QueuedPrompt {
             text: prev_text,
             attachments: prev_atts,
@@ -4520,7 +4259,7 @@ fn build_feed_rows(chat: &ChatSession, col_w: f32, width_key: u32, font_size: f3
                 let sig = (groups.len() as u64) ^ (if *loading { 1 << 63 } else { 0 });
                 (i + 1, *id, sig, 160.0)
             }
-            ChatItem::SystemNote { id, text, .. } => {
+            ChatItem::SystemNote { id, text, .. } | ChatItem::Steer { id, text } => {
                 let sig = text.len() as u64;
                 let lines = (text.len() as f32 / chars_per_line).ceil().max(1.0);
                 (i + 1, *id, sig, 24.0 + lines * 18.0)
@@ -4742,7 +4481,7 @@ fn render_single_chat_row(
 ) {
     let _ = row_end;
     if matches!(chat.items[i], ChatItem::Assistant { .. } | ChatItem::Thinking { .. } | ChatItem::ToolCall { .. })
-        && (i == 0 || matches!(chat.items[i-1], ChatItem::User { .. } | ChatItem::SystemNote { .. }))
+        && (i == 0 || matches!(chat.items[i-1], ChatItem::User { .. } | ChatItem::Steer { .. } | ChatItem::SystemNote { .. }))
     {
         let (header, _) = ui.allocate_exact_size(vec2(col_w, 22.0), Sense::hover());
         let logo = Rect::from_center_size(header.left_center()+vec2(10.5,0.0), vec2(21.0,21.0));
@@ -5456,6 +5195,17 @@ fn render_single_chat_row(
                     });
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
                 }
+            }
+            ChatItem::Steer { id, text } => {
+                let color = if active_search_id == Some(*id) { p.warn } else { p.accent_text };
+                let block = ui.horizontal_top(|ui| {
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(t("Steered")).font(style::medium(11.0)).color(color));
+                        ui.label(RichText::new(text).font(FontId::proportional(font_size)).color(p.text));
+                    });
+                }).response.rect;
+                ui.painter().vline(block.left()+1.0,block.y_range(),Stroke::new(2.0,color));
             }
             ChatItem::ResolvedTrace { ok, label, detail, .. } => {
                 ui.horizontal_wrapped(|ui| {

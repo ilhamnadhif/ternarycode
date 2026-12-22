@@ -91,6 +91,7 @@ if matrix:
             sys.exit(17)
         if same and provider == "claude":
             assert sys.argv[sys.argv.index("--resume") + 1] == "test-claude"
+queue_steps = []
 for line in sys.stdin:
     req = json.loads(line)
     method, rid = req.get("method"), req.get("id")
@@ -240,6 +241,16 @@ for line in sys.stdin:
             assert req["result"]["decision"] == ("accept" if rid == 702 else "decline")
         emit(method="item/agentMessage/delta", params=dict(delta=f"Resolved {rid}"))
         emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
+    elif method == "turn/steer":
+        assert req["params"]["expectedTurnId"] == "t1"
+        text = req["params"]["input"][0]["text"]
+        if text == "reject update":
+            emit(id=rid, error=dict(code=-1, message="Simulated rejection"))
+        else:
+            assert text in ("live update", "button update")
+            queue_steps.append(text)
+            emit(id=rid, result=dict(turnId="t1"))
+            emit(method="item/agentMessage/delta", params=dict(delta=f"Applied {text}"))
     elif method == "turn/interrupt":
         assert req["params"]["turnId"] == "t1"
         emit(id=rid, result={})
@@ -261,6 +272,14 @@ for line in sys.stdin:
             emit(method="turn/completed", params=dict(turn=dict(id="c2", status="completed")))
             marker.write_text("compacted")
     elif method == "turn/start":
+        if "delayed start fixture" in line:
+            time.sleep(2)
+            emit(method="turn/started", params=dict(turn=dict(id="t1")))
+            continue
+        if "reject turn fixture" in line:
+            time.sleep(1)
+            emit(id=rid, error=dict(code=-1, message="Rejected turn fixture"))
+            continue
         if compact_test:
             assert account.name == "one" and "initial message" in line
             emit(method="turn/started", params=dict(turn=dict(id="t1")))
@@ -268,6 +287,14 @@ for line in sys.stdin:
             emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
             continue
         emit(method="turn/started", params=dict(turn=dict(id="t1")))
+        if "queue file edited" in line:
+            assert any(item["type"] == "localImage" for item in req["params"]["input"])
+            queue_steps.append("file")
+        if "queue final" in line:
+            assert queue_steps == ["live update", "button update", "file"], queue_steps
+            emit(method="item/agentMessage/delta", params=dict(delta="Queue order verified"))
+            emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
+            continue
         if account.parent.name == "automation-cli":
             assert account.name == "second" and "Check this project" in line
             assert req["params"]["model"] == "fixture-model" and req["params"]["effort"] == "high"
