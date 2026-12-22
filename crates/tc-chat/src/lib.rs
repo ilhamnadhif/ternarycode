@@ -739,9 +739,25 @@ for line in sys.stdin:
         handle.shutdown();
     }
 
+    #[tokio::test]
+    async fn opencode_requires_a_terminal_instead_of_a_native_handshake() {
+        assert!(!supported(AgentKind::OpenCode));
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = spawn_driver(&tokio::runtime::Handle::current(), ChatAgentConfig {
+            agent: AgentKind::OpenCode, program: "opencode".into(),
+            extra_args: vec![], cwd: dir.path().to_owned(), env: BTreeMap::new(),
+            unset_env: vec![], mcp_servers: vec![], resume_session_id: None,
+            model: None, effort: None, mode: None, bypass_permissions: false,
+        }, move |event| { let _ = tx.send(event); });
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap();
+        assert!(matches!(event, Some(ChatEvent::Error(msg)) if msg.contains("requires a terminal")));
+        handle.shutdown();
+    }
+
     /// Real-CLI live handshake smoke test (run manually via `cargo test -p tc-chat -- --ignored --nocapture`).
     /// Verifies `Ready` + live model/effort/mode discovery against actual installed `claude`, `codex`,
-    /// `agy`, and `opencode` binaries without invoking any billable LLM prompt.
+    /// and `agy` binaries without invoking any billable LLM prompt.
     #[tokio::test]
     #[ignore]
     async fn live_installed_clis_complete_handshake_cleanly() {
@@ -751,7 +767,6 @@ for line in sys.stdin:
             (AgentKind::Claude, "claude"),
             (AgentKind::Codex, "codex"),
             (AgentKind::Antigravity, "agy"),
-            (AgentKind::OpenCode, "opencode"),
         ] {
             let mut env = BTreeMap::new();
             env.insert("PATH".into(), path_env.clone());
@@ -836,7 +851,6 @@ for line in sys.stdin:
             (AgentKind::Antigravity, "agy"),
             (AgentKind::Claude, "claude"),
             (AgentKind::Codex, "codex"),
-            (AgentKind::OpenCode, "opencode"),
         ] {
             let mut env = BTreeMap::new();
             // Simulate macOS Finder / launchd minimal PATH!
