@@ -116,13 +116,23 @@ impl App {
         if let Some(x) = panes.iter().filter(|x| x.tracker.wants_attention()).min_by_key(|x| (x.tracker.status.priority(), x.tracker.since)) {
             return (x.tracker.status.priority().unwrap_or(3), Some(x.tracker.since));
         }
-        if panes.iter().any(|x| x.tracker.agent.is_some() && matches!(x.tracker.status, Status::Running | Status::Unknown)) {
+        // A connected, empty chat may have a live CLI but no work in flight.
+        // Keep a real conversation visible unless the user explicitly picked a tab.
+        if panes.iter().any(|x| {
+            if x.mode == PaneMode::Chat {
+                return self.chats.get(&x.id).is_some_and(|c| c.turn_state.is_busy());
+            }
+            x.tracker.agent.is_some() && matches!(x.tracker.status, Status::Running | Status::Unknown)
+        }) {
             return (4, None);
         }
-        if panes.iter().any(|x| x.mode == PaneMode::Chat || x.tracker.agent.is_some() || x.resume.is_some() || matches!(x.tracker.fg, Foreground::Program { .. })) {
+        if panes.iter().any(|x| x.mode == PaneMode::Chat && self.chats.get(&x.id).is_some_and(|c| !c.show_onboarding())) {
             return (5, None);
         }
-        (6, None)
+        if panes.iter().any(|x| x.mode == PaneMode::Chat || x.tracker.agent.is_some() || x.resume.is_some() || matches!(x.tracker.fg, Foreground::Program { .. })) {
+            return (6, None);
+        }
+        (7, None)
     }
 
     /// The tab that asks most to be seen; on a tie the one open in Focus, then the first.
@@ -537,7 +547,7 @@ impl App {
         }
         let mut right = open_rect.left() - 8.0;
         // The status as a pill (the tabs' chips say it when there are several tabs).
-        if strip.is_empty()
+        if !is_chat && strip.is_empty()
             && let Some((s, _, said, doing)) = &pane_status
             && !matches!(s, Status::Idle | Status::Ended)
         {
@@ -638,7 +648,10 @@ impl App {
         kit::paint_project_tile(&left, tile, &letters, color, dark);
         x = tile.right() + 8.0;
         // A worktree goes by its project's name; its branch says which one it is.
-        let g = left.layout_no_wrap(parent_name.clone().unwrap_or_else(|| name.clone()), style::medium(style::BODY), p.text);
+        let mut title = egui::text::LayoutJob::simple_singleline(parent_name.clone().unwrap_or_else(|| name.clone()), style::semibold(style::BODY), p.text);
+        let reserve = if strip.is_empty() { 0.0 } else { 68.0 };
+        title.wrap = egui::text::TextWrapping::truncate_at_width((left_limit - x - reserve).max(1.0));
+        let g = left.layout_job(title);
         let gw = g.size().x;
         left.galley(pos2(x, cy - g.size().y / 2.0), g, p.text);
         x += gw + 8.0;
@@ -676,6 +689,10 @@ impl App {
         }
         // Progress a program reports, under the header.
         let mut body_top = header.bottom() - 6.0;
+        if is_chat {
+            painter.hline(header.left()+1.0..=header.right()-1.0, header.bottom()-0.5, Stroke::new(1.0, p.border));
+            body_top = header.bottom()+1.0;
+        }
         if let Some((state, value)) = progress {
             let line = Rect::from_min_size(pos2(rect.left() + 10.0, header.bottom() - 2.0), vec2(rect.width() - 20.0, 2.0));
             let c = if state == 2 { p.err } else if state == 4 { p.warn } else { p.info };
@@ -1082,7 +1099,7 @@ impl App {
         let room = limit - x;
         let mode = if all_labels <= room - 110.0 {
             StripMode::Labels
-        } else if all_icons <= room - 70.0 {
+        } else if tabs.len() <= 3 && all_icons <= room - 70.0 {
             StripMode::Icons
         } else {
             StripMode::Menu
@@ -1103,7 +1120,7 @@ impl App {
             // One chip: the number of tabs (warning when one not shown waits), a menu of them.
             let count = painter.layout_no_wrap(tabs.len().to_string(), style::medium(11.0), p.text_muted);
             let w = 6.0 + 13.0 + 3.0 + count.size().x + 3.0 + 10.0 + 6.0;
-            let rect = Rect::from_min_size(pos2(x, cy - CHIP_H / 2.0), vec2(w, CHIP_H));
+            let rect = Rect::from_min_size(pos2((limit - w).max(x), cy - CHIP_H / 2.0), vec2(w, CHIP_H));
             let resp = ui.interact(rect, egui::Id::new(("tile-tabs", project)), Sense::click());
             #[cfg(debug_assertions)]
             crate::devtest::record(format!("tile-tabs:{name}"), rect);
@@ -1143,7 +1160,7 @@ impl App {
             });
             return rect.right() + 8.0;
         }
-        let mut cx = x;
+        let mut cx = limit - if mode == StripMode::Labels { all_labels } else { all_icons };
         for (i, tab) in tabs.iter().enumerate() {
             let on = i == shown;
             let w = if mode == StripMode::Labels { label_w(i) } else { 24.0 };

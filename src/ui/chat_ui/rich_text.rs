@@ -160,8 +160,8 @@ fn inline(text: &str, size: f32, heading: bool, p: &style::Palette, line_height:
     if out.chars == 0 { plain() } else { out }
 }
 
-pub(super) fn preview_job(text: &str, size: f32, p: &style::Palette) -> egui::text::LayoutJob {
-    inline(text, size, false, p, size * 1.45).job
+pub(super) fn preview_job(text: &str, size: f32, p: &style::Palette, strong: bool) -> egui::text::LayoutJob {
+    inline(text, size, strong, p, size * 1.45).job
 }
 
 pub(super) fn render_inline_markdown_label(

@@ -106,7 +106,7 @@ JSON
     # Mixed Overview: a live question and an independent terminal. Zooming the
     # preview changes only chat text. Opening it must return to the same question.
     overview="$launch;; mark-pane;; chat-send inbox-question;; wait-chat-state question;; action add-project $P2;; sleep 1200;; keys echo OVERVIEW-SHELL\\r;; wait-screen OVERVIEW-SHELL;; action grid;; action grid-all;; wait-shown tile-message:3;; expect-shown tile-chat:3;; expect-shown tile-prompt:3;; wait-shown tile-pane:5;; expect-fill 5"
-    run native-chat-overview 55 "$overview;; mouse move tile-chat:3;; sleep 250;; action font-bigger;; sleep 300;; click tile-chat:3;; wait-shown chat-question-card;; expect-focused-marked;; expect-chat-settings font=15 terminal-font=13;; quit"
+    run native-chat-overview 55 "$overview;; mouse move tile-chat:3;; sleep 250;; action font-bigger;; sleep 300;; shot native-overview;; click tile-chat:3;; wait-shown chat-question-card;; expect-focused-marked;; expect-chat-settings font=15 terminal-font=13;; action select-name beta;; action new-chat;; wait-chat-ready;; chat-demo rich;; action new-chat;; wait-chat-ready;; action grid;; action grid-all;; wait-shown tile-message:6;; expect-shown tile-code;; expect-shown tile-table;; sleep 450;; shot native-overview-rich;; quit"
     if [ "$(uname)" = Darwin ] && { [ -z "$ONLY" ] || [[ "companion-web-links" == *"$ONLY"* ]]; }; then
         # The same two links in the desktop reply and in the paired WebKit view.
         # Use the local companion itself as the destination, with a different host.
