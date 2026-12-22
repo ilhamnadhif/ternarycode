@@ -200,7 +200,7 @@ function agentState(task){
 function taskRows(tasks){
   const done=tasks.filter(a=>a.tone==="done").length;
   const rows=tasks.map(a=>B("agent-detail",agentTile(a.provider,19)+
-    g(clip(a.title)+'<small>'+(a.native?"Subagent":"Sub-session")+
+    g(clip(a.title)+'<small>'+(a.native?"Subagent":"Delegated agent")+
     ' · '+agentState(a)+'</small>')+i("CARET_RIGHT"),"task-row",a.key)).join("");
   if(tasks.length===1)return rows;
   return '<details class="team" data-keep="agents-'+esc(tasks[0].key)+'"'+(done===tasks.length?"":" open")+'><summary>'+
@@ -221,7 +221,7 @@ function taskDetail(p,m){
     const turn=(fromParent,text)=>!text?"":fromParent?
       '<div class="row by parent"><span class="small">Main session</span>'+esc(agentName(p))+agentTile(paneAgentKey(p),17)+'</div><div class="bubble user">'+markdown(text)+'</div>':
       '<article class="answer"><div class="row by">'+agentTile(task.provider,17)+esc(provider)+'</div>'+markdown(text)+'</article>';
-    body='<small>'+(task.native?"Subagent":"Sub-session")+'</small><h2>'+esc(task.title)+'</h2>'+
+    body='<small>'+(task.native?"Subagent":"Delegated agent")+'</small><h2>'+esc(task.title)+'</h2>'+
       row(agentState(task)+(meta?'<small class="clip">'+esc(meta)+'</small>':""))+
       (task.history||[]).map(([parent,text])=>turn(parent,text)).join("")+turn(true,task.brief);
     if(task.activity.length)body+='<details class="steps" data-keep="activity-'+esc(task.key)+'"'+(task.tone==="live"?" open":"")+'><summary>'+
@@ -661,11 +661,11 @@ function chatHead(p){
   return '<header class="chathead">'+icon(full?"fullscreen":"back",full?"CORNERS_IN":"CARET_LEFT","Back")+
     g("<b>"+clip(paneName(p))+"</b>"+sub([p.project_name,p.branch,p.parent_pane?"Branch":""].filter(Boolean).join(" · ")))+
     '<button class="ic" data-act="latest" id="latest" aria-label="Latest">'+i("CARET_DOWN")+'</button>'+
-    (p.chat?icon("tree","TREE_STRUCTURE","Session tree","blue"):"")+icon("more","DOTS_THREE","Session actions")+'</header>'+
+    icon("more","DOTS_THREE","Session actions")+'</header>'+
     (!full&&p.chat?(picker?B("open-accounts",identity+i("CARET_DOWN"),"identity"):row(identity,"identity")):"");
 }
 function compose(p){
-  if(p.read_only)return row(i("LOCK_SIMPLE")+g("Read-only sub-session")+(byId(p.parent_pane)?B("focus","Open parent"+i("ARROW_UP_RIGHT"),"chip blue",p.parent_pane):""),"box");
+  if(p.read_only)return row(i("LOCK_SIMPLE")+g("Read-only agent")+(byId(p.parent_pane)?B("focus","Open parent"+i("ARROW_UP_RIGHT"),"chip blue",p.parent_pane):""),"box");
   if(p.prompt)return questionCard(p.prompt,!!p.chat);
   if(p.chat&&!p.chat.draft)return box("Draft unavailable. Check the desktop composer.");
   return (p.chat?'<div id="engine" class="row profile"></div>':'<div id="quick" class="row"></div>')+
@@ -767,7 +767,8 @@ function sessionMenu(p){
   const chat=p.chat;
   return item("fullscreen",full?"CORNERS_IN":"CORNERS_OUT",full?"Exit focus":"Focus view")+
     (chat?item("find","MAGNIFYING_GLASS","Find in chat")+item("export","FILE_ARROW_DOWN","Export visible chat", "","Markdown")+
-      (!p.read_only?item("branch","GIT_FORK","New branch session","","",i("CARET_RIGHT"),!chat.has_turns||busy(p)):""):
+      (!p.read_only&&!p.prompt?item("delegate","GIT_FORK","Delegate a task"):"")+
+      (chat.branch_source?item("branch","GIT_FORK","New branch session","","",i("CARET_RIGHT"),!chat.has_turns||busy(p)):""):
       item("history","CLOCK_COUNTER_CLOCKWISE","Scrollback")+item("copy","COPY","Copy output")+item("toggle-wrap","TEXT_ALIGN_LEFT",prefs.wrap?"Disable wrap":"Wrap lines"))+
     (!p.read_only?item("close","X","Close session"):"");
 }
@@ -784,8 +785,6 @@ function sheet(){
     case "events":return panel("Recent activity",(state.alerts||[]).slice().reverse().map(a=>box(sub(a.time+" · "+a.profile)+esc(a.message))).join("")||sub("No recent activity"));
     case "disconnect":return panel("Disconnect?",'<p>Pair again to regain access.</p>'+btn("unpair","Disconnect","danger"));
     case "close":return panel("Close session?",'<p>'+esc(paneName(p))+' will close on desktop too.</p>'+btn("confirm-close","Close session","danger"));
-    case "tree":return panel("Session tree",sub(p.project_name)+tree(state.panes.filter(x=>x.project_id===p.project_id))+
-      (!p.read_only&&!p.prompt?item("delegate","GIT_FORK","Delegate a task"):""));
     case "delegate":return panel("Delegate a task",sub("Parent · "+paneName(p))+lbl("Task")+
       '<textarea class="field" rows="3" id="task" placeholder="What should the agent do?">'+esc(m.task)+'</textarea>'+
       lbl("Provider")+providerTabs("delegate-type",m.agent)+row(i("WARNING")+"Shared folder · Full access","amber item")+
@@ -979,7 +978,7 @@ async function action(button){
   else if(act==="seen-all"){
     for(const x of state.panes.filter(x=>attn(x)&&!x.prompt&&!x.read_only&&!x.rate_limit))await input(x.id,"seen");
   }
-  else if(["events","search","find","budget","attach","tree","permission","post","queue","conflict","mode"].includes(act))modal={type:act,pane,query:""};
+  else if(["events","search","find","budget","attach","permission","post","queue","conflict","mode"].includes(act))modal={type:act,pane,query:""};
   else if(act==="engine"||act==="open-accounts"){
     modal={type:act==="engine"?"engine":"profiles",pane,query:""};
     selectProvider(p,paneAgentKey(p));

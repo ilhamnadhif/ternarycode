@@ -16,6 +16,10 @@ const HYDRATE_BUDGET: u64 = 384 * 1024;
 /// Maximum items hydrated so giant multi-day transcripts stay instant to render.
 const MAX_HYDRATED_ITEMS: usize = 120;
 
+pub const LIMIT_RETRY_LABEL: &str = "Continue the interrupted task";
+pub const LIMIT_RETRY_PROMPT: &str =
+    "Continue the last task interrupted by the usage limit. Check what already completed and do not repeat completed actions.";
+
 /// Keep delegation attached to the original request across automatic limit retries.
 pub fn delegation_prompt(items: &[ChatItem]) -> Option<(u64, &str)> {
     let mut prompts = items.iter().rev().filter_map(|item| match item {
@@ -23,8 +27,7 @@ pub fn delegation_prompt(items: &[ChatItem]) -> Option<(u64, &str)> {
         _ => None,
     });
     let latest = prompts.clone().next()?;
-    prompts.find(|(_, text)| !matches!(*text, "Continue the interrupted task" |
-        "Continue the last task interrupted by the usage limit. Check what already completed and do not repeat completed actions."))
+    prompts.find(|(_, text)| !matches!(*text, LIMIT_RETRY_LABEL | LIMIT_RETRY_PROMPT))
         .or(Some(latest))
 }
 

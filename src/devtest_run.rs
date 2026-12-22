@@ -16,7 +16,7 @@
 //!   `wait-lsp STATE`, `wait-doc FACTS`;
 //! - checks: `expect-project NAME`, `expect-alive N`, `expect-started N`, `expect-fill PANE`,
 //!   `remember-rects NAME ...`, `expect-same-rects NAME ...`,
-//!   `expect-resizes PANE N`, `expect-width NAME MIN MAX`, `expect-rect NAME`,
+//!   `expect-resizes PANE N`, `expect-width NAME MIN MAX`, `expect-height NAME MIN MAX`, `expect-rect NAME`,
 //!   `expect-typing PROJECT`, `expect-screen-count TEXT N`, `expect-no-line TEXT`,
 //!   `expect-shown NAME`, `expect-hidden NAME`, `expect-dialog open|closed`;
 //! - timing and logs: `hook-latency AGENT EVENT STATUS [KIND]`, `hook PANE AGENT EVENT [KIND
@@ -1298,18 +1298,17 @@ impl App {
                 let got = pane.parse::<u64>().ok().and_then(|id| self.panes.get(&id)).map(|p| p.resizes);
                 self.devtest.check(got == n.parse().ok(), &format!("expect-resizes {arg} (got {got:?})"));
             }
-            // `expect-width <widget> <min> <max>`: a widget's width, in points.
-            "expect-width" => {
+            "expect-width" | "expect-height" => {
                 let mut it = arg.split_whitespace();
                 let (name, lo, hi) = (it.next().unwrap_or(""), it.next(), it.next());
                 let (lo, hi): (f32, f32) = (
                     lo.and_then(|v| v.parse().ok()).unwrap_or(0.0),
                     hi.and_then(|v| v.parse().ok()).unwrap_or(f32::MAX),
                 );
-                let w = devtest::rect_of(name).map(|r| r.width());
+                let size = devtest::rect_of(name).map(|r| if cmd == "expect-width" { r.width() } else { r.height() });
                 self.devtest.check(
-                    w.is_some_and(|w| (lo..=hi).contains(&w)),
-                    &format!("expect-width {name} in {lo}..{hi}: {w:?}"),
+                    size.is_some_and(|s| (lo..=hi).contains(&s)),
+                    &format!("{cmd} {name} in {lo}..{hi}: {size:?}"),
                 );
             }
             // Compare the actual on-screen bounds across changes to a dialog.
@@ -1947,6 +1946,24 @@ impl App {
                 let scene = arg.trim();
                 if let Some(pane_id) = self.current_pane() {
                     match scene {
+                        "many-agents" => {
+                            if let Some(chat) = self.chats.get_mut(&pane_id) {
+                                let titles = [
+                                    "Layout audit", "Inspect panel spacing", "Check contrast", "Review tab order",
+                                    "Validate shortcuts", "Test narrow windows", "Check focus states", "Review tooltips",
+                                    "Inspect dark theme", "Verify drag and drop", "Check keyboard navigation", "Review sidebar",
+                                ];
+                                for (i, title) in titles.into_iter().enumerate() {
+                                    chat.apply_event(tc_chat::ChatEvent::Subagent {
+                                        thread: format!("demo-{i:02}"),
+                                        task: Some(title.into()),
+                                        status: Some(if i < 10 { "completed" } else { "running" }.into()),
+                                        message: None,
+                                    });
+                                }
+                            }
+                            ctx.request_repaint();
+                        }
                         "dictation" => {
                             if let Some(chat) = self.chats.get_mut(&pane_id) {
                                 chat.dictation = Some(crate::dictation::Dictation::fixture());
@@ -2194,6 +2211,28 @@ Fitur apa saja yang ingin disertakan?
                     }
                 }
             }
+            "expect-chat-thumbnails" => {
+                let tiles: Vec<_> = (0..3)
+                    .filter_map(|i| devtest::rect_of(&format!("{arg}-{i}")))
+                    .collect();
+                let row = tiles.len() == 3
+                    && tiles.iter().all(|r| r.width() > 0.0 && r.width() == r.height())
+                    && tiles.windows(2).all(|pair| pair[0].right() < pair[1].left()
+                        && pair[0].top() == pair[1].top() && pair[0].width() == pair[1].width());
+                self.devtest.check(row, &format!("{arg} shows three squares in order"));
+            }
+            "expect-chat-original" => {
+                self.devtest.check(
+                    self.chat_image_preview.as_deref() == Some(std::path::Path::new(arg.trim())),
+                    &format!("opened original attachment {arg}"),
+                );
+            }
+            "expect-agent-header" => {
+                let order = matches!((devtest::rect_of("chat-find"), devtest::rect_of("chat-subsessions")),
+                    (Some(search), Some(agents)) if search.right() < agents.left()
+                        && (search.center().y - agents.center().y).abs() < 1.0);
+                self.devtest.check(order, "search is left of Agents in the chat header");
+            }
             "expect-chat-picker-layout" => {
                 let bottom = devtest::rect_of("chat-provider-bottom");
                 let account = devtest::rect_of("chat-account");
@@ -2375,6 +2414,11 @@ Fitur apa saja yang ingin disertakan?
                 let want: usize = arg.trim().parse().unwrap_or(1);
                 let got = self.current_pane().and_then(|id| self.chats.get(&id)).map_or(0, |c| c.queued_prompts.len());
                 self.devtest.check(got == want, &format!("expect-chat-queued got={got} want={want}"));
+            }
+            "expect-chat-notes" => {
+                let count = self.current_pane().and_then(|id| self.chats.get(&id)).map(|c|
+                    c.items.iter().filter(|it| matches!(it, tc_chat::ChatItem::SystemNote { .. })).count());
+                self.devtest.check(count == arg.trim().parse().ok(), &format!("expect-chat-notes got={count:?} want={arg}"));
             }
             "expect-chat-contains" => {
                 let needle = devtest::unescape(arg.trim());

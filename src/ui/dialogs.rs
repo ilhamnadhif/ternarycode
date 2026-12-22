@@ -624,7 +624,6 @@ impl App {
                         }
                     }
                 }
-                Dialog::SessionTree(id) => keep = self.session_tree_dialog(ui, *id),
                 Dialog::Delegate(form) => keep = self.delegate_dialog(ui, form),
                 Dialog::RunAgent { selected, place, wt, options } => {
                     keep = self.run_agent_dialog(ui, selected, place, wt, options, enter);

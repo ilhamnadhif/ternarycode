@@ -813,7 +813,7 @@ impl App {
                                 resp.context_menu(|ui| {
                                     kit::menu_body(ui);
                                     ui.set_width(250.0);
-                                    if self.team.link(*pane).is_none() && self.chats.contains_key(pane) {
+                                    if s.role == Role::Session && self.chats.contains_key(pane) {
                                         let branch = ui.add_enabled_ui(self.can_branch_chat(*pane), |ui| {
                                             kit::menu_item(ui, Some(icons::GIT_BRANCH), t("New branch session"), None, false)
                                         }).inner;
@@ -830,9 +830,21 @@ impl App {
                                         pick = Some(Action::FocusPane(parent));
                                         ui.close();
                                     }
-                                    if kit::menu_item(ui, Some(icons::TREE_STRUCTURE), t("Session tree"), None, false).clicked() {
-                                        self.dialog = Some(Dialog::SessionTree(*pane));
-                                        ui.close();
+                                    // Keep controls for older, tabbed terminal workers.
+                                    if let Some(link) = self.team.link(*pane)
+                                        && self.team.read_only(*pane) && let Some(child) = self.panes.get(pane)
+                                    {
+                                        let question = self.team.message_question(*pane).map(|(key, _)| key.to_owned());
+                                        let label = if question.is_some() { t("Answer question") } else { t("Send task") };
+                                        if (question.is_some() || self.team.can_assign(child))
+                                            && kit::menu_item(ui, Some(icons::ARROW_RIGHT), label, None, false).clicked()
+                                        {
+                                            self.dialog = Some(Dialog::WorkerMessage {
+                                                parent: link.parent, child: *pane, generation: child.generation, question,
+                                                text: String::new(), error: String::new(),
+                                            });
+                                            ui.close();
+                                        }
                                     }
                                     if s.role == Role::Child && kit::menu_item(ui, Some(icons::X), t("Close child session"), None, false).clicked() {
                                         self.dialog = Some(Dialog::ConfirmClosePane(*pane, s.title.clone()));

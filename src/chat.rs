@@ -48,6 +48,7 @@ pub enum ChatPopover {
     AgentModel,
     Mode,
     Sessions,
+    Agents,
 }
 
 /// A prompt queued by the user while the agent is still busy; auto-dispatches on turn completion.
@@ -257,6 +258,11 @@ pub struct ChatSession {
     pub search_cache: Option<(String, usize, usize, Vec<u64>)>,
 }
 
+pub(crate) fn manual_switch_note(text: &str) -> bool {
+    text.starts_with("Switched to ") || text.starts_with("Switched account from ")
+        || text.starts_with("Switched account to ") || text.starts_with("Switched from ")
+}
+
 impl ChatSession {
     pub fn new(agent: AgentKind, saved: Option<&ChatPaneSave>, session_id: Option<String>) -> Self {
         let models = fallback_models(agent);
@@ -274,7 +280,7 @@ impl ChatSession {
         let effort = saved.and_then(|s| s.effort.clone());
         let mode = saved.and_then(|s| s.mode.clone());
         let sid = session_id.or_else(|| saved.and_then(|s| s.session_id.clone()));
-        let (agents, items) = crate::inline_agents::restore(saved.and_then(|s| s.timeline.as_ref()));
+        let agents = crate::inline_agents::restore(saved.and_then(|s| s.timeline.as_ref()));
         Self {
             agent,
             model,
@@ -307,8 +313,8 @@ impl ChatSession {
             sdk_reports_session_totals: false,
             copied_item: None,
             copied_code_key: None,
-            next_item_id: items.len() as u64 + 1,
-            items, agents,
+            next_item_id: 1,
+            items: Vec::new(), agents,
             subagents: BTreeMap::new(),
             pending_approval: None,
             pending_question: None,
@@ -670,8 +676,7 @@ impl ChatSession {
     // and every other kind of history visible, including before the first send.
     pub(crate) fn show_onboarding(&self) -> bool {
         self.plan.is_empty() && self.items.iter().all(|item| matches!(item,
-            ChatItem::SystemNote { is_error: false, text, .. } if text.starts_with("Switched to ")
-                || text.starts_with("Switched account from ") || text.starts_with("Switched account to ")
+            ChatItem::SystemNote { is_error: false, text, .. } if manual_switch_note(text)
         ))
     }
 
@@ -2099,8 +2104,9 @@ impl App {
 
     /// A context branch uses a fresh provider ID. Unsent messages stay in the source tab.
     pub(crate) fn can_branch_chat(&self, id: PaneId) -> bool {
-        self.team.link(id).is_none() && self.chats.get(&id).is_some_and(|c|
-            tc_chat::supported(c.agent) && c.has_turns && c.turn_state == TurnState::Idle)
+        self.team.link(id).is_none() && self.panes.get(&id).is_some_and(|p| p.branch.is_none())
+            && self.chats.get(&id).is_some_and(|c|
+                tc_chat::supported(c.agent) && c.has_turns && c.turn_state == TurnState::Idle)
     }
 
     pub(crate) fn branch_chat(&mut self, ctx: &egui::Context, source: PaneId) -> Option<PaneId> {
@@ -2781,7 +2787,7 @@ impl App {
         chat.turn_state = TurnState::Running;
         chat.turn_started_at = Some(now);
         chat.last_error = None;
-        if chat.agent == AgentKind::Codex {
+        if !retry && chat.agent == AgentKind::Codex {
             chat.push_system(t("Requested context compaction from Codex.").into(), false);
         }
         if let Some(pane) = self.panes.get_mut(&pane_id) {
@@ -3783,6 +3789,9 @@ impl App {
                     ChatEvent::TurnCompleted { error, .. } => error.clone(),
                     _ => None,
                 };
+                // A connection error can happen just by choosing an account.
+                // Only an in-flight turn can require a failover and continuation.
+                let had_turn = chat.turn_started_at.is_some();
                 let rate_limit_candidate = match &event {
                     ChatEvent::TurnCompleted { error: Some(e), .. } => Some(e.clone()),
                     ChatEvent::Error(e) => Some(e.clone()),
@@ -3828,7 +3837,7 @@ impl App {
                     _ => None,
                 };
 
-                let last_assistant_full = is_turn_done
+                let last_assistant_full = (is_turn_done && had_turn)
                     .then(|| {
                         chat.items.iter().rev().take_while(|it| !matches!(it, ChatItem::User { .. })).find_map(|it| match it {
                             ChatItem::Assistant { text, .. } if !text.trim().is_empty() => Some(text.trim().to_string()),
@@ -3963,7 +3972,7 @@ impl App {
                             self.agy_repair_active_from_vault();
                         }
                     }
-                    if let Some(hit) = crate::profiles::detect_rate_limit(&err_text) {
+                    if had_turn && let Some(hit) = crate::profiles::detect_rate_limit(&err_text) {
                         self.handle_rate_limit(ctx, pane, hit);
                         // The event belongs to the old account. Never drain a new driver's queue here.
                         return;

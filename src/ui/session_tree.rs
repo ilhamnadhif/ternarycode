@@ -1,16 +1,16 @@
-//! The sidebar and the session manager share relationship semantics. Only Team owns workers.
+//! Session links shared by chat and the sidebar. Only Team owns workers.
 use std::collections::{HashMap, HashSet};
 
 use eframe::egui::{self, Color32, Ui};
 use tc_core::PaneId;
 
-use super::{dialogs, icons, kit, style};
-use crate::app::{App, Dialog};
+use super::{icons, kit, style};
+use crate::app::App;
 use crate::actions::Action;
-use crate::i18n::{t, tf};
+use crate::i18n::t;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Role { Session, Child, Branch, Worktree, Terminal }
+pub(super) enum Role { Session, Child, Branch, Terminal }
 
 impl Role {
     pub fn label(self) -> &'static str {
@@ -18,18 +18,7 @@ impl Role {
             Self::Session => t("Session"),
             Self::Child => t("Child Session"),
             Self::Branch => t("Branch Session"),
-            Self::Worktree => t("Worktree"),
             Self::Terminal => t("Terminal"),
-        }
-    }
-
-    pub fn icon(self) -> &'static str {
-        match self {
-            Self::Session => icons::CHAT_CENTERED_TEXT,
-            Self::Child => icons::ARROW_ELBOW_DOWN_RIGHT,
-            Self::Branch => icons::GIT_BRANCH,
-            Self::Worktree => icons::GIT_FORK,
-            Self::Terminal => icons::TERMINAL,
         }
     }
 
@@ -37,7 +26,6 @@ impl Role {
         match self {
             Self::Session => p.accent_text,
             Self::Terminal => p.text_muted,
-            Self::Worktree => p.folder,
             Self::Child if p.is_dark() => Color32::from_rgb(115, 217, 194),
             Self::Child => Color32::from_rgb(12, 115, 94),
             Self::Branch if p.is_dark() => Color32::from_rgb(240, 178, 120),
@@ -84,9 +72,12 @@ impl App {
     pub(crate) fn restore_branch_links(&mut self, project: &crate::project::Project) {
         let ids = project.panes();
         let parents: HashMap<_, _> = ids.iter().filter_map(|&id| Some((id, self.session_parent(id)?))).collect();
+        // A detached legacy branch cannot become the root of another branch.
+        let branches: HashSet<_> = ids.iter().copied()
+            .filter(|id| self.panes.get(id).is_some_and(|p| p.branch.is_some())).collect();
         for id in ids {
             if let Some(origin) = self.panes.get_mut(&id).and_then(|p| p.branch.as_mut()) {
-                origin.source = valid_parent(id, &parents);
+                origin.source = valid_parent(id, &parents).filter(|root| !branches.contains(root));
             }
         }
     }
@@ -116,7 +107,7 @@ fn valid_parent(id: PaneId, parents: &HashMap<PaneId, PaneId>) -> Option<PaneId>
         if !seen.insert(cursor) { return None; }
         cursor = next;
     }
-    parents.get(&id).copied()
+    (cursor != id).then_some(cursor)
 }
 
 impl App {
@@ -159,151 +150,6 @@ impl App {
             }
         });
     }
-
-    pub(super) fn session_tree_dialog(&mut self, ui: &mut Ui, id: PaneId) -> bool {
-        let Some(owner) = self.panes.get(&id) else { return false };
-        let project = owner.project;
-        let live = owner.is_live();
-        let parent = self.session_parent(id);
-        let role = self.session_role(id);
-        let p = style::pal(ui);
-        let Some(pr) = self.project(project) else { return false };
-        let members: Vec<_> = pr.panes().into_iter().filter(|&child| self.session_parent(child) == Some(id)).collect();
-        let folder = crate::paths::contract_tilde(&pr.path);
-        let location = if pr.is_worktree() { format!("{} · {}", Role::Worktree.label(), pr.name) } else { pr.name.clone() };
-        let trees: Vec<_> = self.projects.iter().filter(|wt| wt.parent == Some(project))
-            .map(|wt| {
-                let mut label = wt.name.clone();
-                if let Some(git) = &wt.git {
-                    if !git.branch.is_empty() && git.branch != wt.name { label.push_str(&format!("  ·  {}", git.branch)); }
-                    if git.changed > 0 { label.push_str(&tf("  ·  {} changed", &[&git.changed.to_string()])); }
-                }
-                (wt.id, label, wt.missing, crate::paths::contract_tilde(&wt.path))
-            }).collect();
-        let fork = self.can_branch_chat(id);
-        let mut keep = true;
-        dialogs::begin(ui, 570.0);
-        if dialogs::header(ui, icons::TREE_STRUCTURE, p.accent_text, t("Session tree"), Some(&self.session_name(id))) {
-            return false;
-        }
-        dialogs::body(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt(("tree", id)).max_height((ui.ctx().content_rect().height()-190.0).max(110.0))
-                .auto_shrink([false,true]).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 9.0;
-                ui.horizontal_wrapped(|ui| {
-                    let color = role.color(&p);
-                    kit::pill(ui, Some(role.icon()), role.label(), color, style::tint(color, p.is_dark()));
-                    ui.add(egui::Label::new(egui::RichText::new(location).color(p.text_muted)).truncate())
-                        .on_hover_text(folder);
-                    if let Some(source) = parent {
-                        let label = if role == Role::Child { t("Go to parent session") } else { t("Go to source session") };
-                        if kit::button_ex(ui, kit::Kind::Ghost, Some(icons::ARROW_LEFT), label, true)
-                            .on_hover_text(self.session_name(source)).clicked() {
-                            self.actions.push(Action::FocusPane(source));
-                            keep = false;
-                        }
-                    } else if role == Role::Branch { ui.weak(t("Source session closed")); }
-                    if role == Role::Child {
-                        let control = if self.team.read_only(id) { t("Take control") } else { t("Return control") };
-                        if kit::button_ex(ui, kit::Kind::Secondary, None, control, true).clicked() {
-                            self.toggle_child_control(id);
-                        }
-                    }
-                });
-                if members.is_empty() && trees.is_empty() && role != Role::Child {
-                    ui.weak(t("Branches and worktrees will appear here."));
-                }
-                for child in members {
-                    let kind = self.session_role(child);
-                    let name = self.session_name(child);
-                    ui.separator();
-                    ui.push_id(child, |ui| {
-                        ui.horizontal(|ui| {
-                            let color = kind.color(&p);
-                            kit::pill(ui, Some(kind.icon()), kind.label(), color, style::tint(color, p.is_dark()));
-                            ui.add(egui::Label::new(egui::RichText::new(&name).strong()).truncate()).on_hover_text(&name);
-                        });
-                        if let Some(pane) = self.panes.get(&child) {
-                            let mut meta = Vec::new();
-                            if let Some(agent) = pane.tracker.agent.or(pane.last_agent) { meta.push(agent.label().to_string()); }
-                            if let Some(a) = &pane.active_profile { meta.push(a.clone()); }
-                            if let Some(reported) = self.team.observed_model(child) {
-                                meta.push(reported.to_string());
-                            } else if let Some(requested) = self.team.link(child).and_then(|link| link.model.as_deref()) {
-                                meta.push(tf("Requested: {}", &[requested]));
-                            }
-                            if let Some(status) = self.team.state(child) { meta.push(worker_status(status).into()); }
-                            else { meta.push(super::status::text(pane.tracker.status)); }
-                            if kind == Role::Child && !self.team.read_only(child) { meta.push(t("Manual control").into()); }
-                            ui.weak(meta.join("  ·  "));
-                        }
-                        if self.team.model_mismatch(child) {
-                            ui.colored_label(p.warn, t("Model mismatch"));
-                        }
-                        if let Some(report) = self.team.report(child) {
-                            ui.collapsing(t("Last report"), |ui| { ui.label(report); });
-                        }
-                        if let Some((_, question)) = self.team.message_question(child) { ui.label(question); }
-                        ui.horizontal_wrapped(|ui| {
-                            let open = kit::button_ex(ui, kit::Kind::Secondary, Some(icons::ARROW_RIGHT), t("Open"), true);
-                            #[cfg(debug_assertions)]
-                            crate::devtest::record(format!("tree-open:{child}"), open.rect);
-                            if open.clicked() {
-                                self.actions.push(Action::FocusPane(child));
-                                keep = false;
-                            }
-                            if kind == Role::Child {
-                                let question = self.team.message_question(child).map(|(key, _)| key.to_owned());
-                                let pane = &self.panes[&child];
-                                if live && self.team.read_only(child) && (question.is_some() || self.team.can_assign(pane)) {
-                                    let label = if question.is_some() { t("Answer question") } else { t("Send task") };
-                                    let send = kit::button_ex(ui, kit::Kind::Ghost, None, label, true);
-                                    #[cfg(debug_assertions)]
-                                    crate::devtest::record(format!("tree-message:{child}"), send.rect);
-                                    if send.clicked() {
-                                        self.dialog = Some(Dialog::WorkerMessage {
-                                            parent: id, child, generation: pane.generation, question,
-                                            text: String::new(), error: String::new(),
-                                        });
-                                    }
-                                }
-                                if kit::button_ex(ui, kit::Kind::Ghost, Some(icons::X), t("Close child session"), true).clicked() {
-                                    self.dialog = Some(Dialog::ConfirmClosePane(child, name));
-                                }
-                            }
-                        });
-                    });
-                }
-                if !trees.is_empty() {
-                    ui.separator();
-                    ui.weak(t("Project worktrees"));
-                    for (wt, name, missing, path) in trees {
-                        ui.horizontal(|ui| {
-                            if !missing && kit::button_ex(ui, kit::Kind::Secondary, Some(icons::GIT_FORK), t("Open"), true).clicked() {
-                                self.actions.push(Action::SelectProject(wt));
-                                keep = false;
-                            }
-                            if missing { ui.colored_label(p.warn, t("missing")); }
-                            ui.add(egui::Label::new(name).truncate()).on_hover_text(path);
-                        });
-                    }
-                }
-            });
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                if role != Role::Child && live && self.active == Some(project)
-                    && kit::button_ex(ui, kit::Kind::Secondary, Some(Role::Child.icon()), t("Delegate to agent"), true).clicked()
-                {
-                    self.delegate_session(id);
-                }
-                if fork && kit::button_ex(ui, kit::Kind::Ghost, Some(Role::Branch.icon()), t("New branch session"), true).clicked() {
-                    self.actions.push(Action::ChatBranch(id));
-                    keep = false;
-                }
-            });
-        });
-        keep
-    }
 }
 
 #[cfg(test)]
@@ -311,9 +157,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nested_sources_are_independent_of_tab_order_and_cycles_are_detached() {
+    fn legacy_branches_flatten_to_root_and_cycles_are_detached() {
         let parents = HashMap::from([(8, 3), (3, 1), (4, 4), (9, 7), (7, 9), (12, 9)]);
-        assert_eq!(valid_parent(8, &parents), Some(3));
+        assert_eq!(valid_parent(8, &parents), Some(1));
         assert_eq!(valid_parent(3, &parents), Some(1));
         for id in [1, 4, 7, 9, 12] { assert_eq!(valid_parent(id, &parents), None); }
     }

@@ -82,6 +82,9 @@ impl Task {
     pub fn finished(&self) -> bool { matches!(self.state.as_str(), "done" | "completed") }
     pub fn failed(&self) -> bool { matches!(self.state.as_str(), "failed" | "errored" | "blocked" | "rate_limited" | "interrupted") }
     pub fn active(&self) -> bool { matches!(self.state.as_str(), "running" | "working" | "starting" | "pendingInit" | "switching") }
+    pub fn in_progress(&self) -> bool {
+        self.active() || matches!(self.state.as_str(), "asking_parent" | "needs_input" | "ready" | "background")
+    }
     pub fn label(&self) -> &'static str {
         match self.state.as_str() {
             "asking_parent" => t("Waiting for parent"),
@@ -287,7 +290,12 @@ fn positions(items: &[ChatItem]) -> Vec<(usize, u64, Position)> {
     let mut seen = std::collections::HashMap::new();
     items.iter().enumerate().filter_map(|(index, item)| {
         let ChatItem::User { id, text, .. } = item else { return None };
-        let digest: [u8; 32] = Sha256::digest(visible_prompt(text).as_bytes()).into();
+        // The driver logs the full continuation, the feed shows its short label.
+        let prompt = match visible_prompt(text) {
+            tc_chat::transcript::LIMIT_RETRY_PROMPT => tc_chat::transcript::LIMIT_RETRY_LABEL,
+            prompt => prompt,
+        };
+        let digest: [u8; 32] = Sha256::digest(prompt.as_bytes()).into();
         let count = seen.entry(digest).or_insert(0);
         *count += 1;
         Some((index, *id, Position { digest, occurrence: *count }))
@@ -307,22 +315,25 @@ struct Timeline {
     tasks: Vec<Task>,
 }
 
-pub(crate) fn restore(value: Option<&serde_json::Value>) -> (AgentView, Vec<ChatItem>) {
+pub(crate) fn restore(value: Option<&serde_json::Value>) -> AgentView {
     let mut timeline: Timeline = value.and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
     for row in &mut timeline.tasks {
         row.anchor = None;
-        if row.active() || matches!(row.state.as_str(), "asking_parent" | "needs_input") {
+        if row.in_progress() {
             row.state = "interrupted".into();
         }
         for step in &mut row.activity { step.running = false; }
     }
-    let items = timeline.notes.iter().enumerate().map(|(i,n)| ChatItem::SystemNote {
-        id: i as u64 + 1, text: n.text.clone(), is_error: n.error,
-    }).collect();
-    (AgentView { archived: timeline.tasks, pending: timeline.notes, ..Default::default() }, items)
+    // Local notes are not a transcript. Keep them off the feed until the
+    // provider supplies the matching turn, even if startup takes several frames.
+    AgentView { archived: timeline.tasks, pending: timeline.notes, ..Default::default() }
 }
 
 impl AgentView {
+    pub(crate) fn earlier_notices(&self) -> impl DoubleEndedIterator<Item = &str> {
+        self.pending.iter().map(|note| note.text.as_str())
+    }
+
     pub(crate) fn needs_position(&self, id: PaneId) -> bool {
         let key = format!("worker-{id}");
         !self.archived.iter().any(|t| t.key == key && t.position.is_some())
@@ -337,32 +348,51 @@ impl AgentView {
         let mut notes = Vec::new();
         for (index,item) in items.iter().enumerate().rev() {
             let ChatItem::SystemNote { text, is_error, .. } = item else { continue };
-            let after = self.pending.get(index).filter(|n| n.text == *text).and_then(|n| n.after.clone())
-                .or_else(|| prompts.iter().rev().find(|p| p.0 < index).map(|p| p.2.clone()));
+            // The provider does not record /compact as a user message.
+            let after = prompts.iter().rev().find(|p| p.0 < index
+                && !matches!(&items[p.0], ChatItem::User { text, .. } if text == "/compact"))
+                .map(|p| p.2.clone());
             notes.push(Note { after, text: text.clone(), error: *is_error });
             if notes.len() == 64 { break; }
         }
+        notes.extend(self.pending.iter().rev().take(64 - notes.len()).cloned());
         notes.reverse();
         notes
     }
 
     pub(crate) fn replay(&mut self, old: &[ChatItem], mut items: Vec<ChatItem>) -> Vec<ChatItem> {
         if items.is_empty() { return old.to_owned(); }
-        if self.archived.is_empty() && !old.iter().any(|item| matches!(item, ChatItem::SystemNote { .. })) {
+        if self.pending.is_empty() && self.archived.is_empty()
+            && !old.iter().any(|item| matches!(item, ChatItem::SystemNote { .. }))
+        {
             return crate::chat::merge_hydrated_items(old, items);
         }
-        let old_prompts = positions(old);
-        let notes = self.notes(old, &old_prompts);
+        let notes = self.notes(old, &positions(old));
         let prompts = positions(&items);
         self.pending.clear();
         let mut extra = Vec::new();
         for n in notes {
-            let start = match n.after {
-                None => 0,
-                Some(pos) => prompts.iter().find(|p| p.2 == pos).map_or(items.len(), |p| p.0 + 1),
+            if !n.error && crate::chat::manual_switch_note(&n.text) {
+                self.pending.push(n);
+                continue;
+            }
+            let Some(turn) = prompts.iter().position(|p| Some(&p.2) == n.after.as_ref()) else {
+                // Never guess the first or last turn when history was compacted,
+                // the provider changed or an older workspace lost the anchor.
+                self.pending.push(n);
+                continue;
             };
-            let end = prompts.iter().find(|p| p.0 >= start).map_or(items.len(), |p| p.0);
-            if !items[start..end].iter().any(|m| matches!(m,ChatItem::SystemNote { text, .. } if text == &n.text)) {
+            let start = prompts[turn].0 + 1;
+            let end = prompts.get(turn + 1).map_or(items.len(), |p| p.0);
+            let duplicate = |m: &ChatItem| match m {
+                ChatItem::SystemNote { text, .. } => text.trim() == n.text.trim(),
+                ChatItem::Assistant { text, .. } => n.error && text.trim() == n.text.trim()
+                    && crate::ui::chat_ui::is_quota_limit_text(text),
+                _ => false,
+            };
+            if !items[start..end].iter().any(duplicate)
+                && !extra.iter().any(|(at, item)| *at == end && duplicate(item))
+            {
                 extra.push((end, ChatItem::SystemNote { id: 0, text: n.text, is_error: n.error }));
             }
         }
@@ -382,7 +412,7 @@ impl App {
         let c = self.chats.get(&id)?;
         let mut save = c.to_save();
         let mut tasks = self.project_tasks(id, Some(secrets));
-        if tasks.is_empty() && !c.items.iter().any(|m| matches!(m, ChatItem::SystemNote { .. })) {
+        if tasks.is_empty() && c.agents.pending.is_empty() && !c.items.iter().any(|m| matches!(m, ChatItem::SystemNote { .. })) {
             return Some(save);
         }
         let prompts = positions(&c.items);
@@ -431,10 +461,10 @@ mod tests {
             "report":"","activity":[],"seconds":null
         }]});
         assert!(!value.to_string().contains("repeat me"));
-        let (mut view, start) = restore(Some(&value));
+        let mut view = restore(Some(&value));
         assert_eq!(view.archived[0].state, "interrupted");
-        assert_eq!(view.replay(&start, vec![]).len(), 1);
-        let items = view.replay(&start, vec![prompt(40),prompt(41),prompt(42)]);
+        assert!(view.replay(&[], vec![]).is_empty());
+        let items = view.replay(&[], vec![prompt(40),prompt(41),prompt(42)]);
         assert_eq!(view.archived[0].anchor, Some(2));
         assert!(matches!(items[2], ChatItem::SystemNote { id:3, is_error:true, .. }));
         let items = view.replay(&items, vec![prompt(99),prompt(100),note(101),prompt(102)]);
@@ -443,11 +473,62 @@ mod tests {
     }
 
     #[test]
+    fn restart_does_not_attach_unplaced_limits_to_the_newest_message() {
+        let quota = "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.";
+        let value = serde_json::json!({"notes":[
+            {"after":null,"error":true,"text":quota},
+            {"after":null,"error":false,"text":"Requested context compaction from Codex."},
+            {"after":null,"error":true,"text":quota}
+        ], "tasks":[]});
+        let mut view = restore(Some(&value));
+        let prompt = ChatItem::User { id: 1, text: "unrelated".into(), attachments: vec![] };
+        let items = view.replay(&[], vec![prompt]);
+        assert_eq!(items.len(), 1);
+        let saved = view.notes(&items, &positions(&items));
+        assert_eq!(saved.len(), 3);
+        assert!(saved.iter().all(|note| note.after.is_none()));
+    }
+
+    #[test]
+    fn failover_label_matches_the_provider_continuation() {
+        let row = |s: &str| ChatItem::User { id: 1, text: s.into(), attachments: vec![] };
+        assert!(positions(&[row(tc_chat::transcript::LIMIT_RETRY_LABEL)])
+            == positions(&[row(tc_chat::transcript::LIMIT_RETRY_PROMPT)]));
+    }
+
+    #[test]
+    fn compact_and_replayed_errors_stay_with_the_original_turn_once() {
+        let prompt = |id, text: &str| ChatItem::User { id, text: text.into(), attachments: vec![] };
+        let quota = "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.";
+        let error = |id| ChatItem::SystemNote { id, text: quota.into(), is_error: true };
+        let old = [prompt(1, "first"), prompt(2, "/compact"), error(3),
+            ChatItem::SystemNote { id: 4, text: "Auto-switched".into(), is_error: false }, error(5),
+            prompt(6, "next"), error(7)];
+        let transcript = vec![prompt(1, "first"), prompt(2, "next")];
+        let mut view = AgentView::default();
+        let items = view.replay(&old, transcript.clone());
+        assert_eq!(items.len(), 5);
+        assert!(matches!(items[1], ChatItem::SystemNote { is_error: true, .. }));
+        assert!(matches!(items[3], ChatItem::User { .. }));
+        assert!(matches!(items[4], ChatItem::SystemNote { is_error: true, .. }));
+        let mut richer = transcript;
+        richer.insert(1, ChatItem::Assistant { id: 3, text: quota.into(), done: true, metrics: None });
+        let items = view.replay(&items, richer);
+        assert_eq!(items.len(), 5);
+        assert!(matches!(items[1], ChatItem::Assistant { .. }));
+    }
+
+    #[test]
     fn replay_keeps_local_switch_if_provider_omits_original_turn() {
         let old = [ChatItem::User { id: 1, text: "old".into(), attachments: vec![] },
             ChatItem::SystemNote { id: 2, text: "switched".into(), is_error: false }];
         let new = vec![ChatItem::User { id: 5, text: "recent".into(), attachments: vec![] }];
-        let items = AgentView::default().replay(&old, new);
-        assert!(matches!(&items[1], ChatItem::SystemNote { id: 2, text, .. } if text == "switched"));
+        let mut view = AgentView::default();
+        let items = view.replay(&old, new);
+        assert_eq!(items.len(), 1);
+        assert_eq!(view.earlier_notices().collect::<Vec<_>>(), ["switched"]);
+        let restored = view.replay(&items, vec![old[0].clone(), items[0].clone()]);
+        assert!(matches!(&restored[1], ChatItem::SystemNote { id: 2, text, .. } if text == "switched"));
+        assert!(view.pending.is_empty());
     }
 }

@@ -102,6 +102,17 @@ impl App {
                         ui.painter().text(r.left_center()+vec2(17.0,0.0),Align2::CENTER_CENTER,icon,style::icon_font(16.0),p.text_muted);
                         ui.painter().text(r.left_center()+vec2(35.0,0.0),Align2::LEFT_CENTER,label,style::medium(13.0),p.text);
                     }
+                    if c.agents.earlier_notices().next().is_some() {
+                        // Notices without a reliable turn stay out of the conversation.
+                        egui::CollapsingHeader::new(t("Earlier notices")).id_salt(("notices",pane)).show(ui, |ui| {
+                            ScrollArea::vertical().id_salt(("notice-history",pane)).max_height(max_h * 0.5).show(ui, |ui| {
+                                for text in c.agents.earlier_notices().rev() {
+                                    ui.add(egui::Label::new(RichText::new(text).size(12.0).color(p.text_muted)).wrap());
+                                    ui.add_space(5.0);
+                                }
+                            });
+                        });
+                    }
                     if can_branch || can_delegate { ui.separator(); }
                     let search_id = Id::new(("chat-session-search", pane));
                     if std::mem::take(&mut c.focus_session_filter) {

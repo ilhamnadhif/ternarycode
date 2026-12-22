@@ -309,7 +309,7 @@ impl App {
                     || !c.modes.iter().any(|m| m.id == mode) { return; }
                 self.chat_select_mode(pane, mode);
             }
-            "branch" if c.has_turns => self.actions.push(crate::actions::Action::ChatBranch(pane)),
+            "branch" if self.can_branch_chat(pane) => self.actions.push(crate::actions::Action::ChatBranch(pane)),
             "retry" if c.last_error.is_some() => self.chat_retry_last(pane),
             "implement" if c.plan_execution_mode().is_some() && c.plan_text() == value => self.chat_approve_plan(pane),
             "model" if c.driver_ready && c.models.iter().any(|m| m.id == value) => self.chat_select_model(pane, value),

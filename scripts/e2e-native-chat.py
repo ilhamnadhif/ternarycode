@@ -35,7 +35,7 @@ if not any(flag in sys.argv for flag in ("app-server", "--input-format", "acp"))
 account = Path(os.environ.get("CODEX_HOME", ""))
 limit_test = account.parent.name == "native-accounts"
 compact_test = limit_test and (account.parent / "compact-test").exists()
-session = "11111111-2222-3333-4444-555555555555"
+session = "11111111-2222-3333-4444-666666666666" if compact_test else "11111111-2222-3333-4444-555555555555"
 rollout = account / "sessions" / "2026" / "12" / "02" / f"rollout-2026-12-02T00-00-00-{session}.jsonl"
 
 
@@ -357,6 +357,9 @@ const note = "<img src=x onerror=alert(1)>"; // literal
                     time.sleep(.05)
             else:
                 time.sleep(1.4)
+            # The local failure is anchored to a real provider turn on restart.
+            with rollout.open("a") as log:
+                log.write(json.dumps(dict(type="event_msg", payload=dict(type="user_message", message=req["params"]["input"][0]["text"]))) + "\n")
             emit(method="model/rerouted", params=dict(toModel="gpt-6-luna"))
             error = dict(message="Your workspace is out of credits. Ask your workspace owner to refill in order to continue.")
             emit(method="turn/completed", params=dict(turn=dict(id="t1", status="failed", error=error)))
@@ -404,7 +407,7 @@ const note = "<img src=x onerror=alert(1)>"; // literal
             assert team("agent_status")["workers"][0]["control"] == "parent"
             for n in range(2):
                 item = dict(type="collabAgentToolCall", id=f"call-{n}", tool="spawnAgent",
-                            prompt=f"Inspect panel {n}", receiverThreadIds=[f"agent-{n}"],
+                            prompt=["Inspect panel spacing", "Check keyboard navigation"][n], receiverThreadIds=[f"agent-{n}"],
                             agentsStates={f"agent-{n}": dict(status="completed" if n == 0 else "running")})
                 emit(method="item/started", params=dict(item=item))
                 emit(method="item/completed", params=dict(item=item))

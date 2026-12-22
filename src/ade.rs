@@ -1413,18 +1413,12 @@ impl App {
                 chat.recent_sessions.clear();
                 chat.sessions_loading = false;
                 chat.stop_driver();
-                if keep_sid && (auto || !chat.show_onboarding()) {
-                    let message = if auto { t("Usage limit · Auto-switched from {} to {}") }
-                        else { t("Switched account from {} to {}") };
-                    chat.push_system(tf(message, &[&from_profile_id, &target.id]), false);
+                // Manual selections are reflected in the picker. Only a real
+                // failover is part of the conversation.
+                if auto && keep_sid {
+                    chat.push_system(tf("Usage limit · Auto-switched from {} to {}", &[&from_profile_id, &target.id]), false);
                 } else if !keep_sid {
                     chat.session_id = None;
-                    if !chat.show_onboarding() {
-                        chat.push_system(
-                            tf("Switched account to {} (new session)", &[&target.id]),
-                            false,
-                        );
-                    }
                 }
                 chat.last_error = None;
             }
@@ -1511,31 +1505,10 @@ impl App {
             fresh.plan = carried_plan;
             fresh.plan_explanation = carried_plan_exp;
             fresh.pending_handoff = pending_handoff;
-            if handed_over {
-                let note = if auto {
-                    format!(
-                        "Auto-handed over from {} ({}) to {} ({}) — continuing task…",
-                        from_agent.label(),
-                        from_profile_id,
-                        target.agent.label(),
-                        target.id
-                    )
-                } else {
-                    format!(
-                        "Switched from {} ({}) to {} ({}) — conversation handed over",
-                        from_agent.label(),
-                        from_profile_id,
-                        target.agent.label(),
-                        target.id
-                    )
-                };
-                fresh.push_system(note, false);
-                auto_handoff_resume = auto;
-            } else if !fresh.show_onboarding() {
-                fresh.push_system(
-                    tf("Switched to {} ({})", &[target.agent.label(), &target.id]),
-                    false,
-                );
+            if auto && handed_over {
+                fresh.push_system(tf("Auto-handed over from {} ({}) to {} ({}) — continuing task…",
+                    &[from_agent.label(), &from_profile_id, target.agent.label(), &target.id]), false);
+                auto_handoff_resume = true;
             }
             self.chats.insert(pane_id, fresh);
         }
@@ -1548,8 +1521,8 @@ impl App {
         let submitted = if retry_compact {
             self.submit_compaction(pane_id, true)
         } else if auto && keep_sid {
-            self.send_background_chat_turn(pane_id, t("Continue the interrupted task").into(),
-                "Continue the last task interrupted by the usage limit. Check what already completed and do not repeat completed actions.".into())
+            self.send_background_chat_turn(pane_id, t(tc_chat::transcript::LIMIT_RETRY_LABEL).into(),
+                tc_chat::transcript::LIMIT_RETRY_PROMPT.into())
         } else if auto_handoff_resume {
             let prompt = format!(
                 "Continue the interrupted task from {} ({}). Pick up right where the previous agent stopped.",
@@ -1592,7 +1565,7 @@ impl App {
             Some(target.id.clone()),
             msg.clone(),
         );
-        if submitted { self.toast_ok(msg); } else { self.toast_err(msg); }
+        if !submitted { self.toast_err(msg); } else if auto { self.toast_ok(msg); }
         self.force_usage_refresh_now(ctx, target.agent == AgentKind::Antigravity);
         self.mark_dirty();
         self.push_companion_now();
@@ -2568,6 +2541,7 @@ impl App {
                     chat: self.chats.get(&p.id).filter(|_| p.mode == tc_core::model::PaneMode::Chat)
                         .map(|chat| {
                             let mut v = crate::companion::native::snapshot(chat, &secrets, !self.team.read_only(p.id));
+                            v["branch_source"] = (p.branch.is_none() && self.team.link(p.id).is_none()).into();
                             let tasks = self.project_tasks(p.id, Some(&secrets));
                             if !tasks.is_empty() {
                                 v["agents"] = crate::companion::native::agent_rows(tasks, &secrets);

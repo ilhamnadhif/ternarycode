@@ -85,7 +85,7 @@ fn code_surface_fill(p: &style::Palette) -> Color32 {
 }
 
 impl App {
-    fn chat_header(&mut self, ui: &mut Ui, pane: PaneId, rect: Rect) {
+    fn chat_header(&mut self, ui: &mut Ui, pane: PaneId, rect: Rect, chat_height: f32, tasks: &[crate::inline_agents::Task]) {
         let p = style::pal(ui);
         let painter = ui.painter_at(rect);
         let y = rect.center().y;
@@ -94,8 +94,6 @@ impl App {
             self.render_chat_search_bar(ui, pane, rect);
             return;
         }
-        let show_tree = self.session_parent(pane).is_some()
-            || self.panes.values().any(|p| p.branch.is_some_and(|b| b.source == Some(pane)));
         let Some(chat) = self.chats.get_mut(&pane) else { return };
         let button = |r: Rect, tag: &str, tip: &str, raised: bool| {
             let response = ui.interact(r, Id::new((pane, tag)), Sense::click())
@@ -120,25 +118,58 @@ impl App {
             painter.text(r.left_center()+vec2(30.0,0.0),Align2::LEFT_CENTER,t("Sessions"),style::medium(13.0),color);
             painter.text(r.right_center()-vec2(11.0,0.0),Align2::CENTER_CENTER,if open { icons::CARET_UP } else { icons::CARET_DOWN },style::icon_font(10.0),p.text_faint);
         }
-        let mut right = rect.right()-pad;
-        if right-30.0 >= r.right() {
-            let b = Rect::from_min_size(pos2(right-30.0,y-14.0),vec2(30.0,28.0));
+        // Reserve a search target even when both labels have collapsed to icons.
+        let right = rect.right()-pad;
+        let room = right - r.right();
+        let mut search_right = right;
+        let mut delegate = false;
+        if room >= 70.0 {
+            let active = tasks.iter().filter(|task| task.in_progress()).count();
+            let open = chat.active_popover == ChatPopover::Agents;
+            let label = t("Agents");
+            let title = painter.layout_no_wrap(label.into(), style::medium(13.0), p.text);
+            let count = painter.layout_no_wrap(active.to_string(), style::semibold(11.0), p.accent_text);
+            let badge = (count.size().x + 10.0).max(17.0);
+            let full = 51.0 + title.size().x + if active > 0 { badge + 7.0 } else { 0.0 };
+            let wide = room >= full + 44.0;
+            let width = if wide { full } else { 30.0 };
+            let b = Rect::from_min_size(pos2(right-width,y-14.0),vec2(width,28.0));
+            if button(b, "chat-subsessions", label, open) {
+                chat.active_popover = if open { ChatPopover::None } else { ChatPopover::Agents };
+            }
+            agents::icon(&painter, b.left_center()+vec2(15.0,0.0), p.text);
+            if wide {
+                painter.galley(pos2(b.left()+30.0,y-title.size().y/2.0),title,p.text);
+                if active > 0 {
+                    let center = pos2(right-21.0-badge/2.0,y);
+                    painter.rect_filled(Rect::from_center_size(center,vec2(badge,17.0)),9,style::soft(p.accent_text,0.14));
+                    painter.galley(center-count.size()/2.0,count,p.accent_text);
+                }
+                painter.text(b.right_center()-vec2(10.0,0.0),Align2::CENTER_CENTER,
+                    if open { icons::CARET_UP } else { icons::CARET_DOWN },style::icon_font(10.0),p.text_faint);
+            } else if active > 0 {
+                painter.circle_filled(b.right_top()+vec2(-4.0,5.0),2.5,p.accent_text);
+            }
+            search_right = b.left()-10.0;
+            painter.vline(b.left()-5.0, y-7.0..=y+7.0, Stroke::new(1.0,p.border_strong));
+            if chat.active_popover == ChatPopover::Agents {
+                let (close, request) = agents::menu(ui.ctx(), pane, b, chat_height, &mut chat.agents, tasks, &p);
+                if close { chat.active_popover = ChatPopover::None; }
+                delegate = request;
+            }
+        } else if chat.active_popover == ChatPopover::Agents {
+            chat.active_popover = ChatPopover::None;
+        }
+        if search_right-30.0 >= r.right() {
+            let b = Rect::from_min_size(pos2(search_right-30.0,y-14.0),vec2(30.0,28.0));
             if button(b, "chat-find", t("Search chat"), false) {
                 chat.active_popover = ChatPopover::None;
                 chat.search_open = true;
                 chat.search_focus = true;
             }
             painter.text(b.center(), Align2::CENTER_CENTER, icons::MAGNIFYING_GLASS, style::icon_font(17.0), p.text_muted);
-            right = b.left() - 4.0;
         }
-        if show_tree && right-30.0 >= r.right() {
-            let b = Rect::from_min_size(pos2(right-30.0, y-14.0), vec2(30.0,28.0));
-            if button(b, "chat-tree", t("Session tree"), false) {
-                chat.active_popover = ChatPopover::None;
-                self.dialog = Some(crate::app::Dialog::SessionTree(pane));
-            }
-            painter.text(b.center(), Align2::CENTER_CENTER, icons::TREE_STRUCTURE, style::icon_font(17.0), p.accent_text);
-        }
+        if delegate { self.delegate_session(pane); }
     }
 
     /// Renders a pure Agent Chat pane inside `rect` (Center Stage or split pane).
@@ -230,7 +261,8 @@ impl App {
         let mut body = rect;
         if rect.height() >= 226.0 {
             body.min.y += 44.0;
-            self.chat_header(ui, pane_id, Rect::from_min_max(rect.min, pos2(rect.right(), body.top())));
+            let header = Rect::from_min_max(rect.min, pos2(rect.right(), body.top()));
+            self.chat_header(ui, pane_id, header, rect.height(), &tasks);
         }
 
         // Use the same pointer target for native drops and scripted UI checks.
@@ -807,7 +839,7 @@ impl App {
                 _ => false,
             })
         });
-        let mut feed_thumbs: std::collections::HashMap<std::path::PathBuf, (egui::TextureId, [usize; 2])> =
+        let mut feed_thumbs: std::collections::HashMap<std::path::PathBuf, egui::TextureId> =
             std::collections::HashMap::new();
         if has_images {
             let feed_img_paths: Vec<std::path::PathBuf> = self
@@ -1071,7 +1103,7 @@ impl App {
             .unwrap_or_default();
         let has_attachments = !att_paths.is_empty();
         let has_img_attachments = att_paths.iter().any(|(is_img, _)| *is_img);
-        let att_thumbs: Vec<Option<(egui::TextureId, [usize; 2])>> = att_paths
+        let att_thumbs: Vec<_> = att_paths
             .iter()
             .map(|(is_img, path)| is_img.then(|| self.chat_image_thumb(ui.ctx(), path)).flatten())
             .collect();
@@ -1097,16 +1129,14 @@ impl App {
             ui.scope_builder(UiBuilder::new().max_rect(chips_rect), |ui| {
                 ScrollArea::horizontal()
                     .id_salt(("chat-attach-chips", pane_id))
+                    .scroll_source(egui::scroll_area::ScrollSource::ALL)
                     .show(ui, |ui| {
                         ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = 7.0;
                             for (idx, att) in chat.attachments.iter().enumerate() {
                                 let thumb = att_thumbs.get(idx).copied().flatten();
-                                if let Some((tid, dimensions)) = thumb {
-                                    let size = fitted_image_size(dimensions, vec2(100.0, 40.0));
-                                    // Keep the close target usable even for a very narrow image.
-                                    let tile = vec2(size.x.max(40.0), 40.0);
-                                    let (cr, _) = ui.allocate_exact_size(tile, Sense::hover());
+                                if let Some(tid) = thumb {
+                                    let (cr, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
                                     #[cfg(debug_assertions)]
                                     crate::devtest::record(format!("chat-attach-chip-{idx}"), cr);
                                     let xr = Rect::from_center_size(pos2(cr.right() - 8.5, cr.top() + 8.5), vec2(15.0, 15.0));
@@ -1117,9 +1147,8 @@ impl App {
                                     if bresp.hovered() || xresp.hovered() {
                                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                     }
-                                    let image = Rect::from_center_size(cr.center(), size);
                                     ui.painter().rect_filled(cr, 8, p.subtle);
-                                    paint_rounded_image(ui.painter(), image, tid, CornerRadius::same(8));
+                                    paint_rounded_image(ui.painter(), cr, tid, CornerRadius::same(8));
                                     ui.painter().rect_stroke(
                                         cr,
                                         CornerRadius::same(8),
@@ -1588,14 +1617,14 @@ impl App {
         active_ac
     }
 
-    /// Lazily decodes and caches a crisp aspect-preserving thumbnail texture for an attached image file.
+    /// Only the small cached texture is cropped. The lightbox opens the original path.
     fn chat_image_thumb(
         &mut self,
         ctx: &egui::Context,
         path: &std::path::Path,
-    ) -> Option<(egui::TextureId, [usize; 2])> {
+    ) -> Option<egui::TextureId> {
         if let Some(entry) = self.chat_thumbs.get(path) {
-            return entry.as_ref().map(|(h, original)| (h.id(), *original));
+            return entry.as_ref().map(egui::TextureHandle::id);
         }
         if self.chat_thumbs.len() >= 64 {
             // Bounded partial eviction (drop 16 entries instead of clearing all 64 GPU textures at once).
@@ -1609,27 +1638,19 @@ impl App {
             .filter(|m| m.is_file() && m.len() <= 16 * 1024 * 1024)
             .and_then(|_| image::open(path).ok())
             .map(|img| {
-                let original = [img.width() as usize, img.height() as usize];
-                // Match the largest feed preview at 2x. Keep the original aspect
-                // ratio for layout even when the texture dimensions round to pixels.
-                let thumb = if img.width() > 640 || img.height() > 320 {
-                    img.thumbnail(640, 320)
-                } else {
-                    img
-                }.into_rgba8();
+                let thumb = square_thumbnail(&img);
                 let (w, h) = thumb.dimensions();
                 let ci = egui::ColorImage::from_rgba_unmultiplied(
                     [w as usize, h as usize],
                     thumb.as_raw(),
                 );
-                let texture = ctx.load_texture(
+                ctx.load_texture(
                     format!("chat-thumb:{}", path.display()),
                     ci,
                     egui::TextureOptions::LINEAR,
-                );
-                (texture, original)
+                )
             });
-        let info = handle.as_ref().map(|(h, original)| (h.id(), *original));
+        let info = handle.as_ref().map(egui::TextureHandle::id);
         self.chat_thumbs.insert(path.to_path_buf(), handle);
         info
     }
@@ -3603,7 +3624,7 @@ impl App {
                 }
             }
             ChatPopover::Sessions => close_pop = self.chat_sessions_popup(&ctx, pane_id, &p),
-            ChatPopover::None => {}
+            ChatPopover::Agents | ChatPopover::None => {}
         }
 
         if (close_pop || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)))
@@ -4168,6 +4189,12 @@ fn render_quota_limit_card(
     p: &style::Palette,
     dark: bool,
 ) -> (egui::Response, Option<QuotaCardAction>) {
+    // A restored limit is history, even when it ends the transcript.
+    if !show_actions && !is_search_hit {
+        let row = egui::CollapsingHeader::new(RichText::new(t(notice.title)).size(12.0).color(p.text_muted))
+            .id_salt(("past-limit", item_id)).show(ui, |ui| { ui.weak(&notice.body); });
+        return (row.header_response, None);
+    }
     let mut action: Option<QuotaCardAction> = None;
     let card_fill = if style::is_translucent() {
         if dark {
@@ -4474,7 +4501,9 @@ fn build_feed_rows(chat: &ChatSession, col_w: f32, width_key: u32, font_size: f3
             ChatItem::User { id, text, attachments } => {
                 let sig = (text.len() as u64) ^ ((attachments.len() as u64) << 32);
                 let lines = (text.len() as f32 / user_chars).ceil().max(1.0);
-                let h = 20.0 + lines * font_size * 1.5 + attachments.len() as f32 * 48.0;
+                let images = attachments.iter().filter(|a| a.is_image).count();
+                let strip = if images > 0 { ATTACHMENT_SIDE + 5.0 } else { 0.0 };
+                let h = 20.0 + lines * font_size * 1.5 + strip + (attachments.len() - images) as f32 * 31.0;
                 (i + 1, *id, sig, h)
             }
             ChatItem::Assistant { id, text, done, .. } => {
@@ -4539,7 +4568,7 @@ fn render_chat_items(
     has_profile_support: bool,
     has_multi_profiles: bool,
     p: &style::Palette,
-    thumbs: &std::collections::HashMap<std::path::PathBuf, (egui::TextureId, [usize; 2])>,
+    thumbs: &std::collections::HashMap<std::path::PathBuf, egui::TextureId>,
     actions_out: &mut FeedActions,
     tasks: &[crate::inline_agents::Task],
 ) {
@@ -4708,7 +4737,7 @@ fn render_single_chat_row(
     has_profile_support: bool,
     has_multi_profiles: bool,
     p: &style::Palette,
-    thumbs: &std::collections::HashMap<std::path::PathBuf, (egui::TextureId, [usize; 2])>,
+    thumbs: &std::collections::HashMap<std::path::PathBuf, egui::TextureId>,
     actions_out: &mut FeedActions,
 ) {
     let _ = row_end;
@@ -4740,7 +4769,7 @@ fn render_single_chat_row(
                     ui.spacing_mut().item_spacing.y = 5.0;
 
                     if !attachments.is_empty() {
-                        let mut img_atts: Vec<(&ChatAttachment, (egui::TextureId, [usize; 2]))> = Vec::new();
+                        let mut img_atts = Vec::new();
                         let mut file_atts: Vec<&ChatAttachment> = Vec::new();
                         for att in &attachments {
                             if att.is_image
@@ -4753,58 +4782,7 @@ fn render_single_chat_row(
                         }
 
                         if !img_atts.is_empty() {
-                            let bounds = vec2(max_bubble_w.min(col_w).min(320.0), if col_w < 260.0 { 96.0 } else { 144.0 });
-                            let gap = 6.0;
-                            let mut images = img_atts.iter().enumerate().peekable();
-                            while images.peek().is_some() {
-                                let mut row = Vec::new();
-                                let mut width = 0.0;
-                                let mut height = 0.0_f32;
-                                while let Some(&(idx, (att, (tid, dimensions)))) = images.peek() {
-                                    let size = fitted_image_size(*dimensions, bounds);
-                                    let next = width + if row.is_empty() { 0.0 } else { gap } + size.x;
-                                    if !row.is_empty() && next > max_bubble_w { break; }
-                                    width = next;
-                                    height = height.max(size.y);
-                                    row.push((idx, *att, *tid, size));
-                                    images.next();
-                                }
-                                let (row_r, _) = ui.allocate_exact_size(vec2(col_w, height), Sense::hover());
-                                let mut x = row_r.right() - width;
-                                for (idx, att, tid, size) in row {
-                                    let cr = Rect::from_min_size(pos2(x, row_r.bottom() - size.y), size);
-                                    x += size.x + gap;
-                                    let r = ui
-                                        .interact(cr, Id::new(("chat-user-img", item_id, idx)), Sense::click())
-                                        .on_hover_text(format!("{}\n{}", att.display_name, att.path.display()));
-                                    #[cfg(debug_assertions)]
-                                    if idx == 0 {
-                                        crate::devtest::record("chat-att-image-chip", cr);
-                                    }
-                                    if r.hovered() {
-                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                    }
-                                    let rad = CornerRadius::same(12);
-                                    ui.painter().rect_filled(cr, rad, user_bubble_fill(p));
-                                    paint_rounded_image(ui.painter(), cr, tid, rad);
-                                    if r.hovered() {
-                                        ui.painter().rect_filled(
-                                            cr,
-                                            rad,
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, if dark { 14 } else { 18 }),
-                                        );
-                                    }
-                                    ui.painter().rect_stroke(
-                                        cr,
-                                        rad,
-                                        Stroke::new(1.0, if r.hovered() { p.border_strong } else { p.border }),
-                                        StrokeKind::Inside,
-                                    );
-                                    if r.clicked() {
-                                        actions_out.open_att = Some((att.path.clone(), true));
-                                    }
-                                }
-                            }
+                            attachment_strip(ui, item_id, col_w, &img_atts, p, actions_out);
                         }
 
                         // 2. Non-image file chips (or fallback if an image couldn't decode), Material icon + flush right edge
@@ -5385,7 +5363,7 @@ fn render_single_chat_row(
                 }
 
                 if let Some(notice) = quota_notice {
-                    let is_latest_quota = !chat.turn_state.is_busy() && i + 1 == items_len;
+                    let is_latest_quota = chat.last_error.is_some() && !chat.turn_state.is_busy() && i + 1 == items_len;
                     let can_switch_model = chat.capabilities.supports_models && chat.models.len() > 1;
                     let (card_resp, qa) = render_quota_limit_card(
                         ui,
@@ -5520,7 +5498,7 @@ fn render_single_chat_row(
                 let text = text.clone();
                 let is_error = *is_error;
                 if is_error && let Some(notice) = parse_quota_notice(&text) {
-                    let is_latest_quota = !chat.turn_state.is_busy() && i + 1 == items_len;
+                    let is_latest_quota = chat.last_error.is_some() && !chat.turn_state.is_busy() && i + 1 == items_len;
                     let can_switch_model = chat.capabilities.supports_models && chat.models.len() > 1;
                     let (card_resp, qa) = render_quota_limit_card(
                         ui,
@@ -6481,6 +6459,76 @@ fn render_code_frame(
         });
 }
 
+const ATTACHMENT_SIDE: f32 = 96.0;
+
+fn square_thumbnail(img: &image::DynamicImage) -> image::RgbaImage {
+    use image::GenericImageView;
+    let (w, h) = img.dimensions();
+    let side = w.min(h);
+    let pixels = side.min((ATTACHMENT_SIDE * 2.0) as u32);
+    let render = |x, y| {
+        let crop = img.view(x, y, side, side);
+        image::imageops::thumbnail(&*crop, pixels, pixels)
+    };
+    let center = render((w - side) / 2, (h - side) / 2);
+    // Wide toolbar screenshots sometimes have only empty background in the middle.
+    let blank = |tile: &image::RgbaImage| tile.pixels().all(|px| px == tile.get_pixel(0, 0));
+    if w != h && blank(&center) {
+        for (x, y) in [(0, 0), (w - side, h - side)] {
+            let edge = render(x, y);
+            if !blank(&edge) {
+                return edge;
+            }
+        }
+    }
+    center
+}
+
+fn attachment_strip(
+    ui: &mut Ui,
+    item: u64,
+    col_w: f32,
+    images: &[(&ChatAttachment, egui::TextureId)],
+    p: &style::Palette,
+    actions: &mut FeedActions,
+) {
+    let side = ATTACHMENT_SIDE.min(col_w);
+    let gap = 7.0;
+    let width = (side + gap) * images.len() as f32 - gap;
+    let (line, _) = ui.allocate_exact_size(vec2(col_w, side), Sense::hover());
+    let strip = Rect::from_min_max(pos2(line.right() - width.min(col_w), line.top()), line.max);
+    ui.scope_builder(UiBuilder::new().max_rect(strip), |ui| {
+        ui.set_clip_rect(ui.clip_rect().intersect(strip));
+        ScrollArea::horizontal()
+            .id_salt(("chat-images", item))
+            .min_scrolled_width(0.0)
+            .scroll_source(egui::scroll_area::ScrollSource::ALL)
+            .show(ui, |ui| {
+                let (row, _) = ui.allocate_exact_size(vec2(width, side), Sense::hover());
+                for (index, (att, tid)) in images.iter().enumerate() {
+                    let origin = row.min + vec2(index as f32 * (side + gap), 0.0);
+                    let tile = Rect::from_min_size(origin, vec2(side, side));
+                    if !ui.is_rect_visible(tile) { continue; }
+                    let id = ui.id().with(("chat-user-image", item, index));
+                    let response = ui.interact(tile, id, Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(format!("{}\n{}", att.display_name, att.path.display()));
+                    #[cfg(debug_assertions)]
+                    {
+                        crate::devtest::record(format!("chat-image-{index}"), tile);
+                        if index == 0 { crate::devtest::record("chat-att-image-chip", tile); }
+                    }
+                    let radius = CornerRadius::same(11);
+                    ui.painter().rect_filled(tile, radius, user_bubble_fill(p));
+                    paint_rounded_image(ui.painter(), tile, *tid, radius);
+                    let edge = if response.hovered() { p.accent_text } else { p.border_strong };
+                    ui.painter().rect_stroke(tile, radius, Stroke::new(1.0, edge), StrokeKind::Inside);
+                    if response.clicked() { actions.open_att = Some((att.path.clone(), true)); }
+                }
+            });
+    });
+}
+
 /// Fit both axes with the same scale. Minimum click areas belong to the container.
 fn fitted_image_size([w, h]: [usize; 2], bounds: egui::Vec2) -> egui::Vec2 {
     let original = vec2(w.max(1) as f32, h.max(1) as f32);
@@ -7158,7 +7206,31 @@ fn truncate_line(s: &str, max_chars: usize) -> String {
 }
 
 #[test]
-fn attachment_previews_preserve_aspect_ratio_in_composer_feed_and_lightbox() {
+fn square_thumbnails_keep_the_middle_pixels_without_stretching() {
+    for (w,h) in [(9,3),(3,9),(4,4)] {
+        let original = image::RgbaImage::from_fn(w,h,|x,y| image::Rgba([x as u8,y as u8,0,255]));
+        let side = w.min(h);
+        let expected = image::imageops::crop_imm(&original,(w-side)/2,(h-side)/2,side,side).to_image();
+        assert_eq!(square_thumbnail(&original.into()),expected);
+    }
+    let wide = image::DynamicImage::new_rgb8(2000,400);
+    assert_eq!(square_thumbnail(&wide).dimensions(),(192,192));
+    assert_eq!((wide.width(),wide.height()),(2000,400));
+}
+
+#[test]
+fn blank_thumbnail_centers_fall_back_to_visible_content() {
+    for x in [1, 14] {
+        let mut toolbar = image::RgbaImage::new(16, 4);
+        toolbar.put_pixel(x, 1, image::Rgba([255; 4]));
+        let thumb = square_thumbnail(&toolbar.into());
+        assert_eq!(thumb.dimensions(), (4, 4));
+        assert_eq!(thumb.get_pixel(x % 4, 1).0, [255; 4]);
+    }
+}
+
+#[test]
+fn lightbox_preserves_the_entire_image_aspect_ratio() {
     for bounds in [vec2(100.0, 40.0), vec2(320.0, 144.0), vec2(152.0, 96.0), vec2(800.0, 600.0)] {
         for [w, h] in [[522, 90], [1220, 2712], [90, 522], [16, 16], [4096, 48], [12, 4096]] {
             let size = fitted_image_size([w, h], bounds);

@@ -182,7 +182,6 @@ pub struct RunOptions {
 
 pub enum Dialog {
     Delegate(Box<ui::delegate::Form>),
-    SessionTree(PaneId),
     WorkerMessage { parent: PaneId, child: PaneId, generation: u64, question: Option<String>, text: String, error: String },
     /// The folder typed, a name, the preset to run once it is added (0 = none), and what was
     /// found at the folder (the path checked, and a line about it).
@@ -739,7 +738,7 @@ pub struct App {
     /// Structured hybrid Agent Chat sessions keyed by `PaneId` (allocated on demand).
     pub chats: HashMap<PaneId, crate::chat::ChatSession>,
     /// Lazily decoded small image thumbnails for Chat attachments (bounded cache).
-    pub(crate) chat_thumbs: HashMap<PathBuf, Option<ChatImageTexture>>,
+    pub(crate) chat_thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
     /// Active in-Chat image attachment lightbox preview path (closed on `Esc` or backdrop click).
     pub(crate) chat_image_preview: Option<PathBuf>,
     pub(crate) chat_image_preview_tex: Option<ChatImagePreviewTex>,
