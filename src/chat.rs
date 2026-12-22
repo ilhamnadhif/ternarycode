@@ -58,6 +58,13 @@ pub struct QueuedPrompt {
     pub attachments: Vec<ChatAttachment>,
 }
 
+/// A queued message stays in place until the driver confirms delivery.
+/// Structural queue edits are locked during this short interval.
+enum PendingSteer {
+    Composer(String),
+    Queued(usize),
+}
+
 /// Messages sent from `tc-chat` background driver tasks back into `App::process_messages`.
 #[derive(Debug)]
 pub enum ChatMsg {
@@ -167,7 +174,7 @@ pub struct ChatSession {
     pub queue_paused: bool,
     stop_requested: bool,
     active_turn_id: Option<String>,
-    pending_steer: Option<String>,
+    pending_steer: Option<PendingSteer>,
     /// Recent past sessions for this `(agent, cwd)` loaded for the in-Chat Session Switcher.
     pub recent_sessions: Vec<tc_agent::sessions::Session>,
     pub sessions_loading: bool,
@@ -470,15 +477,42 @@ impl ChatSession {
     }
 
     pub(crate) fn can_steer(&self) -> bool {
+        self.attachments.is_empty() && self.turn_accepts_steer()
+    }
+
+    pub(crate) fn steering_row(&self) -> Option<usize> {
+        match self.pending_steer {
+            Some(PendingSteer::Queued(i)) => Some(i),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn can_steer_row(&self, i: usize) -> bool {
+        self.queue_edit.is_none() && self.turn_accepts_steer()
+            && self.queued_prompts.get(i).is_some_and(|q| q.attachments.is_empty()
+                && !q.text.trim().is_empty() && !is_local_chat_command(&q.text))
+    }
+
+    fn turn_accepts_steer(&self) -> bool {
         self.turn_state == TurnState::Running && self.capabilities.supports_steer
             && self.active_turn_id.is_some() && self.driver.is_some()
             && self.pending_steer.is_none() && !self.stop_requested && !self.compact_requested
             && self.pending_approval.is_none() && self.pending_question.is_none()
-            && self.attachments.is_empty()
     }
 
     fn finish_steer(&mut self, accepted: bool) {
-        let Some(text) = self.pending_steer.take() else { return };
+        let text = match self.pending_steer.take() {
+            Some(PendingSteer::Composer(text)) => text,
+            Some(PendingSteer::Queued(i)) if accepted => {
+                let Some(prompt) = self.queued_prompts.remove(i) else { return };
+                prompt.text
+            }
+            Some(PendingSteer::Queued(_)) => {
+                self.push_system(t("Steer was not confirmed. The message is still in the queue.").into(), true);
+                return;
+            }
+            None => return,
+        };
         if accepted {
             let id = self.alloc_id();
             self.items.push(ChatItem::Steer { id, text });
@@ -493,6 +527,8 @@ impl ChatSession {
     }
 
     fn end_turn_controls(&mut self) {
+        // A late or missing acknowledgement must not trigger an automatic duplicate send.
+        if self.steering_row().is_some() { self.queue_paused = true; }
         self.active_turn_id = None;
         self.stop_requested = false;
         self.finish_steer(false);
@@ -2385,7 +2421,7 @@ impl App {
     /// Keep a queued item available for editing/retry if dispatch fails.
     pub(crate) fn resume_chat_queue(&mut self, id: PaneId) {
         let Some(chat) = self.chats.get(&id) else { return };
-        if chat.turn_state.is_busy() || chat.pending_approval.is_some() || chat.queue_edit.is_some()
+        if chat.turn_state.is_busy() || chat.pending_approval.is_some() || chat.queue_edit.is_some() || chat.steering_row().is_some()
             || self.team.read_only(id) { return; }
         let Some(prompt) = chat.queued_prompts.front().cloned() else { return };
         if self.dispatch_detached_prompt(id, prompt)
@@ -3449,6 +3485,19 @@ impl App {
         }
     }
 
+    pub(crate) fn steer_queued_prompt(&mut self, pane: PaneId, index: usize) {
+        let Some(chat) = self.chats.get_mut(&pane) else { return };
+        if self.team.read_only(pane) || !chat.can_steer_row(index) { return; }
+        let text = chat.queued_prompts[index].text.trim().to_owned();
+        if let (Some(driver), Some(turn_id)) = (&chat.driver, &chat.active_turn_id)
+            && driver.send(ChatCommand::Steer { turn_id: turn_id.clone(), text })
+        {
+            chat.pending_steer = Some(PendingSteer::Queued(index));
+        } else {
+            self.toast(t("Steer is unavailable. The message is still in the queue.").into());
+        }
+    }
+
     pub(crate) fn chat_steer(&mut self, pane_id: PaneId, text: String) -> bool {
         let Some(chat) = self.chats.get_mut(&pane_id) else { return false };
         let text = text.trim();
@@ -3458,7 +3507,7 @@ impl App {
             && let (Some(driver), Some(turn_id)) = (&chat.driver, &chat.active_turn_id)
             && driver.send(ChatCommand::Steer { turn_id: turn_id.clone(), text: text.into() })
         {
-            chat.pending_steer = Some(text.into());
+            chat.pending_steer = Some(PendingSteer::Composer(text.into()));
             chat.composer_text.clear();
             chat.history_cursor = None;
             chat.history_draft.clear();
@@ -5163,14 +5212,45 @@ mod handoff_merge_tests {
     fn stale_steer_ack_cannot_discard_a_new_draft_or_create_a_user_turn() {
         let mut chat = ChatSession::new(AgentKind::Codex, None, None);
         chat.apply_event(ChatEvent::TurnStarted { turn_id: Some("current".into()) });
-        chat.pending_steer = Some("update".into());
+        chat.pending_steer = Some(PendingSteer::Composer("update".into()));
         chat.composer_text = "new draft".into();
         chat.apply_event(ChatEvent::SteerResult { turn_id: "previous".into(), accepted: true });
-        assert_eq!(chat.pending_steer.as_deref(), Some("update"));
+        assert!(matches!(&chat.pending_steer, Some(PendingSteer::Composer(s)) if s == "update"));
         chat.apply_event(ChatEvent::TurnCompleted { error: None, usage: None });
         chat.apply_event(ChatEvent::SteerResult { turn_id: "current".into(), accepted: true });
         assert_eq!(chat.composer_text, "new draft\nupdate");
         assert!(!chat.items.iter().any(|i| matches!(i, ChatItem::Steer { .. } | ChatItem::User { .. })));
+    }
+
+    #[test]
+    fn queued_steer_only_consumes_the_selected_row_after_confirmation() {
+        for result in [Some(true), Some(false), None] {
+            let mut chat = ChatSession::new(AgentKind::Codex, None, None);
+            chat.apply_event(ChatEvent::TurnStarted { turn_id: Some("active".into()) });
+            for text in ["same", "middle", "same", "last"] {
+                chat.queued_prompts.push_back(QueuedPrompt { text: text.into(), attachments: vec![] });
+            }
+            chat.composer_text = "draft".into();
+            chat.pending_steer = Some(PendingSteer::Queued(2));
+            chat.apply_event(ChatEvent::SteerResult { turn_id: "old".into(), accepted: true });
+            assert_eq!(chat.steering_row(), Some(2));
+            if let Some(accepted) = result {
+                chat.apply_event(ChatEvent::SteerResult { turn_id: "active".into(), accepted });
+            } else {
+                chat.apply_event(ChatEvent::TurnCompleted { error: None, usage: None });
+                assert!(chat.queue_paused);
+            }
+            chat.apply_event(ChatEvent::SteerResult { turn_id: "active".into(), accepted: true });
+            let left: Vec<_> = chat.queued_prompts.iter().map(|q| q.text.as_str()).collect();
+            if result == Some(true) {
+                assert_eq!(left, ["same", "middle", "last"]);
+            } else {
+                assert_eq!(left, ["same", "middle", "same", "last"]);
+            }
+            assert_eq!(chat.steering_row(), None);
+            assert_eq!(chat.composer_text, "draft");
+            assert_eq!(chat.items.iter().filter(|it| matches!(it, ChatItem::Steer { .. })).count(), usize::from(result == Some(true)));
+        }
     }
 
     #[test]
@@ -5184,7 +5264,7 @@ mod handoff_merge_tests {
                     title: "Read".into(), target: format!("file-{n}"), input_preview: None, diff: None,
                 });
             }
-            chat.pending_steer = Some("use the sidebar".into());
+            chat.pending_steer = Some(PendingSteer::Composer("use the sidebar".into()));
             chat.finish_steer(true);
             assert_eq!(chat.matching_items("sidebar").count(), 1);
             let expected = if error.is_some() { ToolStatus::Error } else { ToolStatus::Done };

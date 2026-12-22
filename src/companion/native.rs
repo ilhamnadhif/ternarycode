@@ -182,7 +182,7 @@ fn page(items: &[ChatItem], secrets: &[String], budget: usize) -> Page {
 // Bind a paired device's Resume action to the same session and queue head
 // it saw. Never expose attachment paths or use the clipped label as an ID.
 fn resume_token(chat: &ChatSession) -> Option<String> {
-    if chat.turn_state != TurnState::Idle || chat.queue_edit.is_some() { return None; }
+    if chat.turn_state != TurnState::Idle || chat.queue_edit.is_some() || chat.steering_row().is_some() { return None; }
     let first = chat.queued_prompts.front()?;
     let paths: Vec<_> = first.attachments.iter().map(|file| &file.path).collect();
     Some(handle((thread_id(chat), chat.queued_prompts.len(), &first.text, paths)))
@@ -206,7 +206,7 @@ pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String], writable: bool) -
         "draft":writable.then(|| draft(chat, secrets, false)),
         "driver":chat.driver_gen, "context":{"used":chat.context_usage.used_tokens,"window":chat.context_usage.window_tokens,"total":chat.context_usage.session_total_tokens}, "has_turns":chat.has_turns,
         "editable_queue":chat.queued_prompts.iter().take(10)
-            .map(|q| q.attachments.is_empty() && q.text.len()<=256 && shareable(&q.text,secrets)).collect::<Vec<_>>(),
+            .map(|q| chat.steering_row().is_none() && q.attachments.is_empty() && q.text.len()<=256 && shareable(&q.text,secrets)).collect::<Vec<_>>(),
         "commands":chat.commands, "queue":queue, "bypass":tc_chat::is_bypass_mode(chat.agent, chat.mode.as_deref()),
         "steer":chat.can_steer(),
         "queue_paused":chat.queue_paused || chat.turn_state == TurnState::Idle,
@@ -254,7 +254,7 @@ impl App {
             return json!({"conflict":current});
         }
         match operation {
-            "edit-queue" if c.queue_edit.is_none() => {
+            "edit-queue" if c.queue_edit.is_none() && c.steering_row().is_none() => {
                 let Ok((index, expected)) = serde_json::from_str::<(usize, String)>(&text) else { return unavailable };
                 let Some(q) = c.queued_prompts.get(index) else { return unavailable };
                 if !q.attachments.is_empty() || expected != q.text || !c.attachments.is_empty() { return unavailable; }
@@ -296,7 +296,7 @@ impl App {
     pub(crate) fn companion_chat_action(&mut self, pane: PaneId, action: &str, value: String) {
         if self.team.read_only(pane) { return; }
         let Some(c) = self.chats.get(&pane) else { return };
-        if action == "unqueue" && c.queue_edit.is_none() {
+        if action == "unqueue" && c.queue_edit.is_none() && c.steering_row().is_none() {
             if let Ok((index, text)) = serde_json::from_str::<(usize, String)>(&value)
                 && c.queued_prompts.get(index).is_some_and(|q| q.text == text)
             {

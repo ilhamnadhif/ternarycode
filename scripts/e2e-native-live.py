@@ -2,7 +2,7 @@
 
 Build with cargo build --locked first. Use only with your own signed-in profiles.
 Each case uses a private app state and a temporary git project. Keeps logs locally.
-Run --case queue-steer PROFILE with a Codex profile to test both actions in one session.
+Use --case queue-steer or --case queue-row-steer with a Codex profile.
 """
 import argparse
 import json
@@ -117,7 +117,8 @@ def main():
             parser.error("Use a single identifier per argument")
     config = settings(args.profiles)
     agent = config["profiles"][0]["agent"]
-    if args.case == "queue-steer" and agent != "codex":
+    queue_test = args.case in ("queue-steer", "queue-row-steer")
+    if queue_test and agent != "codex":
         parser.error("queue-steer requires a Codex profile")
     if args.case == "failover":
         config["failover"] = dict(mode="auto", cross_provider=agent != config["profiles"][-1]["agent"])
@@ -273,7 +274,10 @@ def main():
             "wait-shown chat-btn-queue", "key enter", "wait-shown chat-queued-card",
             "expect-chat-queued 1", "expect-chat-composer",
             "click chat-composer", "keys Change the prefix to Updated. Keep the file contents immediately after it with no spaces.",
-            "wait-shown chat-btn-steer", "click chat-btn-steer", "wait-shown chat-btn-steer",
+            *(["key enter", "wait-shown chat-queue-steer-1", "expect-chat-queued 2",
+               "click chat-queue-steer-1", "wait-shown chat-queue-steer-0"]
+              if args.case == "queue-row-steer" else
+              ["wait-shown chat-btn-steer", "click chat-btn-steer", "wait-shown chat-btn-steer"]),
             "expect-chat-composer", "expect-chat-queued 1", "log-chat-state",
             f"wait-chat-reply {label}", f"expect-chat-contains Updated{marker}",
             "expect-chat-queued 0", "expect-chat-composer", "expect-same-chat-session",
@@ -311,6 +315,7 @@ def main():
         "ask": ["click chat-composer", "keys What is 174 plus 207? Reply only with the number. Do not use tools.",
                 "click chat-send", "sleep 450", "wait-chat-reply 381"],
     }
+    cases["queue-row-steer"] = cases["queue-steer"]
     if args.case in ("review", "review-file", "failure"):
         code = project / "total.py"
         code.write_text("def calculate_total(price, count): return price * count\n")
@@ -348,14 +353,14 @@ def main():
     if args.case == "failover" and "DEVTEST FAIL: source answered without hitting a limit" in lines:
         print("SKIP: source quota available. No limit was triggered.")
         raise SystemExit(77)
-    if args.case in ("readonly", "plan", "proposal", "companion", "queue-steer") and subprocess.check_output(["git", "status", "--porcelain"], cwd=project):
+    if (queue_test or args.case in ("readonly", "plan", "proposal", "companion")) and subprocess.check_output(["git", "status", "--porcelain"], cwd=project):
         raise SystemExit("Read-only task changed the test project")
     if args.case in ("review", "review-file", "failure") and before != subprocess.check_output(
             ["git", "diff", "--no-ext-diff", "HEAD"], cwd=project):
         raise SystemExit("Review changed tracked files")
     if list(data.glob("*.broken*")) or result.returncode or any("DEVTEST FAIL" in s for s in lines) or not any("DEVTEST DONE" in s for s in lines):
         raise SystemExit(1)
-    if args.case == "queue-steer":
+    if queue_test:
         verify_queue_steer(data, project, config["profiles"][0], marker, label)
 
 

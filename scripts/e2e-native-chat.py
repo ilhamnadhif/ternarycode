@@ -247,7 +247,7 @@ for line in sys.stdin:
         if text == "reject update":
             emit(id=rid, error=dict(code=-1, message="Simulated rejection"))
         else:
-            assert text in ("live update", "button update")
+            assert text in ("live update", "button update", "queued update")
             queue_steps.append(text)
             emit(id=rid, result=dict(turnId="t1"))
             emit(method="item/agentMessage/delta", params=dict(delta=f"Applied {text}"))
@@ -291,7 +291,7 @@ for line in sys.stdin:
             assert any(item["type"] == "localImage" for item in req["params"]["input"])
             queue_steps.append("file")
         if "queue final" in line:
-            assert queue_steps == ["live update", "button update", "file"], queue_steps
+            assert queue_steps == ["live update", "button update", "queued update", "file"], queue_steps
             emit(method="item/agentMessage/delta", params=dict(delta="Queue order verified"))
             emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
             continue

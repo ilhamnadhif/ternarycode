@@ -1141,6 +1141,8 @@ impl App {
                                     #[cfg(debug_assertions)]
                                     crate::devtest::record(format!("chat-attach-chip-{idx}"), cr);
                                     let xr = Rect::from_center_size(pos2(cr.right() - 8.5, cr.top() + 8.5), vec2(15.0, 15.0));
+                                    #[cfg(debug_assertions)]
+                                    crate::devtest::record(format!("chat-attach-remove-{idx}"), xr);
                                     let bresp = ui
                                         .interact(cr, Id::new(("chat-att-open", pane_id, idx)), Sense::click())
                                         .on_hover_text(format!("{}\n{}", att.display_name, att.path.display()));
@@ -1845,8 +1847,10 @@ impl App {
 
     fn render_queued_card(&mut self, ui: &mut Ui, pane_id: PaneId, rect: Rect) {
         let Some(chat) = self.chats.get_mut(&pane_id) else { return };
-        if composer::queue_shelf(ui, pane_id, chat, rect) {
-            self.resume_chat_queue(pane_id);
+        match composer::queue_shelf(ui, pane_id, chat, rect, !self.team.read_only(pane_id)) {
+            Some(composer::QueueAction::Resume) => self.resume_chat_queue(pane_id),
+            Some(composer::QueueAction::Steer(index)) => self.steer_queued_prompt(pane_id, index),
+            None => {}
         }
     }
 
