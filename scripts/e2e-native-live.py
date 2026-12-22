@@ -2,6 +2,7 @@
 
 Build with cargo build --locked first. Use only with your own signed-in profiles.
 Each case uses a private app state and a temporary git project. Keeps logs locally.
+Run --case queue-steer PROFILE with a Codex profile to test both actions in one session.
 """
 import argparse
 import json
@@ -14,11 +15,34 @@ import socket
 import subprocess
 import tempfile
 import time
+import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "target/debug/ternarycode"
 DATA = Path.home() / "Library/Application Support/ternarycode"
 BINS = {"codex": "codex", "claude": "claude", "antigravity": "agy"}
+
+
+def verify_queue_steer(data, project, profile, marker, label):
+    """Check the two turn boundaries in this test's own Codex rollout."""
+    workspace = json.loads((data / "workspace.json").read_text())
+    pane, = [pane for p in workspace["projects"] if Path(p["path"]).resolve() == project
+             for pane in p["panes"] if pane.get("session_id") and pane.get("profile") == profile["id"]]
+    session = uuid.UUID(pane["session_id"])
+    home = Path(profile.get("config_dir") or Path.home() / ".codex")
+    rollout, = (home / "sessions").glob(f"*/*/*/rollout-*-{session}.jsonl")
+    with rollout.open() as stream:
+        meta = json.loads(next(stream))
+        if meta["type"] != "session_meta" or Path(meta["payload"]["cwd"]).resolve() != project:
+            raise RuntimeError("Unexpected Codex test project")
+        events = [row["payload"] for row in map(json.loads, stream) if row["type"] == "event_msg"]
+    turns = [e for e in events if e["type"] in ("task_started", "task_complete", "turn_aborted")]
+    if [e["type"] for e in turns] != ["task_started", "task_complete"] * 2:
+        raise RuntimeError("Expected two consecutive completed turns")
+    for start, end, expected in zip(turns[::2], turns[1::2], ["Updated" + marker, label]):
+        if start["turn_id"] != end["turn_id"] or (end.get("last_agent_message") or "").strip() != expected:
+            raise RuntimeError("Expected the steered answer first and the queued answer second")
+    print("Verified two Codex turns in order. Steer changed the first answer and Queue started the second.")
 
 
 def disconnect_driver(app, project, log, agent):
@@ -93,6 +117,8 @@ def main():
             parser.error("Use a single identifier per argument")
     config = settings(args.profiles)
     agent = config["profiles"][0]["agent"]
+    if args.case == "queue-steer" and agent != "codex":
+        parser.error("queue-steer requires a Codex profile")
     if args.case == "failover":
         config["failover"] = dict(mode="auto", cross_provider=agent != config["profiles"][-1]["agent"])
     if args.case == "disconnect" and agent not in ("codex", "antigravity"):
@@ -237,6 +263,22 @@ def main():
         "compact": remember + ["remember-chat-session", "chat-send /compact", "sleep 900",
                                "wait-chat-state idle", "log-chat-state", "shot compact", "expect-same-chat-session"] + recall,
         "report": send("Return a markdown table with two columns, item and result, for 81 times 9 and 81 times 8. Do not use tools.", "729"),
+        # Only the first turn can read the random marker. The steer supplies a new
+        # prefix, never the complete answer. The queued turn has a separate reply.
+        "queue-steer": [
+            "click chat-composer",
+            "keys Read note.txt with a tool. Reply only with the prefix Original followed immediately by the file contents. No edits.",
+            "click chat-send", "wait-chat-state running", "wait-shown chat-btn-steer", "remember-chat-session",
+            "click chat-composer", f"keys Reply only with {label}. No tools.",
+            "wait-shown chat-btn-queue", "key enter", "wait-shown chat-queued-card",
+            "expect-chat-queued 1", "expect-chat-composer",
+            "click chat-composer", "keys Change the prefix to Updated. Keep the file contents immediately after it with no spaces.",
+            "wait-shown chat-btn-steer", "click chat-btn-steer", "wait-shown chat-btn-steer",
+            "expect-chat-composer", "expect-chat-queued 1", "log-chat-state",
+            f"wait-chat-reply {label}", f"expect-chat-contains Updated{marker}",
+            "expect-chat-queued 0", "expect-chat-composer", "expect-same-chat-session",
+            f"expect-chat-profile {destination}",
+        ],
         "queue": ["click chat-composer", "keys Read note.txt using a tool. Then list the first 40 odd numbers.",
                   "click chat-send", "wait-chat-state running", "click chat-composer",
                   "keys Reply now with only the product of 27 times 13. No more tools.", "wait-shown chat-btn-queue",
@@ -306,13 +348,15 @@ def main():
     if args.case == "failover" and "DEVTEST FAIL: source answered without hitting a limit" in lines:
         print("SKIP: source quota available. No limit was triggered.")
         raise SystemExit(77)
-    if args.case in ("readonly", "plan", "proposal", "companion") and subprocess.check_output(["git", "status", "--porcelain"], cwd=project):
+    if args.case in ("readonly", "plan", "proposal", "companion", "queue-steer") and subprocess.check_output(["git", "status", "--porcelain"], cwd=project):
         raise SystemExit("Read-only task changed the test project")
     if args.case in ("review", "review-file", "failure") and before != subprocess.check_output(
             ["git", "diff", "--no-ext-diff", "HEAD"], cwd=project):
         raise SystemExit("Review changed tracked files")
     if list(data.glob("*.broken*")) or result.returncode or any("DEVTEST FAIL" in s for s in lines) or not any("DEVTEST DONE" in s for s in lines):
         raise SystemExit(1)
+    if args.case == "queue-steer":
+        verify_queue_steer(data, project, config["profiles"][0], marker, label)
 
 
 if __name__ == "__main__":
