@@ -1186,80 +1186,6 @@ impl App {
         }
     }
 
-    // A branch is an ordinary, editable chat. Never register it as a worker,
-    // consume a user's draft, answer an approval or interrupt an active turn.
-    fn branch_call(&mut self, ctx: &egui::Context, parent: PaneId, args: &Value) -> Result<Value, String> {
-        use tc_chat::{ChatItem, TurnState};
-        if self.team.link(parent).is_some() || !self.chats.contains_key(&parent) {
-            return Err("Branch management requires a native parent conversation.".into());
-        }
-        let project = self.panes[&parent].project;
-        let mut ids: Vec<_> = self.panes.iter().filter_map(|(&id, p)| {
-            (p.project == project && p.branch.and_then(|b| b.source) == Some(parent)
-                && self.team.link(id).is_none() && self.chats.contains_key(&id)).then_some(id)
-        }).collect();
-        ids.sort_unstable();
-        let action = args["action"].as_str().unwrap_or_default();
-        let prompt = args["prompt"].as_str().filter(|s| !s.trim().is_empty() && valid_prompt(s));
-        if (args.get("prompt").is_some() || action == "send") && prompt.is_none() {
-            return Err("Supply a non-empty prompt of up to 12000 bytes.".into());
-        }
-        let secrets = self.known_profile_secrets();
-        let describe = |id: PaneId, detail: bool| {
-            let c = &self.chats[&id];
-            let pane = &self.panes[&id];
-            let clean = |s: &str| profiles::redact_secrets(s, &secrets).chars().take(4000).collect::<String>();
-            let mut row = json!({"id":id, "kind":"branch", "title":clean(&pane.name()), "provider":c.agent.slug(),
-                "model":c.model,"effort":c.effort, "state":format!("{:?}", c.turn_state),
-                "control":"user", "error":c.last_error.as_deref().map(clean)});
-            if detail {
-                row["reply"] = json!(c.items.iter().rev().find_map(|m| match m {
-                    ChatItem::Assistant {text, ..} => Some(clean(text)),
-                    ChatItem::User {..} => Some(String::new()),
-                    _ => None,
-                }));
-            }
-            row
-        };
-        if action == "list" {
-            return Ok(json!({"branches":ids.iter().map(|&id| describe(id,false)).collect::<Vec<_>>()}));
-        }
-        let id = if action == "create" {
-            if ids.len() >= MAX_TOTAL { return Err("Too many open branches.".into()); }
-            let title = args["title"].as_str().map(str::trim).filter(|s| !s.is_empty());
-            if title.is_some_and(|t| t.chars().count() > 80 || t.contains(char::is_control)) {
-                return Err("Use a short, single-line title.".into());
-            }
-            let id = self.create_chat_branch(ctx, parent, true).ok_or("Cannot branch this conversation yet.")?;
-            if let Some(t) = title { self.panes.get_mut(&id).unwrap().title = Some(t.into()); }
-            if prompt.is_none() { return Ok(json!({"created":id,"kind":"branch","control":"user"})); }
-            id
-        } else {
-            let id = args["id"].as_u64().filter(|id| ids.contains(id)).ok_or("Not a direct branch of this session.")?;
-            match action {
-                "status" => return Ok(describe(id,true)),
-                "focus" => {
-                    self.actions.push(Action::FocusPane(id));
-                    return Ok(json!({"focused":id}));
-                }
-                "send" => id,
-                _ => return Err("Expected list, create, status, send or focus.".into()),
-            }
-        };
-        let c = &self.chats[&id];
-        if c.turn_state != TurnState::Idle || c.pending_approval.is_some() || c.pending_question.is_some()
-            || !c.composer_text.is_empty() || !c.attachments.is_empty() || !c.queued_prompts.is_empty()
-            || c.handoff_syncing || c.last_error.is_some()
-        {
-            return Err(format!("Branch {id} is busy, has unsent input or needs user attention."));
-        }
-        let text = prompt.unwrap().to_owned();
-        if !self.send_background_chat_turn(id, text.clone(), text) {
-            return Err(format!("Branch {id} exists but did not accept the prompt. Check its status."));
-        }
-        Ok(json!({"submitted":id,"kind":"branch","control":"user","state":"Running"}))
-    }
-
     pub(crate) fn team_call(&mut self, ctx: &egui::Context, mut call: CallMsg, reply: Reply) {
         let id = call.pane;
         if self.active_team_client(id, &call.token).is_none() {
@@ -1287,7 +1213,7 @@ impl App {
             .and_then(|chat| tc_chat::transcript::delegation_prompt(&chat.items))
             .is_some_and(|(_, text)| branch_request(text))
         {
-            return send(reply, Err("No session created. This turn requests an editable branch. Call agent_branch with action=create, title and optional prompt. It inherits the parent provider and model. If a different provider is required, ask the user instead. If the tool is missing run ternarycode tools, then ternarycode call agent_branch with the same JSON. Confirm the returned branch ID via agent_branch status.".into()));
+            return send(reply, Err("No session created. Branches are manual only. Ask the user to right-click the source session and select New branch session. Do not substitute a sub-session.".into()));
         }
         if legacy || matches!(call.call.as_str(), "agent_models" | "agent_spawn") {
             if self.team.pending.len() >= MAX_TOTAL {
@@ -1327,7 +1253,8 @@ impl App {
                     }
                 }
             }),
-            "agent_branch" => self.branch_call(ctx, id, args),
+            // Old MCP clients may still advertise the removed tool.
+            "agent_branch" => Err("Branches are manual only. Use New branch session in the session menu.".into()),
             "agent_ask" => return self.ask_parent(ctx, id, args, reply),
             "agent_answer" => self.answer_worker(ctx, id, args),
             "agent_status" => {
@@ -1555,7 +1482,7 @@ mod tests {
             assert!(branch_request(request));
         }
         for request in ["kenapa branch session gagal?", "tolong buat branch git", "jangan buka branch session",
-            "open a sub-session", "review this: buka branch session", "create a branch named session"] {
+            "open a sub-session", "tolong buka sub session antigravity", "buatkan sesi anak", "review this: buka branch session", "create a branch named session"] {
             assert!(!branch_request(request));
         }
     }

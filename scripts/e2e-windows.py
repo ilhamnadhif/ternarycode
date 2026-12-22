@@ -165,8 +165,9 @@ def scenarios():
                                 "wait-shown chat-question-card;; click chat-q-opt-0;; wait-chat-reply Resolved 701")
     yield "native-chat-close", (chat + draft + "click tab-close:1;; expect-dialog open;; key esc;; "
                                 "sleep 300;; expect-dialog closed;; expect-chat-composer unsent draft")
-    yield "native-chat-worktree", (chat + "click chat-btn-plus;; wait-shown chat-worktree;; click chat-worktree;; "
-                                   "wait-shown dialog-ok;; click dialog-ok;; sleep 2000;; wait-chat-ready;; "
+    yield "native-chat-worktree", (chat + "click chat-btn-plus;; wait-shown chat-pop-attach;; expect-hidden chat-worktree;; key esc;; "
+                                   "right-click project:alpha;; wait-shown project-new-terminal;; click project-new-terminal;; "
+                                   "wait-pane-mode terminal;; action worktree codex isolated main;; sleep 2000;; wait-chat-ready;; "
                                    "expect-native-chat codex;; expect-chat-worktree")
     # Activate only the parent test process. A background window must keep its unread badge.
     yield "native-chat-foreground", (chat + "mark-pane;; chat-set-mode untrusted;; chat-send inbox-allow;; "

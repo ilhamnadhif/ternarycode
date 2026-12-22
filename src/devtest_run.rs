@@ -825,8 +825,8 @@ impl App {
                     None => self.devtest.check(false, &format!("scroll: no widget named {name}")),
                 }
             }
-            "click" | "double-click" => match devtest::rect_of(arg) {
-                Some(r) => devtest::click(r.center(), if cmd == "double-click" { 2 } else { 1 }, false),
+            "click" | "double-click" | "right-click" => match devtest::rect_of(arg) {
+                Some(r) => devtest::click(r.center(), if cmd == "double-click" { 2 } else { 1 }, cmd == "right-click"),
                 None => self.devtest.check(false, &format!("click: no widget named {arg}")),
             },
             // `click-web-profile NAME`: the profile's row in an open profiles list ("global",

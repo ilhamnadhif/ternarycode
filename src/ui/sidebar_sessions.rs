@@ -79,13 +79,14 @@ pub(super) struct Columns {
 impl Columns {
     pub fn new(width: f32, sc: SidebarScale) -> Self {
         let wide = width >= 264.0;
-        let pad = if wide { 9.0 } else if width >= 208.0 { 7.0 } else { 5.0 };
+        // Borrow a point from each outer edge on narrow rows for the status icon.
+        let (pad, gap) = if wide { (9.0, 9.0) } else if width >= 208.0 { (7.0, 8.0) } else { (4.0, 7.0) };
         let icon = if wide { sc.icon } else { (sc.icon - 1.0).max(14.0) };
         let slot = if wide { 18.0 } else { 16.0 };
         let project_pitch = if width < 208.0 { 12.0 } else { slot };
         let pitch = (pad + icon / 2.0 + 10.0).min(((width - slot - project_pitch - 88.0) / 3.0).max(10.0));
         Self {
-            slot, pad, icon, pitch, project_pitch, wide, gap: pad,
+            slot, pad, icon, pitch, project_pitch, wide, gap,
             title: if wide { sc.small } else { (sc.small - 1.0).max(11.0) },
             data: (sc.data - 1.0).clamp(10.0, 13.0),
         }
@@ -149,43 +150,6 @@ fn clipped(painter: &egui::Painter, left: f32, right: f32, cy: f32, text: &str,
     painter.galley(pos2(left, cy - g.size().y / 2.0), g, color);
 }
 
-/// Keep the title readable before adding text to an icon. Worktrees already
-/// have a dedicated folder icon on the left.
-pub(super) fn role_badge(painter: &egui::Painter, area: Rect, role: Role, detail: bool,
-    cols: Columns, p: &style::Palette) -> f32
-{
-    let label = match role {
-        Role::Session => t("Main"),
-        Role::Child => t("Child"),
-        Role::Branch => t("Branch"),
-        Role::Worktree => t("Worktree"),
-        _ => return area.right(),
-    };
-    let tree = role == Role::Worktree;
-    let color = if tree { p.text_muted } else { role.color(p) };
-    let size = (cols.data - 0.5).max(10.0);
-    let cy = area.center().y;
-    if detail || tree {
-        let g = painter.layout_no_wrap(label.into(), style::medium(size), color);
-        let plain = g.size().x + 11.0;
-        let with_icon = !tree && cols.wide && area.width() - plain - 16.0 >= 72.0;
-        let w = plain + if with_icon { 16.0 } else { 0.0 };
-        if area.width() - w >= 53.0 {
-            let x = area.right() - w;
-            let pill = Rect::from_center_size(pos2(x+w/2.0, cy), vec2(w, size+8.5));
-            painter.rect_filled(pill, 5, style::soft(color, 0.10));
-            if with_icon {
-                painter.text(pos2(x+11.5, cy), Align2::CENTER_CENTER, role.icon(), style::icon_font(12.0), color);
-            }
-            painter.galley(pos2(area.right()-5.5-g.size().x, cy-g.size().y/2.0), g, color);
-            return x-6.0;
-        }
-    }
-    if tree { return area.right(); }
-    painter.text(area.right_center()-vec2(7.5,0.0), Align2::CENTER_CENTER, role.icon(), style::icon_font(15.0), color);
-    area.right()-21.0
-}
-
 pub(super) fn paint_session_row(ui: &Ui, body: Rect, s: &SessionRow, hover: bool, detail: bool,
     cols: Columns, p: &style::Palette)
 {
@@ -208,29 +172,26 @@ pub(super) fn paint_session_row(ui: &Ui, body: Rect, s: &SessionRow, hover: bool
             status::paint_glyph(&painter, pos2(right-6.0, cy), st, p, 12.0);
             right -= 17.0;
         }
-    } else {
-        let at = av.right_bottom() - vec2(1.0, 1.0);
-        if s.manual || s.status.is_some() || s.limited {
-            let color = if s.limited { p.rate_limited } else if s.manual { p.accent_text }
-                else if s.status == Some(Status::Running) { p.ok }
-                else { status::color(s.status.unwrap_or(Status::Idle), p) };
-            let glyph = match s.status {
-                _ if s.limited => Some(icons::HOURGLASS_MEDIUM),
-                Some(Status::NeedsInput | Status::Failed(_)) => Some(icons::WARNING),
-                _ if s.manual => Some(icons::HAND),
-                Some(Status::Done | Status::CommandDone) => Some(icons::CHECK),
-                _ => None,
-            };
-            if let Some(icon) = glyph {
-                painter.circle_filled(at, 6.5, p.chrome);
-                painter.text(at, Align2::CENTER_CENTER, icon, style::icon_font(11.0), color);
-            } else {
-                painter.circle_filled(at, 4.5, p.chrome);
+    } else if s.manual || s.status.is_some() || s.limited {
+        // Leave the provider mark intact. Keep the corner indicator inside compact rows.
+        let at = pos2(av.right() + 1.0, (av.bottom() + 1.0).min(body.bottom() - 5.5));
+        let glyph = |icon: &str, color| {
+            painter.text(at, Align2::CENTER_CENTER, icon, style::icon_font(11.0), color);
+        };
+        match s.status {
+            _ if s.limited => glyph(icons::HOURGLASS_MEDIUM, p.rate_limited),
+            Some(st @ (Status::NeedsInput | Status::Failed(_))) => glyph(icons::WARNING, status::color(st, p)),
+            _ if s.manual => glyph(icons::HAND, p.accent_text),
+            Some(Status::Done | Status::CommandDone) => {
+                let tick = vec![at + vec2(-3.8, -0.2), at + vec2(-1.4, 2.2), at + vec2(3.8, -3.0)];
+                painter.add(egui::Shape::line(tick, Stroke::new(1.6, p.ok)));
+            }
+            Some(st) => {
+                let color = if st == Status::Running { p.ok } else { status::color(st, p) };
                 painter.circle_filled(at, 3.0, color);
             }
+            None => {}
         }
-        let area = Rect::from_min_max(pos2(x, body.top()), pos2(right, body.bottom()));
-        right = role_badge(&painter, area, s.role, detail, cols, p);
     }
 
     let meta = match s.compact_notice {
@@ -280,11 +241,12 @@ mod tests {
     }
 
     #[test]
-    fn nested_sessions_keep_space_for_icon_title_and_type() {
+    fn nested_sessions_keep_space_for_status_and_title() {
         for font in [11.0, 14.0, 18.0] {
             for width in [160.0, 228.0, 248.0, 314.0, 520.0] {
                 let row = width - 2.0*PAD;
                 let cols = Columns::new(row, SidebarScale::of(font));
+                assert!(cols.gap >= 7.0);
                 let remaining = row - cols.slot - cols.project_pitch - 3.0*cols.pitch - cols.icon - cols.gap - 2.0*cols.pad;
                 assert!(remaining >= 50.0, "font={font} width={width} remaining={remaining}");
                 if width >= 228.0 {

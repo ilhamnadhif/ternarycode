@@ -680,10 +680,9 @@ impl App {
                                 } else if resp.clicked() {
                                     pick = Some(Action::SelectProject(id));
                                 }
-                                let name = row.name.clone();
                                 let index = top_indices.get(&id).copied().unwrap_or(usize::MAX);
                                 let resp = resp.on_hover_ui(|ui| self.project_tooltip(ui, id, index));
-                                resp.context_menu(|ui| self.project_menu(ui, id, &name));
+                                resp.context_menu(|ui| self.project_menu(ui, id));
                             }
                             Line::Worktree { idx, marks, path, divider, session_count, children_expanded, is_active } => {
                                 let pr = &self.projects[*idx];
@@ -813,6 +812,18 @@ impl App {
                                 }
                                 resp.context_menu(|ui| {
                                     kit::menu_body(ui);
+                                    ui.set_width(250.0);
+                                    if self.team.link(*pane).is_none() && self.chats.contains_key(pane) {
+                                        let branch = ui.add_enabled_ui(self.can_branch_chat(*pane), |ui| {
+                                            kit::menu_item(ui, Some(icons::GIT_BRANCH), t("New branch session"), None, false)
+                                        }).inner;
+                                        #[cfg(debug_assertions)]
+                                        crate::devtest::record("session-new-branch", branch.rect);
+                                        if branch.on_disabled_hover_text(t("Send a message and wait for the turn to finish first.")).clicked() {
+                                            pick = Some(Action::ChatBranch(*pane));
+                                            ui.close();
+                                        }
+                                    }
                                     if let Some(parent) = self.session_parent(*pane)
                                         && kit::menu_item(ui, Some(icons::ARROW_LEFT), if s.role == Role::Branch { t("Go to source session") } else { t("Go to parent session") }, None, false).clicked()
                                     {
@@ -1167,9 +1178,17 @@ impl App {
         ui.label(egui::RichText::new(t("Right-click for more")).size(style::SMALL).color(p.text_faint));
     }
 
-    pub(super) fn project_menu(&mut self, ui: &mut Ui, id: u64, name: &str) {
+    pub(super) fn project_menu(&mut self, ui: &mut Ui, id: u64) {
         kit::menu_body(ui);
-        ui.set_min_width(250.0);
+        ui.set_width(250.0);
+        let terminal = kit::menu_item(ui, Some(icons::TERMINAL_WINDOW), t("New terminal"), None, false);
+        #[cfg(debug_assertions)]
+        crate::devtest::record("project-new-terminal", terminal.rect);
+        if terminal.clicked() {
+            self.actions.push(Action::SelectProject(id));
+            self.actions.push(Action::NewTab);
+            ui.close();
+        }
         let git = self.project(id).is_some_and(|x| x.git.is_some());
         if git && kit::menu_item(ui, Some(icons::GIT_FORK), t("New Worktree…"), None, false).clicked() {
             if let Some(pr) = self.projects.iter_mut().find(|x| x.id == id) {
@@ -1179,11 +1198,7 @@ impl App {
             self.actions.push(Action::PickPreset);
             ui.close();
         }
-        if git { kit::menu_sep(ui); }
-        if kit::menu_item(ui, Some(icons::PENCIL_SIMPLE), t("Rename…"), None, false).clicked() {
-            self.dialog = Some(Dialog::Rename(id, name.to_string()));
-            ui.close();
-        }
+        kit::menu_sep(ui);
         let reveal = if cfg!(target_os = "macos") {
             t("Show in Finder")
         } else {
@@ -1443,13 +1458,7 @@ fn paint_project_row(
                 || (matches!(s, Status::Done | Status::CommandDone) && row.waiting > 0)
         })
     {
-        let dot_at = pos2(tile.right() - 1.2, tile.bottom() - 2.2);
-        let halo = if selected && !expanded {
-            style::over(p.surface, p.accent, if dark { 0.16 } else { 0.09 })
-        } else {
-            p.chrome
-        };
-        painter.circle_filled(dot_at, 3.6, halo);
+        let dot_at = tile.right_bottom() + vec2(1.0, 0.0);
         painter.circle_filled(dot_at, 2.3, status::color(st, p));
     }
 
@@ -1617,8 +1626,6 @@ fn paint_worktree_row(ui: &Ui, body: Rect, cols: Columns, w: &WorktreeRowInfo<'_
         }
     }
 
-    let area = Rect::from_min_max(pos2(x, body.top()), pos2(right, body.bottom()));
-    right = role_badge(painter, area, Role::Worktree, true, cols, p);
     let ink = if w.missing {
         p.text_faint
     } else if w.selected || w.hovered || w.is_active {
@@ -1640,7 +1647,7 @@ fn paint_worktree_row(ui: &Ui, body: Rect, cols: Columns, w: &WorktreeRowInfo<'_
 
 #[path = "sidebar_sessions.rs"]
 mod sessions;
-use sessions::{Columns, TreePath, fold_button, paint_session_row, role_badge};
+use sessions::{Columns, TreePath, fold_button, paint_session_row};
 /// A name with the letters the search found set in the accent (medium).
 fn name_job(name: &str, marks: &[bool], font: egui::FontId, color: egui::Color32, p: &style::Palette) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();

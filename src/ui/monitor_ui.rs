@@ -155,6 +155,7 @@ impl App {
         let unix = profiles::now_unix_secs();
         let saved = pr.is_some_and(|pr| pr.agent == AgentKind::Antigravity && !self.is_agy_profile_active(&pr.id));
         let usage = pr.map(|pr| Usage::new(pr, rt, saved, unix));
+        #[cfg(debug_assertions)]
         let peak = usage.as_ref().and_then(Usage::peak);
         let failed = focus.agent == Some(AgentKind::Antigravity) && !saved && self.agy_quota_fail_streak > 0;
         let cached = failed || usage.as_ref().is_some_and(|u| u.cached);
@@ -169,11 +170,8 @@ impl App {
         }
         let budget = (avail - 140.0).max(184.0).min(avail - 16.0);
         let windows = usage.as_ref().map(Usage::windows).unwrap_or_default();
-        let metric = if !windows.is_empty() {
-            let text = windows.iter().map(|(window, pct)| format!("{window} {}%", crate::profiles::quota_percent(*pct))).collect::<Vec<_>>().join("  ·  ");
-            let color = if limited { p.rate_limited } else if cached { p.text_muted }
-                else if let Some((_, pct)) = &peak && *pct >= 70.0 { popover_meter_color(*pct, &p) } else { p.text };
-            Some((text, color))
+        let status = if !windows.is_empty() {
+            None
         } else if limited {
             Some((t("Limited").to_string(), p.rate_limited))
         } else if failed {
@@ -189,16 +187,29 @@ impl App {
         } else {
             None
         };
-        let metric = metric.map(|(s, c)| {
-            let full = ui.painter().layout_no_wrap(s, style::mono_semibold(style::DATA), c);
-            if windows.len() == 2 && 68.0 + full.size().x > budget {
-                let stacked = windows.iter().map(|(window, pct)| format!("{window} {}%", crate::profiles::quota_percent(*pct))).collect::<Vec<_>>().join("\n");
-                ui.painter().layout_no_wrap(stacked, style::mono_semibold(9.5), c)
-            } else { full }
-        }).filter(|g| 68.0 + g.size().x <= budget);
-        let metric_w = metric.as_ref().map_or(0.0, |g| 30.0 + g.size().x);
+        // Measure each window independently. On narrow bars stack the two
+        // windows, keeping each percentage beside its own ring.
+        let status = status.map(|(s, c)| ui.painter().layout_no_wrap(s, style::mono_semibold(style::DATA), c))
+            .filter(|g| 68.0 + g.size().x <= budget);
+        let layout_windows = |size| windows.iter().map(|&(window, pct)| {
+            let color = if cached { p.text_muted } else if pct >= 70.0 { popover_meter_color(pct, &p) } else { p.text };
+            let text = format!("{window} {}%", crate::profiles::quota_percent(pct));
+            (window, pct, ui.painter().layout_no_wrap(text, style::mono_semibold(size), color))
+        }).collect::<Vec<_>>();
+        let mut meters = layout_windows(style::DATA);
+        let mut meter_w = meters.iter().map(|(_, _, g)| 26.0 + g.size().x).sum::<f32>();
+        let stacked = meters.len() == 2 && 84.0 + meter_w > budget;
+        if stacked {
+            meters = layout_windows(9.5);
+            meter_w = meters.iter().map(|(_, _, g)| 22.0 + g.size().x).fold(0.0, f32::max);
+        }
+        if meter_w + 38.0 > budget {
+            meters.clear();
+            meter_w = 0.0;
+        }
+        let metric_w = status.as_ref().map_or(meter_w, |g| 30.0 + g.size().x);
         let label_room = budget - 45.0 - metric_w;
-        let label = (label_room >= 32.0 || metric.is_none()).then(||
+        let label = (label_room >= 32.0 || metric_w == 0.0).then(||
             clipped(ui, name, style::mono_semibold(11.5), p.text, label_room.clamp(10.0, 132.0)));
         let width = 45.0 + label.as_ref().map_or(-7.0, |g| g.size().x) + metric_w;
         let (r, resp) = ui.allocate_exact_size(vec2(width.ceil(), style::CONTROL_H), Sense::click());
@@ -207,11 +218,6 @@ impl App {
         {
             crate::devtest::record("usage-meter", r);
             crate::devtest::record(format!("usage-focus:{}", focus.profile.as_deref().unwrap_or("none")), r);
-            if metric.is_some() {
-                for (window, _) in &windows {
-                    crate::devtest::record(format!("usage-window:{name}:{window}"), r);
-                }
-            }
             if let Some((_, pct)) = &peak {
                 crate::devtest::record(format!("usage-peak:{name}:{}", crate::profiles::quota_percent(*pct)), r);
             }
@@ -230,18 +236,27 @@ impl App {
         let x = r.left() + 26.0;
         let split = x + label.as_ref().map_or(0.0, |g| g.size().x + 7.0);
         if let Some(label) = label { painter.galley(pos2(x, cy - label.size().y * 0.5), label, p.text); }
-        if let Some(g) = metric {
+        if metric_w > 0.0 && split > x {
             painter.vline(split, cy - 6.0..=cy + 6.0, Stroke::new(1.0, p.border_strong));
-            let center = pos2(split + 12.0, cy);
-            if cached || limited || peak.is_none() {
-                let (icon, color) = if limited { (icons::HOURGLASS_MEDIUM, p.rate_limited) }
-                    else if failed { (icons::WARNING, p.warn) }
-                    else { (icons::CLOCK, p.text_muted) };
-                painter.text(center, Align2::CENTER_CENTER, icon, style::icon_font(12.0), color);
-            } else {
-                paint_usage_ring(painter, center, 5.0, 1.9, peak.map(|v| v.1), &p);
-            }
-            painter.galley(pos2(split + 22.0, cy - g.size().y * 0.5), g, p.text);
+        }
+        if let Some(g) = status {
+            let (icon, color) = if limited { (icons::HOURGLASS_MEDIUM, p.rate_limited) }
+                else if failed { (icons::WARNING, p.warn) }
+                else { (icons::CLOCK, p.text_muted) };
+            painter.text(pos2(split + 12.0, cy), Align2::CENTER_CENTER, icon, style::icon_font(12.0), color);
+            painter.galley(pos2(split + 22.0, cy - g.size().y * 0.5), g, color);
+        }
+        let mut left = split;
+        for (index, (_window, pct, g)) in meters.into_iter().enumerate() {
+            let y = if stacked { cy + if index == 0 { -6.0 } else { 6.0 } } else { cy };
+            let center = pos2(left + 12.0, y);
+            let radius = if stacked { 3.8 } else { 5.0 };
+            paint_usage_ring(painter, center, radius, if stacked { 1.5 } else { 1.9 }, Some(pct), &p);
+            #[cfg(debug_assertions)]
+            crate::devtest::record(format!("usage-window:{name}:{_window}"), Rect::from_center_size(center, vec2(2.0*radius, 2.0*radius)));
+            let size = g.size();
+            painter.galley(pos2(center.x + radius + 5.0, y - size.y * 0.5), g, p.text);
+            if !stacked { left += 26.0 + size.x; }
         }
         painter.text(pos2(r.right() - 10.0, cy), Align2::CENTER_CENTER, icons::CARET_DOWN, style::icon_font(10.0), p.text_muted);
         if resp.clicked() {

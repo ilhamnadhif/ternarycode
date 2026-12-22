@@ -187,7 +187,7 @@ pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String], writable: bool) -
             PlanStepStatus::Pending=>"pending", PlanStepStatus::Failed=>"failed", PlanStepStatus::Skipped=>"skipped"
         }
     })).collect();
-    let modes: Vec<_> = chat.modes.iter().filter(|m| matches!(m.id.as_str(), "plan" | "default" | "on-request")
+    let modes: Vec<_> = chat.modes.iter().filter(|m| matches!(m.id.as_str(), "plan" | "default" | "on-request" | "untrusted")
         || tc_chat::is_bypass_mode(chat.agent, Some(&m.id))).map(|m| json!({
             "id":m.id, "label":m.label, "bypass":tc_chat::is_bypass_mode(chat.agent, Some(&m.id))
         })).collect();
@@ -310,18 +310,11 @@ impl App {
                 self.chat_select_mode(pane, mode);
             }
             "branch" if c.has_turns => self.actions.push(crate::actions::Action::ChatBranch(pane)),
-            "worktree" => {
-                let Some(p) = self.panes.get(&pane) else { return };
-                let Some(root) = self.root_project(p.project) else { return };
-                if value.starts_with('-') || value.is_empty() || self.worktree_name_problem(root.id, &value).is_some() { return; }
-                self.create_worktree(root.id, self.preset_for_agent(c.agent).id, value, "HEAD".into(),
-                    None, p.active_profile.clone(), None, Some(c.fresh_settings()));
-            }
             "retry" if c.last_error.is_some() => self.chat_retry_last(pane),
             "implement" if c.plan_execution_mode().is_some() && c.plan_text() == value => self.chat_approve_plan(pane),
             "model" if c.driver_ready && c.models.iter().any(|m| m.id == value) => self.chat_select_model(pane, value),
             "effort" if c.driver_ready && c.efforts.contains(&value) => self.chat_select_effort(pane, value),
-            "mode" if c.driver_ready && matches!(value.as_str(), "plan" | "on-request" | "default")
+            "mode" if c.driver_ready && matches!(value.as_str(), "plan" | "on-request" | "default" | "untrusted")
                 && c.modes.iter().any(|m| m.id == value) => self.chat_select_mode(pane, value),
             _ => return,
         }

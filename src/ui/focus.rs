@@ -169,22 +169,14 @@ impl App {
                         .inner;
                     #[cfg(debug_assertions)]
                     crate::devtest::record(format!("panel-toggle:{tab:?}"), resp.rect);
-                    if tab == super::panel::PanelTab::Changes && changed > 0 {
-                        let p = style::pal(ui);
-                        let c = pos2(r.right() - 6.0, r.top() + 6.0);
-                        ui.painter().circle_filled(c, 4.0, p.chrome);
-                        ui.painter().circle_filled(c, 2.5, p.accent);
-                    } else if tab == super::panel::PanelTab::Browser && agent_page {
-                        // An agent is using a page: a dot on the globe.
-                        let p = style::pal(ui);
-                        let c = pos2(r.right() - 6.0, r.top() + 6.0);
-                        ui.painter().circle_filled(c, 4.0, p.chrome);
-                        ui.painter().circle_filled(c, 2.5, p.info);
-                    } else if tab == super::panel::PanelTab::Services && services_running {
-                        let p = style::pal(ui);
-                        let c = pos2(r.right() - 6.0, r.top() + 6.0);
-                        ui.painter().circle_filled(c, 4.0, p.chrome);
-                        ui.painter().circle_filled(c, 2.5, p.ok);
+                    let indicator = match tab {
+                        super::panel::PanelTab::Changes if changed > 0 => Some(style::pal(ui).accent),
+                        super::panel::PanelTab::Browser if agent_page => Some(style::pal(ui).info),
+                        super::panel::PanelTab::Services if services_running => Some(style::pal(ui).ok),
+                        _ => None,
+                    };
+                    if let Some(color) = indicator {
+                        ui.painter().circle_filled(r.right_top() + vec2(-5.0, 5.0), 2.5, color);
                     }
                     if resp.clicked() {
                         if tab == super::panel::PanelTab::Browser && ui.input(|i| i.modifiers.alt) {
@@ -319,7 +311,7 @@ impl App {
                 crate::devtest::record("project-title", rect);
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 egui::Popup::menu(&resp).align(egui::RectAlign::BOTTOM_START).show(|ui| {
-                    app.project_menu(ui, pid, &title_text);
+                    app.project_menu(ui, pid);
                 });
             }
             if let (Some((parent_id, parent_name)), Some(wt)) = (&parent, &worktree) {

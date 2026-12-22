@@ -188,12 +188,11 @@ pub enum Dialog {
     WorkerMessage { parent: PaneId, child: PaneId, generation: u64, question: Option<String>, text: String, error: String },
     /// The folder typed, a name, the preset to run once it is added (0 = none), and what was
     /// found at the folder (the path checked, and a line about it).
-    AddProject { path: String, name: String, then: usize, found: Option<(String, Option<String>)> },
+    AddProject { path: String, then: usize, found: Option<(String, Option<String>)> },
     /// The agent picker: the preset chosen, the session row chosen (0 a new session, then the
     /// earlier ones, or its last), where it runs (0 new tab, 1 split right, 2 split down), and
     /// the new worktree it may run in.
     RunAgent { selected: usize, place: usize, wt: crate::worktree::Form, options: Box<RunOptions> },
-    ChatWorktree { source: PaneId, root: ProjectId, name: String, base: String },
     /// Merging a worktree's branch into its base (optionally committing uncommitted files first,
     /// then typing `git merge` in a terminal of its project).
     MergeWorktree {
@@ -242,7 +241,6 @@ pub enum Dialog {
     ConfirmCloseTab(Vec<PaneId>, Vec<Busy>),
     /// ⌘W on a pane where a program runs.
     ConfirmClosePane(PaneId, String),
-    Rename(ProjectId, String),
     RenamePane(PaneId, String),
     Settings(ui::settings::SettingsPage),
     Install(Box<InstallPlan>, String),
@@ -372,7 +370,8 @@ pub struct PaneSearch {
 const GIT_AT_ONCE: usize = 4;
 
 /// Cached full-resolution lightbox preview texture `(path, Option<(texture, [orig_w, orig_h])>)`.
-pub(crate) type ChatImagePreviewTex = (PathBuf, Option<(egui::TextureHandle, [usize; 2])>);
+pub(crate) type ChatImageTexture = (egui::TextureHandle, [usize; 2]);
+pub(crate) type ChatImagePreviewTex = (PathBuf, Option<ChatImageTexture>);
 
 pub struct App {
     /// The UI's context (to wake it from other threads).
@@ -554,8 +553,6 @@ pub struct App {
     /// How terminals are drawn, worked out once a frame (every Grid tile asks): the frame, the
     /// theme, the style.
     pub term_style_memo: std::cell::Cell<Option<((u64, bool), tc_term::widget::TermStyle<'static>)>>,
-    /// A name typed in the Add Project dialog, for the project about to be added.
-    pub pending_rename: Option<(PathBuf, String)>,
     shells_ready_logged: bool,
     /// Frames in a row whose logic, or drawing, panicked (each retry waits longer).
     logic_panics: u32,
@@ -748,7 +745,7 @@ pub struct App {
     /// Structured hybrid Agent Chat sessions keyed by `PaneId` (allocated on demand).
     pub chats: HashMap<PaneId, crate::chat::ChatSession>,
     /// Lazily decoded small image thumbnails for Chat attachments (bounded cache).
-    pub(crate) chat_thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    pub(crate) chat_thumbs: HashMap<PathBuf, Option<ChatImageTexture>>,
     /// Active in-Chat image attachment lightbox preview path (closed on `Esc` or backdrop click).
     pub(crate) chat_image_preview: Option<PathBuf>,
     pub(crate) chat_image_preview_tex: Option<ChatImagePreviewTex>,
@@ -1028,7 +1025,6 @@ impl App {
             skip_agent_check: false,
             cell: None,
             term_style_memo: std::cell::Cell::new(None),
-            pending_rename: None,
             shells_ready_logged: false,
             logic_panics: 0,
             ui_panics: 0,
@@ -3465,7 +3461,7 @@ impl App {
         self.presets().into_iter().filter(|p| matches!(p.id.as_str(), "claude" | "codex" | "antigravity")).collect()
     }
 
-    fn add_project(&mut self, ctx: &egui::Context, path: PathBuf, name: Option<String>) {
+    fn add_project(&mut self, ctx: &egui::Context, path: PathBuf) {
         let path = paths::canonical(&path);
         if let Some(existing) = self.projects.iter().find(|p| p.path == path).map(|p| p.id) {
             self.active = Some(existing);
@@ -3477,11 +3473,8 @@ impl App {
             return;
         }
         let id = self.new_id();
-        let name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
-            path.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string())
-        });
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
         let size = self.grid_in(&Layout::Pane(0), 0);
         let pane = self.new_pane(ctx, id, path.clone(), size);
         let mut project = Project::from_save(&tc_core::model::ProjectSave {
@@ -3522,12 +3515,12 @@ impl App {
             && path.is_absolute()
             && let Some(dir) = path.parent()
         {
-            self.add_project(ctx, dir.to_path_buf(), None);
+            self.add_project(ctx, dir.to_path_buf());
             self.dispatch(ctx, Action::OpenFile(paths::canonical(path), None));
             return;
         }
         if path.is_absolute() {
-            self.add_project(ctx, path.to_path_buf(), None);
+            self.add_project(ctx, path.to_path_buf());
             return;
         }
         let want = target.to_lowercase();
@@ -3550,7 +3543,7 @@ impl App {
             self.projects.iter().filter_map(|p| p.path.parent().map(Path::to_path_buf)).collect();
         let beside: Vec<PathBuf> = parents.iter().map(|d| d.join(target)).filter(|d| d.is_dir()).collect();
         if let [dir] = beside.as_slice() {
-            self.add_project(ctx, dir.clone(), None);
+            self.add_project(ctx, dir.clone());
         } else {
             self.toast(tf("No project or folder named {}.", &[target]));
         }
@@ -4632,19 +4625,11 @@ impl App {
             Action::AddProject => {
                 self.dialog = Some(Dialog::AddProject {
                     path: String::new(),
-                    name: String::new(),
                     then: 0,
                     found: None,
                 })
             }
-            Action::AddProjectPath(path) => {
-                let name = self
-                    .pending_rename
-                    .take()
-                    .filter(|(p, _)| *p == path)
-                    .map(|(_, n)| n);
-                self.add_project(ctx, path, name);
-            }
+            Action::AddProjectPath(path) => self.add_project(ctx, path),
             Action::OpenTarget(target) => self.open_target(ctx, &target),
             Action::SelectProject(id) => {
                 if let Some(path) = self.project(id).map(|p| p.path.clone()) {
@@ -4694,15 +4679,6 @@ impl App {
                 }
             }
             Action::RemoveProjectNow(id) => self.remove_project(id),
-            Action::RenameProject(id, name) => {
-                if let Some(p) = self.project_mut(id)
-                    && !name.trim().is_empty()
-                {
-                    p.name = name.trim().to_string();
-                }
-                self.sort_projects_by_name();
-                self.mark_dirty();
-            }
             Action::RenamePane(id, title) => {
                 let mut project = None;
                 if let Some(p) = self.panes.get_mut(&id) {
@@ -5235,14 +5211,7 @@ impl App {
                     .unwrap_or(AgentKind::Codex);
                 self.create_native_tab(ctx, project, agent, None, None);
             }
-            Action::ChatWorktree(source) => {
-                let Some(root) = self.panes.get(&source).and_then(|p| self.root_project(p.project)) else { return };
-                let Some(base) = root.git.as_ref().map(|g| g.branch.clone()).filter(|b| !b.is_empty()) else { return };
-                let Some(c) = self.chats.get(&source) else { return };
-                let name = self.suggest_worktree_name(root.id, c.agent.slug());
-                self.dialog = Some(Dialog::ChatWorktree { source, root: root.id, name, base });
-            }
-            Action::ChatBranch(source) => self.branch_chat(ctx, source),
+            Action::ChatBranch(source) => { self.branch_chat(ctx, source); }
             Action::ChatProvider(pane, agent, model) => {
                 if !tc_chat::supported(agent) { return; }
                 let Some(c) = self.chats.get_mut(&pane) else { return };

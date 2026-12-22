@@ -18,7 +18,7 @@ use crate::{ENV_PANE, ENV_SOCK, ENV_TOKEN};
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 pub const TEAM_GUIDE: &str = "For user-requested sessions use TernaryCode tools, not internal subagents. \
-For a branch session (sesi cabang) use agent_branch action=create. Verify via agent_branch status. Never substitute agent_spawn or report a worker as a branch. Branches inherit the parent provider and model. Respect manual interruptions. \
+Branches are manual only. For branch requests explain how to use New branch session in the session menu. Never substitute a worker. \
 Before each sub-session batch call agent_providers to inspect installation, profile and configuration, then agent_models for that CLI and account. \
 Use a focused query for large catalogs. If MCP tools are missing or stale, use `ternarycode tools` and \
 `ternarycode call TOOL JSON` in this same terminal instead, including for discovery. Never print pane credentials. \
@@ -95,7 +95,7 @@ fn team_tools() -> Value {
     json!([
         {
             "name":"agent_spawn",
-            "description":"Read-only sub-sessions ONLY. For editable branch sessions use agent_branch. First inspect agent_providers and agent_models for tool support and exact model/effort. Never silently drop a requested effort. Start native child chats in the same project using Codex, Claude Code or Antigravity. Omit prompt for a blank session. Returns IDs and a cursor, not confirmation of the live model.",
+            "description":"Read-only sub-sessions ONLY. Use for delegated sub-sessions (sub session, sesi anak). Branches can only be created manually by the user. First inspect agent_providers and agent_models for tool support and exact model/effort. Never silently drop a requested effort. Start native child chats in the same project using Codex, Claude Code or Antigravity. Omit prompt for a blank session. Returns IDs and a cursor, not confirmation of the live model.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["provider","tasks"],"properties":{
                 "provider":{"type":"string","minLength":1,"maxLength":64,"description":"Provider ID returned by agent_providers or agent_models."},
                 "model":{"type":"string","description":"Exact ID from agent_models, including any variant suffix. Omit for the preset default."},
@@ -103,16 +103,6 @@ fn team_tools() -> Value {
                 "profile":{"type":"string","description":"Optional enabled TernaryCode profile ID for this provider."},
                 "tasks":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["title"],
                     "properties":{"title":{"type":"string","maxLength":80},"prompt":{"type":"string","maxLength":12000}}}}
-            }}
-        },
-        {
-            "name":"agent_branch",
-            "description":"Open an editable branch session (sesi cabang) using action=create. Manage direct branches. list returns IDs and status. create forks your context in a background tab using the same provider and model. status reads the latest reply. send gives an idle branch a prompt. focus opens its tab. Users can interrupt or continue branches manually. Never retry after manual interruption without user direction.",
-            "inputSchema":{"type":"object","additionalProperties":false,"required":["action"],"properties":{
-                "action":{"type":"string","enum":["list","create","status","send","focus"]},
-                "id":{"type":"integer","minimum":1,"description":"Direct branch ID for status, send or focus."},
-                "title":{"type":"string","maxLength":80,"description":"Optional title on creation."},
-                "prompt":{"type":"string","minLength":1,"maxLength":12000,"description":"Optional on create, required on send."}
             }}
         },
         {
@@ -572,7 +562,7 @@ mod tests {
         let list = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"});
         assert_eq!(answer(&list, &None, &none).unwrap()["result"]["tools"], json!([]));
         let n = answer(&list, &pane(), &none).unwrap()["result"]["tools"].as_array().map(Vec::len).unwrap_or(0);
-        assert_eq!(n, 31);
+        assert_eq!(n, 30);
         // Closing its page (the tab) is one of them: “close the browser” has a tool.
         assert!(told.contains("browser_close"), "{told}");
     }
@@ -625,7 +615,8 @@ mod tests {
         let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
         let listed = answer_with(&list, &pane(), false, &none).unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        for name in ["agent_branch", "agent_ask", "agent_answer", "agent_status", "agent_send", "agent_report", "agent_focus", "agent_close", "agent_models", "agent_providers"] {
+        assert!(!tools.iter().any(|tool| tool["name"] == "agent_branch"));
+        for name in ["agent_ask", "agent_answer", "agent_status", "agent_send", "agent_report", "agent_focus", "agent_close", "agent_models", "agent_providers"] {
             assert!(tools.iter().any(|tool| tool["name"] == name));
         }
         assert_eq!(listed["result"]["tools"][0]["name"], "agent_spawn");

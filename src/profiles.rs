@@ -971,6 +971,9 @@ fn match_rate_limit_pattern(trimmed: &str) -> Option<&'static str> {
     }
 
     let prefix = &lower[..pos];
+    if prefix.trim() == "error running remote compact task:" {
+        return Some(pattern);
+    }
     // Reject mentions wrapped inside quotes or backticks (e.g. `` `HTTP 429` ``, `"usage limit reached"`).
     if prefix.chars().next_back().is_some_and(|c| matches!(c, '`' | '"' | '\'' | '“' | '‘')) {
         return None;
@@ -1446,6 +1449,10 @@ mod tests {
 
     #[test]
     fn codex_workspace_credits_are_independent_of_usage_windows() {
+        let compact = "Error running remote compact task: Your workspace is out of credits. Ask your workspace owner to refill in order to continue.";
+        assert_eq!(detect_rate_limit(compact).unwrap().pattern, WORKSPACE_CREDITS_PATTERN);
+        assert!(detect_rate_limit(&format!("› {compact}")).is_none());
+        assert!(detect_rate_limit("Error running remote compact task: network unavailable").is_none());
         let banner = "■ Your workspace is out of credits. Ask your workspace owner to refill in order to\ncontinue.";
         let screen = format!("{banner}\n\n› Ask Codex to do anything\n\n  ? for shortcuts");
         let hit = detect_rate_limit(&screen).unwrap();

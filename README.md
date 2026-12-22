@@ -90,7 +90,7 @@ Ask your main agent: **“Use TernaryCode `agent_spawn` to make three videos in 
 
 In native chats, delegated work and provider subagents appear alongside the request in the main conversation. Open a task for a read-only view on desktop or in the mobile Companion. The parent handles questions it can answer from the conversation and asks you for missing decisions. Review permission requests in the main chat. The tasks share the project folder. Use a branch for an independent conversation or a worktree for a separate checkout.
 
-Ask the main session to create a branch with `agent_branch`, check its latest reply or send a follow-up. Open the branch tab to interrupt or continue it yourself. The parent cannot send over a draft, attachments, a queue or a pending decision. On restart, each chat restores up to 64 local notices, including account switches and usage errors, and up to 64 recent tasks.
+Right-click a chat and choose **New branch session** to open an editable conversation. Only you can manage its tab and send it messages. On restart, each chat restores up to 64 local notices, including account switches and usage errors, and up to 64 recent tasks.
 
 Use the chat model picker or `agent_models` to find the provider's model IDs. Omit the prompt in `agent_spawn` to open a blank session. The parent can monitor with `agent_status`, send follow-ups with `agent_send`, show a chat with `agent_focus` and close it with `agent_close`. Children return results with `agent_report`. The hierarchy survives restart; TernaryCode offers to resume a worker when its exact conversation ID is known. [Tool examples, supported CLIs and limits](docs/terminal-agents.md).
 

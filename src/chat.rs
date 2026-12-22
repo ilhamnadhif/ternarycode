@@ -41,7 +41,6 @@ pub enum ChatPopover {
     #[default]
     None,
     Attach,
-    More,
     Account(AgentKind),
     WorkMode,
     AgentModel,
@@ -208,6 +207,8 @@ pub struct ChatSession {
     pub driver_gen: u64,
     pub driver: Option<DriverHandle>,
     pub driver_ready: bool,
+    /// Explicit /compact must never be retried as a prompt or a continuation.
+    pub(crate) compact_requested: bool,
     /// Deferred silent driver reconnect requested mid-turn (e.g. after switching Antigravity OS
     /// keyring account while streaming); executes right when the active turn completes, keeping
     /// `session_id` and `items` intact.
@@ -332,6 +333,7 @@ impl ChatSession {
             driver_gen: 0,
             driver: None,
             driver_ready: false,
+            compact_requested: false,
             pending_driver_reconnect: false,
             driver_profile_id: None,
             resume_source: None,
@@ -441,6 +443,7 @@ impl ChatSession {
             d.shutdown();
         }
         self.driver_ready = false;
+        self.compact_requested = false;
         self.driver_profile_id = None;
         self.resume_source = None;
         self.sdk_syncing = false;
@@ -657,6 +660,15 @@ impl ChatSession {
     pub fn push_trace(&mut self, ok: bool, label: String, detail: String) {
         let id = self.alloc_id();
         self.items.push(ChatItem::ResolvedTrace { id, ok, label, detail });
+    }
+
+    // Older sessions can contain only provider-switch notices. Keep errors
+    // and every other kind of history visible, including before the first send.
+    pub(crate) fn show_onboarding(&self) -> bool {
+        self.plan.is_empty() && self.items.iter().all(|item| matches!(item,
+            ChatItem::SystemNote { is_error: false, text, .. } if text.starts_with("Switched to ")
+                || text.starts_with("Switched account from ") || text.starts_with("Switched account to ")
+        ))
     }
 
     pub fn push_system(&mut self, text: String, is_error: bool) {
@@ -1144,6 +1156,7 @@ impl ChatSession {
                 }
             }
             ChatEvent::TurnCompleted { error, usage } => {
+                if error.is_none() { self.compact_requested = false; }
                 let think_elapsed = self
                     .thinking_started_at
                     .take()
@@ -1294,7 +1307,10 @@ impl ChatSession {
                 self.sdk_syncing = false;
                 self.last_error = Some(msg.clone());
                 self.push_system(msg, true);
-                if self.turn_state == TurnState::Connecting {
+                if self.compact_requested {
+                    self.turn_started_at = None;
+                    self.turn_state = TurnState::Idle;
+                } else if self.turn_state == TurnState::Connecting {
                     self.turn_state = TurnState::Idle;
                 }
                 if !self.driver_ready && self.driver.is_some() {
@@ -2078,17 +2094,17 @@ impl App {
     }
 
     /// A context branch uses a fresh provider ID. Unsent messages stay in the source tab.
-    pub(crate) fn branch_chat(&mut self, ctx: &egui::Context, source: PaneId) {
-        self.create_chat_branch(ctx, source, false);
+    pub(crate) fn can_branch_chat(&self, id: PaneId) -> bool {
+        self.team.link(id).is_none() && self.chats.get(&id).is_some_and(|c|
+            tc_chat::supported(c.agent) && c.has_turns && c.turn_state == TurnState::Idle)
     }
 
-    pub(crate) fn create_chat_branch(&mut self, ctx: &egui::Context, source: PaneId, background: bool) -> Option<PaneId> {
+    pub(crate) fn branch_chat(&mut self, ctx: &egui::Context, source: PaneId) -> Option<PaneId> {
+        if !self.can_branch_chat(source) { return None; }
         let c = self.chats.get(&source)?;
         let p = self.panes.get(&source)?;
         let (project, profile, agent) = (p.project, p.active_profile.clone(), c.agent);
-        let cwd = p.cwd.clone();
         let settings = c.fresh_settings();
-        if self.team.link(source).is_some() || (!background && (!c.has_turns || c.turn_state.is_busy())) { return None; }
         let context = build_chat_handoff_transcript(&c.items, &c.plan, 6_000);
         if context.trim().is_empty() { return None; }
         let pending = PendingChatHandoff {
@@ -2097,21 +2113,8 @@ impl App {
             handoff_path: None,
             inline_context: crate::profiles::redact_secrets(&context, &self.known_profile_secrets()),
         };
-        let id = if background {
-            if !cwd.is_dir() || !tc_chat::supported(agent) || !self.launch_account_available(agent, profile.as_deref()) {
-                return None;
-            }
-            let preset = self.preset_for_agent(agent);
-            let id = self.native_pane(ctx, project, cwd, &preset, profile, &settings);
-            self.project_mut(project)?.tabs.push(crate::project::Tab {
-                layout: tc_term::layout::Layout::Pane(id), focused: id, title: None, zoomed: None,
-            });
-            id
-        } else {
-            let id = self.create_native_tab(ctx, project, agent, profile, None)?;
-            self.chats.insert(id, ChatSession::new(agent, Some(&settings), None));
-            id
-        };
+        let id = self.create_native_tab(ctx, project, agent, profile, None)?;
+        self.chats.insert(id, ChatSession::new(agent, Some(&settings), None));
         self.chats.get_mut(&id)?.pending_handoff = Some(pending);
         if let Some(pane) = self.panes.get_mut(&id) {
             pane.branch = Some(tc_core::model::BranchOrigin { source: Some(source) });
@@ -2450,6 +2453,7 @@ impl App {
             chat.pending_question = None;
             chat.question_draft = QuestionDraft::default();
         }
+        chat.compact_requested = false;
         chat.turn_state = TurnState::Running;
         chat.turn_started_at = Some(Instant::now());
         chat.last_error = None;
@@ -2603,6 +2607,11 @@ impl App {
             self.ensure_chat_driver(pane_id);
             return;
         };
+        if text.trim() == "/compact" && attachments.is_empty() {
+            self.ensure_chat_driver(pane_id);
+            self.submit_compaction(pane_id, true);
+            return;
+        }
         self.send_chat_turn_with(pane_id, text.clone(), text, Some(attachments), false);
     }
 
@@ -2745,27 +2754,40 @@ impl App {
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return;
         };
-        chat.composer_text.clear();
+        if chat.turn_state.is_busy() && chat.turn_state != TurnState::Connecting { return; }
         if !chat.has_turns && chat.session_id.is_none() {
-            chat.push_system("Nothing to compact yet — send a message first.".into(), false);
+            chat.push_system(t("Nothing to compact yet — send a message first.").into(), false);
             return;
         }
-        chat.push_user("/compact".into());
-        let mut started_turn = false;
-        if let Some(driver) = &chat.driver {
-            chat.turn_state = TurnState::Running;
-            chat.turn_started_at = Some(Instant::now());
-            driver.send(ChatCommand::Compact);
-            if chat.agent == AgentKind::Codex {
-                chat.push_system("Requested context compaction from Codex.".into(), false);
-            }
-            started_turn = true;
+        self.submit_compaction(pane_id, false);
+    }
+
+    // Retrying after a switch must leave a newly typed draft and attachments alone.
+    pub(crate) fn submit_compaction(&mut self, pane_id: PaneId, retry: bool) -> bool {
+        let Some(chat) = self.chats.get_mut(&pane_id) else { return false };
+        if !chat.driver.as_ref().is_some_and(|d| d.send(ChatCommand::Compact)) {
+            chat.push_system(t("The agent is not connected. Try again after it connects.").into(), true);
+            return false;
         }
-        if started_turn && let Some(pane) = self.panes.get_mut(&pane_id) {
+        if !retry {
+            chat.composer_text.clear();
+            chat.push_user("/compact".into());
+        }
+        let now = Instant::now();
+        chat.compact_requested = chat.agent == AgentKind::Codex;
+        chat.turn_state = TurnState::Running;
+        chat.turn_started_at = Some(now);
+        chat.last_error = None;
+        if chat.agent == AgentKind::Codex {
+            chat.push_system(t("Requested context compaction from Codex.").into(), false);
+        }
+        if let Some(pane) = self.panes.get_mut(&pane_id) {
+            pane.last_prompt = Some(now);
             pane.tracker.status = Status::Running;
-            pane.tracker.since = Instant::now();
+            pane.tracker.since = now;
             pane.tracker.message = None;
         }
+        true
     }
 
     /// Toggles read-only Plan mode on/off across all 4 agents (`/plan`).
@@ -4531,6 +4553,20 @@ fn truncate_handoff_chars(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod handoff_merge_tests {
     use super::*;
+
+    #[test]
+    fn onboarding_survives_legacy_switch_notices_but_never_hides_errors_or_messages() {
+        let mut chat = ChatSession::new(AgentKind::Claude, None, None);
+        chat.composer_text = "draft".into();
+        chat.push_system("Switched to Claude Code (claude1)".into(), false);
+        chat.push_system("Switched account from claude1 to claude2".into(), false);
+        assert!(chat.show_onboarding());
+        chat.push_system("Connection failed".into(), true);
+        assert!(!chat.show_onboarding());
+        chat.items.pop();
+        chat.push_user("Hello".into());
+        assert!(!chat.show_onboarding());
+    }
 
     #[test]
     fn structured_answers_require_the_current_driver_step_and_question_state() {

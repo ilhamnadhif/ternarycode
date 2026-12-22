@@ -4,12 +4,12 @@
 
 ## Managing sessions from chat
 
-Open **⋯ → Session tree** in a native chat, or right-click a session in the sidebar. The tree icon also appears in chat when there are related sessions. Switch between **Detail** and **Compact** under **Settings → Appearance → Sidebar → Session rows**.
+Right-click a session in the sidebar and choose **Session tree**. The tree icon also appears in chat when there are related sessions. Switch between **Detail** and **Compact** under **Settings → Appearance → Sidebar → Session rows**.
 
 - **Session** is the main conversation. The sidebar groups related sessions without changing tab order. Opening a live session focuses its existing pane.
 - **Subagents** belong to the provider. The main chat shows their last reported status alongside delegated tasks. A background launch alone does not count as completion.
 - **Child Session** runs a task in the same working folder. Choose **Delegate to agent**, specify the task and review the model and permissions. Open the task in the main conversation for recent activity, the latest question and answer, and the last report. Use the arrows to move between tasks.
-- **Branch Session** starts a separate conversation in the same project. **Branch with context** attaches an excerpt to the first message and leaves unsent drafts in the source. A branch can have children of its own. The parent can use `agent_branch` with `action` set to `create` (optional `title` and `prompt`), `list`, `status`, `send` or `focus`. The last three require a direct branch ID. Use `send` with a `prompt` only at the user's request. The branch stays editable in its own tab. The user can stop a turn there.
+- **Branch Session** starts a separate conversation in the same project. **New branch session** attaches an excerpt to the first message and leaves unsent drafts in the source. A branch can have children of its own. Only the user can create a branch or send messages to it. The branch stays editable in its own tab. The user can stop a turn there.
 - **Worktree** is a separate Git working directory. Choose **New worktree…** in a Git project for file isolation. Worktrees belong to the project and have their own sessions.
 
 The detail view is read-only on desktop and mobile. The parent manages follow-ups and answers questions from the available context. If a decision is missing, the parent asks in the main chat. A provider permission request appears in that chat for your review. Closing the parent, switching conversations or using `/clear` closes its attached tasks and disconnects independent branches. Shell-owned workers and older split layouts keep their existing controls.

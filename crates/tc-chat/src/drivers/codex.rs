@@ -107,6 +107,8 @@ pub async fn run(
     }
     let mut known_models: Vec<ModelOption> = fallback_models(AgentKind::Codex);
     let mut pending_prompt: Option<PendingPrompt> = None;
+    let mut pending_compact = false;
+    let mut compact_request_id = None;
     let mut streamed_item_text = false;
     let mut active_text_item_id: Option<String> = None;
     let mut streamed_text_ids: HashSet<String> = HashSet::new();
@@ -120,6 +122,21 @@ pub async fn run(
     let cwd_str = cfg.cwd.to_string_lossy().to_string();
 
     loop {
+        // The target ID is known before the new account has actually resumed it.
+        if pending_compact && thread_attached && model_list_id.is_none()
+            && let Some(tid) = thread_id.as_deref()
+        {
+            pending_compact = false;
+            let id = next_id();
+            if proc.send_json(&json!({
+                "jsonrpc": "2.0", "id": id, "method": "thread/compact/start",
+                "params": { "threadId": tid }
+            })) {
+                compact_request_id = Some(id);
+            } else {
+                emit(ChatEvent::TurnCompleted { error: Some("Could not start context compaction.".into()), usage: None });
+            }
+        }
         // Resume and model/list may reply in either order. Validate the
         // continuation once, after both replies, even for an immediate failover.
         if thread_attached && model_list_id.is_none()
@@ -342,6 +359,14 @@ pub async fn run(
                 // 2. Response to one of our Client Requests (has id, no method)
                 if has_id && !has_method {
                     let id_num = v.get("id").and_then(Value::as_i64);
+                    if id_num.is_some() && id_num == compact_request_id {
+                        compact_request_id = None;
+                        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                            let msg = err["message"].as_str().unwrap_or("Codex compaction failed");
+                            emit(ChatEvent::TurnCompleted { error: Some(msg.into()), usage: None });
+                        }
+                        continue;
+                    }
                     if let Some(err) = v.get("error") {
                         let msg = err
                             .get("message")
@@ -900,15 +925,12 @@ pub async fn run(
                         }
                     }
                     ChatCommand::Compact => {
-                        if let Some(tid) = thread_id.as_deref() {
-                            let _ = proc.send_json(&json!({
-                                "jsonrpc": "2.0",
-                                "id": next_id(),
-                                "method": "thread/compact/start",
-                                "params": { "threadId": tid }
-                            }));
+                        if thread_id.is_some() {
+                            pending_compact = true;
                         } else {
-                            emit(ChatEvent::Error("No active conversation to compact yet.".into()));
+                            emit(ChatEvent::TurnCompleted {
+                                error: Some("No active conversation to compact yet.".into()), usage: None,
+                            });
                         }
                     }
                     ChatCommand::Interrupt => {

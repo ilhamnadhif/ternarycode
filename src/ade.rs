@@ -1121,7 +1121,8 @@ impl App {
         if self.pane_mode(id) != tc_core::model::PaneMode::Chat { return None; }
         let automation = self.live_automation(id);
         if automation.is_some_and(|a| a.profile_id.is_some()) { return None; }
-        let same_provider = automation.is_some_and(|a| a.model.is_some());
+        let same_provider = automation.is_some_and(|a| a.model.is_some())
+            || self.chats.get(&id).is_some_and(|c| c.compact_requested);
         let device = self.active_agy_profile_id();
         let source = profiles.iter().find(|p| p.id == current && p.agent == agent)?;
         let candidates = profiles.iter().filter(|p| {
@@ -1376,6 +1377,8 @@ impl App {
         // migrating the session file across isolated roots when same-provider, and reconnecting.
         let same_agent = from_agent == target.agent;
         let keep_sid = same_agent && session_id.is_some();
+        let retry_compact = auto && self.chats.get(&pane_id).is_some_and(|c| c.compact_requested);
+        if retry_compact && !keep_sid { return; }
         let now = Instant::now();
         if let Some(pane) = self.panes.get_mut(&pane_id) {
             pane.active_profile = Some(target.id.clone());
@@ -1410,15 +1413,15 @@ impl App {
                 chat.recent_sessions.clear();
                 chat.sessions_loading = false;
                 chat.stop_driver();
-                if keep_sid {
+                if keep_sid && (auto || !chat.show_onboarding()) {
                     let message = if auto { t("Usage limit · Auto-switched from {} to {}") }
                         else { t("Switched account from {} to {}") };
                     chat.push_system(tf(message, &[&from_profile_id, &target.id]), false);
-                } else {
+                } else if !keep_sid {
                     chat.session_id = None;
-                    if !chat.items.is_empty() {
+                    if !chat.show_onboarding() {
                         chat.push_system(
-                            format!("Switched account to {} (new session)", target.id),
+                            tf("Switched account to {} (new session)", &[&target.id]),
                             false,
                         );
                     }
@@ -1528,9 +1531,9 @@ impl App {
                 };
                 fresh.push_system(note, false);
                 auto_handoff_resume = auto;
-            } else {
+            } else if !fresh.show_onboarding() {
                 fresh.push_system(
-                    format!("Switched to {} ({})", target.agent.label(), target.id),
+                    tf("Switched to {} ({})", &[target.agent.label(), &target.id]),
                     false,
                 );
             }
@@ -1542,7 +1545,9 @@ impl App {
             self.sync_chat_pane_sdk_for_profile(pane_id, target.agent, &target.id);
             self.ensure_chat_driver(pane_id);
         }
-        let submitted = if auto && keep_sid {
+        let submitted = if retry_compact {
+            self.submit_compaction(pane_id, true)
+        } else if auto && keep_sid {
             self.send_background_chat_turn(pane_id, t("Continue the interrupted task").into(),
                 "Continue the last task interrupted by the usage limit. Check what already completed and do not repeat completed actions.".into())
         } else if auto_handoff_resume {
@@ -2362,6 +2367,14 @@ impl App {
             }
             CompanionCmd::SpawnAgent { project, agent, profile_id } => {
                 self.spawn_project_agent(ctx, project, agent, profile_id);
+            }
+            CompanionCmd::NewWorktree { project, agent, profile_id, name } => {
+                if self.project(project).is_some_and(|p| !p.is_worktree() && p.git.is_some())
+                    && self.launch_account_available(agent, profile_id.as_deref())
+                {
+                    self.create_worktree(project, self.preset_for_agent(agent).id, name, "HEAD".into(),
+                        None, profile_id, None, None);
+                }
             }
             CompanionCmd::ClosePane { pane } => {
                 if self.team.read_only(pane) { return; }

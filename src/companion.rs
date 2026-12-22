@@ -76,6 +76,7 @@ pub enum CompanionCmd {
     Answer { pane: PaneId, prompt_id: String, form_id: Option<String>, option: Option<usize>, text: Option<String>, checked: Option<Vec<usize>>, cancel: bool },
     ResumeSession { project: ProjectId, agent: AgentKind, session_id: String, profile_id: Option<String> },
     SpawnAgent { project: ProjectId, agent: Option<AgentKind>, profile_id: Option<String> },
+    NewWorktree { project: ProjectId, agent: AgentKind, profile_id: Option<String>, name: String },
     ClosePane { pane: PaneId },
     RefreshSessions { project: ProjectId },
     SyncSnapshot,
@@ -887,6 +888,7 @@ struct ResumeReq {
 #[derive(Deserialize)]
 struct SpawnReq {
     project_id: ProjectId,
+    worktree: Option<String>,
     #[serde(default)]
     agent: String,
     #[serde(default)]
@@ -1256,7 +1258,7 @@ pub(crate) async fn dispatch_http_request(
             let snap = state.snapshot.read().clone();
             json(200, snap)
         }
-        ("POST", "/api/pane/spawn") => {
+        ("POST", "/api/pane/spawn" | "/api/project/worktree") => {
             let Ok(req) = serde_json::from_slice::<SpawnReq>(body) else {
                 return json(400, r#"{"error":"invalid JSON"}"#.into());
             };
@@ -1270,11 +1272,17 @@ pub(crate) async fn dispatch_http_request(
                 Some(kind)
             };
             let profile_id = req.profile_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-            let _ = state.tx.send(AppMsg::Companion(CompanionCmd::SpawnAgent {
-                project: req.project_id,
-                agent,
-                profile_id,
-            }));
+            let project = req.project_id;
+            let cmd = if path == "/api/project/worktree" {
+                let Some(agent) = agent else { return json(400, r#"{"error":"choose an agent"}"#.into()) };
+                let Some(name) = req.worktree.filter(|n| !n.contains('/') && tc_git::worktree::valid_branch(n)) else {
+                    return json(400, r#"{"error":"invalid worktree name"}"#.into());
+                };
+                CompanionCmd::NewWorktree { project, agent, profile_id, name }
+            } else {
+                CompanionCmd::SpawnAgent { project, agent, profile_id }
+            };
+            let _ = state.tx.send(AppMsg::Companion(cmd));
             state.ctx.request_repaint();
             json(200, r#"{"ok":true}"#.into())
         }
@@ -1306,7 +1314,7 @@ pub(crate) async fn dispatch_http_request(
                 return json(400, r#"{"error":"invalid JSON"}"#.into());
             };
             let cmd = match req.action.as_str() {
-                "model" | "effort" | "mode" | "retry" | "implement" | "configure" | "confirm-bypass" | "branch" | "worktree" | "unqueue" =>
+                "model" | "effort" | "mode" | "retry" | "implement" | "configure" | "confirm-bypass" | "branch" | "unqueue" =>
                     CompanionCmd::ChatAction { pane, action: req.action, value: req.text },
                 "seen" => CompanionCmd::MarkSeen(pane),
                 "open_link" => {
@@ -1605,7 +1613,19 @@ mod tests {
             ),
         );
         assert!(sp_bad_resp.starts_with("HTTP/1.1 400"), "{sp_bad_resp}");
+        for (name, status) in [("isolated", 200), ("../outside", 400), ("-flag", 400)] {
+            let body = serde_json::json!({"project_id":42,"agent":"codex","worktree":name}).to_string();
+            let reply = http_req(port, &format!(
+                "POST /api/project/worktree HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {dev_token}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ));
+            assert!(reply.starts_with(&format!("HTTP/1.1 {status}")), "{reply}");
+        }
         let spawn_msgs: Vec<_> = rx.try_iter().collect();
+        assert!(spawn_msgs.iter().any(|m| matches!(m,
+            AppMsg::Companion(CompanionCmd::NewWorktree { project: 42, agent: AgentKind::Codex, name, .. })
+                if name == "isolated"
+        )));
         assert!(spawn_msgs.iter().any(|m| matches!(
             m,
             AppMsg::Companion(CompanionCmd::SpawnAgent {

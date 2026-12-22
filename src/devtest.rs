@@ -389,6 +389,11 @@ mod native {
 
     /// Clicks at a point in egui coordinates (points from the content's top-left).
     pub fn click(pos: egui::Pos2, count: isize, right: bool) {
+        // Synthetic NSEvents can report buttonNumber 0 even for RightMouseDown.
+        if right {
+            super::pointer_click(pos, count, egui::PointerButton::Secondary);
+            return;
+        }
         let Some((wn, loc)) = landing(pos) else { return };
         let mk = |ty, clicks| {
             NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
@@ -406,11 +411,7 @@ mod native {
         if let Some(m) = mk(NSEventType::MouseMoved, 0) {
             post(&m);
         }
-        let (down, up) = if right {
-            (NSEventType::RightMouseDown, NSEventType::RightMouseUp)
-        } else {
-            (NSEventType::LeftMouseDown, NSEventType::LeftMouseUp)
-        };
+        let (down, up) = (NSEventType::LeftMouseDown, NSEventType::LeftMouseUp);
         for n in 1..=count {
             if let (Some(d), Some(u)) = (mk(down, n), mk(up, n)) {
                 post(&d);
@@ -471,7 +472,6 @@ mod native {
 #[cfg(not(target_os = "macos"))]
 pub fn bring_to_front() {}
 
-#[cfg(not(target_os = "macos"))]
 fn push(events: impl IntoIterator<Item = egui::Event>) {
     injected().lock().unwrap().extend(events);
 }
@@ -568,6 +568,10 @@ pub fn type_in_key_window(_text: &str) {
 #[cfg(not(target_os = "macos"))]
 pub fn click(pos: egui::Pos2, count: isize, right: bool) {
     let button = if right { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
+    pointer_click(pos, count, button);
+}
+
+fn pointer_click(pos: egui::Pos2, count: isize, button: egui::PointerButton) {
     push([egui::Event::PointerMoved(pos)]);
     for _ in 0..count.max(1) {
         push([

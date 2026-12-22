@@ -180,9 +180,7 @@ impl App {
                 }
                 (wt.id, label, wt.missing, crate::paths::contract_tilde(&wt.path))
             }).collect();
-        let native = owner.mode == tc_core::model::PaneMode::Chat;
-        let fork = native && self.chats.get(&id).is_some_and(|c| c.has_turns && !c.turn_state.is_busy());
-        let git = native && self.root_project(project).and_then(|r| r.git.as_ref()).is_some_and(|g| !g.branch.is_empty());
+        let fork = self.can_branch_chat(id);
         let mut keep = true;
         dialogs::begin(ui, 570.0);
         if dialogs::header(ui, icons::TREE_STRUCTURE, p.accent_text, t("Session tree"), Some(&self.session_name(id))) {
@@ -298,12 +296,8 @@ impl App {
                 {
                     self.delegate_session(id);
                 }
-                if fork && kit::button_ex(ui, kit::Kind::Ghost, Some(Role::Branch.icon()), t("Branch with context"), true).clicked() {
+                if fork && kit::button_ex(ui, kit::Kind::Ghost, Some(Role::Branch.icon()), t("New branch session"), true).clicked() {
                     self.actions.push(Action::ChatBranch(id));
-                    keep = false;
-                }
-                if git && kit::button_ex(ui, kit::Kind::Ghost, Some(Role::Worktree.icon()), t("New worktree…"), true).clicked() {
-                    self.actions.push(Action::ChatWorktree(id));
                     keep = false;
                 }
             });

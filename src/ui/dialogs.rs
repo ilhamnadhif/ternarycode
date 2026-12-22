@@ -454,12 +454,12 @@ impl App {
             .frame(frame(ctx))
             .backdrop_color(scrim(dark_mode))
             .show(ctx, |ui| match &mut dialog {
-                Dialog::AddProject { path, name, then, found } => {
+                Dialog::AddProject { path, then, found } => {
                     begin(ui, W_FORM);
                     if header(ui, icons::FOLDER_SIMPLE_PLUS, p.accent, t("Add project"), Some(t("Its terminals start in this folder."))) {
                         keep = false;
                     }
-                    let presets = self.presets();
+                    let presets = self.run_agent_presets();
                     let next_color = {
                         let (r, g, b) = crate::project::COLORS[self.projects.len() % crate::project::COLORS.len()];
                         Color32::from_rgb(r, g, b)
@@ -489,11 +489,6 @@ impl App {
                             {
                                 *path = dir.display().to_string();
                             }
-                        });
-                        row(ui, t("Name"), &mut |ui| {
-                            let folder_name = std::path::Path::new(path.trim()).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                            let hint = if folder_name.is_empty() { t("The folder's name").to_string() } else { folder_name };
-                            text_field(ui, name, &hint, 0.0);
                         });
                         // What is at that folder (looked at again when the path changes): its
                         // letter in the colour it will get, its kind and branch.
@@ -548,7 +543,7 @@ impl App {
                         // An agent to start in it once added.
                         row(ui, t("Then run"), &mut |ui| {
                             let mut options = vec![kit::Seg::new(t("Nothing"), "")];
-                            options.extend(presets.iter().take(3).map(|x| kit::Seg::new(x.name.as_str(), x.command.as_str())));
+                            options.extend(presets.iter().map(|x| kit::Seg::new(if x.id == "antigravity" { t("Agy") } else { x.name.as_str() }, x.command.as_str())));
                             if let Some(i) = kit::segmented(ui, &options, *then) {
                                 *then = i;
                             }
@@ -561,11 +556,7 @@ impl App {
                     }
                     if (ok || enter) && ready {
                         let p = crate::app::absolute(path.trim());
-                        let n = Some(name.clone()).filter(|n| !n.trim().is_empty());
-                        self.actions.push(Action::AddProjectPath(p.clone()));
-                        if let Some(n) = n {
-                            self.pending_rename = Some((p, n));
-                        }
+                        self.actions.push(Action::AddProjectPath(p));
                         if *then > 0
                             && let Some(preset) = presets.get(*then - 1)
                         {
@@ -1006,56 +997,6 @@ impl App {
                     }
                     if ok {
                         for id in panes { self.actions.push(Action::ClosePaneNow(*id)); }
-                        keep = false;
-                    }
-                }
-                Dialog::ChatWorktree { source, root, name, base } => {
-                    begin(ui, W_CONFIRM);
-                    let sub = tf("New chat on a separate branch from {}", &[base]);
-                    if header(ui, icons::GIT_BRANCH, p.accent, t("New worktree"), Some(&sub)) {
-                        keep = false;
-                    }
-                    let problem = self.worktree_name_problem(*root, name);
-                    body(ui, |ui| {
-                        field_label(ui, t("Worktree name"));
-                        text_field(ui, name, "", 0.0);
-                        if let Some(problem) = &problem {
-                            ui.colored_label(p.warn, problem);
-                        } else {
-                            ui.label(self.worktree_branch(name.trim()));
-                        }
-                    });
-                    let ready = problem.is_none() && self.chats.contains_key(source);
-                    let (cancel, ok) = footer(ui, None, t("Create worktree"), Confirm::Primary, ready);
-                    if cancel { keep = false; }
-                    if ready && (ok || enter) && let Some(c) = self.chats.get(source) {
-                        let profile = self.panes.get(source).and_then(|p| p.active_profile.clone());
-                        let preset = self.preset_for_agent(c.agent);
-                        let settings = c.fresh_settings();
-                        self.create_worktree(*root, preset.id, name.clone(), base.clone(), None, profile, None, Some(settings));
-                        keep = false;
-                    }
-                }
-                Dialog::Rename(id, name) => {
-                    begin(ui, W_CONFIRM);
-                    if header(ui, icons::PENCIL_SIMPLE, p.accent, t("Rename project"), None) {
-                        keep = false;
-                    }
-                    body(ui, |ui| {
-                        let r = text_field(ui, name, "", 0.0);
-                        let init_id = egui::Id::new("rename-init-focus");
-                        if !ui.data(|d| d.get_temp::<bool>(init_id).unwrap_or(false)) {
-                            ui.data_mut(|d| d.insert_temp(init_id, true));
-                            r.request_focus();
-                        }
-                    });
-                    let ready = !name.trim().is_empty();
-                    let (cancel, ok) = footer(ui, None, t("Rename"), Confirm::Primary, ready);
-                    if cancel {
-                        keep = false;
-                    }
-                    if (ok || enter) && ready {
-                        self.actions.push(Action::RenameProject(*id, name.trim().to_string()));
                         keep = false;
                     }
                 }

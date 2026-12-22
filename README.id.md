@@ -80,17 +80,17 @@ TernaryCode memperbarui dirinya sendiri (`.deb`, `.rpm`, dan `.zip` portabel lew
 
 ### Sesi paralel
 
-Buka **⋯ → Session tree** di chat utama atau klik kanan sesi di sidebar. Gunakan **Settings → Appearance → Sidebar → Session rows** untuk beralih antara **Detail** dan **Compact**.
+Klik kanan sesi di sidebar dan pilih **Session tree**. Gunakan **Settings → Appearance → Sidebar → Session rows** untuk beralih antara **Detail** dan **Compact**.
 
 | Jenis | Cara pakai |
 | --- | --- |
 | **Session** | Percakapan utama. Klik panah di kiri untuk menampilkan atau menyembunyikan sesi terkait. |
 | **Subagent** | Agent internal provider. Buka baris tugas di chat untuk melihat status terakhir yang dilaporkan. |
 | **Sub-session (Child Session)** | Pilih **Delegate to agent**. Klik tugas di chat utama untuk melihat aktivitas, tanya jawab, dan laporan. |
-| **Branch Session** | Setelah giliran chat selesai, pilih **Branch with context**. Pesan pertama membawa cuplikan konteks tanpa draf. Percakapan berjalan sendiri di folder yang sama. |
+| **Branch Session** | Setelah giliran chat selesai, pilih **New branch session**. Pesan pertama membawa cuplikan konteks tanpa draf. Percakapan berjalan sendiri di folder yang sama. |
 | **Worktree** | Pilih **New worktree…** pada proyek Git untuk bekerja di folder terpisah. Sesi di dalamnya dikelompokkan menurut folder. |
 
-Di desktop dan Companion, detail tugas hanya bisa dibaca. Sesi utama menjawab pertanyaan berdasarkan konteks dan meminta keputusan Anda di chat utama jika diperlukan. Permintaan izin tetap perlu Anda tinjau. Menutup atau membersihkan chat utama dengan `/clear` juga menutup tugas yang terikat padanya. Anda bisa menghentikan atau melanjutkan branch dari tabnya. Sesi utama bisa memakai `agent_branch` untuk membuka branch, memantau balasan, dan mengirim tugas lanjutan saat branch sedang kosong. Draf, lampiran, dan antrean Anda tetap terlindungi.
+Di desktop dan Companion, detail tugas hanya bisa dibaca. Sesi utama menjawab pertanyaan berdasarkan konteks dan meminta keputusan Anda di chat utama jika diperlukan. Permintaan izin tetap perlu Anda tinjau. Menutup atau membersihkan chat utama dengan `/clear` juga menutup tugas yang terikat padanya. Anda bisa menghentikan atau melanjutkan branch dari tabnya. Klik kanan sesi dan pilih **New branch session** untuk membuka cabang secara manual. Hanya Anda yang dapat mengelola cabang dan mengirim pesan ke sana. Draf, lampiran, dan antrean Anda tetap terlindungi.
 
 Saat aplikasi dibuka kembali, setiap chat memuat hingga 64 catatan lokal, termasuk perpindahan akun dan error limit, serta hingga 64 tugas terbaru. Tugas yang masih berjalan saat aplikasi ditutup ditandai terputus sampai ada pembaruan dari agen.
 

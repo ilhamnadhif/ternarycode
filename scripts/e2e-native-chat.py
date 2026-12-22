@@ -34,6 +34,7 @@ if not any(flag in sys.argv for flag in ("app-server", "--input-format", "acp"))
     sys.exit(1)
 account = Path(os.environ.get("CODEX_HOME", ""))
 limit_test = account.parent.name == "native-accounts"
+compact_test = limit_test and (account.parent / "compact-test").exists()
 session = "11111111-2222-3333-4444-555555555555"
 rollout = account / "sessions" / "2026" / "12" / "02" / f"rollout-2026-12-02T00-00-00-{session}.jsonl"
 
@@ -243,7 +244,29 @@ for line in sys.stdin:
         assert req["params"]["turnId"] == "t1"
         emit(id=rid, result={})
         emit(method="turn/completed", params=dict(turn=dict(id="t1", status="interrupted")))
+    elif method == "thread/compact/start" and compact_test:
+        assert req["params"]["threadId"] == session
+        marker = account / "compact-called"
+        assert not marker.exists()
+        marker.write_text("requested")
+        error = dict(message="Error running remote compact task: Your workspace is out of credits. Ask your workspace owner to refill in order to continue.")
+        if account.name == "one":
+            time.sleep(1.4)
+            emit(id=rid, result={})
+            emit(method="error", params=dict(error=error, willRetry=False))
+            emit(method="turn/completed", params=dict(turn=dict(id="c1", status="failed", error=error)))
+        else:
+            emit(id=rid, result={})
+            emit(method="thread/compacted", params=dict(threadId=session))
+            emit(method="turn/completed", params=dict(turn=dict(id="c2", status="completed")))
+            marker.write_text("compacted")
     elif method == "turn/start":
+        if compact_test:
+            assert account.name == "one" and "initial message" in line
+            emit(method="turn/started", params=dict(turn=dict(id="t1")))
+            emit(method="item/agentMessage/delta", params=dict(delta="Ready to compact"))
+            emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
+            continue
         emit(method="turn/started", params=dict(turn=dict(id="t1")))
         if account.parent.name == "automation-cli":
             assert account.name == "second" and "Check this project" in line
@@ -351,28 +374,16 @@ const note = "<img src=x onerror=alert(1)>"; // literal
             try:
                 team("agent_spawn", provider="antigravity", tasks=[dict(title="Wrong type")])
             except RuntimeError as err:
-                assert "agent_branch" in str(err) and "No session created" in str(err)
+                assert "manual only" in str(err) and "No session created" in str(err)
             else:
                 raise AssertionError("A branch request created a read-only worker")
-            new = team("agent_branch", action="create", title="Audit", prompt="Inspect branch")
-            assert new["control"] == "user" and new["kind"] == "branch"
-            branch = new["submitted"]
-            try:
-                team("agent_branch", action="status", id=3)
-            except RuntimeError as err:
-                assert "Not a direct branch" in str(err)
-            else:
-                raise AssertionError("A parent must not be addressable as its own branch")
-            assert team("agent_branch", action="list")["branches"][0]["id"] == branch
-            for _ in range(100):
-                result = team("agent_branch", action="status", id=branch)
-                if result["state"] == "Idle" and "Native chat reply" in (result["reply"] or ""):
-                    break
-                time.sleep(.1)
-            else:
-                raise RuntimeError("No branch reply")
-            assert team("agent_branch", action="send", id=branch, prompt="Follow up")["submitted"] == branch
-            emit(method="item/agentMessage/delta", params=dict(delta=f"Managed branch {branch}"))
+            for action in ("create", "list", "status", "send", "focus"):
+                try:
+                    team("agent_branch", action=action, id=4)
+                except RuntimeError:
+                    continue
+                raise AssertionError("Unexpected agent access to manual branches")
+            emit(method="item/agentMessage/delta", params=dict(delta="Manual branch only"))
         if "agy fixture" in line:
             team("agent_providers", provider="antigravity")
             team("agent_models", provider="antigravity", query="hydrogen low")

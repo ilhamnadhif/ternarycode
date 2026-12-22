@@ -665,7 +665,7 @@ function chatHead(p){
     (!full&&p.chat?(picker?B("open-accounts",identity+i("CARET_DOWN"),"identity"):row(identity,"identity")):"");
 }
 function compose(p){
-  if(p.read_only)return row(i("LOCK_SIMPLE")+g("Read-only branch")+(byId(p.parent_pane)?B("focus","Open parent"+i("ARROW_UP_RIGHT"),"chip blue",p.parent_pane):""),"box");
+  if(p.read_only)return row(i("LOCK_SIMPLE")+g("Read-only sub-session")+(byId(p.parent_pane)?B("focus","Open parent"+i("ARROW_UP_RIGHT"),"chip blue",p.parent_pane):""),"box");
   if(p.prompt)return questionCard(p.prompt,!!p.chat);
   if(p.chat&&!p.chat.draft)return box("Draft unavailable. Check the desktop composer.");
   return (p.chat?'<div id="engine" class="row profile"></div>':'<div id="quick" class="row"></div>')+
@@ -700,7 +700,7 @@ function updateComposer(p){
   patch($("control"),icon("attach","PAPERCLIP","Attach or mention")+
     B("mode",(plan?"Plan":"Agent")+i("CARET_DOWN"),"chip","","Mode",!c.ready||!c.modes.some(m=>m.id==="plan"))+
     (plan?'<span class="chip soft">'+i("LOCK_SIMPLE")+"Read only</span>":
-      B("permission",i(bypass?"SHIELD_WARNING":"SHIELD_CHECK")+(bypass?"Bypass":"Ask first"),"chip permission"+(bypass?" amber":""),"","Permissions",!c.ready))+
+      B("permission",i(bypass?"SHIELD_WARNING":"SHIELD_CHECK")+(bypass?"Bypass":c.mode==="untrusted"?"Strict":"Ask first"),"chip permission"+(bypass?" amber":""),"","Permissions",!c.ready))+
     gap+(running?icon("post","QUEUE","Queue or steer","act")+icon("interrupt","STOP","Stop turn","halt"):icon("send-prompt","ARROW_UP","Send","act")));
 }
 
@@ -718,6 +718,7 @@ function spawnSheet(){
       (sessions.map(s=>B("resume",agentTile(s.agent)+g(clip(s.title||s.id)+sub([s.profile,s.age].filter(Boolean).join(" · ")))+i("CARET_RIGHT"),"item",s.id)).join("")||sub("No recent sessions")):
       Object.entries(providers).map(([k,name])=>B("choose",agentTile(k)+g(name)+tick(k===modal.agent),"item",k)).join("")+
       (accounts.length?lbl("Account")+`<select id="account"><option value="">Desktop default</option>${accounts.map(a=>`<option value="${esc(a.id)}" ${a.id===modal.account?"selected":""}>${esc([a.name,usageSummary(a)].filter(Boolean).join(" · "))}</option>`).join("")}</select>`:"")+
+      (pr.branch&&!pr.root&&modal.agent!=="shell"?item("worktree","GIT_BRANCH","New worktree","","",i("CARET_RIGHT")):"")+
       row(btn("spawn",modal.agent==="shell"?"Open terminal":"Start "+providers[modal.agent]+" chat","act"),"actions"));
 }
 function choices(p,agent){
@@ -766,8 +767,7 @@ function sessionMenu(p){
   const chat=p.chat;
   return item("fullscreen",full?"CORNERS_IN":"CORNERS_OUT",full?"Exit focus":"Focus view")+
     (chat?item("find","MAGNIFYING_GLASS","Find in chat")+item("export","FILE_ARROW_DOWN","Export visible chat", "","Markdown")+
-      (!p.read_only?item("branch","GIT_FORK","Branch with context","","",i("CARET_RIGHT"),!chat.has_turns||busy(p))+
-        item("worktree","GIT_BRANCH","New worktree","","",i("CARET_RIGHT"),busy(p)):""):
+      (!p.read_only?item("branch","GIT_FORK","New branch session","","",i("CARET_RIGHT"),!chat.has_turns||busy(p)):""):
       item("history","CLOCK_COUNTER_CLOCKWISE","Scrollback")+item("copy","COPY","Copy output")+item("toggle-wrap","TEXT_ALIGN_LEFT",prefs.wrap?"Disable wrap":"Wrap lines"))+
     (!p.read_only?item("close","X","Close session"):"");
 }
@@ -794,8 +794,8 @@ function sheet(){
     case "engine":return panel("Model & account",engineSheet(p));
     case "profiles":return panel("Choose account",accountPicker(p,m));
     case "confirm":return panel("Change account?",'<p>'+esc(m.agent===paneAgentKey(p)?"Resume this conversation":"Share recent context")+" on "+esc(profile(m.account)?.name)+"?</p>"+btn("commit-config","Continue","act"));
-    case "mode":return panel("Mode",c.modes.filter(x=>!x.bypass).map(x=>item("set-mode",x.id==="plan"?"MAP_TRIFOLD":"LIGHTNING",x.id==="plan"?"Plan":"Agent",x.id,"",tick(x.id===c.mode))).join(""));
-    case "permission":return panel("Permissions",c.modes.filter(x=>x.id!=="plan").map(x=>item(x.bypass?"bypass":"set-mode",x.bypass?"SHIELD_WARNING":"SHIELD_CHECK",x.bypass?"Bypass":"Ask first",x.id,"",tick(x.id===c.mode))).join(""));
+    case "mode":return panel("Mode",c.modes.filter(x=>!x.bypass&&x.id!=="untrusted").map(x=>item("set-mode",x.id==="plan"?"MAP_TRIFOLD":"LIGHTNING",x.id==="plan"?"Plan":"Agent",x.id,"",tick(x.id===c.mode))).join(""));
+    case "permission":return panel("Permissions",c.modes.filter(x=>x.id!=="plan").map(x=>item(x.bypass?"bypass":"set-mode",x.bypass?"SHIELD_WARNING":"SHIELD_CHECK",x.bypass?"Bypass":x.id==="untrusted"?"Strict":"Ask first",x.id,"",tick(x.id===c.mode))).join(""));
     case "bypass":return panel("Enable bypass?",'<p>Tools can edit files and run commands on your computer without asking. Only use this in trusted projects.</p>'+btn("allow-bypass","Enable bypass","danger"));
     case "post":return panel("Follow up",item("send-prompt","QUEUE","Queue","", "Send after this turn")+(c.steer&&!filesFor.has(p.id)?item("steer","LIGHTNING","Steer","","Guide the current turn"):""));
     case "queue":return panel("Queue",c.queue.map((v,j)=>row(g(esc(v||"Attachment"))+(c.editable_queue[j]?icon("edit-queue","PENCIL_SIMPLE","Edit queued prompt","",j):"")+(!v.endsWith("…")?icon("unqueue","X","Remove","",j):""),"item")).join("")||sub("Queue empty"));
@@ -804,7 +804,7 @@ function sheet(){
     case "preview":return panel(m.name,(m.url?(m.blob.type==="application/pdf"?`<iframe class="report" src="${m.url}" title="PDF"></iframe>`:`<img class="report" src="${m.url}" alt="${esc(m.name)}">`):m.text?"<pre>"+esc(m.text)+"</pre>":sub("Download to view this file."))+btn("save","Download","act"));
     case "history":return panel("Scrollback",'<pre class="terminal wrap">'+renderTerminalHtml(m.history||"Loading…",true)+'</pre>');
     case "conflict":return panel("Review draft",lbl("Desktop")+box(esc(d.conflict?.text))+lbl("This device")+box(esc(d.text))+btn("keep-remote","Use desktop draft","act")+btn("keep-local","Keep this device’s draft"));
-    case "worktree":return panel("New worktree",'<p>Start a new session from HEAD in '+esc(p.project_name)+'.</p><input id="branch-name" placeholder="Branch name">'+btn("create-worktree","Create worktree","act"));
+    case "worktree":return panel("New worktree",'<p>Start a new session from HEAD in '+esc(projectList().find(x=>x.id===m.target)?.name||"project")+'.</p><input id="branch-name" placeholder="Branch name">'+btn("create-worktree","Create worktree","act"));
     case "find":return panel("Find in chat",searchBox("Search loaded messages")+reading.items.filter(x=>x.text&&matches(x.text)).map(x=>item("jump","CHAT_CIRCLE",x.text.slice(0,110),x.id)).join(""));
     default:return "";
   }
@@ -979,7 +979,7 @@ async function action(button){
   else if(act==="seen-all"){
     for(const x of state.panes.filter(x=>attn(x)&&!x.prompt&&!x.read_only&&!x.rate_limit))await input(x.id,"seen");
   }
-  else if(["events","search","find","budget","attach","tree","permission","post","queue","conflict","worktree","mode"].includes(act))modal={type:act,pane,query:""};
+  else if(["events","search","find","budget","attach","tree","permission","post","queue","conflict","mode"].includes(act))modal={type:act,pane,query:""};
   else if(act==="engine"||act==="open-accounts"){
     modal={type:act==="engine"?"engine":"profiles",pane,query:""};
     selectProvider(p,paneAgentKey(p));
@@ -1011,10 +1011,12 @@ async function action(button){
     opening={project:p.project_id,agent:paneAgentKey(p),before:new Set(state.panes.map(x=>x.id)),until:Date.now()+15000};
     await input(pane,"branch");modal=null;
   }
+  else if(act==="worktree")modal.type="worktree";
   else if(act==="create-worktree"){
     const name=$("branch-name").value.trim();
     if(!/^[a-z0-9_][a-z0-9_.-]*$/i.test(name)||name.includes("..")){showToast("Check the branch name");return;}
-    await input(pane,"worktree",name);modal=null;tab="projects";showToast("Worktree requested");
+    await post("/api/project/worktree",{project_id:modal.target,agent:modal.agent,profile_id:modal.account||null,worktree:name});
+    modal=null;tab="projects";showToast("Worktree requested");
   }
   else if(act==="delegate")modal={type:"delegate",pane,agent:paneAgentKey(p),task:""};
   else if(act==="delegate-type"){modal.task=$("task").value;modal.agent=id;}
