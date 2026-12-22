@@ -248,22 +248,25 @@ printf '<!doctype html><title>Popup Who</title><button id="go" style="font:30px 
 printf '<!doctype html><title>Who Popup</title><script>var m = document.cookie.match(/(?:^|; )who=([^;]*)/); setTimeout(function () { window.opener.postMessage(m ? m[1] : "none", "*"); window.close(); }, 600);</script>\n' > "$SITE/whopopup.html"
 call wnav browser_navigate "{\"url\":\"localhost:$WEBPORT/who.html\"}"
 ASK=false preset web-profiles prof 'm wnav'
-run web-profiles 150 "sleep 1000;; action add-project $P1;; sleep 1500;; action web-profile-clear default;; sleep 1000;; action open-web $W/who.html?set=a;; wait-pages 3*;; wait-browser Who: a / a;; wait-store default;; expect-hidden browser-profile:3;; action web-profile-new Client Acme;; wait-store Client Acme;; wait-browser Who: none / none;; sleep 500;; expect-shown browser-profile:3;; save-web-profile-id Client Acme $WORK/acme-id.txt;; action browser-address;; sleep 300;; keys $W/who.html?set=b\\r;; wait-browser Who: b / b;; action web-profile-use default;; wait-store default;; wait-browser Who: a / a;; click browser-profile:3;; sleep 600;; shot web-profile-menu;; click-web-profile Client Acme;; wait-store Client Acme;; wait-browser Who: b / b;; action browser-address;; sleep 300;; keys $W/whopop.html\\r;; wait-browser Popup Who;; sleep 800;; web-click document.getElementById('go');; wait-browser Popup saw: b;; action run prof;; wait-screen ok-wnav;; expect-file $MCP/wnav.out Who: b / b;; quit"
+run web-profiles 150 "sleep 1000;; action add-project $P1;; sleep 1500;; action web-profile-clear default;; sleep 1000;; action open-web $W/who.html?set=a;; wait-pages 3*;; wait-browser Who: a / a;; wait-store default;; wait-shown browser-profile:3;; action web-profile-new Client Acme;; wait-store Client Acme;; wait-browser Who: none / none;; sleep 500;; expect-shown browser-profile:3;; save-web-profile-id Client Acme $WORK/acme-id.txt;; action browser-address;; sleep 300;; keys $W/who.html?set=b\\r;; wait-browser Who: b / b;; action web-profile-use default;; wait-store default;; wait-browser Who: a / a;; click browser-profile:3;; sleep 600;; shot web-profile-menu;; click-web-profile Client Acme;; wait-store Client Acme;; wait-browser Who: b / b;; action browser-address;; sleep 300;; keys $W/whopop.html\\r;; wait-browser Popup Who;; sleep 800;; web-click document.getElementById('go');; wait-browser Popup saw: b;; action run prof;; wait-screen ok-wnav;; expect-file $MCP/wnav.out Who: b / b;; quit"
 # The whole data folder: on Linux the profiles' logins are in it (WebKit's stores on macOS).
 rm -rf "$WORK/data-web-profiles-2"; cp -R "$WORK/data-web-profiles" "$WORK/data-web-profiles-2" 2>/dev/null
 GONE=""; [ "$(uname)" = Linux ] && GONE="expect-web-store-dir $WORK/acme-id.txt yes;; "
 GONE_AFTER=""; [ "$(uname)" = Linux ] && GONE_AFTER="expect-web-store-dir $WORK/acme-id.txt no;; "
-run web-profiles-2 120 "sleep 2000;; wait-store Client Acme;; wait-browser Who: b / b;; ${GONE}action web-profile-clear Client Acme;; sleep 2000;; action browser-reload;; wait-browser Who: none / none;; action web-profile-use default;; wait-store default;; wait-browser Who: a / a;; action web-profile-delete Client Acme;; wait-store default;; expect-web-profiles 0 1;; expect-hidden browser-profile:3;; wait-doomed 0;; ${GONE_AFTER}quit"
+# The agent can leave its own page in front on restart. Check the visible toolbar, not the original page ID.
+run web-profiles-2 120 "sleep 2000;; wait-store Client Acme;; wait-browser Who: b / b;; ${GONE}action web-profile-clear Client Acme;; sleep 2000;; action browser-reload;; wait-browser Who: none / none;; action web-profile-use default;; wait-store default;; wait-browser Who: a / a;; action web-profile-delete Client Acme;; wait-store default;; expect-web-profiles 0 1;; wait-shown browser-profile:*;; wait-doomed 0;; ${GONE_AFTER}quit"
 
-# Run Agent starts each agent and its own screen opens: the pane's program is that agent, still
-# running seconds later (it did not stop at once on an error), and no "command not found". The
-# agents run as installed here, with your sign-ins (a pane's home is yours: on macOS `login` sets
-# it); nothing is typed into them, but a first run makes an agent's usual files (Antigravity CLI's
-# ~/.gemini/antigravity-cli). Only the agents installed here.
+# Match the Windows launch checks. Native agents must stay connected and
+# OpenCode must stay alive in the shell. No prompts are sent to the installed CLIs.
 for pair in claude:claude codex:codex opencode:opencode antigravity:agy; do
     id=${pair%%:*}; program=${pair#*:}
     if command -v "$program" >/dev/null; then
-        run "run-agent-$id" 60 "sleep 1000;; action add-project $P1;; sleep 1500;; action run-agent $id;; wait-agent $id;; sleep 6000;; wait-agent $id;; expect-screen-count command not found 0;; shot agent-$id;; quit"
+        if [ "$id" = opencode ]; then
+            check="keys opencode\r;; wait-agent $id;; sleep 6000;; wait-agent $id;; expect-screen-count command not found 0"
+        else
+            check="action run-agent $id;; wait-chat-ready;; expect-native-chat $id;; sleep 6000;; expect-native-chat $id"
+        fi
+        run "run-agent-$id" 60 "sleep 1000;; action add-project $P1;; sleep 1500;; $check;; shot agent-$id;; quit"
     else
         echo "skip  run-agent-$id ($program is not installed)"
     fi
