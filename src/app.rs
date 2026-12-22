@@ -5212,7 +5212,20 @@ impl App {
                     self.toast(t("Enable an account for this provider in Accounts first.").into());
                 }
             }
-            Action::TerminalPreset => {
+            Action::TerminalPreset | Action::PickWorktree(_) => {
+                let worktree_requested = if let Action::PickWorktree(id) = action {
+                    if !self.project(id).is_some_and(|p| p.git.is_some() && !p.missing) {
+                        self.toast_err(t("Git repository unavailable").into());
+                        return;
+                    }
+                    self.dispatch(ctx, Action::SelectProject(id));
+                    // The dialog owns the keyboard until it closes. Otherwise a terminal
+                    // selected above keeps requesting focus while its input is disabled.
+                    self.focus_request = None;
+                    true
+                } else {
+                    false
+                };
                 if self.active.is_none() {
                     self.toast(t("Add a project first.").into());
                 } else {
@@ -5223,10 +5236,10 @@ impl App {
                     let selected = preferred.and_then(|id| self.run_agent_presets().iter().position(|p| p.id == id)).unwrap_or(0);
                     // Listed again each time it opens (sessions change while agents run).
                     self.session_lists.clear();
-                    // A new worktree, when that was chosen last in this project (a git one).
+                    // A sidebar request overrides the saved choice for this dialog only.
                     self.worktree_facts.clear();
                     let root = self.active.and_then(|id| self.root_project(id));
-                    let on = root.is_some_and(|r| r.new_worktree && r.git.is_some() && !r.missing);
+                    let on = worktree_requested || root.is_some_and(|r| r.new_worktree && r.git.is_some() && !r.missing);
                     let wt = crate::worktree::Form { on, ..Default::default() };
                     let place = if self.run_dialog_idle_pane().is_some() && self.last_agent_place == 3 {
                         0

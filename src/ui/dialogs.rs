@@ -1461,7 +1461,8 @@ impl App {
         begin(ui, W_RUN);
         let mut keep = true;
         let sub = project.as_ref().map(|x| tf("in {} · {}", &[&x.0, &x.1]));
-        if header(ui, icons::PLAY, p.accent, t("Run an agent"), sub.as_deref()) {
+        let (icon, title) = if wt.on { (icons::GIT_FORK, t("New worktree")) } else { (icons::PLAY, t("Run an agent")) };
+        if header(ui, icon, p.accent, title, sub.as_deref()) {
             keep = false;
         }
         // A new worktree is made of the project (of a worktree: of its project), a git one.

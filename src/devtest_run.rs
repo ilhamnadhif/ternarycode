@@ -1031,15 +1031,7 @@ impl App {
                     "worktree-setup" => self.active.and_then(|id| self.root_project(id)).map(|p| Action::WorktreeSetup(p.id)),
                     "fold" => self.active.and_then(|id| self.root_project(id)).map(|p| Action::ToggleWorktrees(p.id)),
                     "select-name" => self.projects.iter().find(|p| p.name == rest.trim()).map(|p| Action::SelectProject(p.id)),
-                    // Run Agent opens on "New worktree" in the project in view.
-                    "prefer-worktree" => {
-                        if let Some(id) = self.active.and_then(|id| self.root_project(id)).map(|p| p.id)
-                            && let Some(p) = self.project_mut(id)
-                        {
-                            p.new_worktree = true;
-                        }
-                        Some(Action::PickPreset)
-                    }
+                    "prefer-worktree" => self.active.and_then(|id| self.root_project(id)).map(|p| Action::PickWorktree(p.id)),
                     _ => None,
                 };
                 match action {

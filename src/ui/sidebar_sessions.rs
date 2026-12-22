@@ -104,11 +104,6 @@ impl Columns {
         rect.left() + self.slot / 2.0
     }
 
-    pub fn divider(self, ui: &Ui, gap: Rect, p: &style::Palette) {
-        ui.painter().vline(self.project_rail(gap), (gap.top()-1.0)..=(gap.bottom()+1.0), Stroke::new(1.0, p.border_strong));
-        ui.painter().hline(gap.left()+self.project_pitch+self.slot..=gap.right()-6.0, gap.center().y, Stroke::new(1.0, p.border));
-    }
-
     pub fn guides(self, ui: &Ui, rect: Rect, path: &TreePath, p: &style::Palette) -> Rect {
         let mut body = self.root(rect);
         let painter = ui.painter();

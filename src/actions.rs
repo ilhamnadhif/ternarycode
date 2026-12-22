@@ -196,6 +196,8 @@ pub enum Action {
     SendPromptTemplate { title: String, body: String, submit: bool },
     SwitchProject,
     PickPreset,
+    /// Open the launch dialog in worktree mode for this Git project.
+    PickWorktree(ProjectId),
     TerminalPreset,
     ChatProvider(PaneId, AgentKind, Option<String>),
     ChatBranch(PaneId),

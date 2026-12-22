@@ -107,7 +107,6 @@ enum Line {
         idx: usize,
         marks: Vec<bool>,
         path: TreePath,
-        divider: bool,
         /// How many expandable sessions/panes belong to this worktree right now.
         session_count: usize,
         /// Whether its nested sessions are currently emitted right below it.
@@ -406,7 +405,6 @@ impl App {
                         idx: i,
                         marks,
                         path: TreePath::default().child(last),
-                        divider: false,
                         session_count: 0,
                         children_expanded: false,
                         is_active: wt_active,
@@ -514,7 +512,6 @@ impl App {
                 if !expandable || pr.folded {
                     return;
                 }
-                let has_sessions = !rows.is_empty();
                 let project_path = TreePath::default();
                 let worktree_count = wts.len();
                 self.session_lines(lines, pr.id, rows, &project_path, worktree_count > 0);
@@ -540,7 +537,6 @@ impl App {
                         idx: j,
                         marks: Vec::new(),
                         path: path.clone(),
-                        divider: has_sessions && pos == 0,
                         session_count,
                         children_expanded,
                         is_active: wt_active,
@@ -684,13 +680,9 @@ impl App {
                                 let resp = resp.on_hover_ui(|ui| self.project_tooltip(ui, id, index));
                                 resp.context_menu(|ui| self.project_menu(ui, id));
                             }
-                            Line::Worktree { idx, marks, path, divider, session_count, children_expanded, is_active } => {
+                            Line::Worktree { idx, marks, path, session_count, children_expanded, is_active } => {
                                 let pr = &self.projects[*idx];
                                 let id = pr.id;
-                                if *divider {
-                                    let (gap, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
-                                    cols.divider(ui, gap, &p);
-                                }
                                 let height = sc.session_h + 4.0;
                                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
                                 let chosen = typing && found == sel;
@@ -1201,14 +1193,14 @@ impl App {
             self.actions.push(Action::NewTab);
             ui.close();
         }
-        let git = self.project(id).is_some_and(|x| x.git.is_some());
-        if git && kit::menu_item(ui, Some(icons::GIT_FORK), t("New Worktree…"), None, false).clicked() {
-            if let Some(pr) = self.projects.iter_mut().find(|x| x.id == id) {
-                pr.new_worktree = true;
+        if self.project(id).is_some_and(|x| x.git.is_some() && !x.missing) {
+            let worktree = kit::menu_item(ui, Some(icons::GIT_FORK), t("New Worktree…"), None, false);
+            #[cfg(debug_assertions)]
+            crate::devtest::record("project-new-worktree", worktree.rect);
+            if worktree.clicked() {
+                self.actions.push(Action::PickWorktree(id));
+                ui.close();
             }
-            self.actions.push(Action::SelectProject(id));
-            self.actions.push(Action::PickPreset);
-            ui.close();
         }
         kit::menu_sep(ui);
         let reveal = if cfg!(target_os = "macos") {
@@ -1575,7 +1567,7 @@ struct WorktreeRowInfo<'a> {
     children_expanded: bool,
 }
 
-/// Worktree folders occupy the same column as root sessions.
+/// Worktrees occupy the same column as root sessions.
 fn paint_worktree_row(ui: &Ui, body: Rect, cols: Columns, w: &WorktreeRowInfo<'_>, dark: bool, sc: SidebarScale, p: &style::Palette) {
     let painter = &ui.painter_at(body);
     if w.selected && !w.children_expanded {
@@ -1586,9 +1578,8 @@ fn paint_worktree_row(ui: &Ui, body: Rect, cols: Columns, w: &WorktreeRowInfo<'_
     if w.hovered { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
     let cy = body.center().y;
     let av = cols.avatar(body);
-    let ink = if w.missing { p.err } else if w.merged { p.ok } else { p.folder };
-    painter.text(av.center(), Align2::CENTER_CENTER, icons::FOLDER_SIMPLE, style::icon_font(cols.icon+2.0), ink);
-    painter.text(av.center()+vec2(0.0,1.5), Align2::CENTER_CENTER, icons::GIT_FORK, style::icon_font(cols.icon*0.48), ink);
+    let ink = if w.missing { p.err } else if w.merged { p.ok } else if w.selected { p.accent_text } else { p.text_muted };
+    painter.text(av.center(), Align2::CENTER_CENTER, icons::GIT_FORK, style::icon_font(cols.icon), ink);
     let x = av.right()+cols.gap;
     let mut right = body.right()-cols.pad;
 
