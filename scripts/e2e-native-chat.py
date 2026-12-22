@@ -299,13 +299,6 @@ for line in sys.stdin:
             assert account.name == "second" and "Check this project" in line
             assert req["params"]["model"] == "fixture-model" and req["params"]["effort"] == "high"
             (account / "result").write_text("live\n")
-        if os.environ.get("TC_TEST_DELEGATE"):
-            assert "TC_WORKER_TASK" not in os.environ and "app-server" in sys.argv
-            assert "src/main.rs" in line and "fn main()" in line and "Do not edit files" in line
-            assert req["params"]["model"] == "gpt-luna" and req["params"]["effort"] == "max"
-            emit(method="item/agentMessage/delta", params=dict(delta="IMPACT-OK"))
-            emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
-            continue
         if os.environ.get("TERNARYCODE_DEV_CHAT_BIN", "").endswith("/monitor"):
             assert "conversation_handoff" in line and "handoff-marker" in line and "claude1" in line
             emit(method="item/agentMessage/delta", params=dict(delta="Handoff received"))
@@ -369,6 +362,14 @@ const note = "<img src=x onerror=alert(1)>"; // literal
             time.sleep(1)
             emit(method="turn/completed", params=dict(turn=dict(id="t1", status="failed", error=dict(message="Turn failed"))))
             continue
+        if "branch spawn check" in line:
+            try:
+                team("agent_spawn", provider="antigravity", tasks=[dict(title="Nested task")])
+            except RuntimeError as err:
+                assert "Only the main session" in str(err)
+            else:
+                raise AssertionError("Branch started a worker")
+            emit(method="item/agentMessage/delta", params=dict(delta="Branch spawn denied"))
         if "wait-for-branch-stop" in line:
             # No natural completion. The branch must receive turn/interrupt.
             continue
@@ -416,7 +417,9 @@ const note = "<img src=x onerror=alert(1)>"; // literal
             emit(method="item/agentMessage/delta", params=dict(delta="Manual branch only"))
         if "agy fixture" in line:
             team("agent_providers", provider="antigravity")
-            team("agent_models", provider="antigravity", query="hydrogen low")
+            catalog = team("agent_models", provider="antigravity", query="news research browser web search")
+            assert catalog["matched"] == 0 and catalog["total"] == 1 and "full catalog" in catalog["next"]
+            assert catalog["models"][0]["id"] == "gemini-4-hydrogen-low"
             child = team("agent_spawn", provider="antigravity", model="gemini-4-hydrogen-low",
                          tasks=[dict(title="Agy test", prompt="Check the badge")])["created"][0]
             emit(method="item/agentMessage/delta", params=dict(delta=f"Agy ready {child}"))

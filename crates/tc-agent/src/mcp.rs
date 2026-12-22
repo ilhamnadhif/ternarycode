@@ -20,7 +20,7 @@ const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-0
 pub const TEAM_GUIDE: &str = "For user-requested sessions use TernaryCode tools, not internal subagents. \
 Branches are manual only. For branch requests explain how to use New branch session in the session menu. Never substitute a worker. \
 Before each sub-session batch call agent_providers to inspect installation, profile and configuration, then agent_models for that CLI and account. \
-Use a focused query for large catalogs. If MCP tools are missing or stale, use `ternarycode tools` and \
+Omit query unless filtering by model name or ID. Never use task keywords. If matched is zero but total is positive, inspect the returned catalog or retry without query. If MCP tools are missing or stale, use `ternarycode tools` and \
 `ternarycode call TOOL JSON` in this same terminal instead, including for discovery. Never print pane credentials. \
 Before spawning, decide whether the task needs tools. Inspect cli.commands/flags, the model's tool_calls, \
 environment.mcp_configured, worker_tools and the worker permission policy. Never assume unknown means supported. \
@@ -95,7 +95,7 @@ fn team_tools() -> Value {
     json!([
         {
             "name":"agent_spawn",
-            "description":"Read-only sub-sessions ONLY. Use for delegated sub-sessions (sub session, sesi anak). Branches can only be created manually by the user. First inspect agent_providers and agent_models for tool support and exact model/effort. Never silently drop a requested effort. Start native child chats in the same project using Codex, Claude Code or Antigravity. Omit prompt for a blank session. Returns IDs and a cursor, not confirmation of the live model.",
+            "description":"Main session only. Read-only sub-sessions ONLY. Use for delegated sub-sessions (sub session, sesi anak). Branches can only be created manually by the user. First inspect agent_providers and agent_models for tool support and exact model/effort. Never silently drop a requested effort. Start native child chats in the same project using Codex, Claude Code or Antigravity. Omit prompt for a blank session. Returns IDs and a cursor, not confirmation of the live model.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["provider","tasks"],"properties":{
                 "provider":{"type":"string","minLength":1,"maxLength":64,"description":"Provider ID returned by agent_providers or agent_models."},
                 "model":{"type":"string","description":"Exact ID from agent_models, including any variant suffix. Omit for the preset default."},
@@ -116,7 +116,7 @@ fn team_tools() -> Value {
             "description":"Before agent_spawn, inspect advertised CLI commands and flags, MCP configuration, worker tools, per-model tool_calls (null means unknown), IDs and efforts. Choose only a compatible worker. This does not test credentials or execute the model.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["provider"],"properties":{
                 "provider":{"type":"string","minLength":1,"maxLength":64,"description":"Provider ID or CLI name, e.g. command-code, claude, codex, devin, opencode, antigravity, gemini."},
-                "profile":{"type":"string"},"query":{"type":"string","maxLength":128}
+                "profile":{"type":"string"},"query":{"type":"string","maxLength":128,"description":"Optional model name or ID filter. Omit to list all models. For task capabilities inspect worker_tools and tool_calls."}
             }},
             "annotations":{"readOnlyHint":true}
         },

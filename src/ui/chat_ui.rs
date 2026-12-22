@@ -122,8 +122,7 @@ impl App {
         let right = rect.right()-pad;
         let room = right - r.right();
         let mut search_right = right;
-        let mut delegate = false;
-        if room >= 70.0 {
+        if !tasks.is_empty() && room >= 70.0 {
             let active = tasks.iter().filter(|task| task.in_progress()).count();
             let open = chat.active_popover == ChatPopover::Agents;
             let label = t("Agents");
@@ -152,10 +151,10 @@ impl App {
             }
             search_right = b.left()-10.0;
             painter.vline(b.left()-5.0, y-7.0..=y+7.0, Stroke::new(1.0,p.border_strong));
-            if chat.active_popover == ChatPopover::Agents {
-                let (close, request) = agents::menu(ui.ctx(), pane, b, chat_height, &mut chat.agents, tasks, &p);
-                if close { chat.active_popover = ChatPopover::None; }
-                delegate = request;
+            if chat.active_popover == ChatPopover::Agents
+                && agents::menu(ui.ctx(), pane, b, chat_height, &mut chat.agents, tasks, &p)
+            {
+                chat.active_popover = ChatPopover::None;
             }
         } else if chat.active_popover == ChatPopover::Agents {
             chat.active_popover = ChatPopover::None;
@@ -169,7 +168,6 @@ impl App {
             }
             painter.text(b.center(), Align2::CENTER_CENTER, icons::MAGNIFYING_GLASS, style::icon_font(17.0), p.text_muted);
         }
-        if delegate { self.delegate_session(pane); }
     }
 
     /// Renders a pure Agent Chat pane inside `rect` (Center Stage or split pane).

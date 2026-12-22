@@ -624,7 +624,28 @@ impl App {
                         }
                     }
                 }
-                Dialog::Delegate(form) => keep = self.delegate_dialog(ui, form),
+                Dialog::Impact { project, path, revision, at } => {
+                    begin(ui, W_FORM);
+                    let file = path.file_name().and_then(|name| name.to_str());
+                    keep = !header(ui, icons::MAGNIFYING_GLASS, p.accent, t("Impact analysis"), file);
+                    body(ui, |ui| {
+                        let current = self.editors.get(project).and_then(|e| e.file())
+                            .is_some_and(|f| f.path == *path && f.rev == *revision);
+                        if !current {
+                            ui.weak(t("The source changed. Reopen this dialog."));
+                        } else if let Some(summary) = self.impact_summary(*project, path, *revision, *at) {
+                            let mut rows = summary.lines();
+                            let _label = ui.strong(rows.next().unwrap_or_default());
+                            #[cfg(debug_assertions)]
+                            crate::devtest::record("impact-results", _label.rect);
+                            egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                                for row in rows { ui.monospace(row); }
+                            });
+                        } else {
+                            ui.weak(t("No reference list available yet."));
+                        }
+                    });
+                }
                 Dialog::RunAgent { selected, place, wt, options } => {
                     keep = self.run_agent_dialog(ui, selected, place, wt, options, enter);
                 }

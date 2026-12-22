@@ -378,11 +378,9 @@ pub fn overlay(
             geom.ask_agent = true;
             ui.close();
         }
-        for (label, impact) in [(t("Analyze impact…"), true), (t("Delegate to agent…"), false)] {
-            if kit::menu_item(ui, Some(icons::SPARKLE), label, None, false).clicked() {
-                cmds.push(IdeCmd::Delegate(impact));
-                ui.close();
-            }
+        if kit::menu_item(ui, Some(icons::SPARKLE), t("Analyze impact…"), None, false).clicked() {
+            cmds.push(IdeCmd::Impact);
+            ui.close();
         }
         ui.menu_button(t("Ask Agent About Symbol"), |ui| {
             for label in [

@@ -80,13 +80,13 @@ TernaryCode memperbarui dirinya sendiri (`.deb`, `.rpm`, dan `.zip` portabel lew
 
 ### Sesi paralel
 
-Buka **Agents** di samping ikon pencarian chat. Pilih tugas di **Active** atau **History** untuk membaca detailnya. Gunakan **Settings → Appearance → Sidebar → Session rows** untuk beralih antara **Detail** dan **Compact**.
+Setelah ada tugas, **Agents** muncul di samping ikon pencarian chat. Pilih tugas di **Active** atau **History** untuk membaca detailnya. Gunakan **Settings → Appearance → Sidebar → Session rows** untuk beralih antara **Detail** dan **Compact**.
 
 | Jenis | Cara pakai |
 | --- | --- |
 | **Session** | Percakapan utama. Klik panah di kiri untuk menampilkan atau menyembunyikan sesi terkait. |
 | **Subagent** | Agent internal provider. Buka baris tugas di chat untuk melihat status terakhir yang dilaporkan. |
-| **Delegated agent** | Pilih **Delegate to agent**. Klik tugas di chat utama untuk melihat aktivitas, tanya jawab, dan laporan. |
+| **Delegated agent** | Minta agent utama mendelegasikan tugas. Branch dan sesi anak tidak bisa membuka subagent TernaryCode. Klik tugas di chat utama untuk melihat aktivitas, tanya jawab, dan laporan. |
 | **Branch Session** | Setelah giliran chat utama selesai, pilih **New branch session**. Cabang hanya satu tingkat. Pesan pertama membawa cuplikan konteks tanpa draf. Percakapan berjalan sendiri di folder yang sama. |
 | **Worktree** | Pilih **New worktree…** pada proyek Git untuk bekerja di folder terpisah. Sesi di dalamnya dikelompokkan menurut folder. |
 
@@ -117,7 +117,7 @@ Cari ID model lewat pemilih model di chat atau `agent_models`. Untuk membuka ses
 - Gunakan `src/app.rs:120:15`, `src/app.rs#L120-L145`, atau `[Preview](assets/hero banner.png)`. Untuk nama dengan spasi di tengah kalimat, pakai tanda kutip. Di viewer gambar, pilih **Set before**, pindah gambar, lalu **Compare**.
 - Tekan `Shift+F12` untuk mencari pemakaian, `F12` untuk definisi, `Option+F12` (`Alt+F12`) untuk preview. Klik jumlah referensi di samping fungsi, atau klik kanan untuk melihat pemanggil dan fungsi yang dipanggil. **Text matches** hanya mencocokkan nama. Pada mode on-demand, gunakan satu perintah bahasa untuk memulai server.
 - **Split Editor** membuka dua file berdampingan. Klik panel yang ingin diedit. Setiap file punya posisi kursor dan riwayat undo sendiri. Gunakan **Fold code** dan **Git Blame** sambil mengedit. Buka panah pada hasil panggilan masuk atau keluar untuk menelusuri tingkat berikutnya.
-- **Analyze impact…** merangkum referensi, file tes, dan error yang diketahui. **Delegate to agent…** membuka formulir tugas. Pilih provider, akun, model, dan tingkat penalaran jika tersedia. Tinjau prompt sebelum membuka sesi chat anak.
+- **Analyze impact…** merangkum referensi, file tes, dan error yang diketahui secara lokal tanpa membuka sesi agent.
 - **Local History** menyimpan salinan versi sebelumnya di `local-history.json` dalam folder data aplikasi. Batasnya 48 versi atau 4 MiB untuk seluruh project, maksimum 512 KiB per versi. Draf yang belum disimpan hanya ada di memori. **Restore to editor** memuat versi ke editor, lalu Anda dapat menyimpannya ke disk. Gunakan **Clear file history** untuk menghapus riwayat file.
 - `Alt+Shift+L` mengedit semua kemunculan dan `Esc` menghentikan pengeditan serentak. Preview SQLite memerlukan `sqlite3` dan hanya membaca hingga 100 baris per tabel.
 

@@ -6,7 +6,6 @@ pub mod caption;
 pub mod chat_autocomplete;
 pub mod chat_ui;
 pub mod dialogs;
-pub mod delegate;
 pub mod docview_ui;
 pub mod editor_ui;
 pub mod explorer_ui;

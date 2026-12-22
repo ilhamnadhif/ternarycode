@@ -4,19 +4,19 @@
 
 ## Managing sessions from chat
 
-Choose **Agents** beside the search button in the chat header. Select a task under **Active** or **History** to read its details. Switch between **Detail** and **Compact** under **Settings → Appearance → Sidebar → Session rows**.
+**Agents** appears beside search when the chat has active or past tasks. Select a task under **Active** or **History** to read its details. Switch between **Detail** and **Compact** under **Settings → Appearance → Sidebar → Session rows**.
 
 - **Session** is the main conversation. The sidebar groups related sessions without changing tab order. Opening a live session focuses its existing pane.
 - **Subagents** belong to the provider. The main chat shows their last reported status alongside delegated tasks. A background launch alone does not count as completion.
-- **Child Session** runs a task in the same working folder. Choose **Delegate to agent**, specify the task and review the model and permissions. Open the task in the main conversation for recent activity, the latest question and answer, and the last report. Use the arrows to move between tasks.
+- **Child Session** runs a task in the same working folder. Ask the main agent to delegate the task. Branches and child sessions cannot start TernaryCode subagents. Open the task in the main conversation for recent activity, the latest question and answer, and the last report. Use the arrows to move between tasks.
 - **Branch Session** starts a separate conversation in the same project. **New branch session** attaches an excerpt to the first message and leaves unsent drafts in the source. Only the main chat can create branches. Older nested branches appear alongside the other branches of that chat. Only the user can create a branch or send messages to it. The branch stays editable in its own tab. The user can stop a turn there.
 - **Worktree** is a separate Git working directory. Choose **New worktree…** in a Git project for file isolation. Worktrees belong to the project and have their own sessions.
 
 The detail view is read-only on desktop and mobile. The parent manages follow-ups and answers questions from the available context. If a decision is missing, the parent asks in the main chat. A provider permission request appears in that chat for your review. Closing the parent, switching conversations or using `/clear` closes its attached tasks and disconnects independent branches. Shell-owned workers and older split layouts keep their existing controls.
 
-## Delegating from the app or a shell
+## Delegating from the main session
 
-Ask your main chat to use **TernaryCode** tools. You can also call the tools from a project shell. Each example below opens a native chat for the child.
+Ask the main agent to use **TernaryCode** tools. The following example shows the calls the parent makes from its authenticated session.
 
 ```sh
 ternarycode call agent_providers
@@ -36,7 +36,7 @@ ternarycode call agent_status
 
 Each successful `agent_spawn` consumes the preflight for that provider. Group tasks for the same model and account in one batch, or repeat `agent_providers` and `agent_models` before the next launch. Use `agent_send` for a follow-up to an existing child.
 
-An exact ID in `agent_models.query` returns just that model. Use a partial name or omit the query to explore alternatives. A filtered result is not the whole catalog: request a new lookup when changing models. A composite model that mentions a requested model is not a substitute for it.
+Use `agent_models.query` for a model name or ID. Omit it to list all models. An exact ID returns just that model. If `matched` is zero and `total` is positive, the filter missed every name. Catalogs with up to 12 models return all entries in this case. For larger catalogs, retry without the filter or search by name. Check `worker_tools` separately for task capabilities.
 
 `agent_providers` lists Codex, Claude Code and Antigravity. Explicit lookups can inspect other executables. Only providers with `native_chat: true` can start children. Look at `installed`, the selected profile, last-known account state, login scope, model source and worker settings before choosing a provider. The tool does not return raw commands, config contents, API keys or environment values. Cached account information is not a live login test. Never substitute another provider when the requested CLI is missing.
 
@@ -46,7 +46,7 @@ An in-place update can keep a parent CLI and its old MCP server alive. If that s
 
 ## Choosing a model
 
-Use the model picker in the chat composer for a main session. For a child session, choose the provider, account, model and effort in **Delegate to agent**.
+Use the model picker in the chat composer for a main session. For a child session, tell the main agent which provider, account, model and effort to use.
 
 `agent_models` accepts the CLI provider, an optional search `query` and an optional enabled `profile` ID. Use the same account when spawning. Antigravity requires the active device login. Listing a model is not a guarantee of available quota or account access.
 

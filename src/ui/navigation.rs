@@ -417,7 +417,7 @@ impl App {
                 self.lsp.navigation.peek = Some(result);
             } else {
                 self.lsp.navigation.results.insert(result.req.project, result);
-                if !matches!(self.dialog, Some(crate::app::Dialog::Delegate(_))) {
+                if !matches!(self.dialog, Some(crate::app::Dialog::Impact { .. })) {
                     self.switch_panel(PanelTab::References, false);
                 }
             }
@@ -561,11 +561,27 @@ impl App {
         else if open { self.lsp.navigation.peek = Some(result); }
     }
 
-    pub(super) fn impact_summary(&self, draft: &crate::app::EditorAskDraft, rev: u64, at: usize) -> Option<String> {
-        let res = self.lsp.navigation.results.get(&draft.project)?;
-        if res.req.path != draft.path || res.req.revision != rev || res.req.at != at
+    pub(crate) fn analyze_impact(&mut self, ctx: &egui::Context) {
+        let Some(project) = self.active else { return };
+        let Some(f) = self.editors.get(&project).and_then(|e| e.file()) else { return };
+        let line = f.caret.0.saturating_sub(1) as u32;
+        let mut at = f.caret_index.unwrap_or(0);
+        if f.selection.is_none() && let Some((_, items)) = self.lsp.outline.get(&f.path).filter(|(rev, _)| *rev == f.rev)
+            && let Some(symbol) = items.iter().filter(|s| s.start <= line && s.end >= line && s.end > s.start)
+                .min_by_key(|s| s.end - s.start)
+            && let Some(server) = self.lsp.server_for(&f.path)
+        {
+            at = LineIndex::new(&f.text).char_index(&f.text, symbol.position, server.enc);
+        }
+        self.dialog = Some(crate::app::Dialog::Impact { project, path: f.path.clone(), revision: f.rev, at });
+        self.ide_cmd(ctx, crate::lsp::IdeCmd::ReferencesAt(at));
+    }
+
+    pub(super) fn impact_summary(&self, project: ProjectId, path: &Path, rev: u64, at: usize) -> Option<String> {
+        let res = self.lsp.navigation.results.get(&project)?;
+        if res.req.path != path || res.req.revision != rev || res.req.at != at
             || !matches!(res.req.kind, Kind::References | Kind::Text) { return None; }
-        let root = &self.project(draft.project)?.path;
+        let root = &self.project(project)?.path;
         let files: HashSet<_> = res.items.iter().map(|i| &i.path).collect();
         let tests = files.iter().filter(|p| is_test(p.strip_prefix(root).unwrap_or(p))).count();
         let errors = files.iter().filter_map(|path| self.lsp.diagnostics.get(*path)).flat_map(|(_, ds)| ds)

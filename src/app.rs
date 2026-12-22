@@ -181,7 +181,7 @@ pub struct RunOptions {
 }
 
 pub enum Dialog {
-    Delegate(Box<ui::delegate::Form>),
+    Impact { project: ProjectId, path: PathBuf, revision: u64, at: usize },
     WorkerMessage { parent: PaneId, child: PaneId, generation: u64, question: Option<String>, text: String, error: String },
     /// The folder typed, a name, the preset to run once it is added (0 = none), and what was
     /// found at the folder (the path checked, and a line about it).

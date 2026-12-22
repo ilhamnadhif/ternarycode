@@ -60,7 +60,7 @@ fn row(paint: &egui::Painter, r: Rect, task: &Task, selected: bool, hovered: boo
 const MENU_MAX_HEIGHT: f32 = 340.0;
 
 pub(super) fn menu(ctx: &egui::Context, pane: PaneId, anchor: Rect, chat_height: f32, view: &mut AgentView,
-    tasks: &[Task], p: &style::Palette) -> (bool, bool)
+    tasks: &[Task], p: &style::Palette) -> bool
 {
     let screen = ctx.content_rect();
     let frame = popover_frame(p);
@@ -69,22 +69,11 @@ pub(super) fn menu(ctx: &egui::Context, pane: PaneId, anchor: Rect, chat_height:
     let pos = pos2((anchor.right()-width-margin.x).max(screen.left()+6.0), anchor.bottom()+6.0);
     let max_height = MENU_MAX_HEIGHT.min(chat_height * 0.6).min(screen.bottom() - pos.y - 8.0);
     let mut picked = None;
-    let mut delegate = false;
     let popup = egui::Area::new(Id::new(("subsessions",pane))).order(Order::Foreground)
         .fixed_pos(pos).movable(false).show(ctx, |ui| {
         frame.show(ui, |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 2.0;
-            if tasks.is_empty() {
-                ui.add_space(8.0);
-                ui.vertical_centered(|ui| {
-                    ui.weak(t("No agents in this chat yet"));
-                    ui.add_space(6.0);
-                    delegate = kit::button_ex(ui, kit::Kind::Secondary, Some(icons::PLUS), t("Delegate to agent"), true).clicked();
-                });
-                ui.add_space(8.0);
-                return;
-            }
             // Leave a thin scroll indicator visible even before the pointer enters the list.
             ui.spacing_mut().scroll.dormant_handle_opacity = 0.45;
             ScrollArea::vertical().id_salt(("subsession-list",pane)).auto_shrink([false,true])
@@ -122,9 +111,9 @@ pub(super) fn menu(ctx: &egui::Context, pane: PaneId, anchor: Rect, chat_height:
     });
     #[cfg(debug_assertions)]
     crate::devtest::record("agent-menu", popup.response.rect);
-    let close = picked.is_some() || delegate || clicked_outside(ctx,popup.response.rect,anchor);
+    let close = picked.is_some() || clicked_outside(ctx,popup.response.rect,anchor);
     if picked.is_some() { view.selected = picked; }
-    (close,delegate)
+    close
 }
 
 pub(super) fn group(ui: &mut Ui, view: &mut AgentView, tasks: &[Task], p: &style::Palette) {

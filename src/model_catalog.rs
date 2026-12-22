@@ -162,11 +162,28 @@ pub struct External {
 
 impl Catalog {
     pub fn list(&self, query: &str, profile: Option<&str>) -> Value {
-        if let Some(model) = self.models.iter().find(|m| m.id == query.trim()) {
-            return self.listing(&[model], profile);
+        let mut models: Vec<_> = if let Some(model) = self.models.iter().find(|m| m.id == query.trim()) {
+            vec![model]
+        } else {
+            self.models.iter().filter(|m| m.matches(query)).collect()
+        };
+        let matched = models.len();
+        let missed = matched == 0 && !self.models.is_empty();
+        // A task description can miss every model name. Show small catalogs in
+        // full without selecting a model or changing an explicit tier request.
+        if missed && self.models.len() <= 12 {
+            models.extend(&self.models);
         }
-        let models: Vec<_> = self.models.iter().filter(|m| m.matches(query)).collect();
-        self.listing(&models, profile)
+        let mut data = self.listing(&models, profile);
+        data["matched"] = json!(matched);
+        if missed {
+            data["next"] = if models.is_empty() {
+                json!("No model name matched. The catalog is not empty. Retry agent_models with a model name or omit query. Check worker_tools separately for capabilities.")
+            } else {
+                json!("No model name matched. Showing the full catalog. Check worker_tools separately for capabilities. Never substitute a requested model or effort.")
+            };
+        }
+        data
     }
 
     /// A legacy status lookup comes from a proposed launch, not a free-text
@@ -457,6 +474,31 @@ mod tests {
         for (provider, id) in [(AgentKind::Claude, "claude-unknown"), (AgentKind::Gemini, "gemini-hydrogen")] {
             assert!(Catalog::local(provider, &Value::Null).resolve(id, None).is_err());
         }
+    }
+
+    #[test]
+    fn model_search_distinguishes_no_match_from_an_empty_catalog() {
+        let raw = "gemini-helium-high\tGemini Helium (High)\ngemini-4-hydrogen-low\tGemini Hydrogen (Low)\n";
+        let c = Catalog::parse(AgentKind::Antigravity, raw).unwrap();
+        let miss = c.list("news research browser web search", Some("agy1"));
+        assert_eq!(miss["matched"], 0);
+        assert_eq!(miss["total"], 2);
+        assert_eq!(miss["profile"], "agy1");
+        assert_eq!(miss["models"], c.list("", None)["models"]);
+        assert!(miss["next"].as_str().unwrap().contains("full catalog"));
+        assert!(c.resolve("news research browser web search", None).is_err());
+        let hit = c.list("hydrogen low", None);
+        assert_eq!(hit["matched"], 1);
+        assert_eq!(hit["models"][0]["id"], "gemini-4-hydrogen-low");
+        assert!(hit.get("next").is_none());
+        let large = (0..13).map(|i| format!("gemini-{i}-low\tModel {i}\n")).collect::<String>();
+        let miss = Catalog::parse(AgentKind::Antigravity, &large).unwrap().list("missing", None);
+        assert_eq!(miss["models"], json!([]));
+        assert_eq!(miss["total"], 13);
+        assert!(miss["next"].as_str().unwrap().contains("Retry"));
+        let empty = Catalog::parse(AgentKind::Antigravity, "").unwrap().list("missing", None);
+        assert_eq!(empty["total"], 0);
+        assert!(empty.get("next").is_none());
     }
 
     #[test]

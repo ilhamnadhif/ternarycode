@@ -22,7 +22,7 @@ use crate::agent_prompt::{self, OptionRole, PromptKind};
 use crate::app::{App, ToastKind};
 #[cfg(test)]
 use crate::automations::{SessionArg, build_live_base_command};
-use crate::i18n::{count, t, tf};
+use crate::i18n::{t, tf};
 use crate::model_catalog::{self, Catalog, Lookup, Target};
 use crate::pane::Pane;
 use crate::project::{Project, Tab};
@@ -1358,6 +1358,9 @@ impl App {
         if self.team.link(parent).is_some() {
             return Err("A child cannot create nested workers. Report back to the parent.".into());
         }
+        if self.panes.get(&parent).is_some_and(|pane| pane.branch.is_some()) {
+            return Err("Only the main session can start subagents. Return to the main chat to delegate.".into());
+        }
         let batch: Batch = serde_json::from_value(args.clone()).map_err(|e| format!("Invalid worker batch: {e}"))?;
         let link = batch.validate(parent, self.team.children(parent).count())?;
         if self.team.workers.len() + batch.tasks.len() > MAX_TOTAL {
@@ -1386,34 +1389,7 @@ impl App {
             link.model = Some(id);
             link.effort = level;
         }
-        // Only a validated MCP launch consumes this parent's discovery.
-        self.launch_batch(ctx, batch, link, target, true)
-    }
-
-    /// A user-selected model from the delegation dialog. This path does not grant an
-    /// MCP caller discovery credit or consume another in-flight lookup.
-    pub(crate) fn launch_delegation(&mut self, ctx: &egui::Context, form: &crate::ui::delegate::Form, prompt: String) -> Result<(), String> {
-        let parent = form.parent;
-        let owner = self.panes.get(&parent).filter(|p| p.project == form.project && p.is_live() && p.generation == form.generation)
-            .ok_or(t("The original session changed. Reopen the dialog."))?;
-        let target = self.worker_target(form.agent.slug(), owner.project, form.account.as_deref())?;
-        if form.picker.target.as_ref() != Some(&target) { return Err(t("Account changed. Select the model again.").into()); }
-        let catalog = form.picker.catalog.as_ref().and_then(|c| c.as_ref().ok()).ok_or(t("Refresh the model list."))?;
-        let selected = form.picker.selection().ok_or(t("Select a model."))?;
-        let (model, effort) = catalog.resolve(&selected.id, selected.effort.as_deref())?;
-        let args = json!({"provider":form.agent.slug(), "model":model, "effort":effort, "profile":selected.profile,
-            "tasks":[{"title":form.title,"prompt":prompt}]});
-        let (batch, link) = self.worker_batch(parent, &args)?;
-        self.launch_batch(ctx, batch, link, target, false)?;
-        Ok(())
-    }
-
-    fn launch_batch(&mut self, ctx: &egui::Context, batch: Batch, link: WorkerLink, target: Target,
-        consume_discovery: bool) -> Result<Value, String> {
         validate_options(&link)?;
-        let parent = link.parent;
-        let owner = &self.panes[&parent];
-        let parent_generation = owner.generation;
         let project = owner.project;
         let cwd = owner.cwd.clone();
         if !cwd.is_dir() || self.project(project).is_none() {
@@ -1426,8 +1402,7 @@ impl App {
         if let Some((program, _)) = self.missing_agent(&target.preset) {
             return Err(format!("{program} is not installed. Install it from Run agent first."));
         }
-        let profile = target.profile.as_ref().map(|p| p.id.clone());
-        if !self.launch_account_available(agent, profile.as_deref()) {
+        if !self.launch_account_available(agent, profile_id.as_deref()) {
             return Err("The selected account is unavailable.".into());
         }
         let (model, effort) = model_catalog::chat_selection(agent, link.model.as_deref(), link.effort.as_deref());
@@ -1435,11 +1410,11 @@ impl App {
             agent: Some(agent), model: model.map(str::to_owned), effort: effort.map(str::to_owned),
             mode: tc_chat::bypass_mode_id(agent).map(str::to_owned), ..Default::default()
         };
-        if consume_discovery { self.team.inboxes.entry(parent).or_default().inspected.remove(target.provider_id()); }
+        self.team.inboxes.entry(parent).or_default().inspected.remove(target.provider_id());
         let inline = self.chats.contains_key(&parent);
         let mut created = Vec::new();
         for task in batch.tasks {
-            let id = self.native_pane(ctx, project, cwd.clone(), &target.preset, profile.clone(), &settings);
+            let id = self.native_pane(ctx, project, cwd.clone(), &target.preset, profile_id.clone(), &settings);
             self.panes.get_mut(&id).unwrap().title = Some(task.title.trim().into());
             let mut worker = Worker::new(link.clone(), "starting");
             worker.inline = inline;
@@ -1448,7 +1423,7 @@ impl App {
             if !task.prompt.trim().is_empty() {
                 worker.initial = Some(FirstPrompt { text: task.prompt, deadline: Instant::now() + Duration::from_secs(60), parent_generation });
             }
-            worker.profile.clone_from(&profile);
+            worker.profile.clone_from(&profile_id);
             self.team.workers.insert(id, worker);
             self.team.inboxes.entry(parent).or_default().push(id, "starting", None);
             self.ensure_chat_driver(id);
@@ -1460,10 +1435,6 @@ impl App {
         }
         self.sidebar_folded.remove(&format!("session:{parent}"));
         self.mark_dirty();
-        // The parent is still composing. A background launch toast would cover Send.
-        if !consume_discovery {
-            self.toast(count(created.len(), t("1 child session opened"), t("{} child sessions opened")));
-        }
         let mut data = self.team.snapshot(parent, &self.panes, 0);
         data["kind"] = json!("sub-session");
         data["created"] = json!(created);

@@ -552,11 +552,9 @@ impl App {
                             ui.close();
                         }
                     }
-                    for (label, impact) in [(t("Analyze impact…"), true), (t("Delegate to agent…"), false)] {
-                        if kit::menu_item(ui, Some(icons::SPARKLE), label, None, false).clicked() {
-                            self.actions.push(Action::Ide(crate::lsp::IdeCmd::Delegate(impact)));
-                            ui.close();
-                        }
+                    if kit::menu_item(ui, Some(icons::SPARKLE), t("Analyze impact…"), None, false).clicked() {
+                        self.actions.push(Action::Ide(crate::lsp::IdeCmd::Impact));
+                        ui.close();
                     }
                     if kit::menu_item(ui, None, t("Split Editor"), None, false).clicked() {
                         self.actions.push(Action::Ide(crate::lsp::IdeCmd::SplitEditor));

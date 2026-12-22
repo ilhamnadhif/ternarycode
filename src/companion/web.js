@@ -767,7 +767,6 @@ function sessionMenu(p){
   const chat=p.chat;
   return item("fullscreen",full?"CORNERS_IN":"CORNERS_OUT",full?"Exit focus":"Focus view")+
     (chat?item("find","MAGNIFYING_GLASS","Find in chat")+item("export","FILE_ARROW_DOWN","Export visible chat", "","Markdown")+
-      (!p.read_only&&!p.prompt?item("delegate","GIT_FORK","Delegate a task"):"")+
       (chat.branch_source?item("branch","GIT_FORK","New branch session","","",i("CARET_RIGHT"),!chat.has_turns||busy(p)):""):
       item("history","CLOCK_COUNTER_CLOCKWISE","Scrollback")+item("copy","COPY","Copy output")+item("toggle-wrap","TEXT_ALIGN_LEFT",prefs.wrap?"Disable wrap":"Wrap lines"))+
     (!p.read_only?item("close","X","Close session"):"");
@@ -785,10 +784,6 @@ function sheet(){
     case "events":return panel("Recent activity",(state.alerts||[]).slice().reverse().map(a=>box(sub(a.time+" · "+a.profile)+esc(a.message))).join("")||sub("No recent activity"));
     case "disconnect":return panel("Disconnect?",'<p>Pair again to regain access.</p>'+btn("unpair","Disconnect","danger"));
     case "close":return panel("Close session?",'<p>'+esc(paneName(p))+' will close on desktop too.</p>'+btn("confirm-close","Close session","danger"));
-    case "delegate":return panel("Delegate a task",sub("Parent · "+paneName(p))+lbl("Task")+
-      '<textarea class="field" rows="3" id="task" placeholder="What should the agent do?">'+esc(m.task)+'</textarea>'+
-      lbl("Provider")+providerTabs("delegate-type",m.agent)+row(i("WARNING")+"Shared folder · Full access","amber item")+
-      "<p>Review the request in the parent chat before sending it.</p>"+btn("prepare","Prepare draft","act"));
     case "more":return panel("Session actions",sessionMenu(p));
     case "engine":return panel("Model & account",engineSheet(p));
     case "profiles":return panel("Choose account",accountPicker(p,m));
@@ -1017,16 +1012,6 @@ async function action(button){
     await post("/api/project/worktree",{project_id:modal.target,agent:modal.agent,profile_id:modal.account||null,worktree:name});
     modal=null;tab="projects";showToast("Worktree requested");
   }
-  else if(act==="delegate")modal={type:"delegate",pane,agent:paneAgentKey(p),task:""};
-  else if(act==="delegate-type"){modal.task=$("task").value;modal.agent=id;}
-  else if(act==="prepare"){
-    const task=$("task").value.trim();
-    if(!task){showToast("Describe the task first");return;}
-    const request="Use TernaryCode agent_spawn to delegate this task to "+providers[modal.agent]+". Handle clarifications here, then report the result. "+task;
-    modal=null;render();
-    const el=$("prompt-input");
-    if(el){el.value+=(el.value?"\n":"")+request;el.focus();edited(el);}
-  }
   else if(act==="compact"){
     modal=null;render();const el=$("prompt-input");
     if(el&&!el.value){el.value="/compact";edited(el);await send();}
@@ -1093,7 +1078,6 @@ root.addEventListener("click",e=>{
 root.addEventListener("input",e=>{
   const el=e.target;
   if(el.id==="prompt-input")edited(el);
-  if(el.id==="task"&&modal)modal.task=el.value;
   if(el.id==="search"){modal.query=el.value;render();}
 });
 root.addEventListener("compositionstart",e=>{

@@ -127,7 +127,7 @@ pub enum IdeCmd {
     Lens(usize),
     Hints(usize),
     AskSymbol(&'static str),
-    Delegate(bool),
+    Impact,
     SplitEditor,
     EditOccurrences,
     Rename,
@@ -1023,7 +1023,7 @@ impl App {
         use crate::ui::navigation::Kind;
         match cmd {
             IdeCmd::AskSymbol(question) => return self.ask_symbol(question),
-            IdeCmd::Delegate(impact) => return self.prepare_delegation(ctx, impact),
+            IdeCmd::Impact => return self.analyze_impact(ctx),
             IdeCmd::SplitEditor => return self.split_editor(),
             IdeCmd::EditOccurrences => {
                 if let Some(e) = self.editor_mut() {
