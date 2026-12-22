@@ -42,6 +42,8 @@ pub enum ChatPopover {
     None,
     Attach,
     Account(AgentKind),
+    Effort,
+    Context,
     WorkMode,
     AgentModel,
     Mode,
@@ -187,6 +189,7 @@ pub struct ChatSession {
     pub interrupt_deadline: Option<Instant>,
     pub remote_draft: crate::companion::native::DraftVersion,
     pub composer_text: String,
+    pub(crate) dictation: Option<crate::dictation::Dictation>,
     pub attachments: Vec<ChatAttachment>,
     pub prompt_history: Vec<String>,
     pub history_cursor: Option<usize>,
@@ -321,6 +324,7 @@ impl ChatSession {
             ac_selected: 0,
             ac_dismissed_token: None,
             scrolled_up: false,
+            dictation: None,
             model_filter: String::new(),
             active_popover: ChatPopover::None,
             expanded_activities: HashSet::new(),
@@ -2247,8 +2251,7 @@ impl App {
                     if let Some(chat) = self.chats.get_mut(&pane_id) {
                         chat.composer_text.clear();
                         if chat.capabilities.supports_effort && !chat.efforts.is_empty() {
-                            chat.model_filter.clear();
-                            chat.active_popover = ChatPopover::AgentModel;
+                            chat.active_popover = ChatPopover::Effort;
                         } else {
                             chat.push_system("Reasoning effort is not supported by the active model.".into(), false);
                         }

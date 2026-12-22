@@ -218,7 +218,7 @@ pub fn build_command_candidates(
 
     // 2. Live commands & skills advertised by the agent's native SDK/protocol.
     for cmd in &chat.commands {
-        if prefix == '$' && cmd.trigger_prefix != '$' {
+        if prefix == '$' && cmd.trigger_prefix != '$' && !cmd.is_skill {
             continue;
         }
         let key = cmd.name.to_ascii_lowercase();
@@ -460,6 +460,10 @@ mod tests {
         assert_eq!(all.iter().filter(|c| c.name == "compact").count(), 1);
         assert!(all.iter().any(|c| c.name == "usage" && c.execute_immediately));
         assert!(all.iter().any(|c| c.name == "forma" && c.badge == "Skill"));
+        let skills = build_command_candidates(&chat, '$', "", true);
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "forma");
+        assert_eq!(skills[0].trigger_prefix, '/');
         let filtered = build_command_candidates(&chat, '/', "for", true);
         assert_eq!(filtered[0].name, "forma");
     }

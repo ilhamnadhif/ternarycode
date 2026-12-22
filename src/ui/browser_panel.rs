@@ -89,16 +89,13 @@ impl App {
     }
 
     /// Closes the slim right navigator rail of `project` (the Browser panel can take its place;
-    /// open Center Stage files, diffs, history details, and service logs stay intact).
+    /// open Center Stage files, diffs and history details stay intact).
     pub(crate) fn hide_drawer(&mut self, project: ProjectId) {
         if let Some(panel) = self.panel_mut(project) {
             panel.rail = None;
         }
         if let Some(e) = self.editors.get_mut(&project) {
             e.visible = false;
-        }
-        if self.services_view == Some(project) {
-            self.services_view = None;
         }
     }
 

@@ -25,12 +25,11 @@ pub enum PanelTab {
     Changes,
     Files,
     History,
-    Services,
     Browser,
 }
 
 impl PanelTab {
-    pub const ALL: [PanelTab; 5] = [PanelTab::Files, PanelTab::Changes, PanelTab::History, PanelTab::Services, PanelTab::Browser];
+    pub const ALL: [PanelTab; 4] = [PanelTab::Files, PanelTab::Changes, PanelTab::History, PanelTab::Browser];
 
     pub fn icon(self) -> &'static str {
         match self {
@@ -38,7 +37,6 @@ impl PanelTab {
             PanelTab::References => icons::FUNCTION,
             PanelTab::Files => icons::FOLDER_SIMPLE,
             PanelTab::History => icons::CLOCK_COUNTER_CLOCKWISE,
-            PanelTab::Services => icons::LIGHTNING,
             PanelTab::Browser => icons::GLOBE_SIMPLE,
         }
     }
@@ -49,7 +47,6 @@ impl PanelTab {
             PanelTab::References => t("References"),
             PanelTab::Files => t("Files"),
             PanelTab::History => t("History"),
-            PanelTab::Services => t("Services"),
             PanelTab::Browser => t("Browser"),
         }
     }
@@ -60,7 +57,6 @@ impl PanelTab {
             PanelTab::References => Action::ReferencesPanel,
             PanelTab::Files => Action::ToggleEditor,
             PanelTab::History => Action::History,
-            PanelTab::Services => Action::ShowServices,
             PanelTab::Browser => Action::ShowBrowser,
         }
     }
@@ -73,14 +69,13 @@ impl From<crate::project::RightRail> for PanelTab {
             crate::project::RightRail::References => PanelTab::References,
             crate::project::RightRail::Files => PanelTab::Files,
             crate::project::RightRail::History => PanelTab::History,
-            crate::project::RightRail::Services => PanelTab::Services,
         }
     }
 }
 
 impl App {
     /// What the right panel of `project` shows now, if it is open: a slim contextual navigator
-    /// rail (`Changes`, `Files`, `History`, `Services`) takes precedence before the `Browser`
+    /// rail (`Changes`, `Files`, `History`) takes precedence before the `Browser`
     /// (which stays live behind it).
     pub fn panel_tab(&self, project: ProjectId) -> Option<PanelTab> {
         let panel = self.panel_of(project)?;
@@ -118,7 +113,7 @@ impl App {
                 }
                 if let Some(p) = self.project_mut(pid) {
                     p.panel.rail = Some(crate::project::RightRail::Files);
-                    // Drop ephemeral Diff/History/Logs preview tab when switching to Files.
+                    // Drop ephemeral Diff/History preview tab when switching to Files.
                     p.clear_stage_tools();
                 }
                 self.show_focus();
@@ -136,22 +131,18 @@ impl App {
                 }
                 self.show_focus();
             }
-            PanelTab::Services => {
-                self.open_services();
-            }
         }
         self.mark_dirty();
     }
 
     /// Closes the right panel of `project` (its browser pages and open code files stay alive;
-    /// ephemeral Diff/History/Logs preview tabs auto-close when their panel closes).
+    /// ephemeral Diff/History preview tabs auto-close when their panel closes).
     pub fn close_panel(&mut self, project: ProjectId) {
         let closing_tool_rail = matches!(
             self.panel_of(project).and_then(|p| p.rail),
             Some(
                 crate::project::RightRail::Changes
                     | crate::project::RightRail::History
-                    | crate::project::RightRail::Services
             )
         );
         self.hide_drawer(project);
@@ -181,7 +172,7 @@ impl App {
     }
 
     /// Splits the Focus body into the unified Center Stage and the contextual right panel (`None`
-    /// when closed). Slim navigator rails (`Files`, `Changes`, `History`, `Services`) keep their
+    /// when closed). Slim navigator rails (`Files`, `Changes`, `History`) keep their
     /// own pixel width (`rail_px`), separate from the wide `Browser` share (`width`).
     pub fn panel_split(&self, project: ProjectId, body: Rect) -> (Option<Rect>, Option<(Rect, PanelTab)>) {
         let Some(tab) = self.panel_tab(project) else { return (Some(body), None) };
@@ -254,13 +245,6 @@ impl App {
                         self.history_drawer(ui);
                     } else {
                         self.history_navigator(ui);
-                    }
-                }
-                PanelTab::Services => {
-                    if expanded {
-                        self.services_drawer(ui, project);
-                    } else {
-                        self.services_navigator(ui, project);
                     }
                 }
                 PanelTab::Files => {
@@ -346,11 +330,6 @@ impl App {
         x += gw;
         if tab == PanelTab::Changes && changed > 0 {
             painter.text(pos2(x + 7.0, cy), Align2::LEFT_CENTER, changed.to_string(), style::mono(style::DATA), p.text_faint);
-        } else if tab == PanelTab::Services {
-            let running = self.running_services_count(project);
-            if running > 0 {
-                painter.text(pos2(x + 7.0, cy), Align2::LEFT_CENTER, format!("{running} running"), style::mono(style::DATA), p.ok);
-            }
         }
     }
 

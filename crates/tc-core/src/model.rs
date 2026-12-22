@@ -317,9 +317,6 @@ pub struct ProjectSave {
     /// SHA-256 hex digest of a `.ternarycode.toml` `[worktree].setup` command explicitly trusted by the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted_worktree_setup_hash: Option<String>,
-    /// SHA-256 hex digest of `.ternarycode.toml` `[services]` commands explicitly trusted by the user.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trusted_services_hash: Option<String>,
     /// Its worktrees are folded away in the sidebar.
     pub folded: bool,
     /// Run Agent last chose to work in a new worktree here.

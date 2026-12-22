@@ -78,8 +78,6 @@ pub enum AppMsg {
     Ship(crate::ship::ShipMsg),
     /// Commit History: paginated git log, commit changed files & diffs, remote fetch, open PRs/MRs.
     History(crate::history::HistoryMsg),
-    /// Managed dev services (`.ternarycode.toml` `[services]`): streamed stdout/stderr & process exit.
-    Service(crate::services::ServiceMsg),
     /// Async CLI / auth readiness check for a multi-account agent profile.
     ProfileTest(String, Result<String, String>),
     /// Background manual Antigravity OS keyring vault operation finished.
@@ -601,10 +599,6 @@ pub struct App {
     pub review: Option<crate::ui::review::Review>,
     /// Commit History & GitHub/GitLab integration view inside the Code Editor stage.
     pub history: Option<crate::history::History>,
-    /// Managed dev services per project/worktree (`.ternarycode.toml` `[services]`).
-    pub services: HashMap<ProjectId, crate::services::ProjectServices>,
-    /// Project currently showing the Services right panel (`PanelTab::Services`).
-    pub services_view: Option<ProjectId>,
     /// Inline "Ask Agent" composer draft for selected code in the editor.
     pub editor_ask: Option<EditorAskDraft>,
     /// Project-level `[[prompts]]` templates cached from the active project's `.ternarycode.toml`.
@@ -1052,8 +1046,6 @@ impl App {
             pane_search: None,
             review: None,
             history: None,
-            services: HashMap::new(),
-            services_view: None,
             editor_ask: None,
             repo_prompts: Vec::new(),
             review_split: false,
@@ -2622,7 +2614,6 @@ impl App {
                 AppMsg::LspPath(path) => self.lsp_path_found(ctx, path),
                 AppMsg::Ship(msg) => self.on_ship_msg(msg),
                 AppMsg::History(msg) => self.on_history_msg(msg),
-                AppMsg::Service(msg) => self.on_service_msg(msg),
                 AppMsg::Sessions(key, list) => {
                     if let Some(slot @ None) = self.session_lists.get_mut(&*key) { *slot = Some(list); }
                 }
@@ -3565,11 +3556,6 @@ impl App {
         };
         let project = self.projects.remove(idx);
         self.watchers.unwatch(id);
-        self.stop_project_services(id);
-        self.services.remove(&id);
-        if self.services_view == Some(id) {
-            self.services_view = None;
-        }
         self.editors.remove(&id);
         self.explorers.remove(&id);
         self.git_due.remove(&id);
@@ -4392,7 +4378,6 @@ impl App {
     fn end_programs(&mut self) {
         self.stop_all_chats();
         self.stop_all_automations();
-        self.stop_all_services();
         let ptys: Vec<_> = self.panes.values_mut().filter_map(Pane::take_for_quit).collect();
         tc_term::pty::hang_up_all(&ptys, Duration::from_millis(1500));
     }
@@ -4407,7 +4392,6 @@ impl App {
         // the terminals, for the new run; what already arrived is taken in first.
         self.stop_all_chats();
         self.stop_background_automations();
-        self.stop_all_services();
         let hooks = self.hooks.take().and_then(|h| h.handoff().ok());
         for pane in self.panes.values() {
             pane.stop_reading();
@@ -4940,14 +4924,6 @@ impl App {
             Action::SelectStageTool(tool) => {
                 if let Some(pid) = self.active {
                     self.release_page_keyboard();
-                    if let crate::project::StageTool::ServiceLogs(ref name) = tool {
-                        self.ensure_project_services(pid, false);
-                        if let Some(ps) = self.services.get_mut(&pid)
-                            && let Some(idx) = ps.runtimes.iter().position(|r| r.spec.name == *name)
-                        {
-                            ps.selected = idx;
-                        }
-                    }
                     if let Some(p) = self.project_mut(pid) {
                         p.open_stage_tool(tool);
                     }
@@ -5027,11 +5003,6 @@ impl App {
                             }
                             crate::project::StageView::HistoryDetail => {
                                 self.dispatch(ctx, Action::CloseStageTool(crate::project::StageTool::HistoryDetail));
-                                self.last_panel_close_at = Some(Instant::now());
-                                return;
-                            }
-                            crate::project::StageView::ServiceLogs(name) => {
-                                self.dispatch(ctx, Action::CloseStageTool(crate::project::StageTool::ServiceLogs(name)));
                                 self.last_panel_close_at = Some(Instant::now());
                                 return;
                             }
@@ -5821,9 +5792,6 @@ impl App {
                 } else {
                     self.open_history();
                 }
-            }
-            Action::ShowServices => {
-                self.switch_panel(crate::ui::panel::PanelTab::Services, true);
             }
             Action::ReviewAgent => self.open_review_with(None, true),
             Action::Commit => self.ship_open(),
@@ -6835,7 +6803,6 @@ impl App {
         }
         self.review_follow();
         self.history_follow();
-        self.services_follow();
         self.update_attention();
         self.ade_tick(ctx);
         self.finish_model_calls(ctx);
@@ -7441,6 +7408,16 @@ impl eframe::App for App {
             ui.ctx().request_repaint_after(panic_backoff(self.ui_panics));
         } else {
             self.ui_panics = 0;
+        }
+        // A covered composer (overview, terminal, another tab) must never record in the background.
+        let active = self.current_pane();
+        for (id, chat) in &mut self.chats {
+            if let Some(d) = chat.dictation.as_mut() {
+                let shown = std::mem::take(&mut d.visible);
+                if !shown || Some(*id) != active || (!self.window_focused && !d.pending) {
+                    d.suspend();
+                }
+            }
         }
         // Browser panes: what their pages said, and their web views laid where they are drawn.
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

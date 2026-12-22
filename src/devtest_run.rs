@@ -905,7 +905,6 @@ impl App {
                     "files-scope" => Some(Action::QuickOpen),
                     "grid" => Some(Action::SetView(tc_core::model::View::Grid)),
                     "history" => Some(Action::History),
-                    "services" => Some(Action::ShowServices),
                     "move-up" => Some(Action::MoveActiveProject(true)),
                     "move-down" => Some(Action::MoveActiveProject(false)),
                     "expand-panel" => Some(Action::TogglePanelExpanded),
@@ -1948,6 +1947,12 @@ impl App {
                 let scene = arg.trim();
                 if let Some(pane_id) = self.current_pane() {
                     match scene {
+                        "dictation" => {
+                            if let Some(chat) = self.chats.get_mut(&pane_id) {
+                                chat.dictation = Some(crate::dictation::Dictation::fixture());
+                            }
+                            ctx.request_repaint();
+                        }
                         "rich" => {
                             if let Some(chat) = self.chats.get_mut(&pane_id) {
                                 chat.items.clear();
@@ -2191,11 +2196,13 @@ Fitur apa saja yang ingin disertakan?
             }
             "expect-chat-picker-layout" => {
                 let bottom = devtest::rect_of("chat-provider-bottom");
-                let efforts = devtest::rect_of("chat-effort-strip");
+                let account = devtest::rect_of("chat-account");
+                let list = devtest::rect_of("chat-model-list");
                 let popup = devtest::rect_of("chat-pop-model");
-                let aligned = matches!((bottom, efforts, popup), (Some(row), Some(strip), Some(menu))
-                    if row.bottom() < strip.top() && menu.contains_rect(strip) && menu.contains_rect(row));
-                self.devtest.check(aligned, &format!("provider {bottom:?} and effort {efforts:?} fit in {popup:?}"));
+                let aligned = matches!((bottom,account,list,popup), (Some(row),Some(button),Some(list),Some(menu))
+                    if row.bottom()<button.top() && row.right()<list.left() && button.right()<list.left()
+                        && menu.contains_rect(row) && menu.contains_rect(list) && menu.contains_rect(button));
+                self.devtest.check(aligned, &format!("provider {bottom:?}, account {account:?} and list {list:?} fit in {popup:?}"));
             }
             "expect-chat-aligned" => {
                 let feed = devtest::rect_of("chat-feed-col");
@@ -2204,7 +2211,14 @@ Fitur apa saja yang ingin disertakan?
                 let ok_align = matches!((feed, dock), (Some(f), Some(d)) if (f.left() - d.left()).abs() < 2.0 && (f.right() - d.right()).abs() < 2.0);
                 let compact = matches!((dock, devtest::rect_of("chat-composer"), devtest::rect_of("chat-btn-plus")),
                     (Some(d), Some(input), Some(plus)) if d.contains_rect(input) && d.contains_rect(plus)
-                        && (22.0..=24.0).contains(&input.height()) && (plus.top() - input.bottom() - 8.0).abs() < 1.0);
+                        && (input.height()-25.0).abs() < 1.0
+                        && (plus.top()-input.bottom()-if d.width()<=570.0 {22.0} else {28.0}).abs() < 1.0);
+                let layout = matches!((dock,devtest::rect_of("chat-trigger-model"),devtest::rect_of("chat-trigger-effort"),
+                    devtest::rect_of("chat-mic"),devtest::rect_of("chat-send"),devtest::rect_of("chat-context-ring")),
+                    (Some(d),Some(model),Some(effort),Some(mic),Some(send),Some(context))
+                    if model.right()<effort.left() && effort.right()<mic.left() && mic.right()<send.left()
+                        && d.contains_rect(send) && context.top()>d.bottom());
+                self.devtest.check(layout,"composer controls have distinct targets and context is below the input");
                 let ok_bubble = matches!((feed, b0), (Some(f), Some(b)) if b.width() < 110.0 && (b.right() - f.right()).abs() < 2.5);
                 eprintln!("DEVTEST LOG: feed={feed:?} dock={dock:?} bubble0={b0:?}");
                 self.devtest.check(ok_align, "expect-chat-aligned: feed matches dock");

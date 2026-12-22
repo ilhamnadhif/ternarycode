@@ -65,7 +65,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key><string>12.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSCameraUsageDescription</key><string>A website open in TernaryCode's browser wants to use the camera (it asks first, each site).</string>
-    <key>NSMicrophoneUsageDescription</key><string>A website open in TernaryCode's browser wants to use the microphone (it asks first, each site).</string>
+    <key>NSSpeechRecognitionUsageDescription</key><string>Turn speech into a draft. Audio may be processed by Apple if on-device recognition is unavailable.</string>
+    <key>NSMicrophoneUsageDescription</key><string>TernaryCode uses the microphone for dictation or when you allow a website to use it.</string>
     <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
     <key>NSHumanReadableCopyright</key><string>© 2026 ilhamnadhif. MIT License.</string>
 </dict>
@@ -75,7 +76,7 @@ PLIST
 echo "==> Signing"
 if [ -n "${TERNARYCODE_SIGN_IDENTITY:-}" ]; then
     codesign --force --timestamp --options runtime --sign "$TERNARYCODE_SIGN_IDENTITY" "$APP/Contents/MacOS/ternarycode-hook"
-    codesign --force --timestamp --options runtime --sign "$TERNARYCODE_SIGN_IDENTITY" "$APP"
+    codesign --force --timestamp --options runtime --entitlements packaging/dictation.entitlements --sign "$TERNARYCODE_SIGN_IDENTITY" "$APP"
 else
     echo "    (ad-hoc: set TERNARYCODE_SIGN_IDENTITY for a Developer ID signature)"
     codesign --force --sign - "$APP/Contents/MacOS/ternarycode-hook"

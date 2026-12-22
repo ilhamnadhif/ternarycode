@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>TernaryCode — The native workspace for every coding agent</title>
-<meta name="description" content="Run Claude Code, Codex, Antigravity CLI, Gemini CLI, and OpenCode in parallel worktrees with real hook status, auto-port dev services, built-in browser, and 1-click ship. Pure Rust, zero Electron. Free and MIT open source for macOS, Windows, and Linux.">
+<meta name="description" content="Run Claude Code, Codex, Antigravity CLI, Gemini CLI, and OpenCode in parallel worktrees with real hook status, built-in browser, and 1-click ship. Pure Rust, zero Electron. Free and MIT open source for macOS, Windows, and Linux.">
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#09090b">
 <link rel="canonical" href="https://ilhamnadhif.github.io/ternarycode/">
@@ -79,13 +79,13 @@
       <span class="lat run" aria-hidden="true"><b></b><b></b><b></b><b></b><b></b><b></b><b></b><b></b><b></b></span>
       <span><b>v<span data-version>0.3.44</span></b></span>
       <span class="sep"></span>
-      <span>Dev Services · Fix CI · Ask Agent</span>
+      <span>Native chat · Fix CI · Ask Agent</span>
       <i class="ic" data-i="arrow-right"></i>
     </a>
 
     <h1>The native workspace<br><span class="h1-dim">for every coding agent.</span></h1>
 
-    <p class="lede">Run <b>Claude Code</b>, <b>Codex</b>, <b>Antigravity</b>, <b>Gemini CLI</b>, and <b>OpenCode</b> in parallel worktrees — with real hook status, auto-port services, built-in browser, and 1-click ship. Pure Rust. Zero Electron.</p>
+    <p class="lede">Run <b>Claude Code</b>, <b>Codex</b>, <b>Antigravity</b>, <b>Gemini CLI</b>, and <b>OpenCode</b> in parallel worktrees — with real hook status, built-in browser, and 1-click ship. Pure Rust. Zero Electron.</p>
 
     <div class="cta">
       <a class="pb pb-pri" href="#install" id="cta-main">
@@ -137,7 +137,6 @@
       <div class="sc-tabs" role="tablist" aria-label="Workspace views">
         <button type="button" role="tab" aria-selected="true" data-sc="inbox"><i class="ic" data-i="tray"></i><span>Inbox</span></button>
         <button type="button" role="tab" aria-selected="false" data-sc="changes"><i class="ic" data-i="git-diff"></i><span>Changes &amp; CI</span></button>
-        <button type="button" role="tab" aria-selected="false" data-sc="services"><i class="ic" data-i="lightning"></i><span>Services</span></button>
         <button type="button" role="tab" aria-selected="false" data-sc="files"><i class="ic" data-i="code"></i><span>Code &amp; Ask</span></button>
         <button type="button" role="tab" aria-selected="false" data-sc="palette"><i class="ic" data-i="sparkle"></i><span>Prompts</span></button>
         <button type="button" role="tab" aria-selected="false" data-sc="overview"><i class="ic" data-i="squares-four"></i><span>Overview</span></button>
@@ -172,30 +171,26 @@
     </div>
 
     <div class="bento">
-      <!-- 1. Multi-Worktree Dev Services -->
+      <!-- 1. Native chat -->
       <article class="tile rv">
         <div class="vis">
           <div class="mc-stack">
             <div class="mc-row">
               <span class="mc-dot ok"></span>
-              <span class="mono mc-k">main</span>
-              <span class="mc-tag">:3000</span>
-              <span class="mc-tag">:8000</span>
+              <span class="mono mc-k">Codex</span>
               <span class="sp"></span>
-              <span class="mc-badge ok"><i class="ic" data-i="lock-simple"></i>Trusted</span>
+              <span class="mc-tag">Agent</span>
             </div>
             <div class="mc-row">
               <span class="mc-dot run"></span>
-              <span class="mono mc-k">wt/auth</span>
-              <span class="mc-tag hi">:3010</span>
-              <span class="mc-tag hi">:8010</span>
+              <span class="mono mc-k">Claude Code</span>
               <span class="sp"></span>
-              <span class="mono mc-dim">+10 offset</span>
+              <span class="mc-tag hi">Plan</span>
             </div>
           </div>
         </div>
-        <h3>Auto-port dev services</h3>
-        <p>Define services in <code class="mono">.ternarycode.toml</code> with a SHA-256 trust gate. Every git worktree gets isolated ports, live logs, and top-bar preview chips.</p>
+        <h3>Native chat</h3>
+        <p>Choose a model and account, set permissions, and add project files directly from the composer. Your draft stays in place when you switch providers.</p>
       </article>
 
       <!-- 2. Fix Failing CI & Conflicts -->
@@ -435,8 +430,8 @@
             <p>No. Hooks are injected per launch and extra accounts live in isolated <code class="mono">0o700</code> folders. Optional global hook installs in <b>Settings → Agents</b> show an exact preview and clean uninstall.</p>
           </div>
           <div>
-            <h4>How does worktree port isolation work?</h4>
-            <p>Add <code class="mono">[services]</code> to <code class="mono">.ternarycode.toml</code>. After you approve its SHA-256 hash, each worktree receives a deterministic <code class="mono">TC_WORKTREE_INDEX</code> and <code class="mono">TC_PORT_OFFSET</code> plus automatic free-port probing.</p>
+            <h4>How does dictation work?</h4>
+            <p>On macOS, you can review a transcript before adding it to your draft. Speech recognition runs on your device when available. Otherwise Apple may process the audio. On Windows, the microphone opens Windows voice typing.</p>
           </div>
           <div>
             <h4>Does any code leave my machine?</h4>

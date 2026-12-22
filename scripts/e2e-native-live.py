@@ -130,7 +130,7 @@ def main():
     target = config["profiles"][-1]["agent"]
     same = target == agent
     select_model = ["click chat-trigger-model", f"wait-shown chat-model:{args.model}",
-                    f"click chat-model:{args.model}", "sleep 1300", "click chat-trigger-model",
+                    f"click chat-model:{args.model}", "sleep 1300", "click chat-trigger-effort",
                     f"wait-shown chat-effort-{args.effort}", f"click chat-effort-{args.effort}", "sleep 1200",
                     f"expect-chat-settings model={args.model} effort={args.effort}"]
     check_selection = []
@@ -229,7 +229,7 @@ def main():
             *check_selection,
             *(["expect-same-chat-session"] if same else []),
         ] + clear + recall + ["expect-same-chat-session" if same else "expect-new-chat-session"],
-        "branch": remember + ["remember-chat-session"] + draft + ["click chat-btn-plus", "wait-shown chat-branch",
+        "branch": remember + ["remember-chat-session"] + draft + ["click chat-history", "wait-shown chat-branch",
                   "click chat-branch", "sleep 650", "wait-chat-ready", "expect-chat-composer"] + recall + ["expect-new-chat-session"],
         "attachments": [f"drop chat-composer {work}/logo.png", "expect-chat-attachments 1",
                         "wait-shown chat-attach-chip-0", "shot attachment"] +

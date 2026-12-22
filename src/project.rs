@@ -36,8 +36,6 @@ pub struct Project {
     pub worktree_setup: Option<WorktreeSetup>,
     /// SHA-256 hex digest of a `.ternarycode.toml` `[worktree].setup` command explicitly trusted by the user.
     pub trusted_worktree_setup_hash: Option<String>,
-    /// SHA-256 hex digest of `.ternarycode.toml` `[services]` commands explicitly trusted by the user.
-    pub trusted_services_hash: Option<String>,
     /// Its worktrees are folded away in the sidebar.
     pub folded: bool,
     /// Run Agent last chose a new worktree here.
@@ -59,7 +57,7 @@ pub struct Project {
     /// The browser profile its pages use (a `WebProfile` id, or `WEB_DEFAULT`); none: the
     /// Global one. A worktree's pages use its project's.
     pub web_profile: Option<String>,
-    /// What the Center Stage is currently displaying (Terminal tab or a Code/Diff/History/Logs tab).
+    /// What the Center Stage is currently displaying (Terminal tab or a Code/Diff/History tab).
     pub stage_view: StageView,
     /// Open non-file tool tabs shown in the unified Center Stage tab strip.
     pub stage_tools: Vec<StageTool>,
@@ -78,7 +76,6 @@ pub enum RightRail {
     Changes,
     Files,
     History,
-    Services,
 }
 
 /// What the unified Center Stage displays.
@@ -93,8 +90,6 @@ pub enum StageView {
     ChangesDiff,
     /// Full-width History commit / PR / Issue detail (`App::history`).
     HistoryDetail,
-    /// Full-width Dev Service live logs for a named service (`App::services[project]`).
-    ServiceLogs(String),
 }
 
 /// Non-file tool tabs pinned in the unified Center Stage tab strip.
@@ -102,7 +97,6 @@ pub enum StageView {
 pub enum StageTool {
     ChangesDiff,
     HistoryDetail,
-    ServiceLogs(String),
 }
 
 impl StageTool {
@@ -110,7 +104,6 @@ impl StageTool {
         match self {
             StageTool::ChangesDiff => StageView::ChangesDiff,
             StageTool::HistoryDetail => StageView::HistoryDetail,
-            StageTool::ServiceLogs(name) => StageView::ServiceLogs(name.clone()),
         }
     }
 }
@@ -128,7 +121,7 @@ pub struct Panel {
     pub rail: Option<RightRail>,
     /// Share of the area beside the sidebar the Browser takes (0: the default).
     pub width: f32,
-    /// Pixel width of the slim right navigator (`Files` / `Changes` / `History` / `Services`; 0: default).
+    /// Pixel width of the slim right navigator (`Files` / `Changes` / `History`; 0: default).
     pub rail_width: f32,
     /// It fills the area of the terminals for a while.
     pub max: bool,
@@ -148,7 +141,7 @@ pub struct Panel {
 
 /// The share of the area the Browser panel takes by default, and its bounds.
 pub const PANEL_SHARE: f32 = 0.5;
-/// Default and bounds (px) for the slim right navigator rail (`Files` / `Changes` / `History` / `Services`).
+/// Default and bounds (px) for the slim right navigator rail (`Files` / `Changes` / `History`).
 pub const PANEL_RAIL_W: f32 = 280.0;
 pub const PANEL_RAIL_MIN: f32 = 200.0;
 pub const PANEL_RAIL_MAX: f32 = 560.0;
@@ -161,7 +154,7 @@ impl Panel {
         if self.width > 0.0 { self.width.clamp(0.15, 0.88) } else { PANEL_SHARE }
     }
 
-    /// Pixel width of the slim right navigator rail (`Files` / `Changes` / `History` / `Services`).
+    /// Pixel width of the slim right navigator rail (`Files` / `Changes` / `History`).
     pub fn rail_px(&self) -> f32 {
         if self.rail_width > 0.0 {
             self.rail_width.clamp(PANEL_RAIL_MIN, PANEL_RAIL_MAX)
@@ -368,7 +361,6 @@ impl Project {
             worktree: saved.worktree.clone(),
             worktree_setup: saved.worktree_setup.clone(),
             trusted_worktree_setup_hash: saved.trusted_worktree_setup_hash.clone(),
-            trusted_services_hash: saved.trusted_services_hash.clone(),
             folded: saved.folded,
             new_worktree: saved.new_worktree,
             sites: saved.browser_sites.clone(),
@@ -392,7 +384,7 @@ impl Project {
         }
     }
 
-    /// Activates an ephemeral tool preview tab (`Diff`, `History`, or `ServiceLogs`) in the Center
+    /// Activates an ephemeral tool preview tab (`Diff` or `History`) in the Center
     /// Stage, replacing any earlier tool preview tab so ephemeral tabs never pile up in the strip.
     pub fn open_stage_tool(&mut self, tool: StageTool) {
         self.stage_tools.clear();
@@ -410,7 +402,7 @@ impl Project {
         self.stage_tools.clear();
         if matches!(
             self.stage_view,
-            StageView::ChangesDiff | StageView::HistoryDetail | StageView::ServiceLogs(_)
+            StageView::ChangesDiff | StageView::HistoryDetail
         ) {
             self.stage_view = StageView::Terminal;
         }
@@ -493,7 +485,6 @@ impl Project {
             worktree: self.worktree.clone(),
             worktree_setup: self.worktree_setup.clone(),
             trusted_worktree_setup_hash: self.trusted_worktree_setup_hash.clone(),
-            trusted_services_hash: self.trusted_services_hash.clone(),
             folded: self.folded,
             new_worktree: self.new_worktree,
             browser_sites: self.sites.clone(),
@@ -931,7 +922,6 @@ mod tests {
             worktree: None,
             worktree_setup: None,
             trusted_worktree_setup_hash: None,
-            trusted_services_hash: None,
             folded: false,
             new_worktree: false,
             browser_sites: Vec::new(),
@@ -948,9 +938,9 @@ mod tests {
         assert_eq!(proj.stage_tools.len(), 1);
         assert_eq!(proj.stage_view, StageView::ChangesDiff);
         // Switching to another ephemeral tool replaces the previous one so tabs never pile up.
-        proj.open_stage_tool(StageTool::ServiceLogs("web".into()));
-        assert_eq!(proj.stage_tools, vec![StageTool::ServiceLogs("web".into())]);
-        assert_eq!(proj.stage_view, StageView::ServiceLogs("web".into()));
+        proj.open_stage_tool(StageTool::HistoryDetail);
+        assert_eq!(proj.stage_tools, vec![StageTool::HistoryDetail]);
+        assert_eq!(proj.stage_view, StageView::HistoryDetail);
         // Switching back to Terminal prunes inactive ephemeral tool tabs automatically.
         proj.stage_view = StageView::Terminal;
         proj.prune_inactive_stage_tools();

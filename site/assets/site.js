@@ -74,13 +74,6 @@
       desc: 'Inspect every file touched beside the agent, commit & open PRs with <span data-k="commit"><kbd>⇧</kbd><kbd>⌘</kbd><kbd>C</kbd></span>, or pull failing CI logs and merge conflict hunks straight into your agent.',
       pills: ['1-click Commit & PR', 'Fix failing CI logs', 'AI conflict resolver'],
     },
-    services: {
-      img: 'assets/img/services.webp',
-      alt: 'Services panel running web and api dev services with auto-port isolation, live logs, and top-bar preview chip',
-      title: 'Isolated dev services per worktree, zero port clashes.',
-      desc: 'Define <code class="mono">[services]</code> in <code class="mono">.ternarycode.toml</code> behind a SHA-256 trust gate. Watch live logs, open in the built-in browser, or send error logs straight to your agent.',
-      pills: ['Auto port offset', 'SHA-256 trust gate', 'Send logs to Agent'],
-    },
     files: {
       img: 'assets/img/files.webp',
       alt: 'Built-in code editor with file tree, highlighted selection, Ask Agent pill, and inline composer strip',

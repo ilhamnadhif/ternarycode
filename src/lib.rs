@@ -38,6 +38,7 @@ pub use browser_linux as browser_input;
 pub use browser_linux as browser_popup;
 pub mod cli;
 pub mod chat;
+mod dictation;
 pub mod companion;
 pub mod companion_relay;
 #[cfg(debug_assertions)]
@@ -66,7 +67,6 @@ pub mod profiles;
 pub mod project;
 pub mod prompt_answer;
 pub mod qr;
-pub mod services;
 pub mod ship;
 pub mod ui;
 pub mod update;

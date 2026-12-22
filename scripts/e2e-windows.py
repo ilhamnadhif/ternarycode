@@ -158,7 +158,7 @@ def scenarios():
     yield "native-chat-restore", (turn + draft + "sleep 1500;; relaunch;; sleep 2200;; wait-chat-ready;; "
                                   "expect-native-chat codex 11111111-2222-3333-4444-555555555555;; "
                                   "expect-chat-composer unsent draft;; wait-shown session-pane:2")
-    yield "native-chat-branch", (turn + draft + "click chat-btn-plus;; wait-shown chat-branch;; "
+    yield "native-chat-branch", (turn + draft + "click chat-history;; wait-shown chat-branch;; "
                                  "click chat-branch;; sleep 500;; wait-chat-ready;; expect-chat-branch")
     yield "native-chat-inbox", (chat + "chat-send inbox-question;; wait-chat-state question;; click nav:inbox;; "
                                 "wait-shown inbox-open;; expect-hidden inbox-approve;; click inbox-open;; "

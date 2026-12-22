@@ -32,7 +32,6 @@ pub mod profiles_ui;
 pub mod browser_ui;
 pub mod browser_panel;
 pub mod review;
-pub mod services_ui;
 pub mod settings;
 pub mod ship_ui;
 pub mod sidebar;

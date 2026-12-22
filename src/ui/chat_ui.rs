@@ -1,4 +1,4 @@
-//! Native chat pane and composer. Geometry follows design/native-chat/chat.css.
+//! Native chat pane and composer.
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Layout, Margin,
@@ -26,12 +26,14 @@ use crate::ui::{agent_logo, icons, style};
 
 mod agents;
 mod models;
+mod composer;
+use composer::{Dock, meter, chevron};
 mod overview;
 mod rich_text;
 use rich_text::render_inline_markdown_label;
 mod sessions;
 
-const MAX_COL_W: f32 = 820.0;
+const MAX_COL_W: f32 = 824.0;
 
 fn truncated_label(painter: &egui::Painter, left: egui::Pos2, width: f32, text: &str, font: FontId, color: Color32) {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
@@ -243,22 +245,24 @@ impl App {
         let col_right = col_left + col_w;
 
         // Measure composer input height, optional attachment chip strip & optional floating Action Card.
-        const MIN_INPUT_H: f32 = 22.0;
+        let dock = Dock::new(col_w, body.height());
+        let font_size = self.settings.chat_font_size + 2.0;
+        let min_input = dock.line_height(font_size);
         let (approval, question, input_height, has_attachments, has_img_attachments, has_handoff) = self
             .chats
             .get(&pane_id)
             .map(|c| {
-                let wrap_w = (col_w - 36.0).max(84.0);
-                let text_for_measure = if c.composer_text.is_empty() {
+                let wrap_w = (col_w - 40.0).max(1.0);
+                let text_for_measure = if let Some(d) = &c.dictation {
+                    d.text(&c.composer_text)
+                } else if c.composer_text.is_empty() {
                     "A".to_string()
                 } else {
                     c.composer_text.clone()
                 };
-                let g = ui
-                    .painter()
-                    .layout(text_for_measure, FontId::proportional(self.settings.chat_font_size), p.text, wrap_w);
+                let g = dock.text(ui, text_for_measure, font_size, wrap_w);
                 // Keep a little room for the caret without reserving a second line.
-                let ih = (g.size().y.ceil() + 4.0).clamp(MIN_INPUT_H, 144.0);
+                let ih = g.size().y.ceil().clamp(min_input, 173.0);
                 (
                     c.pending_approval.clone(),
                     c.pending_question.clone(),
@@ -268,7 +272,7 @@ impl App {
                     c.pending_handoff.is_some(),
                 )
             })
-            .unwrap_or((None, None, MIN_INPUT_H, false, false, false));
+            .unwrap_or((None, None, min_input, false, false, false));
 
         let owner = self.inline_approval(pane_id).unwrap_or(pane_id);
         let approval = if owner == pane_id { approval } else {
@@ -277,21 +281,12 @@ impl App {
                 app
             })
         };
-        let bar_h = 32.0;
-        let chips_h = if has_img_attachments {
-            50.0
-        } else if has_attachments {
-            34.0
-        } else {
-            0.0
-        };
-        let fixed_h = 16.0 + chips_h + 8.0 + bar_h + 12.0;
-        let composer_h = fixed_h + input_height.min((body.height() * 0.52 - fixed_h).max(MIN_INPUT_H));
-        let bottom_margin = 16.0;
-
+        let chips_h = if has_img_attachments { 50.0 } else if has_attachments { 34.0 } else { 0.0 };
+        let fixed_h = dock.fixed_height() + chips_h;
+        let input_h = input_height.min((body.height() * 0.62 - fixed_h - dock.footer).max(min_input));
+        let bottom = body.bottom() - dock.footer - dock.margin;
         let composer_rect = Rect::from_min_max(
-            pos2(col_left, (body.bottom() - bottom_margin - composer_h).max(body.top() + 40.0)),
-            pos2(col_right, body.bottom() - bottom_margin),
+            pos2(col_left, bottom - fixed_h - input_h), pos2(col_right, bottom),
         );
 
         // Optional stacked floating trays cleanly above composer:
@@ -430,6 +425,7 @@ impl App {
             is_focused,
             is_dragging_files,
             &mut triggers,
+            dock,
         );
 
         // 5. Floating "Jump to bottom" control when user scrolled up (compact circle when idle,
@@ -545,7 +541,8 @@ impl App {
 
         // 8. Tray keyboard shortcuts (Esc / 1-6) run last with strict priority so overlays,
         //    popovers, and autocomplete always consume Escape before approval/question/stop!
-        if is_focused && !self.overlay_open() && !had_autocomplete {
+        if is_focused && !self.overlay_open() && !had_autocomplete
+            && !self.chats.get(&pane_id).is_some_and(|c| c.dictation.is_some()) {
             self.handle_chat_tray_keys(ui, pane_id, composer_focused, composer_empty);
         }
         let _ = card_max_h;
@@ -1059,51 +1056,13 @@ impl App {
         is_focused: bool,
         is_dragging_files: bool,
         triggers: &mut ComposerTriggerRects,
+        dock: Dock,
     ) -> Option<ActiveAutocomplete> {
         let p = style::pal(ui);
-        let dark = p.is_dark();
-        let font_size = self.settings.chat_font_size;
+        let font_size = self.settings.chat_font_size + 2.0;
         let composer_focused = ui.ctx().memory(|m| m.has_focus(composer_id));
-
-        // Sculptural floating composer container with soft depth, hairline edge, & drag-drop highlight.
-        let dock_r = CornerRadius::same(19);
-        let painter = ui.painter();
-        let shadow_rect = dock_rect.translate(vec2(0.0, 4.0)).expand(1.5);
-        painter.rect_filled(
-            shadow_rect,
-            CornerRadius::same(20),
-            Color32::from_black_alpha(if dark { 52 } else { 14 }),
-        );
-        painter.rect_filled(dock_rect, dock_r, dock_surface_fill(&p));
-        let border_col = if is_dragging_files {
-            p.accent
-        } else if composer_focused {
-            if dark {
-                Color32::from_rgba_unmultiplied(103, 136, 206, 153)
-            } else {
-                p.border_strong
-            }
-        } else {
-            p.border
-        };
-        painter.rect_stroke(
-            dock_rect,
-            dock_r,
-            Stroke::new(if is_dragging_files { 1.5 } else { 1.0 }, border_col),
-            StrokeKind::Inside,
-        );
-        // Subtle 1px top inner specular sheen on dark themes for native macOS/Linear depth.
-        if dark {
-            painter.hline(
-                (dock_rect.left() + 18.0)..=(dock_rect.right() - 18.0),
-                dock_rect.top() + 1.0,
-                Stroke::new(
-                    1.0,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, if composer_focused { 24 } else { 15 }),
-                ),
-            );
-        }
-
+        let recording = self.chats.get(&pane_id).is_some_and(|c| c.dictation.is_some());
+        dock.paint(ui, dock_rect, &p, composer_focused || recording, is_dragging_files);
         let composer_rect = dock_rect;
         let att_paths: Vec<(bool, std::path::PathBuf)> = self
             .chats
@@ -1268,18 +1227,14 @@ impl App {
             chat.attachments.remove(idx);
         }
 
-        let bar_h = 32.0;
-        let input_zone = Rect::from_min_max(
-            pos2(composer_rect.left() + 18.0, composer_rect.top() + 16.0 + chips_h),
-            pos2(
-                composer_rect.right() - 18.0,
-                (composer_rect.bottom() - 12.0 - bar_h - 8.0).max(composer_rect.top() + 24.0 + chips_h),
-            ),
-        );
-        let bar_rect = Rect::from_min_max(
-            pos2(composer_rect.left() + 12.0, composer_rect.bottom() - 12.0 - bar_h),
-            pos2(composer_rect.right() - 12.0, composer_rect.bottom() - 12.0),
-        );
+        let (input_zone, bar_rect, footer) = dock.zones(dock_rect, chips_h);
+        if recording {
+            self.dictation_ui(ui, pane_id, input_zone, bar_rect, font_size);
+            if let Some(c) = self.chats.get(&pane_id) {
+                composer::metadata(ui, pane_id, c, footer, triggers, &p, false);
+            }
+            return None;
+        }
         #[cfg(debug_assertions)]
         crate::devtest::record("chat-composer", input_zone);
 
@@ -1451,7 +1406,11 @@ impl App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let min_h = (input_zone.height() - 2.0).max(20.0);
+                        let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, width: f32| {
+                            dock.text(ui, text.as_str().to_owned(), font_size, width)
+                        };
                         let edit = TextEdit::multiline(&mut chat.composer_text)
+                            .layouter(&mut layouter)
                             .id(composer_id)
                             .frame(egui::Frame::NONE)
                             .margin(Margin::ZERO)
@@ -1551,177 +1510,26 @@ impl App {
             ),
             None => compact_model_lbl.to_string(),
         };
-        let has_effort_btn = chat.capabilities.supports_effort && !chat.efforts.is_empty();
-        let has_mode_btn = chat.capabilities.supports_modes && !chat.modes.is_empty();
         let can_send = !chat.composer_text.trim().is_empty() || !chat.attachments.is_empty();
-
-        let effort_meta = has_effort_btn.then(|| {
-            let cur_eff = chat
-                .effort
-                .as_deref()
-                .or_else(|| {
-                    chat.efforts
-                        .iter()
-                        .find(|e| e.eq_ignore_ascii_case("medium"))
-                        .map(String::as_str)
-                })
-                .or_else(|| chat.efforts.first().map(String::as_str))
-                .unwrap_or("medium");
-            let total_bars = if chat.efforts.len() >= 5 { 5 } else { 4 };
-            let lvl = effort_meter_level(&chat.efforts, cur_eff);
-            let short = effort_short_label(cur_eff);
-            (lvl, total_bars, short)
-        });
-        let plan = chat.mode.as_deref() == Some("plan");
-        let y = bar_rect.bottom() - 16.0;
-        let left = bar_rect.left();
-        let right = bar_rect.right();
-        let painter = ui.painter_at(dock_rect);
-        let control = |ui: &Ui, tag: &str, r: Rect, pop: ChatPopover| {
-            let resp = ui.interact(r, Id::new((tag, pane_id)), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            if resp.hovered() || chat.active_popover == pop {
-                painter.rect_filled(r, 8, p.hover);
+        let steer = supports_steer && chat.attachments.is_empty() && can_send;
+        let buttons = composer::toolbar(ui, pane_id, chat, bar_rect, triggers, &model_tip, is_running, can_send, steer);
+        let meta = composer::metadata(ui, pane_id, chat, footer, triggers, &p, true);
+        let click_send = buttons.send;
+        let click_attach = buttons.add;
+        let click_queue = buttons.queue && !steer;
+        let click_steer = buttons.queue && steer;
+        let shift_click_effort = (buttons.model || buttons.effort) && ui.input(|i| i.modifiers.shift)
+            && chat.capabilities.supports_effort && !chat.efforts.is_empty();
+        let click_model = buttons.model && !shift_click_effort;
+        if buttons.mic {
+            chat.active_popover = ChatPopover::None;
+            ui.ctx().memory_mut(|m| m.request_focus(composer_id));
+            chat.focus_composer = true;
+            match crate::dictation::Dictation::start() {
+                Ok(dictation) => chat.dictation = dictation,
+                Err(error) => self.toast_err(error.to_string()),
             }
-            #[cfg(debug_assertions)]
-            crate::devtest::record(tag, r);
-            resp
-        };
-        // Collapse labels before sacrificing controls. Queue and Stop keep their own targets.
-        let width = bar_rect.width();
-        let show_queue = is_running && can_send && width >= 220.0;
-        let budget = width - if show_queue { 66.0 } else { 0.0 };
-        triggers.attach = Rect::from_center_size(pos2(left+16.0,y), vec2(32.0,32.0));
-        let plus = control(ui, "chat-btn-plus", triggers.attach, ChatPopover::Attach);
-        let attach_highlighted = plus.hovered() || chat.active_popover == ChatPopover::Attach;
-        let fill = if attach_highlighted { p.subtle } else { p.hover };
-        let border = if attach_highlighted { p.border_strong } else { p.border };
-        painter.rect_filled(triggers.attach, 8, fill);
-        painter.rect_stroke(triggers.attach, 8, Stroke::new(1.0, border), StrokeKind::Inside);
-        let center = triggers.attach.center();
-        for size in [vec2(13.0, 1.5), vec2(1.5, 13.0)] {
-            painter.rect_filled(Rect::from_center_size(center, size), 1, p.text);
-        }
-        let click_attach = plus.on_hover_text(t("Attach file, mention (@), or run skill (/)")).clicked();
-
-        let mut start = triggers.attach.right()+5.0;
-        let mut work_clicked = false;
-        let mut click_mode = false;
-        // Leave 28 px for the model picker after the attach, send and optional permission buttons.
-        if has_mode_btn && budget >= (start-left)+31.0+31.0+28.0+40.0 {
-            let work = if plan { t("Plan") } else { t("Agent") };
-            let show_label = budget >= 326.0;
-            let show_icon = budget >= 525.0 || !show_label;
-            let fg = if plan { p.accent_text } else { p.text };
-            let label = painter.layout_no_wrap(work.to_owned(), style::medium(13.0), fg);
-            let label_start = if show_icon { 23.0 } else { 7.0 };
-            let w = if show_label { label_start + label.size().x + 18.0 } else { 28.0 };
-            let r = Rect::from_min_size(pos2(start,y-15.0),vec2(w,30.0));
-            triggers.work_mode = r;
-            work_clicked = control(ui,"chat-work-mode",r,ChatPopover::WorkMode).on_hover_text(work).clicked();
-            if show_icon {
-                let x = if show_label { 12.0 } else { r.width()*0.5 };
-                painter.text(r.left_center()+vec2(x,0.0),Align2::CENTER_CENTER,
-                    if plan { icons::LIST } else { icons::CURSOR },style::icon_font(16.0),fg);
-            }
-            if show_label {
-                let label_top = y - label.size().y * 0.5;
-                painter.galley(pos2(start + label_start, label_top), label, fg);
-                painter.text(r.right_center()-vec2(9.0,0.0),Align2::CENTER_CENTER,icons::CARET_DOWN,style::icon_font(10.0),p.text_faint);
-            }
-            start = r.right()+2.0;
-        }
-        if has_mode_btn && budget >= (start-left)+31.0+28.0+40.0 {
-            let bypass = tc_chat::is_bypass_mode(chat.agent,chat.mode.as_deref());
-            let label = match chat.mode.as_deref().or_else(|| chat.modes.first().map(|m| m.id.as_str())) {
-                Some("on-request" | "default") => t("Ask first").to_string(),
-                Some("plan") => t("Read only").to_string(),
-                _ => chat.current_mode_label(),
-            };
-            let fg = if bypass { p.warn } else { p.text_muted };
-            let g = painter.layout_no_wrap(label.clone(),style::medium(12.0),fg);
-            let w = if budget >= 392.0 && g.size().x < 84.0 { g.size().x+36.0 } else { 28.0 };
-            let r = Rect::from_min_size(pos2(start,y-15.0),vec2(w,30.0));
-            triggers.mode = r;
-            if !plan {
-                click_mode = control(ui,"chat-trigger-mode",r,ChatPopover::Mode).on_hover_text(label).clicked();
-            }
-            if bypass { painter.rect_filled(r, 8, style::soft(p.warn,0.07)); }
-            painter.text(r.left_center()+vec2(14.0,0.0),Align2::CENTER_CENTER,
-                if plan { icons::LOCK_SIMPLE } else if bypass { icons::SHIELD_WARNING } else { icons::SHIELD_CHECK },style::icon_font(16.0),fg);
-            if w > 28.0 { painter.galley(pos2(start+27.0,y-g.size().y*0.5),g,fg); }
-            start = r.right()+3.0;
-        }
-        let send_rect = Rect::from_center_size(pos2(right-16.0,y), vec2(32.0,32.0));
-        let send = ui.scope_builder(UiBuilder::new().max_rect(send_rect), |ui| {
-            paint_send_button(ui, is_running, can_send, &p, dark)
-        }).inner;
-        #[cfg(debug_assertions)]
-        crate::devtest::record("chat-send", send.rect);
-        let click_send = send.on_hover_text(if is_running { t("Stop turn") } else { t("Send (Enter)") }).clicked();
-        let mut click_queue = false;
-        let mut click_steer = false;
-        let mut end = right-40.0;
-        if show_queue {
-            let steer = supports_steer && chat.attachments.is_empty() && !chat.composer_text.trim().is_empty();
-            let r = Rect::from_center_size(pos2(end-30.0,y), vec2(60.0,28.0));
-            let resp = ui.interact(r, Id::new(("chat-queue",pane_id)), Sense::click());
-            #[cfg(debug_assertions)]
-            crate::devtest::record("chat-btn-queue", r);
-            painter.rect_filled(r, 8, if resp.hovered() { p.hover } else { p.accent_tint });
-            painter.text(r.center(), Align2::CENTER_CENTER, if steer { t("Steer") } else { t("Queue") }, style::medium(12.0),p.accent_text);
-            click_queue = resp.clicked() && !steer;
-            click_steer = resp.clicked() && steer;
-            end -= 66.0;
-        }
-
-        // Model and reasoning effort share one hit target, including in split panes.
-        let room = end-start;
-        let context_w = if room >= 306.0 { 64.0 } else if room >= 122.0 { 27.0 } else { 0.0 };
-        let available = room-context_w;
-        let effort_w = effort_meta.map_or(0.0, |(_, _, short)| {
-            let w = 40.0 + painter.layout_no_wrap(short.to_owned(),style::medium(12.0),p.text).size().x;
-            if available >= w+140.0 { w } else if available >= 155.0 { 32.0 } else { 0.0 }
-        });
-        let caret = available >= 104.0;
-        let trailing = if caret { 20.0 } else { 6.0 };
-        let max_title = (available-effort_w-32.0-trailing).max(0.0);
-        let title_w = painter.layout_no_wrap(compact_model_lbl.to_owned(),style::medium(13.0),p.text).size().x.min(max_title);
-        let model_w = (32.0 + title_w + trailing + effort_w).min(available.max(1.0));
-        let r = Rect::from_min_size(pos2(end-model_w,y-15.0),vec2(model_w,30.0));
-        triggers.agent_model = r;
-        let click_model = control(ui, "chat-trigger-model", r, ChatPopover::AgentModel).on_hover_text(&model_tip).clicked();
-        let shift_click_effort = click_model && has_effort_btn && ui.input(|i| i.modifiers.shift);
-        let click_model = click_model && !shift_click_effort;
-        let logo_x = r.left()+16.0_f32.min(r.width()*0.5);
-        agent_logo::paint(&painter, Rect::from_center_size(pos2(logo_x,y),vec2(17.0,17.0)),chat.agent,p.text,false);
-        if title_w >= 16.0 {
-            truncated_label(&painter, r.left_center()+vec2(30.0,0.0), title_w+1.0, compact_model_lbl,style::medium(13.0),p.text);
-        }
-        if let Some((level, bars, short)) = effort_meta && effort_w > 0.0 {
-            let x = end - effort_w - trailing + 4.0;
-            painter.vline(x,y-7.0..=y+7.0,Stroke::new(1.0,p.border_strong));
-            paint_effort_bars(&painter,pos2(x+9.0,y+6.0),level,bars,vec2(2.0,2.0),p.text,p.border_strong);
-            if effort_w > 32.0 {
-                painter.text(pos2(x+33.0,y), Align2::LEFT_CENTER,short,style::medium(12.0),p.text_muted);
-            }
-            #[cfg(debug_assertions)]
-            crate::devtest::record("chat-trigger-effort", Rect::from_min_max(pos2(x,r.top()),r.max));
-        }
-        if caret {
-            painter.text(pos2(end-10.0,y),Align2::CENTER_CENTER,icons::CARET_DOWN,style::icon_font(11.0),p.text_faint);
-        }
-        if context_w > 0.0 {
-            let ring_area = Rect::from_min_size(pos2(r.left()-context_w,y-13.0),vec2(context_w,26.0));
-            if context_w > 30.0 {
-                painter.vline(r.left()-2.0,y-7.0..=y+7.0,Stroke::new(1.0,p.border_strong));
-            }
-            ui.scope_builder(UiBuilder::new().max_rect(ring_area), |ui| {
-                let ring = paint_context_usage_ring(ui, &chat.context_usage, chat.agent, chat.capabilities.protocol_label, &p);
-                #[cfg(debug_assertions)]
-                crate::devtest::record("chat-context-ring", ring.rect);
-                let _ = ring;
-            });
+            return None;
         }
 
         if shift_tab_cycle_mode && !chat.modes.is_empty() {
@@ -1746,6 +1554,7 @@ impl App {
                 ChatPopover::None
             } else {
                 chat.model_filter.clear();
+                ui.ctx().memory_mut(|m| m.request_focus(Id::new(("chat-model-filter",pane_id))));
                 ChatPopover::AgentModel
             };
         } else if shift_click_effort && !chat.efforts.is_empty() {
@@ -1757,15 +1566,8 @@ impl App {
                 .unwrap_or(0);
             let next = chat.efforts[(idx + 1) % chat.efforts.len()].clone();
             self.actions.push(Action::ChatSelectEffort { pane: pane_id, effort: next });
-        } else if work_clicked {
-            let target = ChatPopover::WorkMode;
+        } else if let Some(target) = meta.or(buttons.effort.then_some(ChatPopover::Effort)) {
             chat.active_popover = if chat.active_popover == target { ChatPopover::None } else { target };
-        } else if click_mode {
-            chat.active_popover = if chat.active_popover == ChatPopover::Mode {
-                ChatPopover::None
-            } else {
-                ChatPopover::Mode
-            };
         }
 
         if click_steer {
@@ -3197,7 +2999,7 @@ impl App {
     fn compute_active_autocomplete(&mut self, pane_id: PaneId) -> Option<ActiveAutocomplete> {
         let (text, has_dollar_skills, dismissed, has_popover) = {
             let chat = self.chats.get(&pane_id)?;
-            let has_dollar = chat.commands.iter().any(|c| c.trigger_prefix == '$');
+            let has_dollar = chat.commands.iter().any(|c| c.trigger_prefix == '$' || c.is_skill);
             (
                 chat.composer_text.clone(),
                 has_dollar,
@@ -3671,119 +3473,9 @@ impl App {
         let mut close_pop = false;
 
         match active {
-            ChatPopover::Attach => {
-                let pop_w = 248.0;
-                let x = composer_rect
-                    .left()
-                    .clamp(screen.left() + 8.0, (screen.right() - pop_w - 8.0).max(8.0));
-                let y = (composer_rect.top() - 8.0).max(screen.top() + 80.0);
-                let resp = egui::Area::new(Id::new(("chat-pop-attach", pane_id)))
-                    .order(Order::Foreground)
-                    .pivot(Align2::LEFT_BOTTOM)
-                    .fixed_pos(pos2(x, y))
-                    .show(&ctx, |ui| {
-                        popover_frame(&p).show(ui, |ui| {
-                            let inner_w = pop_w - 16.0;
-                            ui.set_width(inner_w);
-                            ui.spacing_mut().item_spacing.y = 2.0;
-
-                            let row_btn = |ui: &mut Ui, icon: &str, title: &str, hint: &str, tag: &str| -> bool {
-                                let (rr, r) = ui.allocate_exact_size(vec2(inner_w, 32.0), Sense::click());
-                                #[cfg(debug_assertions)]
-                                crate::devtest::record(tag, rr);
-                                #[cfg(not(debug_assertions))]
-                                let _ = tag;
-                                if r.hovered() {
-                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                    ui.painter().rect_filled(rr, CornerRadius::same(7), p.hover);
-                                }
-                                ui.painter().text(
-                                    pos2(rr.left() + 14.0, rr.center().y),
-                                    Align2::CENTER_CENTER,
-                                    icon,
-                                    style::icon_font(13.0),
-                                    if r.hovered() { p.text } else { p.text_muted },
-                                );
-                                ui.painter().text(
-                                    pos2(rr.left() + 30.0, rr.center().y),
-                                    Align2::LEFT_CENTER,
-                                    title,
-                                    style::medium(12.0),
-                                    if r.hovered() { p.text } else { p.text_muted },
-                                );
-                                if !hint.is_empty() {
-                                    ui.painter().text(
-                                        pos2(rr.right() - 8.0, rr.center().y),
-                                        Align2::RIGHT_CENTER,
-                                        hint,
-                                        style::mono(10.5),
-                                        p.text_faint,
-                                    );
-                                }
-                                r.clicked()
-                            };
-
-                            if self.team.link(pane_id).is_none()
-                                && row_btn(ui, icons::ARROW_ELBOW_DOWN_RIGHT, t("Delegate to agent"), "", "chat-delegate")
-                            {
-                                self.delegate_session(pane_id);
-                                close_pop = true;
-                            }
-                            if row_btn(ui, icons::FILE_TEXT, t("Mention file"), "@", "chat-attach-mention") {
-                                let mut new_len = 0usize;
-                                if let Some(c) = self.chats.get_mut(&pane_id) {
-                                    if !c.composer_text.is_empty() && !c.composer_text.ends_with(char::is_whitespace) {
-                                        c.composer_text.push(' ');
-                                    }
-                                    c.composer_text.push('@');
-                                    c.ac_dismissed_token = None;
-                                    c.active_popover = ChatPopover::None;
-                                    c.cursor_to_end = true;
-                                    new_len = c.composer_text.chars().count();
-                                }
-                                ctx.memory_mut(|m| m.request_focus(composer_id));
-                                set_composer_cursor_end(&ctx, composer_id, new_len);
-                            }
-                            if row_btn(ui, icons::COMMAND, t("Commands & skills"), "/", "chat-attach-slash") {
-                                let mut new_len = 0usize;
-                                if let Some(c) = self.chats.get_mut(&pane_id) {
-                                    if !c.composer_text.is_empty() && !c.composer_text.ends_with(char::is_whitespace) {
-                                        c.composer_text.push(' ');
-                                    }
-                                    c.composer_text.push('/');
-                                    c.ac_dismissed_token = None;
-                                    c.active_popover = ChatPopover::None;
-                                    c.cursor_to_end = true;
-                                    new_len = c.composer_text.chars().count();
-                                }
-                                ctx.memory_mut(|m| m.request_focus(composer_id));
-                                set_composer_cursor_end(&ctx, composer_id, new_len);
-                            }
-                            if row_btn(ui, icons::IMAGE, t("Attach image or file…"), "⌘V", "chat-attach-file") {
-                                if let Some(c) = self.chats.get_mut(&pane_id) {
-                                    c.active_popover = ChatPopover::None;
-                                }
-                                self.actions.push(Action::ChatPickAttachment(pane_id));
-                            }
-                            let branch = self.can_branch_chat(pane_id);
-                            if branch {
-                                let (sep, _) = ui.allocate_exact_size(vec2(inner_w, 5.0), Sense::hover());
-                                ui.painter().hline(sep.x_range(), sep.center().y, Stroke::new(1.0, p.border));
-                            }
-                            if branch && row_btn(ui, icons::GIT_BRANCH, t("New branch session"), "", "chat-branch")
-                            {
-                                close_pop = true;
-                                self.actions.push(Action::ChatBranch(pane_id));
-                            }
-                        });
-                    });
-                #[cfg(debug_assertions)]
-                crate::devtest::record("chat-pop-attach", resp.response.rect);
-                if clicked_outside(&ctx, resp.response.rect, triggers.attach) {
-                    close_pop = true;
-                }
+            ChatPopover::Attach | ChatPopover::Effort | ChatPopover::Context => {
+                close_pop = self.composer_menu(&ctx, pane_id, composer_rect, composer_id, triggers, active);
             }
-
             ChatPopover::WorkMode => {
                 let anchor = triggers.work_mode;
                 let Some(chat) = self.chats.get(&pane_id) else { return };
@@ -3822,7 +3514,7 @@ impl App {
                 close_pop |= clicked_outside(&ctx,resp.response.rect,anchor);
             }
             ChatPopover::AgentModel | ChatPopover::Account(_) => {
-                close_pop = self.chat_model_popup(&ctx, pane_id, triggers.agent_model, &p);
+                close_pop = self.chat_model_popup(&ctx, pane_id, triggers.agent_model, composer_rect, &p);
             }
             ChatPopover::Mode => {
                 let (modes, current_mode) = match self.chats.get(&pane_id) {
@@ -4090,6 +3782,8 @@ struct ComposerTriggerRects {
     work_mode: Rect,
     attach: Rect,
     agent_model: Rect,
+    effort: Rect,
+    context: Rect,
     mode: Rect,
 }
 
@@ -4099,6 +3793,8 @@ impl Default for ComposerTriggerRects {
             work_mode: Rect::NOTHING,
             attach: Rect::NOTHING,
             agent_model: Rect::NOTHING,
+            effort: Rect::NOTHING,
+            context: Rect::NOTHING,
             mode: Rect::NOTHING,
         }
     }
@@ -6843,7 +6539,7 @@ fn paint_effort_bars(
     let step = width_and_gap.x + width_and_gap.y;
     let n = total_bars.clamp(1, 5) as usize;
     let heights_5 = [4.0f32, 6.0, 8.0, 10.0, 12.2];
-    let heights_4 = [4.5f32, 7.0, 9.5, 12.0];
+    let heights_4 = [5.0f32, 8.0, 11.0, 14.0];
     for idx in 0..n {
         let h = if n == 5 { heights_5[idx] } else { heights_4[idx] };
         let active = (idx as u8) < level;
@@ -6856,110 +6552,7 @@ fn paint_effort_bars(
     }
 }
 
-fn paint_up_arrow_vector(painter: &egui::Painter, center: egui::Pos2, col: Color32, stroke_w: f32) {
-    let cx = center.x;
-    let cy = center.y;
-    let tip = pos2(cx, cy - 4.7);
-    let left = pos2(cx - 4.3, cy - 0.3);
-    let right = pos2(cx + 4.3, cy - 0.3);
-    let bot = pos2(cx, cy + 4.8);
-    let stroke = Stroke::new(stroke_w, col);
-    painter.line_segment([pos2(cx, cy - 3.9), bot], stroke);
-    painter.line_segment([left, tip], stroke);
-    painter.line_segment([right, tip], stroke);
-    let cap_r = stroke_w * 0.48;
-    for pt in [tip, left, right, bot] {
-        painter.circle_filled(pt, cap_r, col);
-    }
-}
-
-fn paint_send_button(
-    ui: &mut Ui,
-    running: bool,
-    has_text: bool,
-    p: &style::Palette,
-    dark: bool,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
-    let hovered = resp.hovered();
-    if (running || has_text) && hovered {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let c = rect.center();
-    let painter = ui.painter();
-
-    if running {
-        let fill = if hovered { style::tint(p.err, dark) } else { p.subtle };
-        let ring = if hovered { style::soft(p.err, 0.55) } else { p.border_strong };
-        let fg = if hovered { p.err } else { p.text };
-        painter.rect_filled(rect, 10, fill);
-        painter.rect_stroke(rect, 10, Stroke::new(1.0, ring),StrokeKind::Inside);
-        let sq = Rect::from_center_size(c, vec2(8.5, 8.5));
-        painter.rect_filled(sq, CornerRadius::same(2), fg);
-    } else {
-        let fill = if hovered && has_text { Color32::from_rgb(82, 137, 255) } else { Color32::from_rgb(64, 120, 237) };
-        painter.rect_filled(rect, 10, fill);
-        paint_up_arrow_vector(painter, c, Color32::WHITE, 1.95);
-    }
-    resp
-}
-
-/// Paints a crisp 14×14 circular progress ring + percentage/token readout fed live from the agent SDK.
-fn paint_context_usage_ring(
-    ui: &mut Ui,
-    usage: &ContextUsage,
-    agent: AgentKind,
-    protocol: &str,
-    p: &style::Palette,
-) -> egui::Response {
-    let ratio = usage.fill_ratio();
-    let label = if let Some(r) = ratio {
-        let pct = r * 100.0;
-        if pct < 10.0 {
-            format!("{pct:.1}%")
-        } else {
-            format!("{pct:.0}%")
-        }
-    } else {
-        if usage.has_data() { format_tokens(usage.used_tokens.max(usage.session_total_tokens)) } else { String::new() }
-    };
-    let label = if ui.available_width() < 58.0 { String::new() } else { label };
-
-    let arc_col = match ratio {
-        Some(r) if r >= 0.90 => p.err,
-        Some(r) if r >= 0.72 => p.warn,
-        _ => p.accent_text,
-    };
-    let g = ui.painter().layout_no_wrap(label, FontId::proportional(12.0), p.text_faint);
-    let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(7), p.hover);
-    }
-
-    let c = pos2(if g.text().is_empty() { rect.center().x } else { rect.left()+11.0 }, rect.center().y);
-    let radius = 5.5;
-    ui.painter().circle_stroke(c, radius, Stroke::new(1.6, p.border_strong));
-
-    let sweep = ratio.unwrap_or_default().clamp(0.0, 1.0);
-    let segs = ((sweep * 28.0).ceil() as usize).max(4);
-    let start_ang = -std::f32::consts::FRAC_PI_2;
-    let pts: Vec<egui::Pos2> = (0..=segs)
-        .map(|k| {
-            let a = start_ang + sweep * std::f32::consts::TAU * (k as f32 / segs as f32);
-            pos2(c.x + a.cos() * radius, c.y + a.sin() * radius)
-        })
-        .collect();
-    ui.painter().add(egui::Shape::line(pts, Stroke::new(1.8, arc_col)));
-
-    let fg = if resp.hovered() { p.text } else { p.text_faint };
-    let g_draw = ui.painter().layout_no_wrap(g.text().to_string(), style::mono(10.5), fg);
-    ui.painter().galley(
-        pos2(rect.left() + 7.0 + 13.0 + 5.5, rect.center().y - g_draw.size().y * 0.5),
-        g_draw,
-        fg,
-    );
-
+fn context_tooltip(usage: &ContextUsage, agent: AgentKind, protocol: &str) -> String {
     let mut tip_lines = Vec::new();
     if usage.window_tokens > 0 {
         let pct = usage.fill_ratio().unwrap_or(0.0) * 100.0;
@@ -6990,7 +6583,7 @@ fn paint_context_usage_ring(
         tip_lines.push(format!("Session cost: {}", format_cost_usd(cost)));
     }
     tip_lines.push(format!("Live via {} ({protocol})", agent.label()));
-    resp.on_hover_text(tip_lines.join("\n"))
+    tip_lines.join("\n")
 }
 
 /// Editorial turn footer: `[Logo] Model · Effort · 3.9s · 15.9k tok` + rich SDK hover tooltip + Retry & Copy buttons.

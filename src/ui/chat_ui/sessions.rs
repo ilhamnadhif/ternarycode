@@ -72,6 +72,10 @@ impl App {
     pub(super) fn chat_sessions_popup(&mut self, ctx: &egui::Context, pane: PaneId, p: &style::Palette) -> bool {
         let Some(project) = self.panes.get(&pane).map(|pn| pn.project) else { return true };
         let rows = self.chat_session_rows(pane);
+        let can_branch = self.can_branch_chat(pane);
+        let can_delegate = self.team.link(pane).is_none();
+        let mut branch = false;
+        let mut delegate = false;
         let roles: std::collections::HashMap<_, _> = rows.iter().filter_map(|row| row.live_pane)
             .map(|id| (id, self.session_role(id))).collect();
         let role = |row: &ProjectSessionItem| row.live_pane.and_then(|id| roles.get(&id).copied());
@@ -81,13 +85,24 @@ impl App {
         let screen = ctx.content_rect();
         let width = (screen.width() - 34.0).clamp(180.0, 342.0);
         let pos = anchor.left_bottom() + vec2(0.0, 6.0);
-        let max_h = (screen.bottom() - pos.y - 72.0).clamp(90.0, 348.0);
+        let max_h = (screen.bottom() - pos.y - 148.0).clamp(90.0, 348.0);
         let mut selected = None;
         let popup = egui::Area::new(Id::new(("chat-pop-sessions", pane)))
             .order(Order::Foreground).fixed_pos(pos).movable(false).show(ctx, |ui| {
                 popover_frame(p).show(ui, |ui| {
                     ui.set_width(width);
                     ui.spacing_mut().item_spacing.y = 2.0;
+                    for (available,icon,label,tag,clicked) in [
+                        (can_branch,icons::GIT_BRANCH,t("New branch session"),"chat-branch",&mut branch),
+                        (can_delegate,icons::ARROW_ELBOW_DOWN_RIGHT,t("Delegate to agent"),"chat-delegate",&mut delegate)
+                    ] {
+                        if !available { continue; }
+                        let (r,_) = ui.allocate_exact_size(vec2(width,32.0),Sense::hover());
+                        *clicked = composer::button(ui,pane,tag,r,false).clicked();
+                        ui.painter().text(r.left_center()+vec2(17.0,0.0),Align2::CENTER_CENTER,icon,style::icon_font(16.0),p.text_muted);
+                        ui.painter().text(r.left_center()+vec2(35.0,0.0),Align2::LEFT_CENTER,label,style::medium(13.0),p.text);
+                    }
+                    if can_branch || can_delegate { ui.separator(); }
                     let search_id = Id::new(("chat-session-search", pane));
                     if std::mem::take(&mut c.focus_session_filter) {
                         ctx.memory_mut(|m| m.request_focus(search_id));
@@ -177,6 +192,8 @@ impl App {
             });
         #[cfg(debug_assertions)]
         crate::devtest::record("chat-pop-sessions", popup.response.rect);
+        if branch { self.actions.push(Action::ChatBranch(pane)); return true; }
+        if delegate { self.delegate_session(pane); return true; }
         if let Some(row) = selected {
             // Focusing a live pane must never cause an account transfer, even across Codex profiles.
             match row.live_pane {

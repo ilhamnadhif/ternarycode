@@ -109,9 +109,9 @@ pub enum Action {
     MoveBrowserTab { project: ProjectId, from: usize, to: usize },
     /// Switches the Center Stage to an open file tab.
     SelectStageFile(PathBuf),
-    /// Switches the Center Stage to an open tool tab (Diff, History detail, or Service logs).
+    /// Switches the Center Stage to an open tool tab (Diff or History detail).
     SelectStageTool(crate::project::StageTool),
-    /// Closes a Center Stage tool tab (Diff, History detail, or Service logs).
+    /// Closes a Center Stage tool tab (Diff or History detail).
     CloseStageTool(crate::project::StageTool),
     /// Toggles showing the active Terminal pane split beside the active Center Stage document/tool tab.
     ToggleStageSplit,
@@ -255,8 +255,6 @@ pub enum Action {
     Review,
     /// Opens Commit History & GitHub/GitLab integration in the Code stage.
     History,
-    /// Opens Dev Services (`.ternarycode.toml` `[services]`) in the right panel.
-    ShowServices,
     /// ⇧⌘C: the commit box of the project in view (Review's Changes, its message focused).
     Commit,
     /// The pull request of the branch in view, in the Browser panel.

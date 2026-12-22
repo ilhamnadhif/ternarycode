@@ -1,14 +1,12 @@
 /* Slate (v0.3.44), the exact design system of TernaryCode drawn in HTML for the live preview.
    Matches src/ui/kit.rs (sculpted metallic folders), src/ui/sidebar.rs (Active/Idle groups +
-   Conductor rounded tree elbows), src/ui/focus.rs (top bar + 5 panel toggles), and statusbar.rs. */
+   Conductor rounded tree elbows), src/ui/focus.rs (top bar + 4 panel toggles), and statusbar.rs. */
 
 const I = (n, cls = '') => { const cp = window.PH[n]; if (!cp) { console.warn('icon', n); return ''; } return `<i class="ph ${cls}">&#x${cp.toString(16)};</i>`; };
 const IF = (n, cls = '') => { const cp = window.PH[n]; if (!cp) { console.warn('icon', n); return ''; } return `<i class="phf ${cls}">&#x${cp.toString(16)};</i>`; };
 const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const THEME = () => (document.documentElement.dataset.theme === 'light' ? 'light' : 'dark');
 
-/* Phosphor PLUGS icon (PanelTab::Services) as crisp inline SVG */
-const PLUGS_SVG = `<svg width="16" height="16" viewBox="0 0 256 256" fill="none" stroke="currentColor" stroke-width="18" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M144 144l-32-32"/><path d="M232 24l-24 24"/><path d="M24 232l24-24"/><path d="M132 100l24-24a24 24 0 0 1 33.94 0l14.06 14.06a24 24 0 0 1 0 33.94l-24 24"/><path d="M156 124l-24 24a24 24 0 0 1-33.94 0L84 133.94a24 24 0 0 1 0-33.94l24-24"/><path d="M116 140l-20 20"/><path d="M140 116l20-20"/></svg>`;
 
 /* ------------------------------------------------------------------ sculpted metallic folder (src/ui/kit.rs:1173) */
 const FOLDER_PAL = {
@@ -150,7 +148,6 @@ function projectBar(o) {
     ['changes', 'git-diff'],
     ['files', 'folder-simple'],
     ['history', 'clock-counter-clockwise'],
-    ['services', null, PLUGS_SVG, o.server ? 'ok' : ''],
     ['browser', 'globe-simple'],
   ].map(([k, i, svg, dot]) => ib(i, { on: o.panel === k, svg, dot })).join('');
   return `<header class="k-pbar">

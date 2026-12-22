@@ -146,7 +146,6 @@ impl App {
         let open = self.panel_tab(pid);
         let changed = self.project(pid).and_then(|x| x.git.as_ref()).map_or(0, |g| g.changed);
         let agent_page = matches!(self.browser_button_state(), Some(super::browser_ui::WebButton::Agent(..)));
-        let services_running = self.running_services_count(pid) > 0;
         let group = ui
             .scope(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -172,7 +171,6 @@ impl App {
                     let indicator = match tab {
                         super::panel::PanelTab::Changes if changed > 0 => Some(style::pal(ui).accent),
                         super::panel::PanelTab::Browser if agent_page => Some(style::pal(ui).info),
-                        super::panel::PanelTab::Services if services_running => Some(style::pal(ui).ok),
                         _ => None,
                     };
                     if let Some(color) = indicator {
@@ -261,16 +259,11 @@ impl App {
                 (i, label, waiting, doing, tab.focused, progress, web, agent)
             })
             .collect();
-        let mut servers: Vec<(String, String)> = self
+        let servers: Vec<(String, String)> = self
             .project_servers(pid)
             .into_iter()
             .map(|(id, s)| (s.url, self.panes.get(&id).map(|p| p.label()).unwrap_or_default()))
             .collect();
-        for (url, label) in self.project_service_urls(pid) {
-            if !servers.iter().any(|(u, _)| *u == url) {
-                servers.push((url, label));
-            }
-        }
         let letters = project.letters();
         let changed = git.as_ref().map_or(0, |g| g.changed);
         // The branch's pull / merge request (read with gh or glab), while it is open.
@@ -610,7 +603,7 @@ impl App {
                                 r.on_hover_text(tip);
                             }
 
-                            // 3) Open Stage Tool tabs (Diff, History detail, Service logs)
+                            // 3) Open Stage Tool tabs (Diff or History detail)
                             for (ti, tool) in stage_tools.iter().enumerate() {
                                 let on = stage_view == tool.view();
                                 let (icon, icon_col, label, tip, dev_id) = self.stage_tool_meta(pid, tool, &p);
@@ -697,7 +690,7 @@ impl App {
         }
     }
 
-    /// Renders a non-terminal Center Stage tab (Code Editor, Full-width Diff, History Detail, or Service Logs).
+    /// Renders a non-terminal Center Stage tab (Code Editor, Full-width Diff, or History Detail).
     fn render_stage_content(&mut self, ui: &mut Ui, pid: tc_core::ProjectId, area: Rect, view: &crate::project::StageView) {
         ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
             ui.set_clip_rect(area.intersect(ui.clip_rect()));
@@ -712,9 +705,6 @@ impl App {
                 }
                 crate::project::StageView::HistoryDetail => {
                     self.history_stage_detail(ui, pid);
-                }
-                crate::project::StageView::ServiceLogs(name) => {
-                    self.services_stage_logs(ui, pid, name);
                 }
             }
         });
@@ -779,25 +769,10 @@ impl App {
                     "stage-tab:history".into(),
                 )
             }
-            crate::project::StageTool::ServiceLogs(name) => {
-                let status = self
-                    .services
-                    .get(&pid)
-                    .and_then(|ps| ps.runtimes.iter().find(|r| r.spec.name == *name))
-                    .map(|r| r.status);
-                let col = match status {
-                    Some(crate::services::ServiceStatus::Running) => p.ok,
-                    Some(crate::services::ServiceStatus::Failed(_)) => p.err,
-                    _ => p.text_muted,
-                };
-                let label = format!("{} · {name}", t("Logs"));
-                let tip = tf("Service logs: {}", &[name]);
-                (icons::LIGHTNING, col, label, tip, format!("stage-tab:service:{name}"))
-            }
         }
     }
 
-    /// Right-side control on the 40 px Center Stage tab strip when viewing a Code/Diff/History/Logs tab:
+    /// Right-side control on the 40 px Center Stage tab strip when viewing a Code/Diff/History tab:
     /// a 1-click toggle to show the active Terminal split beside it (or full width).
     fn stage_strip_doc_right(&mut self, ui: &mut Ui, strip_row: Rect, split_on: bool) -> f32 {
         let cy = strip_row.center().y;
@@ -2448,7 +2423,7 @@ fn stage_file_tab(
     (resp, closed)
 }
 
-/// An open non-file tool tab (Changes diff, History detail, or Service logs) inside the unified Center Stage tab strip.
+/// An open non-file tool tab (Changes diff or History detail) inside the unified Center Stage tab strip.
 fn stage_tool_tab(
     ui: &mut Ui,
     pid: tc_core::ProjectId,

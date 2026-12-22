@@ -505,7 +505,6 @@ impl App {
             }
             add(icons::GIT_DIFF, t("Review Changes…"), Action::Review);
             add(icons::CLOCK_COUNTER_CLOCKWISE, t("Commit History"), Action::History);
-            add(icons::PLUGS, t("Dev Services"), Action::ShowServices);
             add(icons::GIT_PULL_REQUEST, t("Commit…"), Action::Commit);
             // The branch's pull / merge request, once it is known.
             if let Some(s) = self.active.and_then(|id| self.ship.get(&id))
