@@ -287,7 +287,7 @@ impl App {
             .map(|c| {
                 let wrap_w = dock.text_width(col_w);
                 let text_for_measure = if let Some(d) = &c.dictation {
-                    d.text(&c.composer_text)
+                    d.preview(&c.composer_text)
                 } else if c.composer_text.is_empty() {
                     "A".to_string()
                 } else {

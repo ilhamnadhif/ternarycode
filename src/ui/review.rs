@@ -88,6 +88,7 @@ pub struct BranchView {
 }
 
 pub struct Review {
+    needs_git: bool,
     /// The project reviewed (Review follows the project in view).
     pub project: ProjectId,
     /// The pane whose agent run and per-turn checkpoints are shown in `Base::Run`.
@@ -143,6 +144,7 @@ fn next_work() -> u64 {
 
 /// Results of review work done off the UI thread.
 pub enum ReviewMsg {
+    NoRepository(u64),
     Loaded {
         load: u64,
         root: PathBuf,
@@ -226,7 +228,7 @@ impl App {
 
     fn open_review_inner(&mut self, base: Option<Base>, from_agent: bool, checkpoint: Option<u64>) {
         let Some(project) = self.active_project() else { return };
-        let (folder, name, project_id) = (project.path.clone(), project.name.clone(), project.id);
+        let (folder, project_id) = (project.path.clone(), project.id);
         let pane = self.current_pane();
         let pane_ref = pane.and_then(|id| self.panes.get(&id));
         let run = pane_ref.and_then(|p| {
@@ -263,6 +265,7 @@ impl App {
         let load = next_work();
         self.review_close = false;
         self.review = Some(Review {
+            needs_git: false,
             project: project_id,
             pane,
             checkpoint: effective_cp,
@@ -296,10 +299,14 @@ impl App {
         let ctx = self.ctx.clone();
         self.rt.spawn_blocking(move || {
             // Even finding the repository runs git: not on the UI thread.
-            let root = tc_git::repo_root(&folder);
-            let head_short = root.as_ref().and_then(|r| tc_git::worktree::commit_line(r, "HEAD")).map(|(short, _)| short);
+            let Some(root) = tc_git::repo_root(&folder) else {
+                let _ = tx.send(AppMsg::Review(ReviewMsg::NoRepository(load)));
+                ctx.request_repaint();
+                return;
+            };
+            let head_short = tc_git::worktree::commit_line(&root, "HEAD").map(|(short, _)| short);
             let result = (|| {
-                let root = root.as_ref().ok_or_else(|| tf("{} is not a git repository.", &[&name]))?;
+                let root = &root;
                 let (head, now) = tc_git::worktree_vs_head(root)?;
                 let head_tree = match &head {
                     Some(h) => h.clone(),
@@ -377,7 +384,6 @@ impl App {
                 let chosen = if chosen == Base::Branch && branch.is_none() { Base::Head } else { chosen };
                 Ok::<_, String>((from, to, files, branch, chosen, counts, fell_back, uncommitted))
             })();
-            let root = root.unwrap_or(folder);
             let msg = match result {
                 Ok((from, to, files, branch, base, counts, fell_back, uncommitted)) => {
                     ReviewMsg::Loaded { load, root, from, to, files: Ok(files), branch: branch.map(Box::new), base, counts, fell_back, uncommitted, head_short }
@@ -409,6 +415,12 @@ impl App {
     pub fn on_review_msg(&mut self, msg: ReviewMsg) {
         let Some(r) = self.review.as_mut() else { return };
         match msg {
+            ReviewMsg::NoRepository(load) => {
+                if load == r.load {
+                    r.loading = false;
+                    r.needs_git = true;
+                }
+            }
             ReviewMsg::Loaded { load, root, from, to, files, branch, base, counts, fell_back, uncommitted, head_short } => {
                 if load != r.load {
                     return;
@@ -495,7 +507,12 @@ impl App {
         let count = |b: Base| r.counts.iter().find(|(x, _)| *x == b).map(|(_, n)| *n);
         // Since the last commit counts as "N changed" does (git status: a new folder is one).
         let head = self.project(r.project).and_then(|p| p.git.as_ref()).map(|g| g.changes.len()).or(count(Base::Head));
-        let mut out = vec![(Base::Head, t("Since last commit").to_string(), t("Last commit").to_string(), head)];
+        let (title, label) = if !r.loading && r.head_short.is_none() {
+            (t("First commit"), t("First commit"))
+        } else {
+            (t("Since last commit"), t("Last commit"))
+        };
+        let mut out = vec![(Base::Head, title.to_string(), label.to_string(), head)];
         if let Some((_, base)) = &r.worktree {
             out.push((Base::Branch, tf("Since branched from {}", &[base]), base.clone(), count(Base::Branch)));
         }
@@ -540,14 +557,34 @@ impl App {
                         t("Branch").to_string(),
                     ),
                     Base::Head => (
-                        t("Since last commit").to_string(),
+                        long.clone(),
                         r.head_short.as_ref().map(|s| format!("HEAD {s}")).unwrap_or_default(),
-                        t("Last commit").to_string(),
+                        short.clone(),
                     ),
                 };
                 Since { base: *b, title, sub, label, tip: long.clone(), count: *count }
             })
             .collect()
+    }
+
+    fn review_git_setup(&mut self, ui: &mut Ui, pid: ProjectId) {
+        let Some(project) = self.project(pid) else { return };
+        let (title, help, label, action) = if project.missing || project.worktree.is_some() || project.git.is_some() {
+            (t("Repository unavailable"), t("Check the project folder and Git installation."), t("Refresh"), Action::Review)
+        } else if crate::project::can_init_git(&project.path) {
+            (t("Start tracking changes"), t("Initialize Git here, then make your first commit to use worktrees."),
+                t("Initialize Git…"), Action::InitGit(pid))
+        } else {
+            (t("Choose a project folder"), t("Open a specific project to track its changes without including personal files."),
+                t("Add project…"), Action::AddProject)
+        };
+        let Some(button) = kit::empty_state_at(ui, ui.max_rect(), icons::GIT_BRANCH, title, help, Some((None, label, None))) else { return };
+        #[cfg(debug_assertions)]
+        crate::devtest::record("review-git-setup", button.rect);
+        if button.clicked() {
+            if matches!(action, Action::Review) { self.open_review(None); }
+            else { self.actions.push(action); }
+        }
     }
 
     /// Changes, in the code panel: what the changes are counted since, the files (each in or out
@@ -564,6 +601,14 @@ impl App {
         let Some(r) = self.review.as_ref() else { return };
         let pid = r.project;
         let p = style::pal(ui);
+        if r.needs_git {
+            if self.project(pid).is_some_and(|p| p.stage_view == crate::project::StageView::ChangesDiff) {
+                centered(ui, body, t("No repository connected"), p.text_faint);
+            } else {
+                self.review_git_setup(ui, pid);
+            }
+            return;
+        }
         let who = r.run.as_ref().map(|(agent, _, _)| agent.clone());
         let base = r.base;
         let branch = r.branch.clone();
@@ -790,6 +835,7 @@ impl App {
         } else if nfiles == 0 {
             let msg = match base {
                 Base::Run => t("No files changed in this run yet"),
+                Base::Head if self.review.as_ref().is_some_and(|r| r.head_short.is_none()) => t("No files to commit yet"),
                 Base::Head => t("No changes since the last commit"),
                 Base::Branch => t("Nothing changed on this branch"),
             };
@@ -814,6 +860,7 @@ impl App {
             return;
         }
         let Some(r) = self.review.as_ref() else { return };
+        if r.needs_git { return self.review_git_setup(ui, pid); }
         let wide = body.width() >= 640.0;
         let who = r.run.as_ref().map(|(agent, _, _)| agent.clone());
         let run_age = r.run.as_ref().map(|(_, at, _)| super::status::age(*at));
@@ -881,6 +928,9 @@ impl App {
                     let button = (head_count > 0).then(|| crate::i18n::count(head_count, t("Show the change"), t("Show the {} changes")));
                     show_head = empty_state(ui, body, icons::SPARKLE, &title, &sub, button.as_deref());
                 }
+                Base::Head if r.head_short.is_none() => {
+                    empty_state(ui, body, icons::GIT_BRANCH, t("Ready for your first commit"), t("Add project files, then commit them in Changes to enable worktrees."), None);
+                }
                 Base::Head => {
                     empty_state(ui, body, icons::CHECK_CIRCLE, t("No changes since the last commit"), t("What agents change shows up here."), None);
                 }
@@ -902,6 +952,7 @@ impl App {
         let body = ui.max_rect();
         let Some(r) = self.review.as_ref() else { return };
         let p = style::pal(ui);
+        if r.needs_git { return self.review_git_setup(ui, r.project); }
         let wide = body.width() >= WIDE_W;
         let who = r.run.as_ref().map(|(agent, _, _)| agent.clone());
         let run_age = r.run.as_ref().map(|(_, at, _)| super::status::age(*at));
@@ -1278,6 +1329,9 @@ impl App {
                     };
                     let button = (head_count > 0).then(|| crate::i18n::count(head_count, t("Show the change"), t("Show the {} changes")));
                     show_head = empty_state(ui, diff_rect, icons::SPARKLE, &title, &sub, button.as_deref());
+                }
+                Base::Head if r.head_short.is_none() => {
+                    empty_state(ui, diff_rect, icons::GIT_BRANCH, t("Ready for your first commit"), t("Add project files, then commit them in Changes to enable worktrees."), None);
                 }
                 Base::Head => {
                     empty_state(ui, diff_rect, icons::CHECK_CIRCLE, t("No changes since the last commit"), t("What agents change shows up here."), None);

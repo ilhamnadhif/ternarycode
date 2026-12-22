@@ -41,6 +41,7 @@ pub fn since_start() -> Option<Duration> {
 /// Extra messages to the UI thread besides the panes' own.
 pub enum AppMsg {
     Git(ProjectId, Option<GitInfo>, crate::project::Kind),
+    GitInitialized(ProjectId, PathBuf, Result<(), String>),
     /// A file's lines that differ from a base (for the marks beside its line numbers), and
     /// what they were worked out for.
     LineMarks(PathBuf, String, Vec<tc_git::LineMark>),
@@ -181,6 +182,7 @@ pub struct RunOptions {
 }
 
 pub enum Dialog {
+    InitGit(ProjectId, PathBuf),
     Impact { project: ProjectId, path: PathBuf, revision: u64, at: usize },
     WorkerMessage { parent: PaneId, child: PaneId, generation: u64, question: Option<String>, text: String, error: String },
     /// The folder typed, a name, the preset to run once it is added (0 = none), and what was
@@ -1712,6 +1714,19 @@ impl App {
         self.save_due = Some(Instant::now() + Duration::from_millis(800));
     }
 
+    pub fn initialize_git(&mut self, ctx: &egui::Context, id: ProjectId, folder: PathBuf) {
+        if !self.project(id).is_some_and(|p| p.path == folder && !p.missing && p.git.is_none() && p.worktree.is_none()) {
+            return;
+        }
+        self.dispatch(ctx, Action::SelectProject(id));
+        let (tx, ctx) = (self.app_tx.clone(), self.ctx.clone());
+        self.rt.spawn_blocking(move || {
+            let result = tc_git::init_project(&folder, &paths::home_dir());
+            let _ = tx.send(AppMsg::GitInitialized(id, folder, result));
+            ctx.request_repaint();
+        });
+    }
+
     /// Refreshes a project's git summary off the UI thread. One `git status` per project runs
     /// at a time: asking while one runs repeats it once when it is done (big repositories can
     /// take longer than the changes that ask for it).
@@ -2558,6 +2573,23 @@ impl App {
                     {
                         pal.files = files;
                         pal.loading = false;
+                    }
+                }
+                AppMsg::GitInitialized(id, folder, result) => {
+                    if self.project(id).is_some_and(|p| p.path == folder) {
+                        self.refresh_git(id);
+                        match result {
+                            Ok(()) => {
+                                self.worktree_facts.remove(&folder);
+                                if self.active == Some(id) {
+                                    self.open_review(None);
+                                    self.ship_load(id);
+                                } else {
+                                    self.toast(t("Git initialized. Review the files in Changes before making your first commit.").into());
+                                }
+                            }
+                            Err(e) => self.toast_err(tf("Could not initialize Git. {}", &[&e])),
+                        }
                     }
                 }
                 AppMsg::Git(id, info, kind) => {
@@ -4605,6 +4637,14 @@ impl App {
             _ => {}
         }
         match action {
+            Action::InitGit(id) => {
+                let Some(p) = self.project(id).filter(|p| !p.missing && p.git.is_none() && p.worktree.is_none()) else { return };
+                if crate::project::can_init_git(&p.path) {
+                    self.dialog = Some(Dialog::InitGit(id, p.path.clone()));
+                } else {
+                    self.dispatch(ctx, Action::AddProject);
+                }
+            }
             Action::AddProject => {
                 self.dialog = Some(Dialog::AddProject {
                     path: String::new(),
@@ -5240,7 +5280,7 @@ impl App {
                     self.worktree_facts.clear();
                     let root = self.active.and_then(|id| self.root_project(id));
                     let on = worktree_requested || root.is_some_and(|r| r.new_worktree && r.git.is_some() && !r.missing);
-                    let wt = crate::worktree::Form { on, ..Default::default() };
+                    let wt = crate::worktree::Form { on, quick: worktree_requested, ..Default::default() };
                     let place = if self.run_dialog_idle_pane().is_some() && self.last_agent_place == 3 {
                         0
                     } else {

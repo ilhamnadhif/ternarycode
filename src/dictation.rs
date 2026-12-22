@@ -11,7 +11,7 @@ mod native {
     use std::ffi::{CStr, c_char, c_void};
     unsafe extern "C" {
         fn tc_voice_start() -> *mut c_void;
-        fn tc_voice_poll(handle: *mut c_void, text: *mut *const c_char, peak: *mut f32) -> i32;
+        fn tc_voice_poll(handle: *mut c_void, text: *mut *const c_char, peak: *mut f32, failure: *mut *const c_char) -> i32;
         fn tc_voice_drop(handle: *mut c_void);
     }
     pub struct Capture(*mut c_void);
@@ -22,21 +22,29 @@ mod native {
             Self(unsafe { tc_voice_start() })
         }
 
-        pub fn poll(&self, partial: &mut String) -> Result<(i32,f32), &'static str> {
+        pub fn poll(&self, partial: &mut String) -> Result<(i32,f32), String> {
             let mut text = std::ptr::null();
             let mut peak = 0.0;
+            let mut failure = std::ptr::null();
             // Speech callbacks also run on the main queue. Copy before returning to it.
-            let state = unsafe { tc_voice_poll(self.0, &mut text, &mut peak) };
+            let state = unsafe { tc_voice_poll(self.0, &mut text, &mut peak, &mut failure) };
             if !text.is_null() {
                 *partial = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
             }
-            match state {
-                0..=2 => Ok((state,peak)),
-                3 => Err(t("Allow Microphone and Speech Recognition for TernaryCode in System Settings.")),
-                4 => Err(t("Speech recognition or the microphone is unavailable. Check the input device and system language.")),
-                6 => Err(t("Open the installed TernaryCode app to use dictation.")),
-                _ => Err(t("Dictation stopped. Check the microphone and try again.")),
-            }
+            let message = match state {
+                0..=2 => return Ok((state,peak)),
+                3 => t("Allow Speech Recognition for TernaryCode in System Settings → Privacy & Security."),
+                4 => t("Speech recognition is unavailable. Check your dictation language in System Settings."),
+                6 => t("Open the installed TernaryCode app to use dictation."),
+                7 => t("Allow Microphone for TernaryCode in System Settings → Privacy & Security."),
+                8 => t("Check the microphone in System Settings → Sound → Input."),
+                9 => t("No speech detected. Try speaking closer to the microphone."),
+                _ => t("Dictation stopped."),
+            };
+            if failure.is_null() { return Err(message.to_owned()); }
+            // The native object owns both strings until the capture is dropped.
+            let detail = unsafe { CStr::from_ptr(failure) }.to_string_lossy();
+            Err(format!("{message} {detail}"))
         }
     }
     impl Drop for Capture {
@@ -57,6 +65,9 @@ pub struct Dictation {
     pub samples: [f32; 128],
     #[cfg(target_os = "macos")]
     last_sample: Instant,
+    pub error: Option<String>,
+    #[cfg(debug_assertions)]
+    simulated: bool,
     pub pending: bool,
     pub visible: bool,
 }
@@ -66,6 +77,9 @@ impl Dictation {
         #[cfg(target_os = "macos")]
         return Ok(Some(Self {
             capture: Some(native::Capture::start()),
+            error: None,
+            #[cfg(debug_assertions)]
+            simulated: false,
             committed: String::new(), partial: String::new(), started: None,
             elapsed: Duration::ZERO, samples: [0.0;128], last_sample: Instant::now(), pending: true, visible: true,
         }));
@@ -90,8 +104,8 @@ impl Dictation {
     }
 
     #[cfg(debug_assertions)]
-    pub fn fixture() -> Self {
-        Self {
+    pub fn fixture(failed: bool) -> Self {
+        let mut d = Self {
             #[cfg(target_os = "macos")]
             capture: None,
             committed: String::new(), partial: "Check the mobile layout.".to_owned(),
@@ -99,8 +113,28 @@ impl Dictation {
             samples: std::array::from_fn(|i| ((i as f32*0.42).sin()*(i as f32*0.1).cos()).abs()),
             #[cfg(target_os = "macos")]
             last_sample: Instant::now(),
-            pending: false, visible: true,
+            pending: false, visible: true, error: None, simulated: true,
+        };
+        if failed {
+            d.partial.clear();
+            d.fail(t("No speech detected. Try speaking closer to the microphone.").into());
         }
+        d
+    }
+
+    #[cfg(any(target_os = "macos", debug_assertions))]
+    fn fail(&mut self, message: String) {
+        self.suspend();
+        self.error = Some(message);
+    }
+
+    pub fn preview(&self, draft: &str) -> String {
+        let mut text = self.text(draft);
+        if let Some(message) = &self.error {
+            if !text.is_empty() { text.push('\n'); }
+            text.push_str(message);
+        }
+        text
     }
 
     pub fn text(&self, draft: &str) -> String {
@@ -132,6 +166,14 @@ impl Dictation {
     }
 
     pub fn resume(&mut self) {
+        self.error = None;
+        #[cfg(debug_assertions)]
+        if self.simulated {
+            self.started = Some(Instant::now());
+            self.partial = "Check the mobile layout.".to_string();
+            #[cfg(target_os = "macos")]
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
             self.capture = Some(native::Capture::start());
@@ -139,10 +181,13 @@ impl Dictation {
         }
     }
 
-    pub fn poll(&mut self) -> Result<(), &'static str> {
+    pub fn poll(&mut self) {
         #[cfg(target_os = "macos")]
         if let Some(capture) = &self.capture {
-            let (state,level) = capture.poll(&mut self.partial)?;
+            let (state,level) = match capture.poll(&mut self.partial) {
+                Ok(sample) => sample,
+                Err(message) => return self.fail(message),
+            };
             if state==2 { self.suspend(); }
             if state==1 {
                 self.pending = false;
@@ -154,6 +199,24 @@ impl Dictation {
                 }
             }
         }
-        Ok(())
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recognition_error_preserves_text_without_inserting_the_error() {
+        let mut d = Dictation::fixture(false);
+        d.fail("Input disconnected".to_owned());
+        d.suspend();
+        assert!(d.paused());
+        assert!(d.preview("Draft").ends_with("Input disconnected"));
+        assert_eq!(d.text("Draft"), "Draft Check the mobile layout.");
+        d.resume();
+        assert!(d.error.is_none());
+        d.partial = "Then check desktop.".into();
+        assert_eq!(d.text("Draft"), "Draft Check the mobile layout. Then check desktop.");
     }
 }

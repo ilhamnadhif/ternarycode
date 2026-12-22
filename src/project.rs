@@ -644,6 +644,11 @@ pub fn from_saved(l: &SavedLayout) -> Layout {
     }
 }
 
+/// Projects store canonical paths. The worker checks the resolved path again before init.
+pub fn can_init_git(path: &Path) -> bool {
+    path.is_absolute() && path.parent().is_some() && !crate::paths::home_dir().starts_with(path)
+}
+
 /// Branch, changed files and which files under the project changed, from `git status` (run
 /// off the UI thread).
 pub fn git_info(path: &Path) -> Option<GitInfo> {
@@ -839,6 +844,16 @@ mod tests {
             }),
         };
         assert_eq!(from_saved(&to_saved(&l)), l);
+    }
+
+    #[test]
+    fn git_setup_requires_a_specific_project_folder() {
+        let home = crate::paths::home_dir();
+        for ancestor in home.ancestors() {
+            assert!(!can_init_git(ancestor));
+        }
+        assert!(can_init_git(&home.join("my-project")));
+        assert!(!can_init_git(Path::new(".")));
     }
 
     #[test]

@@ -125,6 +125,27 @@ pub fn repo_root(path: &Path) -> Option<PathBuf> {
     (!line.is_empty()).then(|| path_from_bytes(line))
 }
 
+/// Initialize an existing project folder without staging any files. Refuse to
+/// reinitialize a repository or create a nested one, even after a stale UI check.
+pub fn init_project(dir: &Path, home: &Path) -> Result<(), String> {
+    let dir = dir.canonicalize().map_err(|e| e.to_string())?;
+    let home = home.canonicalize().map_err(|e| e.to_string())?;
+    if !dir.is_dir() || dir.parent().is_none() || home.starts_with(&dir) {
+        return Err("Choose a project folder outside the root of your home directory.".into());
+    }
+    for parent in dir.ancestors() {
+        match fs::symlink_metadata(parent.join(".git")) {
+            Ok(_) => return Err("This folder already belongs to a Git repository.".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    if run(git(&dir).args(["rev-parse", "--git-dir"])).is_ok() {
+        return Err("This folder already belongs to a Git repository.".into());
+    }
+    run(git(&dir).arg("init")).map(|_| ())
+}
+
 /// Records the current working tree of the repository at `root` as a tree object, without
 /// changing the repository: not the index, refs, stash, config or any file in the working tree.
 ///
@@ -692,6 +713,32 @@ fn create_private_dir() -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn init_only_creates_a_repository_in_a_project_folder() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().join("home");
+        let project = home.join("project");
+        let child = project.join("src");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(project.join(".env"), "PRIVATE=1").unwrap();
+        assert!(init_project(&home, &home).is_err());
+        assert!(init_project(scratch.path(), &home).is_err());
+        assert!(!home.join(".git").exists());
+        init_project(&project, &home).unwrap();
+        assert!(worktree::head(&project).is_none());
+        assert!(run(git(&project).arg("ls-files")).unwrap().is_empty());
+        assert!(init_project(&project, &home).is_err());
+        assert!(init_project(&child, &home).is_err());
+        assert!(!child.join(".git").exists());
+        run(git(&project).args(["-c", "user.name=Test", "-c", "user.email=t@example.org",
+            "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Initial"])).unwrap();
+        let base = worktree::current_branch(&project).unwrap();
+        let other = home.join("other");
+        worktree::add(&project, &other, "tc/test", &base).unwrap();
+        assert_eq!(worktree::head(&project), worktree::head(&other));
+        assert!(!other.join(".env").exists());
+    }
 
     #[test]
     fn temp_index_copies_with_mtime_and_cleans_up() {

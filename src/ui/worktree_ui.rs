@@ -101,6 +101,24 @@ impl App {
         }
     }
 
+    pub(super) fn worktree_agent_row(&self, ui: &mut Ui, names: &[&str], selected: usize, account: Option<&str>, agent: Option<AgentKind>) -> Option<usize> {
+        let p = style::pal(ui);
+        let mut next = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let (r, _) = ui.allocate_exact_size(vec2(LABEL_W, 30.0), Sense::hover());
+            ui.painter().text(r.left_center(), Align2::LEFT_CENTER, t("Agent"), FontId::proportional(style::SMALL), p.text_muted);
+            next = kit::select(ui, "worktree-agent", names[selected], names, 150.0);
+            let bypass = agent.is_some_and(|a| self.default_chat_mode_for(a).is_some());
+            let mut info = account.unwrap_or(t("Default account")).to_owned();
+            if bypass { info = format!("{info} · {}", t("Bypass")); }
+            let w = ui.available_width();
+            cut(ui, &info, FontId::proportional(style::SMALL), if bypass { p.warn } else { p.text_muted }, w)
+                .on_hover_text(if bypass { t("The agent runs every tool without asking you.") } else { t("Uses saved Run Agent settings.") });
+        });
+        next
+    }
+
     /// Run Agent's new worktree: its name (and so its branch), the branch it starts from, its
     /// folder, the project's setup (Edit… opens it), and a notice on changes not committed in
     /// the project (they stay there). Returns whether Edit… was clicked.
@@ -121,20 +139,21 @@ impl App {
         let mut edit = false;
         let folder = self.project(root).map(|r| crate::paths::contract_tilde(&self.worktree_dir(r, wt.name.trim()))).unwrap_or_default();
         let branch = self.worktree_branch(&wt.name);
-        let setup = crate::worktree::setup_summary(&self.worktree_setup_of(root));
+        let config = self.worktree_setup_of(root);
+        let setup = crate::worktree::setup_summary(&config);
         let width = ui.available_width();
-        egui::Frame::NONE
-            .fill(p.surface)
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(13))
+        let frame = if wt.quick { egui::Frame::NONE } else {
+            egui::Frame::NONE.fill(p.surface).stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(13))
+        };
+        frame
             .show(ui, |ui| {
                 let inner = ui.available_width();
                 ui.set_width(inner);
                 ui.spacing_mut().item_spacing.y = 10.0;
                 let label = |ui: &mut Ui, text: &str, h: f32| {
                     let (r, _) = ui.allocate_exact_size(vec2(LABEL_W, h), Sense::hover());
-                    ui.painter().text(r.left_center(), Align2::LEFT_CENTER, text, FontId::proportional(style::SMALL), p.text_faint);
+                    ui.painter().text(r.left_center(), Align2::LEFT_CENTER, text, FontId::proportional(style::SMALL), p.text_muted);
                 };
                 let quiet = |ui: &mut Ui, text: &str, w: f32| cut(ui, text, style::mono(style::DATA), p.text_faint, w);
                 // The name, and the branch it makes (or why it can't be).
@@ -142,7 +161,7 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     label(ui, t("Name"), 30.0);
                     let mut name = wt.name.clone();
-                    let field_w = 200.0f32.min(inner - LABEL_W - 10.0);
+                    let field_w = if wt.quick { inner - LABEL_W - 10.0 } else { 200.0f32.min(inner - LABEL_W - 10.0) };
                     let r = kit::field(ui, name_id, &mut name, None, "", field_w, false);
                     #[cfg(debug_assertions)]
                     crate::devtest::record("worktree-name", r.rect);
@@ -150,6 +169,7 @@ impl App {
                         wt.name = name.replace(char::is_whitespace, "-");
                         wt.typed = true;
                     }
+                    if wt.quick { return; }
                     let rest = ui.available_width();
                     match problem {
                         Some(why) => {
@@ -160,14 +180,29 @@ impl App {
                         }
                     }
                 });
+                if wt.quick && let Some(why) = problem {
+                    ui.horizontal(|ui| {
+                        ui.add_space(LABEL_W + 10.0);
+                        ui.add(egui::Label::new(RichText::new(why).size(style::SMALL).color(p.err)).wrap());
+                    });
+                }
                 // The branch it starts from.
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     label(ui, t("From"), 30.0);
                     let branches = facts.map(|f| f.branches.clone()).unwrap_or_default();
                     let names: Vec<&str> = branches.iter().map(String::as_str).collect();
-                    if let Some(i) = kit::select(ui, "worktree-base", base, &names, 140.0) {
+                    if names.is_empty() && facts.is_some() {
+                        ui.label(RichText::new(t("Make a first commit in Changes.")).size(style::SMALL).color(p.warn));
+                        return;
+                    }
+                    if let Some(i) = kit::select(ui, "worktree-base", base, &names, if wt.quick { 150.0 } else { 140.0 }) {
                         wt.base = branches.get(i).cloned();
+                    }
+                    if wt.quick && facts.is_some() {
+                        let rest = ui.available_width();
+                        quiet(ui, &format!("→ {branch}"), rest).on_hover_text(format!("{branch}\n{folder}"));
+                        return;
                     }
                     let note = match facts.and_then(|f| f.last.get(base)) {
                         Some((short, time)) => {
@@ -181,17 +216,20 @@ impl App {
                     quiet(ui, &note, rest);
                 });
                 // Where it goes.
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    label(ui, t("Folder"), 16.0);
-                    quiet(ui, &folder, inner - LABEL_W - 10.0).on_hover_text(&folder);
-                });
-                // What it gets from the project.
+                if !wt.quick {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        label(ui, t("Folder"), 16.0);
+                        quiet(ui, &folder, inner - LABEL_W - 10.0).on_hover_text(&folder);
+                    });
+                }
+                // An empty setup only needs a link in the compact footer.
+                if wt.quick && config.copy.is_empty() && config.run.is_empty() { return; }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     label(ui, t("Setup"), 16.0);
                     let link_w = ui.painter().layout_no_wrap(t("Edit…").to_string(), style::medium(style::SMALL), Color32::PLACEHOLDER).size().x;
-                    cut(ui, &setup, FontId::proportional(style::SMALL), p.text_muted, inner - LABEL_W - 20.0 - link_w);
+                    cut(ui, &setup, FontId::proportional(style::SMALL), p.text_muted, inner - LABEL_W - 20.0 - link_w).on_hover_text(&setup);
                     let link = ui.add(egui::Label::new(RichText::new(t("Edit…")).font(style::medium(style::SMALL)).color(p.accent_text)).sense(Sense::click()));
                     #[cfg(debug_assertions)]
                     crate::devtest::record("worktree-setup-edit", link.rect);
@@ -243,7 +281,9 @@ impl App {
             });
         }
         // Changes not committed in the project stay there.
-        if changed > 0 {
+        if changed > 0 && wt.quick {
+            check(ui, icons::INFO, p.text_muted, &tf("Uncommitted changes stay in {}.", &[root_name]), true);
+        } else if changed > 0 {
             let changes = crate::i18n::count(changed, t("1 uncommitted change"), t("{} uncommitted changes"));
             let title = tf("{} has {}", &[root_name, &changes]);
             let body = tf("They stay there: the worktree starts from {}’s last commit.", &[base]);

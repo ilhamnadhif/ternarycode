@@ -1201,6 +1201,17 @@ impl App {
                 self.actions.push(Action::PickWorktree(id));
                 ui.close();
             }
+        } else if let Some(project) = self.project(id).filter(|p| !p.missing && p.worktree.is_none()) {
+            let can_init = crate::project::can_init_git(&project.path);
+            let (icon, label) = if can_init { (icons::GIT_BRANCH, t("Initialize Git…")) }
+                else { (icons::FOLDER_OPEN, t("Choose project folder…")) };
+            let button = kit::menu_item(ui, Some(icon), label, None, false);
+            #[cfg(debug_assertions)]
+            crate::devtest::record(if can_init { "project-init-git" } else { "project-choose-folder" }, button.rect);
+            if button.clicked() {
+                self.actions.push(if can_init { Action::InitGit(id) } else { Action::AddProject });
+                ui.close();
+            }
         }
         kit::menu_sep(ui);
         let reveal = if cfg!(target_os = "macos") {

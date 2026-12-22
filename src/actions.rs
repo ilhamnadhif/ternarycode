@@ -44,6 +44,7 @@ pub enum PaneMatch {
 pub enum Action {
     AddProject,
     AddProjectPath(PathBuf),
+    InitGit(ProjectId),
     /// `ternarycode <target>` from a terminal: a folder (absolute) or a project's name.
     OpenTarget(String),
     SelectProject(ProjectId),

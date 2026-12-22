@@ -4,7 +4,8 @@
 #import <Speech/Speech.h>
 
 typedef NS_ENUM(int, TCVoiceState) {
-    TCPending, TCListening, TCFinished, TCDenied, TCUnavailable, TCFailed, TCNoBundle
+    TCPending, TCListening, TCFinished, TCDenied, TCUnavailable, TCFailed, TCNoBundle,
+    TCMicrophoneDenied, TCNoInput, TCNoSpeech
 };
 
 @interface TCVoice : NSObject
@@ -13,6 +14,7 @@ typedef NS_ENUM(int, TCVoiceState) {
 @property(nonatomic, strong) SFSpeechRecognizer *recognizer;
 @property(nonatomic, strong) SFSpeechRecognitionTask *task;
 @property(nonatomic, copy) NSString *text;
+@property(nonatomic, copy) NSString *failure;
 @property(atomic) float peak;
 @end
 
@@ -40,7 +42,7 @@ typedef NS_ENUM(int, TCVoiceState) {
     AVAudioEngine *engine = [AVAudioEngine new];
     AVAudioInputNode *node = engine.inputNode;
     AVAudioFormat *format = [node outputFormatForBus:0];
-    if (!format.channelCount || !format.sampleRate) { [self stop:TCUnavailable]; return; }
+    if (!format.channelCount || !format.sampleRate) { [self stop:TCNoInput]; return; }
 
     __weak TCVoice *weak = self;
     [node installTapOnBus:0 bufferSize:1024 format:format block:^(AVAudioPCMBuffer *buf, AVAudioTime *time __attribute__((unused))) {
@@ -58,9 +60,19 @@ typedef NS_ENUM(int, TCVoiceState) {
         TCVoice *voice = weak;
         if (!voice || voice.state != TCListening) return;
         if (result.bestTranscription.formattedString.length) voice.text = result.bestTranscription.formattedString;
-        if (result.final || error) [voice stop:error && !voice.text.length ? TCFailed : TCFinished];
+        if (error) {
+            voice.failure = error.localizedDescription;
+            [voice stop:TCFailed];
+        } else if (result.final) {
+            [voice stop:voice.text.length ? TCFinished : TCNoSpeech];
+        }
     }];
-    if (!self.task || ![engine startAndReturnError:nil]) [self stop:TCFailed];
+    NSError *error = nil;
+    [engine prepare];
+    if (!self.task || ![engine startAndReturnError:&error]) {
+        self.failure = error.localizedDescription;
+        [self stop:TCNoInput];
+    }
 }
 
 - (void)authorize {
@@ -78,7 +90,7 @@ typedef NS_ENUM(int, TCVoiceState) {
             [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL allowed) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (allowed) [weak listen];
-                    else weak.state = TCDenied;
+                    else weak.state = TCMicrophoneDenied;
                 });
             }];
         });
@@ -92,10 +104,11 @@ void *tc_voice_start(void) {
     return (__bridge_retained void *)voice;
 }
 
-int tc_voice_poll(void *handle, const char **text, float *peak) {
+int tc_voice_poll(void *handle, const char **text, float *peak, const char **failure) {
     TCVoice *voice = (__bridge TCVoice *)handle;
     *text = voice.text.UTF8String;
     *peak = voice.peak;
+    *failure = voice.failure.UTF8String;
     return voice.state;
 }
 

@@ -1955,9 +1955,9 @@ impl App {
                             }
                             ctx.request_repaint();
                         }
-                        "dictation" => {
+                        kind @ ("dictation" | "dictation-failed") => {
                             if let Some(chat) = self.chats.get_mut(&pane_id) {
-                                chat.dictation = Some(crate::dictation::Dictation::fixture());
+                                chat.dictation = Some(crate::dictation::Dictation::fixture(kind == "dictation-failed"));
                             }
                             ctx.request_repaint();
                         }

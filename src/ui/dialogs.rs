@@ -454,6 +454,21 @@ impl App {
             .frame(frame(ctx))
             .backdrop_color(scrim(dark_mode))
             .show(ctx, |ui| match &mut dialog {
+                Dialog::InitGit(id, folder) => {
+                    begin(ui, 450.0);
+                    keep = !header(ui, icons::GIT_BRANCH, p.accent, t("Initialize Git?"), None);
+                    body(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(folder.display().to_string()).font(style::mono(style::DATA))).wrap());
+                        note(ui, t("This creates a local repository. No files will be staged, committed or pushed."));
+                        note(ui, t("Review your .gitignore and make the first commit in Changes to enable worktrees."));
+                    });
+                    let (cancel, ok) = footer(ui, None, t("Initialize Git"), Confirm::Primary, true);
+                    if keep && !cancel && (ok || enter) {
+                        self.initialize_git(ctx, *id, folder.clone());
+                        keep = false;
+                    }
+                    keep &= !cancel;
+                }
                 Dialog::AddProject { path, then, found } => {
                     begin(ui, W_FORM);
                     if header(ui, icons::FOLDER_SIMPLE_PLUS, p.accent, t("Add project"), Some(t("Its terminals start in this folder."))) {
@@ -1479,9 +1494,9 @@ impl App {
         let presets = self.run_agent_presets();
         let here = self.run_dialog_idle_pane().is_some();
         let project = self.active_project().map(|x| (x.name.clone(), crate::paths::contract_tilde(&x.path), x.path.clone()));
-        begin(ui, W_RUN);
+        begin(ui, if wt.quick { 470.0 } else { W_RUN });
         let mut keep = true;
-        let sub = project.as_ref().map(|x| tf("in {} · {}", &[&x.0, &x.1]));
+        let sub = project.as_ref().map(|x| if wt.quick { x.0.clone() } else { tf("in {} · {}", &[&x.0, &x.1]) });
         let (icon, title) = if wt.on { (icons::GIT_FORK, t("New worktree")) } else { (icons::PLAY, t("Run an agent")) };
         if header(ui, icon, p.accent, title, sub.as_deref()) {
             keep = false;
@@ -1503,7 +1518,7 @@ impl App {
         let before = *selected;
         ui.input(|i| {
             for (k, d) in [(Key::Num1, 0), (Key::Num2, 1), (Key::Num3, 2), (Key::Num4, 3), (Key::Num5, 4), (Key::Num6, 5), (Key::Num7, 6), (Key::Num8, 7), (Key::Num9, 8)] {
-                if d < n && i.key_pressed(k) && !naming {
+                if !wt.quick && d < n && i.key_pressed(k) && !naming {
                     *selected = d;
                 }
             }
@@ -1514,6 +1529,123 @@ impl App {
             filter.clear();
             *session = 0;
             *models = Picker::default();
+        }
+        let chosen = presets.get(*selected).cloned();
+        let agent = chosen.as_ref().and_then(|x| x.agent);
+        // Pin the account while this dialog is open. A quota refresh must not silently
+        // redirect a selected session or a model to another profile.
+        let target = chosen.clone().and_then(|pr| self.model_target(pr, self.active, account.as_deref()).ok());
+        if account.is_none() {
+            *account = target.as_ref().and_then(|t| t.profile.as_ref()).map(|p| p.id.clone());
+        }
+        // The new worktree: what the repository has, a free name for the agent chosen, where
+        // it starts from. Cache filesystem-probing name suggestion & validation across frames.
+        let projects_len = self.projects.len();
+        let facts_key = root
+            .as_ref()
+            .and_then(|r| self.worktree_facts(&r.2))
+            .map(|f| (f.current.clone(), f.branches.len(), projects_len));
+        let focus_name = wt.quick && !wt.typed && wt.name.is_empty();
+        if let Some(r) = &root
+            && !wt.typed
+        {
+            let stem = chosen.as_ref().map(|x| x.agent.map_or(x.name.clone(), |a| a.slug().to_string())).unwrap_or_default();
+            let suggest_id = egui::Id::new("run-agent-wt-suggest");
+            let suggest_key = (r.0, stem.clone(), facts_key.clone());
+            let cached = ui.data(|d| {
+                d.get_temp::<((tc_core::ProjectId, String, Option<(Option<String>, usize, usize)>), String)>(suggest_id)
+                    .filter(|(k, _)| *k == suggest_key)
+                    .map(|(_, v)| v)
+            });
+            wt.name = match cached {
+                Some(name) => name,
+                None => {
+                    let name = self.suggest_worktree_name(r.0, &stem);
+                    ui.data_mut(|d| d.insert_temp(suggest_id, (suggest_key, name.clone())));
+                    name
+                }
+            };
+        }
+        let facts = root.as_ref().and_then(|r| self.worktree_facts(&r.2).cloned());
+        let base = wt
+            .base
+            .clone()
+            .or_else(|| {
+                facts
+                    .as_ref()
+                    .and_then(|f| f.repo_config.as_ref()?.base.as_ref().filter(|b| f.branches.contains(*b)).cloned())
+            })
+            .or_else(|| facts_key.as_ref().and_then(|(c, _, _)| c.clone()))
+            .unwrap_or_default();
+        let problem = root.as_ref().and_then(|r| {
+            let prob_id = egui::Id::new("run-agent-wt-problem");
+            let prob_key = (r.0, wt.name.clone(), facts_key.clone());
+            if let Some(cached) = ui.data(|d| {
+                d.get_temp::<((tc_core::ProjectId, String, Option<(Option<String>, usize, usize)>), Option<String>)>(prob_id)
+                    .filter(|(k, _)| *k == prob_key)
+                    .map(|(_, v)| v)
+            }) {
+                return cached;
+            }
+            let res = self.worktree_name_problem(r.0, &wt.name);
+            ui.data_mut(|d| d.insert_temp(prob_id, (prob_key, res.clone())));
+            res
+        });
+        let wt_ready = problem.is_none() && facts.as_ref().is_some_and(|f| f.branches.contains(&base));
+        if wt.quick {
+            let (Some(r), Some(preset)) = (&root, &chosen) else { return false };
+            if facts.as_ref().is_some_and(|f| f.branches.is_empty()) {
+                body(ui, |ui| note(ui, t("A worktree starts from a commit. Review your files in Changes and make the first commit here.")));
+                let (cancel, open) = footer(ui, None, t("Open Changes"), Confirm::Primary, true);
+                if keep && !cancel && (open || enter) {
+                    self.actions.push(Action::Commit);
+                    return false;
+                }
+                return keep && !cancel;
+            }
+            if focus_name {
+                ui.memory_mut(|m| m.request_focus(name_id));
+                kit::select_text(ui.ctx(), name_id, 0, wt.name.chars().count());
+            }
+            let mut picked = None;
+            body(ui, |ui| {
+                let height = (ui.ctx().content_rect().height() - 200.0).max(130.0);
+                egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if self.worktree_box(ui, r.0, &r.1, r.3, wt, &base, facts.as_ref(), problem.as_deref(), name_id) {
+                        self.pending_setup = Some(r.0);
+                    }
+                    let names: Vec<_> = presets.iter().map(|a| a.name.as_str()).collect();
+                    picked = self.worktree_agent_row(ui, &names, *selected, account.as_deref(), agent);
+                });
+            });
+            if let Some(i) = picked {
+                *selected = i;
+                *account = None;
+                return keep;
+            }
+            let setup = self.worktree_setup_of(r.0);
+            let mut create = false;
+            let mut cancel = false;
+            footer_left(ui, |ui| {
+                if setup.copy.is_empty() && setup.run.is_empty() && hint_link(ui, t("Setup…")).clicked() {
+                    self.pending_setup = Some(r.0);
+                }
+            }, |ui| {
+                let ok = ui.add_enabled_ui(wt_ready, |ui| kit::button_keys(ui, kit::Kind::Primary, None, t("Create & run"), Some("↵"), false)).inner;
+                #[cfg(debug_assertions)]
+                crate::devtest::record("dialog-ok", ok.rect);
+                create = ok.clicked();
+                cancel = kit::secondary(ui, None, t("Cancel")).clicked();
+            });
+            if keep && !cancel && wt_ready && (create || (enter && !menu_open)) {
+                self.actions.push(Action::NewWorktree {
+                    preset: preset.id.clone(), name: wt.name.trim().to_owned(), base,
+                    model: None, profile: account.clone(),
+                });
+                return false;
+            }
+            return keep && !cancel;
         }
         // Which presets' agents report no status (the "no hooks" beside their name).
         let ids: Vec<String> = presets.iter().map(|x| x.id.clone()).collect();
@@ -1537,14 +1669,6 @@ impl App {
             Sessions(Vec<tc_agent::sessions::Session>),
             Last(String),
             Nothing,
-        }
-        let chosen = presets.get(*selected).cloned();
-        let agent = chosen.as_ref().and_then(|x| x.agent);
-        // Pin the account while this dialog is open. A quota refresh must not silently
-        // redirect a selected session or a model to another profile.
-        let target = chosen.clone().and_then(|pr| self.model_target(pr, self.active, account.as_deref()).ok());
-        if account.is_none() {
-            *account = target.as_ref().and_then(|t| t.profile.as_ref()).map(|p| p.id.clone());
         }
         let accounts: Vec<_> = self.effective_profiles().into_iter()
             .filter(|p| p.enabled && Some(p.agent) == agent && p.agent != AgentKind::Antigravity)
@@ -1611,60 +1735,6 @@ impl App {
         let new_command = |preset: &tc_core::agent::Preset| models.selection()
             .map_or_else(|| preset.command.clone(), |m| m.command(preset));
 
-        // The new worktree: what the repository has, a free name for the agent chosen, where
-        // it starts from. Cache filesystem-probing name suggestion & validation across frames.
-        let facts_has = root.as_ref().is_some_and(|r| self.worktree_facts(&r.2).is_some());
-        let projects_len = self.projects.len();
-        let facts_key = root
-            .as_ref()
-            .and_then(|r| self.worktree_facts(&r.2))
-            .map(|f| (f.current.clone(), f.branches.len(), projects_len));
-        if let Some(r) = &root
-            && !wt.typed
-        {
-            let stem = chosen.as_ref().map(|x| x.agent.map_or(x.name.clone(), |a| a.slug().to_string())).unwrap_or_default();
-            let suggest_id = egui::Id::new("run-agent-wt-suggest");
-            let suggest_key = (r.0, stem.clone(), facts_key.clone());
-            let cached = ui.data(|d| {
-                d.get_temp::<((tc_core::ProjectId, String, Option<(Option<String>, usize, usize)>), String)>(suggest_id)
-                    .filter(|(k, _)| *k == suggest_key)
-                    .map(|(_, v)| v)
-            });
-            wt.name = match cached {
-                Some(name) => name,
-                None => {
-                    let name = self.suggest_worktree_name(r.0, &stem);
-                    ui.data_mut(|d| d.insert_temp(suggest_id, (suggest_key, name.clone())));
-                    name
-                }
-            };
-        }
-        let facts = root.as_ref().and_then(|r| self.worktree_facts(&r.2).cloned());
-        let base = wt
-            .base
-            .clone()
-            .or_else(|| {
-                facts
-                    .as_ref()
-                    .and_then(|f| f.repo_config.as_ref()?.base.as_ref().filter(|b| f.branches.contains(*b)).cloned())
-            })
-            .or_else(|| facts_key.as_ref().and_then(|(c, _, _)| c.clone()))
-            .unwrap_or_default();
-        let problem = root.as_ref().and_then(|r| {
-            let prob_id = egui::Id::new("run-agent-wt-problem");
-            let prob_key = (r.0, wt.name.clone(), facts_key.clone());
-            if let Some(cached) = ui.data(|d| {
-                d.get_temp::<((tc_core::ProjectId, String, Option<(Option<String>, usize, usize)>), Option<String>)>(prob_id)
-                    .filter(|(k, _)| *k == prob_key)
-                    .map(|(_, v)| v)
-            }) {
-                return cached;
-            }
-            let res = self.worktree_name_problem(r.0, &wt.name);
-            ui.data_mut(|d| d.insert_temp(prob_id, (prob_key, res.clone())));
-            res
-        });
-        let wt_ready = facts_has && problem.is_none() && !base.is_empty();
         let mut edit_setup = false;
         // What will be typed, exactly, and where.
         let command_line = chosen.as_ref().map(|preset| {

@@ -275,6 +275,8 @@ impl App {
                     _ => None,
                 };
                 parts.push(note(kit::Tone::Done, None, t("Nothing to commit").to_string(), body));
+            } else if facts.as_ref().is_some_and(|f| !f.has_commits && f.remote.is_none()) && plan.has(&StepKind::Commit) {
+                parts.push(note(kit::Tone::Neutral, Some(icons::INFO), t("Review selected files").to_string(), Some(t("Check .gitignore first.").to_string())));
             } else if facts.as_ref().is_some_and(|f| f.remote.is_none()) && plan.has(&StepKind::Commit) && prefs.action != ShipAction::Commit {
                 parts.push(note(kit::Tone::Neutral, Some(icons::INFO), t("No remote yet").to_string(), Some(t("Add one (git remote add origin …) and the button pushes too.").to_string())));
             } else if plan.pr_step() == Some(false) && has_forge {

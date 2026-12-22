@@ -452,16 +452,22 @@ impl App {
         let Some(c) = self.chats.get_mut(&pane) else { return };
         let Some(d) = c.dictation.as_mut() else { return };
         d.visible = true;
-        let error = d.poll().err();
-        if error.is_some() { d.suspend(); }
+        d.poll();
+        let failed = d.error.is_some();
         let p = style::pal(ui);
         let draft = d.text(&c.composer_text);
         let empty = draft == c.composer_text;
         let paused = d.paused();
-        let (text,ink) = if draft.is_empty() {
+        let (text,ink) = if draft.is_empty() && !failed {
             (if d.pending { t("Starting dictation…") } else if paused { t("Paused") } else { t("Listening…") },p.text_faint)
         } else { (draft.as_str(),p.text) };
-        let g = ui.painter().layout(text.to_owned(),FontId::proportional(font_size),ink,input.width());
+        let font = FontId::proportional(font_size);
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(),font.clone(),ink,input.width());
+        if let Some(message) = &d.error {
+            let separator = if text.is_empty() { "" } else { "\n" };
+            job.append(&format!("{separator}{message}"),0.0,egui::TextFormat::simple(font,p.warn));
+        }
+        let g = ui.painter().layout_job(job);
         let pos = input.min-vec2(0.0,(g.size().y-input.height()).max(0.0));
         ui.painter_at(input).galley(pos,g,ink);
         let pt = ui.painter_at(bar);
@@ -476,12 +482,16 @@ impl App {
         let cancel = centered(x,y,side,side);
         let click_cancel = button(ui,pane,"chat-dictation-cancel",cancel,false).on_hover_text(t("Cancel dictation")).clicked()
             || ui.input_mut(|i|i.consume_key(egui::Modifiers::NONE,Key::Escape));
-        let toggle = button(ui,pane,"chat-dictation-pause",pause,false)
-            .on_hover_text(if paused { t("Resume dictation") } else { t("Pause dictation") }).clicked();
+        let mut toggle = button(ui,pane,"chat-dictation-pause",pause,false)
+            .on_hover_text(if failed { t("Retry dictation") } else if paused { t("Resume dictation") } else { t("Pause dictation") }).clicked();
         let done = button(ui,pane,"chat-dictation-accept",accept,false).on_hover_text(t("Insert into draft")).clicked();
         pt.text(cancel.center(),Align2::CENTER_CENTER,icons::X,style::icon_font(19.0),p.text_muted);
         pt.circle_filled(pause.center(),side/2.0,p.subtle);
-        if paused {
+        if failed {
+            #[cfg(debug_assertions)]
+            crate::devtest::record("chat-dictation-retry", pause);
+            pt.text(pause.center(),Align2::CENTER_CENTER,icons::ARROW_CLOCKWISE,style::icon_font(18.0),p.text);
+        } else if paused {
             pt.text(pause.center(),Align2::CENTER_CENTER,icons::PLAY,style::icon_font(18.0),p.text);
         } else {
             for dx in [-3.3,3.3] {
@@ -490,7 +500,14 @@ impl App {
         }
         pt.rect_filled(accept,10,if empty {p.subtle} else {p.accent});
         pt.text(accept.center(),Align2::CENTER_CENTER,icons::CHECK,style::icon_font(20.0),if empty {p.text_faint} else {Color32::WHITE});
-        if x-bar.left() >= 65.0 {
+        if failed {
+            let label = pt.layout_no_wrap(t("Retry dictation").to_owned(),style::medium(style::SMALL),p.accent_text);
+            let width = label.size().x + 16.0;
+            if x-bar.left() > width {
+                toggle |= button(ui,pane,"chat-dictation-retry-label",centered(bar.left(),y,width,side),false).clicked();
+                pt.galley(bar.left_center()+vec2(8.0,-label.size().y/2.0),label,p.accent_text);
+            }
+        } else if x-bar.left() >= 65.0 {
             let dot = bar.left_center()+vec2(11.0,0.0);
             let color = if paused || d.pending {p.text_faint} else {Color32::from_rgb(255,103,109)};
             pt.circle_filled(dot,8.0,style::soft(color,0.1));
@@ -504,7 +521,7 @@ impl App {
                 pt.rect_filled(Rect::from_center_size(center,vec2(2.5,2.0+value*26.0)),2,if paused {p.text_faint} else {p.accent_text});
             }
         }
-        if click_cancel || (empty && error.is_some()) || (done && !empty) {
+        if click_cancel || (done && !empty) {
             c.dictation = None;
             c.focus_composer = true;
             if done && !empty && !click_cancel {
@@ -518,7 +535,6 @@ impl App {
         } else if !paused {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(42));
         }
-        if let Some(message) = error { self.toast_err(message.to_owned()); }
     }
 }
 

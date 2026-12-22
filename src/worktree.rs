@@ -68,6 +68,8 @@ pub struct Made {
 pub struct Form {
     /// Work in a new worktree (else in the project's folder).
     pub on: bool,
+    /// Opened directly from a project, with the regular Run Agent defaults.
+    pub quick: bool,
     pub name: String,
     /// The name was typed (else it follows the agent chosen).
     pub typed: bool,
