@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Local protocol fixtures. No credentials, network or provider calls."""
+import base64
 import json
 import os
 import re
@@ -272,6 +273,28 @@ for line in sys.stdin:
             emit(method="turn/completed", params=dict(turn=dict(id="c2", status="completed")))
             marker.write_text("compacted")
     elif method == "turn/start":
+        if os.environ.get("TC_RESTART_FIXTURE"):
+            # Same wire structure as a real Codex rollout. The final tool record
+            # is larger than the previous history window.
+            folder = Path(os.environ["TERNARYCODE_AGENT_HOME"]) / ".codex/sessions/2026/12/02"
+            folder.mkdir(parents=True, exist_ok=True)
+            content = []
+            for part in req["params"]["input"]:
+                if part["type"] == "localImage":
+                    path = Path(part["path"])
+                    data = base64.b64encode(path.read_bytes()).decode()
+                    content.extend([dict(type="input_text", text=f'<image name=[Image #1] path="{path}">'),
+                                    dict(type="input_image", image_url="data:image/png;base64," + data),
+                                    dict(type="input_text", text="</image>")])
+                else:
+                    content.append(dict(type="input_text", text=part["text"]))
+            with (folder / rollout.name).open("a") as log:
+                def record(**payload):
+                    log.write(json.dumps(dict(type="response_item", payload=payload)) + "\n")
+                record(type="message", role="user", content=content)
+                if "wait-for-branch-stop" not in line:
+                    record(type="message", role="assistant", content=[dict(type="output_text", text="Native chat reply")])
+                record(type="function_call_output", output="x" * 1200000)
         if "delayed start fixture" in line:
             time.sleep(2)
             emit(method="turn/started", params=dict(turn=dict(id="t1")))

@@ -126,7 +126,7 @@ impl App {
         }) {
             return (4, None);
         }
-        if panes.iter().any(|x| x.mode == PaneMode::Chat && self.chats.get(&x.id).is_some_and(|c| !c.show_onboarding())) {
+        if panes.iter().any(|x| x.mode == PaneMode::Chat && self.has_saved_messages(x.id)) {
             return (5, None);
         }
         if panes.iter().any(|x| x.mode == PaneMode::Chat || x.tracker.agent.is_some() || x.resume.is_some() || matches!(x.tracker.fg, Foreground::Program { .. })) {

@@ -2396,6 +2396,31 @@ Fitur apa saja yang ingin disertakan?
                 let got = self.current_pane().and_then(|id| self.chats.get(&id)).map_or(0, |c| c.commands.len());
                 self.devtest.check(got >= min_n, &format!("expect-chat-commands-min got={got} min={min_n}"));
             }
+            "expect-legacy-image" => {
+                let ok = self.chats.get(&3).is_some_and(|c| c.driver.is_none() && matches!(c.items.as_slice(), [
+                    tc_chat::ChatItem::User { text, attachments, .. },
+                    tc_chat::ChatItem::Assistant { .. }
+                ] if text == "Check image" && attachments.len() == 1 && attachments[0].path.is_file()));
+                self.devtest.check(ok, cmd);
+            }
+            "expect-restored-message" => {
+                let ok = self.current_pane().and_then(|id| self.chats.get(&id)).is_some_and(|c| {
+                    matches!(c.items.as_slice(), [
+                        tc_chat::ChatItem::User { id, text, attachments },
+                        tc_chat::ChatItem::Assistant { metrics: Some(m), .. }
+                    ] if text == "images" && attachments.len() == 3 && c.sent_at.contains_key(id)
+                        && m.duration_ms.is_some() && c.prompt_history == ["images"])
+                });
+                self.devtest.check(ok, cmd);
+            }
+            "expect-restored-queue" => {
+                let ok = self.current_pane().and_then(|id| self.chats.get(&id)).is_some_and(|c| {
+                    c.queue_paused && c.queued_prompts.len() == 2 && c.queued_prompts[0].text == "queue file"
+                        && c.queued_prompts[0].attachments.len() == 1 && c.queued_prompts[1].text == "queue final"
+                        && c.turn_state == tc_chat::TurnState::Idle
+                });
+                self.devtest.check(ok, cmd);
+            }
             "expect-chat-attachments" => {
                 let want: usize = arg.trim().parse().unwrap_or(1);
                 let got = self.current_pane().and_then(|id| self.chats.get(&id)).map_or(0, |c| c.attachments.len());

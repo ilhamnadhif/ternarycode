@@ -25,6 +25,8 @@ use tc_core::status::Status;
 use crate::app::{App, AppMsg};
 use crate::i18n::t;
 
+mod restore;
+
 /// Bounded, in-memory progress reported by the provider, keyed by receiver thread ID.
 #[derive(Default)]
 pub(crate) struct Subagent {
@@ -74,6 +76,7 @@ pub enum ChatMsg {
         event: ChatEvent,
     },
     Hydrated {
+        agent: AgentKind,
         delegations: Vec<tc_chat::transcript::Delegation>,
         pane: PaneId,
         session_id: String,
@@ -149,6 +152,8 @@ fn plan_all_done(steps: &[PlanStep]) -> bool {
 
 /// Per-pane live Chat session state (only allocated when a pane uses Chat mode).
 pub struct ChatSession {
+    restored_rows: Vec<restore::Row>,
+    loading_history: Option<String>,
     pub agent: AgentKind,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -294,7 +299,9 @@ impl ChatSession {
         let mode = saved.and_then(|s| s.mode.clone());
         let sid = session_id.or_else(|| saved.and_then(|s| s.session_id.clone()));
         let agents = crate::inline_agents::restore(saved.and_then(|s| s.timeline.as_ref()));
-        Self {
+        let mut chat = Self {
+            restored_rows: Vec::new(),
+            loading_history: None,
             agent,
             model,
             effort,
@@ -385,7 +392,13 @@ impl ChatSession {
             sent_at: HashMap::new(),
             row_heights: HashMap::new(),
             search_cache: None,
+        };
+        if let Some(save) = saved.filter(|s| s.agent == Some(agent) && s.session_id == chat.session_id)
+            && let Some(resume) = &save.resume
+        {
+            chat.restore_input(resume);
         }
+        chat
     }
 
     /// Cached version of [`Self::search_match_ids`] so `⌘F` doesn't lowercase every message
@@ -912,14 +925,7 @@ impl ChatSession {
                 let upgrade_rich = !existing_has_rich && replay_has_rich && self.turn_state == TurnState::Idle;
                 if (self.items.is_empty() || self.needs_rehydrate || upgrade_rich) && !items.is_empty() {
                     let was_empty = self.items.is_empty();
-                    let merged = self.agents.replay(&self.items, items);
-                    let max_id = merged.len() as u64 + 1;
-                    self.items = merged;
-                    self.row_heights.clear();
-                    self.search_cache = None;
-                    self.has_turns = true;
-                    self.needs_rehydrate = false;
-                    self.next_item_id = self.next_item_id.max(max_id);
+                    self.install_history(items);
                     if was_empty || !self.scrolled_up {
                         self.jump_to_bottom();
                     }
@@ -1769,6 +1775,38 @@ impl App {
         }
     }
 
+    /// Read only the selected profile's local transcript. Overview can request
+    /// this without starting a driver or reconnecting any background tools.
+    pub(crate) fn load_chat_history(&mut self, pane_id: PaneId) {
+        let Some(chat) = self.chats.get_mut(&pane_id) else { return };
+        if !chat.needs_rehydrate || chat.handoff_syncing || chat.last_error.is_some()
+            || !tc_chat::supported(chat.agent) { return; }
+        let Some(session_id) = chat.session_id.clone() else { return };
+        if chat.loading_history.as_ref() == Some(&session_id) { return; }
+        let Some(pane) = self.panes.get(&pane_id) else { return };
+        let agent = chat.agent;
+        chat.loading_history = Some(session_id.clone());
+        let resolved_prof_id = self.resolved_pane_profile_id(pane, agent, &self.effective_profiles());
+        let roots = self.roots_for_profile(resolved_prof_id.as_deref());
+        let cwd = self.panes[&pane_id].cwd.clone();
+        let tx = self.app_tx.clone();
+        let ctx = self.ctx.clone();
+        let recover = agent == AgentKind::Codex && self.team.children(pane_id).any(|id| self.team.inline(id));
+        self.rt.spawn_blocking(move || {
+            let (items, delegations) = if recover {
+                tc_chat::transcript::hydrate_delegations_with_images(&roots, &cwd, &session_id, restore::image)
+            } else {
+                (tc_chat::transcript::hydrate_with_images(agent, &roots, &cwd, &session_id, restore::image), vec![])
+            };
+            let _ = tx.send(AppMsg::Chat(ChatMsg::Hydrated { agent, pane: pane_id, session_id, items, delegations }));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn has_saved_messages(&self, id: PaneId) -> bool {
+        self.chats.get(&id).is_some_and(|c| !c.show_onboarding() || !c.restored_rows.is_empty())
+    }
+
     /// Spawns (or respawns) the live structured driver for a Chat pane.
     pub(crate) fn ensure_chat_driver(&mut self, pane_id: PaneId) {
         self.ensure_chat_driver_inner(pane_id, true);
@@ -1895,23 +1933,7 @@ impl App {
                 return;
             }
         }
-        if let Some(session_id) = sid.as_ref().filter(|_| self.chats.get(&pane_id).is_some_and(|c| c.needs_rehydrate)) {
-            let roots = self.roots_for_profile(resolved_prof_id.as_deref());
-            let cwd = self.panes[&pane_id].cwd.clone();
-            let session_id = session_id.clone();
-            let tx = self.app_tx.clone();
-            let ctx = self.ctx.clone();
-            let recover = agent == AgentKind::Codex && self.team.children(pane_id).any(|id| self.team.inline(id));
-            self.rt.spawn_blocking(move || {
-                let (items, delegations) = if recover {
-                    tc_chat::transcript::hydrate_delegations(&roots, &cwd, &session_id)
-                } else {
-                    (tc_chat::hydrate_session(agent, &roots, &cwd, &session_id), vec![])
-                };
-                let _ = tx.send(AppMsg::Chat(ChatMsg::Hydrated { pane: pane_id, session_id, items, delegations }));
-                ctx.request_repaint();
-            });
-        }
+        self.load_chat_history(pane_id);
         let mut cfg = self.build_chat_config(pane_id, agent, model, effort, mode, sid);
         if self.team.link(pane_id).is_some() && let Some((key, val)) = crate::orchestration::update_env(agent) {
             cfg.env.insert(key.into(), val.into());
@@ -2072,7 +2094,7 @@ impl App {
             old.stop_driver();
         }
 
-        let (handoff_seq, existing_sid, should_hydrate_idle) = {
+        let (handoff_seq, existing_sid) = {
             let chat = self
                 .chats
                 .entry(pane_id)
@@ -2099,6 +2121,8 @@ impl App {
                     chat.subagents.clear();
                     chat.agents = Default::default();
                     chat.sent_at.clear();
+                    chat.restored_rows.clear();
+                    chat.prompt_history.clear();
                     chat.clear_plan();
                     chat.context_usage = ContextUsage::default();
                 }
@@ -2110,13 +2134,10 @@ impl App {
             if interrupted {
                 chat.push_system("Interrupted terminal turn and resumed in Chat".into(), false);
             }
+            chat.loading_history = None;
             chat.needs_rehydrate = had_live_agent || chat.items.is_empty();
             chat.handoff_syncing = had_live_agent;
-            (
-                chat.handoff_seq,
-                chat.session_id.clone(),
-                !had_live_agent && chat.items.is_empty() && chat.session_id.is_some(),
-            )
+            (chat.handoff_seq, chat.session_id.clone())
         };
 
         if had_live_agent {
@@ -2157,7 +2178,7 @@ impl App {
                 }
                 let items = resolved_sid
                     .as_deref()
-                    .map(|sid| tc_chat::hydrate_session(agent, &roots, &cwd, sid))
+                    .map(|sid| tc_chat::transcript::hydrate_with_images(agent, &roots, &cwd, sid, restore::image))
                     .unwrap_or_default();
                 let disk_settings = tc_chat::extract_session_settings(
                     agent,
@@ -2183,21 +2204,6 @@ impl App {
                 && chat.mode.is_none()
             {
                 chat.mode = default_mode;
-            }
-            if should_hydrate_idle && let Some(sid) = existing_sid {
-                let roots = self.roots_for_profile(profile_id.as_deref());
-                let tx = self.app_tx.clone();
-                let ctx = self.ctx.clone();
-                self.rt.spawn_blocking(move || {
-                    let items = tc_chat::hydrate_session(agent, &roots, &cwd, &sid);
-                    let _ = tx.send(AppMsg::Chat(ChatMsg::Hydrated {
-                        delegations: vec![],
-                        pane: pane_id,
-                        session_id: sid,
-                        items,
-                    }));
-                    ctx.request_repaint();
-                });
             }
             self.ensure_chat_driver(pane_id);
         }
@@ -2634,9 +2640,12 @@ impl App {
         chat.session_id = None;
         chat.pending_handoff = None;
         chat.needs_rehydrate = false;
+        chat.loading_history = None;
         chat.items.clear();
         chat.subagents.clear();
         chat.sent_at.clear();
+        chat.restored_rows.clear();
+        chat.prompt_history.clear();
         chat.row_heights.clear();
         chat.search_cache = None;
         chat.attachments.clear();
@@ -2702,6 +2711,7 @@ impl App {
         chat.history_draft.clear();
         chat.ac_dismissed_token = None;
         chat.focus_composer = true;
+        self.mark_dirty();
     }
 
     /// Re-sends the most recent user message (including its attachments) in this Chat pane,
@@ -2800,7 +2810,7 @@ impl App {
             return;
         }
         self.detach_chat_relationships(pane_id);
-        let Some(agent) = self.chats.get_mut(&pane_id).map(|chat| {
+        if let Some(chat) = self.chats.get_mut(&pane_id) {
             chat.stop_driver();
             chat.pending_handoff = None;
             chat.session_id = Some(session_id.clone());
@@ -2808,6 +2818,8 @@ impl App {
             chat.subagents.clear();
             chat.agents = Default::default();
             chat.sent_at.clear();
+            chat.restored_rows.clear();
+            chat.prompt_history.clear();
             chat.row_heights.clear();
             chat.search_cache = None;
             chat.attachments.clear();
@@ -2831,12 +2843,13 @@ impl App {
             chat.tool_started_at.clear();
             chat.active_popover = ChatPopover::None;
             chat.focus_composer = true;
-            chat.agent
-        }) else {
+            chat.needs_rehydrate = true;
+            chat.loading_history = None;
+        } else {
             return;
-        };
+        }
 
-        let (cwd, profile_id) = if let Some(p) = self.panes.get_mut(&pane_id) {
+        if let Some(p) = self.panes.get_mut(&pane_id) {
             p.agent_session = Some(session_id.clone());
             p.session_title = self
                 .chats
@@ -2852,25 +2865,7 @@ impl App {
             p.run_snapshot = None;
             p.tracker.status = Status::Idle;
             p.tracker.message = None;
-            (p.cwd.clone(), p.active_profile.clone())
-        } else {
-            (std::env::current_dir().unwrap_or_default(), None)
-        };
-
-        let roots = self.roots_for_profile(profile_id.as_deref());
-        let sid_clone = session_id.clone();
-        let tx = self.app_tx.clone();
-        let ctx = self.ctx.clone();
-        self.rt.spawn_blocking(move || {
-            let items = tc_chat::hydrate_session(agent, &roots, &cwd, &sid_clone);
-            let _ = tx.send(AppMsg::Chat(ChatMsg::Hydrated {
-                delegations: vec![],
-                pane: pane_id,
-                session_id: sid_clone,
-                items,
-            }));
-            ctx.request_repaint();
-        });
+        }
 
         self.ensure_chat_driver(pane_id);
         self.mark_dirty();
@@ -3245,6 +3240,7 @@ impl App {
         }
         chat.focus_composer = true;
         chat.cursor_to_end = true;
+        self.mark_dirty();
     }
 
     /// Pastes a screenshot/image or copied files from the OS clipboard into the Chat composer.
@@ -3257,12 +3253,12 @@ impl App {
         }
         if let Some(png) = crate::platform::clipboard_image_png() {
             let dir = crate::paths::data_dir().join("chat-attachments");
-            if std::fs::create_dir_all(&dir).is_ok() {
+            if crate::paths::ensure_private_dir(&dir).is_ok() {
                 let ts = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis());
                 let path = dir.join(format!("clipboard-{ts}.png"));
-                if std::fs::write(&path, &png).is_ok() {
+                if crate::paths::write_private(&path, &png).is_ok() {
                     if let Some(chat) = self.chats.get_mut(&pane_id) {
                         chat.attachments.push(ChatAttachment {
                             path,
@@ -3271,6 +3267,7 @@ impl App {
                             is_image: true,
                         });
                         chat.focus_composer = true;
+                        self.mark_dirty();
                     }
                     return true;
                 }
@@ -3780,25 +3777,24 @@ impl App {
     /// Handles incoming async `ChatMsg` events during `App::process_messages`.
     pub(crate) fn handle_chat_msg(&mut self, ctx: &egui::Context, msg: ChatMsg) {
         match msg {
-            ChatMsg::Hydrated { pane, session_id, items, delegations } => {
+            ChatMsg::Hydrated { agent, pane, session_id, items, delegations } => {
+                let Some(c) = self.chats.get_mut(&pane) else { return };
+                if c.agent != agent || c.loading_history.as_ref() != Some(&session_id) { return; }
+                if c.session_id.as_ref() != Some(&session_id) || items.is_empty() {
+                    c.loading_history = None;
+                    if c.session_id.as_ref() == Some(&session_id) { c.needs_rehydrate = false; }
+                    return;
+                }
                 // The driver may have already replayed a richer copy of this session.
-                if !delegations.is_empty() && self.chats.get(&pane).is_some_and(|c|
-                    c.agent == AgentKind::Codex && c.session_id.as_deref() == Some(&session_id))
-                {
+                if !delegations.is_empty() && agent == AgentKind::Codex {
                     self.recover_delegations(pane, &items, delegations);
                 }
-                if let Some(chat) = self.chats.get_mut(&pane)
-                    && chat.session_id.as_deref() == Some(session_id.as_str())
-                    && (chat.items.is_empty() || chat.needs_rehydrate)
-                    && !items.is_empty()
-                {
-                    let merged = chat.agents.replay(&chat.items, items);
-                    let max_id = merged.len() as u64 + 1;
-                    chat.items = merged;
-                    chat.has_turns = true;
-                    chat.needs_rehydrate = false;
-                    chat.next_item_id = chat.next_item_id.max(max_id);
-                    chat.jump_to_bottom();
+                if let Some(chat) = self.chats.get_mut(&pane) {
+                    if chat.items.is_empty() || chat.needs_rehydrate {
+                        chat.install_history(items);
+                        if !chat.scrolled_up { chat.jump_to_bottom(); }
+                    }
+                    chat.loading_history = None;
                     self.pin_chat_title(pane);
                 }
             }
@@ -3839,12 +3835,8 @@ impl App {
                     if !items.is_empty()
                         && (force_replace || chat.items.is_empty() || chat.needs_rehydrate)
                     {
-                        let merged = chat.agents.replay(&chat.items, items);
-                        let max_id = merged.len() as u64 + 1;
-                        chat.items = merged;
-                        chat.has_turns = true;
-                        chat.needs_rehydrate = false;
-                        chat.next_item_id = chat.next_item_id.max(max_id);
+                        chat.loading_history = None;
+                        chat.install_history(items);
                         chat.jump_to_bottom();
                     }
                     true
@@ -3927,6 +3919,7 @@ impl App {
                 }
                 let is_turn_done = matches!(event, ChatEvent::TurnCompleted { .. });
                 let replayed = matches!(event, ChatEvent::HistoryReplayed(_));
+                let steered = matches!(event, ChatEvent::SteerResult { .. });
                 let is_exited = matches!(event, ChatEvent::Exited { .. });
                 let is_error = matches!(event, ChatEvent::Error(_));
                 let is_ready = matches!(event, ChatEvent::Ready { .. });
@@ -4028,7 +4021,7 @@ impl App {
                 if replayed {
                     self.pin_chat_title(pane);
                 }
-                if new_sid.is_some() || is_turn_done {
+                if new_sid.is_some() || is_turn_done || steered {
                     self.mark_dirty();
                 }
                 let mut want_turn_checkpoint = None;

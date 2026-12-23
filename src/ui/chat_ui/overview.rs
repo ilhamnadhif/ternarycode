@@ -190,6 +190,7 @@ impl App {
     pub(crate) fn overview_chat(&mut self, ui: &mut Ui, id: PaneId, rect: Rect) {
         if !rect.is_positive() { return; }
         self.shown_now.insert(id, crate::pane::Shown::Preview);
+        self.load_chat_history(id);
         let response = ui.interact(rect, Id::new(("grid-chat-tile", id)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         if response.clicked() {

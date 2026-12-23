@@ -518,6 +518,9 @@ impl PaneMode {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChatPaneSave {
+    /// Pending input and display metadata. Older workspaces only stored draft text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<serde_json::Value>,
     /// Bounded local events that provider transcripts cannot replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeline: Option<serde_json::Value>,

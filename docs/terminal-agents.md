@@ -14,6 +14,14 @@
 
 The detail view is read-only on desktop and mobile. The parent manages follow-ups and answers questions from the available context. If a decision is missing, the parent asks in the main chat. A provider permission request appears in that chat for your review. Closing the parent, switching conversations or using `/clear` closes its attached tasks and disconnects independent branches. Shell-owned workers and older split layouts keep their existing controls.
 
+## Restoring a chat after restart
+
+TernaryCode reloads recent messages from the selected account’s local session log. Opening Overview can read a visible chat without starting its CLI. The workspace keeps draft text, queued text, attachment paths, and recent display metadata. Review **Up next** and choose **Resume queue** to continue. Interrupted tools and approval prompts do not resume automatically.
+
+Keep files attached to drafts and queued messages in place until you send them. For sent images, the desktop app can recover PNG, JPEG and WebP data embedded in Codex and Claude Code logs. Recovered images are kept locally in the app’s `chat-attachments` directory. A path typed into a message is insufficient to recover a file.
+
+History previews are bounded to 120 provider items. For Codex and Claude, the reader scans up to 64 MiB from the end of the log and keeps up to 32 MiB of selected records. The workspace stores activity summaries and turn metrics for recent rows. Full tool output and diffs depend on the provider log.
+
 ## Delegating from the main session
 
 Ask the main agent to use **TernaryCode** tools. The following example shows the calls the parent makes from its authenticated session.

@@ -64,14 +64,14 @@ printf '#!/bin/sh\nprintf "  Local:   http://localhost:%%s/\\n" "$1"\nexec nc -l
 printf 'png' > "$WORK/drop me.png"
 
 # Native panes use isolated JSON protocol processes and never invoke installed agents.
-if [ -z "$ONLY" ] || [[ "native-chat native-chat-queue native-chat-dictation native-chat-find native-chat-manual native-chat-agents native-chat-images native-chat-pick native-chat-timeline native-chat-panels native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-limit native-chat-limit-compact native-chat-limit-late native-chat-limit-missing native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close companion-web-chat companion-web-links companion-web-rich companion-web-agents companion-web-usage grid-resume-2 grid-resume-3 quit-restore-2" == *"$ONLY"* ]]; then
+if [ -z "$ONLY" ] || [[ "native-chat native-chat-queue native-chat-dictation native-chat-find native-chat-manual native-chat-agents native-chat-images native-chat-restart native-chat-old-images native-chat-pick native-chat-timeline native-chat-panels native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-limit native-chat-limit-compact native-chat-limit-late native-chat-limit-missing native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close companion-web-chat companion-web-links companion-web-rich companion-web-agents companion-web-usage grid-resume-2 grid-resume-3 quit-restore-2" == *"$ONLY"* ]]; then
     export TERNARYCODE_DEV_CHAT_BIN="$WORK/native"
     mkdir -p "$WORK/native"
     for cli in codex claude agy; do
         cp scripts/e2e-native-chat.py "$WORK/native/$cli"
         chmod +x "$WORK/native/$cli"
     done
-    for scenario in native-chat native-chat-queue native-chat-dictation native-chat-find native-chat-manual native-chat-agents native-chat-images native-chat-pick native-chat-timeline native-chat-panels native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close companion-web-chat companion-web-links companion-web-rich companion-web-agents companion-web-usage grid-resume-2 grid-resume-3 quit-restore-2; do
+    for scenario in native-chat native-chat-queue native-chat-dictation native-chat-find native-chat-manual native-chat-agents native-chat-images native-chat-restart native-chat-old-images native-chat-pick native-chat-timeline native-chat-panels native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-inbox native-chat-overview native-chat-close companion-web-chat companion-web-links companion-web-rich companion-web-agents companion-web-usage grid-resume-2 grid-resume-3 quit-restore-2; do
         mkdir -p "$WORK/data-$scenario"
         cat > "$WORK/data-$scenario/settings.json" <<JSON
 {"presets":[
@@ -315,6 +315,31 @@ JSON
     run native-chat-agents 45 "$launch;; $long_list;; scroll agent-menu -900;; sleep 650;; wait-shown agent-row:false:9;; expect-hidden agent-row:true:0;; expect-height agent-menu 330 340;; shot agents-bottom;; click agent-row:false:9;; wait-shown chat-agent-close;; quit"
     images="chat-attach $ROOT/site/assets/img/og.png;; chat-attach $ROOT/assets/icon_256.png;; chat-attach $ROOT/assets/agents/claude.png"
     image_row="wait-shown chat-attach-chip-2;; expect-chat-thumbnails chat-attach-chip;; chat-send images;; wait-chat-reply Native chat reply;; wait-shown chat-image-2;; expect-chat-thumbnails chat-image"
+    restart_images="$launch;; $images;; $image_row;; $draft;; chat-attach $ROOT/assets/icon_256.png;; sleep 350;; shot restore-before;; restart-in-place;; sleep 2000;; wait-chat-ready;; wait-shown chat-image-2;; expect-chat-thumbnails chat-image;; expect-chat-composer unsent draft;; expect-chat-attachments 1;; expect-restored-message;; shot restore-after;; click chat-image-0;; wait-shown chat-lightbox-close;; expect-chat-original $ROOT/site/assets/img/og.png;; key esc"
+    restart_queue="click chat-composer;; key cmd+a;; keys wait-for-branch-stop;; key enter;; wait-shown chat-btn-steer;; chat-attach $ROOT/assets/icon_256.png;; chat-send queue file;; chat-send queue final;; expect-chat-queued 2;; sleep 950;; restart-in-place;; sleep 2000;; wait-chat-ready;; wait-shown chat-queue-resume;; expect-chat-queued 2;; expect-restored-queue;; shot restore-queue"
+    TC_RESTART_FIXTURE=1 TERNARYCODE_AGENT_HOME="$WORK/restore-home" run native-chat-restart 70 "$restart_images;; $restart_queue;; quit"
+    # Older workspace with neither attachment metadata nor the pasted file.
+    if [ -z "$ONLY" ] || [[ "native-chat-old-images" == *"$ONLY"* ]]; then
+        old="$WORK/old-images"
+        python3 - "$old" "$WORK/data-native-chat-old-images" "$P1" "$ROOT/assets/icon_256.png" <<'FIXTURE'
+import base64, json, sys
+from pathlib import Path
+home, data, project, image = map(Path, sys.argv[1:])
+sid = "11111111-2222-3333-4444-555555555555"
+pane = dict(id=3, agent="codex", preset="codex", session_id=sid, mode="chat", chat=dict(agent="codex",session_id=sid))
+p = dict(id=1, name="alpha", path=str(project), tabs=[dict(layout=dict(pane=3),focused=3)], active_tab=0, panes=[pane])
+(data/"workspace.json").write_text(json.dumps(dict(projects=[p],active=1,view="grid",next_id=4)))
+folder = home/".codex/sessions/2026/12/02"
+folder.mkdir(parents=True,exist_ok=True)
+content = [dict(type="input_text", text='<image name=[Image #1] path="/missing original/clipboard-1.png">'),
+           dict(type="input_image", image_url="data:image/png;base64,"+base64.b64encode(image.read_bytes()).decode()),
+           dict(type="input_text",text="</image>"),dict(type="input_text",text="Check image")]
+with (folder/f"rollout-{sid}.jsonl").open("w") as log:
+    for role, parts in [("user",content), ("assistant",[dict(type="output_text",text="Restored from disk")])]:
+        print(json.dumps(dict(type="response_item",payload=dict(type="message", role=role, content=parts))),file=log)
+FIXTURE
+        TERNARYCODE_AGENT_HOME="$old" run native-chat-old-images 45 "sleep 1300;; action grid-all;; wait-shown tile-message:3;; expect-legacy-image;; click tile-chat:3;; wait-chat-ready;; wait-shown chat-image-0;; expect-chat-contains Restored from disk;; click chat-image-0;; wait-shown chat-lightbox-close;; shot legacy-original;; key esc;; quit"
+    fi
     run native-chat-images 40 "$launch;; $images;; $image_row;; click chat-image-0;; wait-shown chat-lightbox-close;; expect-chat-original $ROOT/site/assets/img/og.png;; click chat-lightbox-close;; wait-hidden chat-lightbox-card;; click chat-image-2;; wait-shown chat-lightbox-close;; expect-chat-original $ROOT/assets/agents/claude.png;; key esc;; wait-hidden chat-lightbox-card;; quit"
     run native-chat-manual 60 "$turn;; chat-send tolong buka branch session cari berita di luar negeri;; wait-chat-reply Manual branch only;; wait-chat-state idle;; expect-hidden session-pane:4;; expect-hidden chat-more;; $draft;; right-click session-pane:3;; wait-shown session-new-branch;; click session-new-branch;; wait-chat-ready;; wait-shown session-pane:4;; expect-chat-branch;; expect-hidden chat-tree;; chat-send wait-for-branch-stop;; wait-chat-state running;; sleep 400;; click chat-send;; wait-chat-state idle;; click chat-history;; wait-shown chat-pop-sessions;; expect-hidden chat-delegate;; expect-hidden chat-branch;; key esc;; wait-hidden chat-pop-sessions;; chat-send branch spawn check;; wait-chat-reply Branch spawn denied;; expect-hidden chat-subsessions;; right-click session-pane:4;; expect-hidden session-new-branch;; quit"
     TERNARYCODE_AGENT_HOME="$WORK/native" TERNARYCODE_DEV_WAIT=10 run native-chat-timeline 65 "$tree;; restart-in-place;; sleep 2400;; wait-chat-ready;; expect-hidden session-pane:4;; wait-shown chat-agent:worker-4;; click chat-subsessions;; wait-shown subsession:worker-4;; sleep 350;; shot subsessions;; click subsession:worker-4;; wait-shown chat-agent-close;; expect-task-report Reviewed layout;; shot timeline-restored;; quit"

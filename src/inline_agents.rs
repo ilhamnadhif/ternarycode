@@ -411,6 +411,7 @@ impl App {
     pub(crate) fn save_chat_with_timeline(&self, id: PaneId, secrets: &[String]) -> Option<tc_core::model::ChatPaneSave> {
         let c = self.chats.get(&id)?;
         let mut save = c.to_save();
+        save.resume = c.save_input(secrets);
         let mut tasks = self.project_tasks(id, Some(secrets));
         if tasks.is_empty() && c.agents.pending.is_empty() && !c.items.iter().any(|m| matches!(m, ChatItem::SystemNote { .. })) {
             return Some(save);

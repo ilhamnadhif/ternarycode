@@ -301,6 +301,7 @@ impl App {
                 && c.queued_prompts.get(index).is_some_and(|q| q.text == text)
             {
                 self.chats.get_mut(&pane).unwrap().queued_prompts.remove(index);
+                self.mark_dirty();
                 self.push_companion_now();
             }
             return;

@@ -8,7 +8,7 @@ use tc_agent::sessions::Roots;
 use tc_core::agent::AgentKind;
 
 use crate::model::{
-    ChatItem, SessionSettings, ToolStatus, TurnMetrics, classify_tool, diff_line_counts,
+    ChatAttachment, ChatItem, SessionSettings, ToolStatus, TurnMetrics, classify_tool, diff_line_counts,
 };
 
 /// Maximum tail bytes read from a session file during Terminal -> Chat hydration.
@@ -31,6 +31,11 @@ pub fn delegation_prompt(items: &[ChatItem]) -> Option<(u64, &str)> {
         .or(Some(latest))
 }
 
+/// The UI owns private attachment storage. A transcript path is a hint only.
+pub type ImageResolver = fn(Option<&Path>, &str) -> Option<ChatAttachment>;
+
+fn no_images(_: Option<&Path>, _: &str) -> Option<ChatAttachment> { None }
+
 /// Only structured TernaryCode tool results can restore legacy task placement.
 /// The prompt ID refers to the returned item list, never to a saved UI item ID.
 #[derive(Debug)]
@@ -42,13 +47,17 @@ pub struct Delegation {
 }
 
 pub fn hydrate_delegations(roots: &Roots, cwd: &Path, session_id: &str) -> (Vec<ChatItem>, Vec<Delegation>) {
+    hydrate_delegations_with_images(roots, cwd, session_id, no_images)
+}
+
+pub fn hydrate_delegations_with_images(roots: &Roots, cwd: &Path, session_id: &str, images: ImageResolver) -> (Vec<ChatItem>, Vec<Delegation>) {
     let Some(path) = tc_agent::transcript::find(AgentKind::Codex, roots, cwd, session_id) else {
         return Default::default();
     };
     // Only needed for legacy parent chats. Tool outputs often dwarf visible messages.
-    let records = read_tail_jsonl(&path, 8 * 1024 * 1024);
+    let records = history_records(&path, AgentKind::Codex, true);
     let mut tasks = Vec::new();
-    let mut items = codex_history(&records, Some(&mut tasks));
+    let mut items = codex_history(&records, Some(&mut tasks), images);
     items.drain(..items.len().saturating_sub(MAX_HYDRATED_ITEMS));
     (items, tasks)
 }
@@ -85,6 +94,12 @@ pub fn hydrate_session(
     cwd: &Path,
     session_id: &str,
 ) -> Vec<ChatItem> {
+    hydrate_with_images(agent, roots, cwd, session_id, no_images)
+}
+
+pub fn hydrate_with_images(
+    agent: AgentKind, roots: &Roots, cwd: &Path, session_id: &str, images: ImageResolver,
+) -> Vec<ChatItem> {
     if agent == AgentKind::OpenCode {
         let mut items = hydrate_opencode(session_id);
         if items.len() > MAX_HYDRATED_ITEMS {
@@ -112,10 +127,10 @@ pub fn hydrate_session(
     let Some(path) = path else {
         return Vec::new();
     };
-    let records = read_tail_jsonl(&path, HYDRATE_BUDGET);
+    let records = history_records(&path, agent, false);
     let mut items = match agent {
-        AgentKind::Claude => parse_claude_records(&records),
-        AgentKind::Codex => parse_codex_records(&records),
+        AgentKind::Claude => parse_claude_records(&records, images),
+        AgentKind::Codex => codex_history(&records, None, images),
         AgentKind::Antigravity => parse_agy_records(&records),
         _ => Vec::new(),
     };
@@ -374,7 +389,65 @@ fn read_tail_jsonl(path: &Path, budget: u64) -> Vec<Value> {
         .collect()
 }
 
-fn parse_claude_records(records: &[Value]) -> Vec<ChatItem> {
+// A screenshot alone can exceed the old 384 KiB window. Scan backwards in
+// chunks, skipping tool payloads before parsing and bounding retained JSON.
+fn history_records(path: &Path, agent: AgentKind, tasks: bool) -> Vec<Value> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::collections::VecDeque;
+    if !matches!(agent, AgentKind::Codex | AgentKind::Claude) {
+        return read_tail_jsonl(path, HYDRATE_BUDGET);
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return vec![] };
+    let Ok(mut end) = file.metadata().map(|m| m.len()) else { return vec![] };
+    let floor = end.saturating_sub(64 * 1024 * 1024);
+    let mut records = VecDeque::new();
+    let mut tail: Vec<Vec<u8>> = Vec::new();
+    let mut retained = 0;
+    while end > floor && records.len() < 2 * MAX_HYDRATED_ITEMS {
+        let start = end.saturating_sub(512 * 1024).max(floor);
+        let mut block = vec![0; (end - start) as usize];
+        if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut block).is_err() { break; }
+        end = start;
+        let mut lines = block.rsplit(|&b| b == b'\n').peekable();
+        while let Some(line) = lines.next() {
+            let partial = lines.peek().is_none() && start != 0;
+            let mut joined;
+            let line = if partial && line.len() == block.len() {
+                tail.push(line.to_vec());
+                break;
+            } else if partial || !tail.is_empty() {
+                joined = line.to_vec();
+                while let Some(part) = tail.pop() { joined.extend(part); }
+                if partial { tail.push(joined); break; }
+                joined.as_slice()
+            } else { line };
+            if line.is_empty() || line.len() > 32 * 1024 * 1024 { continue; }
+            if agent == AgentKind::Codex {
+                let prefix = String::from_utf8_lossy(&line[..line.len().min(512)]);
+                if !prefix.contains("\"message\"") && !prefix.contains("\"user_message\"")
+                    && !prefix.contains("\"agent_message\"") && !(tasks && prefix.contains("\"item_completed\""))
+                { continue; }
+            }
+            let Ok(record) = serde_json::from_slice::<Value>(line) else { continue };
+            if agent == AgentKind::Codex {
+                let payload = &record["payload"];
+                match payload["type"].as_str() {
+                    Some("message") if matches!(payload["role"].as_str(), Some("assistant" | "user")) => {}
+                    Some("agent_message" | "user_message") => {}
+                    Some("item_completed") if tasks && payload["item"]["server"] == "ternarycode" => {}
+                    _ => continue,
+                }
+            }
+            retained += line.len();
+            if retained > 32 * 1024 * 1024 { return records.into(); }
+            records.push_front(record);
+            if records.len() == 2 * MAX_HYDRATED_ITEMS { break; }
+        }
+    }
+    records.into()
+}
+
+fn parse_claude_records(records: &[Value], images: ImageResolver) -> Vec<ChatItem> {
     let mut out = Vec::new();
     let mut next_id = 1u64;
     let mut next = || {
@@ -404,14 +477,15 @@ fn parse_claude_records(records: &[Value]) -> Vec<ChatItem> {
                         out.push(ChatItem::User { id: next(), text: t.to_string(), attachments: Vec::new() });
                     }
                 } else if let Some(arr) = content.as_array() {
+                    let mut attachments = Vec::new();
+                    let mut parts = Vec::new();
                     for b in arr {
                         let bt = b.get("type").and_then(Value::as_str).unwrap_or("");
                         if bt == "text" {
-                            if let Some(t) = b.get("text").and_then(Value::as_str) {
-                                let t = t.trim();
-                                if !t.is_empty() {
-                                    out.push(ChatItem::User { id: next(), text: t.to_string(), attachments: Vec::new() });
-                                }
+                            if let Some(t) = b["text"].as_str() { parts.push(t); }
+                        } else if bt == "image" && b["source"]["type"] == "base64" {
+                            if let Some(image) = b["source"]["data"].as_str().and_then(|data| images(None, data)) {
+                                attachments.push(image);
                             }
                         } else if bt == "tool_result" {
                             let cid = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
@@ -428,6 +502,10 @@ fn parse_claude_records(records: &[Value]) -> Vec<ChatItem> {
                                 *status = if is_err { ToolStatus::Error } else { ToolStatus::Done };
                             }
                         }
+                    }
+                    let text = parts.join("\n").trim().to_owned();
+                    if !text.is_empty() || !attachments.is_empty() {
+                        out.push(ChatItem::User { id: next(), text, attachments });
                     }
                 }
             }
@@ -511,11 +589,37 @@ fn is_codex_synthetic_user_block(t: &str) -> bool {
         || trimmed.starts_with("<multi_agent")
 }
 
-fn parse_codex_records(records: &[Value]) -> Vec<ChatItem> {
-    codex_history(records, None)
+// Consume only protocol triplets. Literal tags typed in a text block stay literal.
+fn codex_prompt(content: &Value, images: ImageResolver) -> (String, Vec<ChatAttachment>) {
+    let Some(blocks) = content.as_array() else { return (extract_text_content(Some(content)), vec![]) };
+    let mut parts = Vec::new();
+    let mut attachments = Vec::new();
+    let mut i = 0;
+    while i < blocks.len() {
+        let block = &blocks[i];
+        let text = block["text"].as_str().unwrap_or("").trim();
+        let wrapped = text.starts_with("<image name=[Image #") && text.ends_with('>')
+            && blocks.get(i+1).is_some_and(|v| v["type"] == "input_image")
+            && blocks.get(i+2).is_some_and(|v| v["text"] == "</image>");
+        if wrapped || block["type"] == "input_image" {
+            let hint = text.split_once(" path=\"").and_then(|(_,p)| p.strip_suffix("\">")).map(Path::new);
+            let image = &blocks[i + usize::from(wrapped)];
+            if let Some(data) = image["image_url"].as_str().and_then(|url| url.strip_prefix("data:image/"))
+                .and_then(|url| url.split_once(";base64,").map(|(_,data)| data))
+                && let Some(attachment) = images(hint, data)
+            {
+                attachments.push(attachment);
+            }
+            if wrapped { i += 2; }
+        } else if !text.is_empty() {
+            parts.push(text);
+        }
+        i += 1;
+    }
+    (parts.join("\n"), attachments)
 }
 
-fn codex_history(records: &[Value], mut tasks: Option<&mut Vec<Delegation>>) -> Vec<ChatItem> {
+fn codex_history(records: &[Value], mut tasks: Option<&mut Vec<Delegation>>, images: ImageResolver) -> Vec<ChatItem> {
     let mut out = Vec::new();
     let mut next_id = 1u64;
     let mut next = || {
@@ -524,14 +628,21 @@ fn codex_history(records: &[Value], mut tasks: Option<&mut Vec<Delegation>>) -> 
         id
     };
 
-    let push_user = |out: &mut Vec<ChatItem>, id: u64, text: String| {
-        if is_codex_synthetic_user_block(&text) {
+    let mut previous_source = None;
+    let mut push_user = |out: &mut Vec<ChatItem>, id: u64, text: String, attachments: Vec<ChatAttachment>, event: bool| {
+        if (text.is_empty() && attachments.is_empty()) || is_codex_synthetic_user_block(&text) { return; }
+        // Codex can emit both a message and its text-only event, in either order.
+        // Two consecutive messages from the same source can be distinct sends.
+        if previous_source == Some(!event)
+            && let Some(ChatItem::User { text: prev, attachments: saved, .. }) = out.last_mut()
+            && prev == &text
+        {
+            if !attachments.is_empty() { *saved = attachments; }
+            previous_source = None;
             return;
         }
-        if out.last().is_some_and(|it| matches!(it, ChatItem::User { text: prev, .. } if prev == &text)) {
-            return;
-        }
-        out.push(ChatItem::User { id, text, attachments: Vec::new() });
+        previous_source = Some(event);
+        out.push(ChatItem::User { id, text, attachments });
     };
     let push_assistant = |out: &mut Vec<ChatItem>, id: u64, text: String| {
         if out.last().is_some_and(|it| matches!(it, ChatItem::Assistant { text: prev, .. } if prev == &text)) {
@@ -554,7 +665,7 @@ fn codex_history(records: &[Value], mut tasks: Option<&mut Vec<Delegation>>) -> 
             {
                 let t = msg.trim();
                 if !t.is_empty() {
-                    push_user(&mut out, next(), t.to_string());
+                    push_user(&mut out, next(), t.to_string(), vec![], true);
                 }
             } else if ptype == "agent_message"
                 && let Some(msg) = payload.get("message").and_then(Value::as_str)
@@ -570,13 +681,12 @@ fn codex_history(records: &[Value], mut tasks: Option<&mut Vec<Delegation>>) -> 
             let ptype = payload.get("type").and_then(Value::as_str).unwrap_or("");
             if ptype == "message" {
                 let role = payload.get("role").and_then(Value::as_str).unwrap_or("");
-                let text = extract_text_content(payload.get("content"));
-                if !text.is_empty() {
-                    match role {
-                        "user" => push_user(&mut out, next(), text),
-                        "assistant" => push_assistant(&mut out, next(), text),
-                        _ => {}
-                    }
+                if role == "user" {
+                    let (text, attachments) = codex_prompt(&payload["content"], images);
+                    push_user(&mut out, next(), text, attachments, false);
+                } else if role == "assistant" {
+                    let text = extract_text_content(payload.get("content"));
+                    if !text.is_empty() { push_assistant(&mut out, next(), text); }
                 }
             }
         }
@@ -1265,6 +1375,49 @@ mod transcript_tests {
     use serde_json::json;
 
     #[test]
+    fn images_survive_large_records_repeated_prompts_and_mirrored_events() {
+        use std::io::Write;
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        let event = json!({"type":"event_msg","payload":{"type":"user_message","message":"same"}});
+        let message = |path: &str, text: &str| json!({"type":"response_item","payload":{
+            "type":"message","role":"user","content":[
+                {"type":"input_text","text":format!("<image name=[Image #1] path=\"{path}\">")},
+                {"type":"input_image","image_url":format!("data:image/png;base64,{}", "a".repeat(1300000))},
+                {"type":"input_text","text":"</image>"},{"type":"input_text","text":text}]}});
+        writeln!(f,"{event}\n{}\n{}\n{event}\n{}",message("one space.png","same"),message("two.png","same"),message("three.png","")).unwrap();
+        writeln!(f,"{}",json!({"type":"response_item","payload":{"type":"function_call_output","output":"x".repeat(1500000)}})).unwrap();
+        let records = history_records(f.path(), AgentKind::Codex, false);
+        let items = codex_history(&records, None, |path, data| {
+            assert_eq!(data.len(),1300000);
+            Some(ChatAttachment::from_path(path?.to_owned()))
+        });
+        assert_eq!(items.len(),3);
+        for (item,(file,body)) in items.iter().zip([("one space.png","same"),("two.png","same"),("three.png","")]) {
+            assert!(matches!(item,ChatItem::User { text, attachments, .. }
+                if text == body && attachments.len() == 1 && attachments[0].display_name == file));
+        }
+    }
+
+    #[test]
+    fn text_alone_cannot_turn_a_path_into_an_attachment() {
+        let literal = "<image name=[Image #1] path=\"/private/a.png\">\n</image>";
+        let (body, attachments) = codex_prompt(&json!([{"type":"input_text","text":literal}]), |_,_| panic!());
+        assert_eq!(body,literal);
+        assert!(attachments.is_empty());
+    }
+
+    #[test]
+    fn claude_replays_multiple_blocks_as_one_prompt() {
+        let record = json!({"type":"user","message":{"content":[
+            {"type":"image","source":{"type":"base64","data":"first"}},
+            {"type":"image","source":{"type":"base64","data":"second"}},
+            {"type":"text","text":"compare"}]}});
+        let items = parse_claude_records(&[record], |_, data| Some(ChatAttachment::from_path(data.into())));
+        assert!(matches!(items.as_slice(), [ChatItem::User { text, attachments, .. }]
+            if text == "compare" && attachments[0].display_name == "first" && attachments[1].display_name == "second"));
+    }
+
+    #[test]
     fn recover_only_confirmed_launches_and_their_latest_report() {
         let user = |message: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":message}});
         let tool = |server: &str, tool: &str, result: Value| json!({"type":"event_msg","payload":{
@@ -1278,7 +1431,7 @@ mod transcript_tests {
             tool("ternarycode","agent_status",json!({"workers":[{"id":7,"state":"ready"}]})),
         ];
         let mut tasks = vec![];
-        let items = codex_history(&records, Some(&mut tasks));
+        let items = codex_history(&records, Some(&mut tasks), no_images);
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].id, 7);
         assert_eq!(tasks[0].report.as_deref(), Some("OK"));
@@ -1343,7 +1496,7 @@ mod transcript_tests {
             json!({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ALPHA"}]}}),
             json!({"type": "event_msg", "payload": {"type": "agent_message", "message": "ALPHA"}}),
         ];
-        let items = parse_codex_records(&recs);
+        let items = codex_history(&recs, None, no_images);
         assert_eq!(items.len(), 2);
         assert!(matches!(&items[0], ChatItem::User { text, .. } if text == "Reply ALPHA"));
         assert!(matches!(&items[1], ChatItem::Assistant { text, .. } if text == "ALPHA"));

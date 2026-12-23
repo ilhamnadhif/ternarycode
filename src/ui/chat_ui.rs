@@ -1257,6 +1257,7 @@ impl App {
             && idx < chat.attachments.len()
         {
             chat.attachments.remove(idx);
+            self.mark_dirty();
         }
 
         let (input_zone, bar_rect, footer) = dock.zones(dock_rect, chips_h);
@@ -1847,7 +1848,12 @@ impl App {
 
     fn render_queued_card(&mut self, ui: &mut Ui, pane_id: PaneId, rect: Rect) {
         let Some(chat) = self.chats.get_mut(&pane_id) else { return };
-        match composer::queue_shelf(ui, pane_id, chat, rect, !self.team.read_only(pane_id)) {
+        let before = (chat.queue_collapsed, chat.queued_prompts.len(), chat.queue_edit.clone());
+        let action = composer::queue_shelf(ui, pane_id, chat, rect, !self.team.read_only(pane_id));
+        if before.0 != chat.queue_collapsed || before.1 != chat.queued_prompts.len() || before.2 != chat.queue_edit {
+            self.mark_dirty();
+        }
+        match action {
             Some(composer::QueueAction::Resume) => self.resume_chat_queue(pane_id),
             Some(composer::QueueAction::Steer(index)) => self.steer_queued_prompt(pane_id, index),
             None => {}

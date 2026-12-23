@@ -526,7 +526,7 @@ impl TurnState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolKind {
     Read,
     Edit,
@@ -538,7 +538,7 @@ pub enum ToolKind {
     Other,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolStatus {
     Running,
     Done,
@@ -546,7 +546,7 @@ pub enum ToolStatus {
 }
 
 /// Per-turn realtime telemetry reported by the agent's native SDK (with wall-clock duration fallback).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TurnMetrics {
     pub duration_ms: Option<u64>,
     pub total_tokens: u64,
@@ -566,7 +566,7 @@ impl TurnMetrics {
 }
 
 /// Live session context-window & cumulative token usage streamed from the agent's SDK.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContextUsage {
     /// Current tokens occupying the model's active context window.
     pub used_tokens: u64,
@@ -771,7 +771,7 @@ impl PendingQuestion {
 
 /// Status of a single step in an agent's live execution plan / checklist
 /// (ACP `plan`, Codex `turn/plan/updated`, Claude `TodoWrite`, Antigravity `update_steps`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlanStepStatus {
     Pending,
     InProgress,
@@ -781,7 +781,7 @@ pub enum PlanStepStatus {
 }
 
 /// One step in an agent's live plan / todo checklist.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanStep {
     pub label: String,
     pub status: PlanStepStatus,
