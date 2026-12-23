@@ -137,7 +137,7 @@ fn page(items: &[ChatItem], secrets: &[String], budget: usize) -> Page {
         let clean = |text: &str| clipped(text, budget, secrets);
         let mut row = match item {
             ChatItem::Thinking { .. } => continue,
-            ChatItem::Steer { text, .. } => json!({"role":"user", "text":clean(text)}),
+            ChatItem::Steer { text, .. } => json!({"role":"user", "text":clean(text), "files":[]}),
             ChatItem::User { text, attachments, .. } => json!({
                 "role":"user", "text":clean(text),
                 "files":attachments.iter().take(16).map(|f| clipped(&f.display_name, 180, secrets)).collect::<Vec<_>>()
@@ -187,7 +187,11 @@ fn resume_token(chat: &ChatSession) -> Option<String> {
     let paths: Vec<_> = first.attachments.iter().map(|file| &file.path).collect();
     Some(handle((thread_id(chat), chat.queued_prompts.len(), &first.text, paths)))
 }
-
+fn queue_key(c: &ChatSession, index: usize) -> Option<String> {
+    let q = c.queued_prompts.get(index)?;
+    let paths: Vec<_> = q.attachments.iter().map(|f| &f.path).collect();
+    Some(handle((thread_id(c), c.queued_prompts.len(), index, &q.text, paths)))
+}
 pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String], writable: bool) -> Value {
     let messages = page(&chat.items, secrets, 24 * 1024);
     let plan: Vec<_> = chat.plan.iter().take(40).map(|step| json!({
@@ -203,6 +207,7 @@ pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String], writable: bool) -
         })).collect();
     let queue: Vec<_> = chat.queued_prompts.iter().take(10).map(|q| clipped(&q.text, 256, secrets)).collect();
     json!({
+        "queue_keys":(0..queue.len()).map(|i| queue_key(chat,i)).collect::<Vec<_>>(),
         "draft":writable.then(|| draft(chat, secrets, false)),
         "driver":chat.driver_gen, "context":{"used":chat.context_usage.used_tokens,"window":chat.context_usage.window_tokens,"total":chat.context_usage.session_total_tokens}, "has_turns":chat.has_turns,
         "editable_queue":chat.queued_prompts.iter().take(10)
@@ -298,7 +303,7 @@ impl App {
         let Some(c) = self.chats.get(&pane) else { return };
         if action == "unqueue" && c.queue_edit.is_none() && c.steering_row().is_none() {
             if let Ok((index, text)) = serde_json::from_str::<(usize, String)>(&value)
-                && c.queued_prompts.get(index).is_some_and(|q| q.text == text)
+                && queue_key(c, index).as_ref() == Some(&text)
             {
                 self.chats.get_mut(&pane).unwrap().queued_prompts.remove(index);
                 self.mark_dirty();

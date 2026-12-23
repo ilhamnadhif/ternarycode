@@ -71,16 +71,19 @@ pub fn upload_unused(web: &WKWebView) -> bool {
     UPLOADS.with_borrow_mut(|u| u.remove(&key(web)).is_some())
 }
 
+pub(crate) fn take_upload(web: &WKWebView, many: bool) -> Option<Retained<NSArray<NSURL>>> {
+    let files = UPLOADS.with_borrow_mut(|u| u.remove(&key(web)))?;
+    let urls: Vec<Retained<NSURL>> = files.iter().take(if many { usize::MAX } else { 1 })
+        .map(|f| NSURL::fileURLWithPath(&NSString::from_str(&f.to_string_lossy()))).collect();
+    Some(NSArray::from_retained_slice(&urls))
+}
+
 unsafe extern "C-unwind" fn open_panel(this: *mut AnyObject, cmd: Sel, web: *mut WKWebView, params: *mut AnyObject, frame: *mut WKFrameInfo, done: *mut Block<dyn Fn(*const NSArray<NSURL>)>) {
     let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: WebKit hands a live web view (or null) for the length of the call.
-        let files = unsafe { web.as_ref() }.and_then(|w| UPLOADS.with_borrow_mut(|u| u.remove(&key(w))));
-        match files {
-            Some(files) => {
-                // SAFETY: null-checked parameters WebKit hands; `allowsMultipleSelection` is a plain getter.
-                let many: bool = unsafe { params.as_ref() }.is_some_and(|p| unsafe { objc2::msg_send![p, allowsMultipleSelection] });
-                let urls: Vec<Retained<NSURL>> = files.iter().take(if many { usize::MAX } else { 1 }).map(|f| NSURL::fileURLWithPath(&NSString::from_str(&f.to_string_lossy()))).collect();
-                let list = NSArray::from_retained_slice(&urls);
+        let many: bool = unsafe { params.as_ref() }.is_some_and(|p| unsafe { objc2::msg_send![p, allowsMultipleSelection] });
+        match unsafe { web.as_ref() }.and_then(|w| take_upload(w, many)) {
+            Some(list) => {
                 // SAFETY: WebKit's completion handler, called once with the chosen files.
                 if let Some(done) = unsafe { done.as_ref() } {
                     done.call((Retained::as_ptr(&list),));

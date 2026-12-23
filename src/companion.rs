@@ -988,7 +988,9 @@ async fn read_chunked_body(stream: &mut TcpStream, initial: &[u8]) -> Result<Vec
         }
     }
 }
-
+async fn sse_write(stream: &mut TcpStream, data: &str) -> bool {
+    matches!(tokio::time::timeout(SSE_WRITE_TIMEOUT, stream.write_all(data.as_bytes())).await, Ok(Ok(())))
+}
 async fn handle_conn(mut stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) -> std::io::Result<()> {
     let mut buf = vec![0u8; 32 * 1024];
     let mut filled = 0usize;
@@ -1102,10 +1104,7 @@ async fn handle_conn(mut stream: TcpStream, addr: SocketAddr, state: Arc<ServerS
         let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
         let initial = state.snapshot.read().clone();
         let first_payload = format!("{headers}data: {initial}\n\n");
-        if tokio::time::timeout(SSE_WRITE_TIMEOUT, stream.write_all(first_payload.as_bytes())).await.is_err() {
-            return Ok(());
-        }
-        let _ = tokio::time::timeout(SSE_WRITE_TIMEOUT, stream.flush()).await;
+        if !sse_write(&mut stream, &first_payload).await { return Ok(()); }
         loop {
             if *sd_rx.borrow() || !state.auth.read().devices.contains_key(&token_hash) {
                 break;
@@ -1125,33 +1124,18 @@ async fn handle_conn(mut stream: TcpStream, addr: SocketAddr, state: Arc<ServerS
                     if !state.auth.read().devices.contains_key(&token_hash) {
                         break;
                     }
-                    match msg {
-                        Ok(payload) => {
-                            if tokio::time::timeout(SSE_WRITE_TIMEOUT, stream.write_all(format!("data: {payload}\n\n").as_bytes())).await.is_err() {
-                                break;
-                            }
-                            let _ = tokio::time::timeout(SSE_WRITE_TIMEOUT, stream.flush()).await;
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let latest = state.snapshot.read().clone();
-                            if tokio::time::timeout(SSE_WRITE_TIMEOUT, stream.write_all(format!("data: {latest}\n\n").as_bytes())).await.is_err() {
-                                break;
-                            }
-                            let _ = tokio::time::timeout(SSE_WRITE_TIMEOUT, stream.flush()).await;
-                        }
+                    let payload = match msg {
+                        Ok(data) => data,
+                        Err(broadcast::error::RecvError::Lagged(_)) => state.snapshot.read().clone(),
                         Err(_) => break,
-                    }
+                    };
+                    if !sse_write(&mut stream, &format!("data: {payload}\n\n")).await { break; }
                 }
                 _ = tokio::time::sleep(SSE_KEEPALIVE_INTERVAL) => {
                     if !state.auth.read().devices.contains_key(&token_hash) {
                         break;
                     }
-                    if tokio::time::timeout(SSE_WRITE_TIMEOUT, stream.write_all(b": keepalive\n\n")).await.is_err() {
-                        break;
-                    }
-                    if tokio::time::timeout(SSE_WRITE_TIMEOUT, stream.flush()).await.is_err() {
-                        break;
-                    }
+                    if !sse_write(&mut stream, ": keepalive\n\n").await { break; }
                 }
             }
         }

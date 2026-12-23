@@ -32,8 +32,7 @@ pub enum Instance {
     },
     /// Another instance is running and took over the arguments.
     Forwarded,
-    /// Never allow two independent writers to the same Windows workspace.
-    #[cfg(windows)]
+    /// Never allow two independent writers to the same workspace.
     Unavailable,
 }
 
@@ -92,15 +91,7 @@ pub fn acquire(args: &[String]) -> Instance {
         .open(lock_path())
     {
         Ok(f) => f,
-        #[cfg(windows)]
         Err(_) => return Instance::Unavailable,
-        #[cfg(unix)]
-        Err(_) => {
-            return Instance::Primary {
-                lock: None,
-                inbox: None,
-            };
-        }
     };
     match lock.try_lock() {
         Ok(()) => Instance::Primary {
@@ -110,15 +101,8 @@ pub fn acquire(args: &[String]) -> Instance {
         Err(TryLockError::WouldBlock) if forward(args) => Instance::Forwarded,
         // A slow startup, stale port file or blocked loopback must not create an
         // unlocked second GUI. The owner may have exited during forwarding.
-        #[cfg(windows)]
         Err(_) if lock.try_lock().is_ok() => Instance::Primary { lock: Some(lock), inbox: listen() },
-        #[cfg(windows)]
         Err(_) => Instance::Unavailable,
-        #[cfg(unix)]
-        Err(_) => Instance::Primary {
-            lock: None,
-            inbox: None,
-        },
     }
 }
 

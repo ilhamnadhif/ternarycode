@@ -36,26 +36,32 @@ fn main() -> eframe::Result {
     ternarycode::platform::clean_inherited_env();
     install_crash_log();
     ternarycode::platform::raise_open_files_limit();
-    let mut settings: tc_core::model::Settings =
-        tc_core::persist::load_json(&ternarycode::paths::settings_file());
-    settings.sanitize();
     let targets = ternarycode::instance::targets(args);
     // From a terminal, with no TernaryCode running: start it apart from the terminal.
     if !restarted && !ternarycode::instance::is_running() && ternarycode::cli::launch_detached(&targets, detached) {
         return Ok(());
     }
     let (lock, inbox) = match ternarycode::instance::acquire(&targets) {
-        #[cfg(windows)]
-        Instance::Unavailable => {
+        Instance::Unavailable if !restarted => {
             report_start_failure(ternarycode::i18n::t("Could not open the workspace. Check whether another TernaryCode window is still starting or the data folder is unavailable."));
             return Ok(());
         }
         Instance::Forwarded if !restarted => return Ok(()),
         // After an in-place restart (`exec`), this process owns the handed-over live child PTYs
         // and open master fds: never abandon them if another launch raced the lock during `exec`.
-        Instance::Forwarded => (None, None),
+        Instance::Forwarded | Instance::Unavailable => {
+            use ternarycode::paths;
+            for path in [paths::settings_file(), paths::workspace_file(), paths::automations_file()] {
+                tc_core::persist::protect(&path);
+            }
+            (None, None)
+        }
         Instance::Primary { lock, inbox } => (lock, inbox),
     };
+    // Reading damaged settings may repair them. Only do this in the owning process.
+    let mut settings: tc_core::model::Settings =
+        tc_core::persist::load_json(&ternarycode::paths::settings_file());
+    settings.sanitize();
     let open: Vec<std::path::PathBuf> = targets.into_iter().map(Into::into).collect();
     ternarycode::platform::disable_window_tabbing();
     let start = std::rc::Rc::new(std::cell::RefCell::new(Some((open, inbox))));

@@ -505,7 +505,7 @@ impl App {
             match asked {
                 Some((rev, _)) if rev == f.rev => {}
                 Some((_, at)) if at.elapsed() < std::time::Duration::from_millis(800) => {
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(800) - at.elapsed());
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(800).saturating_sub(at.elapsed()));
                 }
                 _ => {
                     let ctx = ui.ctx().clone();

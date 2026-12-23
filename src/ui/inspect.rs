@@ -353,7 +353,8 @@ impl App {
                         .show(ui, |ui| card.show(ui, ui.available_width()));
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
-                        let label = if action == PathAction::External { t("Open in default app") }
+                        let label = if action == PathAction::External && tc_doc::Kind::of(&card.loc.path).is_none() && !media(&card.loc.path) { t("Show in Folder") }
+                            else if action == PathAction::External { t("Open in default app") }
                             else if card.outside && !matches!(action, PathAction::Open | PathAction::Preview) { t("Continue") }
                             else { t("Open") };
                         if ui.button(label).clicked() { chosen = Some(action); }

@@ -741,7 +741,7 @@ pub fn trash(path: &std::path::Path) -> Result<(), String> {
 pub fn trash(path: &std::path::Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::{
-        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
+        FO_DELETE, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW,
         SHFileOperationW,
     };
     // A list of paths, each ending in NUL, the list in another NUL.
@@ -750,7 +750,7 @@ pub fn trash(path: &std::path::Path) -> Result<(), String> {
     let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
     op.wFunc = FO_DELETE;
     op.pFrom = from.as_ptr();
-    op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16;
+    op.fFlags = (FOF_ALLOWUNDO | FOF_WANTNUKEWARNING) as u16;
     // SAFETY: a filled-in operation on our own buffers.
     let r = unsafe { SHFileOperationW(&mut op) };
     if r == 0 && op.fAnyOperationsAborted == 0 {
@@ -788,13 +788,15 @@ pub fn parse_file_uri_list(text: &str) -> Vec<std::path::PathBuf> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let rest = if let Some(r) = line.strip_prefix("file://localhost") {
-            r
-        } else if let Some(r) = line.strip_prefix("file://") {
-            r
-        } else {
-            continue;
-        };
+        let Some((scheme, path)) = line.split_once(':') else { continue };
+        if !scheme.eq_ignore_ascii_case("file") { continue; }
+        let rest = if let Some(tail) = path.strip_prefix("//") {
+            let Some(i) = tail.find('/') else { continue };
+            let host = &tail[..i];
+            if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") { continue; }
+            &tail[i..]
+        } else { path };
+        if !rest.starts_with('/') || rest.contains(['?', '#']) { continue; }
         let mut bytes = Vec::with_capacity(rest.len());
         let b = rest.as_bytes();
         let mut i = 0;
@@ -805,11 +807,21 @@ pub fn parse_file_uri_list(text: &str) -> Vec<std::path::PathBuf> {
             {
                 bytes.push(((hi << 4) | lo) as u8);
                 i += 3;
+            } else if b[i] == b'%' {
+                bytes.clear();
+                break;
             } else {
                 bytes.push(b[i]);
                 i += 1;
             }
         }
+        if bytes.is_empty() || bytes.contains(&0) { continue; }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            out.push(std::ffi::OsString::from_vec(bytes).into());
+        }
+        #[cfg(not(unix))]
         if let Ok(decoded) = String::from_utf8(bytes)
             && !decoded.is_empty()
         {
@@ -991,8 +1003,8 @@ fn os_clipboard_files() -> Vec<std::path::PathBuf> {
 }
 
 #[cfg(windows)]
-fn os_copy_files_to_clipboard(_paths: &[std::path::PathBuf]) -> bool {
-    false
+fn os_copy_files_to_clipboard(paths: &[std::path::PathBuf]) -> bool {
+    arboard::Clipboard::new().and_then(|mut c| c.set().file_list(paths)).is_ok()
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -1024,9 +1036,8 @@ fn os_copy_files_to_clipboard(paths: &[std::path::PathBuf]) -> bool {
     let payload: String = paths
         .iter()
         .map(|p| {
-            let s = p.to_string_lossy();
             let mut enc = String::from("file://");
-            for b in s.as_bytes() {
+            for b in p.as_os_str().as_encoded_bytes() {
                 match *b {
                     b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => enc.push(*b as char),
                     other => {
@@ -1164,11 +1175,8 @@ pub fn clipboard_image_png() -> Option<Vec<u8>> {
         {
             return Some(png);
         }
-        if let Some(dib) = read_format(CF_DIBV5).or_else(|| read_format(CF_DIB)) {
-            return dib_to_png(&dib);
-        }
+        [CF_DIBV5, CF_DIB].into_iter().find_map(|f| dib_to_png(&read_format(f)?))
     }
-    None
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -1235,9 +1243,12 @@ pub(crate) fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
+    if compression == 3 && (needed < 52 || (u32_le(40),u32_le(44),u32_le(48)) != (0xff0000,0xff00,255)) {
+        return None;
+    }
     let pixels = &dib[data_offset..needed];
     let mut rgba = vec![0u8; w.checked_mul(h)?.checked_mul(4)?];
-    let mut any_nonzero_alpha = false;
+    let mut any_nonzero_alpha = header_size >= 56 && u32_le(52) == 0xff000000;
     for y in 0..h {
         let src_y = if bottom_up { h - 1 - y } else { y };
         let src_row = &pixels[src_y * stride..(src_y + 1) * stride];
@@ -1395,6 +1406,9 @@ mod tests {
                 std::path::PathBuf::from("/tmp/café.txt"),
             ]
         );
+        assert!(parse_file_uri_list("file://server/a\nfile://localhost2/b\nfile:relative\nfile:///a%00\nfile:///b%zz").is_empty());
+        #[cfg(unix)]
+        assert_eq!(parse_file_uri_list("FILE://LOCALHOST/tmp/%FF%23")[0].as_os_str().as_encoded_bytes(), b"/tmp/\xff#");
     }
 
     #[test]

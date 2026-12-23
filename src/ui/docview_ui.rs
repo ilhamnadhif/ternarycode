@@ -84,7 +84,14 @@ impl App {
         #[cfg(debug_assertions)]
         crate::devtest::record("doc-body", content);
         let mut ask = None;
-        toolbar(ui, view, bar, &root, &mut ask);
+        if bar.width() < 420.0 {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| {
+                egui::ScrollArea::horizontal().id_salt(("doc-bar", project)).show(ui, |ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(420.0, BAR_H), Sense::hover());
+                    toolbar(ui, view, r, &root, &mut ask);
+                });
+            });
+        } else { toolbar(ui, view, bar, &root, &mut ask); }
         if !sheets {
             status_line(ui, view, status);
         }
@@ -826,6 +833,7 @@ fn pdf_body(ui: &mut Ui, view: &mut DocView, rect: Rect, doc_focused: bool) {
             && let Some(at) = ui.input(|i| i.pointer.press_origin())
         {
             let at = page_at(at);
+            pdf.word = None;
             pdf.sel = Some((at, at));
         } else if resp.dragged()
             && let Some(pos) = resp.interact_pointer_pos()
@@ -836,12 +844,15 @@ fn pdf_body(ui: &mut Ui, view: &mut DocView, rect: Rect, doc_focused: bool) {
         if resp.double_clicked()
             && let Some(pos) = resp.interact_pointer_pos()
         {
-            let (page, pt) = page_at(pos);
-            if !pdf.select_word(page, pt) {
-                pdf.sel = None;
-            }
-        } else if resp.clicked() {
+            pdf.word = Some(page_at(pos));
             pdf.sel = None;
+        } else if resp.clicked() {
+            pdf.word = None;
+            pdf.sel = None;
+        }
+        if let Some((page, pt)) = pdf.word && pdf.text[page].is_some() {
+            pdf.word = None;
+            pdf.select_word(page, pt);
         }
         let selection = pdf.selection();
         // Only advertise PDF selection / handle ⌘C when the document actually owns keyboard focus,
@@ -861,6 +872,14 @@ fn pdf_body(ui: &mut Ui, view: &mut DocView, rect: Rect, doc_focused: bool) {
             match pdf.textures.get(&i) {
                 Some((_, tex)) => {
                     painter.image(tex.id(), page, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                }
+                None if pdf.failed.contains(&i) => {
+                    let at = page.intersect(ui.clip_rect()).center();
+                    painter.text(at, Align2::CENTER_CENTER, t("Render failed. Click to retry."), style::medium(style::SMALL), p.err);
+                    if resp.clicked() && resp.interact_pointer_pos().is_some_and(|q| page.contains(q)) {
+                        pdf.retry(i);
+                        ui.ctx().request_repaint();
+                    }
                 }
                 None => {
                     painter.text(page.center(), Align2::CENTER_CENTER, tf("Page {}", &[&(i + 1).to_string()]), egui::FontId::proportional(style::SMALL), p.text_faint);
@@ -1187,7 +1206,7 @@ fn build_layout(ui: &Ui, content: &Content, width: f32, zoom: f32, key: (u32, u3
             Layout { key, items: b.items, height: y + margin, slides: Vec::new() }
         }
         Content::Slides(deck) => {
-            let card_w = (width - margin * 2.0).min(960.0 * zoom).max(200.0);
+            let card_w = (width - margin * 2.0).clamp(200.0, 960.0) * zoom;
             let x = ((width - card_w) / 2.0).max(margin);
             // Text sized for the card, as on the slide.
             let s = card_w / 900.0;
@@ -1256,15 +1275,15 @@ fn rich_body(ui: &mut Ui, view: &mut DocView, rect: Rect, p: &style::Palette) {
                 .collect()
         })
         .unwrap_or_default();
-    let mut area = egui::ScrollArea::vertical().id_salt(("doc", view.path.clone())).auto_shrink([false, false]);
+    let mut area = egui::ScrollArea::both().id_salt(("doc", &view.path)).auto_shrink([false, false]);
     // The search's current match, a third down the view.
     if let Some(f) = view.find.as_mut().filter(|f| f.jump)
         && let Some(DocMatch::Text { item, start, .. }) = f.current.and_then(|c| f.matches.get(c)).cloned()
         && let Some(Item::Text { rect: ir, galley }) = view.layout.as_ref().and_then(|l| l.items.get(item))
     {
         f.jump = false;
-        let y = ir.min.y + galley.pos_from_cursor(egui::text::CCursor::new(start)).min.y;
-        area = area.vertical_scroll_offset((y - rect.height() / 3.0).max(0.0));
+        let pos = ir.min + galley.pos_from_cursor(egui::text::CCursor::new(start)).min.to_vec2();
+        area = area.scroll_offset((pos.to_vec2() - rect.size() / 3.0).max(egui::Vec2::ZERO));
     }
     // A slide asked for (the toolbar's arrows or number, ← →): its top a little below the view's.
     if let Some(j) = view.slide_jump.take()
@@ -1274,7 +1293,8 @@ fn rich_body(ui: &mut Ui, view: &mut DocView, rect: Rect, p: &style::Palette) {
     }
     area.show_viewport(ui, |ui, vp| {
             let Some(layout) = view.layout.as_ref() else { return };
-            let (r, _) = ui.allocate_exact_size(vec2(rect.width(), layout.height), Sense::hover());
+            let w = layout.items.iter().map(|i| i.rect().right() + 12.0).fold(vp.width(), f32::max);
+            let (r, _) = ui.allocate_exact_size(vec2(w, layout.height), Sense::hover());
             let o = r.min.to_vec2();
             if !layout.slides.is_empty() {
                 // Anchor cleanly at scroll top/bottom so first & last slides are always reachable.

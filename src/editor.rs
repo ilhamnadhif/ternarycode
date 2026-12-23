@@ -506,7 +506,11 @@ pub fn load(path: &Path) -> Result<OpenFile, OpenError> {
         max_line_bytes,
         crlf,
         lossy,
-        rev: 0,
+        rev: {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            NEXT.fetch_add(1 << 32, Ordering::Relaxed)
+        },
         goto_line: None,
         select: None,
         selection: None,
@@ -586,7 +590,7 @@ pub fn save(file: &mut OpenFile, force: bool) -> Result<(), SaveError> {
     }
     // By content, whatever the time stamp says: one that counts in seconds (or less finely)
     // misses an agent's write made in the same tick as the last load or save.
-    if !force && file.path.exists() {
+    if !force {
         // Bound the on-disk read: if the file grew far beyond `saved`, it changed on disk.
         let limit = file.saved.len().saturating_mul(2).saturating_add(4096) as u64;
         if std::fs::metadata(&file.path).is_ok_and(|m| m.len() > limit) {
@@ -595,7 +599,10 @@ pub fn save(file: &mut OpenFile, force: bool) -> Result<(), SaveError> {
         }
         let disk = match std::fs::read(&file.path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                file.conflict = true;
+                return Err(SaveError::ChangedOnDisk);
+            }
             Err(e) => return Err(SaveError::Io(e.to_string())),
         };
         if !is_saved(file, &disk) {

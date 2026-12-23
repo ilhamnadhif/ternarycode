@@ -43,8 +43,10 @@ pub struct History {
     pub loading: bool,
     pub loading_more: bool,
     pub error: Option<String>,
-    /// Text currently in the search/filter input box.
+    /// Commit search is sent to Git. The other two tabs only filter their own lists.
     pub query: String,
+    pr_query: String,
+    issue_query: String,
     /// Query that was sent to `git log` (empty = full branch history).
     pub active_query: String,
     pub selected: usize,
@@ -94,6 +96,22 @@ pub struct History {
 }
 
 impl History {
+    pub fn filter_text(&self) -> &str {
+        match self.tab {
+            HistoryTab::Commits => &self.query,
+            HistoryTab::PullRequests => &self.pr_query,
+            HistoryTab::Issues => &self.issue_query,
+        }
+    }
+
+    pub fn set_filter_text(&mut self, query: String) {
+        match self.tab {
+            HistoryTab::Commits => self.query = query,
+            HistoryTab::PullRequests => self.pr_query = query,
+            HistoryTab::Issues => self.issue_query = query,
+        }
+    }
+
     fn new(project: ProjectId, root: PathBuf, split: bool) -> Self {
         Self {
             project,
@@ -105,6 +123,8 @@ impl History {
             loading_more: false,
             error: None,
             query: String::new(),
+            pr_query: String::new(),
+            issue_query: String::new(),
             active_query: String::new(),
             selected: 0,
             files_loading: false,
@@ -533,17 +553,23 @@ impl App {
                 .find(|cand| self.worktree_name_problem(root_id, cand).is_none())
                 .unwrap_or_else(|| self.suggest_worktree_name(root_id, &slug))
         };
-        let facts = self.worktree_facts.get(&root_path).and_then(Option::as_ref).cloned();
-        let base = preferred_base
-            .filter(|b| !b.is_empty() && facts.as_ref().is_none_or(|f| f.branches.contains(b)))
-            .or_else(|| {
-                facts
-                    .as_ref()
-                    .and_then(|f| f.repo_config.as_ref()?.base.as_ref().filter(|b| f.branches.contains(*b)).cloned())
-            })
-            .or_else(|| facts.as_ref().and_then(|f| f.current.clone()))
-            .or_else(|| self.project(root_id).and_then(|p| p.git.as_ref()).map(|g| g.branch.clone()).filter(|b| !b.is_empty()))
-            .unwrap_or_else(|| "HEAD".to_string());
+        // PR heads may be from a fork. Never substitute a local namesake or default branch.
+        let base = match preferred_base {
+            Some(oid) if matches!(oid.len(), 40 | 64) && oid.bytes().all(|c| c.is_ascii_hexdigit()) => oid,
+            Some(_) => {
+                self.toast_err(t("Cannot identify the pull request commit. Refresh and try again.").into());
+                return;
+            }
+            None => {
+                let configured = self.worktree_facts.get(&root_path).and_then(Option::as_ref)
+                    .and_then(|f| f.repo_config.as_ref()?.base.as_ref().filter(|b| f.branches.contains(*b)).cloned());
+                let Some(branch) = configured.or_else(|| tc_git::worktree::current_branch(&root_path)) else {
+                    self.toast_err(t("Check out a branch first.").into());
+                    return;
+                };
+                branch
+            }
+        };
         self.create_worktree(root_id, preset_id, name, base, None, None, Some(prompt), None);
     }
 
@@ -668,7 +694,8 @@ impl App {
                         }
                     }
                     Err(PushError::Credentials(_)) => {
-                        let cmd = format!("git fetch --prune {}", crate::ship::quote(&remote));
+                        let Some(p) = self.project(project) else { return };
+                        let cmd = format!("git -C {} fetch --prune {}", crate::ship::quote(&p.path.to_string_lossy()), crate::ship::quote(&remote));
                         self.toast_with(
                             crate::app::ToastKind::Warn,
                             t("Fetch needs credentials — run git fetch in a terminal.").to_string(),
@@ -687,13 +714,18 @@ impl App {
                         return;
                     }
                     h.prs_loading = false;
+                    if !matches!(result, Err(GhError::Failed(_))) {
+                        h.pr_detail_load = 0;
+                        h.pr_detail = None;
+                        h.pr_detail_error = None;
+                        h.pr_detail_loading = false;
+                    }
                     match result {
                         Ok(prs) => {
+                            let old = h.open_prs.get(h.selected_pr).map(|v| v.number);
+                            h.selected_pr = prs.iter().position(|v| Some(v.number) == old).unwrap_or(0);
                             h.open_prs = prs;
                             h.prs_signed_out = false;
-                            if h.selected_pr >= h.open_prs.len() {
-                                h.selected_pr = 0;
-                            }
                             if h.tab == HistoryTab::PullRequests && !h.open_prs.is_empty() && h.pr_detail.is_none() {
                                 auto_select_pr = true;
                             }
@@ -702,9 +734,7 @@ impl App {
                             h.open_prs.clear();
                             h.prs_signed_out = true;
                         }
-                        Err(GhError::Failed(_)) => {
-                            h.prs_signed_out = false;
-                        }
+                        Err(GhError::Failed(e)) => self.toast_err(tf("PR refresh failed: {}", &[&crate::ship::last_lines(&e, 2)])),
                     }
                 }
                 if auto_select_pr
@@ -737,13 +767,18 @@ impl App {
                         return;
                     }
                     h.issues_loading = false;
+                    if !matches!(result, Err(GhError::Failed(_))) {
+                        h.issue_detail_load = 0;
+                        h.issue_detail = None;
+                        h.issue_detail_error = None;
+                        h.issue_detail_loading = false;
+                    }
                     match result {
                         Ok(issues) => {
+                            let old = h.open_issues.get(h.selected_issue).map(|v| v.number);
+                            h.selected_issue = issues.iter().position(|v| Some(v.number) == old).unwrap_or(0);
                             h.open_issues = issues;
                             h.issues_signed_out = false;
-                            if h.selected_issue >= h.open_issues.len() {
-                                h.selected_issue = 0;
-                            }
                             if h.tab == HistoryTab::Issues && !h.open_issues.is_empty() && h.issue_detail.is_none() {
                                 auto_select_issue = true;
                             }
@@ -752,9 +787,7 @@ impl App {
                             h.open_issues.clear();
                             h.issues_signed_out = true;
                         }
-                        Err(GhError::Failed(_)) => {
-                            h.issues_signed_out = false;
-                        }
+                        Err(GhError::Failed(e)) => self.toast_err(tf("Issue refresh failed: {}", &[&crate::ship::last_lines(&e, 2)])),
                     }
                 }
                 if auto_select_issue
@@ -882,6 +915,20 @@ mod tests {
     use tc_git::ship::{IssueComment, PrReviewComment};
 
     #[test]
+    fn history_filters_are_local_to_each_tab() {
+        let mut h = History::new(1, PathBuf::new(), false);
+        h.set_filter_text("subject".into());
+        h.tab = HistoryTab::Issues;
+        assert!(h.filter_text().is_empty());
+        h.set_filter_text("issue".into());
+        h.tab = HistoryTab::PullRequests;
+        assert!(h.filter_text().is_empty());
+        h.set_filter_text("review".into());
+        h.tab = HistoryTab::Commits;
+        assert_eq!(h.filter_text(), "subject");
+    }
+
+    #[test]
     fn slugifies_issue_and_pr_worktree_names() {
         assert_eq!(slugify_worktree_topic("issue", 42, "Fix: Login crash (OAuth)!"), "issue-42-fix-login-crash-oauth");
         assert_eq!(slugify_worktree_topic("pr", 7, "   "), "pr-7");
@@ -910,6 +957,7 @@ mod tests {
         assert!(ip.contains("@bob:\n  Confirmed on macOS."));
 
         let pr = PrDetail {
+            head_oid: String::new(),
             number: 19,
             title: "Refactor auth".into(),
             url: "https://github.com/acme/app/pull/19".into(),

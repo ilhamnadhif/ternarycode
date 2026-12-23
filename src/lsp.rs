@@ -317,11 +317,9 @@ type Revs = HashMap<PathBuf, u64>;
 
 /// Text and revision of a file open in an editor.
 fn open_text<'a>(editors: &'a HashMap<u64, crate::editor::Editor>, path: &Path) -> Option<(&'a str, u64)> {
-    editors
-        .values()
-        .flat_map(|e| e.files.iter())
-        .find(|f| f.path == path)
-        .map(|f| (f.text.as_str(), f.rev))
+    let mut files = editors.values().flat_map(|e| &e.files).filter(|f| f.path == path);
+    let f = files.next()?;
+    files.next().is_none().then_some((f.text.as_str(), f.rev))
 }
 
 /// The program to start for a server: a test server in place of every server
@@ -580,7 +578,8 @@ impl App {
             if k != key {
                 return true;
             }
-            if let Pending::Format { path, then_save: true, .. } = p {
+            if let Pending::Format { path, rev, then_save: true, .. } = p
+                && open_text(&self.editors, path).is_some_and(|(_, r)| r == *rev) {
                 unsaved.push(path.clone());
             }
             false
@@ -653,7 +652,8 @@ impl App {
             }
         }
         for id in late {
-            if let Some(Pending::Format { path, .. }) = self.lsp.pending.remove(&id) {
+            if let Some(Pending::Format { path, rev, .. }) = self.lsp.pending.remove(&id)
+                && open_text(&self.editors, &path).is_some_and(|(_, r)| r == rev) {
                 self.save_unformatted(&path, Some(id.0.name));
             }
         }
@@ -736,6 +736,7 @@ impl App {
             }
             for path in closed {
                 s.docs.remove(&path);
+                self.lsp.diagnostics.remove(&path);
                 self.lsp.outline.remove(&path);
                 self.lsp.outline_asked.remove(&path);
                 self.lsp.navigation.lenses.retain(|(p, _, _), _| *p != path);
@@ -806,6 +807,8 @@ impl App {
                 if init == Some(id) {
                     self.lsp_initialized(&key, result);
                 } else if let Some(p) = self.lsp.pending.remove(&(key.clone(), id)) {
+                    if let Pending::Format { path, rev, .. } = &p
+                        && open_text(&self.editors, path).is_none_or(|(_, r)| r != *rev) { return; }
                     match result {
                         Ok(v) => self.lsp_answer(&key, p, v),
                         // Cancelled or not supported: nothing to show for background/typing help.
@@ -971,6 +974,7 @@ impl App {
     fn ide_target(&self) -> Option<(PathBuf, usize)> {
         let e = self.editors.get(&self.active?)?;
         let f = e.file()?;
+        open_text(&self.editors, &f.path)?;
         Some((f.path.clone(), f.caret_index.unwrap_or(0)))
     }
 
@@ -1252,7 +1256,7 @@ impl App {
         if !can {
             return false;
         }
-        let (text, rev) = open_text(&self.editors, &path).unwrap_or(("", 0));
+        let Some((text, rev)) = open_text(&self.editors, &path) else { return false };
         let p = json!({"textDocument": {"uri": tc_lsp::pos::uri(&path).as_str()}, "options": format_options(text)});
         self.lsp_request(&key, "textDocument/formatting", p, Pending::Format { path, rev, then_save: true, asked: Instant::now() })
     }
@@ -1348,7 +1352,7 @@ impl App {
             }
             Pending::Completion { path, start, seq, rev } => {
                 // Asked again since (typing went on): only the latest answer fits the text.
-                if seq != self.lsp.completion_seq {
+                if seq != self.lsp.completion_seq || open_text(&self.editors, &path).is_none_or(|(_, r)| r != rev) {
                     return;
                 }
                 let (items, incomplete) = match serde_json::from_value::<Option<lt::CompletionResponse>>(v) {
@@ -1712,9 +1716,9 @@ impl App {
             let doc = self.lsp.key_of(&fe.path).and_then(|k| self.lsp.servers.get(&k)).and_then(|s| s.docs.get(&fe.path));
             let stale = match &open {
                 Some((_, rev)) => {
-                    revs.and_then(|r| r.get(&fe.path)).is_some_and(|r| r != rev) || doc.is_some_and(|d| d.sent != Some(*rev))
+                    revs.is_some_and(|m| m.get(&fe.path) != Some(rev)) || doc.is_some_and(|d| d.sent != Some(*rev))
                 }
-                None => false,
+                None => revs.is_some_and(|m| m.contains_key(&fe.path)) || self.editors.values().any(|e| e.files.iter().any(|f| f.path == fe.path)),
             } || fe.version.is_some_and(|v| doc.is_some_and(|d| d.version != v));
             let name = || fe.path.file_name().map_or_else(|| fe.path.display().to_string(), |n| n.to_string_lossy().into_owned());
             if stale {
@@ -1781,6 +1785,10 @@ impl App {
         let mut restored = 0;
         let mut skipped = 0;
         for (path, before, after) in u.files {
+            if self.editors.values().flat_map(|e| &e.files).filter(|f| f.path == path).nth(1).is_some() {
+                skipped += 1;
+                continue;
+            }
             if let Some(f) = self.editors.values_mut().flat_map(|e| e.files.iter_mut()).find(|f| f.path == path) {
                 if f.text == after && !f.read_only {
                     let was_clean = !f.dirty();
@@ -1869,6 +1877,7 @@ pub fn refilter_in(text: &str, caret: usize, popup: &mut CompletionPopup) {
 /// `text` with a completion item accepted at `caret`, and the new caret (char index). The
 /// item's own edits elsewhere (an import it needs) are applied too.
 pub fn accept_completion(text: &str, popup: &CompletionPopup, item: &lt::CompletionItem, caret: usize) -> Option<(String, usize)> {
+    if caret < popup.start || !text.chars().skip(popup.start).take(caret - popup.start).all(is_ident) { return None; }
     let ix = LineIndex::new(text);
     let (mut from, mut to) = (popup.start.min(caret), caret);
     let mut insert = item.insert_text.clone().unwrap_or_else(|| item.label.clone());
@@ -1879,9 +1888,10 @@ pub fn accept_completion(text: &str, popup: &CompletionPopup, item: &lt::Complet
             lt::CompletionTextEdit::Edit(e) => (e.range, e.new_text.clone()),
             lt::CompletionTextEdit::InsertAndReplace(e) => (e.insert, e.new_text.clone()),
         };
-        let (a, _) = ix.chars(text, &range, popup.enc);
-        from = a.min(caret);
-        to = caret;
+        let (a, b) = ix.chars(text, &range, popup.enc);
+        if a > caret { return None; }
+        from = a;
+        to = b.max(caret);
         insert = new;
     }
     let (body, cursor) = if item.insert_text_format == Some(lt::InsertTextFormat::SNIPPET) {

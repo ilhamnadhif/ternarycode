@@ -68,9 +68,9 @@ pub enum AppMsg {
     /// A worktree was made for an agent run (or why not).
     WorktreeMade(Box<crate::worktree::Made>),
     /// A worktree's folder (and maybe its branch) was removed, or why not.
-    WorktreeRemoved(String, Result<(), String>),
+    WorktreeRemoved(ProjectId, String, Result<(), String>, Option<String>),
     /// The files not committed in a worktree (each file, for Merge and Remove).
-    WorktreeDirty(ProjectId, Vec<String>),
+    WorktreeDirty(ProjectId, Result<Vec<String>, String>),
     /// Result of committing uncommitted worktree files before merging into its base branch.
     WorktreeCommittedForMerge(ProjectId, Result<String, String>),
     /// The update was put in place for a restart in place (the new program), or why not.
@@ -80,7 +80,7 @@ pub enum AppMsg {
     /// Commit History: paginated git log, commit changed files & diffs, remote fetch, open PRs/MRs.
     History(crate::history::HistoryMsg),
     /// Async CLI / auth readiness check for a multi-account agent profile.
-    ProfileTest(String, Result<String, String>),
+    ProfileTest(String, u64, Result<String, String>),
     /// Background manual Antigravity OS keyring vault operation finished.
     AgyVault(crate::agy_vault::AgyVaultOutcome),
     /// Non-blocking log probe detected a completed Antigravity interactive OAuth sign-in.
@@ -103,7 +103,16 @@ pub enum AppMsg {
     /// What the agent calls the conversation in a pane (that pane, the conversation's id).
     SessionTitle(PaneId, String, Option<String>),
     /// Resolved conversation id and title for a manual `-c` / `--continue` launch in a pane.
-    ResolvedSession(PaneId, String, Option<String>),
+    ResolvedSession {
+        pane: PaneId,
+        generation: u64,
+        agent: AgentKind,
+        group: i32,
+        cwd: PathBuf,
+        profile_id: Option<String>,
+        session: String,
+        title: String,
+    },
     /// Remote command received from a paired smartphone via the Mobile Companion server.
     Companion(crate::companion::CompanionCmd),
     /// Files/folders copied from the OS clipboard (or dropped) into a folder of the file tree.
@@ -120,12 +129,13 @@ pub enum AppMsg {
     /// Cropped element-picker screenshot finished saving off the UI thread.
     PickerShot(PaneId, u64, Result<PathBuf, String>),
     /// Delayed carriage return submitted after a bracketed paste to an agent TUI.
-    DelayedSubmit(PaneId, u64, AgentKind, i32),
+    DelayedSubmit(PaneId, u64, u64, AgentKind, i32),
     /// Working-tree snapshot captured at the start of an agent turn.
-    TurnBefore(PaneId, Result<tc_git::Snapshot, String>),
+    TurnBefore(PaneId, u64, Result<tc_git::Snapshot, String>),
     /// Per-turn checkpoint recorded at the end of an agent turn.
     TurnCheckpoint {
         pane: PaneId,
+        turn: u64,
         agent: AgentKind,
         label: String,
         before_tree: String,
@@ -230,6 +240,7 @@ pub enum Dialog {
     ConfirmTrash(PathBuf),
     ConfirmTrashMany(Vec<PathBuf>),
     /// Forgetting a browser profile's logins, cookies, cache and history (none: Default's).
+    ConfirmSwitchWebProfile { owner: Option<ProjectId>, choice: Option<String>, pages: Vec<(String, String)> },
     ConfirmClearBrowsing(Option<String>),
     /// Deleting a browser profile (by its id).
     ConfirmDeleteWebProfile(String),
@@ -306,6 +317,7 @@ pub struct Palette {
     pub query: String,
     pub selected: usize,
     pub opened: bool,
+    pub enter_shift: Option<bool>,
     /// Locations mode: its title and places (references, symbols, problems…).
     pub title: String,
     pub locations: Vec<crate::lsp::LocItem>,
@@ -1176,6 +1188,13 @@ impl App {
         let _ = handoff;
         app.load_profile_sdk_cache();
         app.lsp_find_path();
+        let read_only = [paths::settings_file(), paths::workspace_file(), paths::automations_file()]
+            .into_iter().filter(|path| tc_core::persist::is_protected(path))
+            .map(|p| paths::contract_tilde(&p)).collect::<Vec<_>>();
+        if !read_only.is_empty() {
+            app.dialog = Some(Dialog::Message(t("Saving disabled for this session").into(),
+                tf("Could not lock, read or back up these files. Check the data folder and restart before making changes.\n{}", &[&read_only.join("\n")])));
+        }
         for path in open {
             app.actions.push(Action::OpenTarget(path.to_string_lossy().into_owned()));
         }
@@ -1466,7 +1485,8 @@ impl App {
                     let saved = info.chat.as_ref().filter(|_| info.mode == tc_core::model::PaneMode::Chat);
                     if !live_terminals.contains(&id)
                         && let Some(agent) = saved.and_then(|s| s.agent).or(info.agent)
-                        .or_else(|| info.worker.as_ref().map(|w| w.provider))
+                            .or_else(|| info.worker.as_ref().map(|w| w.provider))
+                        && (info.mode == tc_core::model::PaneMode::Chat || !info.keep_terminal && tc_chat::supported(agent))
                     {
                         pane.mode = tc_core::model::PaneMode::Chat;
                         pane.first_task.clone_from(&info.prompt_title);
@@ -1493,6 +1513,15 @@ impl App {
                             chat.last_error = Some(t("This account is unavailable. Select another account.").into());
                         }
                         self.chats.insert(id, chat);
+                    } else if !live_terminals.contains(&id) && info.mode.is_terminal() {
+                        pane.agent_session = info.session_id.filter(|s| tc_agent::sessions::valid_session_id(s));
+                        pane.last_agent = info.agent;
+                        if let Some(agent) = info.agent.filter(|a| tc_chat::supported(*a))
+                            && let Some(session) = pane.agent_session.clone()
+                            && info.worker.is_none()
+                        {
+                            pane.resume = Some((agent, session));
+                        }
                     }
                     self.panes.insert(id, pane);
                 }
@@ -1610,6 +1639,9 @@ impl App {
                             preset: pane.preset.clone(),
                             profile: pane.active_profile.clone(),
                             mode: pane.mode,
+                            keep_terminal: pane.mode.is_terminal() && pane.last_agent.is_some()
+                                && (pane.preset.is_some() || self.team.link(pane.id).is_some()
+                                    || pane.last_agent.is_some_and(|a| !tc_chat::supported(a))),
                             chat: self.save_chat_with_timeline(pane.id, &secrets),
                             ..Default::default()
                         })
@@ -1936,11 +1968,12 @@ impl App {
         p.input(bytes);
         if let Some((agent, group)) = recipient {
             let generation = p.generation;
+            let input_seq = p.input_seq;
             let tx = self.app_tx.clone();
             let ctx_c = ctx.clone();
             self.rt.spawn(async move {
                 tokio::time::sleep(Duration::from_millis(220)).await;
-                let _ = tx.send(AppMsg::DelayedSubmit(target, generation, agent, group));
+                let _ = tx.send(AppMsg::DelayedSubmit(target, generation, input_seq, agent, group));
                 ctx_c.request_repaint();
             });
         }
@@ -2108,16 +2141,22 @@ impl App {
                 continue;
             }
             p.resolve_continue_session = false;
-            let (cwd, profile) = (p.cwd.clone(), p.active_profile.clone());
-            let profile = profile.and_then(|id| self.profile_by_id(&id));
+            let (cwd, profile_id) = (p.cwd.clone(), p.active_profile.clone());
+            let generation = p.generation;
+            let group = if resolve_continue { p.agent_foreground_group(agent) } else { None };
+            let profile = profile_id.as_deref().and_then(|id| self.profile_by_id(id));
             let roots = crate::profiles::session_roots(profile.as_ref(), &paths::home_dir(), paths::data_dir());
             let (tx, ctx) = (self.app_tx.clone(), ctx.clone());
             self.rt.spawn_blocking(move || {
                 if let Some(session) = session {
                     let title = tc_agent::sessions::title(agent, &cwd, &roots, &session);
                     let _ = tx.send(AppMsg::SessionTitle(id, session, title));
-                } else if let Some(found) = tc_agent::sessions::latest_for_workspace(agent, &cwd, &roots) {
-                    let _ = tx.send(AppMsg::ResolvedSession(id, found.id, Some(found.title)));
+                } else if let Some(group) = group
+                    && let Some(found) = tc_agent::sessions::latest_for_workspace(agent, &cwd, &roots)
+                {
+                    let _ = tx.send(AppMsg::ResolvedSession {
+                        pane: id, generation, agent, group, cwd, profile_id, session: found.id, title: found.title,
+                    });
                 }
                 ctx.request_repaint();
             });
@@ -2382,7 +2421,8 @@ impl App {
                         && (matches!(msg.event.as_str(), "UserPromptSubmit" | "BeforeAgent")
                             || (msg.event == "PreInvocation" || opencode && msg.kind.as_deref() == Some("busy"))
                                 && self.panes.get(&msg.pane).is_some_and(|p| p.tracker.status != Status::Running));
-                    let session_end = matches!(msg.event.as_str(), "SessionEnd" | "session.end");
+                    let session_end = matches!(msg.event.as_str(), "SessionEnd" | "session.end")
+                        || hook_signal == Some(tc_core::status::HookSignal::SessionEnd);
                     if self.panes.get(&msg.pane).is_some_and(|p| {
                         (p.switch_launch.is_some() && p.has_pending_command())
                             || (p.limit_ignore_until.is_some_and(|u| now < u) && p.last_agent.is_some()
@@ -2423,10 +2463,9 @@ impl App {
                             if turn_done || session_end {
                                 live_done_session = pane.agent_session.clone();
                             }
-                            if (turn_start || (hook_signal == Some(tc_core::status::HookSignal::Working) && pane.turn_before_tree.is_none()))
-                                && !pane.turn_before_pending
+                            if turn_start || (hook_signal == Some(tc_core::status::HookSignal::Working)
+                                && pane.turn_before_tree.is_none() && !pane.turn_before_pending)
                             {
-                                pane.turn_before_pending = true;
                                 want_turn_before = Some((msg.pane, pane.project));
                             }
                             // A session can start even when billing will reject the first turn.
@@ -2449,11 +2488,8 @@ impl App {
                                     .chars()
                                     .take(60)
                                     .collect();
-                                let before = pane
-                                    .turn_before_tree
-                                    .clone()
-                                    .or_else(|| pane.checkpoints.last().map(|c| c.after_tree.clone()))
-                                    .or_else(|| pane.run_snapshot.as_ref().map(|(t, _, _)| t.clone()));
+                                let before = pane.turn_before_tree.take();
+                                pane.turn_before_pending = false;
                                 want_turn_checkpoint = Some((msg.pane, pane.project, cp_agent, cp_label, before));
                                 log_info = Some((
                                     pane.project,
@@ -2616,7 +2652,13 @@ impl App {
                 }
                 AppMsg::WorktreeMade(made) => self.on_worktree_made(ctx, *made),
                 AppMsg::WorktreeDirty(id, files) => {
-                    self.worktree_dirty.insert(id, files);
+                    match files {
+                        Ok(files) => { self.worktree_dirty.insert(id, files); }
+                        Err(e) => {
+                            self.worktree_dirty.remove(&id);
+                            self.toast_err(tf("Could not read Git status: {}", &[&e]));
+                        }
+                    }
                 }
                 AppMsg::WorktreeCommittedForMerge(id, result) => {
                     self.on_worktree_committed_for_merge(ctx, id, result);
@@ -2635,9 +2677,19 @@ impl App {
                         Err(_) => {}
                     }
                 }
-                AppMsg::WorktreeRemoved(name, result) => {
+                AppMsg::WorktreeRemoved(id, name, result, branch_error) => {
                     if let Err(e) = result {
                         self.toast_err(tf("The worktree {} was not removed: {}", &[&name, &e]));
+                    } else {
+                        if self.worktree_has_drafts(id) {
+                            if let Some(p) = self.project_mut(id) { p.missing = true; }
+                            self.toast_err(t("Worktree removed. Save your open drafts before closing the project.").into());
+                        } else if self.project(id).is_some() {
+                            self.remove_project(id);
+                        }
+                        if let Some(e) = branch_error {
+                            self.toast_err(tf("Worktree removed. Branch kept: {}", &[&e]));
+                        }
                     }
                 }
                 AppMsg::Files(id, paths) => files_changed.entry(id).or_default().extend(paths),
@@ -2662,12 +2714,13 @@ impl App {
                         companion_dirty = true;
                     }
                 }
-                AppMsg::ResolvedSession(pane, session, title) => {
-                    if let Some(p) = self.panes.get_mut(&pane).filter(|p| p.alive() && p.agent_session.is_none()) {
+                AppMsg::ResolvedSession { pane, generation, agent, group, cwd, profile_id, session, title } => {
+                    if let Some(p) = self.panes.get_mut(&pane)
+                        && p.alive() && p.generation == generation && p.cwd == cwd && p.active_profile == profile_id
+                        && p.agent_session.is_none() && p.agent_foreground_group(agent) == Some(group)
+                    {
                         p.agent_session = Some(session);
-                        if p.session_title.is_none() && title.is_some() {
-                            p.session_title = title;
-                        }
+                        p.session_title.get_or_insert(title);
                         companion_dirty = true;
                     }
                 }
@@ -2676,14 +2729,16 @@ impl App {
                     if let Some(p) = self.panes.get_mut(&pane) {
                         p.snapshot_pending = false;
                         if let Ok(s) = result {
-                            if p.turn_before_tree.is_none() {
-                                p.turn_before_tree = Some(s.tree.clone());
-                            }
                             p.run_snapshot = Some((s.tree, now, agent));
                         }
                     }
                 }
-                AppMsg::ProfileTest(id, mut res) => {
+                AppMsg::ProfileTest(id, request, mut res) => {
+                    if !matches!(self.profiles_rt.get(&id).and_then(|r| r.connection.as_ref()),
+                        Some(crate::profiles::ConnectionTest::Testing(active)) if *active == request)
+                    {
+                        continue;
+                    }
                     if let Some(prof) = self.profile_by_id(&id) {
                         if prof.agent == AgentKind::Antigravity
                             && res.is_ok()
@@ -2968,10 +3023,10 @@ impl App {
                         }
                     }
                 }
-                AppMsg::DelayedSubmit(pane, generation, agent, group) => {
+                AppMsg::DelayedSubmit(pane, generation, input_seq, agent, group) => {
                     if self.team.read_only(pane) { continue; }
                     if let Some(p) = self.panes.get_mut(&pane).filter(|p| p.alive() && p.generation == generation)
-                        && p.agent_foreground_group(agent) == Some(group)
+                        && p.input_seq == input_seq && p.agent_submit_group(agent).ok() == Some(group)
                     {
                         p.input(b"\r".to_vec());
                         p.entered(now);
@@ -2979,18 +3034,17 @@ impl App {
                         self.toast(t("The terminal changed. The prompt was not submitted.").into());
                     }
                 }
-                AppMsg::TurnBefore(pane, result) => {
-                    if let Some(p) = self.panes.get_mut(&pane) {
+                AppMsg::TurnBefore(pane, turn, result) => {
+                    if let Some(p) = self.panes.get_mut(&pane).filter(|p| p.snapshot_turn == turn && p.turn_before_pending) {
                         p.turn_before_pending = false;
                         if let Ok(s) = result {
                             p.turn_before_tree = Some(s.tree);
                         }
                     }
                 }
-                AppMsg::TurnCheckpoint { pane, agent, label, before_tree, after_tree, head, files, additions, deletions } => {
+                AppMsg::TurnCheckpoint { pane, turn, agent, label, before_tree, after_tree, head, files, additions, deletions } => {
                     let mut refresh_review_proj: Option<ProjectId> = None;
-                    if let Some(p) = self.panes.get_mut(&pane) {
-                        p.turn_before_tree = Some(after_tree.clone());
+                    if let Some(p) = self.panes.get_mut(&pane).filter(|p| p.snapshot_turn == turn) {
                         if p.run_snapshot.is_none() {
                             p.run_snapshot = Some((before_tree.clone(), now, agent));
                         }
@@ -3653,7 +3707,7 @@ impl App {
             });
         if let Some(prof_id) = finish_agy_login {
             let ctx = self.ctx.clone();
-            self.finalize_agy_profile_login(&ctx, &prof_id, false);
+            self.finalize_agy_profile_login(&ctx, &prof_id, true);
         }
         if self.term_switch_confirm.is_some_and(|(pid, _)| pid == id) {
             self.term_switch_confirm = None;
@@ -3712,6 +3766,7 @@ impl App {
         let p = self.project_mut(project)?;
         let tab = &mut p.tabs[tab_ix];
         tab.layout.split(current, new, dir);
+        tab.zoomed = None;
         tab.focused = new;
         self.focus_request = Some(new);
         self.mark_dirty();
@@ -3784,9 +3839,13 @@ impl App {
 
     /// A new tab whose shell starts in `cwd` (the project folder by default), in the project
     /// commands act on (in the Grid, that of the tile typed into).
-    fn new_tab_in(&mut self, ctx: &egui::Context, cwd: Option<PathBuf>) -> Option<PaneId> {
+    pub(crate) fn new_tab_in(&mut self, ctx: &egui::Context, cwd: Option<PathBuf>) -> Option<PaneId> {
         let project = self.command_project()?;
-        let cwd = cwd.filter(|d| d.is_dir()).unwrap_or(self.project(project)?.path.clone());
+        let cwd = cwd.unwrap_or(self.project(project)?.path.clone());
+        if !cwd.is_dir() {
+            self.toast_err(tf("Folder not found: {}", &[&cwd.display().to_string()]));
+            return None;
+        }
         let size = self.grid_in(&Layout::Pane(0), 0);
         let new = self.new_pane(ctx, project, cwd, size);
         let p = self.project_mut(project)?;
@@ -3896,16 +3955,17 @@ impl App {
             }
             if let Some(chat) = self.chats.get(&id) {
                 if chat.turn_state.is_busy() {
-                    out.push(Busy { text: format!("{} · active turn", chat.agent.label()), file: false });
-                } else if !chat.composer_text.trim().is_empty() || !chat.attachments.is_empty() {
-                    out.push(Busy { text: format!("{} · unsent draft", chat.agent.label()), file: false });
+                    out.push(Busy { text: tf("{} · active turn", &[chat.agent.label()]), file: false });
+                }
+                if !chat.composer_text.trim().is_empty() || !chat.attachments.is_empty() || !chat.queued_prompts.is_empty() || chat.worktree_prompt.is_some() {
+                    out.push(Busy { text: tf("{} · unsent draft", &[chat.agent.label()]), file: false });
                 }
             }
             for child in self.team.children(id) {
                 if let Some(child_pane) = self.panes.get(&child) {
                     let state = self.team.state(child).unwrap_or("active");
                     out.push(Busy {
-                        text: format!("{} · child {} ({state})", child_pane.name(), child),
+                        text: tf("{} · child {} ({})", &[&child_pane.name(), &child.to_string(), t(state)]),
                         file: false,
                     });
                 }
@@ -3997,7 +4057,7 @@ impl App {
             && let Some(pane) = self
                 .panes
                 .values()
-                .find(|p| p.is_live() && p.tracker.agent.or(p.last_agent) == preset.agent
+                .find(|p| p.is_live() && p.resume.is_none() && p.tracker.agent.or(p.last_agent) == preset.agent
                     && p.agent_session.as_deref() == Some(id.as_str()))
                 .map(|p| p.id)
         {
@@ -4684,8 +4744,7 @@ impl App {
                     .chain(worktrees.iter().copied())
                     .filter_map(|x| self.project(x))
                     .flat_map(|p| p.panes())
-                    .filter_map(|pid| self.panes.get(&pid).and_then(Pane::busy_with))
-                    .map(|text| Busy { text, file: false })
+                    .flat_map(|pid| self.close_impact(pid))
                     .collect();
                 for pid in std::iter::once(id).chain(worktrees.iter().copied()) {
                     busy.extend(self.unsaved_files(Some(pid)));
@@ -4813,6 +4872,7 @@ impl App {
                     if let Some(t) = p.tab_mut()
                         && t.layout.insert(target, moved.layout, dir, before)
                     {
+                        t.zoomed = None;
                         t.focused = focused;
                     }
                     self.focus_request = Some(focused);
@@ -4865,6 +4925,7 @@ impl App {
                     && tab.layout.remove(pane)
                 {
                     tab.layout.insert(target, Layout::Pane(pane), dir, before);
+                    tab.zoomed = None;
                     tab.focused = pane;
                     self.focus_request = Some(pane);
                     self.mark_dirty();
@@ -5016,7 +5077,7 @@ impl App {
                     return;
                 }
                 if self.view == View::Focus && !self.overlay_open() {
-                    let term_focused = self.terminal_focused(ctx);
+                    let term_focused = self.terminal_focused(ctx) || self.chat_focused(ctx);
                     let stage_state = self
                         .active
                         .and_then(|id| self.project(id))
@@ -5048,14 +5109,26 @@ impl App {
                             crate::project::StageView::Terminal => {}
                         }
                     }
-                    if (self.editor_keyboard || self.editor_has_keyboard(ctx))
+                    if !term_focused && (self.editor_keyboard || self.editor_has_keyboard(ctx))
                         && let Some(i) = self.editor_mut().filter(|e| !e.files.is_empty()).map(|e| e.active)
                     {
                         self.dispatch(ctx, Action::CloseFile(i));
                         return;
                     }
                 }
-                if self.terminals_take_keys()
+                let chat_close = self.view == View::Focus
+                    && self.chat_focused(ctx)
+                    && !self.overlay_open()
+                    && !self.inspect.preview_open()
+                    && self.chat_switch_modal_pane().is_none()
+                    && !self.review_full()
+                    && !egui::Popup::is_any_open(ctx)
+                    && self.current_pane().is_some_and(|id| {
+                        self.pane_mode(id) == tc_core::model::PaneMode::Chat
+                            && ctx.memory(|m| m.has_focus(egui::Id::new(("chat-composer", id)))
+                                || m.has_focus(egui::Id::new(("chat-search-input", id))))
+                    });
+                if (self.terminals_take_keys() || chat_close)
                     && let Some(id) = self.target_pane()
                 {
                     // Brief safety cooldown right after closing the last Browser tab or Stage
@@ -5113,6 +5186,7 @@ impl App {
                 {
                     tab.focused = tab.layout.neighbor(tab.focused, action == Action::NextPane);
                     let f = tab.focused;
+                    tab.zoomed = tab.zoomed.map(|_| f);
                     self.ensure_terminals_visible();
                     self.focus_request = Some(f);
                     self.mark_dirty();
@@ -6345,7 +6419,7 @@ impl App {
                 }
             }
             Action::ChatCompact(pane) => {
-                self.chat_compact(pane);
+                self.chat_compact(pane, false);
             }
             Action::ChatPasteClipboard(pane) => {
                 self.chat_paste_clipboard(pane);
@@ -6381,7 +6455,7 @@ impl App {
         self.monitor_popover = false;
         self.dialog = None;
         self.release_page_keyboard();
-        if let Some(root) = self.active_project().map(|p| p.path.clone()) {
+        if let Some(root) = self.command_project().and_then(|id| self.project(id)).map(|p| p.path.clone()) {
             self.repo_prompts = crate::worktree::read_repo_prompts(&root);
         } else {
             self.repo_prompts.clear();
@@ -6408,6 +6482,7 @@ impl App {
             query: String::new(),
             selected: 0,
             opened: true,
+            enter_shift: None,
             title: String::new(),
             locations: Vec::new(),
             from_editor: self.editor_keyboard || mode == PaletteMode::Locations,
@@ -6482,11 +6557,10 @@ impl App {
 
     /// Sends (or inserts without Enter) a prompt template to the active project's agent/terminal pane.
     pub fn send_prompt_template(&mut self, ctx: &egui::Context, title: &str, body: &str, submit: bool) {
-        let target = self
-            .active
-            .and_then(|pid| self.ship_agent_pane(pid).map(|(id, _)| id))
-            .or_else(|| self.active.and_then(|pid| self.project(pid)).and_then(Project::current_pane))
-            .or_else(|| self.current_pane());
+        let target = match (self.view, self.grid_focus) {
+            (View::Grid, Some(id)) => Some(id),
+            _ => self.command_project().and_then(|p| self.ship_agent_pane(p).map(|a| a.0)).or_else(|| self.command_pane()),
+        };
         let Some(target) = target else {
             self.toast_err(t("No terminal pane available to receive this prompt.").to_string());
             return;
@@ -6966,12 +7040,11 @@ impl App {
 
     /// Captures a lightweight working-tree snapshot before an agent turn starts (off the UI thread).
     pub(crate) fn spawn_turn_before_snapshot(&mut self, pane: PaneId, project: ProjectId) {
-        let Some(folder) = self.project(project).map(|p| p.path.clone()) else {
-            if let Some(p) = self.panes.get_mut(&pane) {
-                p.turn_before_pending = false;
-            }
-            return;
-        };
+        let Some(p) = self.panes.get_mut(&pane) else { return };
+        p.reset_turn_snapshot();
+        p.turn_before_pending = true;
+        let turn = p.snapshot_turn;
+        let Some(folder) = self.project(project).map(|p| p.path.clone()) else { return };
         let tx = self.app_tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn_blocking(move || {
@@ -6979,7 +7052,7 @@ impl App {
                 Some(root) => tc_git::snapshot(&root),
                 None => Err("not a git repository".into()),
             };
-            let _ = tx.send(AppMsg::TurnBefore(pane, result));
+            let _ = tx.send(AppMsg::TurnBefore(pane, turn, result));
             ctx.request_repaint();
         });
     }
@@ -6993,18 +7066,15 @@ impl App {
         label: String,
         before_tree: Option<String>,
     ) {
+        // Without a baseline from this turn a restore could remove pre-existing edits.
+        let Some(before) = before_tree else { return };
+        let Some(turn) = self.panes.get(&pane).map(|p| p.snapshot_turn) else { return };
         let Some(folder) = self.project(project).map(|p| p.path.clone()) else { return };
         let tx = self.app_tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn_blocking(move || {
             let Some(root) = tc_git::repo_root(&folder) else { return };
             let Ok(after) = tc_git::snapshot(&root) else { return };
-            let Some(before) = before_tree
-                .or_else(|| tc_git::head_tree(&root))
-                .or_else(|| tc_git::empty_tree(&root).ok())
-            else {
-                return;
-            };
             let (files, additions, deletions) = if before == after.tree {
                 (0, 0, 0)
             } else {
@@ -7018,7 +7088,7 @@ impl App {
                 }
             };
             let _ = tx.send(AppMsg::TurnCheckpoint {
-                pane,
+                pane, turn,
                 agent,
                 label,
                 before_tree: before,
@@ -7167,6 +7237,7 @@ impl App {
         self.ship_tick(ctx);
         // A write that failed (disk full, folder gone) is tried again a little later.
         for path in self.saver.take_failed() {
+            if tc_core::persist::is_protected(&path) { continue; }
             if path == paths::workspace_file() {
                 self.saved_workspace.clear();
             } else if path == paths::settings_file() {

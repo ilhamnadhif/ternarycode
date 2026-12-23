@@ -36,7 +36,7 @@ impl ProfileState {
 /// Async connection & auth health check state for one profile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectionTest {
-    Testing,
+    Testing(u64),
     Ok(String),
     Err(String),
 }
@@ -459,8 +459,17 @@ pub fn session_roots(profile: Option<&AgentProfile>, home: &Path, data_dir: &Pat
     }
 }
 
+fn env_root(p: &AgentProfile) -> Option<&Path> {
+    let key = match p.agent {
+        AgentKind::Claude => "CLAUDE_CONFIG_DIR",
+        AgentKind::Codex => "CODEX_HOME",
+        _ => return None,
+    };
+    p.extra_env.get(key).map(Path::new).filter(|d| d.is_absolute())
+}
+
 pub fn has_custom_config_dir(profile: &AgentProfile) -> bool {
-    profile.config_dir.as_ref().is_some_and(|d| !d.as_os_str().is_empty())
+    env_root(profile).is_some() || profile.config_dir.as_ref().is_some_and(|d| !d.as_os_str().is_empty())
 }
 
 /// A pane's launch profile is not the same thing as the current device login. An
@@ -493,6 +502,7 @@ pub fn session_profile<'a>(
 /// - `use_default_auth` maps to `~/.claude`, `~/.codex`, `~/.gemini/antigravity-cli` (honoring standard env vars).
 /// - Otherwise isolates cleanly into `<data_dir>/profiles/<sanitized_id>`.
 pub fn resolved_config_dir(profile: &AgentProfile, home: &Path, data_dir: &Path) -> PathBuf {
+    if let Some(dir) = env_root(profile) { return dir.into(); }
     if let Some(dir) = &profile.config_dir
         && !dir.as_os_str().is_empty()
     {
@@ -1126,6 +1136,7 @@ pub fn parse_retry_duration(lower: &str) -> Option<Duration> {
     let slice = [
         "resets in ",
         "reset in ",
+        "try again at ",
         "try again in ",
         "retry in ",
         "retry after ",
@@ -1258,10 +1269,8 @@ pub fn same_login(a: &AgentProfile, b: &AgentProfile) -> bool {
         return key_a == key_b;
     }
     if a.extra_env != b.extra_env { return false; }
-    if has_custom_config_dir(a) || has_custom_config_dir(b) {
-        return a.config_dir == b.config_dir;
-    }
-    a.use_default_auth && b.use_default_auth
+    let root = |p: &AgentProfile| resolved_config_dir(p, &crate::paths::home_dir(), crate::paths::data_dir());
+    root(a) == root(b)
 }
 
 /// Writes the interrupted task and sanitized recent terminal output for a different provider.
@@ -1494,7 +1503,7 @@ mod tests {
         // The macOS Codex 0.179 banner uses a typographic apostrophe.
         let banner = "You’ve hit your usage limit. Upgrade to Pro or try again at 5:44 PM.";
         let screen = format!("■ {banner}{}› Ask Codex to do anything", "\n".repeat(12));
-        assert!(detect_rate_limit(&screen).is_some());
+        assert!(detect_rate_limit(&screen).unwrap().retry_after.is_some());
         assert_eq!(count_rate_limit_lines(&screen), 1);
         assert!(detect_rate_limit(&format!("› {banner}")).is_none());
         assert!(detect_rate_limit("⚠ Heads up, you have less than 5% of your 5h limit left.").is_none());

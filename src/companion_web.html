@@ -490,6 +490,10 @@ async function doPair(code, deviceName) {
     pairError = "Could not reach TernaryCode — check connection";
   } finally {
     pairing = false;
+    if (pairError && token) {
+      showToast(pairError);
+      startLive();
+    }
     render();
   }
 }

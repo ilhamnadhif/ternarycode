@@ -91,7 +91,7 @@ pub async fn run(
     let mut skills_list_id: Option<i64> = None;
     let mut thread_start_id: Option<i64> = None;
     let mut thread_resume_id: Option<i64> = None;
-
+    let mut pending_ready = None;
     let mut thread_id: Option<String> = cfg.resume_session_id.clone();
     let mut thread_attached = false;
     let mut steer_request_id = None;
@@ -124,6 +124,9 @@ pub async fn run(
     let cwd_str = cfg.cwd.to_string_lossy().to_string();
 
     loop {
+        if thread_resume_id.is_none() && let Some(ready) = pending_ready.take() {
+            emit(ready);
+        }
         // The target ID is known before the new account has actually resumed it.
         if pending_compact && thread_attached && model_list_id.is_none()
             && let Some(tid) = thread_id.as_deref()
@@ -157,6 +160,9 @@ pub async fn run(
                     usage: None,
                 });
             } else {
+                if let Some(model) = known_models.iter().find(|m| Some(&m.id) == pp.model.as_ref()) {
+                    pp.effort = pp.effort.as_deref().and_then(|e| resolve_effort(&model.efforts, e));
+                }
                 routed_model = None;
                 let id = next_id();
                 if send_turn_start(&proc, id, tid, &pp, &cwd_str) {
@@ -391,7 +397,7 @@ pub async fn run(
                         }
                         continue;
                     }
-                    if let Some(err) = v.get("error") {
+                    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
                         let msg = err
                             .get("message")
                             .and_then(Value::as_str)
@@ -404,6 +410,10 @@ pub async fn run(
                         } else if id_num.is_some() && id_num == model_list_id {
                             emit(ChatEvent::Error(format!("Could not load Codex models: {msg}")));
                             break;
+                        } else if id_num.is_some() && id_num == thread_start_id {
+                            thread_start_id = None;
+                            pending_prompt = None;
+                            emit(ChatEvent::TurnCompleted { error: Some(msg), usage: None });
                         } else if id_num == skills_list_id {
                             skills_list_id = None;
                         } else {
@@ -531,7 +541,7 @@ pub async fn run(
                             .or_else(|| Some("on-request".into()));
                         let mut caps = ProviderCapabilities::default_for(AgentKind::Codex);
                         caps.supports_effort = !efforts.is_empty();
-                        emit(ChatEvent::Ready {
+                        pending_ready = Some(ChatEvent::Ready {
                             session_id: thread_id.clone(),
                             models: known_models.clone(),
                             current_model: current_model.clone(),
@@ -1659,10 +1669,8 @@ fn handle_codex_item_completed(
             }
             let failed = item.get("error").is_some_and(|e| !e.is_null())
                 || item.get("status").and_then(Value::as_str) == Some("failed");
-            let output = item
-                .get("result")
-                .or_else(|| item.get("error"))
-                .or_else(|| item.get("agentsStates"))
+            let output = ["error", "result", "agentsStates"].into_iter()
+                .find_map(|key| item.get(key).filter(|v| !v.is_null()))
                 .and_then(|v| v.as_str().map(str::to_string).or_else(|| serde_json::to_string_pretty(v).ok()));
             emit(ChatEvent::ToolCompleted {
                 call_id: id,

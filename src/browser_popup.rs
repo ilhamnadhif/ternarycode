@@ -19,7 +19,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSBackingStoreType, NSEvent, NSEventMask, NSEventModifierFlags, NSMenu, NSWindow, NSWindowDelegate, NSWindowOrderingMode, NSWindowStyleMask};
-use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSArray, NSURL, NSNotification, NSPoint, NSRect, NSSize, NSString};
 use objc2_web_kit::{WKFrameInfo, WKNavigation, WKNavigationAction, WKNavigationDelegate, WKUIDelegate, WKUserContentController, WKWebView, WKWebViewConfiguration, WKWindowFeatures};
 
 use crate::browser::{Event, Sink};
@@ -504,6 +504,32 @@ define_class!(
                 new_window_of_popup(web, config, action, features)
             }))
             .unwrap_or(None)
+        }
+
+        #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
+        fn open_panel(&self, web: &WKWebView, params: &objc2_web_kit::WKOpenPanelParameters, _frame: &WKFrameInfo,
+                      done: &block2::Block<dyn Fn(*const NSArray<NSURL>)>) {
+            // SAFETY: WebKit supplies live panel parameters for this delegate call.
+            let many = unsafe { params.allowsMultipleSelection() };
+            if let Some(files) = crate::browser_dialog::take_upload(web, many) {
+                done.call((Retained::as_ptr(&files),));
+                return;
+            }
+            let Some((window, _)) = find(web) else {
+                done.call((std::ptr::null(),));
+                return;
+            };
+            let panel = objc2_app_kit::NSOpenPanel::openPanel(self.mtm());
+            panel.setAllowsMultipleSelection(many);
+            // SAFETY: same live parameters as above.
+            panel.setCanChooseDirectories(unsafe { params.allowsDirectories() });
+            let chosen = panel.clone();
+            let done = done.copy();
+            let block = block2::RcBlock::new(move |response: objc2_app_kit::NSModalResponse| {
+                let urls = (response == objc2_app_kit::NSModalResponseOK).then(|| chosen.URLs());
+                done.call((urls.as_ref().map_or(std::ptr::null(), Retained::as_ptr),));
+            });
+            panel.beginSheetModalForWindow_completionHandler(&window, &block);
         }
 
         // The page's dialogs: a sheet on the pop-up's window.

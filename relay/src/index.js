@@ -329,7 +329,10 @@ export class RelayRoom {
         } catch {}
       }
     }
-
+    for (const [cid, {token, ip}] of this.sseStreams) {
+      try { server.send(JSON.stringify({t:"sub", cid, sse:true, token, ip})); }
+      catch { this._closeSse(cid); }
+    }
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -399,7 +402,7 @@ export class RelayRoom {
     const { readable, writable } = new TransformStream();
     const writer = writable.getWriter();
     const encoder = new TextEncoder();
-    this.sseStreams.set(cid, { writer, encoder, closed: false });
+    this.sseStreams.set(cid, { writer, encoder, closed: false, token, ip: clientIp });
 
     if (request.signal) {
       request.signal.addEventListener("abort", () => {

@@ -164,7 +164,7 @@ impl App {
         if !searching {
             let waiting = self.inbox_count();
             let inbox = Rect::from_min_size(pos2(inner_l, y), vec2(inner_r - inner_l, sc.nav_h));
-            let r = nav_item(ui, inbox, icons::TRAY, t("Inbox"), (waiting > 0).then_some(waiting), None, self.view == View::Inbox, sc, &p);
+            let r = nav_item(ui, inbox, icons::TRAY, t("Inbox"), (waiting > 0).then_some(waiting), None, self.view == View::Inbox, sc, &p, 0);
             #[cfg(debug_assertions)]
             crate::devtest::record("nav:inbox", inbox);
             if r.on_hover_text(kit::tip(t("Everything that waits for you"), Action::ToggleAttention)).clicked() {
@@ -172,7 +172,7 @@ impl App {
             }
             let overview = inbox.translate(vec2(0.0, sc.nav_h + 2.0));
             let keys = kit::keys(&Action::ToggleGrid);
-            let r = nav_item(ui, overview, icons::SQUARES_FOUR, t("Overview"), None, keys, self.view == View::Grid && !self.attention_open, sc, &p);
+            let r = nav_item(ui, overview, icons::SQUARES_FOUR, t("Overview"), None, keys, self.view == View::Grid && !self.attention_open, sc, &p, 0);
             #[cfg(debug_assertions)]
             crate::devtest::record("nav:overview", overview);
             if r.on_hover_text(t("Every project at once")).clicked() {
@@ -183,16 +183,7 @@ impl App {
             let auto_alerts = self.unreviewed_automation_alerts_count();
             let auto_keys = if auto_running > 0 { None } else { kit::keys(&Action::ToggleAutomations) };
             let auto_count = if auto_running == 0 && auto_alerts > 0 { Some(auto_alerts) } else { None };
-            let r = nav_item(ui, automations, icons::CLOCK, t("Automations"), auto_count, auto_keys, self.view == View::Automations, sc, &p);
-            if auto_running > 0 {
-                let dark = ui.visuals().dark_mode;
-                let txt = format!("● {auto_running}");
-                let g = ui.painter().layout_no_wrap(txt, style::mono_semibold(style::DATA), p.info);
-                let w = (g.size().x + 10.0).max(24.0);
-                let pill = Rect::from_min_size(pos2(automations.right() - 8.0 - w, automations.center().y - 9.0), vec2(w, 18.0));
-                ui.painter().rect_filled(pill, CornerRadius::same(9), style::tint(p.info, dark));
-                ui.painter().galley(pill.center() - g.size() / 2.0, g, p.info);
-            }
+            let r = nav_item(ui, automations, icons::CLOCK, t("Automations"), auto_count, auto_keys, self.view == View::Automations, sc, &p, auto_running);
             #[cfg(debug_assertions)]
             crate::devtest::record("nav:automations", automations);
             if r.on_hover_text(kit::tip(t("Scheduled background runs"), Action::ToggleAutomations)).clicked() {
@@ -297,8 +288,9 @@ impl App {
             ui.memory_mut(|m| m.set_focus_lock_filter(fid, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, escape: true, ..Default::default() }));
         }
         if self.project_filter.is_empty() {
-            ui.painter().text(pos2(text_rect.left(), rect.center().y), Align2::LEFT_CENTER, t("Search…"), egui::FontId::proportional(sc.body), p.text_faint);
-            if !typing && let Some(k) = kit::keys(&Action::Palette) {
+            let hint = ui.painter().text(pos2(text_rect.left(), rect.center().y), Align2::LEFT_CENTER, t("Search…"), egui::FontId::proportional(sc.body), p.text_faint);
+            if !typing && let Some(k) = kit::keys(&Action::Palette)
+                && hint.right() + kit::kbd_width(ui.painter(), k) + 12.0 <= rect.right() {
                 let kw = kit::kbd_width(ui.painter(), k);
                 kit::paint_kbd_text(ui.painter(), pos2(rect.right() - 6.0 - kw, rect.center().y), k, &p);
             }
@@ -338,7 +330,8 @@ impl App {
         let ink = if hot { p.text } else { p.text_muted };
         painter.text(pos2(b.left() + 8.0 + sc.icon / 2.0, b.center().y), Align2::CENTER_CENTER, icons::GEAR_SIX, style::icon_font(sc.icon), ink);
         painter.galley(pos2(b.left() + 8.0 + sc.icon + 10.0, b.center().y - g.size().y / 2.0), g, ink);
-        if let Some(k) = kit::keys(&Action::Settings) {
+        if let Some(k) = kit::keys(&Action::Settings)
+            && b.right() + painter.layout_no_wrap(k.into(), style::mono(sc.data), ink).size().x + 8.0 <= rect.right() {
             painter.text(pos2(rect.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, k, style::mono(sc.data), p.text_ghost);
         }
         if r.clicked() {
@@ -1321,7 +1314,7 @@ fn selected_row(painter: &egui::Painter, rect: Rect, radius: u8, p: &style::Pale
 
 /// A place at the top (Inbox, Overview): its icon, its name, a count of what waits, its keys.
 #[allow(clippy::too_many_arguments)]
-fn nav_item(ui: &mut Ui, rect: Rect, icon: &str, label: &str, count: Option<usize>, keys: Option<&str>, on: bool, sc: SidebarScale, p: &style::Palette) -> egui::Response {
+fn nav_item(ui: &mut Ui, rect: Rect, icon: &str, label: &str, count: Option<usize>, keys: Option<&str>, on: bool, sc: SidebarScale, p: &style::Palette, running: usize) -> egui::Response {
     let r = ui.interact(rect, egui::Id::new(("nav", label)), Sense::click());
     let painter = ui.painter();
     if on {
@@ -1336,9 +1329,15 @@ fn nav_item(ui: &mut Ui, rect: Rect, icon: &str, label: &str, count: Option<usiz
     let cy = rect.center().y;
     painter.text(pos2(rect.left() + 8.0 + sc.icon / 2.0, cy), Align2::CENTER_CENTER, icon, style::icon_font(sc.icon), ink);
     let mut right = rect.right() - 8.0;
-    if let Some(n) = count {
+    if running > 0 {
+        let text = format!("● {running}");
+        right -= kit::pill_width(painter, None, &text);
+        kit::paint_pill(painter, pos2(right, cy), None, &text, p.info, style::tint(p.info, ui.visuals().dark_mode));
+        right -= 6.0;
+    } else if let Some(n) = count {
         right -= count_pill(painter, pos2(right, cy), n, p, ui.visuals().dark_mode) + 6.0;
-    } else if let Some(k) = keys {
+    } else if let Some(k) = keys
+        && painter.layout_no_wrap(k.into(), style::mono(sc.data), ink).size().x + sc.icon + 72.0 <= rect.width() {
         let kg = painter.layout_no_wrap(k.to_string(), style::mono(sc.data), p.text_faint);
         let kw = kg.size().x;
         painter.galley(pos2(right - kw, cy - kg.size().y / 2.0), kg, p.text_faint);

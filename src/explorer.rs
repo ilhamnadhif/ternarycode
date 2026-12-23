@@ -97,6 +97,7 @@ impl Explorer {
     /// Clears multi-selection (keeping `selected` unset when empty).
     pub fn clear_multi(&mut self) {
         self.selected_many.clear();
+        self.selected = None;
     }
 
     /// Toggles `path` in the multi-selection (Cmd/Ctrl-click). Seeds from `self.selected` when
@@ -323,6 +324,10 @@ impl Explorer {
             changed.push(old.clone());
         }
         self.invalidate(&changed);
+        for dir in result.ancestors().skip(1) {
+            self.dirs.remove(dir);
+            if dir == edit.dir { break; }
+        }
         self.reveal(&result);
         self.rows = None;
         let old = match edit.kind {
@@ -463,15 +468,17 @@ fn copy_entry_recursive(from: &Path, to: &Path) -> std::io::Result<()> {
             }
         }
     } else if meta.is_dir() {
-        std::fs::create_dir_all(to)?;
+        std::fs::create_dir(to)?;
         for entry in std::fs::read_dir(from)? {
             let entry = entry?;
             copy_entry_recursive(&entry.path(), &to.join(entry.file_name()))?;
         }
         Ok(())
     } else {
-        std::fs::copy(from, to)?;
-        Ok(())
+        let mut src = std::fs::File::open(from)?;
+        let mut dst = std::fs::File::create_new(to)?;
+        std::io::copy(&mut src, &mut dst)?;
+        dst.set_permissions(meta.permissions())
     }
 }
 

@@ -42,7 +42,7 @@ def failovers():
                 draft = "expect-chat-composer unsent-783"
                 if guard in ("-draft", "-rollback"):
                     steps += f"click chat-composer;; keys unsent-783;; {draft};; "
-                steps += "write-file {fixtures}/fire now;; wait-file {fixtures}/limited;; "
+                steps += "write-file \"{fixtures}/fire\" now;; wait-file {fixtures}/limited;; "
                 if guard == "-rollback":
                     steps += ("wait-file {fixtures}/target-started;; sleep 1300;; wait-chat-ready;; "
                               f"expect-native-chat {src} {{sid}};; expect-chat-profile first;; "
@@ -218,18 +218,18 @@ def scenarios():
                     r"wait-open hello.txt;; wait-tree hello.txt;; action rename hello.txt;; sleep 400;; "
                     r"keys renamed\r;; wait-tree renamed.txt;; wait-open renamed.txt;; click files-button:1;; "
                     r"sleep 400;; keys docs/api\r;; wait-tree docs")
-    yield "editor", ("open-file {repo}/edit.txt;; wait-editor original;; write-file {repo}/edit.txt external;; "
+    yield "editor", ("open-file {repo}/edit.txt;; wait-editor original;; write-file \"{repo}/edit.txt\" external;; "
                      "wait-editor external;; click editor-text;; sleep 300;; keys mine;; wait-editor mine;; "
-                     "write-file {repo}/edit.txt agent;; wait-conflict;; expect-not-file {repo}/edit.txt mine;; "
-                     "action force-save;; sleep 500;; expect-file {repo}/edit.txt mine")
-    yield "lsp", ("goto {repo}/src/main.rs 1 14;; wait-active main.rs;; expect-no-lsp;; action ide def;; "
+                     "write-file \"{repo}/edit.txt\" agent;; wait-conflict;; expect-not-file \"{repo}/edit.txt\" mine;; "
+                     "action force-save;; sleep 500;; expect-file \"{repo}/edit.txt\" mine")
+    yield "lsp", ("goto \"{repo}/src/main.rs\" 1 14;; wait-active main.rs;; expect-no-lsp;; action ide def;; "
                   "wait-active util.rs;; wait-diag 1 0;; action ide back;; wait-active main.rs;; wait-caret 2;; "
                   "action ide refs;; wait-locations 2;; key esc;; sleep 300;; action ide rename;; wait-rename;; "
-                  r"sleep 300;; keys helper2\r;; sleep 1200;; expect-file {repo}/src/util.rs fn helper2(;; "
-                  "expect-file {repo}/src/main.rs helper2(1);; action ide undo;; sleep 800;; "
-                  "expect-file {repo}/src/util.rs fn helper(;; expect-file {repo}/src/main.rs helper(1)")
-    yield "review", ("hook 2 claude SessionStart;; sleep 400;; wait-snapshot;; write-file {repo}/edit.txt changed;; "
-                     "write-file {repo}/new.txt new;; rm-file {repo}/gone.txt;; sleep 400;; action review;; "
+                  r'sleep 300;; keys helper2\r;; sleep 1200;; expect-file "{repo}/src/util.rs" fn helper2(;; '
+                  "expect-file \"{repo}/src/main.rs\" helper2(1);; action ide undo;; sleep 800;; "
+                  "expect-file \"{repo}/src/util.rs\" fn helper(;; expect-file \"{repo}/src/main.rs\" helper(1)")
+    yield "review", ("hook 2 claude SessionStart;; sleep 400;; wait-snapshot;; write-file \"{repo}/edit.txt\" changed;; "
+                     "write-file \"{repo}/new.txt\" new;; rm-file {repo}/gone.txt;; sleep 400;; action review;; "
                      "wait-review Added:new.txt,Deleted:gone.txt,Modified:edit.txt;; action expand-panel;; "
                      "sleep 500;; expect-hidden stage;; action expand-panel;; sleep 500;; expect-shown stage;; "
                      "action history;; sleep 700;; expect-shown panel;; action zen;; sleep 500;; expect-hidden panel")
@@ -243,7 +243,7 @@ def scenarios():
     yield "automation", ("click nav:automations;; sleep 350;; click auto-empty-new;; wait-shown auto-modal;; "
                          "expect-shown auto-modal-save;; click auto-modal-cancel;; wait-hidden auto-modal;; "
                          "automation-add Windows Shell|shell|bg|project|echo WINRESULT > result.txt;; "
-                         "wait-automation Windows Shell|needs-review;; expect-file {repo}/result.txt WINRESULT")
+                         "wait-automation Windows Shell|needs-review;; expect-file \"{repo}/result.txt\" WINRESULT")
 
 
 def run(work, name, steps, agent=None):
@@ -371,7 +371,7 @@ def main():
             exe = Path(shutil.which(agent) or agent).name
             cases.append((f"live-{agent}", f"wait-pane-mode terminal;; keys {exe} {option} "
                           f"'{prompt}' | Set-Content -Encoding ascii reply.txt; echo TC-$LASTEXITCODE\\r;; "
-                          "wait-screen TC-0;; expect-file {repo}/reply.txt 381"))
+                          "wait-screen TC-0;; expect-file \"{repo}/reply.txt\" 381"))
     for name, steps in cases:
         if args.only not in name:
             continue

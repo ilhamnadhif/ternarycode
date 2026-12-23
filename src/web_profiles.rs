@@ -152,13 +152,14 @@ impl App {
         let stale: Vec<PaneId> = self
             .browsers
             .values()
-            .filter(|b| b.view.is_some() && b.store != stores.get(&b.project).cloned().flatten())
+            .filter(|b| (b.view.is_some() || b.build_failed) && b.store != stores.get(&b.project).cloned().flatten())
             .map(|b| b.id)
             .collect();
         for id in stale {
             crate::browser_popup::close_of(id);
             self.end_browser_jobs_on(id, SWITCHED);
             if let Some(b) = self.browsers.get_mut(&id) {
+                b.build_failed = false;
                 b.sleep();
             }
         }
@@ -203,6 +204,45 @@ impl App {
         }
     }
 
+    pub(crate) fn switch_web_profile(&mut self, owner: Option<ProjectId>, choice: Option<String>, confirmed: bool) {
+        if !confirmed {
+            let mut pages = Vec::new();
+            for b in self.browsers.values().filter(|b| b.view.is_some()) {
+                let Some(project) = self.project(b.project) else { continue };
+                let root = project.parent.and_then(|id| self.project(id)).unwrap_or(project);
+                if owner.is_some_and(|id| root.id != id) { continue; }
+                let (local, global) = if owner.is_some() {
+                    (choice.as_deref(), self.settings.web_profile.as_deref())
+                } else {
+                    (root.web_profile.as_deref(), choice.as_deref())
+                };
+                let next = web_profile_of(local, global, &self.settings.web_profiles).map(|p| p.id.as_str());
+                if b.store.as_deref() != next && (b.busy() || b.driven() || b.ask.is_some() || crate::browser_popup::popup_of(b.id).is_some()) {
+                    pages.push((format!("{} · {}", project.name, b.label()), format!("#{}", b.id)));
+                }
+            }
+            if !pages.is_empty() {
+                pages.sort();
+                self.open_web_dialog(Dialog::ConfirmSwitchWebProfile { owner, choice, pages });
+                return;
+            }
+        }
+        if let Some(owner) = owner {
+            let before = self.web_store_of(owner);
+            let Some(p) = self.project_mut(owner) else { return };
+            p.web_profile = choice;
+            self.mark_dirty();
+            let after = self.web_store_of(owner);
+            if before != after {
+                let name = self.project(owner).map(|p| p.name.clone()).unwrap_or_default();
+                self.toast_ok(tf("{}'s pages use {} now", &[&name, &self.web_profile_name(after.as_deref())]));
+            }
+        } else if self.settings.web_profile != choice {
+            self.settings.web_profile = choice;
+            self.settings_changed();
+        }
+    }
+
     /// Carries out a browser profile action.
     pub(crate) fn web_profile_action(&mut self, action: Action) {
         match action {
@@ -211,23 +251,11 @@ impl App {
                 // A worktree's pages use its project's: the choice is its project's.
                 let owner = p.parent.filter(|x| self.project(*x).is_some()).unwrap_or(project);
                 let choice = choice.filter(|c| c == WEB_DEFAULT || self.settings.web_profiles.iter().any(|w| w.id == *c));
-                let before = self.web_store_of(owner);
-                if let Some(p) = self.project_mut(owner) {
-                    p.web_profile = choice;
-                }
-                self.mark_dirty();
-                let after = self.web_store_of(owner);
-                if before != after {
-                    let name = self.project(owner).map(|p| p.name.clone()).unwrap_or_default();
-                    self.toast_ok(tf("{}'s pages use {} now", &[&name, &self.web_profile_name(after.as_deref())]));
-                }
+                self.switch_web_profile(Some(owner), choice, false);
             }
             Action::SetGlobalWebProfile(store) => {
                 let store = store.filter(|id| self.settings.web_profiles.iter().any(|w| w.id == *id));
-                if self.settings.web_profile != store {
-                    self.settings.web_profile = store;
-                    self.settings_changed();
-                }
+                self.switch_web_profile(None, store, false);
             }
             Action::NewWebProfile(project) => {
                 let used: HashSet<u8> = self.settings.web_profiles.iter().map(|p| p.color).collect();
@@ -274,9 +302,9 @@ impl App {
                 let views: Vec<&crate::browser::View> = self.browsers.values().filter(|b| b.store == store).filter_map(|b| b.view.as_ref()).collect();
                 crate::browser::clear_data(store.as_deref(), &views);
                 let text = if self.settings.web_profiles.is_empty() || !crate::browser::profiles_supported() {
-                    t("Logins, cookies and history were cleared.").to_string()
+                    t("Requested clearing logins, cookies and history.").to_string()
                 } else {
-                    tf("{}'s logins, cookies and history were cleared.", &[&self.web_profile_name(store.as_deref())])
+                    tf("Requested clearing logins, cookies and history for {}.", &[&self.web_profile_name(store.as_deref())])
                 };
                 self.toast_ok(text);
             }

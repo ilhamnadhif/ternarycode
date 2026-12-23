@@ -125,7 +125,7 @@ fn spawn_on_pty(opts: &SpawnOptions, env: &HashMap<String, String>) -> io::Resul
     // Linux startup notification, for the app's own window only.
     cmd.env_remove("XDG_ACTIVATION_TOKEN");
     cmd.env_remove("DESKTOP_STARTUP_ID");
-    let cwd = CString::new(opts.cwd.as_os_str().as_bytes()).ok();
+    let cwd = CString::new(opts.cwd.as_os_str().as_bytes())?;
     // SAFETY: between fork and exec, only async-signal-safe calls on values made before the fork.
     unsafe {
         cmd.pre_exec(move || {
@@ -133,9 +133,8 @@ fn spawn_on_pty(opts: &SpawnOptions, env: &HashMap<String, String>) -> io::Resul
             if libc::setsid() == -1 {
                 return Err(io::Error::last_os_error());
             }
-            // A folder that is gone leaves the program where the app is.
-            if let Some(cwd) = &cwd {
-                libc::chdir(cwd.as_ptr());
+            if libc::chdir(cwd.as_ptr()) != 0 {
+                return Err(io::Error::last_os_error());
             }
             if libc::ioctl(0, libc::TIOCSCTTY as _, 0) != 0 {
                 return Err(io::Error::last_os_error());

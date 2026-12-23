@@ -394,6 +394,8 @@ pub struct Pane {
     pub turn_before_tree: Option<String>,
     /// True while a pre-turn snapshot task is in flight for this pane.
     pub turn_before_pending: bool,
+    /// Invalidates outstanding snapshot results on a new turn or session change.
+    pub snapshot_turn: u64,
     /// Monotonic per-pane turn counter for checkpoint numbering.
     pub turn_seq: u32,
     /// A new size for the PTY, sent once the pane stops changing size (FR-T5).
@@ -517,6 +519,7 @@ impl Pane {
             checkpoints: Vec::new(),
             turn_before_tree: None,
             turn_before_pending: false,
+            snapshot_turn: 0,
             turn_seq: 0,
             pending_resize: None,
             resize_hold_until_ns: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -600,6 +603,15 @@ impl Pane {
                 rows: term.screen_lines(),
             }
         };
+        // A previous reader may still own the feeder as it drains terminal output.
+        // Event generation checks happen after feeding, so isolate its grid as well.
+        if Arc::strong_count(&self.feeder) > 1 {
+            let (shared, rx) = tcore::new_terminal(
+                tcore::term_config(spawn.scrollback, spawn.cursor, spawn.blink), size, spawn.palette.clone(),
+            );
+            self.feeder = Arc::new(Mutex::new(Feeder::new(shared.clone(), rx)));
+            self.shared = shared;
+        }
         let mut env: HashMap<String, String> = spawn.env.iter().cloned().collect();
         // Windows: the PATH as it is now (the one in `spawn.env` is from the app's start).
         #[cfg(windows)]
@@ -614,11 +626,8 @@ impl Pane {
             env.insert(tc_agent::ENV_PANE.into(), self.id.to_string());
             env.insert(tc_agent::ENV_TOKEN.into(), token.clone());
         }
-        let cwd = if self.cwd.is_dir() {
-            self.cwd.clone()
-        } else {
-            crate::paths::home_dir()
-        };
+        // Let spawn fail if this folder disappeared. A queued command belongs here only.
+        let cwd = self.cwd.clone();
         self.expects_marks = shell_integrated(&env);
         let ws = *self.shared.window.lock();
         self.pty_grid = Some(size);
@@ -644,7 +653,10 @@ impl Pane {
         self.progress = None;
         self.servers.clear();
         self.servers_probe_at = None;
+        self.reset_turn_snapshot();
         if !was_dormant {
+            self.last_agent = None;
+            self.agent_session = None;
             self.active_profile = None;
             self.task = None;
             self.last_words = None;
@@ -937,7 +949,8 @@ impl Pane {
         {
             return false;
         }
-        if self.tracker.shell_marks {
+        if self.input_draft { return false; }
+        if self.tracker.shell_marks || self.shared.prompt.lock().at_prompt {
             tcore::command_line_empty(&self.shared)
         } else {
             matches!(self.tracker.fg, Foreground::Shell) && !tcore::in_alt_screen(&self.shared)
@@ -965,6 +978,8 @@ impl Pane {
         // from the torn-down PTY are discarded and can never poison `self.exit` or `dormant()`.
         self.generation += 1;
         if let Some(old) = self.session.take() {
+            #[cfg(unix)]
+            old.stop_reading(Duration::from_millis(50));
             old.pty.hang_up(Duration::from_millis(1500));
         }
         self.exit = None;
@@ -1239,6 +1254,12 @@ impl Pane {
         if !at_prompt && now < due {
             return Some(due);
         }
+        // Input may arrive while waiting for the first prompt. Never append to a draft.
+        if self.input_draft {
+            self.pending_command = None;
+            self.pending_command_at = None;
+            return None;
+        }
         let command = self.pending_command.take()?;
         self.begin_switch(now);
         self.pending_command_at = None;
@@ -1452,6 +1473,7 @@ impl Pane {
                 // servers it started with it.
                 if matches!(mark, PromptMark::PromptStart | PromptMark::CommandFinished(_)) {
                     self.program_title = None;
+                    self.progress = None;
                     self.servers.clear();
                     self.servers_probe_at = None;
                 }
@@ -1503,8 +1525,13 @@ impl Pane {
     /// Check again before both paste and submit: a hook may outlive its CLI, or a
     /// permission menu may have appeared while the parent was deciding to send.
     pub(crate) fn agent_input_group(&self, agent: AgentKind) -> Result<i32, &'static str> {
-        use tc_term::alacritty_terminal::term::TermMode;
         if self.input_draft { return Err("A draft is open in the child terminal."); }
+        self.agent_submit_group(agent)
+    }
+
+    /// Caller must have verified that no input followed its own paste.
+    pub(crate) fn agent_submit_group(&self, agent: AgentKind) -> Result<i32, &'static str> {
+        use tc_term::alacritty_terminal::term::TermMode;
         if !self.shared.term.lock().mode().contains(TermMode::BRACKETED_PASTE) {
             return Err("The child is not accepting bracketed paste.");
         }
@@ -1631,6 +1658,10 @@ impl Pane {
         } = &fg
         {
             let entered_agent = self.tracker.agent != Some(*a);
+            if !matches!(self.tracker.fg, Foreground::Program { .. }) && self.pending_command.is_none() {
+                // A CLI typed directly into the shell starts after all previous commands.
+                self.typed_cmd_seq = self.cmd_done_seq;
+            }
             self.last_agent = Some(*a);
             self.resume = None;
             if entered_agent {
@@ -1688,6 +1719,12 @@ impl Pane {
         self.tracker.apply(Event::Foreground(fg), now)
     }
 
+    pub(crate) fn reset_turn_snapshot(&mut self) {
+        self.snapshot_turn = self.snapshot_turn.wrapping_add(1);
+        self.turn_before_pending = false;
+        self.turn_before_tree = None;
+    }
+
     /// Applies a hook message for this pane.
     pub fn on_hook(&mut self, msg: &HookMsg, now: Instant) -> bool {
         let Some(agent) = AgentKind::from_slug(&msg.agent) else {
@@ -1701,7 +1738,12 @@ impl Pane {
             self.agent_started_at = Some(now);
         }
         self.resume = None;
-        if msg.event == "SessionEnd" {
+        if matches!(msg.event.as_str(), "SessionEnd" | "session.end")
+            || tc_agent::protocol::classify(agent, &msg.event, msg.kind.as_deref()) == Some(tc_core::status::HookSignal::SessionEnd)
+        {
+            self.task = None;
+            self.last_words = None;
+            self.reset_turn_snapshot();
             self.agent_session = None;
             self.resolve_continue_session = false;
             self.forget_conversation_name();
@@ -1710,6 +1752,9 @@ impl Pane {
         {
             // Another conversation (`/clear`, `/resume`): named anew.
             if self.agent_session.is_some() {
+                self.task = None;
+                self.last_words = None;
+                self.reset_turn_snapshot();
                 self.forget_conversation_name();
             }
             self.agent_session = Some(session.clone());
@@ -2356,6 +2401,7 @@ pub fn terminal_text_with_cols(shared: &SharedTerm, max_lines: usize, scrollback
             let cell = &row[Column(c)];
             if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                 out.push(cell.c);
+                if let Some(extra) = cell.zerowidth() { out.extend(extra); }
             }
         }
     }
@@ -2593,6 +2639,7 @@ mod place_tests {
         // Another conversation in the pane (`/clear`): named anew.
         pane.on_hook(&HookMsg { session: Some("conv-2".into()), ..hook("SessionStart", None) }, now);
         assert_eq!((pane.name().as_str(), pane.session_title.as_ref()), ("Antigravity CLI", None));
+        assert!(pane.task.is_none() && pane.last_words.is_none());
         let conv2 = |event: &str, text: Option<&str>| HookMsg { session: Some("conv-2".into()), prompt: text.map(str::to_string), ..hook(event, None) };
         pane.on_hook(&conv2("PreInvocation", Some("write the docs")), now);
         pane.on_hook(&conv2("PreInvocation", Some("and the changelog")), now);
@@ -2602,6 +2649,10 @@ mod place_tests {
         pane.on_hook(&conv2("Stop", None), now);
         assert_eq!((pane.name().as_str(), pane.title_due), ("write the docs", Some(now)));
         pane.on_hook(&HookMsg { session: None, ..hook("SessionEnd", None) }, now);
+        assert!(pane.task.is_none() && pane.agent_session.is_none());
+        pane.on_hook(&prompt("another task"), now);
+        pane.on_hook(&hook("end", None), now);
+        assert!(pane.task.is_none() && pane.agent_session.is_none());
         assert_eq!(pane.name(), "Antigravity CLI");
     }
 

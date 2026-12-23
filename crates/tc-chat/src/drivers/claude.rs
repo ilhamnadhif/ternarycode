@@ -171,6 +171,7 @@ pub async fn run(
                                 .and_then(Value::as_str)
                                 .unwrap_or("Claude control request failed");
                             emit(ChatEvent::Error(err_msg.to_string()));
+                            if rid == init_req_id { break; }
                         }
                         if rid == init_req_id && !ready_sent {
                             ready_sent = true;

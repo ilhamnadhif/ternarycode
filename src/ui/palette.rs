@@ -440,8 +440,8 @@ impl App {
         if mode == PaletteMode::All && !query.is_empty() {
             items.extend(self.all_files(query, &p).iter().cloned());
         }
+        let project = self.command_project().map(|id| self.project_label(id)).unwrap_or_default();
         if mode == PaletteMode::All {
-            let project = self.active.map(|id| self.project_label(id)).unwrap_or_default();
             for preset in self.presets() {
                 let mut it = Item::new(Lead::Agent(preset.agent), preset.name.clone(), Action::RunPreset(preset.id.clone()));
                 it.detail = preset.command.clone();
@@ -455,7 +455,7 @@ impl App {
             }
         }
         if matches!(mode, PaletteMode::All | PaletteMode::Prompts) {
-            let group = t("Prompts").to_string();
+            let group = if project.is_empty() { t("Prompts").to_string() } else { format!("{} · {project}", t("Prompts")) };
             for (tpl, source) in self.all_prompt_templates() {
                 let mut it = Item::new(
                     Lead::Icon(icons::BOOK_OPEN, Some(p.accent_text)),
@@ -905,6 +905,7 @@ impl App {
             }
         }
         let Some(pal_ref) = self.palette.as_ref() else { return };
+        if pal_ref.opened { FILE_HEAD.with(|c| *c.borrow_mut() = None); }
         let mode = pal_ref.mode;
         if pal_ref.opened && matches!(mode, PaletteMode::All | PaletteMode::Sessions) {
             self.palette_lists_fresh(mode);
@@ -1081,6 +1082,14 @@ impl App {
                         i.consume_key(egui::Modifiers::NONE, Key::Tab),
                     )
                 });
+                let deferred = pal.enter_shift.take();
+                if enter && r.changed() {
+                    pal.enter_shift = Some(shift);
+                    r.request_focus();
+                    ctx.request_repaint();
+                }
+                let enter = !r.changed() && (enter || deferred.is_some());
+                let shift = deferred.unwrap_or(shift);
                 if down {
                     pal.selected = (pal.selected + 1).min(items.len().saturating_sub(1));
                 }
@@ -1361,8 +1370,10 @@ impl App {
             close = true;
         }
         if let Some(m) = scope {
+            let pending = pal.enter_shift;
             self.palette = Some(pal);
             self.palette_scope(m);
+            if let Some(p) = &mut self.palette { p.enter_shift = pending; }
             return;
         }
         if let Some(a) = chosen {

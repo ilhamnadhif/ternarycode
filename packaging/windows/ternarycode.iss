@@ -71,7 +71,7 @@ Name: "{autodesktop}\TernaryCode"; Filename: "{app}\ternarycode.exe"; Tasks: des
 ; ternarycode.exe on PATH (per user, or for all users in an administrative install). The
 ; uninstaller takes it off again (CurUninstallStepChanged).
 Root: HKA; Subkey: "{code:EnvKey}"; ValueType: expandsz; ValueName: "Path"; ValueData: "{code:PathWithApp}"; \
-  Check: NeedsAddPath(ExpandConstant('{app}')); Tasks: addtopath
+  Check: NeedsAddPath(ExpandConstant('{app}')); Tasks: addtopath; AfterInstall: RememberPathAddition
 
 [Run]
 Filename: "{app}\ternarycode.exe"; Description: "{cm:LaunchProgram,TernaryCode}"; Flags: nowait postinstall skipifsilent; Check: not IsAppUpdate
@@ -142,6 +142,12 @@ begin
   end;
 end;
 
+// Persist ownership across upgrades that find our entry already present.
+procedure RememberPathAddition;
+begin
+  RegWriteStringValue(EnvRootKey, 'Software\TernaryCode\Installer', 'PathAdded', ExpandConstant('{app}'));
+end;
+
 // Takes the app's folder off Path: every entry equal to it in any case (with or without a
 // trailing backslash) goes, the others stay as they are.
 procedure RemoveAppFromPath;
@@ -175,6 +181,17 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Added: String;
 begin
-  if CurUninstallStep = usPostUninstall then RemoveAppFromPath;
+  if CurUninstallStep = usPostUninstall then
+  begin
+    if RegQueryStringValue(EnvRootKey, 'Software\TernaryCode\Installer', 'PathAdded', Added) and
+       (CompareText(NormalizePathEntry(Added), NormalizePathEntry(ExpandConstant('{app}'))) = 0) then
+    begin
+      RemoveAppFromPath;
+      RegDeleteValue(EnvRootKey, 'Software\TernaryCode\Installer', 'PathAdded');
+      RegDeleteKeyIfEmpty(EnvRootKey, 'Software\TernaryCode\Installer');
+    end;
+  end;
 end;

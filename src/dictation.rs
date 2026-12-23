@@ -12,6 +12,7 @@ mod native {
     unsafe extern "C" {
         fn tc_voice_start() -> *mut c_void;
         fn tc_voice_poll(handle: *mut c_void, text: *mut *const c_char, peak: *mut f32, failure: *mut *const c_char) -> i32;
+        fn tc_voice_finish(handle: *mut c_void);
         fn tc_voice_drop(handle: *mut c_void);
     }
     pub struct Capture(*mut c_void);
@@ -20,6 +21,11 @@ mod native {
         pub fn start() -> Self {
             // Called on the app main thread. Drop balances the retained TCVoice.
             Self(unsafe { tc_voice_start() })
+        }
+
+        pub fn finish(&self) {
+            // The main queue still owns the task until its final callback or Drop.
+            unsafe { tc_voice_finish(self.0) }
         }
 
         pub fn poll(&self, partial: &mut String) -> Result<(i32,f32), String> {
@@ -58,6 +64,8 @@ mod native {
 pub struct Dictation {
     #[cfg(target_os = "macos")]
     capture: Option<native::Capture>,
+    finishing: Option<Instant>,
+    pub insert_after_finish: bool,
     committed: String,
     partial: String,
     started: Option<Instant>,
@@ -80,6 +88,7 @@ impl Dictation {
             error: None,
             #[cfg(debug_assertions)]
             simulated: false,
+            finishing: None, insert_after_finish: false,
             committed: String::new(), partial: String::new(), started: None,
             elapsed: Duration::ZERO, samples: [0.0;128], last_sample: Instant::now(), pending: true, visible: true,
         }));
@@ -108,6 +117,7 @@ impl Dictation {
         let mut d = Self {
             #[cfg(target_os = "macos")]
             capture: None,
+            finishing: None, insert_after_finish: false,
             committed: String::new(), partial: "Check the mobile layout.".to_owned(),
             started: Some(Instant::now()), elapsed: Duration::from_secs(7),
             samples: std::array::from_fn(|i| ((i as f32*0.42).sin()*(i as f32*0.1).cos()).abs()),
@@ -124,7 +134,7 @@ impl Dictation {
 
     #[cfg(any(target_os = "macos", debug_assertions))]
     fn fail(&mut self, message: String) {
-        self.suspend();
+        self.finish_segment();
         self.error = Some(message);
     }
 
@@ -155,6 +165,20 @@ impl Dictation {
     pub fn paused(&self) -> bool { !self.pending && self.started.is_none() }
 
     pub fn suspend(&mut self) {
+        if self.finishing.is_some() { return; }
+        #[cfg(target_os = "macos")]
+        if let Some(capture) = &self.capture && let Some(start) = self.started.take() {
+            self.elapsed += start.elapsed();
+            capture.finish();
+            self.finishing = Some(Instant::now());
+            self.pending = true;
+            return;
+        }
+        self.finish_segment();
+    }
+
+    fn finish_segment(&mut self) {
+        self.finishing = None;
         #[cfg(target_os = "macos")]
         { self.capture = None; }
         self.pending = false;
@@ -188,7 +212,11 @@ impl Dictation {
                 Ok(sample) => sample,
                 Err(message) => return self.fail(message),
             };
-            if state==2 { self.suspend(); }
+            if state == 2 || self.finishing.is_some_and(|start| start.elapsed() >= Duration::from_secs(2)) {
+                self.finish_segment();
+                return;
+            }
+            if self.finishing.is_some() { return; }
             if state==1 {
                 self.pending = false;
                 self.started.get_or_insert_with(Instant::now);

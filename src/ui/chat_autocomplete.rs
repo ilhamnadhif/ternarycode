@@ -191,7 +191,7 @@ pub fn build_command_candidates(
             ("undo", "Open Turn Checkpoint restore to revert the last turn's edits", true),
             ("copy", "Copy the latest assistant response to clipboard", true),
             ("export", "Export this conversation as a Markdown file", true),
-            ("new", "Start a fresh conversation in this pane", true),
+            ("new", "Start a fresh conversation in a new tab", true),
             ("clear", "Clear messages and start a fresh conversation", true),
             ("model", "Choose model for this agent", true),
         ];

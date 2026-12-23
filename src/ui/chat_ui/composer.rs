@@ -448,7 +448,7 @@ impl App {
 }
 
 impl App {
-    pub(super) fn dictation_ui(&mut self, ui: &Ui, pane: PaneId, input: Rect, bar: Rect, font_size: f32) {
+    pub(super) fn dictation_ui(&mut self, ui: &Ui, pane: PaneId, input: Rect, bar: Rect, font_size: f32, shortcuts: bool) {
         let Some(c) = self.chats.get_mut(&pane) else { return };
         let Some(d) = c.dictation.as_mut() else { return };
         d.visible = true;
@@ -481,7 +481,7 @@ impl App {
         x -= side+4.0;
         let cancel = centered(x,y,side,side);
         let click_cancel = button(ui,pane,"chat-dictation-cancel",cancel,false).on_hover_text(t("Cancel dictation")).clicked()
-            || ui.input_mut(|i|i.consume_key(egui::Modifiers::NONE,Key::Escape));
+            || shortcuts && ui.input_mut(|i|i.consume_key(egui::Modifiers::NONE,Key::Escape));
         let mut toggle = button(ui,pane,"chat-dictation-pause",pause,false)
             .on_hover_text(if failed { t("Retry dictation") } else if paused { t("Resume dictation") } else { t("Pause dictation") }).clicked();
         let done = button(ui,pane,"chat-dictation-accept",accept,false).on_hover_text(t("Insert into draft")).clicked();
@@ -521,16 +521,21 @@ impl App {
                 pt.rect_filled(Rect::from_center_size(center,vec2(2.5,2.0+value*26.0)),2,if paused {p.text_faint} else {p.accent_text});
             }
         }
-        if click_cancel || (done && !empty) {
+        if done && !click_cancel && (!empty || !paused) {
+            d.insert_after_finish = true;
+            d.suspend();
+        }
+        if click_cancel || (d.insert_after_finish && d.paused() && !empty) {
             c.dictation = None;
             c.focus_composer = true;
-            if done && !empty && !click_cancel {
+            if !click_cancel {
                 c.composer_text = draft;
                 c.cursor_to_end = true;
                 c.history_cursor = None;
                 self.mark_dirty();
             }
         } else if toggle && !d.pending {
+            d.insert_after_finish = false;
             if paused { d.resume(); } else { d.suspend(); }
         } else if !paused {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(42));

@@ -123,7 +123,7 @@ pub fn classify(agent: AgentKind, event: &str, kind: Option<&str>) -> Option<Hoo
             "PreInvocation" | "PreToolUse" | "PostToolUse" | "PostInvocation" | "working" => Some(Working),
             "needs-input" => Some(NeedsInput),
             "Stop" | "done" => Some(TurnDone),
-            "end" => Some(SessionEnd),
+            "SessionEnd" | "end" => Some(SessionEnd),
             _ => None,
         },
         // A plain vocabulary for agents without their own (documented for custom presets).

@@ -112,9 +112,10 @@
       t.setAttribute('aria-selected', String(on));
       t.tabIndex = on ? 0 : -1;
     });
-    if (scImg.getAttribute('src') !== item.img) {
-      scImg.classList.add('swap');
-      clearTimeout(scTimer);
+    clearTimeout(scTimer);
+    const changing = scImg.getAttribute('src') !== item.img;
+    scImg.classList.toggle('swap', changing);
+    if (changing) {
       scTimer = setTimeout(() => {
         scImg.src = item.img;
         scImg.alt = item.alt;
@@ -137,7 +138,7 @@
   });
 
   /* ---------------------------------------------------------- latest release & GitHub stars */
-  const FALLBACK = '0.3.44';
+  const FALLBACK = '';
   const FILE = {
     'dmg': v => `TernaryCode-${v}.dmg`,
     'win-setup': v => `TernaryCode-${v}-windows-x64-setup.exe`,
@@ -165,7 +166,7 @@
   }
 
   function applyRelease(v, sizes) {
-    $$('[data-version]').forEach(el => { el.textContent = v; });
+    if (v) $$('[data-version]').forEach(el => { el.textContent = 'v' + v; });
     $$('[data-release-link]').forEach(a => { a.href = sizes ? `${GH}/releases/tag/v${v}` : `${GH}/releases/latest`; });
     $$('[data-asset]').forEach(a => {
       const name = FILE[a.dataset.asset](v);

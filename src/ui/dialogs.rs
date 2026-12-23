@@ -865,6 +865,21 @@ impl App {
                         keep = false;
                     }
                 }
+                Dialog::ConfirmSwitchWebProfile { owner, choice, pages } => {
+                    begin(ui, W_CONFIRM);
+                    if header(ui, icons::GLOBE, p.err, t("Switch browser profile?"),
+                        Some(t("These pages will reload. Unsaved edits may be lost and active tasks will stop.")))
+                    {
+                        keep = false;
+                    }
+                    body(ui, |ui| project_list(ui, pages));
+                    let (cancel, ok) = footer(ui, None, t("Switch profile"), Confirm::Danger, true);
+                    if cancel { keep = false; }
+                    if ok {
+                        self.switch_web_profile(*owner, choice.clone(), true);
+                        keep = false;
+                    }
+                }
                 Dialog::ConfirmClearBrowsing(store) => {
                     begin(ui, W_CONFIRM);
                     // With Default the only profile: every page; else the one profile's.
@@ -1069,10 +1084,16 @@ impl App {
                         keep = false;
                         self.actions.push(Action::Integrations);
                     }
-                    body(ui, |ui| install_preview(ui, &plan.path, plan.before.as_deref(), diff));
-                    // Where the original is kept.
-                    let backup = crate::paths::contract_tilde(&crate::paths::integrations_dir().join("backup").join(format!("{}-original", plan.agent.slug())));
-                    let (cancel, ok) = footer(ui, Some(&tf("Backup in {}", &[&backup])), t("Install"), Confirm::Primary, true);
+                    body(ui, |ui| install_preview(ui, plan, diff));
+                    let note = if plan.agent == AgentKind::Antigravity {
+                        t("Existing changes block installation.").to_string()
+                    } else if plan.before.is_some() {
+                        let dir = crate::paths::contract_tilde(&crate::paths::integrations_dir().join("backup"));
+                        tf("Backup in {}", &[&dir])
+                    } else {
+                        t("Creates a new file.").to_string()
+                    };
+                    let (cancel, ok) = footer(ui, Some(&note), t("Install"), Confirm::Primary, true);
                     if cancel {
                         keep = false;
                         self.actions.push(Action::Integrations);
@@ -1199,7 +1220,9 @@ fn folder_summary(typed: &str) -> Option<String> {
 /// The change Install makes: the file (where, whether it is there, how much changes), what it
 /// does in three, and the lines themselves with their old and new numbers (long runs of
 /// unchanged lines folded).
-fn install_preview(ui: &mut Ui, path: &std::path::Path, before: Option<&str>, diff: &str) {
+fn install_preview(ui: &mut Ui, plan: &tc_agent::integrate::InstallPlan, diff: &str) {
+    let path = &plan.path;
+    let before = plan.before.as_deref();
     let p = style::pal(ui);
     let dark = ui.visuals().dark_mode;
     let lines: Vec<&str> = diff.lines().collect();
@@ -1236,7 +1259,13 @@ fn install_preview(ui: &mut Ui, path: &std::path::Path, before: Option<&str>, di
             t("Keeps what is there").to_string(),
             if removed == 0 { t("Nothing is removed").to_string() } else { crate::i18n::count(removed, t("1 line is rewritten"), t("{} lines are rewritten")) },
         ),
-        (t("Keeps a backup").to_string(), t("Uninstall restores it byte for byte").to_string()),
+        if plan.agent == AgentKind::Antigravity {
+            (t("Plugin files").to_string(), t("Modified files are preserved").to_string())
+        } else if before.is_some() {
+            (t("Keeps a backup").to_string(), t("Uninstall restores it byte for byte").to_string())
+        } else {
+            (t("New file").to_string(), t("No backup needed").to_string())
+        },
     ];
     let (strip, _) = ui.allocate_exact_size(vec2(w, 54.0), Sense::hover());
     let cw = (strip.width() - 16.0) / 3.0;
@@ -1288,7 +1317,8 @@ fn install_preview(ui: &mut Ui, path: &std::path::Path, before: Option<&str>, di
         .corner_radius(CornerRadius::same(8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::ScrollArea::vertical().id_salt("dlg-hooks-diff").max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
+            let diff_height = (ui.ctx().content_rect().height() - 310.0).clamp(70.0, 320.0);
+            egui::ScrollArea::both().id_salt("dlg-hooks-diff").max_height(diff_height).auto_shrink([false, true]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let font = style::mono(style::MONO);
                 let rw = ui.available_width();
@@ -1346,21 +1376,23 @@ fn install_preview(ui: &mut Ui, path: &std::path::Path, before: Option<&str>, di
                     }
                     let sx = r.left() + 4.0 + 30.0 + 8.0 + 30.0 + 8.0;
                     painter.text(pos2(sx, cy), Align2::LEFT_CENTER, if add { "+" } else if del { "−" } else { "" }, font.clone(), sc);
-                    let clipped_text = match text.char_indices().nth(2_000) {
-                        Some((cut, _)) => &text[..cut],
-                        None => text,
-                    };
                     let mut job = egui::text::LayoutJob::default();
-                    for (c, piece) in crate::editor::line_colors(clipped_text, &syntax, dark, if add || del { p.text } else { p.text_muted }).iter() {
+                    for (c, piece) in crate::editor::line_colors(text, &syntax, dark, if add || del { p.text } else { p.text_muted }).iter() {
                         job.append(piece, 0.0, egui::TextFormat::simple(font.clone(), *c));
                     }
                     let cx = sx + 12.0 + 8.0;
-                    job.wrap = egui::text::TextWrapping::truncate_at_width((r.right() - 12.0 - cx).max(40.0));
                     let g = painter.layout_job(job);
+                    let width = cx - r.left() + g.size().x + 12.0;
                     painter.galley(pos2(cx, cy - g.size().y / 2.0), g, p.text);
+                    ui.set_min_width(width);
                 }
                 if folded > 0 {
                     fold_row(ui, folded);
+                }
+                for (path, contents) in &plan.extra_files {
+                    ui.add_space(8.0);
+                    ui.strong(crate::paths::contract_tilde(path));
+                    ui.add(egui::Label::new(RichText::new(contents).monospace()).extend().selectable(true));
                 }
             });
         });

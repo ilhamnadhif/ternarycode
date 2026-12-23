@@ -55,6 +55,7 @@ pub struct Page {
     zoom: Cell<f64>,
     /// The helper is gone (the page with it).
     dead: Cell<bool>,
+    build_failed: Cell<bool>,
     devtools: Cell<bool>,
 }
 
@@ -143,7 +144,11 @@ impl View {
         self.page.devtools.get()
     }
 
-    /// The helper went away: the page is gone (the pane loads it again).
+    pub fn build_failed(&self) -> bool {
+        self.page.build_failed.get()
+    }
+
+    /// The helper went away or could not build this page.
     pub fn dead(&self) -> bool {
         self.page.dead.get()
     }
@@ -225,12 +230,13 @@ fn new_page(n: u64, url: &str) -> Rc<Page> {
         size: Cell::new((800.0, 600.0)),
         zoom: Cell::new(1.0),
         dead: Cell::new(false),
+        build_failed: Cell::new(false),
         devtools: Cell::new(false),
     })
 }
 
 /// What the helper said, waiting for the next frame.
-static INBOX: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+static INBOX: Mutex<Vec<(u64, Value)>> = Mutex::new(Vec::new());
 /// The window to wake when it says something.
 static WAKE: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -285,15 +291,34 @@ pub fn available() -> bool {
     })
 }
 
+fn helper_exited() {
+    HELPER.with_borrow_mut(|h| *h = None);
+    // Its pages and pop-ups went with it: each loads again in a new helper when shown.
+    PAGES.with_borrow(|p| p.values().for_each(|(_, page)| page.dead.set(true)));
+    POPUPS.with_borrow_mut(|p| {
+        for (.., page) in p.drain(..) {
+            page.dead.set(true);
+        }
+    });
+    for (_, (_, done)) in RETURNS.with_borrow_mut(std::mem::take) {
+        done(Err("the page went away".into()));
+    }
+    for (_, (_, path, done)) in SHOTS.with_borrow_mut(std::mem::take) {
+        let _ = std::fs::remove_file(&path);
+        done(None);
+    }
+    UPLOADS.with_borrow_mut(HashMap::clear);
+    WAITING.with_borrow_mut(HashMap::clear);
+}
+
 /// Starts the helper unless it runs.
 fn ensure_helper() -> bool {
+    // Retire old pages and callbacks before a new helper can register any of its own.
+    let exited = HELPER.with_borrow_mut(|h| h.as_mut().is_some_and(|helper|
+        helper.child.as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(Some(_))))));
+    if exited { helper_exited(); }
     HELPER.with_borrow_mut(|h| {
-        if let Some(helper) = h
-            && helper.child.as_mut().is_some_and(|c| c.try_wait().ok().flatten().is_none())
-        {
-            return true;
-        }
-        *h = None;
+        if h.is_some() { return true; }
         let Some(path) = helper_path() else { return false };
         let child = std::process::Command::new(path)
             // GDK on the X server the app's window is on (not Wayland, under XWayland).
@@ -313,13 +338,13 @@ fn ensure_helper() -> bool {
             for line in std::io::BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    INBOX.lock().push(v);
+                    INBOX.lock().push((epoch, v));
                     if let Some(ctx) = &*WAKE.lock() {
                         ctx.request_repaint();
                     }
                 }
             }
-            INBOX.lock().push(json!({ "ev": "gone", "epoch": epoch }));
+            INBOX.lock().push((epoch, json!({ "ev": "gone" })));
             if let Some(ctx) = &*WAKE.lock() {
                 ctx.request_repaint();
             }
@@ -370,32 +395,14 @@ pub fn build_view(window: &impl raw_window_handle::HasWindowHandle, url: &str, b
 /// Takes in what the helper said (each frame): the pages' events, scripts' answers, pictures.
 pub fn pump() {
     let inbox = std::mem::take(&mut *INBOX.lock());
-    for v in inbox {
+    for (epoch, v) in inbox {
+        if !HELPER.with_borrow(|h| h.as_ref().is_some_and(|helper| helper.epoch == epoch)) {
+            continue;
+        }
         let n = v["id"].as_u64().unwrap_or(0);
         let ev = v["ev"].as_str().unwrap_or("");
         if ev == "gone" {
-            let epoch = v["epoch"].as_u64().unwrap_or(0);
-            let active = HELPER.with_borrow(|h| h.as_ref().is_some_and(|h| h.epoch == epoch));
-            if !active {
-                continue;
-            }
-            // Its pages and pop-ups went with it: each loads again in a new helper when shown.
-            PAGES.with_borrow(|p| p.values().for_each(|(_, page)| page.dead.set(true)));
-            POPUPS.with_borrow_mut(|p| {
-                for (.., page) in p.drain(..) {
-                    page.dead.set(true);
-                }
-            });
-            for (_, (_, done)) in RETURNS.with_borrow_mut(std::mem::take) {
-                done(Err("the page went away".into()));
-            }
-            for (_, (_, path, done)) in SHOTS.with_borrow_mut(std::mem::take) {
-                let _ = std::fs::remove_file(&path);
-                done(None);
-            }
-            UPLOADS.with_borrow_mut(HashMap::clear);
-            WAITING.with_borrow_mut(HashMap::clear);
-            HELPER.with_borrow_mut(|h| *h = None);
+            helper_exited();
             continue;
         }
         let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
@@ -407,7 +414,7 @@ pub fn pump() {
                 "ipc" => {
                     ipc_return(&s("v"));
                 }
-                "shot" => finish_shot(&v),
+                "shot" => finish_shot(&v, &popup),
                 "chooser" => {
                     UPLOADS.with_borrow_mut(|u| u.remove(&n));
                 }
@@ -466,11 +473,14 @@ pub fn pump() {
                     sink.push(Event::Key(key, mods));
                 }
             }
-            "shot" => finish_shot(&v),
+            "shot" => finish_shot(&v, &page),
             "chooser" => {
                 UPLOADS.with_borrow_mut(|u| u.remove(&n));
             }
-            "closed" => page.dead.set(true),
+            "closed" => {
+                page.build_failed.set(v["error"].is_string());
+                page.dead.set(true);
+            }
             "popup" => {
                 let pid = v["pid"].as_u64().unwrap_or(0);
                 POPUPS.with_borrow_mut(|p| p.push((pid, n, new_page(pid, &s("url")))));
@@ -499,7 +509,12 @@ pub fn pump() {
     });
 }
 
-fn finish_shot(v: &Value) {
+fn finish_shot(v: &Value, page: &Page) {
+    if let (Some(w), Some(h)) = (v["width"].as_f64(), v["height"].as_f64())
+        && w > 0.0 && h > 0.0
+    {
+        page.size.set((w, h));
+    }
     let token = v["token"].as_u64().unwrap_or(0);
     if let Some((_, path, done)) = SHOTS.with_borrow_mut(|m| m.remove(&token)) {
         let png = v["ok"].as_bool().unwrap_or(false).then(|| std::fs::read(&path).ok()).flatten();

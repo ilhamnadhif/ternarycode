@@ -1,0 +1,630 @@
+{
+  "mode": "delegation",
+  "commit": "5c5fd2fa7634da1783f12255726c9c99970bc5e2",
+  "coverage": {
+    "total_files": 237,
+    "reviewed_files": 237,
+    "skipped_files": 0,
+    "coverage_rate": "100%",
+    "snapshot_files": 384,
+    "excluded_files": 147
+  },
+  "comments": [
+    {
+      "path": "crates/tc-agent/src/integrate.rs",
+      "start_line": 1270,
+      "severity": "high",
+      "category": "bug",
+      "content": "Konfigurasi Codex dengan mcp_servers berbentuk tabel inline bisa ditulis kembali secara tidak valid. Validasi struktur TOML sebelum menyimpan."
+    },
+    {
+      "path": "crates/tc-agent/src/integrate.rs",
+      "start_line": 1474,
+      "severity": "high",
+      "category": "bug",
+      "content": "Pembaruan dan penghapusan integrasi dapat menimpa berkas pendamping yang sudah diedit. Periksa kepemilikan setiap berkas sebelum menulis atau menghapus."
+    },
+    {
+      "path": "crates/tc-core/src/persist.rs",
+      "start_line": 102,
+      "severity": "high",
+      "category": "bug",
+      "content": "JSON rusak bisa hilang saat pencadangan gagal. Pakai settings.json berupa symlink dalam direktori hanya-baca menuju berkas rusak di direktori yang dapat ditulis. keep_aside mengabaikan kegagalan copy di baris 124 dan load_json tetap menyimpan hasil pemulihan. Isi awal hilang tanpa salinan .broken. Kembalikan Result dari keep_aside. Lindungi berkas dari penulisan otomatis sampai cadangan berhasil dan tampilkan kegagalan kepada pengguna."
+    },
+    {
+      "path": "scripts/e2e.sh",
+      "start_line": 751,
+      "severity": "high",
+      "category": "test",
+      "content": "Clear default dalam tes dapat menghapus data WebKit pengguna di luar folder fixture. Hindari penghapusan penyimpanan default pada skenario pengujian."
+    },
+    {
+      "path": "src/agent_prompt.rs",
+      "start_line": 413,
+      "severity": "high",
+      "category": "bug",
+      "content": "Dua permintaan izin dengan awalan panjang yang sama bisa mendapat ID sama. Gunakan seluruh detail dan batasi penggunaan ID formulir."
+    },
+    {
+      "path": "src/agy_vault.rs",
+      "start_line": 1071,
+      "severity": "high",
+      "category": "bug",
+      "content": "Linux dapat menganggap penghapusan login berhasil saat secret-tool gagal. Propagasikan kegagalan dan periksa hasil."
+    },
+    {
+      "path": "src/app.rs",
+      "start_line": 1935,
+      "severity": "high",
+      "category": "bug",
+      "content": "Enter tertunda tetap dikirim bila pengguna mengetik atau menu pertanyaan muncul sesudah paste. Periksa ulang urutan input, status dan grup proses."
+    },
+    {
+      "path": "src/app.rs",
+      "start_line": 4683,
+      "severity": "high",
+      "category": "bug",
+      "content": "Tutup proyek mengabaikan tugas dan draf chat aktif. Perhitungkan dampak penutupan pada semua pane."
+    },
+    {
+      "path": "src/automations.rs",
+      "start_line": 1469,
+      "severity": "high",
+      "category": "bug",
+      "content": "Job terisolasi yang gagal menemukan repo dapat berjalan di folder sumber. Batalkan saat repo tidak dapat ditentukan."
+    },
+    {
+      "path": "src/automations.rs",
+      "start_line": 1483,
+      "severity": "high",
+      "category": "bug",
+      "content": "Entri salinan setup tanpa batas direktori bisa melewati induk berupa symlink. Periksa jalur relatif dan induk pada kedua sisi penyalinan."
+    },
+    {
+      "path": "src/automations.rs",
+      "start_line": 2361,
+      "severity": "high",
+      "category": "bug",
+      "content": "Kegagalan snapshot atau diff dapat dianggap bersih lalu worktree dibuang. Pertahankan worktree sampai perubahan dapat diverifikasi."
+    },
+    {
+      "path": "src/automations.rs",
+      "start_line": 3473,
+      "severity": "high",
+      "category": "bug",
+      "content": "Job bersamaan dapat memakai file perintah yang sama. Gunakan ID run yang unik."
+    },
+    {
+      "path": "src/automations.rs",
+      "start_line": 4351,
+      "severity": "high",
+      "category": "bug",
+      "content": "Save & test run mengaktifkan jadwal tanpa tindakan pengguna. Pertahankan status aktif atau jeda saat menjalankan uji manual."
+    },
+    {
+      "path": "src/chat.rs",
+      "start_line": 2273,
+      "severity": "high",
+      "category": "bug",
+      "content": "Cek kuota saat ada lampiran bisa mengirim isi draf. Jalankan permintaan penggunaan tanpa menyertakan draf."
+    },
+    {
+      "path": "src/chat.rs",
+      "start_line": 2719,
+      "severity": "high",
+      "category": "bug",
+      "content": "Retry setelah koneksi gagal dapat mengirim ulang pesan dari riwayat. Simpan dan gunakan hanya permintaan yang benar-benar gagal."
+    },
+    {
+      "path": "src/chat.rs",
+      "start_line": 3727,
+      "severity": "high",
+      "category": "bug",
+      "content": "Jawaban atas pertanyaan nonblokir saat giliran sebelumnya berjalan dapat menutup giliran berikutnya. Tunggu penyelesaian sebelum membalas."
+    },
+    {
+      "path": "src/companion/web.js",
+      "start_line": 496,
+      "severity": "high",
+      "category": "bug",
+      "content": "Lampiran baru yang dipilih saat permintaan berjalan dapat hilang setelah respons diterima. Pisahkan daftar yang dikirim dan pertahankan lampiran yang belum dikirim."
+    },
+    {
+      "path": "src/explorer.rs",
+      "start_line": 466,
+      "severity": "high",
+      "category": "bug",
+      "content": "Dua operasi salin dengan nama tujuan sama bisa saling menimpa. Gunakan pembuatan eksklusif."
+    },
+    {
+      "path": "src/history.rs",
+      "start_line": 536,
+      "severity": "high",
+      "category": "bug",
+      "content": "Cabang PR dari fork yang tidak ditemukan dapat diganti dengan cabang lokal. Gunakan hash commit dari PR atau hentikan tindakan."
+    },
+    {
+      "path": "src/instance.rs",
+      "start_line": 110,
+      "severity": "high",
+      "category": "bug",
+      "content": "Proses kedua dapat menulis workspace tanpa lock. Saat lock masih dipegang, socket yang hilang membuat forwarding gagal. acquire mengembalikan Primary tanpa lock. Dua proses dapat menimpa workspace yang sama. Coba ulang lock setelah gagal meneruskan lalu tolak peluncuran kedua jika lock tetap dipegang."
+    },
+    {
+      "path": "src/pane.rs",
+      "start_line": 617,
+      "severity": "high",
+      "category": "bug",
+      "content": "Saat direktori proyek hilang, perintah relatif bisa berjalan di direktori rumah. Hentikan peluncuran jika direktori kerja tidak tersedia."
+    },
+    {
+      "path": "src/pane.rs",
+      "start_line": 940,
+      "severity": "high",
+      "category": "bug",
+      "content": "Perintah otomatis dapat tersambung ke draf shell sebelum ada penanda perintah pertama. Periksa draf sebelum memakai pane dan sebelum menulis."
+    },
+    {
+      "path": "src/prompt_answer.rs",
+      "start_line": 202,
+      "severity": "high",
+      "category": "bug",
+      "content": "Pilihan bisa berubah di antara navigasi dan Enter. Periksa pilihan serta identitas proses pada setiap langkah."
+    },
+    {
+      "path": "src/prompt_answer.rs",
+      "start_line": 253,
+      "severity": "high",
+      "category": "bug",
+      "content": "Setelah penolakan, jeda saat terminal digambar ulang dapat mengarahkan catatan ke prompt berikutnya atau shell. Periksa proses, generasi pane, dan isi input sebelum mengetik dan sebelum Enter."
+    },
+    {
+      "path": "src/ship.rs",
+      "start_line": 601,
+      "severity": "high",
+      "category": "bug",
+      "content": "Perintah dari subfolder bisa memilih file dengan nama sama di pohon yang berbeda. Gunakan root repo dan path literal."
+    },
+    {
+      "path": "src/ui/automations_ui.rs",
+      "start_line": 2167,
+      "severity": "high",
+      "category": "bug",
+      "content": "Editor dapat menampilkan proyek pengganti walau draf masih menunjuk folder lama. Minta pemilihan proyek yang valid sebelum menjalankan tugas."
+    },
+    {
+      "path": "src/ui/browser_ui.rs",
+      "start_line": 1622,
+      "severity": "high",
+      "category": "bug",
+      "content": "Tautan ke host sama dapat memakai ulang tab yang sedang diedit atau dikendalikan agen. Pilih hanya tab yang tidak sibuk."
+    },
+    {
+      "path": "src/ui/chat_ui.rs",
+      "start_line": 1412,
+      "severity": "high",
+      "category": "bug",
+      "content": "Enter bersamaan dengan input terakhir dapat mengirim teks versi lama. Ambil isi editor setelah event selesai dan hitung ulang saran setelah paste."
+    },
+    {
+      "path": "src/ui/chat_ui/composer.rs",
+      "start_line": 437,
+      "severity": "high",
+      "category": "bug",
+      "content": "Compact dari toolbar mengosongkan draf. Hanya konsumsi teks perintah /compact yang diketik sendiri."
+    },
+    {
+      "path": "src/ui/ide_ui.rs",
+      "start_line": 222,
+      "severity": "high",
+      "category": "bug",
+      "content": "Saran LSP yang tertinggal saat kursor berpindah bisa mengganti rentang yang keliru. Ikat penerimaan ke posisi dan revisi yang sesuai."
+    },
+    {
+      "path": "src/ui/palette.rs",
+      "start_line": 921,
+      "severity": "high",
+      "category": "bug",
+      "content": "Enter pada frame yang sama dengan perubahan kueri bisa memilih hasil lama. Tunda sampai hasil sesuai."
+    },
+    {
+      "path": "src/ui/profiles_ui.rs",
+      "start_line": 1249,
+      "severity": "high",
+      "category": "bug",
+      "content": "Nama akun yang tersedia setelah rename dapat menunjuk ke direktori login lama. Periksa direktori yang dipakai saat membuat akun."
+    },
+    {
+      "path": "src/web_profiles.rs",
+      "start_line": 151,
+      "severity": "high",
+      "category": "bug",
+      "content": "Pindah profil membangun ulang halaman yang masih memiliki isian atau tugas aktif. Minta konfirmasi untuk halaman terdampak."
+    },
+    {
+      "path": "src/worktree.rs",
+      "start_line": 654,
+      "severity": "high",
+      "category": "bug",
+      "content": "Menghapus worktree dapat menghilangkan isi editor atau memilih penghapusan cabang yang statusnya tidak diketahui. Verifikasi Git dan lindungi draf."
+    },
+    {
+      "path": "src/worktree.rs",
+      "start_line": 659,
+      "severity": "high",
+      "category": "bug",
+      "content": "Worktree yang pernah hilang bisa muncul lagi sebelum pengguna menekan Remove from List. Pisahkan penghapusan dari daftar dengan penghapusan berkas di disk."
+    },
+    {
+      "path": "src/worktree.rs",
+      "start_line": 719,
+      "severity": "high",
+      "category": "bug",
+      "content": "Cabang anak yang berubah lewat terminal dapat membuat Merge bekerja pada cabang lain. Validasi kedua cabang."
+    },
+    {
+      "path": "crates/tc-core/src/agent.rs",
+      "start_line": 181,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Preset dengan spasi dianggap belum terpasang. Untuk perintah `\"/opt/my tools/agy\" --flag`, command_program menghasilkan `\"/opt/my` di Unix. split_command_line menghasilkan path lengkap. Saat PATH diketahui, src/app.rs baris 3980 dan 4109 dapat membuka dialog instalasi yang keliru. Pakai aturan parsing program yang sama untuk pemeriksaan instalasi dan peluncuran. Uji executable di folder berspasi pada Unix."
+    },
+    {
+      "path": "crates/tc-core/src/agent.rs",
+      "start_line": 220,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Argumen kosong hilang dari perintah preset. Perintah `tool --option \"\" next` menghasilkan dua argumen alih-alih tiga. Nilai next berpindah posisi. Parser ini dipakai saat membangun perintah chat dan worker di src/chat.rs baris 1587 dan src/worker_providers.rs baris 40. Lacak awal token terpisah dari panjang isinya dan tambahkan uji untuk argumen kosong di tengah serta akhir."
+    },
+    {
+      "path": "crates/tc-core/src/persist.rs",
+      "start_line": 30,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Penulisan memutus rantai symlink. Jika head → mid → missing dan target belum ada, canonicalize gagal. Fallback hanya mengikuti head. Rename di baris 78 menimpa mid dengan berkas biasa lalu mengembalikan sukses. Target tetap hilang. Ikuti tiap tautan relatif terhadap induknya dengan batas siklus atau hentikan penulisan bila tujuan ambigu. Uji bahwa kedua tautan tetap ada."
+    },
+    {
+      "path": "crates/tc-git/src/ship.rs",
+      "start_line": 264,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Hook yang menolak commit meninggalkan seluruh isi file di staging sehingga mengganti bagian yang dipilih sebelumnya. Daftarkan file baru dengan intent-to-add."
+    },
+    {
+      "path": "packaging/windows/ternarycode.iss",
+      "start_line": 147,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Uninstaller menghapus PATH yang sudah ada sebelum instalasi. Jika pengguna sudah memasukkan folder aplikasi ke PATH atau menolak opsi addtopath, installer tidak menambahkannya. Saat uninstall, RemoveAppFromPath selalu dipanggil dan membuang semua entri yang cocok. Catat saat installer benar-benar menambah PATH. Simpan penanda itu lintas pembaruan dan hapus hanya entri milik installer."
+    },
+    {
+      "path": "relay/src/index.js",
+      "start_line": 329,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Koneksi ulang desktop dapat membuat klien SSE lama kehilangan langganan. Kirim ulang data langganan saat desktop tersambung."
+    },
+    {
+      "path": "scripts/e2e-native-live.py",
+      "start_line": 178,
+      "severity": "medium",
+      "category": "test",
+      "content": "Skenario Companion mengasumsikan halaman chat langsung terbuka dan tab Overview masih ada. Buka sesi lewat Projects dan periksa draf bersama."
+    },
+    {
+      "path": "scripts/e2e.sh",
+      "start_line": 31,
+      "severity": "medium",
+      "category": "test",
+      "content": "Proses gagal atau filter kosong dapat dilaporkan sukses. Periksa status keluar, penanda selesai dan jumlah assertion."
+    },
+    {
+      "path": "site/assets/site.css",
+      "start_line": 541,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Shortcut panjang bertumpuk di layar sempit. Izinkan perpindahan baris."
+    },
+    {
+      "path": "src/agent_prompt.rs",
+      "start_line": 610,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Pertanyaan Claude atau Antigravity yang terbungkus dapat kehilangan bagian pembeda. Gabungkan baris hingga awal pilihan sebelum membuat identitas pertanyaan."
+    },
+    {
+      "path": "src/agy_vault.rs",
+      "start_line": 909,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Pembaruan Keychain yang ditolak bisa menghilangkan login lama. Pertahankan entri asli dan laporkan kegagalan."
+    },
+    {
+      "path": "src/app.rs",
+      "start_line": 1467,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Restore dapat mengubah terminal yang dipilih eksplisit menjadi chat. Bedakan dari sesi lama yang perlu migrasi."
+    },
+    {
+      "path": "src/app.rs",
+      "start_line": 2426,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Jika baseline belum selesai, fallback HEAD menjadikan edit lama bagian dari checkpoint. Lewati checkpoint yang tidak punya baseline untuk giliran tersebut."
+    },
+    {
+      "path": "src/app.rs",
+      "start_line": 5019,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Shortcut tutup ketika chat difokuskan di samping editor dapat menutup file. Periksa fokus chat."
+    },
+    {
+      "path": "src/automations.rs",
+      "start_line": 170,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Cron dengan hari bulan */1 dan hari minggu tertentu dapat berjalan setiap hari. Terapkan semantik wildcard saat menggabungkan kedua batasan hari."
+    },
+    {
+      "path": "src/automations.rs",
+      "start_line": 2300,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Proses turunan yang mewarisi stdout atau stderr bisa menahan status Running selamanya. Batasi waktu pembacaan setelah proses utama selesai."
+    },
+    {
+      "path": "src/automations.rs",
+      "start_line": 3987,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Hasil tugas lama dapat memasang ID sesi yang sudah tidak sesuai setelah konfigurasi berubah. Cocokkan run dan konfigurasi."
+    },
+    {
+      "path": "src/browser_agent.rs",
+      "start_line": 1471,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Jawaban izin yang terlambat dapat tertahan oleh pekerjaan lain. Teruskan hanya ke pekerjaan yang benar-benar menunggu jawaban."
+    },
+    {
+      "path": "src/browser_linux.rs",
+      "start_line": 225,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Ukuran pop-up Linux untuk klik dari tangkapan layar tetap 800×600 setelah perubahan ukuran. Kirim ukuran tampilan dan zoom GTK saat gambar diambil."
+    },
+    {
+      "path": "src/browser_linux.rs",
+      "start_line": 291,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Pergantian proses pembantu Linux dapat meninggalkan halaman dan callback lama. Selesaikan permintaan tertunda dan pisahkan event menurut proses."
+    },
+    {
+      "path": "src/browser_popup.rs",
+      "start_line": 500,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Pemilih berkas di jendela pop-up macOS tidak menerima berkas agen. Gunakan antrean unggahan milik halaman dan pemilih manual bila kosong."
+    },
+    {
+      "path": "src/devtest_run.rs",
+      "start_line": 1047,
+      "severity": "medium",
+      "category": "test",
+      "content": "Path Windows dengan spasi terpotong pada langkah file atau goto. Terima path berpetik dan kutip path dalam skenario Windows."
+    },
+    {
+      "path": "src/dictation.rs",
+      "start_line": 157,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Jeda atau sisipkan tepat sesudah berbicara dapat membuang kata terakhir. Hentikan mikrofon segera dan tunggu hasil pengenalan akhir dengan batas waktu."
+    },
+    {
+      "path": "src/history.rs",
+      "start_line": 284,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Filter issue atau PR bisa mengganti teks kueri log Git dan menyembunyikan filter yang aktif. Simpan pencarian masing-masing tab secara terpisah."
+    },
+    {
+      "path": "src/history.rs",
+      "start_line": 670,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Setelah pengguna berpindah proyek, perintah fetch dari notifikasi kredensial bisa memakai direktori aktif yang salah. Sertakan path proyek asal lewat git -C."
+    },
+    {
+      "path": "src/orchestration.rs",
+      "start_line": 1341,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Sesi anak yang menunggu persetujuan dapat ditutup tanpa konfirmasi. Periksa juga status chat."
+    },
+    {
+      "path": "src/profiles.rs",
+      "start_line": 495,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Override absolut CODEX_HOME atau CLAUDE_CONFIG_DIR bisa berbeda dengan lokasi riwayat. Gunakan direktori yang sama untuk identitas akun."
+    },
+    {
+      "path": "src/ui/automations_ui.rs",
+      "start_line": 197,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Filter tanpa hasil dapat mempertahankan aksi terhadap entri tersembunyi. Kosongkan pilihan."
+    },
+    {
+      "path": "src/ui/automations_ui.rs",
+      "start_line": 258,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Pada jendela sempit detail hilang. Tampilkan detail dan tombol kembali saat ruang tidak cukup untuk dua kolom."
+    },
+    {
+      "path": "src/ui/browser_ui.rs",
+      "start_line": 911,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Mengirim ketika tangkapan layar belum siap dapat menghilangkan gambar. Tunggu hasil atau pilihan tanpa gambar."
+    },
+    {
+      "path": "src/ui/browser_ui.rs",
+      "start_line": 1172,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Reload lewat keyboard bisa meninggalkan input agen yang tertunda. Lewatkan semua aksi reload pengguna melalui pengambilalihan halaman."
+    },
+    {
+      "path": "src/ui/browser_ui.rs",
+      "start_line": 1920,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Halaman yang sudah tersembunyi saat menu terbuka bisa tetap tidak digambar saat agen mulai bekerja. Tempatkan halaman yang digunakan di luar jendela dan aktifkan kembali tampilannya."
+    },
+    {
+      "path": "src/ui/browser_ui.rs",
+      "start_line": 1950,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Pembuatan halaman yang gagal dapat menampilkan Loading seterusnya atau mencoba kembali setiap frame. Bedakan kegagalan pembuatan dari keluarnya proses, dan izinkan coba ulang setelah reload atau perubahan profil."
+    },
+    {
+      "path": "src/ui/chat_ui.rs",
+      "start_line": 390,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Kartu izin tertutup di panel pendek dengan antrean dan gambar. Sisakan ruang untuk kartu dan beri pilihan untuk kembali ke draf."
+    },
+    {
+      "path": "src/ui/chat_ui.rs",
+      "start_line": 2468,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Opsi ke-10 dan seterusnya hilang. Tampilkan semua opsi dan bungkus navigasi langkah panjang."
+    },
+    {
+      "path": "src/ui/chat_ui.rs",
+      "start_line": 2649,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Formulir dengan beberapa pertanyaan bisa terkirim setelah hanya satu jawaban. Terapkan syarat kelengkapan yang sama pada tombol dan pintasan."
+    },
+    {
+      "path": "src/ui/dialogs.rs",
+      "start_line": 1211,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Pratinjau integrasi panjang menyembunyikan bagian diff atau tombol dan melewatkan berkas tambahan. Tampilkan daftar berkas dengan area gulir."
+    },
+    {
+      "path": "src/ui/history_ui.rs",
+      "start_line": 1479,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Pilihan berbasis indeks dapat berpindah PR saat refresh. Ikat detail ke nomor PR dan batalkan hasil lama."
+    },
+    {
+      "path": "src/ui/inbox_ui.rs",
+      "start_line": 747,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Tombol dan teks detail yang panjang bisa terpotong di Inbox sempit. Bungkus tindakan dan izinkan gulir vertikal."
+    },
+    {
+      "path": "src/ui/profiles_ui.rs",
+      "start_line": 1037,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Menghapus akun yang dipakai automasi dapat membuat jadwal kehilangan profil. Minta pengalihan sebelum menghapus akun."
+    },
+    {
+      "path": "src/ui/profiles_ui.rs",
+      "start_line": 1311,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Hasil uji koneksi dari nama lama dapat menimpa hasil profil pengganti. Gunakan nomor permintaan dan batalkan status lama ketika nama berubah."
+    },
+    {
+      "path": "src/ui/review.rs",
+      "start_line": 321,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Cabang dasar yang hilang menggagalkan daftar perubahan lokal. Pertahankan perbandingan HEAD saat merge-base gagal."
+    },
+    {
+      "path": "src/ui/review.rs",
+      "start_line": 647,
+      "severity": "medium",
+      "category": "bug",
+      "content": "J dan K dapat memilih file yang tersaring dan membuat fokus meloncat kembali. Gunakan daftar terlihat untuk seluruh mode navigasi."
+    },
+    {
+      "path": "src/ui/settings.rs",
+      "start_line": 662,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Kartu tema berukuran tetap keluar dari ruang yang tersedia pada jendela kecil. Sesuaikan jumlah kolom."
+    },
+    {
+      "path": "src/ui/ship_ui.rs",
+      "start_line": 266,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Status lokal bersih bisa memberi kesan cabang sinkron padahal tertinggal. Hindari klaim sinkron tanpa data yang mendukungnya."
+    },
+    {
+      "path": "src/ui/ship_ui.rs",
+      "start_line": 337,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Kesalahan hook panjang terpotong sebelum baris diagnostik terakhir. Sediakan seluruh teks dalam area yang bisa digulir."
+    },
+    {
+      "path": "src/worktree.rs",
+      "start_line": 445,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Beside dari subfolder bisa membuat repo bersarang. Hitung lokasi dari root repo."
+    },
+    {
+      "path": "src/worktree.rs",
+      "start_line": 529,
+      "severity": "medium",
+      "category": "bug",
+      "content": "Penyalinan .env dapat menimpa berkas yang dilacak pada base berbeda. Tolak benturan dan hentikan setup."
+    },
+    {
+      "path": "crates/tc-core/src/persist.rs",
+      "start_line": 68,
+      "severity": "low",
+      "category": "bug",
+      "content": "Berkas sementara yang sudah ada ikut terhapus. Bila nama .abc.json.PID.0.tmp sudah ada, create_new gagal dengan AlreadyExists. Cleanup tetap menghapus berkas itu meski operasi ini tidak pernah membuatnya. Buat guard cleanup hanya sesudah open berhasil dan pilih nama lain bila bentrok."
+    },
+    {
+      "path": "site/index.html",
+      "start_line": 368,
+      "severity": "low",
+      "category": "bug",
+      "content": "Petunjuk pemasangan platform lain tidak terlihat tanpa JavaScript. Tampilkan panel instalasi pada mode tanpa skrip."
+    },
+    {
+      "path": "src/browser_agent.rs",
+      "start_line": 1188,
+      "severity": "low",
+      "category": "bug",
+      "content": "Penghitung frame tenang bisa meluap pada layar dengan laju penyegaran tinggi. Gunakan penjumlahan yang berhenti di batas tipe."
+    },
+    {
+      "path": "src/ui/browser_ui.rs",
+      "start_line": 2433,
+      "severity": "low",
+      "category": "bug",
+      "content": "Teks jumlah hasil yang panjang mendorong kontrol pencarian keluar dari panel kecil. Sembunyikan hitungan lebih dulu dan pertahankan akses Enter, Shift+Enter serta tombol tutup."
+    }
+  ]
+}

@@ -338,9 +338,11 @@ impl App {
             .unwrap_or((false, 0, 0));
 
         let mut stack_top = composer_rect.top();
+        let pending_card = approval.is_some() || question.as_ref().is_some_and(|q| !q.questions.is_empty());
+        let tray_floor = body.top() + if pending_card { 176.0 } else { 20.0 };
 
         // 0. Subtle cross-provider Handover Context strip right above the composer
-        let handoff_rect = if has_handoff && stack_top - 32.0 > body.top() + 24.0 {
+        let handoff_rect = if has_handoff && stack_top - 32.0 > tray_floor + 4.0 {
             let hh = 26.0;
             let h_gap = 5.0;
             let inset_x = 8.0_f32.min((col_w - 140.0).max(0.0) * 0.5);
@@ -355,12 +357,12 @@ impl App {
         };
 
         // A. Queued prompts shelf (tucked sleekly right above the composer when non-empty)
-        let queued_rect = if has_queued && stack_top >= body.top() + 60.0 {
+        let queued_rect = if has_queued && stack_top >= tray_floor + 45.0 {
             let visible_rows = queued_count.min(3) as f32;
             let qh = (38.0 + visible_rows * 35.0).min((body.height() * 0.22).max(73.0));
             let q_gap = if handoff_rect.is_some() { 5.0 } else { 0.0 };
             let inset_x = 10.0_f32.min((col_w - 160.0).max(0.0) * 0.5);
-            let top = (stack_top - q_gap - qh).max(body.top() + 20.0);
+            let top = (stack_top - q_gap - qh).max(tray_floor);
             let r = Rect::from_min_max(
                 pos2(col_left + inset_x, top),
                 pos2(col_right - inset_x, stack_top - q_gap),
@@ -380,7 +382,7 @@ impl App {
             let est = (16.0 + 22.0 + 10.0 + (cmd_g.size().y.ceil() + 22.0).clamp(40.0, 100.0) + 12.0 + 32.0 + 16.0)
                 .clamp(146.0, 260.0);
             Some((Id::new(("chat-card-h-app", owner, &app.request_id)), est))
-        } else if let Some(ref q) = question {
+        } else if let Some(ref q) = question && !q.questions.is_empty() {
             let step = active_q_step.min(q.questions.len().saturating_sub(1));
             let opt_n = q.questions.get(step).map_or(1, |qi| qi.options.len().clamp(1, 6));
             let extra_chrome = if q.questions.len() > 1 { 82.0 } else if q.questions.get(step).is_some_and(|qi| qi.multi_select) { 52.0 } else { 10.0 };
@@ -390,12 +392,32 @@ impl App {
             None
         };
 
-        let mut card_max_h = 260.0_f32;
-        let card_rect = card_key_and_est.map(|(cid, est)| {
+        // In short splits the dock and an actionable, scrollable card may not fit together.
+        // Keep the draft intact and provide an explicit way to switch back to it.
+        let compact = pending_card && stack_top - body.top() < 160.0;
+        let mut show_draft = false;
+        if compact && let Some((cid, _)) = card_key_and_est {
+            let toggle_id = cid.with("show-draft");
+            show_draft = ui.data(|d| d.get_temp::<bool>(toggle_id).unwrap_or(false));
+            let buttons = Rect::from_min_size(pos2(col_left, body.top()), vec2(col_w, 28.0));
+            ui.scope_builder(UiBuilder::new().max_rect(buttons), |ui| {
+                let label = if show_draft { t("Show request") } else { t("Show draft") };
+                let toggle = super::kit::button_ex(ui, super::kit::Kind::Secondary, None, label, true);
+                #[cfg(debug_assertions)]
+                crate::devtest::record("chat-card-toggle", toggle.rect);
+                if toggle.clicked() {
+                    show_draft = !show_draft;
+                    ui.data_mut(|d| d.insert_temp(toggle_id, show_draft));
+                }
+            });
+            body.min.y = (buttons.bottom() + 4.0).min(body.bottom());
+        }
+        let card_rect = card_key_and_est.filter(|_| !show_draft).map(|(cid, est)| {
+            if compact {
+                return Rect::from_min_max(pos2(col_left, body.top()), pos2(col_right, body.bottom()));
+            }
             let measured = ui.ctx().data(|d| d.get_temp::<f32>(cid)).unwrap_or(est);
-            let max_card_h = (stack_top - body.top() - card_gap - 36.0).max(140.0);
-            card_max_h = max_card_h;
-            let h = measured.min(max_card_h);
+            let h = measured.min((stack_top - body.top() - card_gap - 36.0).max(140.0));
             let top = (stack_top - card_gap - h).max(body.top() + 16.0);
             let r = Rect::from_min_max(pos2(col_left, top), pos2(col_right, stack_top - card_gap));
             stack_top = r.top();
@@ -409,7 +431,7 @@ impl App {
         );
         #[cfg(debug_assertions)]
         {
-            crate::devtest::record("chat-dock", composer_rect);
+            if !compact || show_draft { crate::devtest::record("chat-dock", composer_rect); }
             if let Some(cr) = card_rect {
                 crate::devtest::record("chat-action-card", cr);
             }
@@ -423,13 +445,16 @@ impl App {
         }
 
         // 2. Editorial Message Feed (pixel-aligned to `col_left..col_right`!)
-        self.render_chat_feed(ui, pane_id, feed_rect, side_pad, col_w, &tasks);
+        if !compact || show_draft {
+            self.render_chat_feed(ui, pane_id, feed_rect, side_pad, col_w, &tasks);
+        }
 
         // Very short split panes do not have a header.
-        if body.top() == rect.top() && self.chats.get(&pane_id).is_some_and(|c| c.search_open) {
+        if !compact && body.top() == rect.top() && self.chats.get(&pane_id).is_some_and(|c| c.search_open) {
             self.render_chat_search_bar(ui, pane_id, feed_rect);
         }
 
+        if compact && !show_draft && body.height() <= 32.0 { return; }
         if let (Some(app), Some(cr), Some((cid, _))) = (approval.as_ref(), card_rect, card_key_and_est) {
             self.render_approval_card(ui, owner, cr, cid, app);
         } else if let (Some(q), Some(cr), Some((cid, _))) = (question.as_ref(), card_rect, card_key_and_est) {
@@ -441,6 +466,12 @@ impl App {
                     .is_some_and(|c| c.active_popover == ChatPopover::None && !c.search_open)
                 && (!composer_focused || composer_empty);
             self.render_question_card(ui, pane_id, cr, cid, q, kb_nav, !composer_focused);
+        }
+        if compact && !show_draft {
+            if is_focused && !self.overlay_open() && !editing_queue {
+                self.handle_chat_tray_keys(ui, pane_id, composer_focused, composer_empty);
+            }
+            return;
         }
         if let Some(qr) = queued_rect {
             self.render_queued_card(ui, pane_id, qr);
@@ -574,11 +605,10 @@ impl App {
 
         // 8. Tray keyboard shortcuts (Esc / 1-6) run last with strict priority so overlays,
         //    popovers, and autocomplete always consume Escape before approval/question/stop!
-        if is_focused && !editing_queue && !self.overlay_open() && !had_autocomplete
+        if !show_draft && is_focused && !editing_queue && !self.overlay_open() && !had_autocomplete
             && !self.chats.get(&pane_id).is_some_and(|c| c.dictation.is_some()) {
             self.handle_chat_tray_keys(ui, pane_id, composer_focused, composer_empty);
         }
-        let _ = card_max_h;
     }
 
     fn handle_chat_tray_keys(
@@ -1006,7 +1036,7 @@ impl App {
                     }
                 }
                 QuotaCardAction::CheckQuota => {
-                    self.chat_send_prompt(pane_id, "/usage".to_string());
+                    self.chat_show_usage(pane_id);
                 }
                 QuotaCardAction::SwitchAccount => {
                     self.monitor_popover = true;
@@ -1262,7 +1292,7 @@ impl App {
 
         let (input_zone, bar_rect, footer) = dock.zones(dock_rect, chips_h);
         if recording {
-            self.dictation_ui(ui, pane_id, input_zone, bar_rect, font_size);
+            self.dictation_ui(ui, pane_id, input_zone, bar_rect, font_size, is_focused && !self.overlay_open());
             if let Some(c) = self.chats.get(&pane_id) {
                 composer::metadata(ui, pane_id, c, footer, triggers, &p, false);
             }
@@ -1280,11 +1310,11 @@ impl App {
         }
 
         // Compute live `@` file / `/` command / `$` skill autocomplete BEFORE TextEdit consumes keys!
-        let mut active_ac: Option<ActiveAutocomplete> = self.compute_active_autocomplete(pane_id);
+        let mut active_ac: Option<ActiveAutocomplete> = self.compute_active_autocomplete(pane_id).filter(|ac| ac.len() > 0);
         let mut accept_ac_now = false;
 
-        let mut submitted_text: Option<String> = None;
-        let mut steer_text: Option<String> = None;
+        let mut submit_requested = false;
+        let mut steer_requested = false;
         let mut paste_clipboard_now = false;
         let mut shift_tab_cycle_mode = false;
         // Request focus after the TextEdit processes a click on a starter or plan button.
@@ -1409,15 +1439,8 @@ impl App {
                         (i.consume_key(egui::Modifiers::COMMAND, Key::Enter),
                             i.consume_key(egui::Modifiers::NONE, Key::Enter))
                     });
-                    if (submit || steer) && (!chat.composer_text.trim().is_empty() || !chat.attachments.is_empty()) {
-                        if steer && chat.should_queue() && !chat.can_reply_directly()
-                            && !(chat.attachments.is_empty() && crate::chat::is_local_chat_command(&chat.composer_text))
-                        {
-                            steer_text = Some(chat.composer_text.clone());
-                        } else {
-                            submitted_text = Some(chat.composer_text.clone());
-                        }
-                    }
+                    submit_requested = submit;
+                    steer_requested = steer;
                 }
 
                 ScrollArea::vertical()
@@ -1468,6 +1491,9 @@ impl App {
             ui.ctx().memory_mut(|m| m.request_focus(composer_id));
         }
         if draft_changed {
+            // A same-frame paste can invalidate every byte offset in the old suggestions.
+            active_ac = self.compute_active_autocomplete(pane_id);
+            accept_ac_now = false;
             self.mark_dirty();
             if self.companion.as_ref().is_some_and(|c| c.has_active_clients()) {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(75));
@@ -1585,12 +1611,11 @@ impl App {
 
         if buttons.stop {
             self.actions.push(Action::ChatStop(pane_id));
-        } else if buttons.steer || steer_text.is_some() {
-            let text = steer_text.unwrap_or_else(|| chat.composer_text.clone());
-            self.actions.push(Action::ChatSteer { pane: pane_id, text });
-        } else if buttons.send || submitted_text.is_some() {
-            let text = submitted_text.unwrap_or_else(|| chat.composer_text.clone());
-            self.actions.push(Action::ChatSend { pane: pane_id, text });
+        } else if buttons.steer || (steer_requested && chat.should_queue() && !chat.can_reply_directly()
+            && !(chat.attachments.is_empty() && crate::chat::is_local_chat_command(&chat.composer_text))) {
+            self.actions.push(Action::ChatSteer { pane: pane_id, text: chat.composer_text.clone() });
+        } else if buttons.send || submit_requested || steer_requested {
+            self.actions.push(Action::ChatSend { pane: pane_id, text: chat.composer_text.clone() });
         }
 
         active_ac
@@ -2258,7 +2283,7 @@ impl App {
             .unwrap_or((0, 0, std::collections::BTreeMap::new()));
 
         let qi = &q.questions[active_step];
-        let opt_count = qi.options.len().min(9);
+        let opt_count = qi.options.len();
         if opt_count > 0 {
             focused_opt = focused_opt.min(opt_count - 1);
         } else {
@@ -2349,7 +2374,7 @@ impl App {
 
                 // Top Step Strip when multiple questions exist (1 / 3, clickable step pills + mode hint).
                 if total_q > 1 {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         for step_ix in 0..total_q {
                             let is_cur = step_ix == active_step;
@@ -2465,13 +2490,13 @@ impl App {
                 // Selectable Option Rows (wrapped auto-height so long labels & descriptions never clip!)
                 let chosen_here = current_selections.get(&active_step);
                 ui.spacing_mut().item_spacing.y = 6.0;
-                for (idx, opt) in qi.options.iter().take(9).enumerate() {
+                for (idx, opt) in qi.options.iter().enumerate() {
                     let is_selected = chosen_here.is_some_and(|v| v.iter().any(|s| s == &opt.label));
                     let is_kb_focused = kb_nav_active && idx == focused_opt;
-                    let rec_w = if opt.recommended { 88.0 } else { 0.0 };
+                    let rec_w = if opt.recommended && ui.available_width() >= 264.0 { 88.0 } else { 0.0 };
                     let key_w = 24.0;
                     let avail_w = ui.available_width();
-                    let label_max_w = (avail_w - 38.0 - 14.0 - rec_w - key_w).max(100.0);
+                    let label_max_w = (avail_w - 38.0 - 14.0 - rec_w - key_w).max(1.0);
                     let lbl_font = if is_selected || is_kb_focused { style::medium(12.5) } else { FontId::proportional(12.5) };
                     let lbl_galley = ui
                         .painter()
@@ -2584,7 +2609,7 @@ impl App {
                     );
                     right_x = kr.left() - 6.0;
 
-                    if opt.recommended {
+                    if rec_w > 0.0 {
                         let badge_g = ui.painter().layout_no_wrap(
                             "Recommended".to_string(),
                             style::medium(10.5),
@@ -2647,7 +2672,7 @@ impl App {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 let is_last = active_step + 1 >= total_q;
                                 if is_last || answered_count == total_q {
-                                    let can_submit = answered_count > 0;
+                                    let can_submit = answered_count == total_q;
                                     let btn_lbl = if total_q > 1 { t("Submit answers") } else { t("Submit") };
                                     let sr = action_pill_btn(
                                         ui,
@@ -2752,7 +2777,7 @@ impl App {
                     }
                 }
             }
-            if !answers.is_empty() {
+            if answers.len() == total_q {
                 self.actions.push(Action::ChatResolveQuestion {
                     pane: pane_id,
                     request_id: q.request_id.clone(),

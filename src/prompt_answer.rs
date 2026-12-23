@@ -29,6 +29,9 @@ pub(crate) struct WorkerGuard {
 pub struct AnswerJob {
     pub(crate) worker: Option<WorkerGuard>,
     prompt_id: String,
+    guard: (u64, u64, i32),
+    target: Option<usize>,
+    echo: Option<String>,
     form_id: String,
     steps: VecDeque<Step>,
     next_at: Instant,
@@ -85,6 +88,12 @@ impl App {
             eprintln!("answer refused: asked {prompt_id:?}, screen has {} {}", prompt.id, serde_json::to_string(&prompt).unwrap_or_default());
             return Err("the question changed".into());
         }
+        if self.answer_jobs.contains_key(&pane) {
+            return Err("An answer is already in progress".into());
+        }
+        let p = &self.panes[&pane];
+        let group = p.session.as_ref().and_then(|s| s.pty.foreground_pgid()).ok_or("No foreground process")?;
+        let guard = (p.generation, p.input_seq, group);
         let steps = agent_prompt::answer_steps(&prompt, option, text, checked, cancel)?;
         let now = Instant::now();
         self.wake(ctx, pane);
@@ -94,7 +103,7 @@ impl App {
         self.answer_jobs.insert(
             pane,
             AnswerJob {
-                worker: None,
+                worker: None, guard, target: None, echo: None,
                 prompt_id: prompt.id,
                 form_id: prompt.form_id,
                 steps: steps.into(),
@@ -154,6 +163,20 @@ impl App {
             return Next::Failed("the pane closed".into());
         }
         let prompt = self.pane_prompt(pane);
+        let p = &self.panes[&pane];
+        let tail = p.screen_tail(6);
+        let composer = |text: &str| tail.lines().any(|l| {
+            let l = l.trim();
+            l.strip_prefix(['❯', '>', '›']).is_some_and(|s| s.trim() == text)
+                || text.is_empty() && l == "› Ask Codex to do anything"
+        });
+        if (p.generation, p.input_seq) != (job.guard.0, job.guard.1)
+            || p.session.as_ref().and_then(|s| s.pty.foreground_pgid()) != Some(job.guard.2)
+            || !self.pane_agent(pane).is_some_and(|a| p.switch_agent_in_foreground(a))
+            || !job.in_prompt && (prompt.is_some() || matches!(step, Step::Keys(_) | Step::Type(_)) && !composer(job.echo.as_deref().unwrap_or("")))
+            || job.in_prompt && matches!(step, Step::Type(_) | Step::Keys(_))
+                && prompt.as_ref().is_some_and(|q| job.target.is_some_and(|i| i != q.selected))
+        { return Next::Failed("Input changed".into()); }
         if let Some(guard) = &job.worker
             && (self.team.link(pane).is_none_or(|l| l.parent != guard.parent || self.panes[&pane].agent_foreground_group(l.provider) != Some(guard.group))
                 || self.panes.get(&guard.parent).is_none_or(|p| !p.is_live() || p.generation != guard.generations.0)
@@ -182,6 +205,7 @@ impl App {
         let input = |app: &mut App, bytes: &[u8]| {
             if let Some(p) = app.panes.get_mut(&pane) {
                 p.input(bytes.to_vec());
+                app.answer_jobs.get_mut(&pane).unwrap().guard.1 = p.input_seq;
                 if let Some(guard) = app.answer_jobs.get_mut(&pane).and_then(|j| j.worker.as_mut()) {
                     guard.input_seq = p.input_seq;
                 }
@@ -200,7 +224,7 @@ impl App {
                     return Next::Failed("the question changed".into());
                 }
                 if p.selected == target {
-                    // There.
+                    self.answer_jobs.get_mut(&pane).unwrap().target = Some(target);
                 } else if moves > p.options.len() + 4 {
                     return Next::Failed(format!("the cursor did not reach option {}", target + 1));
                 } else if moved_from == Some(p.selected) && now.duration_since(since) < Duration::from_millis(900) {
@@ -246,12 +270,21 @@ impl App {
                         return Next::Failed("the question changed".into());
                     }
                 }
+                if let Some(mut q) = prompt.filter(|q| q.agent.as_deref() == Some("claude")) {
+                    let o = &mut q.options[q.selected];
+                    o.label = text.clone();
+                    o.role = agent_prompt::OptionRole::Neutral;
+                    if let Some(q) = agent_prompt::finish(q) {
+                        self.answer_jobs.get_mut(&pane).unwrap().prompt_id = q.id;
+                    }
+                }
+                self.answer_jobs.get_mut(&pane).unwrap().echo = Some(text.clone());
                 input(self, text.as_bytes());
                 wait = Duration::from_millis(60);
             }
             Step::Pause(ms) => wait = Duration::from_millis(ms),
             Step::WaitGone(ms) => {
-                let gone = prompt.as_ref().is_none_or(|p| p.id != job_prompt_id);
+                let gone = prompt.is_none() && composer("");
                 if !gone && now.duration_since(since) < Duration::from_millis(ms) {
                     advance = false;
                     wait = Duration::from_millis(60);

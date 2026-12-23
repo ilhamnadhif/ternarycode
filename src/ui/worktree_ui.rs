@@ -645,7 +645,7 @@ impl App {
         begin(ui, W_LIST);
         // Until the user flips it, the switch follows what git says now (its numbers may come
         // after the dialog opened): a branch with commits not merged is kept.
-        let mut choice = branch.unwrap_or(!unmerged);
+        let mut choice = branch.unwrap_or(merged);
         let delete = &mut choice;
         let mut keep = true;
         let (mut remove, mut review) = (false, false);
@@ -659,13 +659,13 @@ impl App {
                     if merged {
                         well_line(ui, icons::CHECK_CIRCLE, true, p.ok, &tf("{} is merged into {}", &[&wt.branch, &wt.base]), p.text);
                     } else {
-                        well_line(ui, icons::INFO, false, p.text_faint, &tf("{} has no commits of its own", &[&wt.branch]), p.text);
+                        well_line(ui, icons::INFO, false, p.text_faint, &tf("Keeping branch {}", &[&wt.branch]), p.text);
                     }
                     for r in &running {
                         well_line(ui, icons::STOP, false, p.text_faint, &tf("{} · it is stopped", &[r]), p.text_muted);
                     }
                 });
-                switch_line(ui, delete, &tf("Delete the branch {} too", &[&wt.branch]), false);
+                if merged { switch_line(ui, delete, &tf("Delete the branch {} too", &[&wt.branch]), false); }
             });
             let (cancel, ok) = footer(ui, None, t("Remove worktree"), dialogs::Confirm::Danger, true);
             remove = ok;
@@ -763,7 +763,7 @@ impl App {
                         }
                     });
                 });
-                switch_line(ui, delete, &tf("Delete the branch {} too", &[&wt.branch]), true);
+                if merged { switch_line(ui, delete, &tf("Delete the branch {} too", &[&wt.branch]), true); }
             });
             footer_left(
                 ui,
@@ -784,7 +784,7 @@ impl App {
                 ui.data_mut(|d| d.remove::<RemoveCommitsSlot>(commits_id));
             }
         }
-        if choice != branch.unwrap_or(!unmerged) {
+        if choice != branch.unwrap_or(merged) {
             *branch = Some(choice);
         }
         if remove {

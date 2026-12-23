@@ -195,7 +195,7 @@ impl App {
         // Filtered ordered list of automation IDs.
         let ordered_ids = self.filtered_automation_ids();
         if self.automation_sel.as_ref().is_none_or(|id| !ordered_ids.contains(id)) {
-            self.automation_sel = ordered_ids.first().cloned().or_else(|| self.automations.first().map(|a| a.id.clone()));
+            self.automation_sel = ordered_ids.first().cloned();
             self.automation_run_ix = 0;
         }
 
@@ -264,7 +264,21 @@ impl App {
                 main.width()
             };
             let list_rect = Rect::from_min_max(main.min, pos2(main.left() + list_w, main.bottom()));
-            self.automations_list_pane(ui, list_rect, &ordered_ids);
+            let detail = egui::Id::new("automation-narrow-detail");
+            let templates = self.automation_tab == AutomationDetailTab::Templates;
+            if !with_detail && (templates || (self.automation_sel.is_some()
+                && ui.data(|d| d.get_temp::<bool>(detail).unwrap_or(false)))) {
+                let header = Rect::from_min_size(main.min, vec2(main.width(), 36.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(header), |ui| {
+                    if kit::secondary(ui, None, t("Back")).clicked() {
+                        self.automation_tab = AutomationDetailTab::Runs;
+                        ui.data_mut(|d| d.remove::<bool>(detail));
+                    }
+                });
+                self.automations_detail_pane(ui, Rect::from_min_max(pos2(main.left(), header.bottom()), main.max));
+            } else {
+                self.automations_list_pane(ui, list_rect, &ordered_ids);
+            }
             if with_detail {
                 let detail_rect = Rect::from_min_max(pos2(list_rect.right() + 1.0, main.top()), main.max);
                 self.automations_detail_pane(ui, detail_rect);
@@ -737,6 +751,7 @@ impl App {
         });
 
         if let Some(id) = pick_id {
+            ui.data_mut(|d| d.insert_temp(egui::Id::new("automation-narrow-detail"), true));
             if self.automation_sel.as_deref() != Some(id.as_str()) {
                 self.automation_sel = Some(id);
                 self.automation_run_ix = 0;
@@ -2168,7 +2183,7 @@ impl App {
                         .iter()
                         .find(|(pp, _)| *pp == draft.project_path)
                         .map(|(_, n)| n.as_str())
-                        .unwrap_or(names[0]);
+                        .unwrap_or(t("Choose a project"));
                     if let Some(ix) = kit::select(ui, "auto-proj-sel", cur, &names, 200.0) {
                         draft.project_path = project_choices[ix].0.clone();
                         draft.project_name = project_choices[ix].1.clone();
@@ -2199,7 +2214,10 @@ impl App {
                     }
                 })
                 .collect();
-            let cur_a = agents.iter().position(|(k, _, _)| *k == draft.agent).unwrap_or(0);
+            let cur_a = agents.iter().position(|(k, _, _)| *k == draft.agent).unwrap_or(agents.len());
+            if cur_a == agents.len() {
+                ui.label(tf("{} · Background", &[automation_agent_label(draft.agent)]));
+            }
             let (ar, _) = ui.allocate_exact_size(vec2(ui.available_width(), kit::SEGMENTED_H), Sense::hover());
             #[cfg(debug_assertions)]
             for (sr, (_, _, marker)) in kit::segment_rects(ar, agents.len()).into_iter().zip(&agents) {
@@ -2482,6 +2500,11 @@ fn automation_guardrails(ui: &mut Ui, draft: &mut AutomationDraft) {
                     kit::Seg::new(t("Live session"), t("Runs in a live tab under Active")).icon(icons::SPARKLE),
                     kit::Seg::new(t("Background"), t("Runs headlessly off the UI thread without a tab")),
                 ];
+                if draft.agent != AgentKind::Custom && !tc_chat::supported(draft.agent) {
+                    draft.execution_mode = ExecutionMode::Background;
+                    ui.label(t("Background"));
+                    return;
+                }
                 let on = usize::from(draft.execution_mode == ExecutionMode::Background);
                 let (er, _) = ui.allocate_exact_size(vec2(236.0, kit::SEGMENTED_H), Sense::hover());
                 #[cfg(debug_assertions)]

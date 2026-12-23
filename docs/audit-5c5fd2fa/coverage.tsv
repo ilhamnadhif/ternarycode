@@ -1,0 +1,385 @@
+path	lines_in_diff	ocr_status	part	exclude_reason
+.cargo/config.toml	7	reviewed	21	-
+.github/workflows/ci.yml	156	reviewed	19	-
+.github/workflows/pages.yml	39	reviewed	19	-
+.gitignore	11	reviewed	21	-
+AGENTS.md	23	excluded		unsupported_ext
+Cargo.lock	6951	excluded		unsupported_ext
+Cargo.toml	130	reviewed	21	-
+LICENSE	21	reviewed	21	-
+README.id.md	214	excluded		unsupported_ext
+README.md	207	excluded		unsupported_ext
+assets/AppIcon.icns	0	excluded		binary
+assets/agents/antigravity.png	0	excluded		binary
+assets/agents/claude.png	0	excluded		binary
+assets/agents/devin.png	0	excluded		binary
+assets/agents/openai.png	0	excluded		binary
+assets/icon.svg	17	excluded		unsupported_ext
+assets/icon_1024.png	0	excluded		binary
+assets/icon_256.png	0	excluded		binary
+build.rs	24	reviewed	19	-
+crates/tc-agent/Cargo.toml	31	reviewed	4	-
+crates/tc-agent/shell/bash/ternarycode.bash	265	reviewed	4	-
+crates/tc-agent/shell/fish/vendor_conf.d/ternarycode.fish	91	reviewed	4	-
+crates/tc-agent/shell/pwsh/ternarycode.ps1	66	reviewed	4	-
+crates/tc-agent/shell/zsh/.zshenv	36	reviewed	4	-
+crates/tc-agent/shell/zsh/ternarycode-integration.zsh	142	reviewed	4	-
+crates/tc-agent/src/bin/hook.rs	7	reviewed	4	-
+crates/tc-agent/src/client.rs	385	reviewed	4	-
+crates/tc-agent/src/guard.rs	773	reviewed	4	-
+crates/tc-agent/src/integrate.rs	2621	reviewed	4	-
+crates/tc-agent/src/lib.rs	21	reviewed	4	-
+crates/tc-agent/src/manual.rs	109	reviewed	4	-
+crates/tc-agent/src/mcp.rs	626	reviewed	4	-
+crates/tc-agent/src/proc.rs	639	reviewed	4	-
+crates/tc-agent/src/protocol.rs	497	reviewed	4	-
+crates/tc-agent/src/server.rs	672	reviewed	4	-
+crates/tc-agent/src/sessions.rs	4089	reviewed	5	-
+crates/tc-agent/src/shell.rs	385	reviewed	4	-
+crates/tc-agent/src/transcript.rs	412	reviewed	5	-
+crates/tc-agent/tests/shell_integration.rs	601	excluded		default_path
+crates/tc-chat/Cargo.toml	17	reviewed	1	-
+crates/tc-chat/src/drivers/acp.rs	1870	reviewed	1	-
+crates/tc-chat/src/drivers/claude.rs	1105	reviewed	1	-
+crates/tc-chat/src/drivers/codex.rs	1760	reviewed	1	-
+crates/tc-chat/src/drivers/mod.rs	59	reviewed	1	-
+crates/tc-chat/src/handoff.rs	488	reviewed	1	-
+crates/tc-chat/src/lib.rs	1614	reviewed	1	-
+crates/tc-chat/src/model.rs	1497	reviewed	1	-
+crates/tc-chat/src/transcript.rs	1553	reviewed	1	-
+crates/tc-chat/src/transport.rs	621	reviewed	1	-
+crates/tc-core/Cargo.toml	14	reviewed	21	-
+crates/tc-core/src/agent.rs	486	reviewed	21	-
+crates/tc-core/src/attention.rs	90	reviewed	21	-
+crates/tc-core/src/lib.rs	12	reviewed	21	-
+crates/tc-core/src/model.rs	1787	reviewed	21	-
+crates/tc-core/src/persist.rs	248	reviewed	21	-
+crates/tc-core/src/status.rs	1053	reviewed	21	-
+crates/tc-doc/Cargo.toml	21	reviewed	10	-
+crates/tc-doc/examples/pdf_text.rs	26	reviewed	10	-
+crates/tc-doc/examples/smoke.rs	36	reviewed	10	-
+crates/tc-doc/src/img.rs	108	reviewed	10	-
+crates/tc-doc/src/lib.rs	125	reviewed	10	-
+crates/tc-doc/src/office.rs	1623	reviewed	10	-
+crates/tc-doc/src/pdf.rs	657	reviewed	10	-
+crates/tc-doc/src/sheet.rs	614	reviewed	10	-
+crates/tc-git/Cargo.toml	12	reviewed	11	-
+crates/tc-git/examples/bench_snapshot.rs	89	reviewed	11	-
+crates/tc-git/src/history.rs	322	reviewed	11	-
+crates/tc-git/src/lib.rs	865	reviewed	11	-
+crates/tc-git/src/parse.rs	478	reviewed	11	-
+crates/tc-git/src/ship.rs	2073	reviewed	11	-
+crates/tc-git/src/worktree.rs	369	reviewed	11	-
+crates/tc-git/tests/git.rs	795	excluded		default_path
+crates/tc-git/tests/ship.rs	197	excluded		default_path
+crates/tc-lsp/Cargo.toml	28	reviewed	9	-
+crates/tc-lsp/src/assist.rs	513	reviewed	9	-
+crates/tc-lsp/src/bin/fake.rs	296	reviewed	9	-
+crates/tc-lsp/src/client.rs	361	reviewed	9	-
+crates/tc-lsp/src/edit.rs	202	reviewed	9	-
+crates/tc-lsp/src/lib.rs	23	reviewed	9	-
+crates/tc-lsp/src/pos.rs	281	reviewed	9	-
+crates/tc-lsp/src/servers.rs	486	reviewed	9	-
+crates/tc-lsp/src/transport.rs	157	reviewed	9	-
+crates/tc-term/Cargo.toml	30	reviewed	0	-
+crates/tc-term/UPSTREAM.md	50	excluded		unsupported_ext
+crates/tc-term/assets/fonts/Inter-Medium.ttf	0	excluded		binary
+crates/tc-term/assets/fonts/Inter-Regular.ttf	0	excluded		binary
+crates/tc-term/assets/fonts/Inter-SemiBold.ttf	0	excluded		binary
+crates/tc-term/assets/fonts/JetBrainsMono-Bold.ttf	0	excluded		binary
+crates/tc-term/assets/fonts/JetBrainsMono-BoldItalic.ttf	0	excluded		binary
+crates/tc-term/assets/fonts/JetBrainsMono-Italic.ttf	0	excluded		binary
+crates/tc-term/assets/fonts/JetBrainsMono-Medium.ttf	0	excluded		binary
+crates/tc-term/assets/fonts/JetBrainsMono-Regular.ttf	0	excluded		binary
+crates/tc-term/assets/fonts/JetBrainsMono-SemiBold.ttf	0	excluded		binary
+crates/tc-term/assets/fonts/LICENSE-Inter.txt	92	excluded		unsupported_ext
+crates/tc-term/assets/fonts/LICENSE-JetBrainsMono.txt	93	excluded		unsupported_ext
+crates/tc-term/assets/fonts/LICENSE-Phosphor.txt	23	excluded		unsupported_ext
+crates/tc-term/assets/fonts/Phosphor.ttf	0	excluded		binary
+crates/tc-term/assets/fonts/PhosphorFill.ttf	0	excluded		binary
+crates/tc-term/assets/fonts/README.md	9	excluded		unsupported_ext
+crates/tc-term/examples/bench_feed.rs	110	reviewed	0	-
+crates/tc-term/examples/bench_render.rs	250	reviewed	0	-
+crates/tc-term/examples/claude_settings_check.rs	145	reviewed	0	-
+crates/tc-term/examples/codex_hooks_check.rs	108	reviewed	0	-
+crates/tc-term/examples/login_shell_probe.rs	46	reviewed	0	-
+crates/tc-term/examples/tui_check.rs	158	reviewed	0	-
+crates/tc-term/src/core.rs	1215	reviewed	0	-
+crates/tc-term/src/fonts.rs	635	reviewed	0	-
+crates/tc-term/src/input.rs	794	reviewed	0	-
+crates/tc-term/src/layout.rs	322	reviewed	0	-
+crates/tc-term/src/lib.rs	38	reviewed	0	-
+crates/tc-term/src/osc.rs	552	reviewed	0	-
+crates/tc-term/src/prefs.rs	50	reviewed	0	-
+crates/tc-term/src/pty.rs	1091	reviewed	0	-
+crates/tc-term/src/pty_windows.rs	1048	reviewed	0	-
+crates/tc-term/src/scheme.rs	330	reviewed	0	-
+crates/tc-term/src/search.rs	209	reviewed	0	-
+crates/tc-term/src/servers.rs	299	reviewed	0	-
+crates/tc-term/src/snapshot.rs	429	reviewed	0	-
+crates/tc-term/src/widget.rs	3248	reviewed	0	-
+crates/tc-web/Cargo.toml	24	reviewed	23	-
+crates/tc-web/src/main.rs	929	reviewed	23	-
+docs/audit-siklus-sesi.md	247	excluded		unsupported_ext
+docs/native-chat-live-results.md	57	excluded		unsupported_ext
+docs/native-chat-migration.md	46	excluded		unsupported_ext
+docs/native-chat-regression-audit.md	38	excluded		unsupported_ext
+docs/screenshots/accounts.png	0	excluded		binary
+docs/screenshots/browser.png	0	excluded		binary
+docs/screenshots/changes.png	0	excluded		binary
+docs/screenshots/focus.png	0	excluded		binary
+docs/screenshots/inbox.png	0	excluded		binary
+docs/screenshots/overview.png	0	excluded		binary
+docs/terminal-agents.md	135	excluded		unsupported_ext
+docs/windows-stability.md	78	excluded		unsupported_ext
+packaging/dictation.entitlements	5	excluded		unsupported_ext
+packaging/linux/icons/hicolor/128x128/apps/ternarycode.png	0	excluded		binary
+packaging/linux/icons/hicolor/16x16/apps/ternarycode.png	0	excluded		binary
+packaging/linux/icons/hicolor/24x24/apps/ternarycode.png	0	excluded		binary
+packaging/linux/icons/hicolor/256x256/apps/ternarycode.png	0	excluded		binary
+packaging/linux/icons/hicolor/32x32/apps/ternarycode.png	0	excluded		binary
+packaging/linux/icons/hicolor/48x48/apps/ternarycode.png	0	excluded		binary
+packaging/linux/icons/hicolor/512x512/apps/ternarycode.png	0	excluded		binary
+packaging/linux/icons/hicolor/64x64/apps/ternarycode.png	0	excluded		binary
+packaging/linux/ternarycode.desktop	11	excluded		unsupported_ext
+packaging/windows/ternarycode.ico	0	excluded		binary
+packaging/windows/ternarycode.iss	180	excluded		unsupported_ext
+relay/package-lock.json	2078	excluded		default_path
+relay/package.json	15	reviewed	13	-
+relay/src/index.js	652	reviewed	13	-
+relay/test/relay.test.mjs	305	reviewed	13	-
+relay/wrangler.toml	11	reviewed	13	-
+scripts/build-fonts.py	110	reviewed	19	-
+scripts/build-mono-font.py	49	reviewed	19	-
+scripts/ci-apt.sh	61	reviewed	19	-
+scripts/ci-container-apt.sh	31	reviewed	19	-
+scripts/ci-publish.sh	43	reviewed	19	-
+scripts/e2e-failover.sh	94	reviewed	20	-
+scripts/e2e-live-editor.py	196	reviewed	20	-
+scripts/e2e-live-matrix.py	233	reviewed	20	-
+scripts/e2e-live-workers.py	325	reviewed	20	-
+scripts/e2e-native-chat.py	490	reviewed	20	-
+scripts/e2e-native-live.py	368	reviewed	20	-
+scripts/e2e-team.py	400	reviewed	20	-
+scripts/e2e-web.ps1	403	reviewed	20	-
+scripts/e2e-web.sh	276	reviewed	20	-
+scripts/e2e-windows.py	394	reviewed	20	-
+scripts/e2e.sh	1712	reviewed	20	-
+scripts/e2e_agent_prompts.py	398	reviewed	20	-
+scripts/install.sh	173	reviewed	19	-
+scripts/make-icons.sh	23	reviewed	19	-
+scripts/make-windows-icon.py	44	reviewed	19	-
+scripts/measure-gate-b.sh	79	reviewed	19	-
+scripts/package-linux.sh	140	reviewed	19	-
+scripts/package-windows.ps1	47	reviewed	19	-
+scripts/package.sh	115	reviewed	19	-
+scripts/perf.sh	104	reviewed	19	-
+scripts/release.sh	195	reviewed	19	-
+scripts/render-icon.swift	21	reviewed	19	-
+site/assets/app.css	258	reviewed	22	-
+site/assets/app.js	236	reviewed	22	-
+site/assets/demo.js	389	reviewed	22	-
+site/assets/fonts/OFL.txt	93	excluded		unsupported_ext
+site/assets/fonts/README.txt	3	excluded		unsupported_ext
+site/assets/fonts/inter-400.woff2	0	excluded		binary
+site/assets/fonts/inter-500.woff2	0	excluded		binary
+site/assets/fonts/inter-600.woff2	0	excluded		binary
+site/assets/fonts/jbm-400.woff2	0	excluded		binary
+site/assets/fonts/jbm-500.woff2	0	excluded		binary
+site/assets/fonts/jbm-600.woff2	0	excluded		binary
+site/assets/fonts/phosphor-fill.woff2	0	excluded		binary
+site/assets/fonts/phosphor.woff2	0	excluded		binary
+site/assets/icons.js	3	reviewed	22	-
+site/assets/img/accounts.webp	0	excluded		binary
+site/assets/img/agents/antigravity.png	0	excluded		binary
+site/assets/img/browser.webp	0	excluded		binary
+site/assets/img/changes.webp	0	excluded		binary
+site/assets/img/docs.webp	0	excluded		binary
+site/assets/img/favicon-64.png	0	excluded		binary
+site/assets/img/files.webp	0	excluded		binary
+site/assets/img/focus.webp	0	excluded		binary
+site/assets/img/icon-180.png	0	excluded		binary
+site/assets/img/icon.svg	17	excluded		unsupported_ext
+site/assets/img/inbox.webp	0	excluded		binary
+site/assets/img/light.webp	0	excluded		binary
+site/assets/img/og.png	0	excluded		binary
+site/assets/img/overview.webp	0	excluded		binary
+site/assets/img/palette.webp	0	excluded		binary
+site/assets/img/phone.webp	0	excluded		binary
+site/assets/img/usage.webp	0	excluded		binary
+site/assets/site.css	603	reviewed	22	-
+site/assets/site.js	368	reviewed	22	-
+site/index.html	493	reviewed	22	-
+src/actions.rs	420	reviewed	15	-
+src/ade.rs	4195	reviewed	6	-
+src/agent_prompt.rs	1553	reviewed	5	-
+src/agy_vault.rs	1618	reviewed	14	-
+src/app.rs	7600	reviewed	15	-
+src/automations.rs	5131	reviewed	7	-
+src/backdrop.rs	233	reviewed	17	-
+src/browser.rs	1932	reviewed	8	-
+src/browser_agent.js	978	reviewed	8	-
+src/browser_agent.rs	1543	reviewed	8	-
+src/browser_dialog.rs	309	reviewed	8	-
+src/browser_host.rs	595	reviewed	8	-
+src/browser_input.rs	318	reviewed	8	-
+src/browser_linux.rs	766	reviewed	8	-
+src/browser_popup.rs	617	reviewed	8	-
+src/browser_win.rs	1173	reviewed	8	-
+src/chat.rs	5308	reviewed	3	-
+src/chat/restore.rs	421	reviewed	3	-
+src/cli.rs	230	reviewed	6	-
+src/codex_usage.rs	277	reviewed	14	-
+src/companion.rs	2017	reviewed	13	-
+src/companion/files.rs	244	reviewed	13	-
+src/companion/icons.woff2	0	excluded		binary
+src/companion/native.rs	490	reviewed	13	-
+src/companion/web.css	309	reviewed	13	-
+src/companion/web.js	1114	reviewed	13	-
+src/companion_relay.rs	644	reviewed	13	-
+src/companion_web.html	635	reviewed	13	-
+src/devtest.rs	606	reviewed	20	-
+src/devtest_run.rs	2840	reviewed	20	-
+src/dictation.m	118	reviewed	18	-
+src/dictation.rs	222	reviewed	18	-
+src/docview.rs	628	reviewed	10	-
+src/editor.rs	1862	reviewed	9	-
+src/explorer.rs	821	reviewed	10	-
+src/handoff.rs	214	reviewed	3	-
+src/history.rs	934	reviewed	12	-
+src/i18n.rs	43	reviewed	18	-
+src/inline_agents.rs	535	reviewed	3	-
+src/instance.rs	372	reviewed	21	-
+src/lib.rs	76	reviewed	21	-
+src/lsp.rs	2075	reviewed	9	-
+src/main.rs	220	reviewed	21	-
+src/model_catalog.rs	812	reviewed	14	-
+src/notify_native.rs	126	reviewed	18	-
+src/onboarding.rs	260	reviewed	14	-
+src/orchestration.rs	1578	reviewed	6	-
+src/pane.rs	2840	reviewed	5	-
+src/paths.rs	190	reviewed	21	-
+src/platform.rs	1418	reviewed	23	-
+src/profiles.rs	1842	reviewed	14	-
+src/project.rs	969	reviewed	15	-
+src/prompt_answer.rs	294	reviewed	5	-
+src/qr.rs	508	reviewed	13	-
+src/ship.rs	1680	reviewed	12	-
+src/ui/agent_logo.rs	93	reviewed	17	-
+src/ui/automations_ui.rs	2724	reviewed	7	-
+src/ui/browser_panel.rs	709	reviewed	8	-
+src/ui/browser_ui.rs	2629	reviewed	8	-
+src/ui/caption.rs	347	reviewed	16	-
+src/ui/chat_autocomplete.rs	493	reviewed	2	-
+src/ui/chat_ui.rs	7156	reviewed	2	-
+src/ui/chat_ui/agents.rs	311	reviewed	2	-
+src/ui/chat_ui/composer.rs	684	reviewed	2	-
+src/ui/chat_ui/models.rs	290	reviewed	2	-
+src/ui/chat_ui/overview.rs	364	reviewed	2	-
+src/ui/chat_ui/rich_text.rs	520	reviewed	2	-
+src/ui/chat_ui/sessions.rs	250	reviewed	2	-
+src/ui/dialogs.rs	2374	reviewed	18	-
+src/ui/docview_ui.rs	1789	reviewed	10	-
+src/ui/editor_ui.rs	1891	reviewed	9	-
+src/ui/explorer_ui.rs	999	reviewed	10	-
+src/ui/focus.rs	2560	reviewed	16	-
+src/ui/grid.rs	1434	reviewed	16	-
+src/ui/history_ui.rs	2051	reviewed	12	-
+src/ui/icon_codes.rs	164	reviewed	17	-
+src/ui/icons.rs	621	reviewed	17	-
+src/ui/ide_ui.rs	1114	reviewed	10	-
+src/ui/inbox_ui.rs	1146	reviewed	7	-
+src/ui/inspect.rs	424	reviewed	17	-
+src/ui/kit.rs	1905	reviewed	17	-
+src/ui/media.rs	270	reviewed	10	-
+src/ui/menu.rs	291	reviewed	17	-
+src/ui/mod.rs	44	reviewed	17	-
+src/ui/monitor_ui.rs	881	reviewed	7	-
+src/ui/navigation.rs	695	reviewed	9	-
+src/ui/navigation/references.rs	371	reviewed	9	-
+src/ui/pairing_ui.rs	351	reviewed	13	-
+src/ui/palette.rs	1422	reviewed	17	-
+src/ui/panel.rs	401	reviewed	17	-
+src/ui/profiles_ui.rs	1474	reviewed	14	-
+src/ui/reader.rs	433	reviewed	10	-
+src/ui/review.rs	3154	reviewed	12	-
+src/ui/session_tree.rs	166	reviewed	16	-
+src/ui/settings.rs	3136	reviewed	18	-
+src/ui/ship_ui.rs	1191	reviewed	12	-
+src/ui/sidebar.rs	1775	reviewed	16	-
+src/ui/sidebar_sessions.rs	253	reviewed	16	-
+src/ui/status.rs	199	reviewed	16	-
+src/ui/statusbar.rs	126	reviewed	16	-
+src/ui/structure.rs	243	reviewed	17	-
+src/ui/style.rs	965	reviewed	17	-
+src/ui/update_ui.rs	1245	reviewed	19	-
+src/ui/view.rs	568	reviewed	16	-
+src/ui/worktree_ui.rs	922	reviewed	12	-
+src/update.rs	1503	reviewed	19	-
+src/watch.rs	157	reviewed	15	-
+src/web_profiles.rs	521	reviewed	8	-
+src/worker_providers.rs	260	reviewed	6	-
+src/worktree.rs	861	reviewed	12	-
+tests/agent_screens/agy-after-esc.txt	37	excluded		unsupported_ext
+tests/agent_screens/agy-ask-done.txt	37	excluded		unsupported_ext
+tests/agent_screens/agy-ask-down.txt	35	excluded		unsupported_ext
+tests/agent_screens/agy-ask.txt	35	excluded		unsupported_ext
+tests/agent_screens/agy-ask2-after.txt	38	excluded		unsupported_ext
+tests/agent_screens/agy-ask2-done.txt	38	excluded		unsupported_ext
+tests/agent_screens/agy-ask2-q1.txt	35	excluded		unsupported_ext
+tests/agent_screens/agy-ask2-q2-space.txt	35	excluded		unsupported_ext
+tests/agent_screens/agy-ask2-q2-two.txt	35	excluded		unsupported_ext
+tests/agent_screens/agy-ask2-q2.txt	35	excluded		unsupported_ext
+tests/agent_screens/agy-ask2-writein-open.txt	35	excluded		unsupported_ext
+tests/agent_screens/agy-ask2-writein-sel.txt	35	excluded		unsupported_ext
+tests/agent_screens/agy-ask2-writein-typed.txt	35	excluded		unsupported_ext
+tests/agent_screens/agy-idle-default.txt	37	excluded		unsupported_ext
+tests/agent_screens/agy-idle.txt	34	excluded		unsupported_ext
+tests/agent_screens/agy-model-menu.txt	38	excluded		unsupported_ext
+tests/agent_screens/agy-perm-exec-down.txt	37	excluded		unsupported_ext
+tests/agent_screens/agy-perm-exec.txt	37	excluded		unsupported_ext
+tests/agent_screens/agy-perm-write.txt	37	excluded		unsupported_ext
+tests/agent_screens/agy-slash-menu.txt	37	excluded		unsupported_ext
+tests/agent_screens/agy-slash-typed.txt	37	excluded		unsupported_ext
+tests/agent_screens/agy-trust.txt	34	excluded		unsupported_ext
+tests/agent_screens/agy-working.txt	37	excluded		unsupported_ext
+tests/agent_screens/claude-after-esc.txt	35	excluded		unsupported_ext
+tests/agent_screens/claude-ask-after-typed.txt	38	excluded		unsupported_ext
+tests/agent_screens/claude-ask-done.txt	35	excluded		unsupported_ext
+tests/agent_screens/claude-ask-q1-down.txt	35	excluded		unsupported_ext
+tests/agent_screens/claude-ask-q1.txt	35	excluded		unsupported_ext
+tests/agent_screens/claude-ask-q2-toggle1.txt	35	excluded		unsupported_ext
+tests/agent_screens/claude-ask-q2-toggle3.txt	35	excluded		unsupported_ext
+tests/agent_screens/claude-ask-q2.txt	35	excluded		unsupported_ext
+tests/agent_screens/claude-ask-review-down.txt	34	excluded		unsupported_ext
+tests/agent_screens/claude-ask-review.txt	34	excluded		unsupported_ext
+tests/agent_screens/claude-ask-typed.txt	35	excluded		unsupported_ext
+tests/agent_screens/claude-ask-typesel.txt	35	excluded		unsupported_ext
+tests/agent_screens/claude-idle-default.txt	38	excluded		unsupported_ext
+tests/agent_screens/claude-idle-plan.txt	38	excluded		unsupported_ext
+tests/agent_screens/claude-idle.txt	38	excluded		unsupported_ext
+tests/agent_screens/claude-model-menu.txt	35	excluded		unsupported_ext
+tests/agent_screens/claude-perm-bash-down2.txt	35	excluded		unsupported_ext
+tests/agent_screens/claude-perm-bash.txt	35	excluded		unsupported_ext
+tests/agent_screens/claude-perm-edit.txt	35	excluded		unsupported_ext
+tests/agent_screens/claude-perm-write.txt	35	excluded		unsupported_ext
+tests/agent_screens/claude-plan-down.txt	35	excluded		unsupported_ext
+tests/agent_screens/claude-plan-esc.txt	35	excluded		unsupported_ext
+tests/agent_screens/claude-plan.txt	35	excluded		unsupported_ext
+tests/agent_screens/claude-slash-typed.txt	35	excluded		unsupported_ext
+tests/agent_screens/claude-trust-down.txt	34	excluded		unsupported_ext
+tests/agent_screens/claude-trust.txt	34	excluded		unsupported_ext
+tests/agent_screens/claude-working.txt	38	excluded		unsupported_ext
+tests/agent_screens/codex-after-esc.txt	38	excluded		unsupported_ext
+tests/agent_screens/codex-idle.txt	35	excluded		unsupported_ext
+tests/agent_screens/codex-model-menu.txt	35	excluded		unsupported_ext
+tests/agent_screens/codex-perm-exec-down.txt	38	excluded		unsupported_ext
+tests/agent_screens/codex-perm-exec.txt	38	excluded		unsupported_ext
+tests/agent_screens/codex-perm-long.txt	38	excluded		unsupported_ext
+tests/agent_screens/codex-perm-patch.txt	38	excluded		unsupported_ext
+tests/agent_screens/codex-slash-typed.txt	34	excluded		unsupported_ext
+tests/agent_screens/codex-trust.txt	34	excluded		unsupported_ext
+tests/agent_screens/codex-update.txt	37	excluded		unsupported_ext
+tests/agent_screens/codex-working.txt	35	excluded		unsupported_ext
+tests/quarter.xls	0	excluded		binary
+tests/windows_instance.rs	30	excluded		default_path

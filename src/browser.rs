@@ -870,7 +870,7 @@ impl Browser {
         for e in &events {
             match e {
                 Event::Url(u) if !u.is_empty() && u != "about:blank" => {
-                    self.url = cap_str(u, 8_192);
+                    if u != &self.url { self.set_url(cap_str(u, 8_192)); }
                 }
                 // A new page: its console starts empty (as a browser's does), and any active
                 // element-picking overlay is torn down by navigation.
@@ -922,6 +922,7 @@ impl Browser {
     /// or screen, has a form being filled in, waits for a dialog's answer, or downloads. (A
     /// pop-up it opened counts too: `App::page_busy`.)
     pub fn busy(&self) -> bool {
+        if self.picker.is_some() { return true; }
         self.state.audible || self.state.capturing || self.state.editing || self.dialog.is_some() || self.downloads.iter().any(|d| d.done.is_none())
     }
 
@@ -931,20 +932,22 @@ impl Browser {
         if url.is_empty() {
             return;
         }
-        self.url = url.clone();
         self.address = url.clone();
         self.build_failed = false;
         self.title.clear();
-        self.down = false;
-        self.probe_gen = self.probe_gen.wrapping_add(1);
-        self.probe_due = None;
-        self.probing = false;
-        *self.probe.lock() = None;
+        self.set_url(url.clone());
         if let Some(v) = &self.view {
             let _ = v.load_url(&url);
         }
     }
-
+    fn set_url(&mut self, url: String) {
+        if split_url(&self.url).0 != split_url(&url).0 { self.served_by = None; }
+        self.url = url;
+        self.down = false;
+        self.probe_due = None;
+        self.probing = false;
+        self.probe = Arc::default();
+    }
     pub fn back(&self) {
         if let Some(v) = &self.view {
             let _ = v.go_back();
@@ -1006,7 +1009,7 @@ impl Browser {
         self.probe_gen = self.probe_gen.wrapping_add(1);
         self.probe_due = None;
         self.probing = false;
-        *self.probe.lock() = None;
+        self.probe = Arc::default();
         self.asleep = true;
         self.asleep_since = Some(Instant::now());
         self.state = PageState::default();
@@ -1711,6 +1714,11 @@ pub fn dim(view: &View, dimmed: bool) {
 /// default store), for its pages live or asleep; `_views`: its live pages. Main thread only.
 #[cfg(target_os = "macos")]
 pub fn clear_data(store: Option<&str>, _views: &[&View]) {
+    // A scripted data directory does not isolate WebKit's default store.
+    #[cfg(debug_assertions)]
+    if store.is_none() && std::env::var_os("TERNARYCODE_DEV_SCRIPT").is_some() {
+        return;
+    }
     use objc2_foundation::{NSDate, NSUUID};
     use objc2_web_kit::WKWebsiteDataStore;
     let Some(mtm) = objc2::MainThreadMarker::new() else { return };

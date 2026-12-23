@@ -6,7 +6,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
@@ -22,30 +23,31 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
 
 pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    // A symbolic link (a dotfiles repository, say) stays one: the file it points at is written.
-    let resolved;
-    let path = if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        resolved = match fs::canonicalize(path) {
-            Ok(target) => target,
-            // The file it points at is not there (deleted in the repository): made there, when
-            // its folder is (a folder that is not there, a repository not cloned yet, is not
-            // made: the write fails).
-            Err(e) => {
-                let target = path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(Path::new("."))
-                    .join(fs::read_link(path)?);
-                if !target.parent().is_some_and(Path::is_dir) {
+    // Never let autosave overwrite the only copy after a recovery failure.
+    if is_protected(path) {
+        return Err(io::Error::other("Saving this file is disabled for the current session"));
+    }
+    let mut resolved = path.to_owned();
+    for depth in 0..=40 {
+        match fs::symlink_metadata(&resolved) {
+            Ok(m) if m.is_symlink() => {
+                if depth == 40 {
+                    return Err(io::Error::other("Too many symbolic links"));
+                }
+                let target = fs::read_link(&resolved)?;
+                resolved = resolved.parent().unwrap_or(Path::new(".")).join(target);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if depth > 0 && resolved.parent().is_some_and(|p| !p.as_os_str().is_empty() && !p.is_dir()) {
                     return Err(e);
                 }
-                target
+                break;
             }
-        };
-        resolved.as_path()
-    } else {
-        path
-    };
+            Err(e) => return Err(e),
+            Ok(_) => break,
+        }
+    }
+    let path = resolved.as_path();
     // A file that exists keeps its permissions; a new one is readable by the user only.
     #[cfg(unix)]
     let keep_mode = fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o7777);
@@ -55,17 +57,19 @@ pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
         .unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = dir.join(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let (tmp, mut f) = loop {
+        let tmp = dir.join(format!(".{name}.{}.{}.tmp", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
+        match opts.open(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
     let result = (|| {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        let mut f = opts.open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
         // Close the write handle before renaming so Windows filesystems without open-rename
@@ -93,49 +97,72 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
 /// item that reads is kept, the rest takes its default; the file as it was is kept aside as
 /// `<name>.broken[-N]` so nothing is lost.
 pub fn load_json<T: DeserializeOwned + Serialize + Default>(path: &Path) -> T {
-    let Ok(data) = fs::read(path) else {
-        return T::default();
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                eprintln!("Cannot read {}: {e}", path.display());
+                protect(path);
+            }
+            return T::default();
+        }
     };
     match serde_json::from_slice(&data) {
         Ok(v) => v,
         Err(_) => {
-            keep_aside(path);
             let kept: T = serde_json::from_slice::<serde_json::Value>(&data)
                 .ok()
                 .and_then(|v| salvage::<T>(v))
                 .unwrap_or_default();
             // What was kept is the file from now on (whoever reads it next gets the same).
-            let _ = save_json(path, &kept);
+            if !is_protected(path) {
+                match keep_aside(path, &data) {
+                    Ok(()) => { let _ = save_json(path, &kept); }
+                    Err(e) => {
+                        eprintln!("Cannot back up {}: {e}", path.display());
+                        protect(path);
+                    }
+                }
+            }
             kept
         }
     }
 }
 
-/// Moves (or copies, if `path` is a symlink) a damaged file to a name not used yet so that
-/// symlinks to dotfiles stay symlinks.
-fn keep_aside(path: &Path) {
-    let symlink = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
-    let mut n = 0;
-    loop {
+// Preserve failed recoveries for the rest of the process, including on shutdown.
+static PROTECTED: Mutex<std::collections::BTreeSet<PathBuf>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// Keep a file read-only in this process, including any automatic repair at load time.
+pub fn protect(path: &Path) {
+    PROTECTED.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_owned());
+}
+
+pub fn is_protected(path: &Path) -> bool {
+    PROTECTED.lock().unwrap_or_else(|e| e.into_inner()).contains(path)
+}
+
+fn keep_aside(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    for n in 0..=1000 {
         let mut name = path.as_os_str().to_owned();
         name.push(if n == 0 { ".broken".to_string() } else { format!(".broken-{n}") });
-        let target = std::path::PathBuf::from(name);
-        if !target.exists() {
-            let _ = if symlink { fs::copy(path, &target).map(|_| ()) } else { fs::rename(path, &target) };
-            return;
-        }
-        n += 1;
-        if n > 100 {
-            let mut name = path.as_os_str().to_owned();
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            name.push(format!(".broken-{ts}"));
-            let target = std::path::PathBuf::from(name);
-            let _ = if symlink { fs::copy(path, &target).map(|_| ()) } else { fs::rename(path, &target) };
-            return;
+        match opts.open(&name) {
+            Ok(mut f) => {
+                let result = f.write_all(data).and_then(|()| f.sync_all());
+                if result.is_err() {
+                    drop(f);
+                    let _ = fs::remove_file(name);
+                }
+                return result;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
         }
     }
+    Err(io::Error::other("No free backup name"))
 }
 
 /// The default value with each top-level field of `found` put in when it reads, and of a list,
@@ -244,5 +271,57 @@ mod tests {
         assert_eq!(loaded, Settings::default());
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert!(dir.path().join("settings.json.broken").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chained_dangling_links_survive_and_cycles_fail() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let head = dir.path().join("head");
+        let mid = dir.path().join("mid");
+        symlink("mid", &head).unwrap();
+        symlink("target", &mid).unwrap();
+        write_private(&head, b"new").unwrap();
+        assert!(head.is_symlink() && mid.is_symlink());
+        assert_eq!(fs::read(dir.path().join("target")).unwrap(), b"new");
+        symlink("cycle", dir.path().join("cycle")).unwrap();
+        assert!(write_private(&dir.path().join("cycle"), b"no").is_err());
+    }
+
+    #[test]
+    fn a_read_only_session_never_repairs_a_damaged_file_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, b"{bad").unwrap();
+        protect(&path);
+        let settings: Settings = load_json(&path);
+        assert!(save_json(&path, &settings).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{bad");
+        assert!(!dir.path().join("settings.json.broken").exists());
+    }
+
+    #[test]
+    fn unreadable_files_are_protected_but_new_paths_still_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::create_dir(&path).unwrap();
+        let _: Settings = load_json(&path);
+        fs::remove_dir(&path).unwrap();
+        assert!(write_private(&path, b"{}").is_err());
+        let new = dir.path().join("new.json");
+        let settings: Settings = load_json(&new);
+        save_json(&new, &settings).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_backup_protects_original_from_autosave() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s".repeat(250));
+        fs::write(&path, b"{bad").unwrap();
+        let _: Settings = load_json(&path);
+        assert!(write_private(&path, b"{}").is_err());
+        assert_eq!(fs::read(path).unwrap(), b"{bad");
     }
 }

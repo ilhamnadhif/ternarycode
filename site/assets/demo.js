@@ -250,6 +250,7 @@
 
   /* ------------------------------------------------------------ the window */
   function windowHtml() {
+    _fid = 0; // Stable SVG IDs across renders for the same folders.
     const q = queue(), sc = SCENE[S.view]();
     const projects = PROJECTS.map(p => ({ ...p, st: S.st[p.n], count: S.st[p.n] === 'inp' ? 1 : 0, on: p.n === S.view,
       sessions: p.n === S.view ? sc.sessions : [], worktrees: p.n === S.view ? sc.worktrees : [] }));
@@ -274,7 +275,7 @@
   }
   function render(force) {
     const { html } = windowHtml();
-    if (!force && html === lastHtml) return;
+    if (!force && (html === lastHtml || host.matches(':active'))) return;
     lastHtml = html;
     host.innerHTML = html;
     syncSpin(host);
@@ -349,9 +350,11 @@
     if (!inView || e.defaultPrevented) return;
     if (e.target.closest && e.target.closest('input, textarea, select, [contenteditable="true"]')) return;
     const k = (e.key || '').toLowerCase();
-    if (k === 'j' && !e.altKey && !e.ctrlKey && (MAC || !e.metaKey)) {
+    const pcJump = !MAC && e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey;
+    const pcBack = !MAC && e.ctrlKey && !e.shiftKey && e.altKey && !e.metaKey;
+    if (k === 'j' && (pcJump || pcBack || (!e.altKey && !e.ctrlKey && (MAC || !e.metaKey)))) {
       e.preventDefault(); userDrove = true;
-      e.shiftKey ? back() : jump(); render();
+      (pcBack || (e.shiftKey && !pcJump)) ? back() : jump(); render();
     } else if ((k === 'enter' || k === '1' || k === 'y') && !e.metaKey && !e.ctrlKey && !e.altKey && S.stage[S.view] === 1) {
       if (e.target.closest && e.target.closest('a, button, summary')) return;
       e.preventDefault(); userDrove = true; answer(); render();

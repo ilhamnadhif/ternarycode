@@ -1291,6 +1291,8 @@ pub fn plan_codex(hooks: &Hooks, path: &Path) -> Result<InstallPlan, String> {
         after.push('\n');
     }
     after.push_str(&tail);
+    toml::from_str::<toml::Table>(&after)
+        .map_err(|_| format!("Check TOML and inline MCP tables in {}.", path.display()))?;
     Ok(InstallPlan {
         agent: AgentKind::Codex,
         path: path.to_path_buf(),
@@ -1467,28 +1469,44 @@ pub fn plan_antigravity(hooks: &Hooks, path: &Path) -> Result<InstallPlan, Strin
     })
 }
 
-/// Idempotently writes or updates the Antigravity CLI plugin directory
-/// (`~/.gemini/config/plugins/ternarycode/`), touching disk only when a file changed.
-/// Returns the [`InstallRecord`] matching the installed `hooks.json` so Settings → Agents can
-/// display and cleanly uninstall it.
+/// Keep existing edits.
 pub fn sync_antigravity_plugin(hooks: &Hooks, hooks_path: &Path) -> io::Result<InstallRecord> {
-    let dir = hooks_path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let hooks_text = hooks.antigravity_hooks_json();
-    for (path, text) in [
-        (dir.join("plugin.json"), Hooks::antigravity_plugin_json()),
-        (dir.join("mcp_config.json"), hooks.antigravity_mcp_json()),
-        (hooks_path.to_path_buf(), hooks_text.clone()),
-    ] {
-        if std::fs::read(&path).ok().as_deref() != Some(text.as_bytes()) {
-            tc_core::persist::write_private(&path, text.as_bytes())?;
+    write_plugin(&plan_antigravity(hooks, hooks_path).map_err(io::Error::other)?)
+}
+
+fn check_plugin(plan: &InstallPlan, hash: u64) -> Result<(), String> {
+    if plan.before.as_ref().is_some_and(|s| fnv(s.as_bytes()) != hash) {
+        return Err(format!("Preserved modified {}", plan.path.display()));
+    }
+    for (path, body) in &plan.extra_files {
+        if read_existing(path)?.is_some_and(|s| s != *body) {
+            return Err(format!("Preserved modified {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn write_plugin(plan: &InstallPlan) -> io::Result<InstallRecord> {
+    use std::io::Write;
+    let written_hash = fnv(plan.after.as_bytes());
+    check_plugin(plan, written_hash).map_err(io::Error::other)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    for (path, text) in plan.extra_files.iter().map(|(p,s)| (p,s))
+        .chain(std::iter::once((&plan.path, &plan.after)))
+    {
+        if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
+        match opts.open(path) {
+            Ok(mut f) => f.write_all(text.as_bytes())?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists
+                && std::fs::read(path)? == text.as_bytes() => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(InstallRecord {
-        agent: AgentKind::Antigravity,
-        path: hooks_path.to_path_buf(),
-        backup: None,
-        written_hash: fnv(hooks_text.as_bytes()),
+        agent: plan.agent, path: plan.path.clone(), backup: None, written_hash,
     })
 }
 
@@ -1592,6 +1610,9 @@ pub fn apply(plan: &InstallPlan, backup_dir: &Path) -> io::Result<InstallRecord>
             plan.path.display()
         )));
     }
+    if plan.agent == AgentKind::Antigravity {
+        return write_plugin(plan);
+    }
     tc_core::persist::ensure_private_dir(backup_dir)?;
     let backup = match &plan.before {
         Some(text) => {
@@ -1636,7 +1657,7 @@ pub enum Uninstalled {
 
 pub fn uninstall(record: &InstallRecord, hooks: &Hooks) -> Result<Uninstalled, String> {
     if record.agent == AgentKind::Antigravity {
-        // The plugin directory is TernaryCode's own (`~/.gemini/config/plugins/ternarycode/`).
+        check_plugin(&plan_antigravity(hooks, &record.path)?, record.written_hash)?;
         if let Some(dir) = record.path.parent() {
             for name in ["hooks.json", "mcp_config.json", "plugin.json"] {
                 let p = dir.join(name);
@@ -1735,7 +1756,18 @@ fn without_marked(text: &str) -> String {
     let (mut marked, mut in_table, mut ours) = (false, false, false);
     let mut multiline = None;
     let mut drop_ml = false;
-    for line in text.lines() {
+    #[derive(Deserialize)]
+    struct Config { notify: Option<toml::Spanned<toml::Value>> }
+    let mut skip = 0;
+    for (i, line) in text.lines().enumerate() {
+        if i < skip { continue; }
+        if marked && !in_table && multiline.is_none() && toml_key(line, "notify", &['=']) {
+            let Ok(Config { notify: Some(value) }) = toml::from_str(text) else {
+                return text.to_owned();
+            };
+            skip = text[..value.span().end].lines().count();
+            continue;
+        }
         let in_ml = multiline.is_some();
         if !in_ml && line == MARK_BEGIN {
             marked = true;
@@ -1783,7 +1815,9 @@ fn has_ours(agent: AgentKind, text: &str, hooks: &Hooks) -> bool {
 fn remove_ours(record: &InstallRecord, text: &str, hooks: &Hooks) -> Result<(), String> {
     let cleaned = match record.agent {
         AgentKind::OpenCode => {
-            // The plugin file is TernaryCode's own; changed or not, it goes.
+            if fnv(text.as_bytes()) != record.written_hash {
+                return Err(format!("Preserved modified {}", record.path.display()));
+            }
             return std::fs::remove_file(&record.path).map_err(|e| e.to_string());
         }
         AgentKind::Claude | AgentKind::Gemini | AgentKind::Devin => {
@@ -1828,7 +1862,11 @@ fn remove_ours(record: &InstallRecord, text: &str, hooks: &Hooks) -> Result<(), 
             s.push('\n');
             s
         }
-        _ => without_marked(text),
+        _ => {
+            let result = without_marked(text);
+            toml::from_str::<toml::Table>(&result).map_err(|_| "Cannot safely remove Codex hooks")?;
+            result
+        }
     };
     tc_core::persist::write_private(&record.path, cleaned.as_bytes()).map_err(|e| e.to_string())
 }
@@ -2506,6 +2544,7 @@ mod tests {
         assert!(codex_has_own_hooks("hooks = true\n"));
         assert!(codex_has_own_hooks("[hooks]\nStop = []\n"));
         assert_eq!(without_marked(&format!("{MARK_BEGIN}\nnotify = [\"ternarycode-hook\", \"codex\"]\n{MARK_END}\n")), "");
+        assert_eq!(without_marked(&format!("{MARK_BEGIN}\nnotify = [\n 'ternarycode-hook',\n 'codex'\n]\nmodel = 'x'\n{MARK_END}\n")), "model = 'x'\n");
     }
 
     #[test]
@@ -2536,6 +2575,12 @@ mod tests {
         assert!(hooks_path.exists());
         assert_eq!(uninstall(&rec2, &hooks()), Ok(Uninstalled::Restored));
         assert!(!plugin.exists());
+        let rec = sync_antigravity_plugin(&hooks(), &hooks_path).unwrap();
+        let mcp = plugin.join("mcp_config.json");
+        std::fs::write(&mcp, "{}").unwrap();
+        assert!(sync_antigravity_plugin(&hooks(), &hooks_path).is_err());
+        assert!(uninstall(&rec, &hooks()).is_err());
+        assert_eq!(std::fs::read_to_string(mcp).unwrap(), "{}");
     }
 
     #[test]

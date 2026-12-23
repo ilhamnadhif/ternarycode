@@ -1341,6 +1341,7 @@ impl App {
                     let busy = matches!(worker.state, "working" | "starting" | "switching")
                         || (worker.state == "active" && !worker.empty)
                         || worker.submit.is_some() || worker.initial.is_some() || worker.question.is_some()
+                        || self.chats.get(&child).is_some_and(|c| c.turn_state.is_busy())
                         || self.panes[&child].tracker.status == Status::Running;
                     if busy && args["confirm_interrupt"] != true {
                         return send(reply, Err("Child is busy. Confirm interruption with the user, then retry with confirm_interrupt=true.".into()));

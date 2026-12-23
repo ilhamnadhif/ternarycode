@@ -321,8 +321,11 @@ impl App {
                 };
                 let mut branch = None;
                 let mut fork = None;
-                if let Some((wt_branch, wt_base)) = worktree.clone() {
-                    let fork_commit = tc_git::worktree::merge_base(root, &wt_base, "HEAD")?;
+                if let Some((wt_branch, wt_base)) = worktree.clone()
+                    && let Ok(fork_commit) = tc_git::worktree::merge_base(root, &wt_base, "HEAD")
+                    && let Ok(tree) = tc_git::worktree::tree_of(root, &fork_commit)
+                    && let Ok(files) = tc_git::changes(root, &tree, &now)
+                {
                     let (ahead, behind) = tc_git::worktree::ahead_behind(root, &wt_base, "HEAD").unwrap_or((0, 0));
                     let (fork_short, _) = tc_git::worktree::commit_line(root, &fork_commit).unwrap_or_default();
                     branch = Some(BranchView {
@@ -335,8 +338,6 @@ impl App {
                         by_file: tc_git::worktree::last_commit_by_file(root, &fork_commit, "HEAD").unwrap_or_default(),
                         uncommitted: head_files.iter().map(|c| c.path.clone()).collect(),
                     });
-                    let tree = tc_git::worktree::tree_of(root, &fork_commit)?;
-                    let files = tc_git::changes(root, &tree, &now)?;
                     fork = Some((tree, files));
                 }
                 let mut counts = Vec::new();
@@ -428,7 +429,7 @@ impl App {
                 let project_id = r.project;
                 r.loading = false;
                 r.head_short = head_short;
-                r.uncommitted = uncommitted.into_iter().collect();
+                if r.checkpoint.is_none() { r.uncommitted.extend(uncommitted); }
                 r.root = root;
                 r.branch = branch.map(|b| *b);
                 r.base = base;
@@ -615,7 +616,7 @@ impl App {
         let bases = self.review_bases();
         let since = self.review_since();
         let nfiles = r.files.len();
-        let has_box = r.error.is_none();
+        let has_box = r.to.is_some() && r.checkpoint.is_none();
         let fell_back = r.fell_back;
         let loading = r.loading;
         let error_msg = r.error.clone();
@@ -643,52 +644,8 @@ impl App {
         let filter_id = egui::Id::new("review-filter");
         let filter_focused = ui.ctx().memory(|m| m.focused().is_some_and(|f| f == filter_id));
         let ship_typing = ui.ctx().memory(|m| m.focused().is_some_and(|f| f == App::ship_message_id(pid) || f == egui::Id::new(("ship-branch", pid))));
-        let mut to_terminal = false;
-        let filter_q = self.review_filter.trim().to_lowercase();
-        let visible: Vec<usize> = r
-            .files
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| filter_q.is_empty() || f.path.to_lowercase().contains(&filter_q))
-            .map(|(i, _)| i)
-            .collect();
-        if !visible.is_empty() && !visible.contains(&r.selected) {
-            asks.select = Some(visible[0]);
-        }
-        if !self.overlay_open() && !self.updater.dialog_open && has_keys && !ship_typing {
-            ui.input_mut(|i| {
-                if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
-                    to_terminal = true;
-                }
-                let sel = asks.select.unwrap_or(r.selected);
-                if i.consume_key(egui::Modifiers::NONE, Key::J)
-                    && let Some(&next) = visible.iter().find(|&&idx| idx > sel)
-                {
-                    asks.select = Some(next);
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::K)
-                    && let Some(&prev) = visible.iter().rev().find(|&&idx| idx < sel)
-                {
-                    asks.select = Some(prev);
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::N) {
-                    asks.hunk_step = 1;
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::P) {
-                    asks.hunk_step = -1;
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::Enter) {
-                    asks.open = true;
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::Space) && sel < nfiles {
-                    asks.toggle_in = Some(sel);
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::Tab) && bases.len() > 1 {
-                    let at = bases.iter().position(|(b, ..)| *b == base).unwrap_or(0);
-                    asks.switch = Some(bases[(at + 1) % bases.len()].0);
-                }
-            });
-        }
+        let focused = !self.overlay_open() && !self.updater.dialog_open && has_keys && !ship_typing;
+        let to_terminal = asks.navigate(ui, r, &self.review_filter, &bases, focused);
         let close = std::mem::take(&mut self.review_close);
         if let Some(b) = self.review_switch.take() {
             asks.switch = Some(b);
@@ -867,7 +824,7 @@ impl App {
         let base = r.base;
         let bases = self.review_bases();
         let head_count = bases.iter().find(|(b, ..)| *b == Base::Head).and_then(|(.., n)| *n).unwrap_or(0);
-        let has_box = r.error.is_none();
+        let has_box = r.to.is_some() && r.checkpoint.is_none();
         let mut asks = Asks::default();
 
         // Keyboard shortcuts when the Center Stage Diff tab is focused (n/p hunk, j/k file, Enter open).
@@ -883,33 +840,10 @@ impl App {
         }
         let has_keys = ui.memory(|m| m.has_focus(keys_id));
         if has_keys {
-            ui.memory_mut(|m| m.set_focus_lock_filter(keys_id, egui::EventFilter { escape: true, ..Default::default() }));
+            ui.memory_mut(|m| m.set_focus_lock_filter(keys_id, egui::EventFilter { escape: true, tab: true, ..Default::default() }));
         }
-        let nfiles = r.files.len();
-        let mut to_terminal = false;
-        if !self.overlay_open() && !self.updater.dialog_open && has_keys && !comment_typing {
-            ui.input_mut(|i| {
-                if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
-                    to_terminal = true;
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::J) && r.selected + 1 < nfiles {
-                    asks.select = Some(r.selected + 1);
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::K) && r.selected > 0 {
-                    asks.select = Some(r.selected - 1);
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::N) {
-                    asks.hunk_step = 1;
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::P) {
-                    asks.hunk_step = -1;
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::Enter) {
-                    asks.open = true;
-                }
-            });
-        }
-
+        let focused = !self.overlay_open() && !self.updater.dialog_open && has_keys && !comment_typing;
+        let to_terminal = asks.navigate(ui, r, &self.review_filter, &bases, focused);
         let mut show_head = false;
         if r.loading {
             centered(ui, body, t("Looking at the working tree…"), p.text_muted);
@@ -989,53 +923,8 @@ impl App {
         let ship_typing = ui.ctx().memory(|m| m.focused().is_some_and(|f| f == App::ship_message_id(r.project) || f == egui::Id::new(("ship-branch", r.project))));
         let comment_typing = ui.ctx().memory(|m| m.focused().is_some_and(|f| f == egui::Id::new("review-comment-edit")));
         let mut close = false;
-        let mut to_terminal = false;
-        let filter_q = self.review_filter.trim().to_lowercase();
-        let visible: Vec<usize> = r
-            .files
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| filter_q.is_empty() || f.path.to_lowercase().contains(&filter_q))
-            .map(|(i, _)| i)
-            .collect();
-        if !visible.is_empty() && !visible.contains(&r.selected) {
-            asks.select = Some(visible[0]);
-        }
-        if !self.overlay_open() && !self.updater.dialog_open && has_keys && !ship_typing && !comment_typing {
-            ui.input_mut(|i| {
-                if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
-                    to_terminal = true;
-                }
-                let sel = asks.select.unwrap_or(r.selected);
-                if i.consume_key(egui::Modifiers::NONE, Key::J)
-                    && let Some(&next) = visible.iter().find(|&&idx| idx > sel)
-                {
-                    asks.select = Some(next);
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::K)
-                    && let Some(&prev) = visible.iter().rev().find(|&&idx| idx < sel)
-                {
-                    asks.select = Some(prev);
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::N) {
-                    asks.hunk_step = 1;
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::P) {
-                    asks.hunk_step = -1;
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::Enter) {
-                    asks.open = true;
-                }
-                // Space: the file in or out of the commit.
-                if i.consume_key(egui::Modifiers::NONE, Key::Space) && sel < nfiles {
-                    asks.toggle_in = Some(sel);
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::Tab) && bases.len() > 1 {
-                    let at = bases.iter().position(|(b, ..)| *b == base).unwrap_or(0);
-                    asks.switch = Some(bases[(at + 1) % bases.len()].0);
-                }
-            });
-        }
+        let focused = !self.overlay_open() && !self.updater.dialog_open && has_keys && !ship_typing && !comment_typing;
+        let to_terminal = asks.navigate(ui, r, &self.review_filter, &bases, focused);
         if std::mem::take(&mut self.review_close) {
             close = true;
         }
@@ -1045,7 +934,7 @@ impl App {
 
         // ----- the files' side: since when, the files, the composer --------------------------
         let Some(r) = self.review.as_ref() else { return };
-        let has_box = r.error.is_none();
+        let has_box = r.to.is_some() && r.checkpoint.is_none();
         let fell_back = r.fell_back;
         let loading = r.loading;
         let (adds, dels): (u32, u32) = r.files.iter().fold((0, 0), |(a, d), f| (a + f.additions.unwrap_or(0), d + f.deletions.unwrap_or(0)));
@@ -1936,7 +1825,7 @@ impl App {
     fn review_checkpoint_strip(&mut self, ui: &mut Ui, col: Rect, mut top: f32, margin: f32, asks: &mut Asks) -> f32 {
         let p = style::pal(ui);
         let dark = ui.visuals().dark_mode;
-        let Some(r) = self.review.as_ref() else { return top };
+        let Some(r) = self.review.as_ref().filter(|r| r.to.is_some()) else { return top };
         let project = r.project;
         let root = r.root.clone();
         let base = r.base;
@@ -2123,7 +2012,12 @@ impl App {
         let id = self.active;
         ui.scope_builder(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let merge = kit::button_ex(ui, kit::Kind::Secondary, Some(icons::GIT_MERGE), &tf("Merge into {}…", &[&base]), true);
+            let title = tf("Merge into {}…", &[&base]);
+            let available = row.width() - 6.0 - kit::button_width(ui, Some(icons::TRASH), t("Remove…"), None, true);
+            let label = if kit::button_width(ui, Some(icons::GIT_MERGE), &title, None, true) <= available {
+                title.as_str()
+            } else { t("Merge…") };
+            let merge = kit::button_ex(ui, kit::Kind::Secondary, Some(icons::GIT_MERGE), label, true).on_hover_text(title);
             #[cfg(debug_assertions)]
             crate::devtest::record("review-merge", merge.rect);
             if merge.clicked()
@@ -2176,6 +2070,60 @@ struct Asks {
     toggle_files: bool,
     open: bool,
     split: Option<bool>,
+}
+
+impl Asks {
+    /// Keep selection and keyboard commands on the same filtered list in all three layouts.
+    fn navigate(&mut self, ui: &Ui, r: &Review, filter: &str, bases: &[(Base, String, String, Option<usize>)], focused: bool) -> bool {
+        let mut to_terminal = false;
+        let filter_q = filter.trim().to_lowercase();
+        let visible: Vec<usize> = r
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| filter_q.is_empty() || f.path.to_lowercase().contains(&filter_q))
+            .map(|(i, _)| i)
+            .collect();
+        if !visible.is_empty() && !visible.contains(&r.selected) {
+            self.select = Some(visible[0]);
+        }
+        if focused {
+            ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
+                    to_terminal = true;
+                }
+                if i.consume_key(egui::Modifiers::NONE, Key::Tab) && bases.len() > 1 {
+                    let at = bases.iter().position(|(b, ..)| *b == r.base).unwrap_or(0);
+                    self.switch = Some(bases[(at + 1) % bases.len()].0);
+                }
+                if visible.is_empty() { return; }
+                let sel = self.select.unwrap_or(r.selected);
+                if i.consume_key(egui::Modifiers::NONE, Key::J)
+                    && let Some(&next) = visible.iter().find(|&&idx| idx > sel)
+                {
+                    self.select = Some(next);
+                }
+                if i.consume_key(egui::Modifiers::NONE, Key::K)
+                    && let Some(&prev) = visible.iter().rev().find(|&&idx| idx < sel)
+                {
+                    self.select = Some(prev);
+                }
+                if i.consume_key(egui::Modifiers::NONE, Key::N) {
+                    self.hunk_step = 1;
+                }
+                if i.consume_key(egui::Modifiers::NONE, Key::P) {
+                    self.hunk_step = -1;
+                }
+                if i.consume_key(egui::Modifiers::NONE, Key::Enter) {
+                    self.open = true;
+                }
+                if i.consume_key(egui::Modifiers::NONE, Key::Space) && visible.contains(&sel) && r.to.is_some() && r.checkpoint.is_none() {
+                    self.toggle_in = Some(sel);
+                }
+            });
+        }
+        to_terminal
+    }
 }
 
 /// A base as Changes shows it: the well's title and line, the segment's word, a tooltip, files.

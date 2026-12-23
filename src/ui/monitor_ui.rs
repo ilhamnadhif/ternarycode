@@ -555,7 +555,8 @@ impl App {
     {
         if pr.agent != AgentKind::Codex || !pr.enabled { return None; }
         let focus = self.usage_focus(profiles);
-        if !focus.live || focus.agent != Some(pr.agent) || focus.profile.as_ref() == Some(&pr.id) { return None; }
+        if !focus.live || focus.agent != Some(pr.agent) || focus.profile.as_ref() == Some(&pr.id)
+            || focus.pane.is_none_or(|id| !self.chats.contains_key(&id)) { return None; }
         let auth = self.effective_profile_auth(pr, rt);
         let enabled = manual_target(pr, rt, auth, Instant::now(), profiles::now_unix_secs());
         let w = kit::button_width(ui, Some(icons::USER_SWITCH), t("Switch"), None, true);

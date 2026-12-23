@@ -100,9 +100,9 @@ fn page_rows(page: SettingsPage) -> &'static [&'static str] {
         ],
         SettingsPage::Terminal => {
             if cfg!(target_os = "macos") {
-                &["Scrollback per pane", "Scrollback memory for all panes", "Option key as Meta", "Copy on select", "Programs may copy to the clipboard", "Shell integration"]
+                &["Scrollback per pane", "Scrollback memory for all panes", "Option key as Meta", "Copy on select", "Single-click file paths", "Programs may copy to the clipboard", "Shell integration"]
             } else {
-                &["Scrollback per pane", "Scrollback memory for all panes", "Copy on select", "Programs may copy to the clipboard", "Shell integration"]
+                &["Scrollback per pane", "Scrollback memory for all panes", "Copy on select", "Single-click file paths", "Programs may copy to the clipboard", "Shell integration"]
             }
         }
         SettingsPage::Agents | SettingsPage::Integrations => &["Command", "Resume", "Environment", "Status signals", "Browser tools", "Add preset", "Hook program"],
@@ -848,7 +848,7 @@ impl App {
         ];
         section(ui, search, Some(t("Theme")), None, &labels, |c| {
             c.block(&[(t("Theme"), "")], egui::Margin::same(16), |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 20.0;
                     for (mode, name) in [(ThemeMode::System, t("System")), (ThemeMode::Light, t("Light")), (ThemeMode::Dark, t("Dark"))] {
                         let r = theme_card(
@@ -1355,15 +1355,17 @@ impl App {
         let mut tools_changed = false;
         let mut remove_site = None;
         let mut add_site = None;
-        section(ui, search, Some(t("Agents")), None, &labels, |c| {
+        let mut searchable = labels.to_vec();
+        searchable.extend(self.settings.browser_agent_sites.iter().map(|site| (site.as_str(), "")));
+        section(ui, search, Some(t("Agents")), None, &searchable, |c| {
             c.row(labels[0].0, labels[0].1, |ui| {
                 tools_changed = kit::switch(ui, &mut self.settings.browser_agents).changed();
             });
             c.row(labels[1].0, labels[1].1, |ui| {
                 kit::switch(ui, &mut self.settings.browser_agent_ask);
             });
-            if self.settings.browser_agent_ask {
-                let sites_hit = self.settings.browser_agent_sites.iter().any(|s| hit(c.search(), s, ""));
+            let sites_hit = !c.search().trim().is_empty() && self.settings.browser_agent_sites.iter().any(|s| hit(c.search(), s, ""));
+            if self.settings.browser_agent_ask || sites_hit {
                 let wanted: &[(&str, &str)] = if sites_hit { &[] } else { &[(labels[2].0, "")] };
                 c.block(wanted, egui::Margin::symmetric(16, 12), |ui| {
                     let p = style::pal(ui);
@@ -1468,6 +1470,7 @@ impl App {
         labels.extend(rows.iter().zip(&notes).map(|((_, name, _), note)| (name.as_str(), note.as_str())));
         let dark = ui.visuals().dark_mode;
         let pal = style::pal(ui);
+        let search = if hit(search, t("Logins & cookies"), "") { "" } else { search };
         section(ui, search, Some(t("Profiles")), None, &labels, |c| {
             c.row(labels[0].0, labels[0].1, |ui| {
                 let names: Vec<&str> = rows.iter().map(|(_, n, _)| n.as_str()).collect();
@@ -1524,6 +1527,7 @@ impl App {
 
     /// Whether `agent` gets the browser tools, and how that reads (Settings → Agents).
     pub(crate) fn browser_tools_status(&self, agent: AgentKind) -> (bool, &'static str) {
+        if !self.settings.browser_agents { return (false, t("Disabled")); }
         let mode = self.settings.integration(agent);
         let rev = self.installed_rev.get();
         let mode_id = match mode {

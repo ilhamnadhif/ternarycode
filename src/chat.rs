@@ -223,7 +223,9 @@ pub struct ChatSession {
     pub scroll_to_bottom: bool,
     pub scroll_snap_frames: u8,
     pub last_error: Option<String>,
-    pub worktree_prompt: Option<(Option<PaneId>, String)>,
+    // Only an actual in-flight request is retryable. Restored history is display-only.
+    retry_request: Option<(String, String, Vec<ChatAttachment>)>,
+    pub worktree_prompt: Option<(Option<PaneId>, String, Instant)>,
     /// Only an unchanged, completed automation conversation may accept another scheduled turn.
     pub automation_owner: Option<(String, u64)>,
     pub driver_gen: u64,
@@ -364,6 +366,7 @@ impl ChatSession {
             scroll_to_bottom: false,
             scroll_snap_frames: 0,
             last_error: None,
+            retry_request: None,
             worktree_prompt: None,
             automation_owner: None,
             driver_gen: 0,
@@ -1274,7 +1277,7 @@ impl ChatSession {
                 if error.is_some() || self.queue_edit.is_some() {
                     self.queue_paused = true;
                 }
-                if error.is_none() { self.compact_requested = false; }
+                if error.is_none() { self.compact_requested = false; self.retry_request = None; }
                 let think_elapsed = self
                     .thinking_started_at
                     .take()
@@ -1458,7 +1461,7 @@ impl ChatSession {
                 self.interrupt_deadline = None;
                 self.handoff.clear();
                 self.clear_plan();
-                let failed = code.is_some_and(|c| c != 0) || self.last_error.is_some();
+                let failed = was_busy || code.is_some_and(|c| c != 0) || self.last_error.is_some();
                 for item in self.items.iter_mut().rev() {
                     match item {
                         ChatItem::User { .. } => break,
@@ -1470,9 +1473,9 @@ impl ChatSession {
                         _ => {}
                     }
                 }
-                if was_busy && code.is_some_and(|c| c != 0) {
+                if was_busy && self.last_error.is_none() {
                     let detail = if stderr_tail.is_empty() {
-                        format!("{} process exited (code {})", self.agent.label(), code.unwrap_or(-1))
+                        crate::i18n::tf("{} exited before completing the request", &[self.agent.label()])
                     } else {
                         let tail_line = stderr_tail.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(&stderr_tail);
                         format!("{} exited: {}", self.agent.label(), tail_line)
@@ -2117,7 +2120,7 @@ impl App {
             // If Terminal switched to a brand-new conversation ID, clear old conversation items.
             if let Some(ref sid) = session_id {
                 if chat.session_id.as_deref().is_some_and(|cur| cur != sid.as_str()) {
-                    chat.items.clear();
+                    chat.retry_request = None; chat.items.clear();
                     chat.subagents.clear();
                     chat.agents = Default::default();
                     chat.sent_at.clear();
@@ -2366,7 +2369,7 @@ impl App {
                         self.toast(t("Wait for the current turn before running /compact").into());
                         return;
                     }
-                    self.chat_compact(pane_id);
+                    self.chat_compact(pane_id, true);
                     return;
                 }
                 "/model" => {
@@ -2546,7 +2549,7 @@ impl App {
         }
         let attachments = explicit_attachments.unwrap_or_else(|| chat.attachments.clone());
         let cmd = ChatCommand::SendPrompt {
-            text: wire_text,
+            text: wire_text.clone(),
             attachments: attachments.clone(),
             model: chat.model.clone(),
             effort: chat.effort.clone(),
@@ -2558,6 +2561,7 @@ impl App {
             chat.last_error = Some(t("The agent is not connected. Try again after it connects.").into());
             return false;
         }
+        chat.retry_request = (!coordination).then(|| (display_text.clone(), wire_text, attachments.clone()));
         chat.pending_handoff = None;
         if chat.queued_prompts.is_empty() { chat.queue_paused = false; }
         if chat.turn_state == TurnState::Idle {
@@ -2605,10 +2609,7 @@ impl App {
             if pane.run_snapshot.is_none() {
                 pane.snapshot_armed = true;
             }
-            if !pane.turn_before_pending {
-                pane.turn_before_pending = true;
-                want_turn_before = Some(pane.project);
-            }
+            want_turn_before = Some(pane.project);
         }
         if let Some(proj_id) = want_turn_before {
             self.spawn_turn_before_snapshot(pane_id, proj_id);
@@ -2641,7 +2642,7 @@ impl App {
         chat.pending_handoff = None;
         chat.needs_rehydrate = false;
         chat.loading_history = None;
-        chat.items.clear();
+        chat.retry_request = None; chat.items.clear();
         chat.subagents.clear();
         chat.sent_at.clear();
         chat.restored_rows.clear();
@@ -2677,8 +2678,7 @@ impl App {
             p.first_task = None;
             p.checkpoints.clear();
             p.turn_seq = 0;
-            p.turn_before_tree = None;
-            p.turn_before_pending = false;
+            p.reset_turn_snapshot();
             p.run_snapshot = None;
             p.tracker.status = Status::Idle;
             p.tracker.message = None;
@@ -2717,16 +2717,9 @@ impl App {
     /// Re-sends the most recent user message (including its attachments) in this Chat pane,
     /// or reconnects the agent driver if a startup error occurred before any prompt was sent.
     pub(crate) fn chat_retry_last(&mut self, pane_id: PaneId) {
-        let last_user = self.chats.get(&pane_id).and_then(|chat| {
-            if chat.turn_state.is_busy() {
-                return None;
-            }
-            chat.items.iter().rev().find_map(|it| match it {
-                ChatItem::User { text, attachments, .. } => Some((text.clone(), attachments.clone())),
-                _ => None,
-            })
-        });
-        let Some((text, attachments)) = last_user else {
+        let Some(chat) = self.chats.get(&pane_id) else { return };
+        if chat.turn_state.is_busy() { return; }
+        let Some((text, wire, attachments)) = chat.retry_request.clone() else {
             if let Some(chat) = self.chats.get_mut(&pane_id) {
                 if chat.turn_state.is_busy() {
                     return;
@@ -2748,7 +2741,7 @@ impl App {
             self.submit_compaction(pane_id, true);
             return;
         }
-        self.send_chat_turn_with(pane_id, text.clone(), text, Some(attachments), false);
+        self.send_chat_turn_with(pane_id, text, wire, Some(attachments), false);
     }
 
     /// Toggles the in-Chat Session Switcher popover and asynchronously loads recent sessions
@@ -2814,7 +2807,7 @@ impl App {
             chat.stop_driver();
             chat.pending_handoff = None;
             chat.session_id = Some(session_id.clone());
-            chat.items.clear();
+            chat.retry_request = None; chat.items.clear();
             chat.subagents.clear();
             chat.agents = Default::default();
             chat.sent_at.clear();
@@ -2860,8 +2853,7 @@ impl App {
             p.first_task = None;
             p.checkpoints.clear();
             p.turn_seq = 0;
-            p.turn_before_tree = None;
-            p.turn_before_pending = false;
+            p.reset_turn_snapshot();
             p.run_snapshot = None;
             p.tracker.status = Status::Idle;
             p.tracker.message = None;
@@ -2873,7 +2865,7 @@ impl App {
     }
 
     /// Triggers native conversation compaction (`/compact`).
-    pub(crate) fn chat_compact(&mut self, pane_id: PaneId) {
+    pub(crate) fn chat_compact(&mut self, pane_id: PaneId, typed: bool) {
         self.ensure_chat_driver(pane_id);
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return;
@@ -2883,7 +2875,11 @@ impl App {
             chat.push_system(t("Nothing to compact yet — send a message first.").into(), false);
             return;
         }
-        self.submit_compaction(pane_id, false);
+        if self.submit_compaction(pane_id, false) && typed
+            && let Some(chat) = self.chats.get_mut(&pane_id)
+        {
+            chat.composer_text.clear();
+        }
     }
 
     // Retrying after a switch must leave a newly typed draft and attachments alone.
@@ -2893,8 +2889,8 @@ impl App {
             chat.push_system(t("The agent is not connected. Try again after it connects.").into(), true);
             return false;
         }
+        chat.retry_request = Some(("/compact".into(), String::new(), vec![]));
         if !retry {
-            chat.composer_text.clear();
             chat.push_user("/compact".into());
         }
         let now = Instant::now();
@@ -2973,7 +2969,7 @@ impl App {
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return;
         };
-        chat.push_user(cmd_text);
+        chat.push_system(cmd_text, false);
         chat.composer_text.clear();
         let model_lbl = chat.current_model_label();
         let effort_lbl = chat
@@ -3128,7 +3124,7 @@ impl App {
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return;
         };
-        chat.push_user(cmd_text);
+        chat.push_system(cmd_text, false);
         chat.composer_text.clear();
         let mut lines = vec![
             format!("### {} Chat Shortcuts & Commands", chat.agent.label()),
@@ -3279,9 +3275,15 @@ impl App {
     /// Executes `/usage` natively inside Chat mode (`agy usage --json` for Antigravity,
     /// or real account quota telemetry + live session SDK usage for other agents).
     pub(crate) fn chat_run_usage_command(&mut self, pane_id: PaneId, cmd_text: String) {
-        let Some((agent, item_id, sess_usage)) = self.chats.get_mut(&pane_id).map(|chat| {
-            chat.push_user(cmd_text);
+        if let Some(chat) = self.chats.get_mut(&pane_id) {
+            chat.push_system(cmd_text, false);
             chat.composer_text.clear();
+        }
+        self.chat_show_usage(pane_id);
+    }
+
+    pub(crate) fn chat_show_usage(&mut self, pane_id: PaneId) {
+        let Some((agent, item_id, sess_usage)) = self.chats.get_mut(&pane_id).map(|chat| {
             let id = chat.alloc_id();
             let su = chat.context_usage.has_data().then(|| chat.context_usage.clone());
             let subtitle = match chat.agent {
@@ -3695,7 +3697,11 @@ impl App {
         if chat.turn_state != TurnState::WaitingQuestion || pending.request_id != request_id {
             return false;
         }
-
+        if let Some(i) = pending.questions.iter().position(|q| answers.get(&q.id).is_none_or(Vec::is_empty)) {
+            chat.question_draft.active_step = i;
+            chat.question_draft.focused_opt = 0;
+            return false;
+        }
         match pending.submit_mode {
             QuestionSubmitMode::Rpc => {
                 let summary: String = pending
@@ -3725,6 +3731,10 @@ impl App {
                 }
             }
             QuestionSubmitMode::ReplyMessage => {
+                if !chat.can_reply_directly() {
+                    self.toast(t("Wait for the current turn to finish before replying.").into());
+                    return false;
+                }
                 let formatted = if pending.questions.len() == 1 {
                     let q = &pending.questions[0];
                     answers
@@ -3763,13 +3773,15 @@ impl App {
             chat.pending_question = None;
             chat.question_draft = QuestionDraft::default();
             if chat.turn_state == TurnState::WaitingQuestion {
-                chat.turn_state = TurnState::Idle;
+                chat.turn_state = if chat.turn_started_at.is_some() { TurnState::Running } else { TurnState::Idle };
             }
         }
         if let Some(pane) = self.panes.get_mut(&pane_id)
             && pane.tracker.status == Status::NeedsInput
         {
-            pane.tracker.status = Status::Idle;
+            pane.tracker.status = if self.chats.get(&pane_id).is_some_and(|c| c.turn_state == TurnState::Running) {
+                Status::Running
+            } else { Status::Idle };
             pane.tracker.message = None;
         }
     }
@@ -3956,10 +3968,13 @@ impl App {
                 };
                 let agent = chat.agent;
 
-                let failed_launch = is_exited && !chat.driver_ready && chat.resume_source.is_some();
+                let source = if !chat.driver_ready && (is_error || is_exited) {
+                    chat.resume_source.take()
+                } else { None };
                 chat.apply_event(event);
-                if failed_launch && self.restore_failed_chat_resume(pane) {
-                    return;
+                if let Some(source) = source {
+                    chat.resume_source = Some(source);
+                    if self.restore_failed_chat_resume(pane) { return; }
                 }
                 let chat = self.chats.get_mut(&pane).unwrap();
 
@@ -4061,11 +4076,8 @@ impl App {
                                     .chars()
                                     .take(60)
                                     .collect();
-                                let before = p
-                                    .turn_before_tree
-                                    .take()
-                                    .or_else(|| p.checkpoints.last().map(|c| c.after_tree.clone()))
-                                    .or_else(|| p.run_snapshot.as_ref().map(|(t, _, _)| t.clone()));
+                                let before = p.turn_before_tree.take();
+                                p.turn_before_pending = false;
                                 want_turn_checkpoint = Some((pane, p.project, agent, cp_label, before));
                             }
                             let status = if turn_err.is_some() { Status::Failed(1) } else { Status::Done };
@@ -4173,20 +4185,26 @@ impl App {
         let now = Instant::now();
         let mut prepared = Vec::new();
         for (&id, chat) in &mut self.chats {
-            let Some((setup, _)) = &chat.worktree_prompt else { continue };
-            let mut failed = chat.last_error.is_some();
+            let Some((setup, _, started)) = &chat.worktree_prompt else { continue };
+            // A shell without OSC 133 cannot prove success. Return the task as an editable draft.
+            let mut failed = chat.last_error.is_some() || now.saturating_duration_since(*started) >= Duration::from_secs(300);
             if let Some(shell) = setup {
                 let pane = self.panes.get(shell);
-                if pane.is_some_and(|p| p.alive() && (p.has_pending_command() || p.cmd_done_seq == p.typed_cmd_seq)) {
+                if !failed && pane.is_some_and(|p| p.alive() && (p.has_pending_command() || p.cmd_done_seq == p.typed_cmd_seq)) {
                     continue;
                 }
                 failed |= !pane.is_some_and(|p| p.last_cmd_exit == Some(0));
             }
             if !failed && !chat.driver_ready { continue; }
-            let Some((_, prompt)) = chat.worktree_prompt.take() else { continue };
+            let Some((_, prompt, _)) = chat.worktree_prompt.take() else { continue };
             if failed || chat.has_turns || chat.turn_state != TurnState::Idle {
                 chat.push_system(t("Worktree task was not sent. Check setup and the active conversation.").into(), true);
-                if chat.composer_text.is_empty() { chat.composer_text = prompt; }
+                if chat.composer_text.is_empty() && chat.attachments.is_empty() {
+                    chat.composer_text = prompt;
+                } else {
+                    chat.queued_prompts.push_front(QueuedPrompt { text: prompt, attachments: vec![] });
+                    chat.queue_paused = true;
+                }
             } else {
                 prepared.push((id, prompt));
             }

@@ -224,7 +224,7 @@ pub async fn run(
                 // 2. Response to one of our Requests
                 if has_id && !has_method {
                     let id_num = v.get("id").and_then(Value::as_i64);
-                    if let Some(err) = v.get("error") {
+                    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
                         let was_cfg = id_num.is_some() && id_num == active_config_req;
                         let msg = err
                             .get("message")
@@ -719,7 +719,13 @@ pub async fn run(
                         }
                     }
                     ChatCommand::Interrupt => {
-                        if let Some(sid) = session_id.as_deref() {
+                        let queued = queued_prompt.take().is_some();
+                        if prompt_req_id.is_none() {
+                            if queued {
+                                emit(ChatEvent::TurnInterrupted);
+                                emit(ChatEvent::TurnCompleted { error: None, usage: None });
+                            }
+                        } else if let Some(sid) = session_id.as_deref() {
                             let _ = proc.send_json(&json!({
                                 "jsonrpc": "2.0",
                                 "method": "session/cancel",

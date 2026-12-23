@@ -36,6 +36,20 @@ use crate::actions::Action;
 use crate::app::App;
 use crate::devtest;
 
+// A fixture under a Windows user profile can have spaces in its absolute path.
+fn file_step_args(arg: &str) -> (&str, &str) {
+    if let Some((path, rest)) = arg.strip_prefix('"').and_then(|s| s.split_once('"')) {
+        return (path, rest.strip_prefix(' ').unwrap_or(rest));
+    }
+    arg.split_once(' ').unwrap_or((arg, ""))
+}
+
+#[test]
+fn file_steps_allow_quoted_paths_and_preserve_content() {
+    assert_eq!(file_step_args(r#""C:/Jane Doe/work/a.txt"  two words"#), ("C:/Jane Doe/work/a.txt", " two words"));
+    assert_eq!(file_step_args("a.txt some text"), ("a.txt", "some text"));
+}
+
 struct Wait {
     step: String,
     deadline: Instant,
@@ -1044,8 +1058,9 @@ impl App {
             }
             // `goto path line col` (0-based): the caret to a place, as a jump would put it.
             "goto" => {
-                let mut parts = arg.split_whitespace();
-                let path = crate::app::absolute(parts.next().unwrap_or(""));
+                let (file, coords) = file_step_args(arg);
+                let path = crate::app::absolute(file);
+                let mut parts = coords.split_whitespace();
                 let line = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
                 let col = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
                 self.actions.push(Action::GotoLocation(path, line, col));
@@ -1055,7 +1070,7 @@ impl App {
                 self.actions.push(Action::OpenFile(crate::app::absolute(path), line));
             }
             "write-file" => {
-                let (path, content) = arg.split_once(' ').unwrap_or((arg, ""));
+                let (path, content) = file_step_args(arg);
                 let ok = std::fs::write(crate::app::absolute(path), devtest::unescape(content)).is_ok();
                 self.devtest.check(ok, &format!("write-file {path}"));
             }
@@ -1064,13 +1079,13 @@ impl App {
                 self.devtest.check(ok, &format!("rm-file {arg}"));
             }
             "expect-file" => {
-                let (path, content) = arg.split_once(' ').unwrap_or((arg, ""));
+                let (path, content) = file_step_args(arg);
                 let disk = std::fs::read_to_string(crate::app::absolute(path)).unwrap_or_default();
                 let want = devtest::unescape(content);
                 self.devtest.check(disk.contains(&want), &format!("expect-file {path} contains {want:?} (disk: {disk:?})"));
             }
             "expect-not-file" => {
-                let (path, content) = arg.split_once(' ').unwrap_or((arg, ""));
+                let (path, content) = file_step_args(arg);
                 let disk = std::fs::read_to_string(crate::app::absolute(path)).unwrap_or_default();
                 let want = devtest::unescape(content);
                 self.devtest.check(!disk.contains(&want), &format!("expect-not-file {path} lacks {want:?}"));

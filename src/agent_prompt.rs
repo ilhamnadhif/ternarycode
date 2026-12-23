@@ -397,7 +397,7 @@ fn hash_id(parts: &[&str]) -> String {
     format!("{h:016x}")
 }
 
-fn finish(mut p: AgentPrompt) -> Option<AgentPrompt> {
+pub(crate) fn finish(mut p: AgentPrompt) -> Option<AgentPrompt> {
     // A list of slash commands is the agent completing what is being typed.
     if p.options.iter().all(|o| o.label.starts_with('/')) {
         return None;
@@ -408,13 +408,7 @@ fn finish(mut p: AgentPrompt) -> Option<AgentPrompt> {
         .map(|o| if o.role == OptionRole::Text { "<text>".to_string() } else { o.label.clone() })
         .collect();
     let step = p.step.as_ref().map(|s| s.index.to_string()).unwrap_or_default();
-    // What the answer is about: the command or change (approving one must not approve another),
-    // a plan's file (its text is redrawn as it scrolls), not a menu's.
-    let detail: String = match p.kind {
-        PromptKind::Permission | PromptKind::Trust => p.detail.as_deref().unwrap_or("").chars().take(400).collect(),
-        PromptKind::Plan => p.notes.first().cloned().unwrap_or_default(),
-        _ => String::new(),
-    };
+    let detail = format!("{:?}{:?}", p.detail, p.notes);
     let kind = format!("{:?}", p.kind);
     let mut form: Vec<&str> = vec![p.agent.as_deref().unwrap_or(""), &kind, &p.title, &step];
     form.extend(labels.iter().map(String::as_str));
@@ -428,7 +422,7 @@ fn finish(mut p: AgentPrompt) -> Option<AgentPrompt> {
 impl AgentPrompt {
     /// Whether an answer given for the question `id` (of form `form_id`) is meant for this one.
     pub fn answers(&self, id: &str, form_id: Option<&str>) -> bool {
-        self.id == id || (form_id == Some(self.form_id.as_str()) && !matches!(self.kind, PromptKind::Permission | PromptKind::Trust))
+        self.id == id || (form_id == Some(self.form_id.as_str()) && !matches!(self.kind, PromptKind::Permission | PromptKind::Trust | PromptKind::Plan))
     }
 }
 
@@ -607,8 +601,8 @@ fn claude(lines: &[&str], cols: usize) -> Option<AgentPrompt> {
         if let Some(t) = tabs {
             let (labels, answered) = claude_tabs(lines[t]);
             let total = labels.len();
-            let question_line = lines[t + 1..list_top].iter().map(|l| l.trim()).find(|l| !l.is_empty()).unwrap_or("");
-            p.title = question_line.to_string();
+            p.title = lines[t + 1..list_top].iter().map(|l| l.trim())
+                .filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
             let index = if review { total } else { answered.iter().position(|a| !a).unwrap_or(total.saturating_sub(1)) };
             // The tab being answered is the first not done, unless a later one was opened: the
             // question's text is the truth, so `index` only orders the chips.
@@ -923,7 +917,8 @@ fn antigravity(lines: &[&str], cols: usize) -> Option<AgentPrompt> {
         }
         return Some(p);
     }
-    if let Some(qline) = block.iter().rev().find(|l| l.starts_with("Question ")) {
+    if let Some(at) = block.iter().rposition(|l| l.starts_with("Question ")) {
+        let qline = block[at..].join(" ");
         // "Question 1/2: Which size?"
         let rest = &qline["Question ".len()..];
         let (frac, text) = rest.split_once(':').unwrap_or((rest, ""));
@@ -1083,6 +1078,12 @@ pub fn answer_steps(prompt: &AgentPrompt, option: Option<usize>, text: Option<&s
     if cancel {
         return Ok(vec![Step::Keys(ESC.to_vec())]);
     }
+    if text.is_some_and(|s| s.contains(char::is_control))
+        || prompt.input.as_deref().is_some_and(|s| !s.is_empty())
+        || prompt.multi != checked.is_some()
+        || checked.is_some_and(|v| v.is_empty() || v.len() > prompt.options.len() || option.is_some() || text.is_some()
+            || v.iter().enumerate().any(|(n,&i)| v[..n].contains(&i) || !prompt.options.get(i).is_some_and(|o| o.checked.is_some() && o.role != OptionRole::Text)))
+    { return Err("Invalid answer".into()); }
     let mut steps = Vec::new();
     if prompt.multi
         && let Some(want) = checked
@@ -1130,6 +1131,7 @@ pub fn answer_steps(prompt: &AgentPrompt, option: Option<usize>, text: Option<&s
             steps.push(Step::Pause(250));
             steps.push(Step::Keys(ENTER.to_vec()));
         }
+        (_, Some(_)) => return Err("Bad text".into()),
         _ => {
             steps.push(Step::Goto(i));
             steps.push(Step::Keys(ENTER.to_vec()));
@@ -1225,6 +1227,22 @@ mod tests {
     }
 
     #[test]
+    fn a_long_command_or_plan_change_invalidates_an_old_answer() {
+        for kind in [PromptKind::Permission, PromptKind::Plan] {
+            let mut prompt = get(AgentKind::Claude, "claude-perm-bash");
+            prompt.kind = kind;
+            let prefix = "same ".repeat(100);
+            prompt.detail = Some(format!("{prefix}first"));
+            let first = finish(prompt).unwrap();
+            let mut changed = first.clone();
+            changed.detail = Some(format!("{prefix}second"));
+            let second = finish(changed).unwrap();
+            assert_eq!(first.form_id, second.form_id);
+            assert!(!second.answers(&first.id, Some(&first.form_id)));
+        }
+    }
+
+    #[test]
     fn claude_permissions_for_commands_and_edits() {
         let p = get(AgentKind::Claude, "claude-perm-bash");
         assert_eq!(p.kind, PromptKind::Permission);
@@ -1257,6 +1275,21 @@ mod tests {
         let s = answer_steps(&e, Some(2), Some("use print(\"hello\")"), None, false).unwrap();
         assert_eq!(s[..3], [Step::Goto(2), Step::Keys(ENTER.to_vec()), Step::WaitGone(6000)]);
         assert!(s.contains(&Step::Type("use print(\"hello\")".into())));
+    }
+
+    #[test]
+    fn wrapped_questions_preserve_the_distinguishing_suffix() {
+        for (agent, name, original) in [
+            (AgentKind::Claude, "claude-ask-q1", "Which color do you like?"),
+            (AgentKind::Antigravity, "agy-ask2-q1", "Which size?"),
+        ] {
+            let first = screen(name).replace(original, "Which option for\n  project A?");
+            let second = first.replace("project A?", "project B?");
+            let a = parse(Some(agent), &first, 40).unwrap();
+            let b = parse(Some(agent), &second, 40).unwrap();
+            assert_eq!(a.title, "Which option for project A?");
+            assert_ne!(a.id, b.id);
+        }
     }
 
     #[test]

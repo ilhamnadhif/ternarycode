@@ -47,7 +47,7 @@ struct Asks {
     select_issue: Option<usize>,
     switch_tab: Option<HistoryTab>,
     fix_in_worktree: Option<(String, Option<String>, String)>,
-    fix_pr_ci: Option<(u64, String, String)>,
+    fix_pr_ci: Option<(u64, String, String, String)>,
     split: Option<bool>,
     open_url: Option<String>,
     open_file: Option<std::path::PathBuf>,
@@ -79,7 +79,7 @@ impl App {
         let mut focus_detail = false;
 
         let keys_id = egui::Id::new("history-keys");
-        let filter_id = egui::Id::new(("history-filter", pid));
+        let filter_id = egui::Id::new(("history-filter", pid, tab as u8));
 
         let pad = 10.0;
         let x0 = body.left() + pad;
@@ -144,13 +144,13 @@ impl App {
             HistoryTab::PullRequests => t("Filter pull requests"),
             HistoryTab::Issues => t("Filter issues"),
         };
-        let mut q = h.query.clone();
+        let mut q = h.filter_text().to_owned();
         let filter_resp = ui
             .scope_builder(egui::UiBuilder::new().max_rect(filter_rect), |ui| {
                 kit::filter_field(ui, filter_id, &mut q, Some(icons::MAGNIFYING_GLASS), filter_hint, filter_rect.width())
             })
             .inner;
-        if q != h.query {
+        if q != h.filter_text() {
             let cleared = q.trim().is_empty() && !h.active_query.is_empty();
             asks.query = Some(q.clone());
             if tab == HistoryTab::Commits && cleared {
@@ -477,7 +477,7 @@ impl App {
             )
         };
         let keys_id = egui::Id::new("history-keys");
-        let filter_id = egui::Id::new(("history-filter", pid));
+        let filter_id = egui::Id::new(("history-filter", pid, tab as u8));
 
         // ----- the forge, tabs (Commits | PRs | Issues), the filter -------------------------
         let (list_rect, filter_rect, filter_focused, q) = if let Some(list_col) = list_col {
@@ -545,13 +545,13 @@ impl App {
                 HistoryTab::PullRequests => t("Filter pull requests"),
                 HistoryTab::Issues => t("Filter issues"),
             };
-            let mut q = h.query.clone();
+            let mut q = h.filter_text().to_owned();
             let filter_resp = ui
                 .scope_builder(egui::UiBuilder::new().max_rect(filter_rect), |ui| {
                     kit::filter_field(ui, filter_id, &mut q, Some(icons::MAGNIFYING_GLASS), filter_hint, filter_rect.width())
                 })
                 .inner;
-            if q != h.query {
+            if q != h.filter_text() {
                 let cleared = q.trim().is_empty() && !h.active_query.is_empty();
                 asks.query = Some(q.clone());
                 if tab == HistoryTab::Commits && cleared {
@@ -583,7 +583,7 @@ impl App {
             );
             (Some(lr), filter_rect, filter_resp.has_focus(), q)
         } else {
-            let q = self.history.as_ref().map(|h| h.query.clone()).unwrap_or_default();
+            let q = self.history.as_ref().map(|h| h.filter_text().to_owned()).unwrap_or_default();
             (None, Rect::NOTHING, false, q)
         };
 
@@ -1214,7 +1214,7 @@ impl App {
         if let Some(q) = a.query
             && let Some(h) = self.history.as_mut()
         {
-            h.query = q;
+            h.set_filter_text(q);
         }
         if let Some(s) = a.split {
             self.review_split = s;
@@ -1303,10 +1303,10 @@ impl App {
         {
             self.history_fix_in_worktree(pid, slug, base, prompt);
         }
-        if let Some((pr_num, pr_title, pr_branch)) = a.fix_pr_ci
+        if let Some((pr_num, pr_title, pr_branch, head_oid)) = a.fix_pr_ci
             && let Some(pid) = self.history.as_ref().map(|h| h.project)
         {
-            self.ship_fix_failing_ci(pid, Some(pr_branch), Some((pr_num, pr_title)));
+            self.ship_fix_failing_ci(pid, Some(pr_branch), Some((pr_num, pr_title, head_oid)));
         }
         if a.to_terminal {
             if let Some(pid) = self.active
@@ -1509,7 +1509,7 @@ impl App {
                                 if fix.clicked() {
                                     let slug = crate::history::slugify_worktree_topic("pr", pr.number, &pr.title);
                                     let prompt = crate::history::format_pr_comments_worktree_prompt(pr);
-                                    let base = (!pr.branch.is_empty()).then(|| pr.branch.clone());
+                                    let base = Some(pr.head_oid.clone());
                                     asks.fix_in_worktree = Some((slug, base, prompt));
                                 }
                                 let pr_ci_failed = h
@@ -1528,7 +1528,7 @@ impl App {
                                     #[cfg(debug_assertions)]
                                     crate::devtest::record("history-pr-fix-ci", ci_btn.rect);
                                     if ci_btn.clicked() {
-                                        asks.fix_pr_ci = Some((pr.number, pr.title.clone(), pr.branch.clone()));
+                                        asks.fix_pr_ci = Some((pr.number, pr.title.clone(), pr.branch.clone(), pr.head_oid.clone()));
                                     }
                                 }
                                 if !pr.url.is_empty()

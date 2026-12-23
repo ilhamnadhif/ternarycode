@@ -246,7 +246,9 @@ mod linux {
             "blur" => {
                 with(id, |p| {
                     keys_to(&p.web.webview(), false);
-                    give_keyboard(p.parent);
+                    if let Some(child) = page_window(&p.web.webview()) {
+                        give_keyboard(child, p.parent);
+                    }
                 });
             }
             "js" => match with(id, |p| p.web.evaluate_script(&s("script"))) {
@@ -335,7 +337,8 @@ mod linux {
                     match c["kind"].as_str().unwrap_or("") {
                         "move" => input::moved(&wv, f("x"), f("y"), false),
                         "click" => {
-                            take_keyboard(&wv);
+                            // Focus the GTK widget locally without redirecting the user's X11 keyboard.
+                            wv.grab_focus();
                             input::click(&wv, f("x"), f("y"), c["count"].as_i64().unwrap_or(1).clamp(1, 3) as i32);
                         }
                         "drag" => input::drag(&wv, (f("x"), f("y")), (f("x2"), f("y2"))),
@@ -345,13 +348,13 @@ mod linux {
             }
             "key" => {
                 if let Some(wv) = view_of(id) {
-                    take_keyboard(&wv);
+                    wv.grab_focus();
                     input::key(&wv, &s("key"));
                 }
             }
             "text" => {
                 if let Some(wv) = view_of(id) {
-                    take_keyboard(&wv);
+                    wv.grab_focus();
                     for ch in s("text").chars() {
                         input::char(&wv, ch);
                     }
@@ -384,6 +387,7 @@ mod linux {
                 .with_url(&url)
                 .with_bounds(rect(c))
                 .with_visible(c["visible"].as_bool().unwrap_or(true))
+                .with_focused(false)
                 .with_devtools(true)
                 .with_document_title_changed_handler(move |t| ev(id, "title", json!({ "v": t })))
                 .with_on_page_load_handler(move |_, u| ev(id, "url", json!({ "v": u })))
@@ -409,6 +413,7 @@ mod linux {
                 return;
             }
         };
+        let _ = web.set_bounds(rect(c));
         let wv = web.webview();
         // GTK's own context of the profile (to clear it while none of its pages is up).
         if let Some(gtk_ctx) = wv.context() {
@@ -541,7 +546,8 @@ mod linux {
         let browser = !alt && matches!(name.as_str(), "F" | "L" | "R" | "=" | "+" | "-" | "0");
         // The page's own editing keys stay its (Ctrl+Shift+V pastes as plain text).
         let editing = matches!(name.as_str(), "C" | "V" | "X" | "A" | "Z");
-        ((shift && !editing) || (!shift && browser)).then_some((name, ctrl, shift, alt))
+        let app_alt = alt && matches!((shift,name.as_str()), (true,"A"|"C") | (false,"E"|"J"|"Z"));
+        (app_alt || (shift && !editing) || (!shift && browser)).then_some((name, ctrl, shift, alt))
     }
 
     /// The window of the page (wry's, inside the app's).
@@ -598,8 +604,16 @@ mod linux {
     }
 
     /// The keyboard goes back to the app's window.
-    fn give_keyboard(parent: std::ffi::c_ulong) {
-        set_focus(parent);
+    fn give_keyboard(child: std::ffi::c_ulong, parent: std::ffi::c_ulong) {
+        let Some(d) = x_display() else { return };
+        let (mut current, mut revert) = (0, 0);
+        XLIB.with(|x| {
+            if let Some(x) = x {
+                // SAFETY: GDK's live display and two writable outputs.
+                unsafe { (x.XGetInputFocus)(d, &mut current, &mut revert) };
+                if current == child { set_focus(parent); }
+            }
+        });
     }
 
     /// A PNG of the page as it shows, into `path`; the app hears where.
@@ -609,6 +623,11 @@ mod linux {
             return;
         };
         let path = path.to_string();
+        // Use the same GTK allocation and WebKit zoom as input::button, including pop-ups.
+        let allocation = wv.allocation();
+        let zoom = wv.zoom_level().max(0.01);
+        let width = f64::from(allocation.width()) / zoom;
+        let height = f64::from(allocation.height()) / zoom;
         wv.snapshot(SnapshotRegion::Visible, SnapshotOptions::NONE, None::<&gtk::gio::Cancellable>, move |r| {
             let ok = r.ok().and_then(|surface| {
                 let img = gtk::cairo::ImageSurface::try_from(surface).ok()?;
@@ -617,7 +636,7 @@ mod linux {
                 let png = pix.save_to_bufferv("png", &[]).ok()?;
                 std::fs::write(&path, png).ok()
             });
-            ev(id, "shot", json!({ "token": token, "ok": ok.is_some() }));
+            ev(id, "shot", json!({ "token": token, "ok": ok.is_some(), "width": width, "height": height }));
         });
     }
 

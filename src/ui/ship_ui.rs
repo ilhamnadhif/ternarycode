@@ -264,16 +264,10 @@ impl App {
                 let (title, body) = split_note(b);
                 parts.push(note(kit::Tone::Input, Some(icons::WARNING), title, body));
             } else if plan.idle() {
-                let branch = facts.as_ref().and_then(|f| f.branch.clone()).unwrap_or_default();
-                let body = match (&pr, facts.as_ref().and_then(|f| f.remote.as_ref())) {
-                    (Some(pr), _) if matches!(pr.state, tc_git::ship::PrState::Open | tc_git::ship::PrState::Draft) => Some(if is_gitlab {
-                        tf("{} is pushed; MR !{} is up to date.", &[&branch, &pr.number.to_string()])
-                    } else {
-                        tf("{} is pushed; PR #{} is up to date.", &[&branch, &pr.number.to_string()])
-                    }),
-                    (_, Some(remote)) if facts.as_ref().is_some_and(|f| f.upstream.is_some()) => Some(tf("{} is the same as {}.", &[&branch, &remote.name])),
-                    _ => None,
-                };
+                let body = facts.as_ref().and_then(|f| {
+                    let upstream = f.upstream.as_deref()?;
+                    Some(tf("{} · {} ahead, {} behind", &[upstream, &f.unpushed.to_string(), &f.behind.to_string()]))
+                });
                 parts.push(note(kit::Tone::Done, None, t("Nothing to commit").to_string(), body));
             } else if facts.as_ref().is_some_and(|f| !f.has_commits && f.remote.is_none()) && plan.has(&StepKind::Commit) {
                 parts.push(note(kit::Tone::Neutral, Some(icons::INFO), t("Review selected files").to_string(), Some(t("Check .gitignore first.").to_string())));
@@ -334,7 +328,7 @@ impl App {
                 Part::Branch => BRANCH_H,
                 Part::Notice(n) => if n.body.is_some() { kit::NOTICE_H } else { kit::NOTICE_H_SHORT },
                 Part::Text(g, _) => g.size().y.max(LINE_H),
-                Part::Output(g) => g.size().y.min(8.0 * 15.0) + 24.0,
+                Part::Output(g) => g.size().y + 24.0,
                 Part::PrCard => 56.0,
                 Part::Acts => ACTS_H,
                 Part::Go => GO_H + if stacked { LINE_H + 6.0 } else { 0.0 },

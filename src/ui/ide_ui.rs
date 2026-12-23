@@ -222,7 +222,8 @@ pub fn overlay(
     // The caret left the word being completed (a click, an arrow key).
     if let (Some(c), Some(pop)) = (caret, ide.completion.as_ref())
         && pop.path == file.path
-        && (c < pop.start || ix.line_of(c) != ix.line_of(pop.start))
+        && (c < pop.start || ix.line_of(c) != ix.line_of(pop.start)
+            || !text.chars().skip(pop.start).take(c - pop.start).all(is_ident))
     {
         ide.completion = None;
     }

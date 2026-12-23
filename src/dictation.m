@@ -19,13 +19,17 @@ typedef NS_ENUM(int, TCVoiceState) {
 @end
 
 @implementation TCVoice
-- (void)stop:(TCVoiceState)state {
-    self.state = state;
+- (void)stopInput {
     if (self.engine) {
         [self.engine stop];
         [self.engine.inputNode removeTapOnBus:0];
         self.engine = nil;
     }
+}
+
+- (void)stop:(TCVoiceState)state {
+    self.state = state;
+    [self stopInput];
     [self.task cancel];
     self.task = nil;
     self.recognizer = nil;
@@ -110,6 +114,12 @@ int tc_voice_poll(void *handle, const char **text, float *peak, const char **fai
     *peak = voice.peak;
     *failure = voice.failure.UTF8String;
     return voice.state;
+}
+
+void tc_voice_finish(void *handle) {
+    TCVoice *voice = (__bridge TCVoice *)handle;
+    [voice stopInput];
+    [voice.task finish];
 }
 
 void tc_voice_drop(void *handle) {

@@ -63,9 +63,12 @@ pub struct Pdf {
     /// Text selected with the mouse: from where the drag started to where it is, each as a page
     /// and a point on it (in points), so it holds before the page's text is read.
     pub sel: Option<(PagePoint, PagePoint)>,
+    pub word: Option<PagePoint>,
+    pub failed: std::collections::HashSet<usize>,
 }
 
 impl Pdf {
+    pub fn retry(&mut self, i: usize) { self.asked.remove(&i); }
     /// The selection as characters: each page it covers, with its first and end character
     /// (only pages whose text is read).
     pub fn selection(&self) -> Vec<(usize, usize, usize)> {
@@ -289,7 +292,7 @@ impl DocView {
                     jump: (page > 0).then_some(page),
                     text: Vec::new(),
                     text_asked: false,
-                    sel: None,
+                    sel: None, word: None, failed: Default::default(),
                 });
                 self.zoom = zoom;
                 self.state = State::Loading;
@@ -399,6 +402,9 @@ impl DocView {
                                 ctx.request_repaint();
                                 break;
                             }
+                        } else if pdf.asked.get(&index) == Some(&scale) {
+                            pdf.failed.insert(index);
+                            pdf.textures.remove(&index);
                         }
                     }
                     tc_doc::pdf::Event::Failed(e) => self.state = State::Failed(e),
@@ -438,6 +444,7 @@ impl DocView {
         if pdf.asked.get(&index) == Some(&scale) {
             return;
         }
+        pdf.failed.remove(&index);
         pdf.asked.insert(index, scale);
         pdf.renderer.request(index, scale);
     }

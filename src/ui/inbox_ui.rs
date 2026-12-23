@@ -312,8 +312,18 @@ impl App {
             }
             if with_detail {
                 let detail = Rect::from_min_max(pos2(list.right() + 1.0, main.top()), main.max);
-                if let Some(d) = self.inbox_detail(ui, detail, shown[sel]) {
-                    act = Some((shown[sel], d));
+                let item = shown[sel];
+                let clicked = ui.scope_builder(egui::UiBuilder::new().max_rect(detail), |ui| {
+                    ui.set_clip_rect(detail.intersect(ui.clip_rect()));
+                    egui::ScrollArea::vertical().id_salt(("inbox-detail", item.pane))
+                        .auto_shrink([false, false]).show(ui, |ui| {
+                            let size = vec2(ui.available_width(), detail.height());
+                            let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+                            self.inbox_detail(ui, area, item)
+                        }).inner
+                }).inner;
+                if let Some(d) = clicked {
+                    act = Some((item, d));
                 }
                 kit::vsplit_px(
                     ui,
@@ -747,11 +757,13 @@ impl App {
 
         // What can be done: answer it (or open it), then Mark seen at the right.
         let actions = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), 28.0));
-        let left_end = ui
-            .scope_builder(egui::UiBuilder::new().max_rect(actions).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+        let compact = inner.width() < 450.0;
+        let used = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(actions)
+                .layout(egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true)), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let mut button = |ui: &mut Ui, kind: kit::Kind, icon: Option<&str>, text: &str, keys: &str, what: Do, name: &str| {
-                    let r = kit::button_keys(ui, kind, icon, text, Some(keys), false);
+                    let r = kit::button_keys(ui, kind, icon, text, (!compact).then_some(keys), compact);
                     #[cfg(debug_assertions)]
                     crate::devtest::record(name, r.rect);
                     let _ = name;
@@ -774,10 +786,16 @@ impl App {
                         button(ui, kit::Kind::Secondary, Some(icons::GIT_DIFF), t("Review"), "R", Do::Review, &format!("att-review:{}", item.pane));
                     }
                 }
-                ui.min_rect().right()
+                ui.min_rect()
             })
             .inner;
-        let seen_rect = Rect::from_min_max(pos2((left_end + 8.0).min(actions.right()), actions.top()), actions.max);
+        let seen_w = kit::button_width(ui, None, t("Mark seen"), Some("⌫"), false);
+        let seen_y = if used.right() + 8.0 + seen_w > actions.right() {
+            used.bottom() + 6.0
+        } else {
+            actions.top()
+        };
+        let seen_rect = Rect::from_min_size(pos2(actions.right() - seen_w, seen_y), vec2(seen_w, 28.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(seen_rect).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
             ui.set_clip_rect(seen_rect.intersect(ui.clip_rect()));
             let r = kit::button_keys(ui, kit::Kind::Ghost, None, t("Mark seen"), Some("⌫"), false);
@@ -787,20 +805,18 @@ impl App {
                 out = Some(Do::Seen);
             }
         });
-        y += 28.0 + 20.0;
+        y = seen_rect.bottom().max(used.bottom()) + 20.0;
+        ui.expand_to_include_rect(Rect::from_min_max(inner.min, pos2(inner.right(), y + 62.0)));
 
         // Its terminal's last lines, live.
         let label = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), 14.0));
-        let painter = ui.painter_at(area);
+        let painter = ui.painter_at(ui.clip_rect());
         painter.text(label.left_center(), Align2::LEFT_CENTER, t("Last lines"), style::medium(style::LABEL), p.text_faint);
         if alive {
             painter.text(label.right_center(), Align2::RIGHT_CENTER, t("live"), style::mono(style::DATA), p.info);
         }
         y += 14.0 + 8.0;
-        let tail = Rect::from_min_max(pos2(inner.left(), y), inner.max);
-        if tail.height() < 40.0 {
-            return out;
-        }
+        let tail = Rect::from_min_max(pos2(inner.left(), y), pos2(inner.right(), inner.bottom().max(y + 40.0)));
         painter.rect(tail, CornerRadius::same(style::RADIUS_CARD), p.inset, Stroke::new(1.0, p.border), StrokeKind::Inside);
         #[cfg(debug_assertions)]
         crate::devtest::record("inbox-tail", tail);

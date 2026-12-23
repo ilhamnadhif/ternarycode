@@ -127,7 +127,7 @@ enum Waiting {
     /// `quiet`: frames in a row it was seen not loading (a page replacing another, a blank
     /// one, is briefly not loading in between).
     Load { since: Instant, started: bool, grace: Duration, quiet: u8 },
-    Picture { seq: u64, since: Instant },
+    Picture { seq: u64, since: Instant, key: usize },
     /// A moment, until then.
     Pause(Instant),
     /// The user's answer about a site; then the page goes there (or the click is made).
@@ -1185,7 +1185,7 @@ impl App {
                 }
                 Some(Waiting::Load { since, started, grace, quiet }) => {
                     let started = started || loading;
-                    let quiet = if loading { 0 } else { quiet + 1 };
+                    let quiet = if loading { 0 } else { quiet.saturating_add(1) };
                     let waited = now.duration_since(since);
                     if (started && quiet >= 2) || (!started && waited > grace) {
                         // Loaded (or nothing began loading).
@@ -1196,7 +1196,7 @@ impl App {
                         return None;
                     }
                 }
-                Some(Waiting::Picture { seq, since }) => {
+                Some(Waiting::Picture { seq, since, key }) => {
                     let got = {
                         let mut done = self.browser_done.lock();
                         if done.get(&seq).is_some_and(Option::is_some) {
@@ -1206,11 +1206,19 @@ impl App {
                         }
                     };
                     match got {
-                        Some(Ok(png)) => job.image = Some(png),
+                        Some(Ok(png)) => {
+                            let Some(view) = view.as_ref().filter(|v| crate::browser::page_key(v) == key) else {
+                                return Some(Some("The page changed during capture. Take a new screenshot.".into()));
+                            };
+                            // The page's size, for clicks at a point of the picture.
+                            let (w, h) = crate::browser::css_size(view);
+                            job.text.push_str(&format!("The page shows {w:.0}×{h:.0} CSS pixels (browser_mouse_click_xy takes a point in those; scale from the picture's size).\n"));
+                            job.image = Some(png);
+                        }
                         Some(Err(e)) => return Some(Some(format!("Could not take a screenshot: {e}"))),
                         None if now.duration_since(since) > STEP_LIMIT => return Some(Some("The screenshot did not come.".into())),
                         None => {
-                            job.waiting = Some(Waiting::Picture { seq, since });
+                            job.waiting = Some(Waiting::Picture { seq, since, key });
                             return None;
                         }
                     }
@@ -1447,13 +1455,10 @@ impl App {
                                     job.waiting = Some(Waiting::Page { seq, op: Op::Read, since: now, at: (page_url.clone(), loading) });
                                 }
                                 Op::Shot => {
-                                    // The page's size, for clicks at a point of the picture.
-                                    let (w, h) = crate::browser::css_size(view);
-                                    job.text.push_str(&format!("The page shows {w:.0}×{h:.0} CSS pixels (browser_mouse_click_xy takes a point in those; scale from the picture's size).\n"));
                                     crate::browser::snapshot_view(view, None, move |png| {
                                         page(png.map(|d| tc_agent::shell::base64(&d)).ok_or_else(|| "the page gave no picture".to_string()));
                                     });
-                                    job.waiting = Some(Waiting::Picture { seq, since: now });
+                                    job.waiting = Some(Waiting::Picture { seq, since: now, key: crate::browser::page_key(view) });
                                 }
                                 Op::Go(_) | Op::Settle | Op::Dialog(..) | Op::Pause(_) => {}
                             }
@@ -1468,7 +1473,7 @@ impl App {
 
     /// The user's answer to a site question in a browser pane.
     pub fn answer_site(&mut self, id: PaneId, answer: Answer) {
-        let waiting = self.browser_jobs.iter().any(|j| j.browser == id);
+        let waiting = self.browser_jobs.iter().any(|j| j.browser == id && matches!(j.waiting, Some(Waiting::User { .. })));
         let Some(b) = self.browsers.get_mut(&id) else { return };
         let Some(ask) = b.ask.as_mut() else { return };
         if waiting {

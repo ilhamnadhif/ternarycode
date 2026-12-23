@@ -184,6 +184,8 @@ impl App {
             let h = page.width() * size.y / size.x.max(1.0);
             let shown = Rect::from_min_size(page.min, vec2(page.width(), h));
             ui.painter().with_clip_rect(page).image(tex.id(), shown, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        } else if self.browsers.get(&id).is_some_and(|b| b.build_failed) {
+            ui.painter_at(page).text(page.center(), Align2::CENTER_CENTER, t("Try Reload"), style::medium(style::SMALL), p.err);
         } else if !self.browsers.get(&id).is_some_and(Browser::live) {
             self.page_placeholder(ui, page, &url, &host);
         }
@@ -292,8 +294,7 @@ impl App {
         let field = Rect::from_min_max(pos2(x, cy - 15.0), pos2(right.max(x), cy + 15.0));
         let fid = egui::Id::new(("browser-address", id));
         let typing = ui.memory(|m| m.has_focus(fid));
-        // How the address is typed: without http://, with https:// (Enter keeps the scheme).
-        let editable = |url: &str| url.trim_end_matches('/').trim_start_matches("http://").to_string();
+        let editable = str::to_owned;
         // Asked for (⌘L, the Browser button, a new empty browser): the address as typed, all of
         // it selected, so that what is typed replaces it.
         if self.browser_edit == Some(id) {
@@ -309,7 +310,7 @@ impl App {
         // At rest the address shows without its scheme (the lock says https).
         let mut text = match self.browsers.get(&id) {
             Some(b) if typing => b.address.clone(),
-            Some(_) => editable(&url).trim_start_matches("https://").to_string(),
+            Some(_) => url.trim_start_matches("http://").trim_start_matches("https://").into(),
             None => String::new(),
         };
         let (host, _) = crate::browser::split_url(&url);
@@ -435,6 +436,7 @@ impl App {
                 b.forward();
             }
             if reload {
+                b.build_failed = false;
                 b.reload();
             }
         }
@@ -477,9 +479,7 @@ impl App {
         if go && let Some(pane) = served {
             self.actions.push(Action::FocusPane(pane));
         }
-        if reload && let Some(b) = self.browsers.get_mut(&id) {
-            b.reload();
-        }
+        if reload { self.user_reload(id); }
     }
 
     /// In the frame of a page with no web view: no address yet, pages that can't show here, or
@@ -1016,8 +1016,8 @@ impl App {
         }
 
         // Console errors toggle chip (shown when the page has console errors/warnings).
-        if console_issues > 0 && rx - r.left() > 220.0 {
-            let label = tf("Console ({})", &[&console_issues.to_string()]);
+        if console_issues > 0 {
+            let label = if width < 370.0 { String::new() } else { tf("Console ({})", &[&console_issues.to_string()]) };
             let tw = ui.painter().layout_no_wrap(label.clone(), egui::FontId::proportional(style::DATA), p.text).size().x;
             let cw = 7.0 + 12.0 + 4.0 + tw + 7.0;
             let cr = Rect::from_min_size(pos2(rx - cw, row1_y - 11.0), vec2(cw, 22.0));
@@ -1038,8 +1038,8 @@ impl App {
         }
 
         // Screenshot toggle chip.
-        if rx - r.left() > 160.0 {
-            let shot_label = if screenshot_pending {
+        {
+            let shot_label = if width < 370.0 { String::new() } else if screenshot_pending {
                 t("Capturing…").to_string()
             } else if screenshot.is_some() {
                 t("Screenshot").to_string()
@@ -1103,7 +1103,7 @@ impl App {
             .inner;
         #[cfg(debug_assertions)]
         crate::devtest::record(format!("browser-pick-note:{id}"), field_r);
-        let has_field_focus = field_resp.has_focus() || ui.memory(|m| m.has_focus(fid));
+        let has_field_focus = field_resp.has_focus() || field_resp.lost_focus();
         if has_field_focus && !self.overlay_open() {
             let (enter, shift, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift, i.key_pressed(egui::Key::Escape)));
             if esc {
@@ -1152,7 +1152,12 @@ impl App {
         } else if do_repick {
             self.start_element_picker(id);
         } else if let Some(submit) = do_send {
-            self.send_picked_element(ui.ctx(), id, submit);
+            if include_screenshot && screenshot_pending {
+                self.toast(t("Wait for the screenshot.").into());
+                field_resp.request_focus();
+            } else {
+                self.send_picked_element(ui.ctx(), id, submit);
+            }
         }
         h
     }
@@ -1169,11 +1174,7 @@ impl App {
                     self.release_page_keyboard();
                     self.browser_edit = Some(id);
                 }
-                Key::R => {
-                    if let Some(b) = self.browsers.get(&id) {
-                        b.reload();
-                    }
-                }
+                Key::R => self.user_reload(id),
                 Key::Equals | Key::Plus => self.zoom_page(id, 1),
                 Key::Minus => self.zoom_page(id, -1),
                 Key::Num0 => self.zoom_page(id, 0),
@@ -1571,7 +1572,13 @@ impl App {
     pub fn reload_browser(&mut self) {
         let shown = self.active.and_then(|p| self.panel_page(p));
         let id = self.browser_focus.filter(|id| self.browsers.contains_key(id)).or(shown);
-        if let Some(b) = id.and_then(|id| self.browsers.get(&id)) {
+        if let Some(id) = id { self.user_reload(id); }
+    }
+
+    fn user_reload(&mut self, id: PaneId) {
+        if self.browsers.get(&id).is_some_and(Browser::driven) { self.take_over_browser(id, true); }
+        if let Some(b) = self.browsers.get_mut(&id) {
+            b.build_failed = false;
             b.reload();
         }
     }
@@ -1622,7 +1629,9 @@ impl App {
         let site = crate::browser::split_url(&crate::browser::normalize(url)).0;
         let pages = self.panel_of(project).map(|p| p.pages.clone()).unwrap_or_default();
         let same = pages.iter().copied().find(|id| {
-            self.browsers.get(id).is_some_and(|b| b.owner.is_none() && !site.is_empty() && crate::browser::split_url(&b.url).0 == site)
+            self.browsers.get(id).is_some_and(|b| b.owner.is_none() && b.driver.is_none() && b.ask.is_none()
+                && !b.busy() && !site.is_empty() && crate::browser::split_url(&b.url).0 == site
+                && self.browser_focus != Some(*id) && crate::browser_popup::popup_of(*id).is_none())
         });
         let id = match same {
             Some(id) => {
@@ -1633,8 +1642,12 @@ impl App {
             }
             None => self.add_page(project, &crate::browser::normalize(url), None),
         };
-        self.show_page(project, id);
+        if !show && let Some(panel) = self.panel_mut(project) {
+            panel.front = Some(id);
+            panel.open = true;
+        }
         if show {
+            self.show_page(project, id);
             if self.active != Some(project) {
                 self.actions.push(Action::SelectProject(project));
             }
@@ -1897,10 +1910,12 @@ impl App {
             // The page helper went away (Linux): the page loads again in a new one.
             #[cfg(target_os = "linux")]
             if b.view.as_ref().is_some_and(crate::browser::View::dead) {
+                b.build_failed = b.view.as_ref().is_some_and(crate::browser::View::build_failed);
                 b.sleep();
             }
             match pages.get(&b.id) {
-                Some(rect) if rect.width() >= 8.0 && rect.height() >= 8.0 && (!covered || b.view.is_some()) => {
+                Some(rect) if rect.width() >= 8.0 && rect.height() >= 8.0 && (!covered
+                    || b.view.is_some() && (b.shown || !in_use.contains(&b.id))) => {
                     b.last_seen = now;
                     // Its server does not answer: the pane says so (the page would be blank).
                     if b.down {
@@ -1951,6 +1966,7 @@ impl App {
                         b.view = crate::browser::build_view(frame, &b.url, crate::browser::bounds(*rect, zoom), store.as_deref(), b.sink(ctx));
                         b.store = store;
                         b.build_failed = b.view.is_none();
+                        if b.build_failed { ctx.request_repaint(); }
                         b.asleep = b.view.is_none();
                         if b.view.is_some() {
                             b.asleep_since = None;
@@ -2013,8 +2029,9 @@ impl App {
                 _ if in_use.contains(&b.id) => {
                     let size = b.placed.map_or(vec2(1200.0, 800.0), |r| r.size());
                     let off = crate::browser::bounds(Rect::from_min_size(pos2(-30000.0, 0.0), size), zoom);
-                    if b.view.is_none() && !b.url.is_empty() {
+                    if b.view.is_none() && !b.url.is_empty() && !b.build_failed {
                         b.view = crate::browser::build_view(frame, &b.url, off, store.as_deref(), b.sink(ctx));
+                        b.build_failed = b.view.is_none();
                         b.store = store;
                         b.asleep = b.view.is_none();
                         if b.view.is_some() {
@@ -2429,9 +2446,15 @@ pub(crate) struct FindOut {
 pub(crate) fn find_card(ui: &mut Ui, at: egui::Pos2, max_w: f32, c: FindCard, esc: bool) -> FindOut {
     let p = style::pal(ui);
     let cg = ui.painter().layout_no_wrap(c.count.clone(), style::mono(style::DATA), c.count_color);
-    let count_w = if c.count.is_empty() { 0.0 } else { cg.size().x.max(40.0) };
-    let field_w = c.field_w.min(max_w - FIND_FIXED - count_w).max(40.0);
-    let r = Rect::from_min_size(at, vec2((FIND_FIXED + field_w + count_w).min(max_w.max(120.0)), FIND_H));
+    let arrows = max_w >= FIND_FIXED + 40.0;
+    let fixed = if arrows { FIND_FIXED } else { FIND_FIXED - 2.0 * (ICON_S + 6.0) };
+    let count_w = if c.count.is_empty() || !arrows || max_w < fixed + 40.0 + cg.size().x.max(40.0) {
+        0.0
+    } else {
+        cg.size().x.max(40.0)
+    };
+    let field_w = c.field_w.min(max_w - fixed - count_w).max(1.0);
+    let r = Rect::from_min_size(at, vec2(fixed + field_w + count_w, FIND_H));
     let radius = CornerRadius::same(9);
     if c.shadow {
         ui.painter().add(ui.visuals().popup_shadow.as_shape(r, radius));
@@ -2481,10 +2504,10 @@ pub(crate) fn find_card(ui: &mut Ui, at: egui::Pos2, max_w: f32, c: FindCard, es
         x += ICON_S + 6.0;
         ui.scope_builder(egui::UiBuilder::new().max_rect(b), |ui| kit::icon_button_ex(ui, icon, tip, false, ICON_S)).inner.clicked()
     };
-    if button(ui, icons::CARET_UP, t("Previous")) {
+    if arrows && button(ui, icons::CARET_UP, t("Previous")) {
         out.step = Some(-1);
     }
-    if button(ui, icons::CARET_DOWN, t("Next")) {
+    if arrows && button(ui, icons::CARET_DOWN, t("Next")) {
         out.step = Some(1);
     }
     out.close = button(ui, icons::X, t("Close"))

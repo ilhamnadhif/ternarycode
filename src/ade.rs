@@ -1791,7 +1791,10 @@ impl App {
     /// Triggers an async connection & auth health check for `profile_id`.
     pub fn test_profile(&mut self, profile_id: String) {
         let Some(profile) = self.profile_by_id(&profile_id) else { return };
-        self.profiles_rt.entry(profile_id.clone()).or_default().connection = Some(ConnectionTest::Testing);
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_TEST: AtomicU64 = AtomicU64::new(1);
+        let request = NEXT_TEST.fetch_add(1, Ordering::Relaxed);
+        self.profiles_rt.entry(profile_id.clone()).or_default().connection = Some(ConnectionTest::Testing(request));
         let home = paths::home_dir();
         let data = paths::data_dir().to_path_buf();
         #[cfg(windows)]
@@ -1802,7 +1805,7 @@ impl App {
         let ctx = self.ctx.clone();
         self.rt.spawn_blocking(move || {
             let res = profiles::test_profile_connection(&profile, &home, &data, path_env.as_ref());
-            let _ = tx.send(AppMsg::ProfileTest(profile_id, res));
+            let _ = tx.send(AppMsg::ProfileTest(profile_id, request, res));
             ctx.request_repaint();
         });
     }
@@ -3031,7 +3034,7 @@ impl App {
     /// Backs up the currently active Antigravity login (if different from `target_id`), clears
     /// live `agy` OS keyring credentials, activates `target_id`, and opens an `agy` login tab.
     pub fn agy_login_profile(&mut self, target_id: &str) {
-        if self.agy_vault_busy {
+        if self.agy_vault_busy || self.agy_login_pending.is_some() {
             self.toast(crate::i18n::t("An Antigravity keyring operation is already in progress.").into());
             return;
         }
@@ -3428,6 +3431,7 @@ impl App {
                     .profile_by_id(&target_id)
                     .and_then(|prof| self.open_login_terminal(ctx, &prof))
                     .and_then(|pid| self.panes.get(&pid).map(|p| (pid, p.generation)));
+                if pane_id.is_none() { return; }
                 self.agy_login_pending = Some(AgyLoginPending {
                     profile_id: target_id.clone(),
                     pane_id,
@@ -3481,6 +3485,11 @@ impl App {
                     && p.profile_id == id
                 {
                     p.on_probe_not_ready();
+                    if p.pane_id.is_none_or(|(pid, _)| !self.panes.contains_key(&pid)) {
+                        p.finalizing = true;
+                        p.exit_finalize_started = true;
+                        self.finalize_agy_profile_login(ctx, &id, true);
+                    }
                 }
             }
             crate::agy_vault::AgyVaultOutcome::Repaired { id } => {
@@ -3529,7 +3538,7 @@ impl App {
                 self.pending_agy_rename = None;
                 self.pending_agy_pane_handoff = None;
                 if let Some(p) = self.agy_login_pending.as_mut()
-                    && p.on_vault_failed()
+                    && (p.on_vault_failed() || p.pane_id.is_none_or(|(pid, _)| !self.panes.contains_key(&pid)))
                 {
                     self.agy_login_pending = None;
                 }

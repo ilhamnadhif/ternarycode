@@ -113,6 +113,21 @@ fn commits_only_the_paths_given() {
 }
 
 #[test]
+fn a_failed_commit_preserves_partial_staging() {
+    let s = Setup::new();
+    s.write("README.md", "staged\n");
+    s.write("removed.txt", "keep this in the index\n");
+    git(&s.root, &["add", "README.md", "removed.txt"]);
+    s.write("README.md", "still editing\n");
+    fs::remove_file(s.root.join("removed.txt")).unwrap();
+    let staged = git(&s.root, &["diff", "--cached"]);
+    // A blank message fails after preparing the paths, without depending on a shell hook.
+    assert!(ship::commit(&s.root, &["README.md".into(), "removed.txt".into()], " ").is_err());
+    assert_eq!(git(&s.root, &["diff", "--cached"]), staged);
+    assert_eq!(fs::read_to_string(s.root.join("README.md")).unwrap(), "still editing\n");
+}
+
+#[test]
 fn a_new_branch_is_pushed_with_its_upstream() {
     let s = Setup::new();
     ship::create_branch(&s.root, "add-a-badge").unwrap();

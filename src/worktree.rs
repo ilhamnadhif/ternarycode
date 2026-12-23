@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use sha2::{Digest, Sha256};
 use tc_core::ProjectId;
+use tc_git::worktree as git;
 use tc_core::model::{ProjectSave, WorktreePlace, WorktreeSave, WorktreeSetup};
 
 use crate::actions::Action;
@@ -80,7 +81,7 @@ pub struct Form {
 /// A worktree's branch beside its base: commits ahead and behind, and whether it is merged
 /// (it has commits of its own, all in the base now). Runs git: off the UI thread.
 pub fn branch_state(path: &Path, wt: &WorktreeSave, info: &mut GitInfo) {
-    if wt.base.is_empty() {
+    if wt.base.is_empty() || info.branch != wt.branch {
         return;
     }
     if let Ok((ahead, behind)) = tc_git::worktree::ahead_behind(path, &wt.base, "HEAD") {
@@ -259,11 +260,65 @@ fn read_facts(root: &Path) -> Facts {
     }
 }
 
+/// Resolve setup entries relative to the checkout, without following a link in a
+/// parent directory. A final symlink can be copied as a link on Unix.
+fn checked_setup_path(root: &Path, rel: &Path, directory: bool) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    use std::path::Component;
+    let invalid = || Error::new(ErrorKind::InvalidInput, tf("Invalid worktree setup path: {}", &[&rel.to_string_lossy()]));
+    let mut path = root.to_owned();
+    let mut parts = rel.components().peekable();
+    while let Some(part) = parts.next() {
+        if part == Component::CurDir {
+            continue;
+        }
+        let Component::Normal(name) = part else { return Err(invalid()) };
+        if name.eq_ignore_ascii_case(".git") {
+            return Err(invalid());
+        }
+        path.push(name);
+        if directory || parts.peek().is_some() || cfg!(windows) {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        if meta.file_attributes() & 0x400 != 0 { // FILE_ATTRIBUTE_REPARSE_POINT
+                            return Err(invalid());
+                        }
+                    }
+                    if meta.is_symlink() {
+                        return Err(invalid());
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    if path == root && !directory {
+        return Err(invalid());
+    }
+    Ok(path)
+}
+
+pub(crate) fn copy_setup_entry(source: &Path, dest: &Path, entry: &str) -> std::io::Result<()> {
+    let rel = Path::new(entry.trim());
+    let from = checked_setup_path(source, rel, false)?;
+    let to = checked_setup_path(dest, rel, false)?;
+    copy_path_cow(&from, &to)
+}
+
 /// Clones a file or directory using copy-on-write when the OS and filesystem support it
 /// (`cp -c -R -P` APFS `clonefile` on macOS, `cp -a --reflink=auto` on Linux), falling back
 /// cleanly to recursive Rust copy on cross-volume or non-CoW filesystems and Windows.
 pub(crate) fn copy_path_cow(from: &Path, to: &Path) -> std::io::Result<()> {
     let _meta = std::fs::symlink_metadata(from)?;
+    match std::fs::symlink_metadata(to) {
+        Ok(_) => return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, to.display().to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -440,9 +495,10 @@ impl App {
 
     /// Where a new worktree called `name` of `root` goes.
     pub fn worktree_dir(&self, root: &Project, name: &str) -> PathBuf {
-        let folder = root.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "project".into());
+        let top = root.path.ancestors().find(|p| p.join(".git").exists()).unwrap_or(&root.path);
+        let folder = top.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "project".into());
         match self.settings.worktrees.place {
-            WorktreePlace::Beside => root.path.parent().unwrap_or(&root.path).join(format!("{folder}.worktrees")).join(name),
+            WorktreePlace::Beside => top.parent().unwrap_or(top).join(format!("{folder}.worktrees")).join(name),
             WorktreePlace::DataFolder => crate::paths::data_dir().join("worktrees").join(folder).join(name),
         }
     }
@@ -510,10 +566,9 @@ impl App {
         self.rt.spawn_blocking(move || {
             // A project may be a folder inside its repository: the worktree holds the whole
             // repository, and the project is the same folder inside it.
-            let inside = tc_git::repo_root(&repo)
-                .and_then(|top| repo.strip_prefix(&top).ok().map(Path::to_path_buf))
-                .unwrap_or_default();
-            let path = dir.join(&inside);
+            let top = tc_git::repo_root(&repo);
+            let inside = top.as_ref().and_then(|top| repo.strip_prefix(top).ok()).unwrap_or(Path::new(""));
+            let path = dir.join(inside);
             // Resolve copy list: explicit per-project setup -> `.ternarycode.toml` -> `.env*` defaults.
             let copy_list: Vec<String> = match saved {
                 Some(s) => s.copy,
@@ -523,19 +578,23 @@ impl App {
                 },
             };
             let result = (|| {
+                if top.as_ref().is_none_or(|root| !repo.starts_with(root) || dir.starts_with(root)) {
+                    return Err(t("Choose a location outside the source repository.").into());
+                }
                 if let Some(parent) = dir.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
                 let start = tc_git::worktree::add(&repo, &dir, &branch, &base)?;
+                checked_setup_path(&dir, inside, true).map_err(|e| e.to_string())?;
                 let mut copied = Vec::new();
                 for item in &copy_list {
-                    let rel = item.trim().trim_end_matches('/');
-                    if rel.is_empty() || Path::new(rel).is_absolute() || rel.split(['/', '\\']).any(|part| part == "..") {
+                    let rel = item.trim();
+                    if rel.is_empty() {
                         continue;
                     }
-                    if copy_path_cow(&repo.join(rel), &path.join(rel)).is_ok() {
-                        copied.push(rel.to_string());
-                    }
+                    copy_setup_entry(&repo, &path, rel)
+                        .map_err(|e| format!("{}: {e}", path.join(rel).display()))?;
+                    copied.push(rel.to_string());
                 }
                 Ok::<_, String>((start, copied))
             })();
@@ -615,7 +674,7 @@ impl App {
             if let Some(pid) = self.create_native_tab(ctx, id, agent, profile, None) {
                 let mut chat = crate::chat::ChatSession::new(agent, Some(&settings), None);
                 chat.worktree_prompt = made.initial_prompt.filter(|s| !s.trim().is_empty())
-                    .map(|text| ((!run.is_empty()).then_some(pane), text));
+                    .map(|text| ((!run.is_empty()).then_some(pane), text, std::time::Instant::now()));
                 self.chats.insert(pid, chat);
                 self.ensure_chat_driver(pid);
             }
@@ -645,26 +704,46 @@ impl App {
         self.toast_with(ToastKind::Ok, tf("Merged {} into {}.", &[&wt.branch, &wt.base]), Some((t("Remove Worktree").into(), Action::RemoveWorktree(id))));
     }
 
-    /// Removes a worktree: its panes are stopped and it leaves the list, then (off the UI
-    /// thread) git removes its folder, and its branch when asked.
+    /// Check both before starting removal and before discarding the panes.
+    pub(crate) fn worktree_has_drafts(&self, id: ProjectId) -> bool {
+        self.editors.get(&id).is_some_and(|e| e.files.iter().any(|f| f.dirty() && !f.read_only))
+            || self.project(id).is_some_and(|p| p.panes().iter().filter_map(|i| self.chats.get(i))
+                .any(|c| c.turn_state.is_busy() || !c.composer_text.is_empty() || !c.attachments.is_empty() || !c.queued_prompts.is_empty() || c.worktree_prompt.is_some()))
+    }
+
     pub fn remove_worktree_now(&mut self, id: ProjectId, delete_branch: bool) {
         let Some(p) = self.project(id) else { return };
-        let (dir, name, wt, merged, missing) = (p.path.clone(), p.name.clone(), p.worktree.clone(), p.git.as_ref().is_some_and(|g| g.merged), p.missing);
-        let repo = self.root_project(id).filter(|r| r.id != id).map(|r| r.path.clone());
-        self.remove_project(id);
-        let Some(repo) = repo else { return };
+        let Some(wt) = p.worktree.clone() else { return };
+        if self.worktree_has_drafts(id) {
+            self.toast_err(t("Save files and finish chats and drafts first.").into());
+            return;
+        }
+        if p.missing {
+            self.remove_project(id);
+            return;
+        }
+        let Some(repo) = p.parent.and_then(|i| self.project(i)).map(|r| r.path.clone()) else { return };
+        let (dir, name) = (p.path.clone(), p.name.clone());
+        let Some(files) = self.worktree_dirty.get(&id).cloned() else {
+            self.toast_err(t("Git status pending. Try again.").into());
+            return;
+        };
+        if git::current_branch(&dir).as_ref() != Some(&wt.branch) {
+            self.toast_err(t("Worktree branch changed.").into());
+            return;
+        }
         let (tx, ctx) = (self.app_tx.clone(), self.ctx.clone());
         self.rt.spawn_blocking(move || {
             // The worktree's top (the project may be a folder inside it).
-            let top = if missing { dir.clone() } else { tc_git::repo_root(&dir).unwrap_or_else(|| dir.clone()) };
-            let mut result = tc_git::worktree::remove(&repo, &top, true);
-            if result.is_ok()
-                && delete_branch
-                && let Some(wt) = &wt
-            {
-                result = tc_git::worktree::delete_branch(&repo, &wt.branch, !merged);
-            }
-            let _ = tx.send(AppMsg::WorktreeRemoved(name, result));
+            let result = match tc_git::repo_root(&dir) {
+                Some(top) if dir.is_dir() && git::dirty_files(&top).as_ref() == Ok(&files) && git::current_branch(&top).as_ref() == Some(&wt.branch) =>
+                    git::remove(&repo, &top, !files.is_empty()),
+                _ => Err(t("Worktree changed.").into()),
+            };
+            let branch_error = if result.is_ok() && delete_branch && git::is_ancestor(&repo, &wt.branch, &wt.base) {
+                git::delete_branch(&repo, &wt.branch, false).err()
+            } else { None };
+            let _ = tx.send(AppMsg::WorktreeRemoved(id, name, result, branch_error));
             ctx.request_repaint();
         });
     }
@@ -672,6 +751,7 @@ impl App {
     /// Lists the files not committed in a worktree, off the UI thread (git's own summary counts
     /// a new folder once; Merge and Remove name each file).
     pub fn list_worktree_dirty(&mut self, id: ProjectId) {
+        self.worktree_dirty.remove(&id);
         let Some(dir) = self.project(id).map(|p| p.path.clone()) else { return };
         let (tx, ctx) = (self.app_tx.clone(), self.ctx.clone());
         self.rt.spawn_blocking(move || {
@@ -711,12 +791,16 @@ impl App {
     /// Commits all uncommitted files in the worktree off the UI thread, then notifies
     /// [`App::on_worktree_committed_for_merge`] to proceed into `git merge`.
     pub fn commit_and_merge_worktree(&mut self, id: ProjectId, message: String) {
-        let Some(dir) = self.project(id).filter(|p| p.worktree.is_some()).map(|p| p.path.clone()) else {
+        let Some((dir, branch)) = self.project(id).and_then(|p| Some((p.path.clone(), p.worktree.as_ref()?.branch.clone()))) else {
             return;
         };
         let (tx, ctx) = (self.app_tx.clone(), self.ctx.clone());
         self.rt.spawn_blocking(move || {
-            let result = tc_git::worktree::commit_all(&dir, &message);
+            let result = if git::current_branch(&dir) == Some(branch) {
+                git::commit_all(&dir, &message)
+            } else {
+                Err(t("Worktree branch changed.").into())
+            };
             let _ = tx.send(AppMsg::WorktreeCommittedForMerge(id, result));
             ctx.request_repaint();
         });
@@ -758,9 +842,15 @@ impl App {
     /// merge and any conflict are seen and handled in a terminal (git's own message, no editor
     /// opening in the pane).
     pub fn merge_worktree_now(&mut self, ctx: &egui::Context, id: ProjectId) {
-        let Some((parent, branch)) = self.project(id).and_then(|p| Some((p.parent?, p.worktree.as_ref()?.branch.clone()))) else {
+        let Some(p) = self.project(id) else { return };
+        let (Some(parent), Some(w)) = (p.parent, &p.worktree) else { return };
+        if git::current_branch(&p.path).as_ref() != Some(&w.branch)
+            || self.project(parent).and_then(|r| git::current_branch(&r.path)).as_ref() != Some(&w.base)
+        {
+            self.toast_err(t("Check out the worktree branch and base.").into());
             return;
-        };
+        }
+        let branch = format!("refs/heads/{}", w.branch);
         self.dispatch(ctx, Action::SelectProject(parent));
         self.dispatch(ctx, Action::NewTab);
         if let Some(pane) = self.current_pane()
@@ -833,6 +923,30 @@ body = "Verify release checklist and run tests."
     }
 
     #[test]
+    fn setup_copy_stays_in_checkout() {
+        let base = std::env::temp_dir().join(format!("tc-setup-test-{}", std::process::id()));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        std::fs::create_dir_all(src.join("folder")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("folder/file"), "test").unwrap();
+        for bad in [".", "./", "../src", "sub/../../other", ".git/config", "/tmp"] {
+            assert_eq!(copy_setup_entry(&src, &dst, bad).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&base, dst.join("folder")).unwrap();
+            assert!(copy_setup_entry(&src, &dst, "folder/file").is_err());
+            assert!(!base.join("file").exists());
+            assert!(checked_setup_path(&dst, Path::new("folder"), true).is_err());
+            std::fs::remove_file(dst.join("folder")).unwrap();
+        }
+        copy_setup_entry(&src, &dst, "./folder/file").unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join("folder/file")).unwrap(), "test");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn copy_path_cow_clones_files_nested_dirs_and_symlinks() {
         let dir = std::env::temp_dir().join(format!("tc-cow-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -845,6 +959,8 @@ body = "Verify release checklist and run tests."
         std::os::unix::fs::symlink("deep/data.txt", src.join("nested/link.txt")).unwrap();
 
         copy_path_cow(&src.join("single.env"), &dst.join("single.env")).unwrap();
+        assert_eq!(copy_path_cow(&src.join("single.env"), &dst.join("single.env")).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists);
         copy_path_cow(&src.join("nested"), &dst.join("nested")).unwrap();
 
         assert_eq!(std::fs::read_to_string(dst.join("single.env")).unwrap(), "K=V\n");

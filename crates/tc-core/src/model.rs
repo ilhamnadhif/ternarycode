@@ -480,6 +480,9 @@ pub struct PaneSave {
     /// Presentation mode for an agent pane (`terminal` PTY vs structured `chat` UI).
     #[serde(default, skip_serializing_if = "PaneMode::is_terminal")]
     pub mode: PaneMode,
+    /// An explicit PTY selection. Older saves lacked this distinction for legacy AI tabs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_terminal: bool,
     /// Lightweight metadata for a hybrid Chat pane (transcript lives in CLI session files on disk).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat: Option<ChatPaneSave>,
@@ -1557,6 +1560,10 @@ mod tests {
         // the terminal's any more.
         let back: PaneSave = serde_json::from_str(r#"{"id": 12, "agent": "codex", "mode": "terminal", "chat": {"agent": "claude", "session_id": "0b1c-2d"}}"#).unwrap();
         assert_eq!(back.chat_session(), None);
+        assert!(!back.keep_terminal);
+        let terminal = PaneSave { keep_terminal: true, ..back };
+        let saved = serde_json::to_string(&terminal).unwrap();
+        assert!(serde_json::from_str::<PaneSave>(&saved).unwrap().keep_terminal);
         // The chat's agent, else the pane's; without a conversation there is nothing to resume.
         let own: PaneSave = serde_json::from_str(r#"{"id": 13, "agent": "codex", "mode": "chat", "chat": {"session_id": "s1"}}"#).unwrap();
         assert_eq!(own.chat_session(), Some((AgentKind::Codex, "s1")));

@@ -190,6 +190,7 @@ impl App {
         if fr.changed() {
             if let Some(ex) = self.explorer_mut(pid) {
                 ex.filter = filter.clone();
+                ex.clear_multi();
             }
             self.want_project_files(pid);
         }
@@ -353,17 +354,12 @@ impl App {
     fn tree_rows(&mut self, ui: &mut Ui, pid: tc_core::ProjectId, root: &Path, tree: Rect, git: Option<std::sync::Arc<crate::project::GitInfo>>) {
         let p = style::pal(ui);
         let root = root.to_path_buf();
-        let editing = match self.project(pid).map(|x| &x.stage_view) {
-            Some(crate::project::StageView::File(path)) => Some(path.clone()),
-            _ if self.panel_expanded(pid) => self.editors.get(&pid).and_then(|e| e.file()).map(|f| f.path.clone()),
-            _ => None,
-        };
         let Some(explorer) = self.explorer_mut(pid) else { return };
         let count = explorer.rows().len();
         let multi_set = explorer.selected_many.clone();
         let multi_active = multi_set.len() > 1;
         let multi_ordered = if multi_active { explorer.selected_paths_in_order() } else { Vec::new() };
-        let selected = editing.or_else(|| explorer.selected.clone());
+        let selected = explorer.selected.clone();
         // Active folder whose direct/nested children highlight their vertical indent guide.
         let active_guide: Option<(PathBuf, usize)> = selected.as_ref().and_then(|sel| {
             let is_open_dir = explorer.rows().iter().any(|r| {
@@ -631,7 +627,7 @@ impl App {
                     }
                     // Clicking blank space selects project root as paste/new-item target.
                     if let Some(ex) = self.explorers.get_mut(&pid) {
-                        ex.selected = None;
+                        ex.clear_multi();
                     }
                 }
                 if r.secondary_clicked() {

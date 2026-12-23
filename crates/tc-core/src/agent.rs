@@ -179,8 +179,7 @@ pub fn node_install_command(brew: bool) -> Option<&'static str> {
 
 /// The program a preset's command starts: its first word.
 pub fn command_program(command: &str) -> Option<&str> {
-    // Windows installation checks must resolve the same quoted path as the chat driver.
-    #[cfg(windows)]
+    // Installation checks must resolve the same quoted path as the chat driver.
     if let Some(rest) = command.trim_start().strip_prefix(['"', '\'']) {
         let quote = command.trim_start().chars().next()?;
         return rest.split(quote).next().filter(|program| !program.is_empty());
@@ -221,20 +220,25 @@ pub fn split_command_line(command: &str) -> Option<(String, Vec<String>)> {
     let mut parts = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
+    let mut started = false;
     for c in command.chars() {
+        if !c.is_whitespace() || quote.is_some() {
+            started = true;
+        }
         match quote {
             Some(q) if c == q => quote = None,
             Some(_) => cur.push(c),
             None if c == '\'' || c == '"' => quote = Some(c),
             None if c.is_whitespace() => {
-                if !cur.is_empty() {
+                if started {
+                    started = false;
                     parts.push(std::mem::take(&mut cur));
                 }
             }
             None => cur.push(c),
         }
     }
-    if !cur.is_empty() {
+    if started {
         parts.push(cur);
     }
     let mut it = parts.into_iter();
@@ -361,6 +365,9 @@ mod tests {
         let (p, args) = split_command_line(r#""/opt/my tools/agy" --flag"#).unwrap();
         assert_eq!(p, "/opt/my tools/agy");
         assert_eq!(args, vec!["--flag"]);
+        assert_eq!(command_program(r#""/opt/my tools/agy" --flag"#), Some(p.as_str()));
+        let (_, args) = split_command_line(r#"tool --option "" next ''"#).unwrap();
+        assert_eq!(args, ["--option", "", "next", ""]);
         assert!(split_command_line("   ").is_none());
     }
 

@@ -251,7 +251,7 @@ function chatBody(p){
     const m=items[i];
     parts.push(`<span id="msg-${m.id}"></span>`);
     if(m.role==="user"){
-      parts.push(`<div class="bubble user">${messageBody(m)}${m.files.map((f,j)=>m.images?.[j]?photo(m,j,f):`<div class="small">${esc(f)}</div>`).join("")}</div>`);
+      parts.push(`<div class="bubble user">${messageBody(m)}${(m.files||[]).map((f,j)=>m.images?.[j]?photo(m,j,f):`<div class="small">${esc(f)}</div>`).join("")}</div>`);
       if(groups.has(m.id)){parts.push(taskRows(groups.get(m.id)));groups.delete(m.id);}
     }else if(m.role==="assistant"){
       const stats=[m.model,m.ms?Math.round(m.ms/100)/10+"s":"",m.tokens?fmtTokens(m.tokens)+" tok":""].filter(Boolean).join(" · ");
@@ -496,7 +496,7 @@ async function writeDraft(id,op="edit"){
   }
   if(!state||!byId(id)?.chat?.draft||d.conflict||d.composing||!d.version)return;
   if(!connected){d.retry=d.offline=true;return;}
-  const text=d.text, files=filesFor.get(id)||[];
+  const text=d.text, files=[...(filesFor.get(id)||[])];
   if(op==="edit"?!d.dirty:(!text.trim()&&!files.length))return;
   const version=d.version;
   d.offline=false;
@@ -517,7 +517,8 @@ async function writeDraft(id,op="edit"){
       }else if(data.draft){
         accept(d,data.draft,d.text!==text);
         if(d.sending){
-          filesFor.delete(id);
+          const remaining=(filesFor.get(id)||[]).filter(f=>!files.includes(f));
+          if(remaining.length)filesFor.set(id,remaining);else filesFor.delete(id);
           if(currentPane()?.id===id&&$("term-body"))$("term-body").scrollTop=$("term-body").scrollHeight;
         }
       }else throw Error("No draft confirmation from desktop.");
@@ -792,7 +793,7 @@ function sheet(){
     case "permission":return panel("Permissions",c.modes.filter(x=>x.id!=="plan").map(x=>item(x.bypass?"bypass":"set-mode",x.bypass?"SHIELD_WARNING":"SHIELD_CHECK",x.bypass?"Bypass":x.id==="untrusted"?"Strict":"Ask first",x.id,"",tick(x.id===c.mode))).join(""));
     case "bypass":return panel("Enable bypass?",'<p>Tools can edit files and run commands on your computer without asking. Only use this in trusted projects.</p>'+btn("allow-bypass","Enable bypass","danger"));
     case "post":return panel("Follow up",item("send-prompt","QUEUE","Queue","", "Send after this turn")+(c.steer&&!filesFor.has(p.id)?item("steer","LIGHTNING","Steer","","Guide the current turn"):""));
-    case "queue":return panel(c.queue_paused?"Queue paused":"Queue",(c.resume_queue?btn("resume-queue","Resume queue","act",c.resume_queue):"")+c.queue.map((v,j)=>row(g(esc(v||"Attachment"))+(c.editable_queue[j]?icon("edit-queue","PENCIL_SIMPLE","Edit queued prompt","",j):"")+(!v.endsWith("…")?icon("unqueue","X","Remove","",j):""),"item")).join("")||sub("Queue empty"));
+    case "queue":return panel(c.queue_paused?"Queue paused":"Queue",(c.resume_queue?btn("resume-queue","Resume queue","act",c.resume_queue):"")+c.queue.map((v,j)=>row(g(esc(v||"Attachment"))+(c.editable_queue[j]?icon("edit-queue","PENCIL_SIMPLE","Edit queued prompt","",j):"")+(c.queue_keys?.[j]?icon("unqueue","X","Remove","",JSON.stringify([j,c.queue_keys[j]])):""),"item")).join("")||sub("Queue empty"));
     case "budget":return panel("Context usage",box(row(g("Current context")+clip(fmtTokens(c.context.used)+" / "+(c.context.window?fmtTokens(c.context.window):"—")))+row(g("Session tokens")+clip(fmtTokens(c.context.total))))+btn("compact","Compact context","", "",!c.ready||!!d.text));
     case "attach":return panel("Add context",item("pick-files","PAPERCLIP","Attach files","","Up to 8 files · 12 MB total")+item("insert","AT","Mention project file","@")+item("insert","COMMAND","Commands","/"));
     case "preview":return panel(m.name,(m.url?(m.blob.type==="application/pdf"?`<iframe class="report" src="${m.url}" title="PDF"></iframe>`:`<img class="report" src="${m.url}" alt="${esc(m.name)}">`):m.text?"<pre>"+esc(m.text)+"</pre>":sub("Download to view this file."))+btn("save","Download","act"));
@@ -935,8 +936,8 @@ async function action(button){
     const data=await api(`/api/pane/${pane}/history?lines=2000`);
     if(modal===current){
       current.history=data.text||p.output||"No history available.";
-      patch($("overlay"),sheet());
-      const el=root.querySelector(".sheet");el.scrollTop=el.scrollHeight;
+      render();
+      const el=$("overlay").querySelector(".scroll");if(el)el.scrollTop=el.scrollHeight;
     }
   }else if(act==="toggle-theme"){prefs.theme=prefs.theme==="dark"?"light":"dark";savePrefs();}
   else if(act==="toggle-wrap"){prefs.wrap=!prefs.wrap;savePrefs();}
@@ -1025,7 +1026,7 @@ async function action(button){
     modal=null;
   }
   else if(act==="resume-queue"){await input(pane,"resume-queue",id);modal=null;}
-  else if(act==="unqueue"){await input(pane,"unqueue",JSON.stringify([+id,p.chat.queue[+id]]));}
+  else if(act==="unqueue"){await input(pane,"unqueue",id);}
   else if(act==="jump"){modal=null;render();$("msg-"+id)?.scrollIntoView({block:"center"});return;}
   else if(act==="export"){
     const md=reading.items.map(x=>"## "+x.role+"\n\n"+x.text).join("\n\n");
@@ -1034,10 +1035,12 @@ async function action(button){
   else if(act==="download"||act==="preview")await download(p,id,act==="preview");
   else if(act==="save")saveBlob(modal.blob,modal.name);
   else if(act==="pick-files"){
+    if(drafts.get(pane)?.submitting)return showToast("Wait for sending to finish.");
     const picker=document.createElement("input");picker.type="file";picker.multiple=true;
     picker.accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.csv,.tsv,.txt,.md,.json,.zip,.doc,.docx,.xlsx,.xls,.pptx,.mp3,.mp4,.wav,.mov,.html,.svg";
     picker.onchange=()=>{
       if(!state||!byId(pane))return;
+      if(drafts.get(pane)?.submitting)return showToast("Wait for sending to finish.");
       const list=[...(filesFor.get(pane)||[]),...picker.files];
       if(list.length>8||list.some(f=>!f.size)||list.reduce((a,f)=>a+f.size,0)>12582912){showToast("Choose up to 8 non-empty files, 12 MB total.");return;}
       filesFor.set(pane,list);render();
@@ -1045,7 +1048,9 @@ async function action(button){
     modal=null;picker.click();
   }
   else if(act==="remove-file"){
-    const files=filesFor.get(pane);files.splice(+id,1);if(!files.length)filesFor.delete(pane);
+    if(drafts.get(pane)?.submitting)return showToast("Wait for sending to finish.");
+    const files=filesFor.get(pane);if(!files)return;
+    files.splice(+id,1);if(!files.length)filesFor.delete(pane);
   }
   else if(act==="insert"||act==="completion"){
     modal=null;render();

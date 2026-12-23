@@ -51,11 +51,11 @@ objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSGeometry", "NSArray", "NSBundle", "NSDictionary", "NSError", "NSSet", "NSFileManager", "NSURL", "NSData", "NSDate", "NSValue", "NSNotification", "NSProcessInfo", "NSUUID"] }
 objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "bitflags", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 block2 = "0.6"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSEvent", "NSApplication", "NSResponder", "NSWindow", "NSView", "NSGraphicsContext", "NSDockTile", "NSRunningApplication", "NSWorkspace", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSScreen", "NSGraphics", "NSMenu", "NSMenuItem", "NSAlert", "NSButton", "NSControl", "NSTextField", "NSPrintInfo", "NSPrintOperation", "NSPasteboard", "NSPasteboardItem"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSEvent", "NSApplication", "NSResponder", "NSWindow", "NSView", "NSGraphicsContext", "NSDockTile", "NSRunningApplication", "NSWorkspace", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSScreen", "NSGraphics", "NSMenu", "NSMenuItem", "NSAlert", "NSButton", "NSControl", "NSTextField", "NSPrintInfo", "NSPrintOperation", "NSPasteboard", "NSPasteboardItem", "NSOpenPanel", "NSSavePanel", "NSPanel"] }
 # Browser panes: the system's web view (WebKit), laid over the window.
 wry = { version = "0.57.2", default-features = false, features = ["devtools"] }
 # The page as a picture (agents' screenshots, tests).
-objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-app-kit", "WKWebView", "WKSnapshotConfiguration", "WKWebsiteDataStore", "WKContentWorld", "WKFrameInfo", "WKUIDelegate", "WKNavigationDelegate", "WKNavigation", "WKNavigationAction", "WKWindowFeatures", "WKWebViewConfiguration", "WKUserContentController"] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-app-kit", "WKWebView", "WKSnapshotConfiguration", "WKWebsiteDataStore", "WKContentWorld", "WKFrameInfo", "WKUIDelegate", "WKNavigationDelegate", "WKNavigation", "WKNavigationAction", "WKWindowFeatures", "WKWebViewConfiguration", "WKUserContentController", "WKOpenPanelParameters"] }
 raw-window-handle = "0.6.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -70,9 +70,10 @@ winit = { version = "0.30", default-features = false, features = ["x11"] }
 # Bin, where the pointer is while files are dragged in, the window's corners and system menu.
 # getrandom: the token of the single-instance port (src/instance.rs).
 [target.'cfg(windows)'.dependencies]
+arboard = { version = "3.7", default-features = false }
 eframe = { version = "0.36.2", default-features = false, features = ["glow", "wgpu_no_default_features"] }
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security_Credentials", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security_Credentials", "Win32_System_Pipes", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 getrandom = "0.4.3"
 # The window (HWND) for its rounded corners and system menu (no system caption, src/platform.rs).
 raw-window-handle = "0.6.2"

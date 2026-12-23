@@ -263,7 +263,9 @@ pub fn commit(root: &Path, paths: &[String], message: &str) -> Result<String, St
     let specs: Vec<String> = paths.iter().map(|p| literal_pathspec(p)).collect();
     let mut add = git(root);
     add.env("GIT_TERMINAL_PROMPT", "0");
-    add.args(["add", "-A", "--"]).args(&specs);
+    // Path-limited commit reads tracked files from disk. Only register new paths,
+    // so a rejecting hook cannot replace partially staged edits or deletions.
+    add.args(["add", "--intent-to-add", "--ignore-removal", "--"]).args(&specs);
     output_of(&mut add, None, Some(Duration::from_secs(120)))?;
     let mut commit = git(root);
     commit.env("GIT_TERMINAL_PROMPT", "0");
@@ -517,6 +519,7 @@ pub struct PrReviewComment {
 /// Full details of one Pull Request / Merge Request (description, inline review comments, discussion).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrDetail {
+    pub head_oid: String,
     pub number: u64,
     pub title: String,
     pub url: String,
@@ -951,7 +954,7 @@ pub fn pr_detail(
                 "-R",
                 &web.gh_repo(),
                 "--json",
-                "number,title,url,headRefName,baseRefName,author,body,comments",
+                "number,title,url,headRefName,headRefOid,baseRefName,author,body,comments",
             ]);
             let pr_json = match output_of(&mut cmd, None, Some(NETWORK_TIMEOUT)) {
                 Ok(out) => out,
@@ -1284,7 +1287,8 @@ pub fn parse_gh_pr_detail_json(pr_json: &str, inline_json: &str) -> Option<PrDet
             .collect(),
         _ => Vec::new(),
     };
-    Some(PrDetail { number, title, url, branch, base, author, body, comments, review_comments })
+    let head_oid = obj.str_field("headRefOid").unwrap_or("").to_string();
+    Some(PrDetail { head_oid, number, title, url, branch, base, author, body, comments, review_comments })
 }
 
 /// Parses `glab mr view -c -F json`.
@@ -1302,7 +1306,8 @@ pub fn parse_glab_mr_detail_json(json: &str) -> Option<PrDetail> {
         .to_string();
     let body = obj.str_field("description").unwrap_or("").to_string();
     let comments = parse_glab_notes(&obj);
-    Some(PrDetail { number, title, url, branch, base, author, body, comments, review_comments: Vec::new() })
+    let head_oid = obj.str_field("sha").unwrap_or("").to_string();
+    Some(PrDetail { head_oid, number, title, url, branch, base, author, body, comments, review_comments: Vec::new() })
 }
 
 fn parse_glab_notes(obj: &JsonVal) -> Vec<IssueComment> {

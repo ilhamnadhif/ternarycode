@@ -902,14 +902,7 @@ mod macos_keychain {
                 .output()
                 .map_err(|e| format!("Failed to run `{SECURITY_BIN}`: {e}"))?;
             if out.status.success() {
-                let bytes = parse_security_generic_password_stderr(&out.stderr)?;
-                // If this entry was created by legacy `SecItemAdd` without `apple-tool:` and the
-                // user only clicked `Allow` (not `Always Allow`), rewrite it via `/usr/bin/security`
-                // now so it receives `PartitionID = ["apple-tool:"]` and stops prompting.
-                if item_needs_apple_tool_migration(service, account) {
-                    let _ = self.write(service, account, &bytes);
-                }
-                return Ok(Some(bytes));
+                return parse_security_generic_password_stderr(&out.stderr).map(Some);
             }
             if is_security_not_found(out.status.code(), &out.stderr) {
                 return Ok(None);
@@ -922,17 +915,9 @@ mod macos_keychain {
         }
 
         fn write(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), String> {
-            // Legacy `SecItemAdd` entries lacking `apple-tool:` cause `/usr/bin/security -U` to
-            // fail with `errSecDuplicateItem` (45) or `errSecInvalidOwnerEdit` (100); remove first.
-            if item_needs_apple_tool_migration(service, account) {
-                self.delete(service, account)?;
-            }
-            let mut out = run_security_add(service, account, secret)?;
-            if !out.status.success()
-                && is_security_duplicate_or_owner_err(out.status.code(), &out.stderr)
-            {
-                self.delete(service, account)?;
-                out = run_security_add(service, account, secret)?;
+            let out = run_security_add(service, account, secret)?;
+            if is_security_duplicate_or_owner_err(out.status.code(), &out.stderr) {
+                return Err(crate::i18n::t("Keychain update denied. Original login retained.").into());
             }
             if out.status.success() {
                 Ok(())
@@ -1069,7 +1054,8 @@ mod linux_secret_tool {
                 }
             })?;
         if !out.status.success() {
-            return Ok(None);
+            if out.status.code() == Some(1) && out.stderr.is_empty() { return Ok(None); }
+            return Err(crate::i18n::t("Keyring lookup failed.").into());
         }
         if out.stdout.is_empty() {
             Ok(None)
@@ -1123,12 +1109,15 @@ mod linux_secret_tool {
 
         fn delete(&self, service: &str, account: &str) -> Result<(), String> {
             for key in ["username", "account"] {
-                let _ = Command::new("secret-tool")
+                let out = Command::new("secret-tool")
                     .args(["clear", "service", service, key, account])
                     .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                    .output().map_err(|e| e.to_string())?;
+                if !(out.status.success() || out.status.code() == Some(1) && out.stderr.is_empty())
+                    || lookup_attr(service, key, account)?.is_some()
+                {
+                    return Err(crate::i18n::t("Could not clear keyring entry.").into());
+                }
             }
             Ok(())
         }

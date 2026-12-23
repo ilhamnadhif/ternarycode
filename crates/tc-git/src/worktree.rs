@@ -193,10 +193,8 @@ pub fn last_commit_by_file(repo: &Path, from: &str, to: &str) -> Result<HashMap<
 
 /// The files not committed in `dir` (changed, added, deleted, new; each file of a new folder),
 /// by path from its top, sorted.
-pub fn dirty_files(dir: &Path) -> Vec<String> {
-    let Ok(out) = run(git(dir).args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])) else {
-        return Vec::new();
-    };
+pub fn dirty_files(dir: &Path) -> Result<Vec<String>, String> {
+    let out = run(git(dir).args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])).map_err(reason)?;
     let mut files = Vec::new();
     let mut records = out.split(|b| *b == 0);
     while let Some(rec) = records.next() {
@@ -211,7 +209,7 @@ pub fn dirty_files(dir: &Path) -> Vec<String> {
         files.push(String::from_utf8_lossy(&rec[3..]).into_owned());
     }
     files.sort();
-    files
+    Ok(files)
 }
 
 /// What git ignores at the top of the repository (files and folders, by name; folders end in
@@ -336,11 +334,12 @@ mod tests {
         std::fs::write(tmp.join("a.txt"), "v2\n").unwrap();
         std::fs::write(tmp.join("readme2.md"), "# New\n").unwrap();
         std::fs::remove_file(tmp.join("old.txt")).unwrap();
-        assert_eq!(dirty_files(&tmp).len(), 3);
+        assert!(dirty_files(&tmp.join("missing-subdirectory")).is_err());
+        assert_eq!(dirty_files(&tmp).unwrap().len(), 3);
 
         let short = commit_all(&tmp, "Update readme 2").expect("commit_all succeeds");
         assert!(!short.is_empty());
-        assert!(dirty_files(&tmp).is_empty());
+        assert!(dirty_files(&tmp).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

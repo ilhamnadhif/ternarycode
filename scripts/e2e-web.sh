@@ -23,21 +23,31 @@ HOOK="$ROOT/target/debug/ternarycode-hook"
 ONLY="${1:-}"
 PASS=0; FAIL=0
 
+selected() {
+    local names="$1"
+    case "$1" in
+        web-profiles) names+=" web-profiles-2";;
+    esac
+    [[ -z "$ONLY" || "$names" == *"$ONLY"* ]]
+}
+
 run() { # name, seconds, script
     local name="$1" secs="$2" script="$3"
-    if [ -n "$ONLY" ] && [[ "$name" != *"$ONLY"* ]]; then return; fi
+    selected "$name" || return 0
     local data="$WORK/data-$name"
     mkdir -p "$data"
     TERNARYCODE_DATA_DIR="$data" TERNARYCODE_SHOT_DIR="$WORK" TERNARYCODE_DEV_SCRIPT="$script" TERNARYCODE_DOWNLOAD_DIR="$WORK/downloads" \
         perl -e 'alarm shift; exec @ARGV' "$secs" "$BIN" > "$WORK/$name.log" 2>&1
-    local p f done
-    p=$(grep -c "DEVTEST PASS" "$WORK/$name.log"); f=$(grep -c "DEVTEST FAIL" "$WORK/$name.log"); done=$(grep -c "DEVTEST DONE" "$WORK/$name.log")
+    local status=$? p f done
+    p=$(grep -c "^DEVTEST PASS:" "$WORK/$name.log")
+    f=$(grep -c "^DEVTEST FAIL:" "$WORK/$name.log")
+    done=$(grep -Ec "^DEVTEST DONE passed=[0-9]+ failed=0$" "$WORK/$name.log")
     PASS=$((PASS + p)); FAIL=$((FAIL + f))
-    if [ "$f" -eq 0 ] && [ "$done" -gt 0 ]; then
+    if [ "$status" -eq 0 ] && [ "$f" -eq 0 ] && { [ "$done" -gt 0 ] || { [ "${4:-}" = no-done ] && [ "$p" -gt 0 ]; }; }; then
         echo "ok    $name ($p checks)"
     else
-        echo "FAIL  $name ($p passed, $f failed, done=$done)"; grep "DEVTEST FAIL" "$WORK/$name.log" | sed 's/^/        /'
-        [ "$done" -eq 0 ] && FAIL=$((FAIL + 1))
+        echo "FAIL  $name ($p passed, $f failed, exit=$status, done=$done)"; grep "DEVTEST FAIL" "$WORK/$name.log" | sed 's/^/        /'
+        [ "$f" -eq 0 ] && FAIL=$((FAIL + 1))
     fi
 }
 
@@ -248,9 +258,9 @@ printf '<!doctype html><title>Popup Who</title><button id="go" style="font:30px 
 printf '<!doctype html><title>Who Popup</title><script>var m = document.cookie.match(/(?:^|; )who=([^;]*)/); setTimeout(function () { window.opener.postMessage(m ? m[1] : "none", "*"); window.close(); }, 600);</script>\n' > "$SITE/whopopup.html"
 call wnav browser_navigate "{\"url\":\"localhost:$WEBPORT/who.html\"}"
 ASK=false preset web-profiles prof 'm wnav'
-run web-profiles 150 "sleep 1000;; action add-project $P1;; sleep 1500;; action web-profile-clear default;; sleep 1000;; action open-web $W/who.html?set=a;; wait-pages 3*;; wait-browser Who: a / a;; wait-store default;; wait-shown browser-profile:3;; action web-profile-new Client Acme;; wait-store Client Acme;; wait-browser Who: none / none;; sleep 500;; expect-shown browser-profile:3;; save-web-profile-id Client Acme $WORK/acme-id.txt;; action browser-address;; sleep 300;; keys $W/who.html?set=b\\r;; wait-browser Who: b / b;; action web-profile-use default;; wait-store default;; wait-browser Who: a / a;; click browser-profile:3;; sleep 600;; shot web-profile-menu;; click-web-profile Client Acme;; wait-store Client Acme;; wait-browser Who: b / b;; action browser-address;; sleep 300;; keys $W/whopop.html\\r;; wait-browser Popup Who;; sleep 800;; web-click document.getElementById('go');; wait-browser Popup saw: b;; action run prof;; wait-screen ok-wnav;; expect-file $MCP/wnav.out Who: b / b;; quit"
+run web-profiles 150 "sleep 1000;; action add-project $P1;; sleep 1500;; sleep 1000;; action open-web $W/who.html?set=a;; wait-pages 3*;; wait-browser Who: a / a;; wait-store default;; wait-shown browser-profile:3;; action web-profile-new Client Acme;; wait-store Client Acme;; wait-browser Who: none / none;; sleep 500;; expect-shown browser-profile:3;; save-web-profile-id Client Acme $WORK/acme-id.txt;; action browser-address;; sleep 300;; keys $W/who.html?set=b\\r;; wait-browser Who: b / b;; action web-profile-use default;; wait-store default;; wait-browser Who: a / a;; click browser-profile:3;; sleep 600;; shot web-profile-menu;; click-web-profile Client Acme;; wait-store Client Acme;; wait-browser Who: b / b;; action browser-address;; sleep 300;; keys $W/whopop.html\\r;; wait-browser Popup Who;; sleep 800;; web-click document.getElementById('go');; wait-browser Popup saw: b;; action run prof;; wait-screen ok-wnav;; expect-file $MCP/wnav.out Who: b / b;; quit"
 # The whole data folder: on Linux the profiles' logins are in it (WebKit's stores on macOS).
-rm -rf "$WORK/data-web-profiles-2"; cp -R "$WORK/data-web-profiles" "$WORK/data-web-profiles-2" 2>/dev/null
+if selected web-profiles-2; then rm -rf "$WORK/data-web-profiles-2"; cp -R "$WORK/data-web-profiles" "$WORK/data-web-profiles-2" || exit 1; fi
 GONE=""; [ "$(uname)" = Linux ] && GONE="expect-web-store-dir $WORK/acme-id.txt yes;; "
 GONE_AFTER=""; [ "$(uname)" = Linux ] && GONE_AFTER="expect-web-store-dir $WORK/acme-id.txt no;; "
 # The agent can leave its own page in front on restart. Check the visible toolbar, not the original page ID.
@@ -273,4 +283,5 @@ for pair in claude:claude codex:codex opencode:opencode antigravity:agy; do
 done
 
 echo "== $PASS checks passed, $FAIL failed (logs in $WORK)"
+[ "$PASS" -gt 0 ] || { echo "No checks ran for filter $ONLY" >&2; exit 1; }
 [ "$FAIL" -eq 0 ]

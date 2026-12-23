@@ -844,7 +844,7 @@ impl App {
                     // A connection test's answer.
                     if let Some(conn) = &rt.connection {
                         let (msg, c) = match conn {
-                            ConnectionTest::Testing => (t("Testing connection…").to_string(), p.info),
+                            ConnectionTest::Testing(_) => (t("Testing connection…").to_string(), p.info),
                             ConnectionTest::Ok(m) => (m.clone(), p.ok),
                             ConnectionTest::Err(e) => (e.clone(), p.err),
                         };
@@ -863,7 +863,9 @@ impl App {
                             } else {
                                 tf("Delete {}? Its sign-in folder stays on this computer.", &[&prof.id])
                             };
-                            text(ui, &del_msg, FontId::proportional(style::SMALL), p.text, 16.0, false);
+                            text(ui, &del_msg, FontId::proportional(style::SMALL), p.text, 16.0, true);
+                        });
+                        ui.horizontal(|ui| {
                             if kit::button_ex(ui, kit::Kind::Ghost, None, t("Cancel"), true).clicked() {
                                 confirm = None;
                             }
@@ -1005,6 +1007,9 @@ impl App {
     fn profile_delete_blocker(&self, pr: &AgentProfile, profiles: &[AgentProfile]) -> Option<&'static str> {
         if profiles.len() <= 1 {
             return Some(t("At least one account is needed"));
+        }
+        if self.automations.iter().any(|a| a.profile_id.as_ref() == Some(&pr.id)) {
+            return Some(t("Reassign automations using this account first."));
         }
         if self.profile_has_session(&pr.id) {
             return Some(t("Switch or close the sessions using this account before deleting it."));
@@ -1232,7 +1237,7 @@ impl App {
             let saved_agent = draft.agent;
             let editing = draft.editing_id.clone();
             let in_use = editing.as_deref().is_some_and(|id| self.profile_has_session(id));
-            let next_order = self.settings.profiles.iter().map(|x| x.fallback_order).max().unwrap_or(0) + 1;
+            let next_order = self.settings.profiles.iter().map(|x| x.fallback_order).max().unwrap_or(0).saturating_add(1);
             if let Some(old_id) = editing
                 && let Some(slot) = self.settings.profiles.iter_mut().find(|x| x.id == old_id)
             {
@@ -1276,7 +1281,15 @@ impl App {
                     self.rename_profile_refs(&old_id, &new_id);
                 }
             } else {
-                let new_prof = draft.into_profile(next_order);
+                let mut new_prof = draft.into_profile(next_order);
+                if !new_prof.use_default_auth && !profiles::has_custom_config_dir(&new_prof) {
+                    let data = crate::paths::data_dir();
+                    let home = crate::paths::home_dir();
+                    let root = profiles::resolved_config_dir(&new_prof, &home, data);
+                    if self.settings.profiles.iter().any(|p| profiles::resolved_config_dir(p, &home, data) == root) {
+                        new_prof.config_dir = Some(data.join("profiles").join(crate::companion::random_token(24)));
+                    }
+                }
                 if new_prof.agent == AgentKind::Antigravity && self.active_agy_profile_id().is_some() {
                     self.agy_unauthenticated.insert(new_prof.id.clone());
                     let rt = self.profiles_rt.entry(new_prof.id.clone()).or_default();
@@ -1308,7 +1321,10 @@ impl App {
             self.rename_profile_sdk_cache(p.agent, old_id, new_id);
         }
         self.team.rename_profile(old_id, new_id);
-        if let Some(rt) = self.profiles_rt.remove(old_id) {
+        if let Some(mut rt) = self.profiles_rt.remove(old_id) {
+            if matches!(rt.connection, Some(crate::profiles::ConnectionTest::Testing(_))) {
+                rt.connection = None;
+            }
             self.profiles_rt.insert(new_id.to_string(), rt);
         }
         for pane in self.panes.values_mut() {

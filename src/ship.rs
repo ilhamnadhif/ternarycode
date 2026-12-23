@@ -597,19 +597,13 @@ impl RunReq {
         let paths: Vec<String> = self
             .paths
             .iter()
-            .map(|p| {
-                if p.contains(['*', '?', '[', ':']) {
-                    quote(&format!(":(top,literal){p}"))
-                } else {
-                    quote(p)
-                }
-            })
+            .map(|p| quote(&format!(":(top,literal){p}")))
             .collect();
         for step in self.steps.iter().skip(from) {
             match step {
                 StepKind::Branch(name) => out.push(format!("git switch -c {}", quote(name))),
                 StepKind::Commit => {
-                    out.push(format!("git add -A -- {}", paths.join(" ")));
+                    out.push(format!("git add --intent-to-add --ignore-removal -- {}", paths.join(" ")));
                     let file = if write {
                         message_file(&self.root, &self.message).map(|p| p.display().to_string()).unwrap_or_default()
                     } else {
@@ -697,7 +691,7 @@ pub enum ShipMsg {
     FailedCiLoaded {
         project: ProjectId,
         branch: String,
-        pr_worktree: Option<(u64, String)>,
+        pr_worktree: Option<(u64, String, String)>,
         result: Result<tc_git::ship::FailedCiReport, GhError>,
     },
     /// Conflict hunks collected off-thread for AI Merge Conflict Resolver.
@@ -923,13 +917,18 @@ impl App {
                 }
             }
             ShipMsg::FailedCiLoaded { project, branch, pr_worktree, result } => {
-                self.ship_mut(project).ci_fixing = false;
+                let Some(state) = self.ship.get_mut(&project) else { return; };
+                state.ci_fixing = false;
+                if pr_worktree.is_none() && state.facts.as_ref().and_then(|f| f.branch.as_ref()) != Some(&branch) {
+                    self.toast_err(t("Branch changed. Fetch CI logs again.").into());
+                    return;
+                }
                 match result {
                     Ok(report) => {
                         let prompt = format_failing_ci_prompt(&report);
-                        if let Some((num, title)) = pr_worktree {
+                        if let Some((num, title, head_oid)) = pr_worktree {
                             let slug = crate::history::slugify_worktree_topic("ci-pr", num, &title);
-                            self.history_fix_in_worktree(project, slug, Some(branch), prompt);
+                            self.history_fix_in_worktree(project, slug, Some(head_oid), prompt);
                         } else {
                             let target = self
                                 .ship_agent_pane(project)
@@ -1184,13 +1183,21 @@ impl App {
         if commands.is_empty() {
             return;
         }
+        let Some(root) = self.ship.get(&project).and_then(|s| s.root.clone()).filter(|r| r.is_dir()) else {
+            self.toast_err(t("Repository folder unavailable. Refresh Changes.").into());
+            return;
+        };
+        if self.project(project).is_none() { return; }
         self.dispatch(ctx, Action::SelectProject(project));
-        self.dispatch(ctx, Action::SetView(tc_core::model::View::Focus));
-        self.dispatch(ctx, Action::NewTab);
-        if let Some(pane) = self.current_pane()
+        if self.command_project() != Some(project) { return; }
+        self.ensure_terminals_visible();
+        if let Some(pane) = self.new_tab_in(ctx, Some(root.clone()))
             && let Some(p) = self.panes.get_mut(&pane)
+            && p.project == project && p.cwd == root
         {
             p.type_command(chain(&commands));
+        } else {
+            self.toast_err(t("Could not open a terminal in the repository.").into());
         }
     }
 
@@ -1232,7 +1239,7 @@ impl App {
 
     /// Fetches the latest failing CI run logs off-thread and sends a fix prompt to the active agent
     /// (or launches a fresh worktree when `pr_worktree` is `Some((pr_number, pr_title))`).
-    pub fn ship_fix_failing_ci(&mut self, project: ProjectId, branch_override: Option<String>, pr_worktree: Option<(u64, String)>) {
+    pub fn ship_fix_failing_ci(&mut self, project: ProjectId, branch_override: Option<String>, pr_worktree: Option<(u64, String, String)>) {
         let Some(s) = self.ship.get(&project) else {
             self.toast_err(t("Repository remote info is still loading.").to_string());
             return;

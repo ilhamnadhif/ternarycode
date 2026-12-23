@@ -255,7 +255,9 @@ impl App {
         if mode == Mode::History { self.reader.load_history(&history_path()); }
         let versions: Vec<_> = self.reader.history.iter().filter(|s| s.path == f.path).collect();
         let mut clear = false;
-        if !v.initialized {
+        let first = !v.initialized;
+        if first || (mode == Mode::Outline && v.request.is_none() && v.rows.is_empty()
+            && self.lsp.outline.get(&v.path).is_some_and(|(r, s)| *r == v.rev && !s.is_empty())) {
             v.initialized = true;
             let file = f.path.clone();
             let table = v.table.clone();
@@ -402,6 +404,13 @@ impl App {
         if let Some(line) = jump {
             self.actions.push(Action::GotoLocation(v.path.clone(), line, 0));
             close = true;
+        }
+        if !close && mode == Mode::Outline && self.settings.lsp && self.active == Some(project) {
+            if let Some(s) = self.lsp.server_for(&v.path) {
+                if s.state == crate::lsp::ServerState::Ready && self.lsp.outline_asked.get(&v.path).is_none_or(|x| x.0 != v.rev) {
+                    self.actions.push(Action::Ide(crate::lsp::IdeCmd::Outline));
+                }
+            } else if first { self.lsp_open(ui.ctx(), &v.path); }
         }
         if !close { self.reader.current = Some(v); }
         else if mode == Mode::Tables { self.reader.database_closed = Some(v.path); }

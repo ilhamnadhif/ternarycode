@@ -411,15 +411,33 @@ fn sniff_delimiter(head: &[u8], tsv: bool) -> u8 {
     if tsv {
         return b'\t';
     }
-    let text = String::from_utf8_lossy(head);
-    let lines: Vec<&str> = text.lines().take(5).collect();
-    // `max_by_key` takes the last of equals: reversed, a tie goes to `,`, then `;`, tab, `|`.
-    b",;\t|"
-        .iter()
-        .copied()
-        .rev()
-        .max_by_key(|d| lines.iter().map(|l| l.matches(*d as char).count()).min().unwrap_or(0) * 4 + lines.first().map_or(0, |l| l.matches(*d as char).count()))
-        .unwrap_or(b',')
+    let mut rows = Vec::new();
+    let mut quoted = false;
+    let mut counts = [0usize; 4];
+    let candidates = b"|\t;,";
+    for &byte in head {
+        if byte == b'"' {
+            quoted = !quoted;
+        } else if !quoted && byte == b'\n' {
+            rows.push(counts);
+            counts = [0; 4];
+            if rows.len() == 5 { break; }
+        } else if !quoted && let Some(i) = candidates.iter().position(|&d| d == byte) {
+            counts[i] += 1;
+        }
+    }
+    if rows.is_empty() || (rows.len() < 5 && counts != [0; 4]) { rows.push(counts); }
+    let best = (0..4).max_by_key(|&i| {
+        rows.iter().map(|r| r[i]).min().unwrap_or(0) * 4 + rows[0][i]
+    }).unwrap_or(3);
+    candidates[best]
+}
+
+#[test]
+fn quoted_delimiters_and_newlines_do_not_choose_the_separator() {
+    assert_eq!(sniff_delimiter(b"\"a,b,c\";1\n\"d,e,f\";2", false), b';');
+    assert_eq!(sniff_delimiter(b"\"a;\n;b;c\"|1\nx|2", false), b'|');
+    assert_eq!(sniff_delimiter(b"", false), b',');
 }
 
 /// A CSV field: numbers are shown right-aligned; codes with leading zeros stay text.

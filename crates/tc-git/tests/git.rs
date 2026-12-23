@@ -733,7 +733,7 @@ fn worktree_lifecycle() {
     fs::write(dir.join("notes.md"), "wip\n").unwrap();
     fs::create_dir_all(dir.join("tests/fixtures")).unwrap();
     fs::write(dir.join("tests/fixtures/nested.rs"), "x\n").unwrap();
-    assert_eq!(worktree::dirty_files(&dir), ["notes.md", "tests/fixtures/nested.rs"], "each file of a new folder");
+    assert_eq!(worktree::dirty_files(&dir).unwrap(), ["notes.md", "tests/fixtures/nested.rs"], "each file of a new folder");
     assert_eq!(worktree::ahead_behind(&dir, "main", "HEAD").unwrap(), (2, 0));
     assert_eq!(worktree::files_changed(&dir, "main", "HEAD").unwrap(), 2);
     let base = worktree::merge_base(&dir, "main", "HEAD").unwrap();

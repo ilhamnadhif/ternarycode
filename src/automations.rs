@@ -167,10 +167,10 @@ impl CronExpr {
         }
         let minutes = parse_cron_field(parts[0], 0, 59, false)?;
         let hours = parse_cron_field(parts[1], 0, 23, false)?;
-        let dom_any = parts[2] == "*";
+        let dom_any = parts[2].starts_with('*');
         let doms = parse_cron_field(parts[2], 1, 31, false)?;
         let months = parse_cron_field(parts[3], 1, 12, false)?;
-        let dow_any = parts[4] == "*";
+        let dow_any = parts[4].starts_with('*');
         let dows = parse_cron_field(parts[4], 0, 7, true)?;
         Ok(Self { minutes, hours, doms, months, dows, dom_any, dow_any })
     }
@@ -179,12 +179,8 @@ impl CronExpr {
         if !self.months.contains(&month) {
             return false;
         }
-        if self.dom_any && self.dow_any {
-            true
-        } else if self.dom_any {
-            self.dows.contains(&dow_sun0)
-        } else if self.dow_any {
-            self.doms.contains(&dom)
+        if self.dom_any || self.dow_any {
+            self.doms.contains(&dom) && self.dows.contains(&dow_sun0)
         } else {
             // Standard Vixie cron: if both dom and dow are restricted, either matching fires.
             self.doms.contains(&dom) || self.dows.contains(&dow_sun0)
@@ -906,7 +902,7 @@ impl AutomationDraft {
                 Ok(ScheduleKind::Weekly { weekday: self.weekday % 7, hour: h, minute: m })
             }
             CadenceKind::Cron => {
-                CronExpr::parse(txt)?;
+                CronExpr::parse(txt)?.next_after(now_epoch).ok_or_else(|| t("No matching cron date in four years.").to_owned())?;
                 Ok(ScheduleKind::Cron { expr: txt.to_string() })
             }
             CadenceKind::Once => {
@@ -976,7 +972,7 @@ impl AutomationDraft {
         self.session_mode = if stateful { SessionMode::Continue } else { SessionMode::Fresh };
         // Continuing a conversation needs the same folder every run (a worktree is new each time).
         self.workspace_mode = if edits && !stateful { WorkspaceMode::Worktree } else { WorkspaceMode::ProjectDir };
-        self.execution_mode = if self.agent == AgentKind::Custom || lower.contains("background") || lower.contains("headless") {
+        self.execution_mode = if !tc_chat::supported(self.agent) || lower.contains("background") || lower.contains("headless") {
             ExecutionMode::Background
         } else {
             ExecutionMode::LiveSession
@@ -1222,6 +1218,7 @@ pub struct LiveRunState {
 /// Handle for an actively executing automation run (either live interactive tab or headless background).
 pub struct ActiveAutomationRun {
     pub run_id: String,
+    stale: bool,
     pub name: String,
     pub agent: AgentKind,
     pub project_id: Option<ProjectId>,
@@ -1245,6 +1242,7 @@ pub struct ActiveAutomationRun {
 impl ActiveAutomationRun {
     pub fn cancel_now(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+        #[cfg(unix)]
         if let Some(pid) = *self.child_pid.lock().unwrap_or_else(|p| p.into_inner()) {
             kill_pid(pid, false);
         }
@@ -1392,15 +1390,54 @@ fn kill_pid(pid: u32, force: bool) {
         if pid == 0 {
             return;
         }
-        // Run `taskkill` off the calling thread so Stop / timeout never stalls the UI loop.
-        std::thread::spawn(move || {
-            let _ = crate::platform::command("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        });
+        // Called by the waiting worker, before reaping the child and releasing its PID.
+        let _ = crate::platform::command("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+// A daemon started by a command may inherit stdout/stderr and outlive the command.
+// Drain buffered output after exit, but never wait indefinitely for the daemon's EOF.
+struct RunPipe<R>(R, Arc<std::sync::OnceLock<Instant>>);
+
+#[cfg(unix)]
+impl<R: std::io::Read + std::os::fd::AsRawFd> std::io::Read for RunPipe<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut fd = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        while !buf.is_empty() && self.1.get().is_none_or(|deadline| Instant::now() < *deadline) {
+            // SAFETY: the descriptor is owned by this reader and poll receives one valid slot.
+            match unsafe { libc::poll(&mut fd, 1, 50) } {
+                -1 => return Err(std::io::Error::last_os_error()),
+                0 => continue,
+                _ => return self.0.read(buf),
+            }
+        }
+        Ok(0)
+    }
+}
+
+#[cfg(windows)]
+impl<R: std::io::Read + std::os::windows::io::AsRawHandle> std::io::Read for RunPipe<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+        while !buf.is_empty() && self.1.get().is_none_or(|deadline| Instant::now() < *deadline) {
+            let mut available = 0;
+            // SAFETY: we own the pipe and supply only the available-byte output parameter.
+            if unsafe { PeekNamedPipe(self.0.as_raw_handle(), null_mut(), 0, null_mut(), &mut available, null_mut()) } == 0 {
+                let err = std::io::Error::last_os_error();
+                return if err.kind() == std::io::ErrorKind::BrokenPipe { Ok(0) } else { Err(err) };
+            }
+            if available != 0 {
+                return self.0.read(buf);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(0)
     }
 }
 
@@ -1416,11 +1453,17 @@ fn wait_child_cancellable(
     *child_pid.lock().unwrap_or_else(|p| p.into_inner()) = Some(pid);
     let mut term_sent_at: Option<Instant> = None;
     let mut kill_sent = false;
-    let res = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) => {}
-            Err(e) => break Err(e),
+    loop {
+        // A simultaneous Stop must not signal the PID once try_wait has reaped it.
+        {
+            let mut active = child_pid.lock().unwrap_or_else(|p| p.into_inner());
+            match child.try_wait() {
+                Ok(None) => {}
+                result => {
+                    *active = None;
+                    return result.map(Option::unwrap);
+                }
+            }
         }
         if cancel.load(Ordering::SeqCst) {
             match term_sent_at {
@@ -1438,8 +1481,6 @@ fn wait_child_cancellable(
         }
         std::thread::sleep(Duration::from_millis(25));
     };
-    *child_pid.lock().unwrap_or_else(|p| p.into_inner()) = None;
-    res
 }
 
 /// The isolated worktree made for one run.
@@ -1484,9 +1525,9 @@ fn provision_worktree(
     let _ = std::fs::create_dir_all(&root);
     let base_commit = tc_git::worktree::add(&repo, &dir, &branch, &base)?;
     for rel in &setup.copy {
-        let from = repo.join(rel);
-        if from.exists() {
-            let _ = crate::worktree::copy_path_cow(&from, &dir.join(rel));
+        if !rel.trim().is_empty() {
+            crate::worktree::copy_setup_entry(&repo, &dir, rel)
+                .map_err(|e| format!("{}: {e}", dir.join(rel).display()))?;
         }
     }
     if !setup.run.trim().is_empty() && !cancel.load(Ordering::SeqCst) {
@@ -1495,8 +1536,10 @@ fn provision_worktree(
         if let Some(p) = path_env {
             sc.env("PATH", p);
         }
-        if let Ok(mut child) = sc.spawn() {
-            let _ = wait_child_cancellable(&mut child, cancel, child_pid);
+        let mut child = sc.spawn().map_err(|e| e.to_string())?;
+        let status = wait_child_cancellable(&mut child, cancel, child_pid).map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("{} ({status})", t("Worktree setup failed.")));
         }
     }
     Ok(Some(RunWorktree { repo, dir, branch, base_commit }))
@@ -1505,8 +1548,9 @@ fn provision_worktree(
 /// Removes a run's worktree and its branch that nothing was done in yet (off the UI thread).
 fn discard_fresh_worktree(repo: PathBuf, dir: PathBuf, branch: String) {
     std::thread::spawn(move || {
-        let _ = tc_git::worktree::remove(&repo, &dir, true);
-        let _ = tc_git::worktree::delete_branch(&repo, &branch, true);
+        if tc_git::worktree::remove(&repo, &dir, false).is_ok() {
+            let _ = tc_git::worktree::delete_branch(&repo, &branch, false);
+        }
     });
 }
 
@@ -1740,14 +1784,7 @@ fn build_command(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
-        // SAFETY: `setpgid(0, 0)` is async-signal-safe; puts child in its own process group so
-        // timeout / Stop kills the entire subtree cleanly.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
+        cmd.process_group(0);
     }
     cmd
 }
@@ -2088,8 +2125,8 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
             spec.path_env.as_ref(),
             &spec.cancel,
             &spec.child_pid,
-        ) {
-            Ok(Some(wt)) => {
+        ).and_then(|w| w.ok_or_else(|| t("Git repository required.").into())) {
+            Ok(wt) => {
                 emit_log(format!("Isolated worktree ready ({})", wt.branch));
                 work_dir = wt.dir.clone();
                 let _ = tx.send(AppMsg::Automation(AutomationMsg::WorktreeReady {
@@ -2104,7 +2141,6 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
                 wt_branch = Some(wt.branch);
                 wt_base_commit = Some(wt.base_commit);
             }
-            Ok(None) => emit_log("Not a Git repository: running in the project folder.".into()),
             // Never fall back to the project itself: the agent was meant to work apart from it
             // (with its tools approved).
             Err(e) => {
@@ -2256,8 +2292,9 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
                     ctx_r.request_repaint_after(Duration::from_millis(60));
                     *last = Instant::now();
                 };
-                for line in reader.lines().map_while(Result::ok) {
-                    let clean = profiles::redact_secrets(&strip_ansi(&line), &secrets);
+                for bytes in reader.split(b'\n').map_while(Result::ok) {
+                    let line = String::from_utf8_lossy(&bytes);
+                    let clean = profiles::redact_secrets(&strip_ansi(line.trim_end_matches('\r')), &secrets);
                     {
                         let mut acc = lines_acc.lock().unwrap_or_else(|p| p.into_inner());
                         if acc.len() >= MAX_LOG_LINES_PER_RUN {
@@ -2274,9 +2311,10 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
             })
         };
 
+        let deadline = Arc::new(std::sync::OnceLock::new());
         let h_out = stdout.map(|s| {
             spawn_reader(
-                Box::new(s),
+                Box::new(RunPipe(s, deadline.clone())),
                 attempt_lines.clone(),
                 tx.clone(),
                 ctx.clone(),
@@ -2287,7 +2325,7 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
         });
         let h_err = stderr.map(|s| {
             spawn_reader(
-                Box::new(s),
+                Box::new(RunPipe(s, deadline.clone())),
                 attempt_lines.clone(),
                 tx.clone(),
                 ctx.clone(),
@@ -2298,6 +2336,7 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
         });
 
         let status = wait_child_cancellable(&mut child, &spec.cancel, &spec.child_pid);
+        let _ = deadline.set(Instant::now() + Duration::from_millis(500));
         if let Some(h) = h_out {
             let _ = h.join();
         }
@@ -2357,11 +2396,12 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
     let mut additions = 0u32;
     let mut deletions = 0u32;
     let mut has_new_commits = false;
-
+    let mut verified = false;
     if let Some(before) = &base_snap
         && let Ok(after) = tc_git::snapshot(&work_dir)
     {
         if let Ok(changes) = tc_git::changes(&work_dir, &before.tree, &after.tree) {
+            verified = before.head == wt_base_commit && after.head == wt_base_commit;
             files_changed = changes.len();
             additions = changes.iter().filter_map(|c| c.additions).sum();
             deletions = changes.iter().filter_map(|c| c.deletions).sum();
@@ -2382,10 +2422,11 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
 
     if let (Some(repo), Some(branch)) = (&wt_repo_root, &wt_branch)
         && files_changed == 0
-        && !has_new_commits
+        && verified && !has_new_commits && wt_base_commit.is_some()
+        && tc_git::worktree::head(&work_dir) == wt_base_commit
+        && tc_git::worktree::remove(repo, &work_dir, false).is_ok()
     {
-        let _ = tc_git::worktree::remove(repo, &work_dir, true);
-        let _ = tc_git::worktree::delete_branch(repo, branch, true);
+        let _ = tc_git::worktree::delete_branch(repo, branch, false);
         emit_log("No file changes — auto-cleaned empty worktree.".into());
         wt_branch = None;
         wt_base_commit = None;
@@ -2440,6 +2481,8 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
             tail_snippet
         };
         (RunStatus::NeedsReview, true, title, body)
+    } else if wt_branch.is_some() {
+        (RunStatus::NeedsReview, true, t("Worktree retained for review").into(), tail_snippet)
     } else if !spec.quiet_when_clean {
         (
             RunStatus::NeedsReview,
@@ -2893,7 +2936,7 @@ impl App {
 
         let now_epoch = now_epoch_secs();
         let run_number = self.automations[idx].next_run_number();
-        let run_id = format!("run-{run_number}-{now_epoch}");
+        let run_id = format!("run-{run_number}-{}", crate::companion::random_token(20));
         let auto = self.automations[idx].clone();
 
         // Build candidate profiles (pinned or auto-failover sorted by fallback order, healthy first).
@@ -3071,6 +3114,7 @@ impl App {
         self.active_automation_runs.insert(
             auto.id.clone(),
             ActiveAutomationRun {
+                stale: false,
                 run_id: run_id.clone(),
                 name: auto.name.clone(),
                 agent: auto.agent,
@@ -3165,6 +3209,7 @@ impl App {
         self.active_automation_runs.insert(
             auto_id.clone(),
             ActiveAutomationRun {
+                stale: false,
                 run_id: run_id.clone(),
                 name: auto_name.clone(),
                 agent: auto.agent,
@@ -3249,7 +3294,7 @@ impl App {
                         branch = Some(wt.branch);
                         base_commit = Some(wt.base_commit);
                     }
-                    Ok(None) => {}
+                    Ok(None) => error = Some(t("Git repository required.").into()),
                     Err(e) => error = Some(e),
                 }
             }
@@ -3667,19 +3712,21 @@ impl App {
         let work_dir = act.work_dir.clone();
         let duration_secs = act.started.elapsed().as_secs();
         let run_since = SystemTime::now().checked_sub(act.started.elapsed() + Duration::from_secs(3));
-        let run_agent = live.auto.agent;
+        let pane = act.live_pane.filter(|p| self.chats.contains_key(p)).and_then(|p| self.panes.get(&p));
+        let run_agent = pane.and_then(|p| p.last_agent).unwrap_or(live.auto.agent);
+        let switched = run_agent != live.auto.agent;
         let run_prompt = live.auto.prompt.clone();
         let pane_id = act.live_pane;
         let secrets = live.secrets.clone();
         let base_snap = live.base_snap.clone();
         let wt_branch = live.worktree_branch.clone();
         let wt_base_commit = live.worktree_base_commit.clone();
-        let account_used = live.account_used.clone();
+        let account_used = pane.and_then(|p| p.active_profile.clone()).unwrap_or_else(|| live.account_used.clone());
         let quiet_when_clean = live.auto.quiet_when_clean;
         let session_mode = live.auto.session_mode;
         let last_session_id = live.auto.last_session_id.clone();
         let hook_message = live.hook_message.clone();
-        let hook_session = live.hook_session.clone();
+        let hook_session = live.hook_session.clone().filter(|_| !switched);
         if let Some(pf) = live.prompt_file.take() {
             remove_prompt_files(&pf);
         }
@@ -3724,7 +3771,7 @@ impl App {
         let session_id = told
             .clone()
             .or(last_session_id)
-            .filter(|s| session_mode == SessionMode::Continue && !s.starts_with("auto-"));
+            .filter(|s| !switched && session_mode == SessionMode::Continue && !s.starts_with("auto-"));
         // This run's own conversation (opened again from the run), found below when no hook
         // told it (Antigravity CLI).
         let run_roots = {
@@ -3966,6 +4013,7 @@ impl App {
                 }
             }
             AutomationMsg::Finished { auto_id, run_id, outcome } => {
+                let valid = self.active_automation_runs.get(&auto_id).is_some_and(|r| r.run_id == run_id && !r.stale);
                 let (queued, finished_mcp_pane) = if self
                     .active_automation_runs
                     .get(&auto_id)
@@ -3984,7 +4032,7 @@ impl App {
                 let mut notify_info: Option<(String, String, String)> = None;
                 let mut live_conversation: Option<(tc_core::PaneId, String)> = None;
                 if let Some(a) = self.automations.iter_mut().find(|x| x.id == auto_id) {
-                    match (&outcome.session_id, outcome.status) {
+                    match (outcome.session_id.as_ref().filter(|_| valid), outcome.status) {
                         // A run that failed on the conversation it resumed (gone, or from
                         // another agent) does not hand it on: the next run starts or picks the
                         // latest one instead of failing the same way.
@@ -4025,7 +4073,8 @@ impl App {
                     pane.agent_session = Some(sid);
                 }
                 self.mark_automations_dirty();
-                let notify_ok = self.settings.notifications.done || self.settings.notifications.failed;
+                let n = &self.settings.notifications;
+                let notify_ok = if outcome.status == RunStatus::Failed { n.failed } else { n.done };
                 if let Some((name, proj, title)) = notify_info
                     && !self.window_focused
                     && notify_ok
@@ -4284,8 +4333,8 @@ impl App {
         if draft.prompt.trim().is_empty() {
             return Err("Write a prompt or command for this automation.".into());
         }
-        if draft.project_path.as_os_str().is_empty() {
-            return Err("Choose a project folder first.".into());
+        if draft.project_path.as_os_str().is_empty() || !self.projects.iter().any(|p| p.path == draft.project_path) {
+            return Err(t("Choose a project folder first.").into());
         }
         let model = draft.model();
         if model.as_ref().is_some_and(|m| !m.valid_for(draft.agent)) {
@@ -4304,7 +4353,9 @@ impl App {
             if let Some(slot) = self.automations.iter_mut().find(|a| a.id == edit_id) {
                 // Another agent or folder cannot resume this one's conversation.
                 if slot.agent != draft.agent || slot.project_path != draft.project_path
+                    || slot.session_mode != draft.session_mode || slot.workspace_mode != draft.workspace_mode
                     || slot.profile_id != draft.profile_id || slot.model != model {
+                    if let Some(r) = self.active_automation_runs.get_mut(&edit_id) { r.stale = true; }
                     slot.last_session_id = None;
                 }
                 slot.name = name.to_string();
@@ -4323,9 +4374,6 @@ impl App {
                 slot.overlap = draft.overlap;
                 slot.timeout_mins = draft.timeout_mins.max(1);
                 slot.missed = draft.missed;
-                if run_now {
-                    slot.enabled = true;
-                }
                 slot.recompute_next(now);
                 slot.pause_if_spent();
             }
@@ -4348,7 +4396,7 @@ impl App {
                 model,
                 schedule,
                 prompt: draft.prompt.trim().to_string(),
-                enabled: run_now || draft.enabled,
+                enabled: draft.enabled,
                 execution_mode: draft.execution_mode,
                 session_mode: draft.session_mode,
                 workspace_mode: draft.workspace_mode,
@@ -4411,6 +4459,9 @@ mod tests {
 
     #[test]
     fn cron_parser_handles_ranges_steps_lists_and_rejects_invalid() {
+        let monday = CronExpr::parse("0 9 */1 * 1").unwrap();
+        assert!(monday.matches_day(1, 1, 1));
+        assert!(!monday.matches_day(1, 2, 2));
         let c = CronExpr::parse("*/15 9-17 * * 1-5").unwrap();
         assert!(c.minutes.contains(&0) && c.minutes.contains(&15) && c.minutes.contains(&45) && !c.minutes.contains(&10));
         assert!(c.hours.contains(&9) && c.hours.contains(&17) && !c.hours.contains(&18));
@@ -4474,6 +4525,24 @@ mod tests {
         assert_eq!(d2.time_text, "240");
         assert_eq!(d2.workspace_mode, WorkspaceMode::ProjectDir);
         assert_eq!(d2.session_mode, SessionMode::Continue);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_output_does_not_hold_automation_open() {
+        use std::io::{Read, Write};
+        let (mut inherited, output) = std::os::unix::net::UnixStream::pair().unwrap();
+        inherited.write_all(b"last line").unwrap();
+        let deadline = Arc::new(std::sync::OnceLock::new());
+        deadline.set(Instant::now() + Duration::from_millis(150)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut log = String::new();
+            RunPipe(output, deadline).read_to_string(&mut log).unwrap();
+            let _ = tx.send(log);
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "last line");
+        drop(inherited);
     }
 
     #[test]
@@ -5039,6 +5108,10 @@ mod tests {
         d.apply_natural_language();
         assert_eq!(d.agent, AgentKind::Claude, "TypeScript is not a shell script");
         assert_eq!(d.execution_mode, ExecutionMode::LiveSession);
+        d.nl_input = "Every day at 9am run lint using opencode".into();
+        d.apply_natural_language();
+        assert_eq!(d.agent, AgentKind::OpenCode);
+        assert_eq!(d.execution_mode, ExecutionMode::Background);
 
         let mut d = AutomationDraft::new_for(PathBuf::from("/tmp/demo"), "demo".into());
         d.nl_input = "Run a bash script to clean caches every 2 hours".into();
