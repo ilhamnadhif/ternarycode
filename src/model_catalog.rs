@@ -412,176 +412,6 @@ fn hidden(item: &Value) -> bool {
         || matches!(item["visibility"].as_str(), Some("hide" | "hidden" | "unlisted"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tc_agent::integrate::model_command;
-
-    #[test]
-    fn devin_resolves_real_uids_without_upgrading_speed_or_level() {
-        let raw = json!({"families":[{"family_label":"SWE-2.1","slug":"swe-2.1","aliases":["swe"],"variants":[
-            {"model_uid":"swe-2-1-high-lightning","label":"SWE-2.1 Ultrafast High"},
-            {"model_uid":"swe-2-1","label":"SWE-2.1"},
-            {"model_uid":"swe-2-1-high","label":"SWE-2.1 High"},
-            {"model_uid":"swe-2-1-xhigh","label":"SWE-2.1 XHigh"},
-            {"model_uid":"bad;cmd","label":"invalid"}
-        ]}]});
-        let c = Catalog::parse(AgentKind::Devin, &raw.to_string()).unwrap();
-        assert_eq!(c.models.len(), 4);
-        for (name, level) in [("swe 2.1 high", None), ("SWE-2.1", Some("High")), ("swe-2-1-high", Some("high")), ("swe", Some("high"))] {
-            let (id, flag) = c.resolve(name, level).unwrap();
-            assert_eq!(id, "swe-2-1-high");
-            assert_eq!(model_command(AgentKind::Devin, "devin --model old --effort low", Some(&id), flag.as_deref()), "devin --model swe-2-1-high");
-        }
-        assert!(c.resolve("swe-2-1-xhigh", Some("high")).is_err());
-        assert!(c.resolve("swe-2.1", Some("max")).is_err());
-        assert!(c.resolve("swe-2.1 high;echo", None).is_err());
-        assert_eq!(c.list("swe 2.1 high", None)["models"].as_array().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn legacy_discovery_keeps_standalone_tiers_separate_from_composites() {
-        let raw = json!({"families":[{"variants":[
-            {"model_uid":"fusion-claude-sonnet-5-5-low-sidekick-swe-2-1-medium"},
-            {"model_uid":"claude-sonnet-5-low"},
-            {"model_uid":"claude-sonnet-5-5-low"},
-            {"model_uid":"swe-2-1-low"}
-        ]}]});
-        let c = Catalog::parse(AgentKind::Devin, &raw.to_string()).unwrap();
-        assert_eq!(c.list("claude-sonnet-5-5-low", None)["models"].as_array().unwrap().len(), 1);
-        assert_eq!(c.list("sonnet", None)["models"].as_array().unwrap().len(), 3);
-        for (query, effort, expected) in [
-            ("sonnet-5.5-low", Some("low"), "claude-sonnet-5-5-low"),
-            ("Sonnet 5.5", Some("low"), "claude-sonnet-5-5-low"),
-            ("SWE 2.1 Low", None, "swe-2-1-low"),
-            ("fusion-claude-sonnet-5-5-low-sidekick-swe-2-1-medium", None, &c.models[0].id[..]),
-        ] {
-            let data = c.legacy_list(query, effort, None);
-            let rows = data["models"].as_array().unwrap();
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0]["id"], expected);
-        }
-        assert_eq!(c.legacy_list("unavailable", None, None)["models"], json!([]));
-    }
-
-    #[test]
-    fn hidden_models_and_unknown_local_names_are_not_choices() {
-        let raw = json!({"families":[{"variants":[
-            {"model_uid":"old","is_available":false},{"model_uid":"private","hidden":true}
-        ]}]});
-        assert!(Catalog::parse(AgentKind::Devin, &raw.to_string()).unwrap().models.is_empty());
-        assert!(Catalog::parse(AgentKind::Devin, "{}").is_none());
-        for (provider, id) in [(AgentKind::Claude, "claude-unknown"), (AgentKind::Gemini, "gemini-hydrogen")] {
-            assert!(Catalog::local(provider, &Value::Null).resolve(id, None).is_err());
-        }
-    }
-
-    #[test]
-    fn model_search_distinguishes_no_match_from_an_empty_catalog() {
-        let raw = "gemini-helium-high\tGemini Helium (High)\ngemini-4-hydrogen-low\tGemini Hydrogen (Low)\n";
-        let c = Catalog::parse(AgentKind::Antigravity, raw).unwrap();
-        let miss = c.list("news research browser web search", Some("agy1"));
-        assert_eq!(miss["matched"], 0);
-        assert_eq!(miss["total"], 2);
-        assert_eq!(miss["profile"], "agy1");
-        assert_eq!(miss["models"], c.list("", None)["models"]);
-        assert!(miss["next"].as_str().unwrap().contains("full catalog"));
-        assert!(c.resolve("news research browser web search", None).is_err());
-        let hit = c.list("hydrogen low", None);
-        assert_eq!(hit["matched"], 1);
-        assert_eq!(hit["models"][0]["id"], "gemini-4-hydrogen-low");
-        assert!(hit.get("next").is_none());
-        let large = (0..13).map(|i| format!("gemini-{i}-low\tModel {i}\n")).collect::<String>();
-        let miss = Catalog::parse(AgentKind::Antigravity, &large).unwrap().list("missing", None);
-        assert_eq!(miss["models"], json!([]));
-        assert_eq!(miss["total"], 13);
-        assert!(miss["next"].as_str().unwrap().contains("Retry"));
-        let empty = Catalog::parse(AgentKind::Antigravity, "").unwrap().list("missing", None);
-        assert_eq!(empty["total"], 0);
-        assert!(empty.get("next").is_none());
-    }
-
-    #[test]
-    fn hydrogen_high_is_not_the_device_default_and_ambiguous_versions_need_a_choice() {
-        let raw = "Fetching available models...\ngemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n";
-        let c = Catalog::parse(AgentKind::Antigravity, raw).unwrap();
-        for (name, level) in [("gemini-hydrogen", Some("high")), ("Gemini Hydrogen High", None), ("Gemini 4 Hydrogen (High)", None)] {
-            let (id, flag) = c.resolve(name, level).unwrap();
-            assert_eq!(model_command(AgentKind::Antigravity, "agy --effort=xhigh -m old --model other", Some(&id), flag.as_deref()),
-                "agy --model gemini-4-hydrogen-high");
-        }
-        assert!(c.resolve("gemini-hydrogen", None).is_err());
-        assert!(c.resolve("gemini-hydrogen", Some("max")).is_err());
-        let next = Catalog::parse(AgentKind::Antigravity, &format!("{raw}gemini-5-hydrogen-high\tGemini 5 Hydrogen (High)")).unwrap();
-        assert!(next.resolve("gemini-hydrogen", Some("high")).is_err());
-        let actual = agy_footer("    auto  \u{b7} Gemini 4 Hydrogen \u{b7} xhigh").unwrap();
-        assert!(!tier_mismatch("gemini-4-hydrogen-low", "gemini-hydrogen-low"));
-        assert!(tier_mismatch("gemini-4-hydrogen-high", "gemini-hydrogen-low"));
-        assert!(tier_mismatch("gemini-4-hydrogen-high", &actual));
-        assert!(!tier_mismatch("gemini-4-hydrogen-xhigh", &actual));
-        assert!(agy_footer("Gemini 4 Hydrogen (High)").is_none());
-        let actual = devin_footer("SWE-2.1 High                     ctrl+o to cycle modes").unwrap();
-        assert!(tier_mismatch("swe-2-1-xhigh", &actual));
-        assert!(!tier_mismatch("swe-2-1-high", &actual));
-        assert!(devin_footer("Task: use SWE-2.1 High").is_none());
-        assert!(devin_footer("SWE-2.1 Ultrafast High    shortcuts").is_none());
-        assert_eq!(devin_footer("SWE-2.1 Low \u{b7} bypass        ctrl+v to paste image").as_deref(), Some("swe-2-1-low"));
-    }
-
-    #[test]
-    fn opencode_capabilities_are_per_provider_and_unknown_is_not_false() {
-        let raw = r#"deepseek/model
-{"providerID":"deepseek","id":"model","capabilities":{"toolcall":true},
- "variants":{"low":{},"high":{},"max":{},"xhigh":{"disabled":true}}}
-other/model
-{"providerID":"other","id":"model","capabilities":{"toolcall":false},"options":{"key":"private"}}
-old/model
-"#;
-        let c = Catalog::parse(AgentKind::OpenCode, raw).unwrap();
-        assert!(c.resolve("deepseek/model", Some("low")).is_ok());
-        assert!(c.resolve("deepseek/model", Some("xhigh")).is_err());
-        assert!(c.resolve("other/model", Some("low")).is_err());
-        let out = c.list("model", None);
-        assert_eq!(out["models"][0]["tool_calls"], true);
-        assert_eq!(out["models"][1]["tool_calls"], false);
-        assert!(out["models"][2]["tool_calls"].is_null());
-        assert!(!out.to_string().contains("private"));
-        let help = cli_capabilities("  opencode mcp   manage servers\n  --auto     Auto\n  -m, --model  [default: private]\n  examples: --variant", "opencode");
-        assert_eq!(help["commands"], json!(["mcp"]));
-        assert_eq!(help["flags"], json!(["--auto","--model"]));
-        assert!(!help.to_string().contains("private"));
-    }
-
-    #[test]
-    fn codex_uses_visibility_and_per_model_levels_instead_of_a_global_limit() {
-        let raw = json!({"models":[{"slug":"private","visibility":"hide"},{"slug":"gpt-luna","visibility":"list",
-            "supported_reasoning_levels":[{"effort":"max"},{"effort":"low"}]}, {"slug":"other","supported_reasoning_levels":[]}]});
-        let c = Catalog::parse(AgentKind::Codex, &raw.to_string()).unwrap();
-        assert!(c.resolve("private", None).is_err());
-        assert!(c.resolve("other", Some("low")).is_err());
-        assert!(c.resolve("gpt-luna", Some("xhigh")).is_err());
-        let (id, level) = c.resolve("GPT Luna", Some("max")).unwrap();
-        assert_eq!(model_command(AgentKind::Codex, "codex -m old -c 'model_reasoning_effort=\"high\"' --config=model=old -c other=1",
-            Some(&id), level.as_deref()), "codex -c other=1 --model gpt-luna -c model_reasoning_effort=max");
-    }
-
-    #[test]
-    fn local_aliases_restrictions_and_opencode_ids() {
-        let c = Catalog::local(AgentKind::Claude, &json!({"availableModels":["sonnet","haiku"]}));
-        assert!(c.resolve("sonnet", Some("high")).is_ok());
-        assert!(c.resolve("haiku", Some("max")).is_err());
-        assert!(c.resolve("claude-opus-5", None).is_err());
-        let c = Catalog::local(AgentKind::Gemini, &json!({"model":{"name":"gemini-example"}}));
-        assert!(c.resolve("gemini-example", None).is_ok());
-        assert!(c.resolve("auto", Some("high")).is_err());
-        let c = Catalog::parse(AgentKind::OpenCode, "provider/model\nother/model\n").unwrap();
-        assert!(c.resolve("provider/model", None).is_ok());
-        assert!(c.resolve("model", None).is_err());
-        assert!(c.resolve("other/model", Some("high")).is_err());
-        for agent in AgentKind::ALL { assert!(Catalog::parse(agent, "not signed in").is_none()); }
-    }
-}
-
 pub type Lookup = oneshot::Receiver<Result<Catalog, String>>;
 
 #[derive(Default)]
@@ -809,4 +639,174 @@ async fn probe(cmd: std::process::Command) -> Option<String> {
     child.stdout.take()?.take(MAX + 1).read_to_string(&mut raw).await.ok()?;
     if raw.len() as u64 > MAX || !child.wait().await.ok()?.success() { return None; }
     Some(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tc_agent::integrate::model_command;
+
+    #[test]
+    fn devin_resolves_real_uids_without_upgrading_speed_or_level() {
+        let raw = json!({"families":[{"family_label":"SWE-2.1","slug":"swe-2.1","aliases":["swe"],"variants":[
+            {"model_uid":"swe-2-1-high-lightning","label":"SWE-2.1 Ultrafast High"},
+            {"model_uid":"swe-2-1","label":"SWE-2.1"},
+            {"model_uid":"swe-2-1-high","label":"SWE-2.1 High"},
+            {"model_uid":"swe-2-1-xhigh","label":"SWE-2.1 XHigh"},
+            {"model_uid":"bad;cmd","label":"invalid"}
+        ]}]});
+        let c = Catalog::parse(AgentKind::Devin, &raw.to_string()).unwrap();
+        assert_eq!(c.models.len(), 4);
+        for (name, level) in [("swe 2.1 high", None), ("SWE-2.1", Some("High")), ("swe-2-1-high", Some("high")), ("swe", Some("high"))] {
+            let (id, flag) = c.resolve(name, level).unwrap();
+            assert_eq!(id, "swe-2-1-high");
+            assert_eq!(model_command(AgentKind::Devin, "devin --model old --effort low", Some(&id), flag.as_deref()), "devin --model swe-2-1-high");
+        }
+        assert!(c.resolve("swe-2-1-xhigh", Some("high")).is_err());
+        assert!(c.resolve("swe-2.1", Some("max")).is_err());
+        assert!(c.resolve("swe-2.1 high;echo", None).is_err());
+        assert_eq!(c.list("swe 2.1 high", None)["models"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn legacy_discovery_keeps_standalone_tiers_separate_from_composites() {
+        let raw = json!({"families":[{"variants":[
+            {"model_uid":"fusion-claude-sonnet-5-5-low-sidekick-swe-2-1-medium"},
+            {"model_uid":"claude-sonnet-5-low"},
+            {"model_uid":"claude-sonnet-5-5-low"},
+            {"model_uid":"swe-2-1-low"}
+        ]}]});
+        let c = Catalog::parse(AgentKind::Devin, &raw.to_string()).unwrap();
+        assert_eq!(c.list("claude-sonnet-5-5-low", None)["models"].as_array().unwrap().len(), 1);
+        assert_eq!(c.list("sonnet", None)["models"].as_array().unwrap().len(), 3);
+        for (query, effort, expected) in [
+            ("sonnet-5.5-low", Some("low"), "claude-sonnet-5-5-low"),
+            ("Sonnet 5.5", Some("low"), "claude-sonnet-5-5-low"),
+            ("SWE 2.1 Low", None, "swe-2-1-low"),
+            ("fusion-claude-sonnet-5-5-low-sidekick-swe-2-1-medium", None, &c.models[0].id[..]),
+        ] {
+            let data = c.legacy_list(query, effort, None);
+            let rows = data["models"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["id"], expected);
+        }
+        assert_eq!(c.legacy_list("unavailable", None, None)["models"], json!([]));
+    }
+
+    #[test]
+    fn hidden_models_and_unknown_local_names_are_not_choices() {
+        let raw = json!({"families":[{"variants":[
+            {"model_uid":"old","is_available":false},{"model_uid":"private","hidden":true}
+        ]}]});
+        assert!(Catalog::parse(AgentKind::Devin, &raw.to_string()).unwrap().models.is_empty());
+        assert!(Catalog::parse(AgentKind::Devin, "{}").is_none());
+        for (provider, id) in [(AgentKind::Claude, "claude-unknown"), (AgentKind::Gemini, "gemini-hydrogen")] {
+            assert!(Catalog::local(provider, &Value::Null).resolve(id, None).is_err());
+        }
+    }
+
+    #[test]
+    fn model_search_distinguishes_no_match_from_an_empty_catalog() {
+        let raw = "gemini-helium-high\tGemini Helium (High)\ngemini-4-hydrogen-low\tGemini Hydrogen (Low)\n";
+        let c = Catalog::parse(AgentKind::Antigravity, raw).unwrap();
+        let miss = c.list("news research browser web search", Some("agy1"));
+        assert_eq!(miss["matched"], 0);
+        assert_eq!(miss["total"], 2);
+        assert_eq!(miss["profile"], "agy1");
+        assert_eq!(miss["models"], c.list("", None)["models"]);
+        assert!(miss["next"].as_str().unwrap().contains("full catalog"));
+        assert!(c.resolve("news research browser web search", None).is_err());
+        let hit = c.list("hydrogen low", None);
+        assert_eq!(hit["matched"], 1);
+        assert_eq!(hit["models"][0]["id"], "gemini-4-hydrogen-low");
+        assert!(hit.get("next").is_none());
+        let large = (0..13).map(|i| format!("gemini-{i}-low\tModel {i}\n")).collect::<String>();
+        let miss = Catalog::parse(AgentKind::Antigravity, &large).unwrap().list("missing", None);
+        assert_eq!(miss["models"], json!([]));
+        assert_eq!(miss["total"], 13);
+        assert!(miss["next"].as_str().unwrap().contains("Retry"));
+        let empty = Catalog::parse(AgentKind::Antigravity, "").unwrap().list("missing", None);
+        assert_eq!(empty["total"], 0);
+        assert!(empty.get("next").is_none());
+    }
+
+    #[test]
+    fn hydrogen_high_is_not_the_device_default_and_ambiguous_versions_need_a_choice() {
+        let raw = "Fetching available models...\ngemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n";
+        let c = Catalog::parse(AgentKind::Antigravity, raw).unwrap();
+        for (name, level) in [("gemini-hydrogen", Some("high")), ("Gemini Hydrogen High", None), ("Gemini 4 Hydrogen (High)", None)] {
+            let (id, flag) = c.resolve(name, level).unwrap();
+            assert_eq!(model_command(AgentKind::Antigravity, "agy --effort=xhigh -m old --model other", Some(&id), flag.as_deref()),
+                "agy --model gemini-4-hydrogen-high");
+        }
+        assert!(c.resolve("gemini-hydrogen", None).is_err());
+        assert!(c.resolve("gemini-hydrogen", Some("max")).is_err());
+        let next = Catalog::parse(AgentKind::Antigravity, &format!("{raw}gemini-5-hydrogen-high\tGemini 5 Hydrogen (High)")).unwrap();
+        assert!(next.resolve("gemini-hydrogen", Some("high")).is_err());
+        let actual = agy_footer("    auto  \u{b7} Gemini 4 Hydrogen \u{b7} xhigh").unwrap();
+        assert!(!tier_mismatch("gemini-4-hydrogen-low", "gemini-hydrogen-low"));
+        assert!(tier_mismatch("gemini-4-hydrogen-high", "gemini-hydrogen-low"));
+        assert!(tier_mismatch("gemini-4-hydrogen-high", &actual));
+        assert!(!tier_mismatch("gemini-4-hydrogen-xhigh", &actual));
+        assert!(agy_footer("Gemini 4 Hydrogen (High)").is_none());
+        let actual = devin_footer("SWE-2.1 High                     ctrl+o to cycle modes").unwrap();
+        assert!(tier_mismatch("swe-2-1-xhigh", &actual));
+        assert!(!tier_mismatch("swe-2-1-high", &actual));
+        assert!(devin_footer("Task: use SWE-2.1 High").is_none());
+        assert!(devin_footer("SWE-2.1 Ultrafast High    shortcuts").is_none());
+        assert_eq!(devin_footer("SWE-2.1 Low \u{b7} bypass        ctrl+v to paste image").as_deref(), Some("swe-2-1-low"));
+    }
+
+    #[test]
+    fn opencode_capabilities_are_per_provider_and_unknown_is_not_false() {
+        let raw = r#"deepseek/model
+{"providerID":"deepseek","id":"model","capabilities":{"toolcall":true},
+ "variants":{"low":{},"high":{},"max":{},"xhigh":{"disabled":true}}}
+other/model
+{"providerID":"other","id":"model","capabilities":{"toolcall":false},"options":{"key":"private"}}
+old/model
+"#;
+        let c = Catalog::parse(AgentKind::OpenCode, raw).unwrap();
+        assert!(c.resolve("deepseek/model", Some("low")).is_ok());
+        assert!(c.resolve("deepseek/model", Some("xhigh")).is_err());
+        assert!(c.resolve("other/model", Some("low")).is_err());
+        let out = c.list("model", None);
+        assert_eq!(out["models"][0]["tool_calls"], true);
+        assert_eq!(out["models"][1]["tool_calls"], false);
+        assert!(out["models"][2]["tool_calls"].is_null());
+        assert!(!out.to_string().contains("private"));
+        let help = cli_capabilities("  opencode mcp   manage servers\n  --auto     Auto\n  -m, --model  [default: private]\n  examples: --variant", "opencode");
+        assert_eq!(help["commands"], json!(["mcp"]));
+        assert_eq!(help["flags"], json!(["--auto","--model"]));
+        assert!(!help.to_string().contains("private"));
+    }
+
+    #[test]
+    fn codex_uses_visibility_and_per_model_levels_instead_of_a_global_limit() {
+        let raw = json!({"models":[{"slug":"private","visibility":"hide"},{"slug":"gpt-luna","visibility":"list",
+            "supported_reasoning_levels":[{"effort":"max"},{"effort":"low"}]}, {"slug":"other","supported_reasoning_levels":[]}]});
+        let c = Catalog::parse(AgentKind::Codex, &raw.to_string()).unwrap();
+        assert!(c.resolve("private", None).is_err());
+        assert!(c.resolve("other", Some("low")).is_err());
+        assert!(c.resolve("gpt-luna", Some("xhigh")).is_err());
+        let (id, level) = c.resolve("GPT Luna", Some("max")).unwrap();
+        assert_eq!(model_command(AgentKind::Codex, "codex -m old -c 'model_reasoning_effort=\"high\"' --config=model=old -c other=1",
+            Some(&id), level.as_deref()), "codex -c other=1 --model gpt-luna -c model_reasoning_effort=max");
+    }
+
+    #[test]
+    fn local_aliases_restrictions_and_opencode_ids() {
+        let c = Catalog::local(AgentKind::Claude, &json!({"availableModels":["sonnet","haiku"]}));
+        assert!(c.resolve("sonnet", Some("high")).is_ok());
+        assert!(c.resolve("haiku", Some("max")).is_err());
+        assert!(c.resolve("claude-opus-5", None).is_err());
+        let c = Catalog::local(AgentKind::Gemini, &json!({"model":{"name":"gemini-example"}}));
+        assert!(c.resolve("gemini-example", None).is_ok());
+        assert!(c.resolve("auto", Some("high")).is_err());
+        let c = Catalog::parse(AgentKind::OpenCode, "provider/model\nother/model\n").unwrap();
+        assert!(c.resolve("provider/model", None).is_ok());
+        assert!(c.resolve("model", None).is_err());
+        assert!(c.resolve("other/model", Some("high")).is_err());
+        for agent in AgentKind::ALL { assert!(Catalog::parse(agent, "not signed in").is_none()); }
+    }
 }
