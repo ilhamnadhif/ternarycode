@@ -222,14 +222,14 @@ impl App {
             _ if isolated && self.settings.integration(agent) == tc_core::model::Integration::Installed => None,
             _ => Some(self.per_launch && self.browser_tools_status(agent).0),
         };
-        let permission_flag = if agent == AgentKind::OpenCode { Some("--auto") }
+        let permission_flag = if tc_chat::supported(agent) { None } else if agent == AgentKind::OpenCode { Some("--auto") }
             else { tc_agent::sessions::skip_permissions_flag(agent) };
         json!({"provider":target.provider_id(),"name":target.preset.name,"installed":installed,
             "os":std::env::consts::OS,"architecture":std::env::consts::ARCH,"model_discovery":models,
             "selected_profile":profile.map(|p| &p.id),"profiles":accounts,"login_scope":login,"login_verified":false,
             "config_present":config.map(|p| p.is_file()),"preset_environment":!target.preset.env.is_empty(),
             "profile_environment":profile.is_some_and(|p| !p.extra_env.is_empty() || p.api_key.is_some()),
-            "worker_full_access_requested":permission_flag.map(|_| true),"worker_updates":updates,
+            "worker_full_access_requested":if tc_chat::supported(agent) {Some(false)} else {permission_flag.map(|_| true)}, "permission_policy":"inherit, capped at standard provider permissions","worker_updates":updates,
             "worker_permission_flag":permission_flag,
             "mcp_configured":mcp, "mcp_connection":"unknown", "tool_execution_verified":false,
             "browser_enabled":self.settings.browser_agents, "terminal_questions":false, "native_chat":tc_chat::supported(agent),

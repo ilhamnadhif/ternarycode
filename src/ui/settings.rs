@@ -73,7 +73,7 @@ const NAV: [Option<(SettingsPage, &str, &str)>; 13] = [
 /// accounts and presets, is matched by `App::page_matches`).
 fn page_rows(page: SettingsPage) -> &'static [&'static str] {
     match page {
-        SettingsPage::General => &["Command line", "Data folder", "Worktrees", "Where new worktrees go", "Branch names start with", "When a branch is merged"],
+        SettingsPage::General => &["Delegated agents", "Daily token limit", "Daily cost limit", "Parallel tasks", "Recovery", "Estimated USD per million tokens", "Command line", "Data folder", "Worktrees", "Where new worktrees go", "Branch names start with", "When a branch is merged"],
         SettingsPage::Appearance => &[
             "Theme",
             "Surface palette",
@@ -792,6 +792,43 @@ impl App {
                 if kit::button_ex(ui, kit::Kind::Secondary, None, label, true).clicked() {
                     crate::platform::reveal(crate::paths::data_dir());
                 }
+            });
+        });
+
+        let usage = &self.team.usage;
+        let spent = if usage.unpriced_tokens == 0 {
+            tf("Today · {} tokens · ${}", &[&usage.tokens.to_string(), &format!("{:.4}", usage.usd)])
+        } else {
+            tf("Today · {} tokens · {} unpriced", &[&usage.tokens.to_string(), &usage.unpriced_tokens.to_string()])
+        };
+        let price_note = if self.settings.delegation.daily_usd > 0.0 && self.settings.delegation.usd_per_million <= 0.0 {
+            t("Set a rate here or on each task before launching.")
+        } else {
+            t("Used when a provider does not report cost.")
+        };
+        let labels = [
+            (t("Parallel tasks"),t("Maximum concurrent assignments across projects.")),
+            (t("Recovery"),t("Resume opted-in work after restart. Retrying can repeat tools.")),
+            (t("Daily token limit"), t("All delegated agents. Zero disables the limit.")),
+            (t("Daily cost limit"),t("USD at reported usage. Zero disables the limit.")),
+            (t("Estimated USD per million tokens"),price_note),
+        ];
+        let limits = &mut self.settings.delegation;
+        section(ui, search, Some(t("Delegated agents")), Some(&spent), &labels, |c| {
+            c.row(labels[0].0, labels[0].1, |ui| {
+                ui.add(egui::DragValue::new(&mut limits.parallel).range(1..=32));
+            });
+            c.row(labels[1].0, labels[1].1, |ui| {
+                kit::switch(ui, &mut limits.recover);
+            });
+            c.row(labels[2].0, labels[2].1, |ui| {
+                ui.add(egui::DragValue::new(&mut limits.daily_tokens).speed(1000).range(0..=1_000_000_000));
+            });
+            c.row(labels[3].0, labels[3].1, |ui| {
+                ui.add(egui::DragValue::new(&mut limits.daily_usd).speed(0.05).range(0.0..=1_000_000.0).prefix("$"));
+            });
+            c.row(labels[4].0, labels[4].1, |ui| {
+                ui.add(egui::DragValue::new(&mut limits.usd_per_million).speed(0.05).range(0.0..=1_000_000.0).prefix("$"));
             });
         });
 

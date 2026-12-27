@@ -705,6 +705,16 @@ impl App {
     }
 
     /// Check both before starting removal and before discarding the panes.
+    /// Workers started inside a worktree are siblings in the sidebar but
+    /// must integrate back into the actual source branch.
+    pub(crate) fn merge_destination(&self, id: ProjectId) -> Option<&Project> {
+        let child = self.project(id)?;
+        let base = &child.worktree.as_ref()?.base;
+        self.projects.iter().find(|p| p.id != id && p.parent == child.parent
+            && p.worktree.as_ref().is_some_and(|wt| &wt.branch == base))
+            .or_else(|| self.project(child.parent?))
+    }
+
     pub(crate) fn worktree_has_drafts(&self, id: ProjectId) -> bool {
         self.editors.get(&id).is_some_and(|e| e.files.iter().any(|f| f.dirty() && !f.read_only))
             || self.project(id).is_some_and(|p| p.panes().iter().filter_map(|i| self.chats.get(i))
@@ -791,6 +801,10 @@ impl App {
     /// Commits all uncommitted files in the worktree off the UI thread, then notifies
     /// [`App::on_worktree_committed_for_merge`] to proceed into `git merge`.
     pub fn commit_and_merge_worktree(&mut self, id: ProjectId, message: String) {
+        if self.worktree_has_drafts(id) {
+            self.on_worktree_committed_for_merge(&self.ctx.clone(), id, Err(t("Save files and finish chats and drafts first.").into()));
+            return;
+        }
         let Some((dir, branch)) = self.project(id).and_then(|p| Some((p.path.clone(), p.worktree.as_ref()?.branch.clone()))) else {
             return;
         };
@@ -820,7 +834,7 @@ impl App {
                 self.refresh_git(id);
                 self.toast_with(ToastKind::Ok, tf("Committed {} in {}.", &[&short, &name]), None);
                 if waiting_in_dialog {
-                    ctx.data_mut(|d| d.remove::<(usize, u32, u32)>(egui::Id::new(("merge-stat", id))));
+                    Self::clear_merge_preview(ctx, id);
                     self.dialog = None;
                     self.merge_worktree_now(ctx, id);
                 }
@@ -838,26 +852,153 @@ impl App {
         }
     }
 
-    /// Types `git merge --no-ff --no-edit ‹branch›` in a new tab of the worktree's project, so the
+    /// Types `git merge --no-ff --no-edit --no-overwrite-ignore ‹commit›` in a new tab of the worktree's project, so the
     /// merge and any conflict are seen and handled in a terminal (git's own message, no editor
     /// opening in the pane).
     pub fn merge_worktree_now(&mut self, ctx: &egui::Context, id: ProjectId) {
         let Some(p) = self.project(id) else { return };
-        let (Some(parent), Some(w)) = (p.parent, &p.worktree) else { return };
-        if git::current_branch(&p.path).as_ref() != Some(&w.branch)
+        let Some(repo) = self.merge_destination(id).map(|p| p.path.clone()) else { return };
+        if self.worktree_has_drafts(id) {
+            self.toast_err(t("Save files and finish chats and drafts first.").into());
+            return;
+        }
+        let path = p.path.clone();
+        let (tx, ctx) = (self.app_tx.clone(), ctx.clone());
+        self.rt.spawn_blocking(move || {
+            let check = (|| {
+                let base = git::head(&repo).ok_or(t("Missing base commit"))?;
+                let head = git::head(&path).ok_or(t("Missing worktree commit"))?;
+                if !git::dirty_files(&repo)?.is_empty() { return Err(t("Commit or stash changes in the base project first.").into()); }
+                let conflicts = git::merge_conflicts(&repo, &base, &head, Some(&repo))?;
+                if !conflicts.is_empty() {
+                    return Err(tf("Resolve conflicts in the worktree first · {}", &[&conflicts.join(", ")]));
+                }
+                Ok((base, head))
+            })();
+            let _ = tx.send(AppMsg::MergeChecked(id, check));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn merge_checked(&mut self, ctx: &egui::Context, id: ProjectId, base: &str, head: &str) {
+        let Some(p) = self.project(id) else { return };
+        let (Some(parent), Some(w)) = (self.merge_destination(id).map(|r| r.id), &p.worktree) else { return };
+        if git::head(&p.path).as_deref() != Some(head)
+            || self.project(parent).and_then(|r| git::head(&r.path)).as_deref() != Some(base)
+            || git::current_branch(&p.path).as_ref() != Some(&w.branch)
             || self.project(parent).and_then(|r| git::current_branch(&r.path)).as_ref() != Some(&w.base)
         {
             self.toast_err(t("Check out the worktree branch and base.").into());
             return;
         }
-        let branch = format!("refs/heads/{}", w.branch);
         self.dispatch(ctx, Action::SelectProject(parent));
         self.dispatch(ctx, Action::NewTab);
         if let Some(pane) = self.current_pane()
             && let Some(p) = self.panes.get_mut(&pane)
         {
-            p.type_command(format!("git merge --no-ff --no-edit {}", crate::ship::quote(&branch)));
+            p.type_command(format!("git merge --no-ff --no-edit --no-overwrite-ignore {head}"));
         }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TestOptions {
+    pub enabled: bool,
+    pub command: String,
+    pub cleanup: bool,
+}
+
+impl App {
+    pub(crate) fn can_clean_worker(&self,id: ProjectId) -> bool {
+        let Some(project) = self.project(id) else { return false };
+        let panes = project.panes();
+        let [child] = panes.as_slice() else { return false };
+        self.team.state(*child) == Some("done") && self.team.read_only(*child)
+            && !self.panes.keys().any(|other| self.team.dependencies(*other).contains(child))
+            && project.panel.pages.is_empty() && !self.worktree_has_drafts(id)
+            && !self.panes.values().any(|p| p.project == id && p.id != *child)
+    }
+
+    pub(crate) fn test_and_merge(&mut self, id: ProjectId, options: &TestOptions) {
+        let Some(project) = self.project(id) else { return };
+        let Some(target) = self.merge_destination(id) else { return };
+        let Some(wt) = project.worktree.clone() else { return };
+        if self.worktree_has_drafts(id) || self.worktree_has_drafts(target.id) {
+            self.toast_err(t("Save edits and finish pending work before testing.").into());
+            return;
+        }
+        let Some((program,args)) = tc_chat::split_command_line(options.command.trim()) else { return };
+        let (repo,path,parent) = (target.path.clone(),project.path.clone(),target.id);
+        if !self.testing_merges.insert(id) { return; }
+        let cleanup = options.cleanup;
+        let (tx,ctx) = (self.app_tx.clone(), self.ctx.clone());
+        let handle = self.rt.handle().clone();
+        self.rt.spawn_blocking(move || {
+            let result = (|| {
+                let tmp = tempfile::Builder::new().prefix("tc-integration-").tempdir().map_err(|e|e.to_string())?;
+                let dir = tmp.path().join("candidate");
+                let candidate = git::Candidate::prepare(&repo,&path,&wt.base,&wt.branch,&dir)?;
+                let result = (|| {
+                    let mut cmd = tokio::process::Command::new(program);
+                    cmd.current_dir(&dir).args(args).kill_on_drop(true)
+                        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null());
+                    for (key,_) in std::env::vars_os() {
+                        let name = key.to_string_lossy();
+                        if name.starts_with("TERNARYCODE_") || name.starts_with("GIT_") { cmd.env_remove(key); }
+                    }
+                    #[cfg(windows)]
+                    cmd.creation_flags(0x0800_0000);
+                    let status = handle.block_on(async {
+                        tokio::time::timeout(std::time::Duration::from_secs(900),cmd.status()).await
+                    }).map_err(|_| t("Test timed out."))?.map_err(|e| e.to_string())?;
+                    if !status.success() { return Err(tf("Tests failed · {}", &[&status.to_string()])); }
+                    let (reply,receive) = std::sync::mpsc::channel();
+                    tx.send(AppMsg::CheckMergeSession(id,parent,reply)).map_err(|_| t("Session closed."))?;
+                    ctx.request_repaint();
+                    if receive.recv_timeout(std::time::Duration::from_secs(10)) != Ok(true) {
+                        return Err(t("Workspace changed during the test. Check open drafts and tasks.").into());
+                    }
+                    candidate.integrate(&repo,&path,&wt.base,&wt.branch,&dir)?;
+                    Ok(candidate.source().to_owned())
+                })();
+                if dir.join(".git").is_file() { let _ = git::remove(&repo,&dir,true); }
+                result
+            })();
+            let _ = tx.send(AppMsg::TestedMerge(id,cleanup,result));
+            ctx.request_repaint();
+        });
+        self.toast(t("Testing the combined commit in a temporary checkout…").into());
+    }
+
+    pub(crate) fn tested_merge_finished(&mut self, id: ProjectId, cleanup: bool, result: Result<String,String>) {
+        self.testing_merges.remove(&id);
+        let head = match result {
+            Err(e) => {
+                self.toast_err(tf("Merge stopped · {}", &[&e]));
+                return;
+            }
+            Ok(head) => head,
+        };
+        self.toast_with(ToastKind::Ok,t("Tests passed · merged the tested commit").into(),None);
+        let Some(target) = self.merge_destination(id) else { return };
+        let (parent,repo) = (target.id,target.path.clone());
+        self.refresh_git(parent);
+        self.refresh_git(id);
+        if !cleanup { return; }
+        if !self.can_clean_worker(id) {
+            self.toast(t("Kept the checkout because it is still in use.").into());
+            return;
+        }
+        let Some(p) = self.project(id) else { return };
+        let Some(wt) = p.worktree.clone() else { return };
+        let (name,path) = (p.name.clone(),p.path.clone());
+        let (tx,ctx) = (self.app_tx.clone(), self.ctx.clone());
+        self.rt.spawn_blocking(move || {
+            let result = git::remove_integrated(&repo,&path,&wt.branch,&head);
+            let _ = tx.send(AppMsg::WorktreeRemoved(id,name,result,None));
+            ctx.request_repaint();
+        });
     }
 }
 

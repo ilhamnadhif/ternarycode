@@ -8,6 +8,9 @@ use tc_core::{PaneId, agent::AgentKind};
 #[derive(Default)]
 pub(crate) struct AgentView {
     pub selected: Option<String>,
+    pub open_child: Option<PaneId>,
+    pub toggle_queue: Option<PaneId>,
+    pub compare: Option<PaneId>,
     pub folded: std::collections::HashMap<Option<u64>, bool>,
     archived: Vec<Task>,
     pending: Vec<Note>,
@@ -17,6 +20,12 @@ pub(crate) struct AgentView {
 pub(crate) struct Task {
     pub anchor: Option<u64>,
     pub key: String,
+    #[serde(skip)]
+    pub child: Option<PaneId>,
+    #[serde(skip)]
+    pub details: Vec<String>,
+    #[serde(skip)]
+    pub dependencies: Vec<PaneId>,
     pub title: String,
     #[serde(rename = "provider")]
     pub agent: AgentKind,
@@ -80,13 +89,18 @@ fn progress(items: &[ChatItem], secrets: Option<&[String]>) -> Vec<Step> {
 
 impl Task {
     pub fn finished(&self) -> bool { matches!(self.state.as_str(), "done" | "completed") }
-    pub fn failed(&self) -> bool { matches!(self.state.as_str(), "failed" | "errored" | "blocked" | "rate_limited" | "interrupted") }
-    pub fn active(&self) -> bool { matches!(self.state.as_str(), "running" | "working" | "starting" | "pendingInit" | "switching") }
+    pub fn failed(&self) -> bool { matches!(self.state.as_str(), "failed" | "errored" | "blocked" | "rate_limited" | "interrupted" | "budget") }
+    pub fn active(&self) -> bool { matches!(self.state.as_str(), "verifying" | "running" | "working" | "starting" | "pendingInit" | "switching") }
     pub fn in_progress(&self) -> bool {
-        self.active() || matches!(self.state.as_str(), "asking_parent" | "needs_input" | "ready" | "background")
+        self.active() || matches!(self.state.as_str(), "asking_parent" | "needs_input" | "ready" | "background" | "queued" | "retrying" | "paused")
     }
     pub fn label(&self) -> &'static str {
         match self.state.as_str() {
+            "verifying" => t("Verifying"),
+            "queued" => t("Queued"),
+            "paused" => t("Paused"),
+            "retrying" => t("Retrying"),
+            "budget" => t("Budget reached"),
             "asking_parent" => t("Waiting for parent"),
             "done" | "completed" => t("Completed"),
             "running" | "working" => t("Running"),
@@ -168,8 +182,7 @@ impl App {
     pub(crate) fn inline_approval(&self, parent: PaneId) -> Option<PaneId> {
         let c = self.chats.get(&parent)?;
         if c.pending_approval.is_some() || c.pending_question.is_some() { return None; }
-        self.team.children(parent).find(|&id| self.team.inline(id)
-            && self.chats.get(&id).is_some_and(|c| c.pending_approval.is_some()))
+        self.team.children(parent).find(|&id| self.chats.get(&id).is_some_and(|c| c.pending_approval.is_some()))
     }
 
     fn worker_task(&self, id: PaneId, secrets: Option<&[String]>) -> Option<Task> {
@@ -209,7 +222,7 @@ impl App {
         let report = clipped(self.team.report(id).or(c.last_error.as_deref()).unwrap_or_default(), 16000);
         Some(Task {
             anchor: self.team.anchor(id),
-            key: format!("worker-{id}"), native: false,
+            key: format!("worker-{id}"), native: false, child: Some(id), details: self.team.job_details(id), dependencies: self.team.dependencies(id),
             title: clipped(self.panes.get(&id)?.title.as_deref().unwrap_or(c.agent.label()), 180),
             agent: c.agent, position: None, state: state.into(),
             model: [model, c.effort.as_deref().or(link.effort.as_deref())].into_iter().flatten().collect::<Vec<_>>().join(" · "),
@@ -234,10 +247,13 @@ impl App {
         let clipped = |value: &str, limit| preview(value, limit, secrets);
         let Some(c) = self.chats.get(&parent) else { return Vec::new() };
         let mut tasks = c.agents.archived.clone();
-        for id in self.team.children(parent).filter(|&id| self.team.inline(id)) {
+        for id in self.team.children(parent) {
             let Some(live) = self.worker_task(id, secrets) else { continue };
             if let Some(saved) = tasks.iter_mut().find(|t| t.key == live.key) {
                 // A resume error belongs to the connection, not to the completed turn.
+                saved.child = Some(id);
+                saved.details.clone_from(&live.details);
+                saved.dependencies.clone_from(&live.dependencies);
                 let keep_result = saved.finished() && self.team.restored_worker(id);
                 if !keep_result && !matches!(live.state.as_str(), "restored" | "ready") {
                     *saved = Task { anchor: live.anchor.or(saved.anchor), position: saved.position.clone(), ..live };
@@ -257,7 +273,7 @@ impl App {
             let previous = tasks.iter().position(|t| t.key == key).map(|i| tasks.remove(i));
             tasks.push(Task {
                 anchor: a.anchor.or_else(|| previous.as_ref()?.anchor), seconds: None,
-                key, native: true, history: vec![], response: String::new(),
+                key, native: true, child: None, details: vec![], dependencies: vec![], history: vec![], response: String::new(),
                 title: clipped(a.task.as_deref().filter(|v| !v.trim().is_empty()).unwrap_or(t("Subagent")), 180),
                 agent: c.agent, position: previous.and_then(|t| t.position), state: a.status.clone().unwrap_or_default(),
                 model: String::new(), question: String::new(), answer: String::new(), activity: vec![],

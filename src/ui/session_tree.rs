@@ -36,6 +36,12 @@ impl Role {
 
 pub(super) fn worker_status(state: &str) -> &'static str {
     match state {
+        "verifying" => t("Verifying"),
+        "budget" => t("Budget reached"),
+        "queued" => t("Queued"),
+        "paused" => t("Paused"),
+        "retrying" => t("Retrying"),
+        "interrupted" => t("Interrupted"),
         "asking_parent" => t("Asking parent"),
         "unreported" => t("No report"),
         "rate_limited" => t("Rate limited"),
@@ -112,23 +118,29 @@ fn valid_parent(id: PaneId, parents: &HashMap<PaneId, PaneId>) -> Option<PaneId>
 
 impl App {
     pub(super) fn worker_bar(&mut self, ui: &mut Ui, id: PaneId, rect: egui::Rect) {
-        let Some(parent) = self.session_parent(id) else { return };
+        let Some(parent) = self.team.link(id).map(|w| w.parent) else { return };
         let locked = self.team.read_only(id);
         let p = style::pal(ui);
-        let label = if locked { t("Take control") } else { t("Return control") };
-        let icon = if locked { icons::HAND } else { icons::ARROW_U_UP_LEFT };
+        let idle = matches!(self.team.state(id), Some("queued" | "retrying"));
+        let paused = self.team.state(id) == Some("paused");
+        let label = if idle { t("Pause task") } else if paused { t("Resume task") } else if locked { t("Take control") } else { t("Return control") };
+        let icon = if idle { icons::CLOCK } else if paused { icons::PLAY } else if locked { icons::HAND } else { icons::ARROW_U_UP_LEFT };
         ui.painter().rect_filled(rect, 7, p.subtle);
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(5.0, 0.0)))
             .layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
             ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-            let toggle = if rect.width() < 210.0 {
-                kit::icon_button_ex(ui, icon, label, !locked, 25.0)
-            } else {
-                kit::button_ex(ui, kit::Kind::Secondary, Some(icon), label, true)
-            };
-            #[cfg(debug_assertions)]
-            crate::devtest::record(format!("worker-control:{id}"), toggle.rect);
-            if toggle.clicked() { self.toggle_child_control(id); }
+            if !self.team.budget_hit(id) {
+                let toggle = if rect.width() < 210.0 {
+                    kit::icon_button_ex(ui, icon, label, !locked, 25.0)
+                } else {
+                    kit::button_ex(ui, kit::Kind::Secondary, Some(icon), label, true)
+                };
+                #[cfg(debug_assertions)]
+                crate::devtest::record(format!("worker-control:{id}"), toggle.rect);
+                if toggle.clicked() {
+                    if idle { self.pause_worker_job(id); } else if paused { self.resume_worker_job(id); } else { self.toggle_child_control(id); }
+                }
+            }
             let back = kit::icon_button_ex(ui, icons::ARROW_LEFT, t("Go to parent session"), false, 25.0);
             #[cfg(debug_assertions)]
             crate::devtest::record(format!("worker-parent:{id}"), back.rect);

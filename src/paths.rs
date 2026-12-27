@@ -120,6 +120,10 @@ pub struct Saver {
 }
 
 impl Saver {
+    pub fn written(&self, path: &std::path::Path) -> bool {
+        self.failed.lock().is_ok_and(|failed| !failed.contains(path))
+    }
+
     pub fn queue(self: &std::sync::Arc<Self>, rt: &tokio::runtime::Runtime, path: PathBuf, data: Vec<u8>) {
         if let Ok(mut p) = self.pending.lock() {
             p.insert(path, data);

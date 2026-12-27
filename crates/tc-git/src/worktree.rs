@@ -212,6 +212,69 @@ pub fn dirty_files(dir: &Path) -> Result<Vec<String>, String> {
     Ok(files)
 }
 
+/// Preview committed changes with Git's three-way merge engine without
+/// touching either working tree or index. Status 1 means a real conflict.
+pub fn merge_conflicts(repo: &Path, a: &str, b: &str, destination: Option<&Path>) -> Result<Vec<String>, String> {
+    check_rev(a)?;
+    check_rev(b)?;
+    let output = git(repo).args(["merge-tree", "--write-tree", "--name-only", "-z", a, b])
+        .output().map_err(|e| e.to_string())?;
+    if output.status.success() {
+        if let Some(target) = destination {
+            let tree = parse_oid(output.stdout.split(|&b| b == 0).next().unwrap_or_default())?;
+            protect_local_files(target, a, &tree)?;
+        }
+        return Ok(Vec::new());
+    }
+    if output.status.code() != Some(1) {
+        return Err(reason(String::from_utf8_lossy(&output.stderr).into_owned()));
+    }
+    let mut fields = output.stdout.split(|&b| b == 0);
+    parse_oid(fields.next().unwrap_or_default())?;
+    let files: Vec<_> = fields.take_while(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect();
+    if files.is_empty() { return Err("Git reported an unresolved merge.".into()); }
+    Ok(files)
+}
+
+/// A non-fast-forward merge can overwrite ignored files even with
+/// --no-overwrite-ignore. Inspect additions in the actual merge result, including
+/// rename destinations. Never follow links when checking parent directories.
+fn protect_local_files(target: &Path, base: &str, result: &str) -> Result<(), String> {
+    let additions = run(git(target).args([
+        "diff-tree", "-r", "--no-commit-id", "--no-renames", "--diff-filter=A",
+        "--name-only", "-z", base, result, "--",
+    ]))?;
+    if additions.is_empty() { return Ok(()); }
+    let root = super::repo_root(target).ok_or("Missing merge destination.")?;
+    for raw in additions.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let relative = super::path_from_bytes(raw);
+        let mut parts = relative.components().peekable();
+        let mut path = root.clone();
+        while let Some(part) = parts.next() {
+            let std::path::Component::Normal(name) = part else { return Err("Invalid merge path.".into()) };
+            path.push(name);
+            match path.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+                Ok(meta) if parts.peek().is_some() && meta.is_dir() && !meta.is_symlink() => {}
+                Ok(_) => return Err(format!("Move this local path before merging: {}", path.display())),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Include both endpoints of renames. Touching the same path is advisory,
+/// since edits in different hunks may still merge cleanly.
+pub fn touched(dir: &Path, base: &str) -> Result<HashSet<String>, String> {
+    let fork = merge_base(dir, base, "HEAD")?;
+    let out = run(git(dir).args(["diff", "--no-renames", "--name-only", "-z", &fork, "HEAD", "--"]))?;
+    let mut paths: HashSet<_> = out.split(|&b| b == 0).filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned()).collect();
+    paths.extend(dirty_files(dir)?);
+    Ok(paths)
+}
+
 /// What git ignores at the top of the repository (files and folders, by name; folders end in
 /// `/`), at most 40: what a new worktree does not get unless it is copied.
 pub fn ignored_top(repo: &Path) -> Vec<String> {
@@ -293,9 +356,140 @@ fn reason(error: String) -> String {
     first.trim_start_matches("fatal:").trim_start_matches("error:").trim().to_string()
 }
 
+/// The two commit IDs are pinned before testing. Updating the base is a
+/// fast-forward to that exact merge commit, never a second merge calculation.
+pub struct Candidate {
+    base: String,
+    head: String,
+    commit: String,
+}
+
+impl Candidate {
+    pub fn prepare(repo: &Path, path: &Path, base_branch: &str, branch: &str, checkout: &Path) -> Result<Self,String> {
+        let base = head(repo).ok_or("Missing target commit")?;
+        let tip = head(path).ok_or("Missing source commit")?;
+        let mut candidate = Self { base, head: tip, commit: String::new() };
+        candidate.validate(repo,path,base_branch,branch)?;
+        if is_ancestor(repo,&candidate.head,&candidate.base) { return Err("Already integrated.".into()); }
+        let tree = parse_oid(&run(git(repo).args(["merge-tree","--write-tree",&candidate.base,&candidate.head]))?)?;
+        protect_local_files(repo, &candidate.base, &tree)?;
+        let message = format!("Merge {branch} into {base_branch} after verification");
+        candidate.commit = parse_oid(&run(git(repo).args(["commit-tree",&tree,"-p",&candidate.base,"-p",&candidate.head,"-m",&message]))?)?;
+        run(git(repo).args(["worktree","add","--detach","--"]).arg(checkout).arg(&candidate.commit))?;
+        Ok(candidate)
+    }
+
+    fn validate(&self, repo: &Path, path: &Path, base_branch: &str, branch: &str) -> Result<(),String> {
+        for (dir,expected,oid) in [(repo,base_branch,&self.base), (path,branch,&self.head)] {
+            if current_branch(dir).as_deref() != Some(expected) || head(dir).as_ref() != Some(oid)
+                || !dirty_files(dir)?.is_empty() {
+                return Err(format!("Check that {expected} is still checked out, clean and unchanged."));
+            }
+            for marker in ["MERGE_HEAD","REBASE_HEAD","rebase-merge","rebase-apply","CHERRY_PICK_HEAD","REVERT_HEAD"] {
+                if super::git_path(dir,marker)?.exists() { return Err("Finish the active Git operation first.".into()); }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn integrate(&self, repo: &Path, path: &Path, base_branch: &str, branch: &str, checkout: &Path) -> Result<(),String> {
+        if head(checkout).as_ref() != Some(&self.commit)
+            || !git(checkout).args(["diff","--quiet","HEAD","--"]).status().is_ok_and(|s| s.success()) {
+            return Err("The test changed tracked files or the merge commit.".into());
+        }
+        self.validate(repo,path,base_branch,branch)?;
+        protect_local_files(repo, &self.base, &self.commit)?;
+        run(git(repo).args(["merge","--ff-only","--no-overwrite-ignore",&self.commit]))?;
+        if head(repo).as_ref() != Some(&self.commit) { return Err("Target moved while merging. Inspect Git history.".into()); }
+        Ok(())
+    }
+
+    pub fn source(&self) -> &str { &self.head }
+}
+
+/// Cleanup is deliberately stricter than Git's normal worktree removal, which
+/// may remove ignored local files such as build artifacts or credentials.
+pub fn remove_integrated(repo: &Path, path: &Path, branch: &str, expected: &str) -> Result<(),String> {
+    if !path.join(".git").is_file() || current_branch(path).as_deref() != Some(branch)
+        || head(path).as_deref() != Some(expected) || !is_ancestor(repo,expected,"HEAD")
+        || !run(git(path).args(["status","--porcelain=v1","--untracked-files=all","--ignored","--ignore-submodules=none"]))?.is_empty()
+        || !run(git(path).args(["ls-files","--others","--directory","-z"]))?.is_empty()
+    { return Err("The worktree has changed or contains local files.".into()); }
+    run(git(repo).args(["worktree","remove","--"]).arg(path)).map(|_| ()).map_err(reason)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incoming_files_must_not_replace_ignored_local_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let worker = temp.path().join("worker");
+        let test = temp.path().join("candidate");
+        std::fs::create_dir(&repo).unwrap();
+        run(git(&repo).args(["init", "-q", "-b", "main"])).unwrap();
+        for (k, v) in [("user.name", "Test"), ("user.email", "test@example.org"), ("commit.gpgsign", "false")] {
+            run(git(&repo).args(["config", k, v])).unwrap();
+        }
+        std::fs::write(repo.join(".gitignore"), "secrets/\n").unwrap();
+        commit_all(&repo, "Base").unwrap();
+        add(&repo, &worker, "tc/agent", "main").unwrap();
+        std::fs::create_dir(worker.join("secrets")).unwrap();
+        std::fs::write(worker.join("secrets/local.env"), "agent").unwrap();
+        run(git(&worker).args(["add", "-f", "secrets/local.env"])).unwrap();
+        run(git(&worker).args(["commit", "-qm", "Incoming file"])).unwrap();
+        let check = || merge_conflicts(&worker, "main", "HEAD", Some(&repo));
+        std::fs::create_dir(repo.join("secrets")).unwrap();
+        std::fs::write(repo.join("secrets/unrelated"), "ok").unwrap();
+        assert!(check().unwrap().is_empty());
+        let local = repo.join("secrets/local.env");
+        std::fs::write(&local, "original").unwrap();
+        assert!(dirty_files(&repo).unwrap().is_empty());
+        assert!(check().unwrap_err().contains("local.env"));
+        assert!(Candidate::prepare(&repo, &worker, "main", "tc/agent", &test).is_err());
+        std::fs::remove_file(&local).unwrap();
+        let candidate = Candidate::prepare(&repo, &worker, "main", "tc/agent", &test).unwrap();
+        std::fs::write(&local, "during tests").unwrap();
+        assert!(candidate.integrate(&repo, &worker, "main", "tc/agent", &test).is_err());
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "during tests");
+    }
+
+    #[test]
+    fn only_integrate_a_stable_candidate_and_never_remove_ignored_files() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        let worker = root.path().join("worker");
+        let test = root.path().join("test");
+        std::fs::create_dir(&repo).unwrap();
+        run(git(&repo).args(["init","-q","-b","main"])).unwrap();
+        for (k,v) in [("user.name","Tester"),("user.email","tester@example.com"),("commit.gpgsign","false")] {
+            run(git(&repo).args(["config",k,v])).unwrap();
+        }
+        std::fs::write(repo.join(".gitignore"),"local.env\n").unwrap();
+        commit_all(&repo,"Start").unwrap();
+        add(&repo,&worker,"tc/worker","main").unwrap();
+        std::fs::write(worker.join("file"),"result").unwrap();
+        commit_all(&worker,"Change").unwrap();
+        let candidate = Candidate::prepare(&repo,&worker,"main","tc/worker",&test).unwrap();
+        std::fs::write(repo.join("untracked"),"hold").unwrap();
+        assert!(candidate.integrate(&repo,&worker,"main","tc/worker",&test).is_err());
+        assert!(!repo.join("file").exists());
+        std::fs::remove_file(repo.join("untracked")).unwrap();
+        std::fs::write(test.join("file"),"changed during test").unwrap();
+        assert!(candidate.integrate(&repo,&worker,"main","tc/worker",&test).is_err());
+        std::fs::write(test.join("file"),"result").unwrap();
+        candidate.integrate(&repo,&worker,"main","tc/worker",&test).unwrap();
+        assert_eq!(head(&repo),head(&test));
+        std::fs::write(worker.join("local.env"),"keep").unwrap();
+        assert!(remove_integrated(&repo,&worker,"tc/worker",candidate.source()).is_err());
+        assert!(worker.join("local.env").exists());
+        std::fs::remove_file(worker.join("local.env")).unwrap();
+        remove_integrated(&repo,&worker,"tc/worker",candidate.source()).unwrap();
+        assert!(!worker.exists());
+        assert!(branches(&repo).iter().any(|b| b == "tc/worker"));
+    }
 
     #[test]
     fn branch_names() {

@@ -1,5 +1,4 @@
-//! Compact activity in the parent's feed. The inspector is deliberately non-interactive
-//! except for scrolling, disclosure and navigation; it never renders another composer.
+//! Parent feed, live dependency map and task inspector.
 use super::*;
 use crate::inline_agents::{AgentView, Task};
 use crate::i18n::tf;
@@ -49,7 +48,10 @@ fn row(paint: &egui::Painter, r: Rect, task: &Task, selected: bool, hovered: boo
     }
     paint.text(pos2(end-7.0,y),Align2::CENTER_CENTER,status_icon(task),style::icon_font(14.0),color(task,p));
     let width = end-x-25.0;
-    let mut meta = task.agent.label().to_owned();
+    let mut meta = task.child.map_or_else(|| task.agent.label().to_owned(), |id| {
+        let edge = task.details.first().filter(|s| s.contains('→')).cloned().unwrap_or_else(|| format!("#{id}"));
+        format!("{edge} · {}", task.agent.label())
+    });
     if !show_status { meta.push_str(&format!(" · {}",task.label())); }
     else if let Some(s) = task.seconds { meta.push_str(&format!(" · {}:{:02}",s/60,s%60)); }
     else if task.native { meta.push_str(&format!(" · {}",t("Subagent"))); }
@@ -132,7 +134,13 @@ pub(super) fn group(ui: &mut Ui, view: &mut AgentView, tasks: &[Task], p: &style
         let label = tf("Delegated tasks · {} of {} completed", &[&done.to_string(), &tasks.len().to_string()]);
         let text = paint.text(r.left_center()+vec2(23.0,0.0), Align2::LEFT_CENTER, label, style::medium(12.5), p.text_muted);
         if text.right()+14.0 < r.right() {
-            paint.hline(text.right()+14.0..=r.right(),r.center().y,Stroke::new(1.0,p.border));
+            let rail = Rect::from_min_max(pos2(text.right()+14.0,r.center().y-2.0), pos2(r.right(),r.center().y+2.0));
+            let width = rail.width()/tasks.len() as f32;
+            for (i, task) in tasks.iter().enumerate() {
+                let x = rail.left()+i as f32*width;
+                let ink = if task.in_progress() && !task.active() { p.border_strong } else { color(task,p) };
+                paint.rect_filled(Rect::from_min_size(pos2(x,rail.top()),vec2((width-2.0).max(0.5),4.0)),2,ink);
+            }
         }
         if click.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             view.folded.insert(tasks[0].anchor, !folded);
@@ -160,8 +168,9 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: 
     let Some(key) = &view.selected else { return rect };
     let Some(index) = tasks.iter().position(|a| &a.key == key) else { view.selected = None; return rect };
     let task = &tasks[index];
+    let peer = view.compare.and_then(|id| tasks.iter().find(|other| other.child == Some(id) && other.key != task.key));
     let mut detail = rect;
-    if rect.width() >= 870.0 { detail.min.x = rect.right() - (rect.width()*0.40).clamp(390.0,560.0); }
+    if peer.is_none() && rect.width() >= 870.0 { detail.min.x = rect.right() - (rect.width()*0.40).clamp(390.0,560.0); }
     let p = style::pal(ui);
     let panel = ui.painter_at(detail);
     panel.rect_filled(detail,0,style::over(p.canvas,p.surface,0.55));
@@ -211,6 +220,47 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: 
         }
     });
     let body = Rect::from_min_max(top.left_bottom(),detail.max);
+    if let Some(other) = peer {
+        ui.scope_builder(UiBuilder::new().max_rect(body.shrink(12.0)).layout(Layout::top_down(Align::LEFT)), |ui| {
+            ui.set_clip_rect(body.intersect(ui.clip_rect()));
+            let back = kit::secondary(ui,Some(icons::ARROW_LEFT),t("Back to details"));
+            #[cfg(debug_assertions)]
+            crate::devtest::record("agent-compare-back",back.rect);
+            if back.clicked() { view.compare = None; }
+            let wide = ui.available_width() >= 630.0;
+            let area = ui.available_rect_before_wrap().shrink(5.0);
+            for (i,item) in [task,other].into_iter().enumerate() {
+                let mut col = area;
+                if wide {
+                    if i == 0 { col.max.x = area.center().x-6.0; } else { col.min.x = area.center().x+6.0; }
+                } else if i == 0 { col.max.y = area.center().y-6.0; } else { col.min.y = area.center().y+6.0; }
+                ui.painter().rect_filled(col,10,p.surface);
+                ui.scope_builder(UiBuilder::new().max_rect(col.shrink(12.0)).id_salt(&item.key), |ui| {
+                    ui.set_clip_rect(col.intersect(ui.clip_rect()));
+                    ScrollArea::vertical().auto_shrink([false,false]).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(&item.title).font(style::semibold(17.0))).wrap());
+                        ui.colored_label(color(item,&p),item.label());
+                        ui.label(RichText::new(&item.model).size(12.0).color(p.text_muted));
+                        if let Some(id) = item.child && kit::secondary(ui,None,t("Open child chat")).clicked() {
+                            view.open_child = Some(id);
+                        }
+                        for line in &item.details { ui.label(line); }
+                        ui.separator();
+                        for step in item.activity.iter().rev().take(4).rev() {
+                            ui.colored_label(if step.failed { p.warn } else { p.text_muted },&step.label);
+                        }
+                        let text = [&item.report, &item.response, &item.brief].into_iter().find(|s| !s.is_empty());
+                        if let Some(text) = text {
+                            render_markdown_prose(ui,ui.id().value(),text,font,&p,&mut chat.copied_code_key,link);
+                        }
+                    });
+                });
+            }
+        });
+        if close { view.compare = None; }
+        return Rect::from_min_max(rect.min,pos2(rect.left(),rect.bottom()));
+    }
+    view.compare = None;
     ui.scope_builder(UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::LEFT)), |ui| {
         ui.set_clip_rect(ui.clip_rect().intersect(body));
         ScrollArea::vertical().id_salt(("agent-detail",&task.key)).auto_shrink([false,false]).show(ui, |ui| {
@@ -229,6 +279,20 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: 
                         ui.label(RichText::new(field).size(12.0).color(p.text_muted));
                     }
                 });
+                for line in &task.details {
+                    ui.add(egui::Label::new(RichText::new(line).size(12.0).color(p.text_muted)).wrap());
+                }
+                if let Some(child) = task.child {
+                    let open = kit::secondary(ui, Some(icons::ARROW_RIGHT), t("Open child chat"));
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record(format!("open-worker:{child}"),open.rect);
+                    if open.clicked() { view.open_child = Some(child); }
+                    if matches!(task.state.as_str(),"queued" | "paused" | "retrying") {
+                        let label = if task.state == "paused" { t("Resume task") } else { t("Pause task") };
+                        if kit::secondary(ui,None,label).clicked() { view.toggle_queue = Some(child); }
+                    }
+                    dependency_map(ui,tasks,child,view,&p);
+                }
                 ui.add_space(7.0);
                 ui.separator();
                 let mut last_logo = None;
@@ -308,4 +372,70 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: 
     });
     if close { view.selected = None; }
     Rect::from_min_max(rect.min,pos2(detail.left(),rect.bottom()))
+}
+
+/// Topological creation order puts every prerequisite above its consumers.
+/// Each source gets a vertical lane, so fan-out shares a single stroke.
+fn dependency_map(ui: &mut Ui, tasks: &[Task], current: PaneId, view: &mut AgentView, p: &style::Palette) {
+    let mut rows: Vec<_> = tasks.iter().filter_map(|t| t.child.map(|id| (id,t))).collect();
+    if rows.len() < 2 { return; }
+    rows.sort_by_key(|(id,_)| *id);
+    let sources: Vec<_> = rows.iter().filter(|(id,_)| rows.iter().any(|(_,t)| t.dependencies.contains(id)))
+        .map(|(id,_)| *id).collect();
+    ui.add_space(5.0);
+    let count = rows.iter().filter(|(_,t)| t.finished()).count();
+    let title = tf("Workflow · {} of {} complete", &[&count.to_string(),&rows.len().to_string()]);
+    ui.label(RichText::new(title).font(style::semibold(12.0)).color(p.text_muted));
+    let h = 36.0;
+    let (area,_) = ui.allocate_exact_size(vec2(ui.available_width(),h*rows.len() as f32),Sense::hover());
+    let paint = ui.painter_at(area);
+    let x = area.left()+10.0+sources.len() as f32*8.0;
+    let mid = |i: usize| area.top()+(i as f32+0.5)*h;
+    for (i,(id,task)) in rows.iter().enumerate() {
+        for source in &task.dependencies {
+            let Some(lane) = sources.iter().position(|s| s == source) else { continue };
+            let Some((prev,(_,from))) = rows.iter().enumerate().find(|(_,r)| r.0 == *source) else { continue };
+            let left = area.left()+3.0+8.0*lane as f32;
+            let ink = if *source == current || *id == current { color(from,p) } else { p.border_strong };
+            paint.add(egui::Shape::line(vec![pos2(x,mid(prev)),pos2(left,mid(prev)),pos2(left,mid(i)),pos2(x,mid(i))],Stroke::new(1.3,ink)));
+            paint.add(egui::Shape::line(vec![pos2(x-10.0,mid(i)-3.0),pos2(x-6.0,mid(i)),pos2(x-10.0,mid(i)+3.0)],Stroke::new(1.2,ink)));
+        }
+    }
+    for (i,(id,item)) in rows.iter().enumerate() {
+        let center = pos2(x,mid(i));
+        paint.circle_filled(center,6.0,p.surface);
+        paint.circle_filled(center,4.0,color(item,p));
+        let r = Rect::from_min_max(pos2(x+10.0,mid(i)-16.0),pos2(area.right(),mid(i)+16.0));
+        let compare = *id != current && r.width() > 130.0;
+        let mut row = r;
+        if compare { row.max.x -= 32.0; }
+        let response = ui.interact(row,ui.id().with(("agent-row",id)),Sense::click());
+        #[cfg(debug_assertions)]
+        crate::devtest::record(format!("workflow-node:{id}"),row);
+        if response.hovered() || *id == current {
+            paint.rect_filled(r,7,if *id == current { p.accent_tint } else { p.hover });
+        }
+        let mut right = row.right()-5.0;
+        if row.width() > 210.0 {
+            right = paint.text(pos2(right,mid(i)),Align2::RIGHT_CENTER,item.label(),style::medium(11.0),color(item,p)).left()-9.0;
+        }
+        truncated_label(&paint,row.left_center()+vec2(7.0,0.0),(right-row.left()-7.0).max(1.0),
+            &format!("#{id}  {}",item.title),style::medium(12.0),p.text);
+        if response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&item.title).clicked() {
+            view.selected = Some(item.key.clone());
+        }
+        if compare {
+            let button = Rect::from_center_size(r.right_center()-vec2(15.0,0.0),vec2(28.0,28.0));
+            let resp = ui.interact(button,ui.id().with(("compare",id)),Sense::click());
+            #[cfg(debug_assertions)]
+            crate::devtest::record(format!("workflow-compare:{id}"),button);
+            if resp.hovered() { paint.rect_filled(button,6,p.hover); }
+            let b = button.shrink(7.0);
+            paint.rect_stroke(b,2,Stroke::new(1.2,p.text_muted),StrokeKind::Inside);
+            paint.vline(b.center().x,b.y_range(),Stroke::new(1.2,p.text_muted));
+            if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(t("Compare side by side")).clicked() {
+                view.compare = Some(*id);
+            }
+        }
+    }
 }

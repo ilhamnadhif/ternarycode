@@ -82,13 +82,15 @@ TernaryCode updates itself (the `.deb`, `.rpm`, and portable `.zip` through a ne
 
 ### Parallel chat sessions
 
-**Delegate only in trusted projects.** Child sessions automatically request full access, including commands, file changes and browser navigation without confirmation. Codex workers run without their sandbox. This does not change the main session's permissions.
+**Delegate only in trusted projects.** Delegation creates one worktree per local Git task at committed HEAD. Children inherit permission restrictions. Open the child chat to take control or return it to the parent. [Workflows and budgets](docs/terminal-agents.md#isolated-assignments-and-workflows).
+
+Open **Agents** to follow dependencies and compare two reports. Set concurrency, daily limits and recovery in **Settings → General → Delegated agents**. Recovery also requires each task to opt in. [Preview a workflow](docs/terminal-agents.md#preview-and-templates) before launching or [test the combined commit](docs/terminal-agents.md#test-and-merge) before merging trusted changes.
 
 Check `agent_providers` for installed CLIs, profile scope and worker settings. Before launching, use `agent_models` to compare CLI commands, MCP configuration, model tool support and reasoning levels with the task. Unknown support is not a successful tool test. Workers can ask for clarification with `agent_ask`; the parent sees questions in `agent_status` and replies with `agent_answer` without switching tabs.
 
 Ask your main agent: **“Use TernaryCode `agent_spawn` to make three videos in three Claude Code sessions, Sonnet with high effort. Give each its own output folder. Watch for limits and report the results.”**
 
-In native chats, delegated work and provider subagents appear alongside the request in the main conversation. Open a task for a read-only view on desktop or in the mobile Companion. The parent handles questions it can answer from the conversation and asks you for missing decisions. Review permission requests in the main chat. The tasks share the project folder. Use a branch for an independent conversation or a worktree for a separate checkout.
+In native chats, delegated work and provider subagents appear alongside the request in the main conversation. On desktop, open a delegated task to inspect progress, pause a queued assignment or open the child chat. The mobile Companion shows a read-only view. The parent handles questions it can answer from the conversation and asks you for missing decisions. Review permission requests in the main chat. Worktrees appear in the sidebar. Review and merge each branch there.
 
 Ask the main agent to delegate a task. Once the chat has tasks, **Agents** appears beside search with **Active** tasks and **History**. Branches and child sessions cannot start additional TernaryCode subagents. Right-click a main chat and choose **New branch session** to open an editable conversation. Branches are one level deep. Only you can manage its tab and send it messages. Each chat retains up to 64 local notices and 64 recent tasks. On restart, past quota warnings appear collapsed at their original turns. Open **Sessions → Earlier notices** for notices whose original turns are unavailable.
 

@@ -118,6 +118,26 @@ pub struct QuestionDraft {
     pub focused_opt: usize,
     /// Selected option labels keyed by question index (`0..questions.len()`).
     pub selections: BTreeMap<usize, Vec<String>>,
+    /// Desktop input is independent of the composer, queued prompts and submitted choices.
+    pub custom: BTreeMap<usize, String>,
+}
+
+impl QuestionDraft {
+    pub fn answered(&self, step: usize) -> bool {
+        self.selections.get(&step).is_some_and(|v| !v.is_empty())
+            || self.custom.get(&step).is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn answers(&self, q: &PendingQuestion) -> Option<BTreeMap<String, Vec<String>>> {
+        q.questions.iter().enumerate().map(|(i, item)| {
+            let mut values = self.selections.get(&i).cloned().unwrap_or_default();
+            if let Some(text) = self.custom.get(&i).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                if !item.multi_select { values.clear(); }
+                if !values.iter().any(|v| v == text) { values.push(text.to_owned()); }
+            }
+            (!values.is_empty()).then(|| (item.id.clone(), values))
+        }).collect()
+    }
 }
 
 /// Context carried over when a Chat pane switches to a different agent provider (e.g. Codex -> Antigravity).
@@ -723,6 +743,7 @@ impl ChatSession {
             values.push(s.into());
         }
         if values.is_empty() || (!question.multi_select && values.len() != 1) { return false; }
+        draft.custom.remove(&step);
         draft.selections.insert(step, values);
         true
     }
@@ -1398,6 +1419,8 @@ impl ChatSession {
                 }
 
                 if waiting_reply_question {
+                    // The shelf shows “Queue paused”. Answering the card must not resume it.
+                    if !self.queued_prompts.is_empty() { self.queue_paused = true; }
                     self.turn_state = TurnState::WaitingQuestion;
                 } else {
                     self.turn_state = TurnState::Idle;
@@ -1759,7 +1782,8 @@ impl App {
             }
         }
 
-        let mode = mode.or_else(|| self.default_chat_mode_for(agent));
+        let mode = self.team.child_mode(pane_id, agent, &self.chats).map(str::to_owned)
+            .or(mode).or_else(|| self.default_chat_mode_for(agent));
         let bypass_permissions = is_bypass_mode(agent, mode.as_deref())
             || (mode.is_none() && self.skips_permissions(agent));
         ChatAgentConfig {
@@ -1821,6 +1845,7 @@ impl App {
     }
 
     fn ensure_chat_driver_inner(&mut self, pane_id: PaneId, set_connecting: bool) {
+        if matches!(self.team.state(pane_id), Some("paused" | "queued" | "budget" | "retrying")) { return; }
         if self.chats.get(&pane_id).is_some_and(|c| !tc_chat::supported(c.agent) || c.driver.is_some()) {
             return;
         }
@@ -2503,10 +2528,16 @@ impl App {
         clear_composer: bool,
         coordination: bool,
     ) -> bool {
+        if self.team.budget_hit(pane_id) || (self.team.link(pane_id).is_some() && self.team.over_daily(&self.settings.delegation)) {
+            self.toast_err(t("Task budget reached").into());
+            return false;
+        }
         self.ensure_chat_driver(pane_id);
+        let child_mode = self.chats.get(&pane_id).and_then(|chat| self.team.child_mode(pane_id, chat.agent, &self.chats));
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return false;
         };
+        if let Some(mode) = child_mode { chat.mode = Some(mode.into()); }
         if chat.driver.is_none() {
             self.toast_err(t("The agent is not connected. Try again after it connects.").into());
             return false;
@@ -2568,6 +2599,7 @@ impl App {
             chat.clear_plan();
         }
         let first_turn = !chat.has_turns;
+        if !self.team.read_only(pane_id) { self.team.started(pane_id); }
         if coordination {
             chat.push_system(display_text.clone(), false);
         } else {
@@ -2633,6 +2665,7 @@ impl App {
 
     /// Starts a clean fresh conversation in this Chat pane (/clear).
     pub(crate) fn chat_new_session(&mut self, pane_id: PaneId) {
+        if self.team.link(pane_id).is_some() { self.toast_err(t("Open a new chat to switch conversations.").into()); return; }
         self.detach_chat_relationships(pane_id);
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return;
@@ -2792,6 +2825,7 @@ impl App {
     /// Switches a Chat pane in-place to an existing past session ID, hydrating its history
     /// and resuming its structured driver seamlessly.
     pub(crate) fn chat_switch_session(&mut self, pane_id: PaneId, session_id: String) {
+        if self.team.link(pane_id).is_some() { self.toast_err(t("Open a new chat to switch conversations.").into()); return; }
         let already = self
             .chats
             .get(&pane_id)
@@ -3596,6 +3630,10 @@ impl App {
     }
 
     pub(crate) fn chat_select_mode(&mut self, pane_id: PaneId, mode: String) {
+        if self.team.link(pane_id).is_some() {
+            self.toast_err(t("Child permissions are controlled by the parent.").into());
+            return;
+        }
         let mut needs_silent_respawn = false;
         if let Some(chat) = self.chats.get_mut(&pane_id) {
             let was_bypass = is_bypass_mode(chat.agent, chat.mode.as_deref());
@@ -4742,6 +4780,32 @@ mod handoff_merge_tests {
     }
 
     #[test]
+    fn custom_answers_stay_with_their_step_and_combine_only_with_multiple_choices() {
+        let cards = serde_json::json!([
+            {"id":"format","question":"Format?", "options":["JSON","TOML"]},
+            {"id":"os","question":"Targets?", "multiSelect":true, "options":["Mac","PC"]}
+        ]);
+        for mode in [QuestionSubmitMode::Rpc, QuestionSubmitMode::ReplyMessage] {
+            let q = tc_chat::parse_questions_json("7", mode, &cards).unwrap();
+            let mut draft = QuestionDraft::default();
+            draft.custom.insert(0, "  ".into());
+            assert!(!draft.answered(0));
+            assert!(draft.answers(&q).is_none());
+            draft.selections.insert(0, vec!["JSON".into()]);
+            draft.custom.insert(0, "  YAML  ".into());
+            assert!(draft.answers(&q).is_none());
+            draft.custom.insert(1, "Linux".into());
+            let answers = draft.answers(&q).unwrap();
+            assert_eq!(answers["format"], ["YAML"]);
+            assert_eq!(answers["os"], ["Linux"]);
+            draft.selections.insert(1, vec!["Mac".into()]);
+            assert_eq!(draft.answers(&q).unwrap()["os"], ["Mac", "Linux"]);
+            draft.custom.insert(1, "Mac".into());
+            assert_eq!(draft.answers(&q).unwrap()["os"], ["Mac"]);
+        }
+    }
+
+    #[test]
     fn structured_answers_require_the_current_driver_step_and_question_state() {
         let mut chat = ChatSession::new(AgentKind::Codex, None, None);
         let cards = serde_json::json!([
@@ -5199,6 +5263,24 @@ mod handoff_merge_tests {
         chat.search_query = "sidebar".into();
         assert_eq!(chat.search_match_ids(), ids);
         assert_eq!(chat.matching_items(" ").count(), 0);
+    }
+
+    #[test]
+    fn reply_question_keeps_pending_messages_paused_after_the_answer() {
+        let mut chat = ChatSession::new(AgentKind::Codex, None, None);
+        chat.apply_event(ChatEvent::TurnStarted { turn_id: Some("ask".into()) });
+        chat.queued_prompts.push_back(QueuedPrompt { text: "later".into(), attachments: vec![] });
+        let cards = serde_json::json!([{"id":"format","question":"Format?", "options":["JSON","TOML"]}]);
+        let q = tc_chat::parse_questions_json("7", QuestionSubmitMode::ReplyMessage, &cards).unwrap();
+        chat.apply_event(ChatEvent::QuestionRequested(q));
+        chat.apply_event(ChatEvent::TurnCompleted { error: None, usage: None });
+        assert!(chat.can_reply_directly());
+        assert!(chat.queue_paused);
+        chat.pending_question = None;
+        chat.apply_event(ChatEvent::TurnStarted { turn_id: Some("reply".into()) });
+        chat.apply_event(ChatEvent::TurnCompleted { error: None, usage: None });
+        assert!(chat.queue_paused);
+        assert_eq!(chat.queued_prompts[0].text, "later");
     }
 
     #[test]

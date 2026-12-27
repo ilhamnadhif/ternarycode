@@ -664,8 +664,8 @@ impl App {
                 Dialog::RunAgent { selected, place, wt, options } => {
                     keep = self.run_agent_dialog(ui, selected, place, wt, options, enter);
                 }
-                Dialog::MergeWorktree { id, commit_first, message, message_init, committing, error } => {
-                    keep = self.merge_worktree_dialog(ui, *id, commit_first, message, message_init, committing, error, enter);
+                Dialog::MergeWorktree { id, check, commit_first, message, message_init, committing, error } => {
+                    keep = self.merge_worktree_dialog(ui, *id, check, commit_first, message, message_init, committing, error, enter);
                 }
                 Dialog::RemoveWorktree(id, branch) => {
                     keep = self.remove_worktree_dialog(ui, *id, branch);
@@ -1133,11 +1133,7 @@ impl App {
                 self.actions.push(Action::Integrations);
             }
             match &dialog {
-                Dialog::MergeWorktree { id, .. } => ctx.data_mut(|d| {
-                    d.remove::<(String, std::sync::Arc<parking_lot::Mutex<Option<(usize, u32, u32)>>>)>(
-                        egui::Id::new(("merge-stat", *id)),
-                    )
-                }),
+                Dialog::MergeWorktree { id, .. } => Self::clear_merge_preview(ctx, *id),
                 Dialog::RemoveWorktree(id, _) => ctx.data_mut(|d| {
                     d.remove::<(String, std::sync::Arc<parking_lot::Mutex<Option<Vec<(String, String)>>>>)>(
                         egui::Id::new(("remove-commits", *id)),

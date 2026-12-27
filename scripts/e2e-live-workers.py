@@ -2,7 +2,7 @@
 """Opt-in macOS checks using installed, signed-in CLIs. Live cases consume quota.
 
 With no arguments only inspect catalogs. --live PROVIDER MODEL runs a real
-full-access worker in a temporary project. Never run this with untrusted CLIs.
+worker with standard permissions in a temporary project. Never run this with untrusted CLIs.
 """
 
 import argparse
@@ -138,7 +138,8 @@ def parent(options):
     data = check_models(provider)
     item = next(m for m in data["models"] if m["id"] == model)
     assert item["tool_calls"] is not False
-    assert data["environment"]["worker_full_access_requested"]
+    if data["environment"]["native_chat"]:
+        assert data["environment"]["worker_full_access_requested"] is False
     assert "browser_navigate" in data["worker_tools"]
     args = {"provider": provider, "model": model}
     if options.effort:
@@ -267,13 +268,13 @@ def main():
     binary = ROOT / "target/debug/ternarycode"
     if sys.platform != "darwin" or not binary.is_file() or "TERNARYCODE_AGENT_HOME" in os.environ:
         parser.error("Run on macOS after cargo build -p ternarycode -p tc-agent, without CLI fixtures")
-    with tempfile.TemporaryDirectory(prefix="live-workers.", dir=ROOT / "target") as temp:
+    with tempfile.TemporaryDirectory(prefix="live-workers.") as temp:
         folder = Path(temp)
         (folder / "project").mkdir()
         (folder / "data").mkdir()
         settings = folder / "data/settings.json"
         settings.write_text(json.dumps({"worker_full_access": False, "browser_agents": not args.devin_parent,
-                                        "browser_agent_ask": True, "failover": {"mode": "manual"}}))
+                                        "browser_agent_ask": True, "browser_agent_sites": ["127.0.0.1"], "failover": {"mode": "manual"}}))
         steps = ["sleep 1300", f"action add-project {folder}/project", "sleep 1600"]
         command = shlex.join([sys.executable, str(Path(__file__).resolve()), "--parent", temp, *sys.argv[1:]])
         env = dict(os.environ, TERNARYCODE_DATA_DIR=str(folder / "data"),

@@ -13,6 +13,15 @@ use crate::app::App;
 use crate::i18n::{t, tf};
 use crate::worktree::{Facts, Form};
 
+#[derive(Clone, Default)]
+struct MergePreview {
+    stat: (usize, u32, u32),
+    warnings: Vec<String>,
+    blocked: bool,
+}
+
+type MergeStatSlot = (String, std::sync::Arc<parking_lot::Mutex<Option<MergePreview>>>);
+
 /// Width of the labels at the left of Run Agent's worktree box.
 const LABEL_W: f32 = 64.0;
 
@@ -73,6 +82,10 @@ fn switch_line(ui: &mut Ui, on: &mut bool, label: &str, muted: bool) {
 }
 
 impl App {
+    pub(crate) fn clear_merge_preview(ctx: &egui::Context, id: ProjectId) {
+        ctx.data_mut(|d| d.remove::<MergeStatSlot>(egui::Id::new(("merge-stat", id))));
+    }
+
     /// Run Agent's "Skip permission prompts": the agent's own flag, remembered per agent.
     pub(super) fn skip_prompts_row(&mut self, ui: &mut Ui, agent: Option<AgentKind>) {
         let p = style::pal(ui);
@@ -345,6 +358,7 @@ impl App {
         &mut self,
         ui: &mut Ui,
         id: ProjectId,
+        test: &mut crate::worktree::TestOptions,
         commit_first: &mut Option<bool>,
         message: &mut String,
         message_init: &mut bool,
@@ -356,7 +370,7 @@ impl App {
         let Some(w) = self.project(id) else { return false };
         let Some(wt) = w.worktree.clone() else { return false };
         let (name, git) = (w.name.clone(), w.git.clone());
-        let parent = self.root_project(id).filter(|r| r.id != id);
+        let parent = self.merge_destination(id);
         let parent_name = parent.map(|r| r.name.clone()).unwrap_or_default();
         let parent_git = parent.and_then(|r| r.git.clone());
         let path = w.path.clone();
@@ -371,11 +385,14 @@ impl App {
             *message_init = true;
         }
         let mut keep = true;
+        let testing = self.testing_merges.contains(&id);
         begin(ui, W_FORM);
         let sub = if already_merged {
             tf("All commits from {} are already in {}.", &[&wt.branch, &wt.base])
         } else if nothing_to_merge {
             tf("Make or commit changes in {} before merging into {}.", &[&name, &wt.base])
+        } else if test.enabled {
+            t("Test the combined commit in a temporary checkout. Merge only if the checks pass and both branches are unchanged.").into()
         } else if commit_on {
             tf("Commits your changes in {}, then runs git merge in a new tab of {}.", &[&name, &parent_name])
         } else {
@@ -385,7 +402,7 @@ impl App {
             keep = false;
         }
         // What the merge brings: commits, files, lines (loaded asynchronously on dialog open).
-        type MergeStatSlot = (String, std::sync::Arc<parking_lot::Mutex<Option<(usize, u32, u32)>>>);
+
         let stat_id = egui::Id::new(("merge-stat", id));
         let stat_slot = match ui.data(|d| d.get_temp::<MergeStatSlot>(stat_id)).filter(|(b, _)| b == &wt.base) {
             Some((_, slot)) => slot,
@@ -394,19 +411,53 @@ impl App {
                 ui.data_mut(|d| d.insert_temp(stat_id, (wt.base.clone(), slot.clone())));
                 let slot_bg = slot.clone();
                 let path = path.clone();
+                let destination = parent.map(|p| p.path.clone());
                 let base = wt.base.clone();
                 let ctx = ui.ctx().clone();
+                let siblings: Vec<_> = self.projects.iter().filter(|p| p.id != id && p.parent == w.parent && p.worktree.is_some() && !p.missing)
+                    .map(|p| (p.name.clone(), p.path.clone())).collect();
                 self.rt.spawn_blocking(move || {
-                    let s = tc_git::worktree::diff_stat(&path, &base, "HEAD").unwrap_or((0, 0, 0));
-                    *slot_bg.lock() = Some(s);
+                    use tc_git::worktree as git;
+                    let mut preview = MergePreview { stat: git::diff_stat(&path, &base, "HEAD").unwrap_or_default(), ..Default::default() };
+                    let base = format!("refs/heads/{base}");
+                    let touched = git::touched(&path, &base);
+                    for (name, other) in std::iter::once((base.clone(), None)).chain(siblings.into_iter().map(|(n,d)| (n,Some(d)))) {
+                        let rev = other.as_ref().and_then(|d| git::head(d)).unwrap_or_else(|| base.clone());
+                        if other.is_some() && git::is_ancestor(&path, &rev, &base)
+                            && other.as_ref().is_some_and(|d| git::dirty_files(d).is_ok_and(|paths| paths.is_empty())) { continue; }
+                        let name = name.strip_prefix("refs/heads/").unwrap_or(&name);
+                        let target = if other.is_none() { destination.as_deref() } else { None };
+                        let conflicts = git::merge_conflicts(&path, &rev, "HEAD", target);
+                        if other.is_none() { preview.blocked = !conflicts.as_ref().is_ok_and(|paths| paths.is_empty()); }
+                        let message = match conflicts {
+                            Ok(paths) if !paths.is_empty() => Some(tf("Merge conflict with {} · {}", &[name, &paths.join(", ")])),
+                            Err(e) => Some(tf("Merge check failed for {} · {}", &[name, &e])),
+                            _ => other.and_then(|dir| {
+                                let theirs = git::touched(&dir, &base).ok()?;
+                                let mut shared: Vec<_> = touched.as_ref().ok()?.intersection(&theirs).cloned().collect();
+                                shared.sort();
+                                (!shared.is_empty()).then(|| tf("Files also edited in {} · {}", &[name, &shared.join(", ")]))
+                            }),
+                        };
+                        if let Some(message) = message { preview.warnings.push(message); }
+                    }
+                    *slot_bg.lock() = Some(preview);
                     ctx.request_repaint();
                 });
                 slot
             }
         };
-        let stat = stat_slot.lock().unwrap_or((0, 0, 0));
+        let preview = stat_slot.lock().clone();
+        let stat = preview.as_ref().map(|s| s.stat).unwrap_or_default();
         body(ui, |ui| {
             let full = ui.available_width();
+            if let Some(info) = &preview {
+                if !info.warnings.is_empty() {
+                    egui::ScrollArea::vertical().id_salt(("merge-conflicts",id)).max_height(92.0).show(ui, |ui| {
+                        for warning in &info.warnings { check(ui, icons::WARNING, p.warn, warning, false); }
+                    });
+                }
+            } else { ui.label(t("Checking worktrees…")); }
             let files = git.as_ref().map_or(0, |g| g.branch_files.max(stat.0));
             if ahead > 0 {
                 // "2 commits · 3 files · +81 −2" and its share.
@@ -526,9 +577,29 @@ impl App {
                 }
             }
 
-            if ahead > 0 || commit_on {
+            if !already_merged && !nothing_to_merge {
+                ui.add_space(5.0);
+                let _toggle = ui.checkbox(&mut test.enabled,t("Test before merging"));
+                #[cfg(debug_assertions)]
+                crate::devtest::record("merge-test-toggle",_toggle.rect);
+                if test.enabled {
+                    ui.add_space(5.0);
+                    let _field = ui.add(egui::TextEdit::singleline(&mut test.command)
+                        .desired_width(full).font(egui::TextStyle::Monospace).hint_text(t("Test command, e.g. cargo test --locked")));
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("merge-test-command",_field.rect);
+                    hint(ui, t("Runs local code with your permissions. Only test trusted changes."));
+                    if has_dirty { hint(ui,t("Commit the worktree first to test its exact contents.")); }
+                    if self.can_clean_worker(id) {
+                        let _clean = ui.checkbox(&mut test.cleanup,t("Remove clean agent checkout after success · keep branch"));
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record("merge-test-cleanup",_clean.rect);
+                    } else { test.cleanup = false; }
+                }
+            }
+            if (ahead > 0 || commit_on) && !test.enabled {
                 // The command it types once ready to merge.
-                let cmd = format!("$ git merge --no-ff --no-edit {}", wt.branch);
+                let cmd = format!("$ git merge --no-ff --no-edit --no-overwrite-ignore {}", wt.branch);
                 let (r, resp) = ui.allocate_exact_size(vec2(full, 36.0), Sense::hover());
                 ui.painter().rect_filled(r, CornerRadius::same(8), p.inset);
                 let mut job = egui::text::LayoutJob::simple_singleline(cmd.clone(), style::mono(style::MONO), p.text);
@@ -550,7 +621,10 @@ impl App {
                 }
             }
         });
-        let can_merge = if commit_on {
+        let blocked = preview.as_ref().is_some_and(|p| p.blocked);
+        let can_merge = !testing && !blocked && preview.is_some() && if test.enabled {
+            !has_dirty && ahead > 0 && !test.command.trim().is_empty() && !*committing
+        } else if commit_on {
             !message.trim().is_empty() && !*committing
         } else {
             ahead > 0 && !*committing
@@ -565,6 +639,8 @@ impl App {
                     #[cfg(debug_assertions)]
                     crate::devtest::record("merge-review-first", r.rect);
                     review = r.clicked();
+                } else if test.enabled {
+                    hint(ui, t("Checks run for up to 15 minutes"));
                 } else if ahead > 0 {
                     hint(ui, &tf("Opens a new tab in {}", &[&parent_name]));
                 } else {
@@ -578,7 +654,8 @@ impl App {
                     crate::devtest::record("dialog-ok", r.rect);
                     ok = r.clicked();
                 } else {
-                    let label = if *committing {
+                    let label = if testing { t("Testing…") } else if blocked { t("Resolve conflicts first") }
+                    else if test.enabled { t("Test & Merge") } else if *committing {
                         t("Committing…")
                     } else if commit_on {
                         t("Commit & Merge")
@@ -588,10 +665,13 @@ impl App {
                         t("Merge in terminal")
                     };
                     let r = ui
-                        .add_enabled_ui(can_merge, |ui| kit::button_keys(ui, kit::Kind::Primary, None, label, can_merge.then_some("↵"), false))
+                        .add_enabled_ui(can_merge, |ui| kit::button_keys(ui, kit::Kind::Primary, None, label, (can_merge && !test.enabled).then_some("↵"), false))
                         .inner;
                     #[cfg(debug_assertions)]
-                    crate::devtest::record("dialog-ok", r.rect);
+                    {
+                        crate::devtest::record("dialog-ok", r.rect);
+                        if blocked { crate::devtest::record("merge-blocked", r.rect); }
+                    }
                     ok = r.clicked() && can_merge;
                 }
                 if kit::secondary(ui, None, t("Cancel")).clicked() {
@@ -600,29 +680,32 @@ impl App {
             },
         );
         if review {
-            ui.data_mut(|d| d.remove::<MergeStatSlot>(stat_id));
+            Self::clear_merge_preview(ui.ctx(), id);
             self.actions.push(Action::SelectProject(id));
             self.actions.push(Action::Review);
             return false;
         }
         if already_merged && (ok || enter) {
-            ui.data_mut(|d| d.remove::<MergeStatSlot>(stat_id));
+            Self::clear_merge_preview(ui.ctx(), id);
             self.actions.push(Action::RemoveWorktree(id));
             return false;
         }
-        if can_merge && (ok || enter) {
-            if commit_on {
+        if can_merge && (ok || (enter && !test.enabled)) {
+            if test.enabled {
+                self.test_and_merge(id, test);
+                keep = false;
+            } else if commit_on {
                 *committing = true;
                 *error = None;
                 self.actions.push(Action::CommitAndMergeWorktree(id, message.trim().to_string()));
             } else {
-                ui.data_mut(|d| d.remove::<MergeStatSlot>(stat_id));
+                Self::clear_merge_preview(ui.ctx(), id);
                 self.actions.push(Action::MergeWorktreeNow(id));
                 keep = false;
             }
         }
         if !keep {
-            ui.data_mut(|d| d.remove::<MergeStatSlot>(stat_id));
+            Self::clear_merge_preview(ui.ctx(), id);
         }
         keep
     }

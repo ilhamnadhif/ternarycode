@@ -73,6 +73,9 @@ pub enum AppMsg {
     WorktreeDirty(ProjectId, Result<Vec<String>, String>),
     /// Result of committing uncommitted worktree files before merging into its base branch.
     WorktreeCommittedForMerge(ProjectId, Result<String, String>),
+    CheckMergeSession(ProjectId, ProjectId, std::sync::mpsc::Sender<bool>),
+    TestedMerge(ProjectId, bool, Result<String,String>),
+    MergeChecked(ProjectId, Result<(String, String), String>),
     /// The update was put in place for a restart in place (the new program), or why not.
     UpdateInstalled(Result<PathBuf, crate::update::Outcome>),
     /// The commit box: a branch's facts, a run's steps, a message written by an agent.
@@ -206,6 +209,7 @@ pub enum Dialog {
     /// then typing `git merge` in a terminal of its project).
     MergeWorktree {
         id: ProjectId,
+        check: crate::worktree::TestOptions,
         commit_first: Option<bool>,
         message: String,
         message_init: bool,
@@ -472,6 +476,8 @@ pub struct App {
     pub dialog_back: Option<Dialog>,
     /// Run Agent asked for a project's worktree setup (opened over it).
     pub pending_setup: Option<ProjectId>,
+    /// Worktrees currently being tested for integration.
+    pub testing_merges: HashSet<ProjectId>,
     /// The files not committed in each worktree, as last listed (Merge and Remove name them).
     pub worktree_dirty: HashMap<ProjectId, Vec<String>>,
     /// What the Settings search holds.
@@ -988,6 +994,7 @@ impl App {
             worktree_facts: HashMap::new(),
             dialog_back: None,
             pending_setup: None,
+            testing_merges: HashSet::new(),
             worktree_dirty: HashMap::new(),
             settings_search: String::new(),
             problems_open: false,
@@ -1441,6 +1448,7 @@ impl App {
 
     fn restore(&mut self, ctx: &egui::Context, live_terminals: &HashSet<PaneId>) {
         let ws: Workspace = tc_core::persist::load_json(&paths::workspace_file());
+        self.team.usage = ws.worker_usage.clone();
         self.next_id = ws.next_id.max(1);
         self.view = ws.view;
         self.grid_columns = ws.grid_columns;
@@ -1453,6 +1461,12 @@ impl App {
             }
         }
         let valid_profiles = self.effective_profiles();
+        let mut owners: HashMap<_, std::collections::HashSet<_>> = HashMap::new();
+        for p in &ws.projects {
+            owners.entry(p.parent.unwrap_or(p.id)).or_default().extend(p.panes.iter()
+                .filter(|a| a.worker.is_none() && a.branch.is_none() && a.browser.is_none()).map(|a| a.id));
+        }
+        let none = std::collections::HashSet::new();
         for saved in ws.projects {
             let mut project = Project::from_save(&saved);
             project.active_profile = project
@@ -1550,14 +1564,14 @@ impl App {
                 });
             }
             project.active_tab = restored.active.min(project.tabs.len() - 1);
-            self.team.restore(&project, &pane_info);
+            self.team.restore(&project, &pane_info, project.parent.and_then(|id| owners.get(&id)).unwrap_or(&none), self.settings.delegation.recover);
             // Keep the old workspace format on disk, but don't mount a child as a tab.
             // Preserve unusual legacy splits and shell-owned workers as-is.
             let mut focus = project.tabs[project.active_tab].focused;
             project.tabs.retain(|tab| {
                 let Layout::Pane(id) = tab.layout else { return true };
                 let Some(parent) = self.team.link(id).map(|w| w.parent) else { return true };
-                if !self.chats.contains_key(&parent) || !self.chats.contains_key(&id) { return true; }
+                if !pane_info.contains_key(&parent) || !self.chats.contains_key(&parent) || !self.chats.contains_key(&id) { return true; }
                 self.team.hide_worker(id, self.chats[&parent].agents.completed_report(id));
                 if focus == id { focus = parent; }
                 false
@@ -1615,6 +1629,7 @@ impl App {
     pub fn workspace(&self) -> Workspace {
         let secrets = self.known_profile_secrets();
         Workspace {
+            worker_usage: self.team.usage.clone(),
             version: WORKSPACE_VERSION,
             projects: self
                 .projects
@@ -1630,6 +1645,7 @@ impl App {
                         .map(|pane| PaneSave {
                             id: pane.id,
                             worker: self.team.link(pane.id).cloned(),
+                            worker_job: self.team.checkpoint(pane.id, &secrets),
                             branch: pane.branch,
                             session_id: pane.agent_session.clone().filter(|s| tc_agent::sessions::valid_session_id(s)),
                             cwd: Some(pane.cwd.clone()),
@@ -1673,6 +1689,13 @@ impl App {
             },
             custom_order: self.custom_project_order,
         }
+    }
+
+    /// Persist a recoverable job's dispatch before giving the driver any work.
+    pub(crate) fn persist_dispatch(&mut self) -> bool {
+        self.save_now();
+        self.saver.flush();
+        self.saver.written(&paths::workspace_file())
     }
 
     pub fn mark_dirty(&mut self) {
@@ -2660,6 +2683,16 @@ impl App {
                         }
                     }
                 }
+                AppMsg::CheckMergeSession(id,target,reply) => {
+                    let ready = self.testing_merges.contains(&id) && self.merge_destination(id).is_some_and(|p| p.id == target)
+                        && !self.worktree_has_drafts(id) && !self.worktree_has_drafts(target);
+                    let _ = reply.send(ready);
+                }
+                AppMsg::TestedMerge(id,cleanup,result) => self.tested_merge_finished(id,cleanup,result),
+                AppMsg::MergeChecked(id, result) => match result {
+                    Ok((base, head)) => self.merge_checked(ctx, id, &base, &head),
+                    Err(e) => self.toast_err(tf("Merge stopped · {}", &[&e])),
+                },
                 AppMsg::WorktreeCommittedForMerge(id, result) => {
                     self.on_worktree_committed_for_merge(ctx, id, result);
                 }
@@ -4257,6 +4290,7 @@ impl App {
             .map(|(&pane_id, chat)| (pane_id, chat.mode.clone()))
             .collect();
         for (pane_id, cur_mode) in matching_panes {
+            if self.team.link(pane_id).is_some() { continue; }
             let is_plan = cur_mode
                 .as_deref()
                 .is_some_and(|m| m.to_ascii_lowercase().contains("plan"));
@@ -5967,14 +6001,14 @@ impl App {
             }
             Action::RemoveWorktreeNow(id, branch) => self.remove_worktree_now(id, branch),
             Action::MergeWorktree(id) => {
-                if let Some(parent) = self.project(id).filter(|p| p.worktree.is_some()).map(|p| p.parent) {
+                if let Some(parent) = self.merge_destination(id).map(|p| p.id) {
+                    Self::clear_merge_preview(ctx, id);
                     self.list_worktree_dirty(id);
                     self.refresh_git(id);
-                    if let Some(parent_id) = parent {
-                        self.refresh_git(parent_id);
-                    }
+                    self.refresh_git(parent);
                     self.dialog = Some(Dialog::MergeWorktree {
                         id,
+                        check: Default::default(),
                         commit_first: None,
                         message: String::new(),
                         message_init: false,

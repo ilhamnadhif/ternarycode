@@ -24,7 +24,7 @@ Omit query unless filtering by model name or ID. Never use task keywords. If mat
 `ternarycode call TOOL JSON` in this same terminal instead, including for discovery. Never print pane credentials. \
 Before spawning, decide whether the task needs tools. Inspect cli.commands/flags, the model's tool_calls, \
 environment.mcp_configured, worker_tools and the worker permission policy. Never assume unknown means supported. \
-Children automatically request full access, including file changes and commands, where the CLI supports it. Only delegate user-requested work in trusted projects. \
+Children inherit restrictions and never automatically request full access. In Git they work in new worktrees at committed HEAD by default. Only delegate user-requested work in trusted projects. \
 If a required tool is unsupported, explain the blocker and offer compatible options. Do not silently substitute. \
 For unlisted CLIs pass the requested provider name to agent_providers. Report missing tools; never silently install or substitute. \
 Match the exact model and effort; never guess IDs, \
@@ -92,17 +92,33 @@ fn build_tools() -> Value {
 }
 
 fn team_tools() -> Value {
+    let tasks = json!({"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["title"],
+                    "properties":{
+                        "after":{"type":"array","uniqueItems":true,"items":{"type":"integer","minimum":1},"description":"Existing worker IDs from earlier batches of this parent. Wait for their verified reports."},
+                        "verify":{"type":"object","additionalProperties":false,"properties":{"files":{"type":"array","maxItems":16,"items":{"type":"string"},"description":"Required nonempty relative files, no links."},"report_contains":{"type":"string","maxLength":256},"changes":{"type":"boolean","description":"Require Git changes in an isolated checkout."}}},
+                        "resume":{"type":"boolean","description":"Only if safe to repeat and user enabled recovery. Restore queued jobs. In-flight jobs require remaining retries."},
+                        "expected_tokens":{"type":"integer","minimum":1,"description":"Planning estimate, includes context and completion."},
+                        "depends_on":{"type":"array","items":{"type":"integer","minimum":1,"maximum":7},"uniqueItems":true,"description":"1-based earlier tasks in this batch. Starts after their successful reports and receives their results as data, not their files."},
+                        "retries":{"type":"integer","minimum":0,"maximum":2,"description":"Opt in only for idempotent work. Retry transient connection failures with backoff."},
+                        "budget":{"type":"object","additionalProperties":false,"properties":{
+                            "tokens":{"type":"integer","minimum":1},"usd":{"type":"number","exclusiveMinimum":0},
+                            "usd_per_million":{"type":"number","exclusiveMinimum":0,"description":"User-specified blended rate when provider does not report cost."}}},
+                        "route":{"type":"string","enum":["auto","simple","research","implementation","review"],"description":"Opt in to automatic model selection among inspected models when no exact model was requested."},
+                        "sandbox":{"type":"string","enum":["inherit","read_only","workspace"],"description":"Codex supports read_only (plan) and workspace. Parent restrictions always apply."},"title":{"type":"string","maxLength":80},"prompt":{"type":"string","maxLength":12000}}}});
     json!([
         {
             "name":"agent_spawn",
-            "description":"Main session only. Read-only sub-sessions ONLY. Use for delegated sub-sessions (sub session, sesi anak). Branches can only be created manually by the user. First inspect agent_providers and agent_models for tool support and exact model/effort. Never silently drop a requested effort. Start native child chats in the same project using Codex, Claude Code or Antigravity. Omit prompt for a blank session. Returns IDs and a cursor, not confirmation of the live model.",
-            "inputSchema":{"type":"object","additionalProperties":false,"required":["provider","tasks"],"properties":{
+            "description":"Main session only. Delegated child sessions. Use for delegated sub-sessions (sub session, sesi anak). Branches can only be created manually by the user. First inspect agent_providers and agent_models for tool support and exact model/effort. Never silently drop a requested effort. Start native child chats in the same project using Codex, Claude Code or Antigravity. Omit prompt for a blank session. Returns IDs and a cursor, not confirmation of the live model.",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["provider"],"properties":{
+                "preview":{"type":"boolean","description":"Plan without starting workers. Returns model, effort, estimated tokens and USD if priced."},
+                "template":{"type":"string","description":"Instead of tasks use investigate, double-review or a configured template with input."},
+                "input":{"type":"string","description":"Scope for the selected template."},
                 "provider":{"type":"string","minLength":1,"maxLength":64,"description":"Provider ID returned by agent_providers or agent_models."},
                 "model":{"type":"string","description":"Exact ID from agent_models, including any variant suffix. Omit for the preset default."},
                 "effort":{"type":"string","enum":["none","minimal","low","medium","high","xhigh","max","ultra"],"description":"Only listed efforts. For Antigravity prefer the full variant ID without a separate effort."},
                 "profile":{"type":"string","description":"Optional enabled TernaryCode profile ID for this provider."},
-                "tasks":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["title"],
-                    "properties":{"title":{"type":"string","maxLength":80},"prompt":{"type":"string","maxLength":12000}}}}
+                "isolation":{"type":"string","enum":["auto","worktree","shared"],"description":"Default auto creates a separate worktree from committed HEAD per child in Git, shared for non-Git. Uncommitted changes are absent. Use shared only when explicitly requested."},
+                "tasks":tasks
             }}
         },
         {

@@ -776,9 +776,9 @@ impl App {
         out
     }
 
-    /// Workers and unattended automations with Auto-approve tools may navigate without a dialog.
+    /// Unattended automations with Auto-approve tools may navigate without a dialog.
     fn agent_sites_for(&self, project: tc_core::ProjectId, agent_pane: PaneId) -> Vec<String> {
-        if self.automation_mcp_auto_approve(agent_pane) || self.team.link(agent_pane).is_some() {
+        if self.automation_mcp_auto_approve(agent_pane) {
             return vec!["*".into()];
         }
         self.agent_sites(project)

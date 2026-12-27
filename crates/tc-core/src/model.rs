@@ -243,6 +243,8 @@ impl Default for CompanionSettings {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Workspace {
+    #[serde(default)]
+    pub worker_usage: WorkerUsage,
     pub version: u32,
     pub projects: Vec<ProjectSave>,
     pub active: Option<ProjectId>,
@@ -438,7 +440,7 @@ impl SavedLayout {
     }
 }
 
-/// Only the visible link is persisted. Prompts, reports and permission state stay in memory.
+/// Ownership is independent of the optional, versioned worker checkpoint.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkerLink {
     pub parent: PaneId,
@@ -459,6 +461,8 @@ pub struct PaneSave {
     pub branch: Option<BranchOrigin>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker: Option<WorkerLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_job: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     /// The shell's directory when last seen.
@@ -730,6 +734,8 @@ impl Default for Notifications {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(default)]
+    pub delegation: DelegationSettings,
     pub theme: ThemeMode,
     /// Curated UI surface palette preset (Slate/Warm Paper, Obsidian, Tokyo Night, Catppuccin, Nord, Rose Pine).
     #[serde(default)]
@@ -1050,6 +1056,34 @@ pub struct WorktreeSettings {
     pub offer_remove: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerUsage {
+    pub day: String,
+    pub tokens: u64,
+    pub usd: f64,
+    pub unpriced_tokens: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DelegationSettings {
+    pub parallel: usize,
+    pub daily_tokens: u64,
+    pub daily_usd: f64,
+    pub usd_per_million: f64,
+    pub recover: bool,
+    /// Named task lists with a literal {{input}} placeholder. No shell expansion.
+    pub templates: BTreeMap<String, Vec<serde_json::Value>>,
+}
+
+impl Default for DelegationSettings {
+    fn default() -> Self {
+        Self { parallel: 4, daily_tokens: 0, daily_usd: 0.0, usd_per_million: 0.0,
+            recover: false, templates: BTreeMap::new() }
+    }
+}
+
 impl Default for WorktreeSettings {
     fn default() -> Self {
         Self { place: WorktreePlace::Beside, prefix: "tc/".into(), offer_remove: true }
@@ -1137,6 +1171,7 @@ impl Default for Settings {
             auto_complete: true,
             format_on_save: false,
             cursor_shape: CursorShape::Block,
+            delegation: DelegationSettings::default(),
             worktrees: WorktreeSettings::default(),
             profiles: Vec::new(),
             agy_saved_profiles: Vec::new(),

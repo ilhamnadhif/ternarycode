@@ -149,7 +149,7 @@ elif os.environ.get("TC_TEST_MANAGE") and cli in ("claude", "codex", "agy"):
     else:
         assert {"agent_providers", "agent_models", "agent_spawn"} <= names
     if cli in ("agy", "claude"):
-        assert sys.argv.count("--dangerously-skip-permissions") == int(worker)
+        assert "--dangerously-skip-permissions" not in sys.argv
     if cli == "claude":
         assert sys.argv[sys.argv.index("--model") + 1] == "sonnet"
         assert sys.argv[sys.argv.index("--effort") + 1] == "high"
@@ -170,7 +170,7 @@ elif "--version-check-test" in sys.argv:
 elif cli == "claude":
     pane = int(os.environ["TERNARYCODE_PANE"])
     assert os.environ.get("DISABLE_AUTOUPDATER") == "1"
-    assert sys.argv.count("--dangerously-skip-permissions") == 1
+    assert "--dangerously-skip-permissions" not in sys.argv
     assert "--input-format" in sys.argv and "TC_WORKER_TASK" not in os.environ
     assert sys.argv[sys.argv.index("--model") + 1] == "sonnet"
     assert sys.argv[sys.argv.index("--effort") + 1] == "high"

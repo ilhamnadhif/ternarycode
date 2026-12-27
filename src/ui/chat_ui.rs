@@ -205,6 +205,15 @@ impl App {
         let rect = if let Some(chat) = self.chats.get_mut(&pane_id) {
             agents::inspector(ui, rect, chat, &tasks, is_focused, self.settings.chat_font_size, &mut link)
         } else { rect };
+        if let Some(child) = self.chats.get_mut(&pane_id).and_then(|chat| chat.agents.toggle_queue.take())
+            && self.team.link(child).is_some_and(|link| link.parent == pane_id)
+        {
+            if self.team.state(child) == Some("paused") { self.resume_worker_job(child); }
+            else { self.pause_worker_job(child); }
+        }
+        if let Some(child) = self.chats.get_mut(&pane_id).and_then(|chat| chat.agents.open_child.take()) {
+            self.open_worker_tab(pane_id, child);
+        }
         if let Some(url) = link { self.open_chat_link(ui, pane_id, url); }
         if rect.width() < 1.0 { return; }
 
@@ -218,11 +227,53 @@ impl App {
             }
             if let Some(w) = self.team.link(pane_id) {
                 let label = self.team.state(pane_id).unwrap_or("starting");
-                let title = format!("{}  ·  {}", w.provider.label(), super::session_tree::worker_status(label));
-                ui.painter_at(rect).text(rect.left_top()+vec2(pad,18.0), Align2::LEFT_CENTER, title, style::medium(13.0), style::pal(ui).text_muted);
+                let mut title = format!("#{}  ·  {}  ·  {}", pane_id, w.provider.label(), super::session_tree::worker_status(label));
+                for line in self.team.job_details(pane_id) { title.push_str(&format!("  ·  {line}")); }
+                let mut job = egui::text::LayoutJob::simple_singleline(title.clone(), style::medium(13.0), style::pal(ui).text_muted);
+                job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+                let g = ui.painter().layout_job(job);
+                let at = rect.left_top()+vec2(pad,18.0-g.size().y/2.0);
+                let bounds = Rect::from_min_size(at,g.size());
+                ui.painter_at(rect).galley(at,g,style::pal(ui).text_muted);
+                ui.interact(bounds, ui.id().with(("worker-job",pane_id)), Sense::hover()).on_hover_text(title);
             }
             let feed = Rect::from_min_max(pos2(rect.left(), (rect.top()+36.0).min(rect.bottom())), rect.max);
-            if self.chats.get(&pane_id).is_some_and(|c| c.items.is_empty()) {
+            if let Some((prompt, deps)) = self.team.queued_task(pane_id)
+                && matches!(self.team.state(pane_id), Some("queued" | "paused" | "retrying"))
+            {
+                let p = style::pal(ui);
+                let area = feed.shrink2(vec2(pad, 12.0));
+                ui.scope_builder(UiBuilder::new().max_rect(area).layout(Layout::top_down(Align::LEFT)), |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(area));
+                    ScrollArea::vertical().id_salt(("job",pane_id)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let title = self.panes.get(&pane_id).map(|p| p.name()).unwrap_or_default();
+                        ui.add(egui::Label::new(RichText::new(title).font(style::semibold(19.0))).wrap());
+                        ui.add_space(8.0);
+                        ui.add(egui::Label::new(prompt).wrap());
+                        if !deps.is_empty() {
+                            ui.add_space(16.0);
+                            ui.label(RichText::new(t("Depends on")).color(p.text_muted).size(12.0));
+                            for &id in deps {
+                                let state = self.team.state(id).unwrap_or("exited");
+                                let name = self.panes.get(&id).map(|p| p.name()).unwrap_or_else(|| t("Closed").into());
+                                let ink = if state == "done" { p.ok } else { p.text_muted };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(format!("#{id}  {name}")).strong());
+                                    ui.colored_label(ink, super::session_tree::worker_status(state));
+                                });
+                            }
+                        }
+                        if self.team.state(pane_id) == Some("paused") {
+                            ui.add_space(14.0);
+                            if let Some(issue) = self.team.job_issue(pane_id) {
+                                ui.colored_label(p.warn, issue);
+                            }
+                            ui.label(RichText::new(t("Review the request before resuming this task.")).color(p.text_muted));
+                        }
+                    });
+                });
+            } else if self.chats.get(&pane_id).is_some_and(|c| c.items.is_empty()) {
                 let label = if self.team.model_mismatch(pane_id) { t("Model mismatch") }
                     else if let Some(error) = self.chats[&pane_id].last_error.as_deref() { error }
                     else if self.chats[&pane_id].driver_ready { t("Waiting for a task") } else { t("Connecting…") };
@@ -386,7 +437,7 @@ impl App {
             let step = active_q_step.min(q.questions.len().saturating_sub(1));
             let opt_n = q.questions.get(step).map_or(1, |qi| qi.options.len().clamp(1, 6));
             let extra_chrome = if q.questions.len() > 1 { 82.0 } else if q.questions.get(step).is_some_and(|qi| qi.multi_select) { 52.0 } else { 10.0 };
-            let est = (32.0 + 26.0 + extra_chrome + opt_n as f32 * 44.0).clamp(160.0, 420.0);
+            let est = (32.0 + 26.0 + 42.0 + extra_chrome + opt_n as f32 * 44.0).clamp(160.0, 420.0);
             Some((Id::new(("chat-card-h-q", pane_id, &q.request_id, step)), est))
         } else {
             None
@@ -455,10 +506,14 @@ impl App {
         }
 
         if compact && !show_draft && body.height() <= 32.0 { return; }
+        let editing_answer = card_key_and_est.is_some_and(|(cid, _)| {
+            let id = cid.with("custom-answer");
+            ui.memory(|m| m.has_focus(id)) || (ui.memory(|m| m.had_focus_last_frame(id)) && ui.input(|i| i.key_pressed(Key::Escape)))
+        });
         if let (Some(app), Some(cr), Some((cid, _))) = (approval.as_ref(), card_rect, card_key_and_est) {
             self.render_approval_card(ui, owner, cr, cid, app);
         } else if let (Some(q), Some(cr), Some((cid, _))) = (question.as_ref(), card_rect, card_key_and_est) {
-            let kb_nav = is_focused && !editing_queue
+            let kb_nav = is_focused && !editing_queue && !editing_answer
                 && !self.overlay_open()
                 && self
                     .chats
@@ -468,7 +523,7 @@ impl App {
             self.render_question_card(ui, pane_id, cr, cid, q, kb_nav, !composer_focused);
         }
         if compact && !show_draft {
-            if is_focused && !self.overlay_open() && !editing_queue {
+            if is_focused && !self.overlay_open() && !editing_queue && !editing_answer {
                 self.handle_chat_tray_keys(ui, pane_id, composer_focused, composer_empty);
             }
             return;
@@ -605,7 +660,7 @@ impl App {
 
         // 8. Tray keyboard shortcuts (Esc / 1-6) run last with strict priority so overlays,
         //    popovers, and autocomplete always consume Escape before approval/question/stop!
-        if !show_draft && is_focused && !editing_queue && !self.overlay_open() && !had_autocomplete
+        if !show_draft && is_focused && !editing_queue && !editing_answer && !self.overlay_open() && !had_autocomplete
             && !self.chats.get(&pane_id).is_some_and(|c| c.dictation.is_some()) {
             self.handle_chat_tray_keys(ui, pane_id, composer_focused, composer_empty);
         }
@@ -2270,17 +2325,15 @@ impl App {
         paint_floating_card_surface(ui.painter(), rect, CornerRadius::same(16), &p, dark);
 
         let total_q = q.questions.len();
-        let (active_step, mut focused_opt, current_selections) = self
-            .chats
-            .get(&pane_id)
-            .map(|c| {
-                (
-                    c.question_draft.active_step.min(total_q - 1),
-                    c.question_draft.focused_opt,
-                    c.question_draft.selections.clone(),
-                )
-            })
-            .unwrap_or((0, 0, std::collections::BTreeMap::new()));
+        let Some(chat) = self.chats.get_mut(&pane_id) else { return };
+        let draft = &mut chat.question_draft;
+        let active_step = draft.active_step.min(total_q - 1);
+        let mut focused_opt = draft.focused_opt;
+        let answer_id = height_id.with("custom-answer");
+        let editing = ui.memory(|m| m.has_focus(answer_id));
+        let enter_answer = editing && ui.input_mut(|i| !i.modifiers.shift
+            && (i.consume_key(egui::Modifiers::COMMAND, Key::Enter)
+                || i.consume_key(egui::Modifiers::NONE, Key::Enter)));
 
         let qi = &q.questions[active_step];
         let opt_count = qi.options.len();
@@ -2338,9 +2391,7 @@ impl App {
             });
             if let Some(nf) = moved_focus {
                 focused_opt = nf;
-                if let Some(chat) = self.chats.get_mut(&pane_id) {
-                    chat.question_draft.focused_opt = nf;
-                }
+                draft.focused_opt = nf;
             }
             if step_delta < 0 && active_step > 0 {
                 next_step_req = Some(active_step - 1);
@@ -2378,9 +2429,7 @@ impl App {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         for step_ix in 0..total_q {
                             let is_cur = step_ix == active_step;
-                            let is_done = current_selections
-                                .get(&step_ix)
-                                .is_some_and(|v| !v.is_empty());
+                            let is_done = draft.answered(step_ix);
                             let pill_w = 24.0;
                             let (pr, r) = ui.allocate_exact_size(vec2(pill_w, 22.0), Sense::click());
                             if r.hovered() {
@@ -2446,7 +2495,7 @@ impl App {
                             let hint = if qi.multi_select {
                                 t("Select one or more")
                             } else {
-                                t("Choose one")
+                                t("Choose or type")
                             };
                             ui.label(
                                 RichText::new(hint)
@@ -2461,9 +2510,10 @@ impl App {
                 // Question Prompt Row (wrapped cleanly, never overflows)
                 if total_q == 1 {
                     ui.horizontal_top(|ui| {
-                        let hint = if qi.multi_select { t("Select one or more") } else { t("Choose one") };
+                        let hint = if ui.available_width() < 260.0 { "" }
+                            else if qi.multi_select { t("Select one or more") } else { t("Choose or type") };
                         let hint_g = ui.painter().layout_no_wrap(hint.to_string(), FontId::proportional(11.5), p.text_faint);
-                        let prompt_w = (ui.available_width() - hint_g.size().x - 16.0).max(140.0);
+                        let prompt_w = (ui.available_width() - hint_g.size().x - 16.0).max(1.0);
                         ui.allocate_ui(vec2(prompt_w, 0.0), |ui| {
                             ui.add(
                                 egui::Label::new(
@@ -2488,7 +2538,7 @@ impl App {
                 ui.add_space(10.0);
 
                 // Selectable Option Rows (wrapped auto-height so long labels & descriptions never clip!)
-                let chosen_here = current_selections.get(&active_step);
+                let chosen_here = draft.selections.get(&active_step);
                 ui.spacing_mut().item_spacing.y = 6.0;
                 for (idx, opt) in qi.options.iter().enumerate() {
                     let is_selected = chosen_here.is_some_and(|v| v.iter().any(|s| s == &opt.label));
@@ -2633,70 +2683,90 @@ impl App {
                     }
                 }
 
-                // Footer Controls (keyboard hint + step progress + actions)
-                let show_footer = true;
-                if show_footer {
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let answered_count = (0..total_q)
-                            .filter(|ix| current_selections.get(ix).is_some_and(|v| !v.is_empty()))
-                            .count();
-
-                        if total_q > 1 {
-                            ui.label(
-                                RichText::new(format!("{answered_count} of {total_q} answered · ↑↓ Enter"))
-                                    .font(FontId::proportional(11.0))
-                                    .color(p.text_faint),
-                            );
-                        } else {
-                            let hint = if qi.multi_select {
-                                "↑↓ navigate · Enter toggle · ⌘Enter submit"
-                            } else {
-                                "↑↓ navigate · Enter select"
-                            };
-                            ui.label(
-                                RichText::new(hint)
-                                    .font(FontId::proportional(11.0))
-                                    .color(p.text_faint),
-                            );
-                        }
-                        if q.submit_mode == QuestionSubmitMode::ReplyMessage
-                            && quiet_text_btn(ui, t("Dismiss"), p.text_faint, p.hover).clicked()
-                        {
-                            dismiss_now = true;
-                        }
-
-                        if !is_single_instant {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                let is_last = active_step + 1 >= total_q;
-                                if is_last || answered_count == total_q {
-                                    let can_submit = answered_count == total_q;
-                                    let btn_lbl = if total_q > 1 { t("Submit answers") } else { t("Submit") };
-                                    let sr = action_pill_btn(
-                                        ui,
-                                        btn_lbl,
-                                        if can_submit { ActionBtnKind::Primary } else { ActionBtnKind::Secondary },
-                                        &p,
-                                    );
-                                    #[cfg(debug_assertions)]
-                                    crate::devtest::record("chat-q-submit", sr.rect);
-                                    if can_submit && sr.clicked() {
-                                        submit_now = true;
-                                    }
-                                } else if action_pill_btn(ui, t("Next"), ActionBtnKind::Primary, &p).clicked() {
-                                    next_step_req = Some((active_step + 1).min(total_q - 1));
-                                }
-                                if active_step > 0
-                                    && action_pill_btn(ui, t("Back"), ActionBtnKind::Secondary, &p).clicked()
-                                {
-                                    next_step_req = Some(active_step - 1);
-                                }
-                            });
-                        }
-                    });
+                // A custom answer belongs to this question, even with a paused queue or unsent draft.
+                let custom = draft.custom.entry(active_step).or_default();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let width = (ui.available_width() - if is_single_instant { 88.0 } else { 0.0 }).max(40.0);
+                    let hint = if qi.options.is_empty() { t("Type your answer…") } else { t("Other answer (optional)") };
+                    let response = ui.add_sized([width, 34.0], TextEdit::singleline(custom)
+                        .id(answer_id).font(FontId::proportional(12.5))
+                        .hint_text(RichText::new(hint).color(p.text_faint))
+                        .margin(Margin::symmetric(10, 8)));
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("chat-q-custom", response.rect);
+                    if response.changed() && !qi.multi_select && !custom.trim().is_empty() {
+                        draft.selections.remove(&active_step);
+                    }
+                    if is_single_instant {
+                        let ready = !custom.trim().is_empty();
+                        let kind = if ready { ActionBtnKind::Primary } else { ActionBtnKind::Secondary };
+                        let send = ui.add_enabled_ui(ready, |ui| action_pill_btn(ui, t("Submit"), kind, &p)).inner;
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record("chat-q-custom-submit", send.rect);
+                        if ready && send.clicked() { submit_now = true; }
+                    }
+                });
+                if enter_answer && draft.answered(active_step) {
+                    if let Some(next) = (0..total_q).find(|&ix| !draft.answered(ix)) {
+                        next_step_req = Some(next);
+                    } else {
+                        submit_now = true;
+                    }
                 }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let answered_count = (0..total_q).filter(|ix| draft.answered(*ix)).count();
+                    let wide = ui.available_width() >= 410.0;
+                    if wide || (is_single_instant && ui.available_width() >= 210.0) {
+                        let hint = if total_q > 1 {
+                            crate::i18n::tf("{} of {} answered", &[&answered_count.to_string(), &total_q.to_string()])
+                        } else if editing {
+                            t("Enter to confirm").to_owned()
+                        } else if qi.multi_select {
+                            t("↑↓ navigate · Enter toggle").to_owned()
+                        } else {
+                            t("↑↓ navigate · Enter select").to_owned()
+                        };
+                        ui.label(RichText::new(hint).font(FontId::proportional(11.0)).color(p.text_faint));
+                    }
+                    if q.submit_mode == QuestionSubmitMode::ReplyMessage
+                        && quiet_text_btn(ui, t("Dismiss"), p.text_faint, p.hover).clicked()
+                    {
+                        dismiss_now = true;
+                    }
+
+                    if !is_single_instant {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let is_last = active_step + 1 >= total_q;
+                            if is_last || answered_count == total_q {
+                                let can_submit = answered_count == total_q;
+                                let btn_lbl = if wide && total_q > 1 { t("Submit answers") } else { t("Submit") };
+                                let sr = action_pill_btn(
+                                    ui,
+                                    btn_lbl,
+                                    if can_submit { ActionBtnKind::Primary } else { ActionBtnKind::Secondary },
+                                    &p,
+                                );
+                                #[cfg(debug_assertions)]
+                                crate::devtest::record("chat-q-submit", sr.rect);
+                                if can_submit && sr.clicked() {
+                                    submit_now = true;
+                                }
+                            } else if action_pill_btn(ui, t("Next"), ActionBtnKind::Primary, &p).clicked() {
+                                next_step_req = Some((active_step + 1).min(total_q - 1));
+                            }
+                            if active_step > 0
+                                && action_pill_btn(ui, t("Back"), ActionBtnKind::Secondary, &p).clicked()
+                            {
+                                next_step_req = Some(active_step - 1);
+                            }
+                        });
+                    }
+                });
             })
             .response
             })
@@ -2732,6 +2802,7 @@ impl App {
                 return;
             }
             if let Some(chat) = self.chats.get_mut(&pane_id) {
+                if !multi { chat.question_draft.custom.remove(&step_ix); }
                 let entry = chat.question_draft.selections.entry(step_ix).or_default();
                 if multi {
                     if let Some(pos) = entry.iter().position(|s| s == &label) {
@@ -2744,7 +2815,7 @@ impl App {
                     entry.push(label);
                     // Smoothly advance to the next unanswered step on single-select!
                     if let Some(next_unanswered) = ((step_ix + 1)..total_q)
-                        .find(|ix| chat.question_draft.selections.get(ix).is_none_or(Vec::is_empty))
+                        .find(|ix| !chat.question_draft.answered(*ix))
                     {
                         chat.question_draft.active_step = next_unanswered;
                         chat.question_draft.focused_opt = 0;
@@ -2752,7 +2823,7 @@ impl App {
                         // Keyboard `Enter` on the last question when all steps are answered
                         // submits right away for zero-friction TUI-speed flow!
                         let all_answered = (0..total_q)
-                            .all(|ix| chat.question_draft.selections.get(&ix).is_some_and(|v| !v.is_empty()));
+                            .all(|ix| chat.question_draft.answered(ix));
                         if all_answered {
                             submit_now = true;
                         }
@@ -2766,24 +2837,12 @@ impl App {
             chat.question_draft.active_step = step.min(total_q - 1);
             chat.question_draft.focused_opt = 0;
         }
-        if submit_now {
-            let mut answers = std::collections::BTreeMap::new();
-            if let Some(chat) = self.chats.get(&pane_id) {
-                for (ix, item) in q.questions.iter().enumerate() {
-                    if let Some(vals) = chat.question_draft.selections.get(&ix)
-                        && !vals.is_empty()
-                    {
-                        answers.insert(item.id.clone(), vals.clone());
-                    }
-                }
-            }
-            if answers.len() == total_q {
-                self.actions.push(Action::ChatResolveQuestion {
-                    pane: pane_id,
-                    request_id: q.request_id.clone(),
-                    answers,
-                });
-            }
+        if submit_now && let Some(answers) = self.chats.get(&pane_id).and_then(|c| c.question_draft.answers(q)) {
+            self.actions.push(Action::ChatResolveQuestion {
+                pane: pane_id,
+                request_id: q.request_id.clone(),
+                answers,
+            });
         }
     }
 
