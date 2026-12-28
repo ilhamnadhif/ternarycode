@@ -101,7 +101,12 @@ echo "==> Creating DMG"
 STAGE="$(mktemp -d)"
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
-hdiutil create -quiet -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+# Automatic sizing can run out of space copying a universal binary. Leave
+# room for filesystem metadata. UDZO compresses the unused space.
+stage_kb="$(du -sk "$STAGE" | awk '{print $1}')"
+size_mb=$((stage_kb / 1024 + 64))
+if [ "$size_mb" -lt 192 ]; then size_mb=192; fi
+hdiutil create -size "${size_mb}m" -fs HFS+ -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
 rm -rf "$STAGE"
 
 if [ -n "${TERNARYCODE_NOTARY_PROFILE:-}" ]; then
