@@ -50,13 +50,45 @@ fn row(paint: &egui::Painter, r: Rect, task: &Task, selected: bool, hovered: boo
     let width = end-x-25.0;
     let mut meta = task.child.map_or_else(|| task.agent.label().to_owned(), |id| {
         let edge = task.details.first().filter(|s| s.contains('→')).cloned().unwrap_or_else(|| format!("#{id}"));
-        format!("{edge} · {}", task.agent.label())
+        if let Some(ws) = &task.workspace {
+            let name = ws.branch.as_deref().filter(|_| width >= 320.0).unwrap_or(ws.label);
+            if width < 185.0 { format!("{edge} · {name}") }
+            else { format!("{edge} · {} · {name}", task.agent.label()) }
+        } else { format!("{edge} · {}", task.agent.label()) }
     });
     if !show_status { meta.push_str(&format!(" · {}",task.label())); }
     else if let Some(s) = task.seconds { meta.push_str(&format!(" · {}:{:02}",s/60,s%60)); }
     else if task.native { meta.push_str(&format!(" · {}",t("Subagent"))); }
     truncated_label(paint,pos2(x,y-9.5),width,&task.title,style::medium(13.0),p.text);
     truncated_label(paint,pos2(x,y+10.0),width,&meta,FontId::proportional(11.5),p.text_muted);
+}
+
+fn workspace_info(ui: &mut Ui, task: &Task, p: &style::Palette) {
+    let Some(ws) = &task.workspace else { return };
+    let (icon, label) = match &ws.branch {
+        Some(branch) => (icons::GIT_FORK, format!("{} · {branch}", ws.label)),
+        None => (icons::FOLDER, ws.label.to_owned()),
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(icon).font(style::icon_font(14.0)).color(p.accent_text));
+        ui.add(egui::Label::new(RichText::new(&label).font(style::medium(12.0))).wrap());
+    });
+    ui.label(RichText::new(&ws.context).size(11.5).color(p.text_muted));
+    ui.horizontal(|ui| {
+        let path = ws.path.to_string_lossy();
+        let copy = kit::icon_button_ex(ui, icons::COPY, t("Copy Path"), false, 22.0);
+        #[cfg(debug_assertions)]
+        if let Some(id) = task.child { crate::devtest::record(format!("workspace-path:{id}"),copy.rect); }
+        if copy.clicked() { ui.ctx().copy_text(path.to_string()); }
+        let full = crate::paths::contract_tilde(&ws.path);
+        let max = (ui.available_width() / 7.0).max(6.0) as usize;
+        let shown = if full.chars().count() > max {
+            let i = full.char_indices().rev().nth(max-2).map_or(0, |(i,_)| i);
+            format!("…{}", &full[i..])
+        } else { full };
+        ui.add(egui::Label::new(RichText::new(shown).font(style::mono(11.0))
+            .color(p.text_muted)).truncate()).on_hover_text(path.as_ref());
+    });
 }
 
 const MENU_MAX_HEIGHT: f32 = 340.0;
@@ -131,7 +163,11 @@ pub(super) fn group(ui: &mut Ui, view: &mut AgentView, tasks: &[Task], p: &style
         let paint = ui.painter_at(r);
         paint.text(r.left_center()+vec2(8.0,0.0), Align2::CENTER_CENTER,
             if folded { icons::CARET_RIGHT } else { icons::CARET_DOWN }, style::icon_font(13.0), p.text_muted);
-        let label = tf("Delegated tasks · {} of {} completed", &[&done.to_string(), &tasks.len().to_string()]);
+        let label = if tasks.iter().all(|item| item.child.is_some()) {
+            tf("Agent reports · {} of {} ready", &[&done.to_string(), &tasks.len().to_string()])
+        } else {
+            tf("Delegated tasks · {} of {} completed", &[&done.to_string(), &tasks.len().to_string()])
+        };
         let text = paint.text(r.left_center()+vec2(23.0,0.0), Align2::LEFT_CENTER, label, style::medium(12.5), p.text_muted);
         if text.right()+14.0 < r.right() {
             let rail = Rect::from_min_max(pos2(text.right()+14.0,r.center().y-2.0), pos2(r.right(),r.center().y+2.0));
@@ -162,7 +198,7 @@ pub(super) fn group(ui: &mut Ui, view: &mut AgentView, tasks: &[Task], p: &style
 }
 
 pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: &[Task],
-    focused: bool, font: f32, link: &mut Option<String>) -> Rect {
+    focused: bool, font: f32, link: &mut Option<(Option<PaneId>, String)>) -> Rect {
     let view = &mut chat.agents;
     let parent = chat.agent;
     let Some(key) = &view.selected else { return rect };
@@ -241,6 +277,7 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: 
                         ui.add(egui::Label::new(RichText::new(&item.title).font(style::semibold(17.0))).wrap());
                         ui.colored_label(color(item,&p),item.label());
                         ui.label(RichText::new(&item.model).size(12.0).color(p.text_muted));
+                        workspace_info(ui,item,&p);
                         if let Some(id) = item.child && kit::secondary(ui,None,t("Open child chat")).clicked() {
                             view.open_child = Some(id);
                         }
@@ -249,9 +286,11 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: 
                         for step in item.activity.iter().rev().take(4).rev() {
                             ui.colored_label(if step.failed { p.warn } else { p.text_muted },&step.label);
                         }
-                        let text = [&item.report, &item.response, &item.brief].into_iter().find(|s| !s.is_empty());
-                        if let Some(text) = text {
-                            render_markdown_prose(ui,ui.id().value(),text,font,&p,&mut chat.copied_code_key,link);
+                        let summary = [(item.child, &item.report), (item.child, &item.response), (None, &item.brief)];
+                        if let Some((origin, text)) = summary.into_iter().find(|(_,s)| !s.is_empty()) {
+                            let mut clicked = None;
+                            render_markdown_prose(ui,ui.id().value(),text,font,&p,&mut chat.copied_code_key,&mut clicked);
+                            if let Some(url) = clicked { *link = Some((origin, url)); }
                         }
                     });
                 });
@@ -279,6 +318,7 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: 
                         ui.label(RichText::new(field).size(12.0).color(p.text_muted));
                     }
                 });
+                workspace_info(ui,task,&p);
                 for line in &task.details {
                     ui.add(egui::Label::new(RichText::new(line).size(12.0).color(p.text_muted)).wrap());
                 }
@@ -316,7 +356,12 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: 
                             }
                         });
                         egui::Frame::NONE.inner_margin(Margin { left: 27, ..Default::default() }).show(ui, |ui| {
-                            render_markdown_prose(ui, ui.id().value(), text, font, &p, &mut chat.copied_code_key, link);
+                            let mut clicked = None;
+                            render_markdown_prose(ui, ui.id().value(), text, font, &p, &mut chat.copied_code_key, &mut clicked);
+                            if let Some(url) = clicked {
+                                let origin = if from_parent { None } else { task.child };
+                                *link = Some((origin, url));
+                            }
                         });
                     });
                 };
@@ -364,7 +409,9 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: 
                         });
                     });
                     ui.push_id((&task.key,"report"), |ui| {
-                        render_markdown_prose(ui, ui.id().value(), &task.report, font, &p, &mut chat.copied_code_key, link);
+                        let mut clicked = None;
+                        render_markdown_prose(ui, ui.id().value(), &task.report, font, &p, &mut chat.copied_code_key, &mut clicked);
+                        if let Some(url) = clicked { *link = Some((task.child, url)); }
                     });
                 }
             });
@@ -384,7 +431,7 @@ fn dependency_map(ui: &mut Ui, tasks: &[Task], current: PaneId, view: &mut Agent
         .map(|(id,_)| *id).collect();
     ui.add_space(5.0);
     let count = rows.iter().filter(|(_,t)| t.finished()).count();
-    let title = tf("Workflow · {} of {} complete", &[&count.to_string(),&rows.len().to_string()]);
+    let title = tf("Workflow · {} of {} reports ready", &[&count.to_string(),&rows.len().to_string()]);
     ui.label(RichText::new(title).font(style::semibold(12.0)).color(p.text_muted));
     let h = 36.0;
     let (area,_) = ui.allocate_exact_size(vec2(ui.available_width(),h*rows.len() as f32),Sense::hover());

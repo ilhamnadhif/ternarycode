@@ -16,11 +16,19 @@ use crate::model::{
 use crate::transport::NdjsonProcess;
 
 struct PendingPrompt {
+    no_approval: bool,
     text: String,
     attachments: Vec<ChatAttachment>,
     model: Option<String>,
     effort: Option<String>,
     mode: Option<String>,
+}
+
+impl PendingPrompt {
+    fn approval_policy(&self) -> Option<&str> {
+        if self.no_approval { return Some("never"); }
+        self.mode.as_deref().filter(|m| matches!(*m, "on-request" | "untrusted" | "never"))
+    }
 }
 
 enum PendingServerReq {
@@ -484,11 +492,7 @@ pub async fn run(
                             if let Some(m) = pp.model.as_deref().filter(|s| !s.is_empty() && *s != "default") {
                                 params["model"] = json!(m);
                             }
-                            if let Some(ap) = pp
-                                .mode
-                                .as_deref()
-                                .filter(|m| matches!(*m, "on-request" | "untrusted" | "never"))
-                            {
+                            if let Some(ap) = pp.approval_policy() {
                                 params["approvalPolicy"] = json!(ap);
                             }
                             let _ = proc.send_json(&json!({
@@ -903,12 +907,13 @@ pub async fn run(
                     break;
                 };
                 match cmd {
-                    ChatCommand::SendPrompt { text, attachments, model, effort, mode } => {
+                    ChatCommand::SendPrompt { text, attachments, model, effort, mode, no_approval } => {
                         if let Some(m) = model.clone() { current_model = Some(m.clone()); cfg.model = Some(m); }
                         if let Some(e) = effort.clone() { current_effort = Some(e.clone()); cfg.effort = Some(e); }
                         if let Some(md) = mode.clone() { current_mode = Some(md.clone()); cfg.mode = Some(md); }
                         let effective_model = current_model.clone().filter(|s| !s.is_empty() && s != "default");
                         let pp = PendingPrompt {
+                            no_approval,
                             text,
                             attachments,
                             model: effective_model,
@@ -933,11 +938,7 @@ pub async fn run(
                             if let Some(m) = pp.model.as_deref().filter(|s| !s.is_empty() && *s != "default") {
                                 params["model"] = json!(m);
                             }
-                            if let Some(ap) = pp
-                                .mode
-                                .as_deref()
-                                .filter(|m| matches!(*m, "on-request" | "untrusted" | "never"))
-                            {
+                            if let Some(ap) = pp.approval_policy() {
                                 params["approvalPolicy"] = json!(ap);
                             }
                             pending_prompt = Some(pp);
@@ -1184,13 +1185,9 @@ fn send_turn_start(
         } else {
             json!({ "type": "workspaceWrite", "networkAccess": false })
         };
-        if let Some(ap) = pp
-            .mode
-            .as_deref()
-            .filter(|s| matches!(*s, "on-request" | "untrusted" | "never"))
-        {
-            params["approvalPolicy"] = json!(ap);
-        }
+    }
+    if let Some(ap) = pp.approval_policy() {
+        params["approvalPolicy"] = json!(ap);
     }
     proc.send_json(&json!({
         "jsonrpc": "2.0",

@@ -25,6 +25,9 @@ def team(name, **args):
 
 
 provider = os.path.basename(sys.argv[0])
+if provider == "codex" and sys.argv[1:] == ["debug", "models"]:
+    emit(models=[dict(slug="test-codex", supports_tool_calls=True)])
+    sys.exit(0)
 if provider == "agy" and "models" in sys.argv:
     print("gemini-4-hydrogen-low\tGemini Hydrogen (Low)")
     sys.exit(0)
@@ -240,6 +243,8 @@ for line in sys.stdin:
             team("agent_report", state="done", message="session decision")
         else:
             assert req["result"]["decision"] == ("accept" if rid == 702 else "decline")
+            if os.environ.get("TC_LONG_CARD"):
+                team("agent_report", state="done", message="Decline received")
         emit(method="item/agentMessage/delta", params=dict(delta=f"Resolved {rid}"))
         emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
     elif method == "turn/steer":
@@ -378,8 +383,11 @@ const note = "<img src=x onerror=alert(1)>"; // literal
             emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
             continue
         if "inbox-allow" in line or "inbox-deny" in line:
+            details = dict(command="echo proceed?")
+            if os.environ.get("TC_LONG_CARD"):
+                details = dict(command="echo " + "long argument " * 56, cwd=os.getcwd())
             emit(id=702 if "inbox-allow" in line else 703, method="item/commandExecution/requestApproval",
-                 params=dict(command="echo proceed?"))
+                 params=details)
             continue
         if "inbox-failure" in line:
             time.sleep(1)
@@ -451,6 +459,27 @@ const note = "<img src=x onerror=alert(1)>"; // literal
             assert row["control"] == "parent" and row["can_send"], row["state"]
             team("agent_send", id=row["id"], prompt="Follow up")
             emit(method="item/agentMessage/delta", params=dict(delta="Follow-up sent"))
+        if "verify child policy" in line:
+            assert req["params"]["approvalPolicy"] == "never"
+            assert req["params"]["sandboxPolicy"] == dict(type="workspaceWrite", networkAccess=False)
+            team("agent_report", state="done", message="Sandbox preserved")
+        if "approval fixture" in line or "noninteractive fixture" in line:
+            silent = "noninteractive fixture" in line
+            team("agent_providers", provider="codex")
+            team("agent_models", provider="codex", query="test-codex")
+            child = team("agent_spawn", provider="codex", model="test-codex",
+                         tasks=[dict(title="Run tests", isolation="worktree", sandbox="workspace",
+                                     prompt="verify child policy" if silent else "inbox-deny")])["created"][0]
+            deadline = time.monotonic() + 12
+            while True:
+                row = next(r for r in team("agent_status")["workers"] if r["id"] == child)
+                if silent and row.get("report") == "Sandbox preserved":
+                    break
+                if not silent and row.get("approval_required"):
+                    break
+                assert time.monotonic() < deadline, row["state"]
+                time.sleep(.1)
+            emit(method="item/agentMessage/delta", params=dict(delta="Sandbox preserved" if silent else "Child awaiting review"))
         if "tree fixture" in line:
             # The parent is a native app-server without a PTY. Its child uses native stream-json.
             team("agent_providers", provider="claude")
@@ -473,6 +502,11 @@ const note = "<img src=x onerror=alert(1)>"; // literal
             row = team("agent_status")["workers"][0]
             assert row["question"]["source"] == "chat"
             team("agent_answer", id=row["id"], question_id=row["question"]["question_id"], option=1)
+        if "TernaryCode coordination event" in line and os.environ.get("TC_LONG_CARD"):
+            assert any(w.get("report") == "Decline received" for w in team("agent_status")["workers"])
+            emit(method="item/agentMessage/delta", params=dict(delta="Confirmed decline"))
+            emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
+            continue
         if "TernaryCode coordination event" in line:
             row = team("agent_status")["workers"][0]
             if row["question"]["source"] == "chat":

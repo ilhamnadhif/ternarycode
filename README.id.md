@@ -94,7 +94,7 @@ Di desktop, buka detail tugas untuk melihat progres, menjeda tugas dalam antrean
 
 Setiap chat menyimpan hingga 64 catatan lokal dan 64 tugas terbaru. Saat aplikasi dibuka kembali, peringatan kuota lama tampil ringkas di pesan asal. Catatan yang kehilangan kaitan dengan pesan asal bisa dibaca di **Sessions → Earlier notices**. Tugas yang masih berjalan saat aplikasi ditutup ditandai terputus sampai ada pembaruan dari agen.
 
-**Gunakan delegasi hanya di proyek tepercaya.** Tiap tugas lokal di proyek Git memakai worktree sendiri dari commit terakhir. Sesi anak mengikuti batas izin sesi utama. Gunakan **Open child chat** dan **Take control** untuk mengirim pesan langsung. [Alur kerja dan anggaran](docs/terminal-agents.md#isolated-assignments-and-workflows).
+**Gunakan delegasi hanya di proyek tepercaya.** Dengan mode otomatis, audit Codex yang hanya membaca berkas memakai folder saat ini. Tugas yang dapat menulis di proyek Git memakai worktree terpisah dari commit terakhir. Di luar Git, penulis berbagi folder dan berjalan bergiliran. Panel **Agents** menampilkan lokasi kerja tiap tugas. Laporan selesai belum berarti perubahan sudah digabung. Sesi anak mengikuti batas izin sesi utama. Gunakan **Open child chat** dan **Take control** untuk mengirim pesan langsung. [Alur kerja dan anggaran](docs/terminal-agents.md#isolated-assignments-and-workflows).
 
 Buka **Agents** untuk melihat urutan tugas. Pilih satu tugas, lalu klik ikon dua panel pada tugas lain untuk membandingkan laporan. Atur jumlah tugas paralel, batas biaya harian dan pemulihan setelah aplikasi ditutup di **Settings → General → Delegated agents**. Pemulihan otomatis perlu diaktifkan juga pada tiap tugas yang aman diulang.
 

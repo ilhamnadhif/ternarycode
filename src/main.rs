@@ -121,6 +121,14 @@ fn native_options(saved: Option<[f32; 4]>, renderer: eframe::Renderer) -> eframe
     // in the sidebar's top row; the header drags the window).
     #[cfg(target_os = "macos")]
     {
+        // eframe skips drawing fully occluded windows. Let native UI tests
+        // opt in to keeping the disposable window visible while capturing it.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("TERNARYCODE_DEV_SCRIPT").is_some()
+            && std::env::var_os("TERNARYCODE_DEV_KEEP_VISIBLE").is_some()
+        {
+            viewport = viewport.with_always_on_top();
+        }
         viewport = viewport
             .with_fullsize_content_view(true)
             .with_titlebar_shown(false)

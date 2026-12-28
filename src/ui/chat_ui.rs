@@ -214,7 +214,7 @@ impl App {
         if let Some(child) = self.chats.get_mut(&pane_id).and_then(|chat| chat.agents.open_child.take()) {
             self.open_worker_tab(pane_id, child);
         }
-        if let Some(url) = link { self.open_chat_link(ui, pane_id, url); }
+        if let Some((origin, url)) = link { self.open_chat_link(ui, origin.unwrap_or(pane_id), url); }
         if rect.width() < 1.0 { return; }
 
         // The worker stays connected while the parent controls it. Render the native feed
@@ -432,7 +432,7 @@ impl App {
                 .layout(format!("$ {}", app.detail.trim()), style::mono(12.0), p.text, cmd_wrap_w);
             let est = (16.0 + 22.0 + 10.0 + (cmd_g.size().y.ceil() + 22.0).clamp(40.0, 100.0) + 12.0 + 32.0 + 16.0)
                 .clamp(146.0, 260.0);
-            Some((Id::new(("chat-card-h-app", owner, &app.request_id)), est))
+            Some((Id::new(("chat-card-h-app", pane_id, owner, &app.request_id)), est))
         } else if let Some(ref q) = question && !q.questions.is_empty() {
             let step = active_q_step.min(q.questions.len().saturating_sub(1));
             let opt_n = q.questions.get(step).map_or(1, |qi| qi.options.len().clamp(1, 6));
@@ -2212,10 +2212,10 @@ impl App {
             app.title.trim().to_owned()
         };
 
-        let content_resp = ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
+        let content_resp = ui.scope_builder(UiBuilder::new().id_salt(height_id).max_rect(inner), |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
             ScrollArea::vertical()
-                .id_salt(("chat-approval-scroll", pane_id))
+                .id_salt("chat-approval-scroll")
                 .max_height(inner.height())
                 .show(ui, |ui| {
                     ui.vertical(|ui| {
@@ -2266,7 +2266,9 @@ impl App {
                     ui.label(RichText::new(shorten_home(std::path::Path::new(cwd))).font(style::mono(11.0)).color(p.text_muted));
                     ui.add_space(8.0);
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
+                // Allow wrapping while measuring the buttons at their natural height.
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), 31.0),
+                    Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                     for (decision, kind, tag, default_label) in [
                         (ApprovalDecision::AllowOnce, ActionBtnKind::Primary, "chat-btn-allow", t("Allow once")),
@@ -2286,13 +2288,9 @@ impl App {
                         let _ = tag;
                         if resp.clicked() {
                             let opt = option.map(|o| o.id.clone());
-                            if self.team.inline(pane_id) {
-                                self.chat_resolve_approval(pane_id, app.request_id.clone(), decision, opt);
-                            } else {
-                                self.actions.push(Action::ChatResolveApproval {
-                                    pane: pane_id, request_id: app.request_id.clone(), decision, option_id: opt,
-                                });
-                            }
+                            self.actions.push(Action::ChatResolveApproval {
+                                pane: pane_id, request_id: app.request_id.clone(), decision, option_id: opt,
+                            });
                         }
                     }
                 });

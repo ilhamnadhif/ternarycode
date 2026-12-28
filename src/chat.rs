@@ -215,7 +215,8 @@ pub struct ChatSession {
     pub sessions_loading: bool,
     pub session_filter: String,
     pub focus_session_filter: bool,
-    pub session_cursor: usize,
+    pub session_cursor: Option<egui::Id>,
+    pub session_order: HashMap<egui::Id, usize>,
     pub session_anchor_rect: Option<egui::Rect>,
     pub capabilities: ProviderCapabilities,
     pub turn_state: TurnState,
@@ -359,7 +360,8 @@ impl ChatSession {
             sessions_loading: false,
             session_filter: String::new(),
             focus_session_filter: false,
-            session_cursor: 0,
+            session_cursor: None,
+            session_order: HashMap::new(),
             session_anchor_rect: None,
             capabilities,
             turn_state: TurnState::Idle,
@@ -518,6 +520,15 @@ impl ChatSession {
             pending_context: self.pending_handoff.as_ref().map(|h| (h.from_agent, h.from_profile.clone(), h.inline_context.clone())),
             ..self.fresh_settings()
         }
+    }
+
+    pub(crate) fn can_receive_results(&self) -> bool {
+        self.driver_ready && self.driver.is_some() && self.turn_state == TurnState::Idle
+            && self.last_error.is_none() && !self.stop_requested && self.queue_mode == QueueMode::Automatic
+            && self.pending_approval.is_none() && self.pending_question.is_none() && self.pending_steer.is_none()
+            && self.pending_handoff.is_none() && !self.handoff_syncing && !self.sdk_syncing
+            && self.queued_prompts.is_empty() && self.queue_edit.is_none()
+            && self.composer_text.is_empty() && self.attachments.is_empty()
     }
 
     pub(crate) fn task_anchor(&self) -> Option<u64> {
@@ -2618,8 +2629,8 @@ impl App {
         }
     }
 
-    pub(crate) fn coordinate_chat_turn(&mut self, pane: PaneId, prompt: String) -> bool {
-        self.submit_chat_turn(pane, t("Agent clarification").into(), prompt, Some(Vec::new()), false, true)
+    pub(crate) fn coordinate_chat_turn(&mut self, pane: PaneId, label: &str, prompt: String) -> bool {
+        self.submit_chat_turn(pane, label.into(), prompt, Some(Vec::new()), false, true)
     }
 
     fn send_chat_turn_with(&mut self, pane: PaneId, display_text: String, wire_text: String,
@@ -2641,11 +2652,19 @@ impl App {
             return false;
         }
         self.ensure_chat_driver(pane_id);
+        let parent_bypass = self.team.parent_bypass(pane_id, &self.chats);
         let child_mode = self.chats.get(&pane_id).and_then(|chat| self.team.child_mode(pane_id, chat.agent, &self.chats));
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return false;
         };
-        if let Some(mode) = child_mode { chat.mode = Some(mode.into()); }
+        if let Some(mode) = child_mode {
+            if chat.agent == AgentKind::Claude && chat.mode.as_deref() != Some(mode)
+                && let Some(driver) = &chat.driver
+            {
+                driver.send(ChatCommand::SetMode(mode.into()));
+            }
+            chat.mode = Some(mode.into());
+        }
         if chat.driver.is_none() {
             self.toast_err(t("The agent is not connected. Try again after it connects.").into());
             return false;
@@ -2688,6 +2707,7 @@ impl App {
         }
         let attachments = explicit_attachments.unwrap_or_else(|| chat.attachments.clone());
         let cmd = ChatCommand::SendPrompt {
+            no_approval: parent_bypass && chat.agent == AgentKind::Codex,
             text: wire_text.clone(),
             attachments: attachments.clone(),
             model: chat.model.clone(),
@@ -2711,6 +2731,7 @@ impl App {
         if coordination {
             chat.push_system(display_text.clone(), false);
         } else {
+            self.team.cancel_followup(pane_id);
             chat.push_user_with_attachments(display_text.clone(), attachments);
         }
         if clear_composer {
@@ -2903,7 +2924,8 @@ impl App {
                 chat.active_popover = ChatPopover::Sessions;
                 chat.sessions_loading = true;
                 chat.session_filter.clear();
-                chat.session_cursor = 0;
+                chat.session_cursor = None;
+                chat.session_order.clear();
                 chat.focus_session_filter = true;
                 true
             }
@@ -3666,6 +3688,7 @@ impl App {
     }
 
     pub(crate) fn chat_stop(&mut self, pane_id: PaneId) {
+        self.team.cancel_followup(pane_id);
         if let Some(chat) = self.chats.get_mut(&pane_id).filter(|c| c.can_reply_directly()) {
             chat.queue_mode = QueueMode::NeedsResume;
             self.chat_dismiss_question(pane_id);
@@ -4257,7 +4280,8 @@ impl App {
                             }
                             // A delegated turn may still be missing a report or awaiting
                             // file checks. Only the settled assignment can announce success.
-                            if self.team.awaiting_outcome(pane) || (self.team.read_only(pane) && turn_err.is_none()) {
+                            if self.team.awaiting_outcome(pane)
+                                || ((self.team.read_only(pane) || self.team.following(pane)) && turn_err.is_none()) {
                                 p.tracker.dismiss_notice(Instant::now());
                                 p.tracker.status = Status::Idle;
                             } else {

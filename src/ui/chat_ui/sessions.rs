@@ -27,10 +27,41 @@ fn matches(row: &ProjectSessionItem, role: Option<Role>, query: &str) -> bool {
 }
 
 fn order_sessions(rows: &mut Vec<ProjectSessionItem>, pane: PaneId) {
+    // Live rows are stamped at collection time, not at last activity. Use
+    // their stable pane IDs so timestamp ties cannot move a row under a click.
+    rows.sort_by(|a, b| match (a.live_pane, b.live_pane) {
+        (Some(x), Some(y)) => (x != pane).cmp(&(y != pane)).then_with(|| y.cmp(&x)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => b.updated.cmp(&a.updated)
+            .then_with(|| a.agent.cmp(&b.agent)).then_with(|| a.id.cmp(&b.id)),
+    });
     // Session IDs are provider-specific. A copied rollout can occur under several accounts.
-    rows.sort_by_key(|s| (s.live_pane != Some(pane), s.live_pane.is_none(), std::cmp::Reverse(s.updated)));
     let mut seen = HashSet::new();
     rows.retain(|s| seen.insert((s.agent, s.id.clone())));
+}
+
+// Use the same identity for the keyboard cursor and the pointer. A live
+// chat may receive its provider session ID after the menu has opened.
+fn row_id(pane: PaneId, row: &ProjectSessionItem) -> Id {
+    let list = Id::new(("chat-session-row", pane));
+    match row.live_pane {
+        Some(target) => list.with(("live", target)),
+        None => list.with(("history", row.agent, &row.id)),
+    }
+}
+
+// Project and provider scans finish independently. Keep the first displayed
+// order until the next open, including while filtering. New results follow
+// existing entries. Removed sessions are never retained as clickable rows.
+fn pin_history(rows: &mut [ProjectSessionItem], pane: PaneId, order: &mut std::collections::HashMap<Id, usize>) {
+    let start = rows.partition_point(|row| row.live_pane.is_some());
+    let history = &mut rows[start..];
+    if !order.is_empty() {
+        history.sort_by_cached_key(|row| order.get(&row_id(pane, row)).copied().unwrap_or(usize::MAX));
+    }
+    order.clear();
+    order.extend(history.iter().enumerate().map(|(ix, row)| (row_id(pane, row), ix)));
 }
 
 impl App {
@@ -72,7 +103,7 @@ impl App {
 
     pub(super) fn chat_sessions_popup(&mut self, ctx: &egui::Context, pane: PaneId, p: &style::Palette) -> bool {
         let Some(project) = self.panes.get(&pane).map(|pn| pn.project) else { return true };
-        let rows = self.chat_session_rows(pane);
+        let mut rows = self.chat_session_rows(pane);
         let can_branch = self.can_branch_chat(pane);
         let mut branch = false;
         let roles: std::collections::HashMap<_, _> = rows.iter().filter_map(|row| row.live_pane)
@@ -80,10 +111,11 @@ impl App {
         let role = |row: &ProjectSessionItem| row.live_pane.and_then(|id| roles.get(&id).copied());
         let Some(c) = self.chats.get_mut(&pane) else { return true };
         let Some(anchor) = c.session_anchor_rect else { return true };
+        pin_history(&mut rows, pane, &mut c.session_order);
         let loading = c.sessions_loading || self.sessions_running.contains(&project);
         let screen = ctx.content_rect();
         let width = (screen.width() - 34.0).clamp(180.0, 342.0);
-        let pos = anchor.left_bottom() + vec2(0.0, 6.0);
+        let pos = anchor.left_bottom() + vec2(0.0, 12.0);
         let max_h = (screen.bottom() - pos.y - 148.0).clamp(90.0, 348.0);
         let mut selected = None;
         let popup = egui::Area::new(Id::new(("chat-pop-sessions", pane)))
@@ -111,7 +143,8 @@ impl App {
                     }
                     if can_branch || has_notices { ui.separator(); }
                     let search_id = Id::new(("chat-session-search", pane));
-                    if std::mem::take(&mut c.focus_session_filter) {
+                    let opening = std::mem::take(&mut c.focus_session_filter);
+                    if opening {
                         ctx.memory_mut(|m| m.request_focus(search_id));
                     }
                     let mut enter = false;
@@ -123,16 +156,17 @@ impl App {
                                 - i32::from(i.consume_key(egui::Modifiers::NONE, Key::ArrowUp));
                         });
                     }
-                    ui.horizontal(|ui| {
+                    let search_changed = ui.horizontal(|ui| {
                         ui.add_space(6.0);
                         ui.label(RichText::new(icons::MAGNIFYING_GLASS).font(style::icon_font(16.0)).color(p.text_muted));
                         let search = ui.add(TextEdit::singleline(&mut c.session_filter).id(search_id)
                             .frame(egui::Frame::NONE).desired_width(width - 42.0)
                             .font(FontId::proportional(13.0)).hint_text(t("Search sessions…")));
-                        if search.changed() { c.session_cursor = 0; }
                         #[cfg(debug_assertions)]
                         crate::devtest::record("chat-session-search", search.rect);
-                    });
+                        search.changed()
+                    }).inner;
+                    if search_changed { c.session_cursor = None; }
                     ui.separator();
                     let query = c.session_filter.to_lowercase();
                     let filtered: Vec<_> = rows.iter().filter(|row| matches(row, role(row), &query)).collect();
@@ -140,62 +174,84 @@ impl App {
                         ui.label(RichText::new(if loading { t("Loading recent sessions…") } else { t("No matching sessions") }).color(p.text_muted));
                         return;
                     }
-                    c.session_cursor = (c.session_cursor as i32 + step).rem_euclid(filtered.len() as i32) as usize;
-                    ScrollArea::vertical().id_salt(("chat-sessions-scroll", pane, &query))
-                        .max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
-                            for (ix, row) in filtered.iter().enumerate() {
-                                let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
-                                let status = state(pane, row.live_pane, row.status);
-                                if step != 0 && ix == c.session_cursor { response.scroll_to_me(None); }
-                                if !ui.is_rect_visible(r) { continue; }
-                                #[cfg(debug_assertions)]
-                                {
-                                    crate::devtest::record(format!("chat-sess-item-{ix}"), r.intersect(ui.clip_rect()));
-                                    crate::devtest::record(format!("chat-sess-{status:?}-{ix}"), r.intersect(ui.clip_rect()));
+                    let previous = c.session_cursor.and_then(|id| filtered.iter().position(|row| row_id(pane, row) == id));
+                    // Never submit an unrelated fallback if the selected session just disappeared.
+                    if c.session_cursor.is_some() && previous.is_none() { enter = false; }
+                    let cursor = (previous.unwrap_or(0) as i32 + step).rem_euclid(filtered.len() as i32) as usize;
+                    c.session_cursor = Some(row_id(pane, filtered[cursor]));
+                    let pointer_moved = step == 0 && !enter && !search_changed
+                        && ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
+                    // Area remembers the previous frame's height. Reserve whole rows
+                    // even after a one-result search or a late history refresh.
+                    const ROW: f32 = 48.0;
+                    let gap = ui.spacing().item_spacing.y;
+                    let capacity = ((max_h + gap) / (ROW + gap)).floor() as usize;
+                    let height = (ROW + gap) * filtered.len().min(capacity.max(1)) as f32 - gap;
+                    let mut scroll = ScrollArea::vertical().id_salt(("chat-sessions-scroll", pane))
+                        .min_scrolled_height(height).max_height(height).auto_shrink([false, false]);
+                    if opening || search_changed || previous.is_none() { scroll = scroll.vertical_scroll_offset(0.0); }
+                    scroll.show(ui, |ui| {
+                        for (ix, row) in filtered.iter().enumerate() {
+                            let id = row_id(pane, row);
+                            let (_, r) = ui.allocate_space(vec2(ui.available_width(), ROW));
+                            let response = ui.interact(r, id, Sense::click());
+                            let status = state(pane, row.live_pane, row.status);
+                            if step != 0 && ix == cursor { response.scroll_to_me(None); }
+                            if !ui.is_rect_visible(r) { continue; }
+                            #[cfg(debug_assertions)]
+                            {
+                                if let Some(target) = row.live_pane {
+                                    crate::devtest::record(format!("chat-sess-pane-{target}"), r.intersect(ui.clip_rect()));
                                 }
-                                let painter = ui.painter_at(r);
-                                let highlighted = response.hovered() || (ix == c.session_cursor && !ui.rect_contains_pointer(ui.max_rect()));
-                                if highlighted { painter.rect_filled(r, 8, p.hover); }
-                                let (label, color) = match status {
-                                    State::Current => (t("Current").to_string(), p.accent_text),
-                                    State::Running => (t("Running").to_string(), p.ok),
-                                    State::Waiting => (t("Needs input").to_string(), p.warn),
-                                    State::Open => (t("Open").to_string(), p.text_muted),
-                                    State::History => (format_relative_age(row.updated), p.text_faint),
-                                };
-                                let right = painter.text(r.right_center()-vec2(10.0,0.0), Align2::RIGHT_CENTER, label, style::medium(11.0), color);
-                                let mark = if status == State::Current { Some(icons::CHECK) }
-                                    else if status == State::Open { Some(icons::ARROW_SQUARE_OUT) } else { None };
-                                if let Some(icon) = mark {
-                                    painter.text(right.left_center()-vec2(10.0,0.0), Align2::CENTER_CENTER, icon, style::icon_font(12.0), color);
-                                } else if status == State::Running {
-                                    painter.circle_filled(right.left_center()-vec2(8.0,0.0), 3.0, color);
-                                }
-                                let avatar = (role(row) != Some(Role::Terminal)).then_some(row.agent);
-                                kit::paint_agent_avatar(&painter, Rect::from_center_size(r.left_center()+vec2(19.0,0.0),vec2(19.0,19.0)),avatar,p);
-                                let x = r.left()+37.0;
-                                let available = (right.left()-x-22.0).max(1.0);
-                                let mut subtitle = match &row.profile_id {
-                                    Some(id) => format!("{} · {id}", row.agent.label()),
-                                    None => row.agent.label().to_string(),
-                                };
-                                let mut ink = p.text_muted;
-                                if let Some(kind @ (Role::Child | Role::Branch)) = role(row) {
-                                    subtitle = format!("{} · {subtitle}", kind.label());
-                                    ink = kind.color(p);
-                                }
-                                for (text, offset, font, color) in [
-                                    (row.title.as_str(), -9.0, style::medium(13.0), p.text),
-                                    (&subtitle, 9.0, FontId::proportional(11.0), ink),
-                                ] {
-                                    truncated_label(&painter, pos2(x,r.center().y+offset), available, text, font, color);
-                                }
-                                if response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&row.title).clicked() {
-                                    selected = Some(*row);
-                                }
+                                crate::devtest::record(format!("chat-sess-item-{ix}"), r.intersect(ui.clip_rect()));
+                                crate::devtest::record(format!("chat-sess-{status:?}-{ix}"), r.intersect(ui.clip_rect()));
                             }
-                        });
-                    if enter { selected = Some(filtered[c.session_cursor]); }
+                            let painter = ui.painter_at(r);
+                            if pointer_moved && response.hovered() && ix != cursor {
+                                c.session_cursor = Some(id);
+                                ctx.request_repaint();
+                            }
+                            if ix == cursor { painter.rect_filled(r, 8, p.hover); }
+                            let (label, color) = match status {
+                                State::Current => (t("Current").to_string(), p.accent_text),
+                                State::Running => (t("Running").to_string(), p.ok),
+                                State::Waiting => (t("Needs input").to_string(), p.warn),
+                                State::Open => (t("Open").to_string(), p.text_muted),
+                                State::History => (format_relative_age(row.updated), p.text_faint),
+                            };
+                            let right = painter.text(r.right_center()-vec2(10.0,0.0), Align2::RIGHT_CENTER, label, style::medium(11.0), color);
+                            let mark = if status == State::Current { Some(icons::CHECK) }
+                                else if status == State::Open { Some(icons::ARROW_SQUARE_OUT) } else { None };
+                            if let Some(icon) = mark {
+                                painter.text(right.left_center()-vec2(10.0,0.0), Align2::CENTER_CENTER, icon, style::icon_font(12.0), color);
+                            } else if status == State::Running {
+                                painter.circle_filled(right.left_center()-vec2(8.0,0.0), 3.0, color);
+                            }
+                            let avatar = (role(row) != Some(Role::Terminal)).then_some(row.agent);
+                            kit::paint_agent_avatar(&painter, Rect::from_center_size(r.left_center()+vec2(19.0,0.0),vec2(19.0,19.0)),avatar,p);
+                            let x = r.left()+37.0;
+                            let available = (right.left()-x-28.0).max(1.0);
+                            let mut subtitle = match &row.profile_id {
+                                Some(id) => format!("{} · {id}", row.agent.label()),
+                                None => row.agent.label().to_string(),
+                            };
+                            let mut ink = p.text_muted;
+                            if let Some(kind @ (Role::Child | Role::Branch)) = role(row) {
+                                subtitle = format!("{} · {subtitle}", kind.label());
+                                ink = kind.color(p);
+                            }
+                            for (text, offset, font, color) in [
+                                (row.title.as_str(), -9.0, style::medium(13.0), p.text),
+                                (&subtitle, 9.0, FontId::proportional(11.0), ink),
+                            ] {
+                                truncated_label(&painter, pos2(x,r.center().y+offset), available, text, font, color);
+                            }
+                            if response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&row.title).clicked() {
+                                selected = Some(*row);
+                            }
+                        }
+                    });
+                    if enter { selected = Some(filtered[cursor]); }
                 });
             });
         #[cfg(debug_assertions)]
@@ -219,6 +275,43 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn current_then_newest_open_then_recent_history_even_when_clocks_tie() {
+        let row = |id: &str, live_pane, seconds| ProjectSessionItem {
+            id: id.into(), title: "New chat".into(), agent: AgentKind::Codex,
+            profile_id: None, status: Status::Idle, branch: None, live_pane,
+            updated: std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds),
+        };
+        let mut rows = vec![row("old", None, 1), row("a", Some(3), 10), row("b", Some(7), 10),
+            row("current", Some(2), 9), row("new", None, 20)];
+        let ids = |items: &[ProjectSessionItem]| items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
+        order_sessions(&mut rows, 2);
+        assert_eq!(ids(&rows), ["current", "b", "a", "new", "old"]);
+        rows[2].updated = std::time::SystemTime::now();
+        rows.reverse();
+        order_sessions(&mut rows, 2);
+        assert_eq!(ids(&rows), ["current", "b", "a", "new", "old"]);
+        assert_eq!(row_id(2, &rows[1]), row_id(2, &row("assigned", Some(7), 99)));
+        assert_ne!(row_id(2, &rows[1]), row_id(2, &rows[2]));
+        assert_ne!(row_id(2, &rows[3]), row_id(2, &rows[4]));
+
+        let mut order = Default::default();
+        pin_history(&mut rows, 2, &mut order);
+        rows[4].updated = std::time::SystemTime::now();
+        rows.push(row("late", None, 30));
+        order_sessions(&mut rows, 2);
+        pin_history(&mut rows, 2, &mut order);
+        assert_eq!(ids(&rows), ["current", "b", "a", "new", "old", "late"]);
+        rows.retain(|r| r.id != "old");
+        order_sessions(&mut rows, 2);
+        pin_history(&mut rows, 2, &mut order);
+        assert_eq!(ids(&rows), ["current", "b", "a", "new", "late"]);
+        order.clear();
+        order_sessions(&mut rows, 2);
+        pin_history(&mut rows, 2, &mut order);
+        assert_eq!(ids(&rows), ["current", "b", "a", "late", "new"]);
+    }
+
     #[test]
     fn live_copy_wins_across_profiles_but_not_across_providers() {
         let mut row = ProjectSessionItem {

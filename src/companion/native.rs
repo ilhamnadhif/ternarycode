@@ -26,6 +26,10 @@ pub(crate) fn agent_rows(tasks: Vec<crate::inline_agents::Task>, secrets: &[Stri
         let mut row = json!(&task);
         row.as_object_mut().unwrap().remove("position");
         row["label"] = json!(task.label());
+        if let Some(ws) = &task.workspace {
+            row["workspace"] = json!(ws.label);
+            if let Some(branch) = &ws.branch { row["branch"] = json!(clipped(branch, 160, secrets)); }
+        }
         row["tone"] = json!(if task.failed() { "error" } else if task.finished() { "done" }
             else if task.active() { "live" } else if matches!(task.state.as_str(), "asking_parent" | "needs_input") {
                 "waiting"

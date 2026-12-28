@@ -29,6 +29,7 @@ impl Budget {
 #[derive(Clone, Default, serde::Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Job {
+    pub(super) non_git: bool,
     pub(super) dependencies: Vec<PaneId>,
     pub(super) prompt: String,
     pub(super) pending: bool,
@@ -246,6 +247,17 @@ impl App {
             .count())
     }
 
+    // Shared tasks have no checkout boundary. Reserve the folder while a writer
+    // connects, runs and verifies. Read-only audits may still run concurrently.
+    pub(super) fn shared_writers(&self) -> HashSet<u64> {
+        self.team.workers.iter().filter_map(|(&id, w)| {
+            if !w.shared_writer() { return None; }
+            let busy = w.initial.is_some() || w.state == "verifying"
+                || self.chats.get(&id).is_some_and(|c| c.turn_state.is_busy());
+            self.panes.get(&id).filter(|_| busy).map(|p| p.project)
+        }).collect()
+    }
+
     pub(super) fn advance_jobs(&mut self, ctx: &egui::Context) {
         use tc_chat::TurnState;
         let now = Instant::now();
@@ -263,6 +275,7 @@ impl App {
             changed = true;
         }
         let mut slots = self.available_slots();
+        let mut writers = self.shared_writers();
         let needs_reports = self.team.workers.values().any(|w| w.job.pending && !w.job.dependencies.is_empty());
         for (&id, w) in &mut self.team.workers {
             let Some(chat) = self.chats.get(&id) else { continue };
@@ -302,6 +315,7 @@ impl App {
         for (&id, w) in &mut self.team.workers {
             let Some(chat) = self.chats.get(&id) else { continue };
             let Some(pane) = self.panes.get(&id) else { continue };
+            let shared_writer = w.shared_writer();
             let j = &mut w.job;
             if !over { j.daily_stop = false; }
             if over && !j.daily_stop && !j.exhausted && !j.paused && (j.pending || chat.turn_state.is_busy()) {
@@ -340,6 +354,7 @@ impl App {
             if w.state == "queued" && j.pending && slots > 0 && j.dependencies.iter()
                 .all(|id| done.get(id).is_some_and(|(owner,_)| *owner == w.link.parent))
             {
+                if shared_writer && !writers.insert(pane.project) { continue; }
                 slots -= 1;
                 let mut text = j.prompt.clone();
                 if j.retries > 0 && let Some(report) = &w.report {
@@ -538,6 +553,10 @@ mod tests {
         assert_eq!(permission(Codex, None, Sandbox::ReadOnly), "plan");
         assert_eq!(permission(Codex, Some((Codex,"untrusted")), Sandbox::Workspace), "untrusted");
         assert_eq!(permission(Claude, Some((Codex,"plan")), Sandbox::Inherit), "plan");
+        assert_eq!(permission(Claude, Some((Codex,"never")), Sandbox::Workspace), "dontAsk");
+        assert_eq!(permission(Claude, Some((Codex,"never")), Sandbox::ReadOnly), "plan");
+        assert_eq!(permission(Codex, Some((Claude,"bypassPermissions")), Sandbox::ReadOnly), "plan");
+        assert_eq!(permission(Antigravity, Some((Codex,"never")), Sandbox::Workspace), "default");
     }
 
     #[test]

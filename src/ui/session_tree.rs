@@ -154,7 +154,7 @@ impl App {
             crate::devtest::record(format!("worker-parent:{id}"), back.rect);
             if back.clicked() { self.actions.push(Action::FocusPane(parent)); }
             let r = ui.available_rect_before_wrap();
-            let caption = if locked { t("Read only") } else { t("Manual control") };
+            let caption = if locked { t("Managed by parent") } else { t("Manual control") };
             let color = Role::Child.color(&p);
             let x = r.left()+9.0;
             if r.width() > 22.0 {
@@ -162,7 +162,9 @@ impl App {
                     if locked { icons::LOCK_SIMPLE } else { icons::KEYBOARD }, style::icon_font(14.0), color);
             }
             if r.width() > 90.0 {
-                let text = format!("{} · {} · {}", caption, Role::Child.label(), self.session_name(parent));
+                let ws = self.worker_workspace_info(id);
+                let location = ws.as_ref().map(|w| w.branch.as_deref().unwrap_or(w.label)).unwrap_or(Role::Child.label());
+                let text = format!("{} · {} · {}", caption, location, self.session_name(parent));
                 let mut job = egui::text::LayoutJob::simple_singleline(text, style::medium(12.0), p.text_muted);
                 job.wrap = egui::text::TextWrapping::truncate_at_width(r.width()-24.0);
                 let g = ui.painter().layout_job(job);

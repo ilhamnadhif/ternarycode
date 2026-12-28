@@ -16,8 +16,19 @@ pub(crate) struct AgentView {
     pending: Vec<Note>,
 }
 
+// Desktop-only metadata. Do not serialize local paths into the transcript or Companion.
+#[derive(Clone)]
+pub(crate) struct WorkspaceInfo {
+    pub label: &'static str,
+    pub branch: Option<String>,
+    pub context: String,
+    pub path: std::path::PathBuf,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Task {
+    #[serde(skip)]
+    pub workspace: Option<WorkspaceInfo>,
     pub anchor: Option<u64>,
     pub key: String,
     #[serde(skip)]
@@ -182,7 +193,24 @@ impl App {
     pub(crate) fn inline_approval(&self, parent: PaneId) -> Option<PaneId> {
         let c = self.chats.get(&parent)?;
         if c.pending_approval.is_some() || c.pending_question.is_some() { return None; }
-        self.team.children(parent).find(|&id| self.chats.get(&id).is_some_and(|c| c.pending_approval.is_some()))
+        self.team.children(parent)
+            .filter(|&id| self.chats.get(&id).is_some_and(|c| c.pending_approval.is_some()))
+            .min()
+    }
+
+    pub(crate) fn worker_workspace_info(&self, id: PaneId) -> Option<WorkspaceInfo> {
+        let pane = self.panes.get(&id)?;
+        let (tree, read_only, non_git) = self.team.worker_workspace(id)?;
+        let (label, branch, mut context) = if let Some(wt) = tree {
+            let branch = self.project(pane.project).and_then(|p| p.git.as_ref())
+                .map(|git| &git.branch).filter(|s| !s.is_empty()).unwrap_or(&wt.branch);
+            (t("Worktree"), Some(branch.clone()), crate::i18n::tf("From {} at {}", &[&wt.base, &wt.start.chars().take(8).collect::<String>()]))
+        } else {
+            (t("Shared"), None, if non_git { t("No Git repository") } else { t("Parent workspace") }.to_owned())
+        };
+        if read_only { context.push_str(&format!(" · {}", t("Read only"))); }
+        else if tree.is_none() { context.push_str(&format!(" · {}", t("One writer at a time"))); }
+        Some(WorkspaceInfo { label, branch, context, path: pane.cwd.clone() })
     }
 
     fn worker_task(&self, id: PaneId, secrets: Option<&[String]>) -> Option<Task> {
@@ -221,6 +249,7 @@ impl App {
         let response = current.map(|v| v.1).collect::<Vec<_>>().join("\n\n");
         let report = clipped(self.team.report(id).or(c.last_error.as_deref()).unwrap_or_default(), 16000);
         Some(Task {
+            workspace: self.worker_workspace_info(id),
             anchor: self.team.anchor(id),
             key: format!("worker-{id}"), native: false, child: Some(id), details: self.team.job_details(id), dependencies: self.team.dependencies(id),
             title: clipped(self.panes.get(&id)?.title.as_deref().unwrap_or(c.agent.label()), 180),
@@ -252,6 +281,7 @@ impl App {
             if let Some(saved) = tasks.iter_mut().find(|t| t.key == live.key) {
                 // A resume error belongs to the connection, not to the completed turn.
                 saved.child = Some(id);
+                saved.workspace.clone_from(&live.workspace);
                 saved.details.clone_from(&live.details);
                 saved.dependencies.clone_from(&live.dependencies);
                 let keep_result = saved.finished() && self.team.restored_worker(id);
@@ -273,7 +303,7 @@ impl App {
             let previous = tasks.iter().position(|t| t.key == key).map(|i| tasks.remove(i));
             tasks.push(Task {
                 anchor: a.anchor.or_else(|| previous.as_ref()?.anchor), seconds: None,
-                key, native: true, child: None, details: vec![], dependencies: vec![], history: vec![], response: String::new(),
+                key, native: true, workspace: None, child: None, details: vec![], dependencies: vec![], history: vec![], response: String::new(),
                 title: clipped(a.task.as_deref().filter(|v| !v.trim().is_empty()).unwrap_or(t("Subagent")), 180),
                 agent: c.agent, position: previous.and_then(|t| t.position), state: a.status.clone().unwrap_or_default(),
                 model: String::new(), question: String::new(), answer: String::new(), activity: vec![],

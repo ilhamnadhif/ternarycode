@@ -81,7 +81,7 @@ impl App {
             let report = w.report.clone().unwrap_or_default();
             let check = w.job.verify.clone();
             let cwd = pane.cwd.clone();
-            let start = self.project(pane.project).and_then(|p| p.worktree.as_ref()).map(|wt| wt.start.clone());
+            let start = w.checkout.as_ref().map(|wt| wt.start.clone());
             if !check.enabled() && !report.trim().is_empty() {
                 finished.push((id,Ok(())));
                 continue;
@@ -117,6 +117,43 @@ pub(super) fn classify(prompt: &str) -> &'static str {
 }
 
 impl Task {
+    // Only infer a more restrictive mode. A route by itself never grants write access.
+    pub(super) fn resolve_sandbox(&mut self, agent: AgentKind, parent: Option<&str>) -> Result<(), String> {
+        if agent == AgentKind::Codex {
+            let plan = parent.is_some_and(|v| v.eq_ignore_ascii_case("plan"));
+            if plan || (self.sandbox == Sandbox::Inherit && !self.verify.changes && self.inspection_only()) {
+                self.sandbox = Sandbox::ReadOnly;
+            }
+        }
+        if self.sandbox == Sandbox::ReadOnly && self.verify.changes {
+            return Err("Read-only agents cannot satisfy a Git change requirement.".into());
+        }
+        Ok(())
+    }
+
+    fn inspection_only(&self) -> bool {
+        if self.prompt.trim().is_empty() || self.route.as_deref() == Some("implementation") { return false; }
+        let text = self.prompt.trim().to_lowercase();
+        let first = text.split(|c: char| !c.is_alphanumeric())
+            .find(|s| !matches!(*s, "" | "please" | "tolong" | "coba" | "anda"));
+        let inspect = matches!(self.route.as_deref(), Some("review" | "research"))
+            || matches!(first, Some("review" | "audit" | "inspect" | "investigate" | "research"
+                | "analisis" | "telusuri" | "tinjau" | "riset" | "periksa" | "cek" | "analyze" | "analyse"))
+            || ["read-only", "read only", "hanya baca", "do not edit", "tanpa mengubah"].iter().any(|s| text.contains(s));
+        if !inspect { return false; }
+        // Mixed audit + implementation needs an isolated checkout.
+        let positive = ["do not edit", "do not change", "do not modify", "do not write", "do not fix",
+            "jangan ubah", "jangan edit", "jangan perbaiki", "tanpa mengubah", "tanpa edit"]
+            .iter().fold(text, |s, phrase| s.replace(phrase, ""));
+        !positive.split(|c: char| !c.is_alphanumeric()).any(|word| matches!(word,
+            "fix" | "patch" | "edit" | "update" | "change" | "modify" | "implement" | "add" | "create" | "write" |
+            "refactor" | "delete" | "remove" | "install" | "build" | "apply" | "migrate" | "rename" | "replace" |
+            "perbaiki" | "benahi" | "buat" | "buatkan" | "tambahkan" | "tambah" | "ubah" | "hapus" | "terapkan" |
+            "implementasikan" | "implementasi" | "tulis" | "ganti" | "rapikan" | "simpan" | "repair" |
+            "perbaikan" | "buatlah" | "bikin" | "bikinkan" | "ubahin" | "tambahkanlah" | "rapihin" |
+            "correct" | "resolve" | "commit" | "deploy" | "generate" | "writeup" | "revisi" | "betulkan"))
+    }
+
     pub(super) fn estimate(&self, limits: &DelegationSettings) -> (u64,Option<f64>) {
         let allowance = match self.route.as_deref().unwrap_or_else(|| classify(&self.prompt)) {
             "simple" => 2000, "research" => 8000, "review" => 12000, _ => 16000,

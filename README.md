@@ -82,7 +82,7 @@ TernaryCode updates itself (the `.deb`, `.rpm`, and portable `.zip` through a ne
 
 ### Parallel chat sessions
 
-**Delegate only in trusted projects.** Delegation creates one worktree per local Git task at committed HEAD. Children inherit permission restrictions. Open the child chat to take control or return it to the parent. [Workflows and budgets](docs/terminal-agents.md#isolated-assignments-and-workflows).
+**Delegate only in trusted projects.** In automatic mode, read-only Codex audits see the current files. Write-capable tasks in Git get separate worktrees at committed HEAD. Outside Git, writers share the folder and run in sequence. Check each workspace in **Agents** and review changes before merging. Children inherit permission restrictions. Open the child chat to take control or return it to the parent. [Workflows and budgets](docs/terminal-agents.md#isolated-assignments-and-workflows).
 
 Open **Agents** to follow dependencies and compare two reports. Set concurrency, daily cost limits and recovery in **Settings → General → Delegated agents**. Recovery also requires each task to opt in. [Preview a workflow](docs/terminal-agents.md#preview-and-templates) before launching or [test the combined commit](docs/terminal-agents.md#test-and-merge) before merging trusted changes.
 

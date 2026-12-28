@@ -2,9 +2,18 @@
 
 **Delegate only in trusted projects.** Children use provider permissions capped at standard access. Browser navigation follows the normal site rules. The main session keeps its own settings.
 
+With **Bypass** on the parent chat, managed Codex tasks run without approval prompts inside their assigned sandbox. A command outside that sandbox can fail. Claude uses `dontAsk` where the child is outside Plan mode. Antigravity retains provider prompts because its bypass would grant broader access. A pending permission request appears in the parent chat and Inbox, and `agent_status` flags it with `approval_required`. Only the user can decide it. Changes apply on the next delegated turn.
+
 ## Isolated assignments and workflows
 
-In a Git project, `agent_spawn` creates a branch and worktree for each local task, including blank chats. Each checkout starts at committed HEAD and appears under the project in the sidebar. Uncommitted files, ignored files and setup commands stay out of automatic checkouts. Commit changes first if children need them. For a project outside Git, `auto` shares the folder. Set `isolation` to `worktree` to require Git, or explicitly choose `shared` for one working copy.
+With `isolation` set to `auto` (the default), TernaryCode decides where to run each task independently.
+
+- A read-only Codex task uses the parent's current folder, including local changes. Set `sandbox` to `read_only` for inspections. With inherited permissions, TernaryCode also recognizes common English and Indonesian audit requests. For a review that includes fixes, use `workspace` within the parent's permission limits.
+- Write-capable tasks, blank chats and providers without a supported read-only sandbox get a separate Git worktree at committed HEAD. Each appears under the project in the sidebar. Uncommitted files, ignored files and setup commands stay out of the checkout.
+- Outside Git, automatic tasks use the parent folder. TernaryCode schedules managed writers in the same shared project one at a time. Readers can run concurrently. Use dependencies when an audit must wait for a writer. The scheduler cannot prevent edits by a human, the parent or an external process.
+- A task's `isolation` overrides the batch setting. Use `worktree` for a clean snapshot, including read-only reviews, or `shared` to use the current files explicitly. A required worktree or `verify.changes` needs Git with a local branch and commit. A failed checkout stops the launch. TernaryCode does not initialize Git or commit files automatically.
+
+The **Agents** panel shows the working folder, branch and starting commit for isolated tasks. Use **Copy Path** to locate the files. Inspect `isolation`, `cwd`, `worktree` and `shared_without_git` in `agent_status`. A completed task has reported its result and passed any requested checks. Review the actual files and cross-task behavior before treating the work as integrated. When an idle native parent misses a result, it can receive a follow-up for the same request. Stopping the parent or changing the request cancels that follow-up.
 
 Right-click a worktree and select **Merge into…**. The dialog warns about overlapping paths, checks committed branches with Git's three-way merge engine, and offers **Commit & Merge** for uncommitted work. Review the files before committing. Integrate one result at a time. If the target conflicts, resolve the conflict on the worktree branch first. Keep the target clean. The final check uses `git merge-tree --write-tree` and stops on an error. A merge uses the checked commit in a new terminal. Closing the chat leaves the checkout available for review and removal.
 
@@ -62,7 +71,7 @@ After discovery, preview an assignment without launching workers or creating wor
 ternarycode call agent_spawn '{"provider":"codex","template":"investigate","input":"lost workspace tabs","preview":true}'
 ```
 
-Inspect the proposed models, effort, dependencies, expected tokens, budget settings and usage. Token estimates use prompt size and a fixed allowance per strategy. Supply a positive `expected_tokens` on a task to override the estimate. Cost estimates use your blended rate. Preview does not run a model or validate Git checkout creation. Omit `preview` to launch.
+Inspect each task’s proposed workspace, sandbox, model, effort, dependencies, expected tokens, budget settings and usage. Token estimates use prompt size and a fixed allowance per strategy. Supply a positive `expected_tokens` on a task to override the estimate. Cost estimates use your blended rate. Preview checks repository and branch prerequisites without creating a checkout or running a model. Launch can still fail if the working directory is missing from the commit or a branch name conflicts. Omit `preview` to launch.
 
 `investigate` locates relevant code, then investigates it. `double-review` runs two independent reviews followed by a synthesis. Both use read-only mode on Codex. To define a reusable workflow, close the app and add an entry under `delegation.templates` in `settings.json`, preserving existing settings. Each step accepts the same fields as a task. The literal placeholder `{{input}}` is replaced in prompt text.
 

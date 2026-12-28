@@ -942,6 +942,8 @@ pub enum ChatEvent {
 #[derive(Clone, Debug)]
 pub enum ChatCommand {
     SendPrompt {
+        /// Suppress Codex approval prompts without widening the assigned sandbox.
+        no_approval: bool,
         text: String,
         attachments: Vec<ChatAttachment>,
         model: Option<String>,

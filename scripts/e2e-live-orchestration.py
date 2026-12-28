@@ -20,7 +20,7 @@ def call(name, **args):
     result = subprocess.run([os.environ["TERNARYCODE_HOOK"], "call", name, json.dumps(args)],
                             text=True, capture_output=True, timeout=40)
     if result.returncode:
-        raise RuntimeError(f"{name}: {result.stderr[:350]}")
+        raise RuntimeError(f"{name}: {(result.stderr or result.stdout)[:350]}")
     return json.loads(result.stdout)
 
 
@@ -70,9 +70,79 @@ def recovery(folder):
     raise TimeoutError("No verified recovery")
 
 
+def placement(folder, git, args):
+    project = folder / "project"
+    key = (folder / "code").read_text()
+    (project / "local.txt").write_text(key)
+    tasks = [dict(title="Audit", prompt="Audit the current folder. Read local.txt and report its exact content via agent_report state done. Do not edit files.")]
+    for name in ("catalog", "cart"):
+        tasks.append(dict(title=name, sandbox="workspace", verify=dict(files=[name + ".txt"], changes=git),
+                          prompt=f"Use apply_patch to create {name}.txt with only {name}. Call agent_report state done with just {name}."))
+    if git:
+        # Exercise automatic isolation even without verify.changes or an explicit sandbox.
+        tasks[2].pop("sandbox")
+        tasks[2]["verify"].pop("changes")
+        subprocess.run(["git", "switch", "-q", "--detach"], cwd=project, check=True)
+        try:
+            audit = call("agent_spawn", **args, tasks=tasks[:1], preview=True)
+            assert audit["tasks"][0]["workspace"]["isolation"] == "shared"
+            try:
+                call("agent_spawn", **args, tasks=tasks, preview=True)
+            except RuntimeError as error:
+                assert "local branch" in str(error), error
+            else:
+                raise AssertionError("A detached HEAD cannot provide a local merge target")
+        finally:
+            subprocess.run(["git", "switch", "-q", "main"], cwd=project, check=True)
+    plan = call("agent_spawn", **args, tasks=tasks, preview=True)
+    assert not plan["created"] and not (folder / "project.worktrees").exists()
+    expected = ["shared"] + ["worktree" if git else "shared"] * 2
+    assert [r["workspace"]["isolation"] for r in plan["tasks"]] == expected
+    if git:
+        assert [r["workspace"]["reason"] for r in plan["tasks"]] == ["read_only", "required", "write_capable"]
+    status = call("agent_spawn", **args, tasks=tasks)
+    workers = status["workers"]
+    assert [w["isolation"] for w in workers] == expected and workers[0]["sandbox"] == "read_only"
+    assert all(w["shared_without_git"] == (not git) for w in workers)
+    assert Path(workers[0]["cwd"]) == project
+    for w in workers[1:]:
+        path = Path(w["cwd"])
+        if git:
+            assert path != project and not (path / "local.txt").exists()
+            assert w["worktree"]["base"] == "main" and w["worktree"]["start"] == subprocess.check_output(
+                ["git","rev-parse","HEAD"], text=True, cwd=path).strip()
+            assert w["worktree"]["branch"] == subprocess.check_output(["git","branch","--show-current"],text=True,cwd=path).strip()
+        else:
+            assert not w["worktree"] and path == project
+    deadline = time.monotonic() + 105
+    while time.monotonic() < deadline:
+        status = call("agent_status", after=status["cursor"], wait_seconds=25)
+        workers = status["workers"]
+        states = [w["state"] for w in workers]
+        print(states, flush=True)
+        assert not set(states).intersection({"rate_limited", "failed", "blocked", "unreported"})
+        if not git and states[1] != "done":
+            assert states[2] == "queued"
+        if states == ["done"] * 3:
+            assert all(token in w["report"] for w, token in zip(workers, (key, "catalog", "cart")))
+            assert all(w["observed_model"] == MODEL and not w["model_mismatch"] for w in workers)
+            for w, name in zip(workers[1:], ("catalog", "cart")):
+                path = Path(w["cwd"])
+                assert (path / (name + ".txt")).read_text().strip() == name
+                if git:
+                    assert not (project / (name + ".txt")).exists()
+                    assert not (path / ("cart.txt" if name == "catalog" else "catalog.txt")).exists()
+            assert (project / ".git").exists() == git
+            (folder / "passed").touch()
+            return
+    raise TimeoutError("Workspace placement")
+
+
 def scenario(folder, name):
     code = (folder / "code").read_text()
     args = dict(provider="codex", model=MODEL, effort="low")
+    if name in ("mixed", "no-git"):
+        return placement(folder, name == "mixed", args)
     prompt = f"Call agent_report with state done and message exactly {code}. Do not touch any files."
     first = dict(title="Source", prompt=prompt, verify=dict(report_contains=code), sandbox="read_only")
     if name == "cleanup":
@@ -222,7 +292,7 @@ def parent(folder):
     tasks = [dict(title="Write note", sandbox="workspace", route="simple", budget=dict(usd=1, usd_per_million=1),
                   prompt=f"Create result.txt containing just {code} using apply_patch in this working directory. "
                          f"Call agent_report state done with exactly {code}. No other actions."),
-             dict(title="Review note", sandbox="read_only", route="simple", depends_on=[1],
+             dict(title="Review note", isolation="worktree", sandbox="read_only", route="simple", depends_on=[1],
                   prompt="Read the predecessor result from this message. Only call agent_report state done with the exact result as your message. Do not use other tools.")]
     assert next(m["id"] for m in data["models"] if "luna" in m["id"]) == MODEL
     tasks[0]["verify"] = dict(files=["result.txt"], changes=True, report_contains=code)
@@ -271,14 +341,15 @@ def run(recover=False, case=None):
     (project / "base.txt").write_text("base\n")
     for args in [["init", "-q", "-b", "main"], ["add", "base.txt"],
                  ["-c", "user.name=E2E", "-c", "user.email=test@localhost", "commit", "-qm", "Base"]]:
-        subprocess.run(["git", *args], cwd=project, check=True)
+        if case != "no-git":
+            subprocess.run(["git", *args], cwd=project, check=True)
     settings = dict(skip_permissions=[], browser_agents=True, failover=dict(mode="manual"),
                     profiles=[dict(id="live", name="Live", agent="codex", enabled=True, use_default_auth=True)],
                     presets=[dict(id="codex", name="Codex", agent="codex", command=shutil.which("codex"))])
     if case:
         (folder / "scenario").write_text(case)
         (folder / "code").write_text(secrets.token_hex(6))
-        settings["delegation"] = dict(recover=True, parallel=1, daily_usd=0.000001 if case == "daily" else 0, usd_per_million=1)
+        settings["delegation"] = dict(recover=True, parallel=3 if case in ("mixed","no-git") else 1, daily_usd=0.000001 if case == "daily" else 0, usd_per_million=1)
     if profile := os.environ.get("TC_LIVE_CODEX_PROFILE"):
         import runpy
         config = runpy.run_path(str(ROOT / "scripts/e2e-native-live.py"))["settings"]([profile])
@@ -289,6 +360,8 @@ def run(recover=False, case=None):
     steps = ["sleep 1300", f"action add-project-shell {project}", "sleep 1600",
              f"pane-input {command} > {folder}/result 2>&1\\r", f"wait-file {folder}/finished",
              "sleep 1500", "shot workers"]
+    if case == "mixed":
+        steps[-1:] = ["expect-shown session-pane:3", "expect-shown worker-row:5", "expect-shown worker-row:7", "shot workers"]
     if case == "cleanup":
         steps += ["action merge-worktree", "sleep 1400", "click merge-test-toggle", "sleep 400",
                   "click merge-test-command", "keys /bin/test -s note.txt", "click merge-test-cleanup",
@@ -387,7 +460,7 @@ def run(recover=False, case=None):
 if __name__ == "__main__":
     if sys.argv[1:] == ["--recover"]:
         run(recover=True)
-    elif len(sys.argv) == 2 and sys.argv[1] in ("--crash","--gates","--daily","--cleanup","--analytics"):
+    elif len(sys.argv) == 2 and sys.argv[1] in ("--crash","--gates","--daily","--cleanup","--analytics","--mixed","--no-git"):
         run(case=sys.argv[1][2:])
     elif len(sys.argv) == 2 and Path(sys.argv[1]).is_dir():
         directory = Path(sys.argv[1])
@@ -398,4 +471,4 @@ if __name__ == "__main__":
     elif len(sys.argv) == 1:
         run()
     else:
-        raise SystemExit("usage: e2e-live-orchestration.py [--recover|--crash|--gates|--daily|--cleanup|--analytics]")
+        raise SystemExit("usage: e2e-live-orchestration.py [--recover|--crash|--gates|--daily|--cleanup|--analytics|--mixed|--no-git]")

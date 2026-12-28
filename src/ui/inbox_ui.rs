@@ -171,12 +171,10 @@ impl App {
     }
 
     fn inbox_approvable(&self, item: InboxItem) -> bool {
-        if item.kind != InboxKind::Ask || self.team.read_only(item.pane) {
-            return false;
-        }
+        if item.kind != InboxKind::Ask { return false; }
         let Some(pane) = self.panes.get(&item.pane) else { return false };
         if pane.mode != tc_core::model::PaneMode::Chat {
-            return !matches!(ask_of(pane.tracker.message.as_deref()), Ask::Question(_));
+            return !self.team.read_only(item.pane) && !matches!(ask_of(pane.tracker.message.as_deref()), Ask::Question(_));
         }
         // Offer the shortcut pair only if both decisions can be sent exactly as labelled.
         self.chats.get(&item.pane).is_some_and(|chat| {

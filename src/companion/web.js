@@ -200,7 +200,7 @@ function agentState(task){
 function taskRows(tasks){
   const done=tasks.filter(a=>a.tone==="done").length;
   const rows=tasks.map(a=>B("agent-detail",agentTile(a.provider,19)+
-    g(clip(a.title)+'<small>'+(a.native?"Subagent":"Delegated agent")+
+    g(clip(a.title)+'<small>'+(a.native?"Subagent":esc(a.workspace||"Delegated agent"))+
     ' · '+agentState(a)+'</small>')+i("CARET_RIGHT"),"task-row",a.key)).join("");
   if(tasks.length===1)return rows;
   return '<details class="team" data-keep="agents-'+esc(tasks[0].key)+'"'+(done===tasks.length?"":" open")+'><summary>'+
@@ -217,7 +217,7 @@ function taskDetail(p,m){
   if(task){
     const provider=providers[task.provider]||task.provider;
     const time=task.seconds==null?"":Math.floor(task.seconds/60)+":"+String(task.seconds%60).padStart(2,"0");
-    const meta=[task.model,time].filter(Boolean).join(" · ");
+    const meta=[task.workspace,task.branch,task.model,time].filter(Boolean).join(" · ");
     const turn=(fromParent,text)=>!text?"":fromParent?
       '<div class="row by parent"><span class="small">Main session</span>'+esc(agentName(p))+agentTile(paneAgentKey(p),17)+'</div><div class="bubble user">'+markdown(text)+'</div>':
       '<article class="answer"><div class="row by">'+agentTile(task.provider,17)+esc(provider)+'</div>'+markdown(text)+'</article>';

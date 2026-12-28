@@ -4673,11 +4673,13 @@ impl App {
     }
 
     pub fn dispatch(&mut self, ctx: &egui::Context, action: Action) {
-        // A shortcut or stale popover must respect the same ownership as the composer.
+        // Parent-managed children lock composer actions. The user can still
+        // decide an outstanding approval from the parent card or Inbox. The
+        // receiving chat checks the exact request ID and waiting state.
         match &action {
             Action::ChatSend { pane, .. } | Action::ChatSteer { pane, .. }
             | Action::ChatSelectModel { pane, .. } | Action::ChatSelectEffort { pane, .. }
-            | Action::ChatSelectMode { pane, .. } | Action::ChatResolveApproval { pane, .. }
+            | Action::ChatSelectMode { pane, .. }
             | Action::ChatResolveQuestion { pane, .. }
             | Action::ChatDismissQuestion(pane) | Action::ChatPickAttachment(pane)
             | Action::ChatCompact(pane) | Action::ChatPasteClipboard(pane)
