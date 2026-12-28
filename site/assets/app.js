@@ -120,14 +120,12 @@ function sidebar(o = {}) {
     active.length ? groupHead('Active', active.length, false) + active.map(p => renderProjectRow(p, true)).join('') : '',
     idle.length ? groupHead('Idle', idle.length, active.length > 0) + idle.map(p => renderProjectRow(p, false)).join('') : '',
   ].join('');
-  const nav = (key, icon, label, right) => `<div class="k-navi ${o.nav === key ? 'on' : ''}" ${o.navAttr && o.navAttr[key] ? o.navAttr[key] : ''}>${I(icon)}<span class="k-sp">${label}</span>${right}</div>`;
+  const nav = (key, icon, label, right) => `<div class="k-navi ${o.nav === key ? 'on' : ''}">${I(icon)}<span class="k-sp">${label}</span>${right}</div>`;
   const u = o.usage;
   return `<aside class="k-sb">
     <div class="k-sb-title"><span class="k-lights"><b></b><b></b><b></b></span><span class="k-sp"></span><span class="k-ib">${I('sidebar')}</span><span class="k-ib">${I('sidebar-simple')}</span></div>
     <div class="k-search">${I('magnifying-glass')}<span class="k-sp">Search…</span>${kbd('⌘K')}</div>
     <div class="k-nav">
-      ${nav('inbox', 'tray', 'Inbox', o.inbox ? `<span class="k-count">${o.inbox}</span>` : '')}
-      ${nav('overview', 'squares-four', 'Overview', '<span class="k-sc">⌘0</span>')}
       ${nav('automations', 'clock', 'Automations', '<span class="k-sc">⌥⌘A</span>')}
     </div>
     <div class="k-projects">

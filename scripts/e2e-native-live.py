@@ -170,8 +170,6 @@ def main():
               if same else ["click chat-trigger-model", f"wait-shown chat-provider:{target}", f"click chat-provider:{target}"])
     if args.case == "attachments":
         shutil.copyfile(ROOT / "assets/agents/claude.png", work / "logo.png")
-    if args.case == "overview":
-        (work / "terminal").mkdir()
     task = ("improving the wording in note.txt. Read that file only with a file reader. Use your structured planning tool "
             "to propose three steps. Do not edit. End with PLANREADY.")
     cases = {
@@ -187,32 +185,14 @@ def main():
             "web-shot companion-projects", "web-click document.querySelector('[data-act=focus]')",
             "wait-web !!document.querySelector('.answer') => true", "action toggle-companion",
             "expect-chat-composer", f"wait-chat-reply {marker}"],
-        "overview": ["mark-pane", "click chat-composer",
-                     "keys Read note.txt with a tool. In two short sentences, report the contents and explain whether the file is empty. No edits.",
-                     "click chat-send", "wait-chat-state running", "click nav:overview", "wait-shown tile-chat:3",
-                     "shot working", "click tile-chat:3", "wait-shown chat-composer", "expect-focused-marked",
-                     f"wait-chat-reply {marker}", f"action add-project-shell {work}/terminal", "sleep 1100",
-                     "keys echo OVERVIEW-OK\\r", "wait-screen OVERVIEW-OK", "click nav:overview", "action grid-all",
-                     "wait-shown tile-message:3", "expect-shown tile-prompt:3", "expect-fill 5", "shot overview",
-                     "click tile-tab:project:0", "wait-shown tile-pane:2", "expect-hidden tile-chat:3", "expect-fill 2",
-                     "click tile-pane:2", "click tile-tab:project:1", "wait-shown tile-chat:3",
-                     "click tile-chat:3", "wait-shown chat-composer", "expect-focused-marked", f"wait-chat-reply {marker}"],
-        "inbox": ["mark-pane", "click chat-composer", "keys Without tools, reply only with the product of 174 and 2.",
-                  "click chat-send", "action new-tab", "wait-pane-mode terminal", "click nav:inbox",
-                  "expect-view inbox", "wait-queue 1", "wait-shown inbox-open", "expect-hidden inbox-approve",
-                  "shot inbox", "click inbox-open", "wait-shown chat-composer", "expect-focused-marked",
-                  "wait-chat-reply 348", "wait-queue 0", "click nav:inbox", "expect-view inbox",
-                  "wait-hidden inbox-open", "click nav:inbox", "wait-shown chat-composer"],
-        "inbox-question": ["mark-pane", "chat-set-mode plan", "click chat-composer",
+        "question-card": ["mark-pane", "chat-set-mode plan", "click chat-composer",
                            "keys Use request_user_input to ask me to choose JSON or TOML. Use the prompt Select output format without punctuation. Wait for my choice. No file actions.",
-                           "click chat-send", "wait-chat-state question", "action new-tab", "wait-pane-mode terminal",
-                           "click nav:inbox", "wait-shown inbox-open", "expect-hidden inbox-approve",
-                           "expect-hidden inbox-reject", "shot question", "key enter", "wait-shown chat-question-card",
+                           "click chat-send", "wait-chat-state question",
+                           "wait-shown chat-question-card", "shot question",
                            "expect-focused-marked", "wait-queue 1"],
-        "inbox-permission": ["mark-pane", "chat-set-mode untrusted", "click chat-composer",
+        "permission-card": ["mark-pane", "chat-set-mode untrusted", "click chat-composer",
                              "keys Run python3 -c 'print(23*17)' and return the number from its output.",
-                             "click chat-send", "wait-chat-state approval", "click nav:inbox", "wait-shown inbox-approve",
-                             "expect-shown inbox-reject", "shot approval", "click inbox-open", "wait-shown chat-btn-allow",
+                             "click chat-send", "wait-chat-state approval", "wait-shown chat-btn-allow", "shot approval",
                              "expect-focused-marked", "wait-chat-state approval"],
         "failover": ["click chat-composer",
                      f"keys Without using tools, reply with only the project label {label}.",

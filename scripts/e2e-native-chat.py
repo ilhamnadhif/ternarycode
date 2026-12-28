@@ -173,7 +173,7 @@ for line in sys.stdin:
                        dict(id="effort", currentValue="high", options=[dict(value="low"), dict(value="high")])]
             if os.environ.get("TC_TEST_MANAGE") and os.environ["TERNARYCODE_PANE"] == "6":
                 options[1] = dict(id="effort", currentValue="low", options=[dict(value="low")])
-            emit(jsonrpc="2.0", id=rid, result=dict(sessionId="test-agy", configOptions=options))
+            emit(jsonrpc="2.0", id=rid, result=dict(sessionId="test-agy-" + os.environ.get("TERNARYCODE_PANE","") if os.environ.get("TC_TEST_MANAGE") else "test-agy", configOptions=options))
         elif method == "session/set_config_option":
             if req["params"]["configId"] == "effort" and len(options[1]["options"]) > 1:
                 options[1]["currentValue"] = req["params"]["value"]
@@ -191,7 +191,7 @@ for line in sys.stdin:
                 assert "--dangerously-skip-permissions" in sys.argv
                 Path(__file__).with_name("prompt.txt").write_text(blocks[0]["text"])
             answer = "AGY-SECOND" if "Follow up" in line else "AGY-FIRST"
-            emit(jsonrpc="2.0", method="session/update", params=dict(sessionId="test-agy", update=dict(
+            emit(jsonrpc="2.0", method="session/update", params=dict(sessionId=req["params"]["sessionId"], update=dict(
                 sessionUpdate="agent_message_chunk", content=dict(type="text", text=answer))))
             emit(jsonrpc="2.0", id=rid, result=dict(stopReason="end_turn"))
         elif rid is not None:
@@ -238,9 +238,6 @@ for line in sys.stdin:
     elif method is None and rid in (701, 702, 703):
         if rid == 701:
             assert req["result"]["answers"]["format"]["answers"] == ["JSON"]
-        elif os.environ.get("TC_TEST_MANAGE"):
-            assert rid == 702 and req["result"]["decision"] == "acceptForSession"
-            team("agent_report", state="done", message="session decision")
         else:
             assert req["result"]["decision"] == ("accept" if rid == 702 else "decline")
             if os.environ.get("TC_LONG_CARD"):
@@ -250,7 +247,11 @@ for line in sys.stdin:
     elif method == "turn/steer":
         assert req["params"]["expectedTurnId"] == "t1"
         text = req["params"]["input"][0]["text"]
-        if text == "reject update":
+        if text == "JSON":
+            emit(id=rid, result=dict(turnId="t1"))
+            emit(method="item/agentMessage/delta", params=dict(delta="JSON selected"))
+            emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
+        elif text == "reject update":
             emit(id=rid, error=dict(code=-1, message="Simulated rejection"))
         else:
             assert text in ("live update", "button update", "queued update")
@@ -348,7 +349,15 @@ for line in sys.stdin:
             emit(method="item/agentMessage/delta", params=dict(delta=delta))
             emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
             continue
-        if "inbox-question" in line:
+        if "long question fixture" in line:
+            question = dict(id="format", header="Format",
+                            question=("The export will include all projects with their settings and session history. "
+                                      "Choose JSON for a machine-readable export or TOML for a configuration file. "
+                                      "You can change this preference later in settings. Which format would you like to use for this export?"),
+                            options=[dict(label="JSON"), dict(label="TOML")])
+            emit(id=704, method="item/tool/requestUserInput", params=dict(questions=[question], isBlocking=False))
+            continue
+        if "card-question" in line:
             question = dict(id="format", header="Format", question="Format: choose one",
                             options=[dict(label="JSON"), dict(label="TOML")])
             emit(id=701, method="item/tool/requestUserInput", params=dict(questions=[question]))
@@ -382,14 +391,14 @@ const note = "<img src=x onerror=alert(1)>"; // literal
                 delta=f"[Word Online]({base}?source=word&v=1#cite) and {base}?source=mendeley. [Notes](notes.txt)"))
             emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
             continue
-        if "inbox-allow" in line or "inbox-deny" in line:
+        if "card-allow" in line or "card-deny" in line:
             details = dict(command="echo proceed?")
             if os.environ.get("TC_LONG_CARD"):
                 details = dict(command="echo " + "long argument " * 56, cwd=os.getcwd())
-            emit(id=702 if "inbox-allow" in line else 703, method="item/commandExecution/requestApproval",
+            emit(id=702 if "card-allow" in line else 703, method="item/commandExecution/requestApproval",
                  params=details)
             continue
-        if "inbox-failure" in line:
+        if "card-failure" in line:
             time.sleep(1)
             emit(method="turn/completed", params=dict(turn=dict(id="t1", status="failed", error=dict(message="Turn failed"))))
             continue
@@ -469,17 +478,17 @@ const note = "<img src=x onerror=alert(1)>"; // literal
             team("agent_models", provider="codex", query="test-codex")
             child = team("agent_spawn", provider="codex", model="test-codex",
                          tasks=[dict(title="Run tests", isolation="worktree", sandbox="workspace",
-                                     prompt="verify child policy" if silent else "inbox-deny")])["created"][0]
+                                     prompt="verify child policy" if silent else "card-deny")])["created"][0]
             deadline = time.monotonic() + 12
             while True:
                 row = next(r for r in team("agent_status")["workers"] if r["id"] == child)
                 if silent and row.get("report") == "Sandbox preserved":
                     break
-                if not silent and row.get("approval_required"):
+                if not silent and row.get("error") == "permission_required" and not row.get("approval_required"):
                     break
                 assert time.monotonic() < deadline, row["state"]
                 time.sleep(.1)
-            emit(method="item/agentMessage/delta", params=dict(delta="Sandbox preserved" if silent else "Child awaiting review"))
+            emit(method="item/agentMessage/delta", params=dict(delta="Sandbox preserved" if silent else "Child stopped safely"))
         if "tree fixture" in line:
             # The parent is a native app-server without a PTY. Its child uses native stream-json.
             team("agent_providers", provider="claude")

@@ -372,8 +372,8 @@ impl App {
                 let now = Instant::now();
                 let active = live_proj.is_some_and(|pid| {
                     let top = self.project(pid).and_then(|p| p.parent).unwrap_or(pid);
-                    self.project_activity(pid, now) == crate::ui::grid::Activity::Active
-                        || self.project_activity(top, now) == crate::ui::grid::Activity::Active
+                    self.project_activity(pid, now) == crate::ui::activity::Activity::Active
+                        || self.project_activity(top, now) == crate::ui::activity::Activity::Active
                 });
                 Some(pane_id.is_some() && active).filter(|ok| *ok)
             }
@@ -917,16 +917,12 @@ impl App {
                     "pick" => Some(Action::TerminalPreset),
                     "new-chat" => Some(Action::PickPreset),
                     "files-scope" => Some(Action::QuickOpen),
-                    "grid" => Some(Action::SetView(tc_core::model::View::Grid)),
                     "history" => Some(Action::History),
                     "move-up" => Some(Action::MoveActiveProject(true)),
                     "move-down" => Some(Action::MoveActiveProject(false)),
                     "expand-panel" => Some(Action::TogglePanelExpanded),
-                    "inbox" => Some(Action::SetView(tc_core::model::View::Inbox)),
                     "automations" => Some(Action::SetView(tc_core::model::View::Automations)),
                     "new-automation" => Some(Action::NewAutomation(None)),
-                    "grid-all" => Some(Action::GridFilter(tc_core::model::GridFilter::All)),
-                    "grid-waiting" => Some(Action::GridFilter(tc_core::model::GridFilter::Waiting)),
                     "ide" => {
                         use crate::lsp::{Goto, IdeCmd};
                         let cmd = match rest.trim() {
@@ -955,8 +951,6 @@ impl App {
                         };
                         cmd.map(Action::Ide)
                     }
-                    "grid-active" => Some(Action::GridFilter(tc_core::model::GridFilter::Active)),
-                    "grid-columns" => rest.trim().parse().ok().map(Action::GridColumns),
                     "focus" => Some(Action::SetView(tc_core::model::View::Focus)),
                     "save" => Some(Action::SaveFile),
                     "find" => Some(Action::Find),
@@ -1016,7 +1010,6 @@ impl App {
                         Action::OpenWeb(format!("http://127.0.0.1:{}/?pair={}", srv.port, srv.pair_token()))
                     }),
                     "sidebar" => Some(Action::ToggleSidebar),
-                    "attention" => Some(Action::ToggleAttention),
                     "rename" => self.project(self.active.unwrap_or_default()).map(|p| Action::RenamePath(p.path.join(rest.trim()))),
                     "settings" => Some(Action::Settings),
                     "font-bigger" => Some(Action::FontBigger),
@@ -1202,19 +1195,6 @@ impl App {
                 let served = file.as_ref().is_some_and(|f| self.lsp.server_for(f).is_some());
                 self.devtest.check(file.is_some() && !served, "expect-no-lsp");
             }
-            // `expect-tile-tab <project> <i>`: the project's Grid tile shows its tab `i`.
-            "expect-tile-tab" => {
-                let (name, want) = arg.trim().rsplit_once(' ').unwrap_or((arg.trim(), "0"));
-                let shown = self.projects.iter().find(|p| p.name == name).map(|p| {
-                    if p.tabs.len() <= 1 {
-                        0
-                    } else {
-                        self.grid_pick.get(&p.id).and_then(|g| p.tab_of(g.pane)).unwrap_or(usize::MAX)
-                    }
-                });
-                let want: usize = want.parse().unwrap_or(0);
-                self.devtest.check(shown == Some(want), &format!("expect-tile-tab {name} {want} (shows {shown:?})"));
-            }
             // `expect-tab <i>`: the open project shows its tab `i` (in Focus).
             "expect-tab" => {
                 let tab = self.active_project().map(|p| p.active_tab);
@@ -1271,18 +1251,9 @@ impl App {
                 let n: u32 = self.panes.values().map(|p| p.resizes).sum();
                 eprintln!("DEVTEST RESIZES {arg}: {n}");
             }
-            // `expect-fill 3`: pane 3's terminal has the size of where it is drawn (its Grid tile,
-            // or its place in the Focus view).
             "expect-fill" => {
                 let id: u64 = arg.trim().parse().unwrap_or(0);
-                let want = if self.view == tc_core::model::View::Grid {
-                    devtest::rect_of(&format!("tile-pane:{id}")).map(|r| {
-                        let size = crate::ui::grid::tile_font(self.settings.font_size, r);
-                        tc_term::widget::grid_for(r, tc_term::widget::cell_size(&self.ctx, size))
-                    })
-                } else {
-                    self.panes.get(&id).and_then(|p| p.view.grid)
-                };
+                let want = self.panes.get(&id).and_then(|p| p.view.grid);
                 let got = self.panes.get(&id).map(|p| {
                     use tc_term::alacritty_terminal::grid::Dimensions;
                     let term = p.shared.term.lock();
@@ -1353,12 +1324,10 @@ impl App {
                     &format!("expect-editor-min-pct {min_pct}% (got {pct:?})"),
                 );
             }
-            // `expect-view focus|grid|inbox|profiles|monitor|pairing`
+            // `expect-view focus|automations|profiles|monitor|pairing`
             "expect-view" => {
                 let got = match self.view {
                     tc_core::model::View::Focus => "focus",
-                    tc_core::model::View::Grid => "grid",
-                    tc_core::model::View::Inbox => "inbox",
                     tc_core::model::View::Automations => "automations",
                     tc_core::model::View::Profiles => "profiles",
                     tc_core::model::View::Monitor => "monitor",
@@ -1582,8 +1551,8 @@ impl App {
                 let now = Instant::now();
                 let active = live_proj.is_some_and(|pid| {
                     let top = self.project(pid).and_then(|p| p.parent).unwrap_or(pid);
-                    self.project_activity(pid, now) == crate::ui::grid::Activity::Active
-                        || self.project_activity(top, now) == crate::ui::grid::Activity::Active
+                    self.project_activity(pid, now) == crate::ui::activity::Activity::Active
+                        || self.project_activity(top, now) == crate::ui::activity::Activity::Active
                 });
                 self.devtest.check(
                     pane_id.is_some() && live_proj.is_some() && active,
@@ -1626,16 +1595,6 @@ impl App {
                     false
                 };
                 self.devtest.check(ok, &format!("expect-companion-url {arg}"));
-            }
-            // `expect-typing g1`: the Grid tile taking the keyboard belongs to this project.
-            "expect-typing" => {
-                let got = self
-                    .grid_focus
-                    .and_then(|id| self.panes.get(&id))
-                    .and_then(|p| self.project(p.project))
-                    .map(|p| p.name.clone())
-                    .unwrap_or_default();
-                self.devtest.check(got == arg.trim(), &format!("expect-typing {arg} (got {got:?})"));
             }
             // `expect-screen-count alpha % 2`: lines of the current pane's screen containing the
             // text (a prompt left behind by a resize would add one).
@@ -2424,13 +2383,6 @@ Fitur apa saja yang ingin disertakan?
                 let min_n: usize = arg.trim().parse().unwrap_or(1);
                 let got = self.current_pane().and_then(|id| self.chats.get(&id)).map_or(0, |c| c.commands.len());
                 self.devtest.check(got >= min_n, &format!("expect-chat-commands-min got={got} min={min_n}"));
-            }
-            "expect-legacy-image" => {
-                let ok = self.chats.get(&3).is_some_and(|c| c.driver.is_none() && matches!(c.items.as_slice(), [
-                    tc_chat::ChatItem::User { text, attachments, .. },
-                    tc_chat::ChatItem::Assistant { .. }
-                ] if text == "Check image" && attachments.len() == 1 && attachments[0].path.is_file()));
-                self.devtest.check(ok, cmd);
             }
             "expect-restored-message" => {
                 let ok = self.current_pane().and_then(|id| self.chats.get(&id)).is_some_and(|c| {

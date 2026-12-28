@@ -110,7 +110,7 @@ fn page_rows(page: SettingsPage) -> &'static [&'static str] {
         SettingsPage::Agents | SettingsPage::Integrations => &["Command", "Resume", "Environment", "Status signals", "Browser tools", "Add preset", "Hook program"],
         SettingsPage::Analytics => &["Tokens", "Success rate", "Cost", "Delegated agents", "Usage history"],
         SettingsPage::Accounts => &["Agents running", "Healthy accounts", "Rate-limited", "When an account hits its limit", "Switch", "Fall back to another provider", "Retry a limited account after", "Accounts, in failover order", "Add account", "Active sessions", "Recent events"],
-        SettingsPage::Browser => &["Open web pages in TernaryCode", "When an agent opens a page", "Put pages to sleep after", "Pages in Grid tiles", "Profiles", "Global profile", "New profile", "Logins & cookies", "Agents can use the browser", "Ask before agents open a site", "Sites agents may open without asking", "Agents may run JavaScript in pages", "Sites added for a project"],
+        SettingsPage::Browser => &["Open web pages in TernaryCode", "When an agent opens a page", "Put pages to sleep after", "Profiles", "Global profile", "New profile", "Logins & cookies", "Agents can use the browser", "Ask before agents open a site", "Sites agents may open without asking", "Agents may run JavaScript in pages", "Sites added for a project"],
         SettingsPage::Editor => &["Language features", "Start servers only when needed", "Completion while typing", "Format on save", "Found on this computer", "CodeLens", "Inlay hints", "Minimap", "Language server"],
         SettingsPage::Prompts => &["Saved prompts", "Built-in prompts", "New prompt", "Prompt library", ".ternarycode.toml"],
         SettingsPage::Notifications => {
@@ -462,7 +462,6 @@ impl App {
     /// floating closes first.
     pub fn open_settings_at(&mut self, page: SettingsPage) {
         self.monitor_popover = false;
-        self.attention_open = false;
         self.palette = None;
         if page == SettingsPage::Accounts {
             super::profiles_ui::reset_view(&self.ctx);
@@ -1349,7 +1348,6 @@ impl App {
             (t("Browser requests from shell programs"), t("Use TernaryCode when programs request a browser. Links you click always open in the Browser panel.")),
             (t("When an agent opens a page"), t("Its page goes in the project's Browser panel. The keyboard never moves.")),
             (t("Put pages to sleep after"), t("Never while they play sound, use the camera, have a form being filled in, or an agent uses them.")),
-            (t("Pages in Grid tiles"), t("Smaller, a page keeps the layout it has in Focus. Fitting the tile, a site may switch to its phone layout.")),
         ];
         section(ui, search, None, None, &labels, |c| {
             c.row(labels[0].0, labels[0].1, |ui| {
@@ -1370,13 +1368,6 @@ impl App {
                     -1 => self.settings.browser_sleep_minutes = STEPS[at.saturating_sub(1)],
                     1 => self.settings.browser_sleep_minutes = STEPS[(at + 1).min(STEPS.len() - 1)],
                     _ => {}
-                }
-            });
-            c.row(labels[3].0, labels[3].1, |ui| {
-                let options = [t("Keep their layout, smaller"), t("Fit the tile")];
-                let current = options[usize::from(!self.settings.browser_grid_zoom)];
-                if let Some(i) = kit::select(ui, "browser-grid-zoom", current, &options, 190.0) {
-                    self.settings.browser_grid_zoom = i == 0;
                 }
             });
         });

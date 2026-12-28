@@ -135,26 +135,24 @@
 
     <div class="showcase rv" id="showcase">
       <div class="sc-tabs" role="tablist" aria-label="Workspace views">
-        <button type="button" role="tab" aria-selected="true" data-sc="inbox"><i class="ic" data-i="tray"></i><span>Inbox</span></button>
-        <button type="button" role="tab" aria-selected="false" data-sc="changes"><i class="ic" data-i="git-diff"></i><span>Changes &amp; CI</span></button>
+        <button type="button" role="tab" aria-selected="true" data-sc="changes"><i class="ic" data-i="git-diff"></i><span>Changes &amp; CI</span></button>
         <button type="button" role="tab" aria-selected="false" data-sc="files"><i class="ic" data-i="code"></i><span>Code &amp; Ask</span></button>
         <button type="button" role="tab" aria-selected="false" data-sc="palette"><i class="ic" data-i="sparkle"></i><span>Prompts</span></button>
-        <button type="button" role="tab" aria-selected="false" data-sc="overview"><i class="ic" data-i="squares-four"></i><span>Overview</span></button>
       </div>
 
       <div class="sc-stage">
         <div class="sc-media">
-          <img id="sc-img" src="assets/img/inbox.webp" alt="TernaryCode Inbox showing waiting agents oldest first with Approve and Reject controls" width="1600" height="1000" loading="lazy" decoding="async">
+          <img id="sc-img" src="assets/img/changes.webp" alt="Changes panel with modified files and an inline diff" width="1600" height="1000" loading="lazy" decoding="async">
         </div>
         <div class="sc-foot">
           <div class="sc-copy">
-            <h3 id="sc-title">Real hook status, oldest waiting first.</h3>
-            <p id="sc-desc">Agents report permissions, questions, and completions through native hooks. Press <span data-k="jump"><kbd>⌘</kbd><kbd>J</kbd></span> to jump anywhere and <kbd>↵</kbd> to approve.</p>
+            <h3 id="sc-title">Review diffs, fix failing CI, and resolve conflicts.</h3>
+            <p id="sc-desc">Inspect changed files beside the agent, commit your work and open a pull request.</p>
           </div>
           <div class="sc-pills" id="sc-pills">
-            <span>Native agent hooks</span>
-            <span>Zero guesswork</span>
-            <span>Dock badge only when unfocused</span>
+            <span>1-click Commit &amp; PR</span>
+            <span>Fix failing CI logs</span>
+            <span>AI conflict resolver</span>
           </div>
         </div>
       </div>

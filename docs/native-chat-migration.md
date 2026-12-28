@@ -30,14 +30,12 @@ Use exact configured profile IDs and the native picker's model and effort IDs. O
 
 | Cases | What to check |
 | --- | --- |
-| `companion` | WebKit sends a prompt to a live Codex session through the local companion, displays tool steps and the reply, and returns from Overview with the desktop draft intact |
-| `overview` | Live Codex chat and interactive shell side by side, tab changes, return to the same conversation |
+| `companion` | WebKit sends a prompt to a live Codex session through the local companion, displays tool steps and the reply, and returns to the chat with the desktop draft intact |
 | `ask`, `read`, `edit`, `attachments` | Completed assistant answer, random file content, disk write, image recognition |
 | `commands`, `model` | Escape dismisses autocomplete, three providers appear, model and effort stay selected through the reply |
 | `plan`, `readonly`, `proposal` | Complete starter text and unchanged project. The proposal case requires the review controls and checks that Edit plan focuses the composer |
 | `clarify`, `answer`, `permission` | Question card, answer and follow-up, strict Codex approval controls. No permission is granted |
-| `inbox` | Finish a turn while another tab is active. Open the result from Inbox and verify the original pane, answer and cleared badge |
-| `inbox-question`, `inbox-permission` | Codex in plan or untrusted mode. Enter opens the question card. Only permission requests offer Approve and Reject. Both cases leave the request unanswered |
+| `question-card`, `permission-card` | Inspect a question or permission request directly in a Codex chat. |
 | `queue`, `stop`, `continue`, `report` | Follow-up during generation, interruption, new instruction on the same stopped session and formatted output |
 | `review`, `review-file`, `failure`, `conflict` | Defective Git diff, the same Git diff exported for file-only review, actual failing Python test, unsaved editor text preserved alongside an external edit |
 | `branch`, `compact`, `resume`, `switch` | Compare session identity and recall a random conversation-only label. Check the provider's compaction confirmation separately |

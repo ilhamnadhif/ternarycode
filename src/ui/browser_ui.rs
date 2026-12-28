@@ -16,7 +16,7 @@ use crate::i18n::{t, tf};
 
 /// The toolbar at the top of a browser pane (its header, also in a split).
 pub const BAR_H: f32 = 44.0;
-/// How round a page's frame is on macOS (in the Browser panel and in a Grid tile).
+/// How round a page's frame is on macOS.
 pub const PAGE_ROUND: f32 = 10.0;
 /// Corner radius of the frame directly enclosing the native web view: rounded on macOS (where
 /// `CALayer` clips `WKWebView` with anti-aliased corners), 0 on Windows and Linux (where native
@@ -1481,7 +1481,6 @@ impl App {
             self.zoom_page(id, -1);
             ui.close();
         }
-        // ⌘0 is the Grid on macOS.
         if kit::menu_item(ui, None, t("Actual size"), (!mac).then_some("Ctrl+0"), false).clicked() {
             self.zoom_page(id, 0);
             ui.close();
@@ -2016,9 +2015,7 @@ impl App {
                         crate::browser::round_corners(v, f64::from(corner));
                         b.corner = corner;
                     }
-                    // Zoomed out in a Grid tile (the layout of Focus, smaller), as is in Focus.
-                    // And the zoom the user chose for the page (⌘= / ⌘−).
-                    let want = b.zoom_want * b.user_zoom;
+                    let want = b.user_zoom;
                     if (b.zoom - want).abs() > 0.004
                         && let Some(v) = &b.view
                     {

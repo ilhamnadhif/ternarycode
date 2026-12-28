@@ -456,7 +456,6 @@ impl App {
         self.zen_mode = true;
         self.drawer_maximized = false;
         self.monitor_popover = false;
-        self.attention_open = false;
         self.show_focus();
         self.release_page_keyboard();
         self.focus_request = self.current_pane();
@@ -2552,16 +2551,7 @@ impl App {
                 let (output, prompt, activity) = if p.mode == tc_core::model::PaneMode::Chat {
                     let tail = self.chat_preview_lines(p.id, 45).join("\n");
                     let output = profiles::redact_secrets(&tail, &secrets);
-                    let (mut prompt, activity) = self.chat_companion_prompt_and_activity(p.id, &secrets);
-                    if let Some(child) = self.inline_approval(p.id) {
-                        prompt = self.chat_companion_prompt_and_activity(child, &secrets).0.map(|mut q| {
-                            let title = profiles::redact_secrets(&self.panes[&child].name(), &secrets);
-                            q.title = format!("{title} · {}", q.title);
-                            q.id = format!("worker-{child}-{}", q.id);
-                            q.form_id = q.id.clone();
-                            q
-                        });
-                    }
+                    let (prompt, activity) = self.chat_companion_prompt_and_activity(p.id, &secrets);
                     (output, prompt, activity)
                 } else if wrapped.is_some() || p.tracker.status == Status::NeedsInput {
                     let (screen, cols) = p.screen_and_cols();

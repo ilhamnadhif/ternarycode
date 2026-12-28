@@ -354,14 +354,6 @@ impl App {
     {
         use tc_chat::ApprovalDecision::{AllowOnce, AllowSession, Deny};
         if self.team.read_only(pane) || self.team.inline(pane) { return; }
-        // Only the current child approval may be resolved via its parent. Other
-        // inputs (including an ordinary child question) never take this path.
-        let (pane, id) = if id.starts_with("worker-") {
-            let Some(child) = self.inline_approval(pane) else { return };
-            let Some(token) = id.strip_prefix(&format!("worker-{child}-")) else { return };
-            if !token.starts_with("chat-app-") { return; }
-            (child, token)
-        } else { (pane, id) };
         let Some(c) = self.chats.get_mut(&pane) else { return };
         if let Some(app) = &c.pending_approval {
             if id != approval_id(c.driver_gen, &app.request_id) { return; }

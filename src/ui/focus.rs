@@ -102,7 +102,7 @@ impl App {
 
 
     /// Right side of the project bar (added right to left): the panel's toggles, then Run
-    /// agent and Commit. Zen shows only its way out; the Overview has its own bar.
+    /// agent and Commit. Zen shows only its way out.
     fn toolbar(&mut self, ui: &mut Ui) {
         if self.zen_mode {
             let exit = kit::button_keys(ui, kit::Kind::Secondary, Some(icons::ARROWS_IN), t("Exit Zen"), kit::keys(&Action::ToggleZenMode), true);
@@ -111,20 +111,6 @@ impl App {
             if exit.clicked() {
                 self.actions.push(Action::ToggleZenMode);
             }
-            return;
-        }
-        if self.view == View::Grid {
-            self.grid_toolbar(ui);
-            ui.add_space(6.0);
-            self.update_status_item(ui);
-            return;
-        }
-        if self.view == View::Inbox {
-            self.inbox_toolbar(ui);
-            ui.add_space(8.0);
-            self.top_bar_usage_capsule(ui);
-            ui.add_space(6.0);
-            self.update_status_item(ui);
             return;
         }
         if self.view == View::Automations {
@@ -834,7 +820,7 @@ impl App {
         if too_narrow {
             (rects, dividers) = tab.layout.stacked().arrange(panes_area);
         }
-        // Told once per run (a tile lays its panes the same way).
+        // Told once per run.
         let told = self.panel_of(pid).is_some_and(|x| x.told_stacked);
         if let Some(x) = self.panel_mut(pid) {
             x.stacked = too_narrow && browser_beside;
@@ -884,11 +870,11 @@ impl App {
                 header.bottom() + 4.0
             };
             let is_chat = self.pane_mode(pane_id) == tc_core::model::PaneMode::Chat;
-            // Agent questions and completions stay in the sidebar and Inbox, without resizing the PTY.
+            // Agent questions and completions stay in the sidebar, without resizing the PTY.
             let inset = |h: f32, top: f32| Rect::from_min_size(pos2(rect.left() + 8.0, top), vec2((rect.width() - 16.0).max(40.0), h));
             if !is_chat && self.panes.get(&pane_id).is_some_and(|x| x.resume.is_some() && x.rate_limit.is_none()) {
                 let n = inset(kit::NOTICE_H, notice_top);
-                self.resume_banner(ui, pane_id, n, false);
+                self.resume_banner(ui, pane_id, n);
                 term_rect.min.y = n.bottom() + 4.0;
             }
             let foot = |h: f32| Rect::from_min_max(pos2(rect.left() + 8.0, rect.bottom() - 8.0 - h), pos2(rect.right() - 8.0, rect.bottom() - 8.0));
@@ -1041,7 +1027,7 @@ impl App {
         self.find_bar(ui);
     }
 
-    /// How terminals are drawn, in Focus and in the Grid alike: the settings' font (its real
+    /// How terminals are drawn, in Focus: the settings' font (its real
     /// bold and italic faces where it has them) and the scheme of the current theme.
     pub(super) fn term_style(&self, ui: &Ui) -> widget::TermStyle<'static> {
         let key = (ui.ctx().cumulative_pass_nr(), ui.visuals().dark_mode);
@@ -1632,9 +1618,8 @@ impl App {
         label_resp.context_menu(|ui| self.pane_menu(ui, pane_id));
     }
 
-    /// The banner over a restored pane whose agent can continue its last session (in Focus;
-    /// a Grid tile says it in its foot): the agent's logo, what happened, Resume Session, ×.
-    pub(super) fn resume_banner(&mut self, ui: &mut Ui, pane_id: PaneId, rect: Rect, tile: bool) {
+    /// Offer to resume the agent on a restored pane.
+    fn resume_banner(&mut self, ui: &mut Ui, pane_id: PaneId, rect: Rect) {
         let Some((agent, _)) = self.panes.get(&pane_id).and_then(|x| x.resume.clone()) else { return };
         let primary = Some((t("Resume session"), Some("↵")));
         let out = ui
@@ -1654,16 +1639,14 @@ impl App {
             .inner;
         #[cfg(debug_assertions)]
         {
-            let at = if tile { "tile-" } else { "" };
-            let (dismiss, resume, _) = super::grid::notice_buttons(ui, out.rect, primary, None, true);
+            let (dismiss, resume, _) = kit::notice_buttons(ui, out.rect, primary, None, true);
             if let Some(r) = resume {
-                crate::devtest::record(format!("{at}resume:{pane_id}"), r);
+                crate::devtest::record(format!("resume:{pane_id}"), r);
             }
             if let Some(r) = dismiss {
-                crate::devtest::record(format!("{at}dismiss:{pane_id}"), r);
+                crate::devtest::record(format!("dismiss:{pane_id}"), r);
             }
         }
-        let _ = tile;
         if out.primary {
             self.actions.push(Action::Resume(pane_id));
         }
@@ -1929,114 +1912,6 @@ impl App {
         }
     }
 
-    /// The Overview's bar: its title and counts at the left; the filter, how many tiles a
-    /// screen holds and Run agent at the right (`grid_toolbar`).
-    pub fn overview_bar(&mut self, ui: &mut Ui) -> Rect {
-        let p = style::pal(ui);
-        let full = ui.max_rect();
-        let n = self.projects.len();
-        let worktrees = self.projects.iter().filter(|x| x.is_worktree()).count();
-        let waiting = self.attention_queue().len();
-        let active = self.active_projects();
-        let body = self.top_bar(
-            ui,
-            full,
-            |_, ui| {
-                ui.add(egui::Label::new(RichText::new(t("Overview")).font(style::semibold(style::TITLE)).color(p.text)).selectable(false));
-                // "6 projects · 1 worktree · 4 active · 2 waiting", when there is room for it.
-                let mut parts = vec![crate::i18n::count(n - worktrees, t("1 project"), t("{} projects"))];
-                if worktrees > 0 {
-                    parts.push(crate::i18n::count(worktrees, t("1 worktree"), t("{} worktrees")));
-                }
-                parts.push(tf("{} active", &[&active.to_string()]));
-                parts.push(tf("{} waiting", &[&waiting.to_string()]));
-                let counts = parts.join(" · ");
-                let w = ui.painter().layout_no_wrap(counts.clone(), style::mono(style::DATA), p.text_faint).size().x;
-                if ui.available_width() > w + 12.0 {
-                    ui.add_space(8.0);
-                    ui.add(egui::Label::new(RichText::new(counts).font(style::mono(style::DATA)).color(p.text_faint)).selectable(false));
-                }
-            },
-            None,
-        );
-        // The same area as the Focus view's (one top bar above both): panes shown in the Grid
-        // are sized against it.
-        self.last_full_body = Some(sheets_area(body, self.settings.sidebar_hidden));
-        body
-    }
-
-    /// The Overview's toolbar (laid out right to left): Run agent, how many tiles a screen
-    /// holds, and the filter (All, Active, Waiting, each with its count).
-    fn grid_toolbar(&mut self, ui: &mut Ui) {
-        use tc_core::model::GridFilter;
-        let p = style::pal(ui);
-        let compact = ui.available_width() < 760.0;
-        let run_keys = (!compact).then(|| kit::keys(&Action::PickPreset)).flatten();
-        let run = kit::button_keys(ui, kit::Kind::Primary, Some(icons::PLAY), t("Run agent"), run_keys, false);
-        #[cfg(debug_assertions)]
-        crate::devtest::record("grid-run-agent", run.rect);
-        if run.on_hover_text(kit::tip(t("Start an agent in a new pane"), Action::PickPreset)).clicked() {
-            self.actions.push(Action::PickPreset);
-        }
-        ui.add_space(8.0);
-        self.top_bar_usage_capsule(ui);
-        ui.add_space(10.0);
-
-        // Tiles in view: "2 × 2" (Automatic is two by two too), a menu of the others.
-        let side = if self.grid_columns == 0 { 2 } else { self.grid_columns };
-        let g = ui.painter().layout_no_wrap(format!("{side} × {side}"), style::mono(style::DATA), p.text_muted);
-        let (rect, r) = ui.allocate_exact_size(vec2(10.0 + 14.0 + 6.0 + g.size().x + 6.0 + 10.0 + 10.0, 28.0), Sense::click());
-        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&r));
-        let painter = ui.painter();
-        painter.rect(rect, CornerRadius::same(style::RADIUS_ROW), if r.hovered() || open { p.hover } else { egui::Color32::TRANSPARENT }, Stroke::new(1.0, p.border_strong), egui::StrokeKind::Inside);
-        let cy = rect.center().y;
-        painter.text(pos2(rect.left() + 10.0 + 7.0, cy), Align2::CENTER_CENTER, icons::SQUARES_FOUR, style::icon_font(14.0), p.text_muted);
-        let gw = g.size().x;
-        painter.galley(pos2(rect.left() + 10.0 + 14.0 + 6.0, cy - g.size().y / 2.0), g, p.text_muted);
-        painter.text(pos2(rect.left() + 10.0 + 14.0 + 6.0 + gw + 6.0 + 5.0, cy), Align2::CENTER_CENTER, icons::CARET_DOWN, style::icon_font(10.0), p.text_faint);
-        if r.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        #[cfg(debug_assertions)]
-        crate::devtest::record("grid-layout", rect);
-        let r = r.on_hover_text(t("Tiles in view"));
-        let current = self.grid_columns;
-        egui::Popup::menu(&r).align(egui::RectAlign::BOTTOM_END).show(|ui| {
-            kit::menu_body(ui);
-            ui.set_min_width(170.0);
-            kit::menu_header(ui, t("Tiles in view"));
-            for (n, l) in [(0, t("Automatic").to_string()), (1, "1 × 1".into()), (2, "2 × 2".into()), (3, "3 × 3".into()), (4, "4 × 4".into())] {
-                if kit::menu_item(ui, (current == n).then_some(icons::CHECK), &l, None, false).clicked() {
-                    self.actions.push(Action::GridColumns(n));
-                    ui.close();
-                }
-            }
-            kit::menu_sep(ui);
-            ui.add_enabled_ui(false, |ui| kit::menu_item(ui, Some(icons::INFO), t("Ordered by project name"), None, false));
-        });
-        ui.add_space(10.0);
-
-        // The filter: each word with its count ("Waiting 2").
-        let n = self.projects.len();
-        let active = self.active_projects();
-        let waiting = self.waiting_projects().len();
-        let labels = [format!("{} {n}", t("All")), format!("{} {active}", t("Active")), format!("{} {waiting}", t("Waiting"))];
-        let options = [
-            kit::Seg::new(&labels[0], t("Show chats and terminals from all projects")),
-            kit::Seg::new(&labels[1], t("Only projects where something runs or waits, or an agent can be resumed")),
-            kit::Seg::new(&labels[2], t("Only projects with something waiting for you")),
-        ];
-        let filters = [GridFilter::All, GridFilter::Active, GridFilter::Waiting];
-        let on = filters.iter().position(|f| *f == self.grid_filter).unwrap_or(0);
-        let r = ui.push_id("grid-filter", |ui| kit::segmented(ui, &options, on));
-        #[cfg(debug_assertions)]
-        for (rect, name) in super::grid::word_segments(ui, r.response.rect, &labels).into_iter().zip(["grid:all", "grid:active", "grid:waiting"]) {
-            crate::devtest::record(name, rect);
-        }
-        if let Some(i) = r.inner {
-            self.actions.push(Action::GridFilter(filters[i]));
-        }
-    }
 }
 
 /// ⌘-click (Ctrl-click elsewhere) on a link in a terminal: a web or e-mail address opens in
@@ -2108,39 +1983,6 @@ fn worktree_chip(ui: &mut Ui, branch: &str, ahead: usize, base: &str, changed: u
 pub(super) fn server_label(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     rest.split('/').next().unwrap_or(rest)
-}
-
-/// The local servers a project's panes started (that answer), in the project header: the
-/// first one's address with a green dot, "+N" for the others. A click opens it in the browser;
-/// with several, a menu lists them all with the pane each runs in. Returns the address
-/// clicked (it opens in the project's Browser panel).
-/// What an agent that waits for the user asks, read from its hook's message: a tool to allow
-/// ("Bash: npm test"), a plan ("Plan: …"), a question, or a plain confirmation.
-#[derive(Debug, PartialEq)]
-pub(super) enum Ask {
-    Permission { tool: String, target: String },
-    Plan(String),
-    Question(String),
-    Confirm(Option<String>),
-}
-
-pub(super) fn ask_of(message: Option<&str>) -> Ask {
-    let Some(m) = message.map(str::trim).filter(|m| !m.is_empty()) else { return Ask::Confirm(None) };
-    if let Some(plan) = m.strip_prefix("Plan: ") {
-        return Ask::Plan(plan.to_string());
-    }
-    if let Some((tool, target)) = m.split_once(": ")
-        && !tool.is_empty()
-        && tool.len() <= 40
-        && tool.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-        && tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
-    {
-        return Ask::Permission { tool: tool.to_string(), target: target.to_string() };
-    }
-    if m.ends_with('?') && !m.starts_with("Allow ") {
-        return Ask::Question(m.to_string());
-    }
-    Ask::Confirm(Some(m.to_string()))
 }
 
 /// A chip in the project bar: an icon and a short mono label (the branch), clicked to review.
@@ -2544,20 +2386,5 @@ mod tests {
         }
         std::fs::write(dir.path().join("main.rs"), "x\n").unwrap();
         assert!(matches!(term_link("main.rs:2", dir.path()), Some(Action::OpenFile(_, Some(2)))));
-    }
-}
-
-#[cfg(test)]
-mod ask_tests {
-    use super::*;
-
-    #[test]
-    fn reads_what_the_agent_asks() {
-        assert_eq!(ask_of(Some("Bash: npm test")), Ask::Permission { tool: "Bash".into(), target: "npm test".into() });
-        assert_eq!(ask_of(Some("Plan: Add a cart badge")), Ask::Plan("Add a cart badge".into()));
-        assert_eq!(ask_of(Some("Which database should I use?")), Ask::Question("Which database should I use?".into()));
-        assert_eq!(ask_of(Some("Allow Edit(src/main.rs)?")), Ask::Confirm(Some("Allow Edit(src/main.rs)?".into())));
-        assert_eq!(ask_of(Some("Claude needs your permission to use Bash")), Ask::Confirm(Some("Claude needs your permission to use Bash".into())));
-        assert_eq!(ask_of(None), Ask::Confirm(None));
     }
 }

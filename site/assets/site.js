@@ -60,13 +60,6 @@
 
   /* ---------------------------------------------------------- interactive workspace showcase */
   const SHOWCASE = {
-    inbox: {
-      img: 'assets/img/inbox.webp',
-      alt: 'TernaryCode Inbox listing agents waiting for approval oldest first with Approve and Reject actions',
-      title: 'Real hook status, oldest waiting first.',
-      desc: 'Agents report permissions, questions, and completions through native hooks. Press <span data-k="jump"><kbd>⌘</kbd><kbd>J</kbd></span> to jump anywhere and <kbd>↵</kbd> to approve.',
-      pills: ['Native agent hooks', 'Zero guesswork', 'Smart Dock badge'],
-    },
     changes: {
       img: 'assets/img/changes.webp',
       alt: 'Changes panel showing modified files, inline diff, and 1-click Commit and PR workflow beside the agent',
@@ -87,13 +80,6 @@
       title: 'Reusable prompt library right inside ⌘K.',
       desc: 'Type <kbd>/</kbd> in <span data-k="palette"><kbd>⌘</kbd><kbd>K</kbd></span> to browse built-in, custom, and repo <code class="mono">[[prompts]]</code> templates with live preview — <kbd>↵</kbd> sends, <kbd>⇧↵</kbd> inserts.',
       pills: ['Repo [[prompts]]', 'Full Settings CRUD', 'Instant ⌘K / search'],
-    },
-    overview: {
-      img: 'assets/img/overview.webp',
-      alt: 'Overview grid showing live interactive terminals for multiple projects side by side',
-      title: 'Every project, live terminals side by side.',
-      desc: 'Every tile in <span data-k="overview"><kbd>⌘</kbd><kbd>0</kbd></span> is a real interactive terminal, not a screenshot. Shells stay dormant until opened, so twenty projects launch as fast as one.',
-      pills: ['Live interactive tiles', 'Lazy shell startup', 'Stable ⌘1–9 order'],
     },
   };
 
@@ -266,7 +252,6 @@
     ['<b>Command palette</b> · prompt library', ['⌘K', '/'], ['Ctrl+Shift+K', '/']],
     ['<b>Next waiting agent</b> · back', ['⌘J', '⇧⌘J'], ['Ctrl+Shift+J', 'Ctrl+Alt+J']],
     ['Run an agent', ['⇧⌘A'], ['Ctrl+Shift+A']],
-    ['Overview grid', ['⌘0'], ['Ctrl+Shift+0']],
     ['Changes · Files · Browser', ['⇧⌘R', '⌘E', '⇧⌘B'], ['Ctrl+Shift+R', 'Ctrl+Shift+Y', 'Ctrl+Shift+Alt+B']],
     ['Toggle panel · maximize panel', ['⇧⌘L', '⇧⌘E'], ['Ctrl+Shift+L', 'Ctrl+Alt+E']],
     ['Commit, push &amp; pull request', ['⇧⌘C'], ['Ctrl+Shift+Alt+C']],
@@ -276,7 +261,7 @@
   ];
   const INLINE = {
     jump: ['⌘J', 'Ctrl+Shift+J'], palette: ['⌘K', 'Ctrl+Shift+K'],
-    overview: ['⌘0', 'Ctrl+Shift+0'], commit: ['⇧⌘C', 'Ctrl+Shift+Alt+C'], zen: ['⌥⌘Z', 'Ctrl+Alt+Z'],
+    commit: ['⇧⌘C', 'Ctrl+Shift+Alt+C'], zen: ['⌥⌘Z', 'Ctrl+Alt+Z'],
   };
   const split = c => (c.includes('+') ? c.split('+') : (c.match(/^[⌘⇧⌥⌃]+/) || [''])[0].split('').concat(c.replace(/^[⌘⇧⌥⌃]+/, '')).filter(Boolean));
   const caps = combo => `<span class="kc">${split(combo).map(k => `<kbd>${k}</kbd>`).join('')}</span>`;

@@ -251,7 +251,7 @@ fn permission(agent: AgentKind, parent: Option<(AgentKind, &str)>, sandbox: Sand
     match agent {
         AgentKind::Codex if parent.is_some_and(|(_, mode)| mode == "untrusted") => "untrusted",
         AgentKind::Codex => "on-request",
-        AgentKind::Claude if parent.is_some_and(|(kind, mode)| tc_chat::is_bypass_mode(kind, Some(mode))) => "dontAsk",
+        AgentKind::Claude => "dontAsk",
         _ => "default",
     }
 }
@@ -530,12 +530,6 @@ impl Team {
         Some(if w.manual && mode == "dontAsk" { "default" } else { mode })
     }
 
-    pub(crate) fn parent_bypass(&self, id: PaneId, chats: &HashMap<PaneId, crate::chat::ChatSession>) -> bool {
-        self.workers.get(&id).filter(|w| !w.manual)
-            .and_then(|w| chats.get(&w.link.parent))
-            .is_some_and(|parent| tc_chat::is_bypass_mode(parent.agent, parent.mode.as_deref()))
-    }
-
     pub(crate) fn inline(&self, id: PaneId) -> bool {
         self.workers.get(&id).is_some_and(|w| w.inline)
     }
@@ -735,7 +729,11 @@ impl Team {
         if w.state == "rate_limited" && error != Some("rate_limit") { return; }
         if let Some(kind) = error {
             let opencode = w.link.provider == AgentKind::OpenCode;
-            let message = if opencode { tc_agent::protocol::opencode_failure(Some(kind)) } else { "The provider reported a failed turn." };
+            let message = match kind {
+                "permission_required" => t("The provider requires extra permission. Continue in the main session or narrow the task."),
+                _ if opencode => tc_agent::protocol::opencode_failure(Some(kind)),
+                _ => "The provider reported a failed turn.",
+            };
             let state = if opencode && kind == "rate_limit" { "rate_limited" } else { "failed" };
             let parent = w.link.parent;
             self.update(id, state, Some(message.into()), None);
@@ -1117,6 +1115,10 @@ impl App {
         let Some(w) = self.team.workers.get_mut(&id) else { return };
         if w.state == "verifying" || (w.job.pending && !matches!(w.state, "failed" | "blocked")) || w.submit.is_some() || w.initial.is_some() || w.question.is_some() || self.answer_jobs.contains_key(&id) {
             self.toast_err(t("Finish the pending message or question before changing control.").into());
+            return;
+        }
+        if w.manual && self.chats.get(&id).is_some_and(|c| c.turn_state.is_busy() || c.pending_approval.is_some() || c.pending_question.is_some()) {
+            self.toast_err(t("Finish the current turn before returning control.").into());
             return;
         }
         if w.manual && (self.panes.get(&id).is_some_and(|p| p.input_draft)
@@ -1811,24 +1813,29 @@ mod tests {
     }
 
     #[test]
-    fn only_managed_children_inherit_a_live_parents_prompt_policy() {
+    fn managed_children_are_noninteractive_without_expanding_the_sandbox() {
         use AgentKind::*;
         let mut team = following_team();
         let mut chats = HashMap::from([(1, crate::chat::ChatSession::new(Codex, None, None))]);
-        assert!(!team.parent_bypass(2, &chats));
-        chats.get_mut(&1).unwrap().mode = Some("never".into());
-        assert!(team.parent_bypass(2, &chats));
-        assert_eq!(team.child_mode(2, Claude, &chats), Some("dontAsk"));
-        assert_eq!(team.child_mode(2, Codex, &chats), Some("on-request"));
+        assert!(!team.read_only(1));
+        for mode in [None, Some("on-request"), Some("never")] {
+            chats.get_mut(&1).unwrap().mode = mode.map(String::from);
+            assert!(team.read_only(2));
+            assert_eq!(team.child_mode(2, Claude, &chats), Some("dontAsk"));
+            assert_eq!(team.child_mode(2, Codex, &chats), Some("on-request"));
+        }
         team.workers.get_mut(&2).unwrap().manual = true;
-        assert!(!team.parent_bypass(2, &chats));
+        assert!(!team.read_only(2));
         assert_eq!(team.child_mode(2, Claude, &chats), Some("default"));
-        assert!(team.parent_bypass(3, &chats));
         chats.get_mut(&1).unwrap().mode = Some("plan".into());
-        assert!(!team.parent_bypass(3, &chats));
+        assert!(team.read_only(3));
         assert_eq!(team.child_mode(3, Codex, &chats), Some("plan"));
         assert_eq!(team.child_mode(2, Claude, &chats), Some("plan"));
-        assert!(!team.parent_bypass(3, &HashMap::new()));
+        team.turn_ended(3, Some("permission_required"));
+        let worker = &team.workers[&3];
+        assert_eq!(worker.state, "failed");
+        assert_eq!(worker.error.as_deref(), Some("permission_required"));
+        assert!(worker.report.as_deref().unwrap().contains("permission"));
     }
 
     #[test]

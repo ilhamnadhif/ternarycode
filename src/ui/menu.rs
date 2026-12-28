@@ -141,7 +141,6 @@ impl AppMenu {
         let sidebar = item(t("Show/Hide Sidebar"), Action::ToggleSidebar);
         let zen = item(t("Zen Mode"), Action::ToggleZenMode);
         let focus = item(t("Focus View"), Action::SetView(View::Focus));
-        let grid = item(t("Overview"), Action::ToggleGrid);
         let profiles = item(t("Accounts & Usage…"), Action::OpenProfiles);
         let pairing = item(t("Phone…"), Action::OpenPhonePairing);
         let split_right = item(t("Split Right"), Action::SplitRight);
@@ -171,7 +170,6 @@ impl AppMenu {
                 &reload,
                 &PredefinedMenuItem::separator(),
                 &focus,
-                &grid,
                 &profiles,
                 &pairing,
                 &PredefinedMenuItem::separator(),
@@ -195,7 +193,6 @@ impl AppMenu {
         let review = item(t("Review Changes…"), Action::Review);
         let history = item(t("Commit History"), Action::History);
         let commit = item(t("Commit…"), Action::Commit);
-        let attention = item(t("Inbox"), Action::ToggleAttention);
         let automations = item(t("Automations"), Action::ToggleAutomations);
         let agent_menu = Submenu::with_items(
             t("Agent"),
@@ -208,7 +205,6 @@ impl AppMenu {
                 &PredefinedMenuItem::separator(),
                 &next_attention,
                 &back,
-                &attention,
                 &automations,
             ],
         )
@@ -276,7 +272,6 @@ mod tests {
             (Action::SplitDown, cmd | Modifiers::SHIFT, Code::KeyD),
             (Action::ClearScrollback, cmd | Modifiers::ALT, Code::KeyK),
             (Action::Settings, cmd, Code::Comma),
-            (Action::ToggleGrid, cmd, Code::Digit0),
             (Action::NextTab, cmd | Modifiers::SHIFT, Code::BracketRight),
             (Action::PrevPane, cmd, Code::BracketLeft),
             (Action::FontBigger, cmd, Code::Equal),

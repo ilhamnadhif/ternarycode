@@ -28,7 +28,6 @@ mod agents;
 mod models;
 mod composer;
 use composer::{Dock, meter, chevron};
-mod overview;
 mod rich_text;
 use rich_text::render_inline_markdown_label;
 mod sessions;
@@ -358,13 +357,6 @@ impl App {
             })
             .unwrap_or((None, None, min_input, false, false, false));
 
-        let owner = self.inline_approval(pane_id).unwrap_or(pane_id);
-        let approval = if owner == pane_id { approval } else {
-            self.chats.get(&owner).and_then(|child| child.pending_approval.clone()).map(|mut app| {
-                app.title = format!("{} · {}", self.panes[&owner].name(), app.title);
-                app
-            })
-        };
         let chips_h = if has_img_attachments { 50.0 } else if has_attachments { 34.0 } else { 0.0 };
         let fixed_h = dock.fixed_height() + chips_h;
         let input_h = input_height.min((body.height() * 0.62 - fixed_h - dock.footer).max(min_input));
@@ -432,7 +424,7 @@ impl App {
                 .layout(format!("$ {}", app.detail.trim()), style::mono(12.0), p.text, cmd_wrap_w);
             let est = (16.0 + 22.0 + 10.0 + (cmd_g.size().y.ceil() + 22.0).clamp(40.0, 100.0) + 12.0 + 32.0 + 16.0)
                 .clamp(146.0, 260.0);
-            Some((Id::new(("chat-card-h-app", pane_id, owner, &app.request_id)), est))
+            Some((Id::new(("chat-card-h-app", pane_id, &app.request_id)), est))
         } else if let Some(ref q) = question && !q.questions.is_empty() {
             let step = active_q_step.min(q.questions.len().saturating_sub(1));
             let opt_n = q.questions.get(step).map_or(1, |qi| qi.options.len().clamp(1, 6));
@@ -511,7 +503,7 @@ impl App {
             ui.memory(|m| m.has_focus(id)) || (ui.memory(|m| m.had_focus_last_frame(id)) && ui.input(|i| i.key_pressed(Key::Escape)))
         });
         if let (Some(app), Some(cr), Some((cid, _))) = (approval.as_ref(), card_rect, card_key_and_est) {
-            self.render_approval_card(ui, owner, cr, cid, app);
+            self.render_approval_card(ui, pane_id, cr, cid, app);
         } else if let (Some(q), Some(cr), Some((cid, _))) = (question.as_ref(), card_rect, card_key_and_est) {
             let kb_nav = is_focused && !editing_queue && !editing_answer
                 && !self.overlay_open()
@@ -4288,17 +4280,18 @@ fn steer_caption(ui: &mut Ui, col_w: f32, question: Option<&str>, p: &style::Pal
         Some(q) => (icons::ARROW_U_UP_LEFT, q, q),
         None => (icons::ARROW_ELBOW_LEFT_UP, t("Steer"), t("Sent during the current turn")),
     };
-    let (row, _) = ui.allocate_exact_size(vec2(col_w, 17.0), Sense::hover());
-    let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), style::medium(11.5), p.text_muted);
     let available = (user_bubble_width(col_w).min(col_w) - 24.0).max(1.0);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(available);
-    let galley = ui.painter().layout_job(job);
+    let galley = ui.painter().layout(label.to_owned(), style::medium(11.5), p.text_muted, available);
+    let height = galley.size().y.ceil().max(17.0);
+    let (row, _) = ui.allocate_exact_size(vec2(col_w, height), Sense::hover());
     let origin = row.right_center() - vec2(galley.size().x + 4.0, galley.size().y * 0.5);
     let r = Rect::from_min_max(pos2(origin.x - 19.0, row.top()), row.max);
     let pt = ui.painter_at(row);
-    pt.text(r.left_center() + vec2(7.0, 0.0), Align2::CENTER_CENTER, icon, style::icon_font(13.0), p.text_muted);
+    pt.text(r.left_top() + vec2(7.0, 8.5), Align2::CENTER_CENTER, icon, style::icon_font(13.0), p.text_muted);
     pt.galley(origin, galley, p.text_muted);
-    ui.interact(r, ui.next_auto_id().with("steer-caption"), Sense::hover()).on_hover_text(tip);
+    if question.is_none() {
+        ui.interact(r, ui.next_auto_id().with("steer-caption"), Sense::hover()).on_hover_text(tip);
+    }
     #[cfg(debug_assertions)]
     crate::devtest::record(if question.is_some() { "chat-answer-caption" } else { "chat-steer-caption" }, r);
 }
@@ -4368,10 +4361,17 @@ fn build_feed_rows(chat: &ChatSession, col_w: f32, width_key: u32, font_size: f3
                 let lines = (text.len() as f32 / user_chars).ceil().max(1.0);
                 let images = attachments.iter().filter(|a| a.is_image).count();
                 let strip = if images > 0 { ATTACHMENT_SIDE + 5.0 } else { 0.0 };
-                let steer = matches!(chat.items[i], ChatItem::Steer { .. });
+                let (sig, caption) = match &chat.items[i] {
+                    ChatItem::Steer { question, .. } => {
+                        let label = question.as_deref().unwrap_or_default();
+                        let lines: f32 = label.lines().map(|l| (l.chars().count() as f32 / user_chars).ceil().max(1.0)).sum();
+                        (sig ^ (1 << 63) ^ (label.len() as u64).rotate_left(40), 5.0 + lines.max(1.0) * 17.0)
+                    }
+                    _ => (sig, 0.0),
+                };
                 let bubble = if text.is_empty() { 0.0 } else { 20.0 + lines * font_size * 1.5 };
                 let h = bubble + strip + (attachments.len() - images) as f32 * 31.0;
-                (i + 1, *id, sig ^ (u64::from(steer) << 63), h + if steer { 22.0 } else { 0.0 })
+                (i + 1, *id, sig, h + caption)
             }
             ChatItem::Assistant { id, text, done, .. } => {
                 let sig = (text.len() as u64) ^ (if *done { 1 << 63 } else { 0 });

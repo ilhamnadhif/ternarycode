@@ -1,7 +1,7 @@
 //! Worktrees for agent runs: Run Agent → New worktree makes a git worktree of the project on a
 //! branch of its own (`tc/‹name›`), beside the repository by default, and starts the agent in
 //! it. The worktree is a project with a parent: it is listed under its project and has tabs,
-//! panes, a Grid tile, Review and the editor like any other. Its work is reviewed since it
+//! panes, Review and the editor like any other. Its work is reviewed since it
 //! branched, merged by a command typed in its project's terminal (so git is seen as it is), and
 //! removed with its folder, and with its branch once that is merged.
 

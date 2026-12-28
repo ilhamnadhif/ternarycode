@@ -159,23 +159,12 @@ pub enum Action {
     RestartShell(PaneId),
     /// Start the shell of a pane restored asleep.
     WakePane(PaneId),
-    /// Grid: only projects where something runs or waits (true), or all.
-    /// Which projects the Grid shows.
-    GridFilter(tc_core::model::GridFilter),
-    /// Tiles across the Grid (0 = automatic).
-    GridColumns(u32),
-    /// The Grid tile that has the keyboard opens in Focus (⌘↵).
-    OpenGridTile,
-    /// A Grid tile shows this tab of its project (a chip of its strip clicked): kept until
-    /// something new waits in another tab, or the Grid is left.
-    GridShowTab(ProjectId, usize),
     /// An editor command served by a language server (definition, rename, completion…).
     Ide(crate::lsp::IdeCmd),
     /// Opens a file with the caret at a line and char column (both 0-based).
     GotoLocation(PathBuf, usize, usize),
     NextAttention,
     BackAttention,
-    ToggleAttention,
     /// Opens or leaves the Automations workspace view.
     ToggleAutomations,
     /// Opens the New Automation modal (optionally prefilled from a template index).
@@ -203,7 +192,6 @@ pub enum Action {
     ChatProvider(PaneId, AgentKind, Option<String>),
     ChatBranch(PaneId),
     SetView(View),
-    ToggleGrid,
     Settings,
     Integrations,
     PlanInstall(AgentKind),

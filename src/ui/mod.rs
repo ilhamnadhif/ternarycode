@@ -17,11 +17,10 @@ pub(crate) mod media;
 pub(crate) mod navigation;
 pub(crate) mod reader;
 pub mod focus;
-pub mod grid;
+pub mod activity;
 pub mod history_ui;
 pub mod icon_codes;
 pub mod icons;
-pub mod inbox_ui;
 pub mod kit;
 #[cfg(target_os = "macos")]
 pub mod menu;

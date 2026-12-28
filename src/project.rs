@@ -116,7 +116,7 @@ pub struct Panel {
     pub pages: Vec<PaneId>,
     /// The page in front.
     pub front: Option<PaneId>,
-    /// Browser panel shown (in Focus, and in a tile big enough).
+    /// Whether the Browser panel is visible.
     pub open: bool,
     /// Active slim right navigator rail (takes precedence over Browser while set).
     pub rail: Option<RightRail>,
@@ -132,12 +132,10 @@ pub struct Panel {
     pub told_stacked: bool,
     /// The terminal last seen focused (the page in front follows a change of it).
     pub seen_focus: Option<PaneId>,
-    /// How the terminals were laid beside it the last time Focus showed it (a tile does the same),
+    /// How the terminals were laid beside it the last time Focus showed it,
     /// and whether it floated over them.
     pub stacked: bool,
     pub floating: bool,
-    /// The width its page had the last time Focus showed it (a tile zooms its page from it).
-    pub focus_width: f32,
 }
 
 /// The share of the area the Browser panel takes by default, and its bounds.
@@ -512,7 +510,7 @@ pub fn list_order(items: &[(ProjectId, Option<ProjectId>, &str, &Path)]) -> Vec<
     list_order_inner(items, false)
 }
 
-/// The default alphabetical order of the project list (sidebar, Overview, ⌘1–⌘9): root projects
+/// The default alphabetical order of the project list (sidebar, ⌘1–⌘9): root projects
 /// sorted naturally by name (case-insensitive, numbers by value), each followed by its worktrees
 /// by name.
 pub fn list_order_by_name(items: &[(ProjectId, Option<ProjectId>, &str, &Path)]) -> Vec<usize> {
@@ -539,7 +537,7 @@ fn list_order_inner(items: &[(ProjectId, Option<ProjectId>, &str, &Path)], sort_
     out
 }
 
-/// The order projects are listed in (sidebar, Grid, ⌘1–⌘9): by name, as people read names.
+/// The order projects are listed in (sidebar, ⌘1–⌘9): by name, as people read names.
 /// Case is ignored and runs of digits compare as numbers (`api2` before `api10`); names equal
 /// that way fall back to their exact text.
 pub fn name_order(a: &str, b: &str) -> std::cmp::Ordering {

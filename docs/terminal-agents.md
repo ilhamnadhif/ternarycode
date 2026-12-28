@@ -2,14 +2,14 @@
 
 **Delegate only in trusted projects.** Children use provider permissions capped at standard access. Browser navigation follows the normal site rules. The main session keeps its own settings.
 
-With **Bypass** on the parent chat, managed Codex tasks run without approval prompts inside their assigned sandbox. A command outside that sandbox can fail. Claude uses `dontAsk` where the child is outside Plan mode. Antigravity retains provider prompts because its bypass would grant broader access. A pending permission request appears in the parent chat and Inbox, and `agent_status` flags it with `approval_required`. Only the user can decide it. Changes apply on the next delegated turn.
+Managed native tasks run without interactive approval cards. Codex uses `never` for approval within its assigned sandbox unless the parent requires the stricter `untrusted` policy. Claude uses `dontAsk` outside Plan mode. If a driver still requests extra access, TernaryCode stops that turn and reports `permission_required` to the parent. Questions about the task are still delivered. After **Take control**, the user handles the child chat directly.
 
 ## Isolated assignments and workflows
 
 With `isolation` set to `auto` (the default), TernaryCode decides where to run each task independently.
 
 - A read-only Codex task uses the parent's current folder, including local changes. Set `sandbox` to `read_only` for inspections. With inherited permissions, TernaryCode also recognizes common English and Indonesian audit requests. For a review that includes fixes, use `workspace` within the parent's permission limits.
-- Write-capable tasks, blank chats and providers without a supported read-only sandbox get a separate Git worktree at committed HEAD. Each appears under the project in the sidebar. Uncommitted files, ignored files and setup commands stay out of the checkout.
+- Write-capable tasks, blank chats and providers without a supported read-only sandbox get a separate Git worktree at committed HEAD. Use **Agents → Open child chat** to access its worktree. Terminal parents without an Agents menu keep their workers in the sidebar. Uncommitted files, ignored files and setup commands stay out of the checkout.
 - Outside Git, automatic tasks use the parent folder. TernaryCode schedules managed writers in the same shared project one at a time. Readers can run concurrently. Use dependencies when an audit must wait for a writer. The scheduler cannot prevent edits by a human, the parent or an external process.
 - A task's `isolation` overrides the batch setting. Use `worktree` for a clean snapshot, including read-only reviews, or `shared` to use the current files explicitly. A required worktree or `verify.changes` needs Git with a local branch and commit. A failed checkout stops the launch. TernaryCode does not initialize Git or commit files automatically.
 
@@ -93,11 +93,11 @@ Inspect each task’s proposed workspace, sandbox, model, effort, dependencies, 
 
 - **Session** is the main conversation. The sidebar groups related sessions without changing tab order. Opening a live session focuses its existing pane.
 - **Subagents** belong to the provider. The main chat shows their last reported status alongside delegated tasks. A background launch alone does not count as completion.
-- **Child Session** runs a task in a dedicated Git checkout by default. Ask the main agent to delegate the task. Branches and child sessions cannot start TernaryCode subagents. Open the task in the main conversation for recent activity, the latest question and answer, and the last report. Use the arrows to move between tasks.
+- **Child Session** runs in the workspace chosen for its task. Ask the main agent to delegate the task. Branches and child sessions cannot start TernaryCode subagents. Open the task in the main conversation for recent activity, the latest question and answer, and the last report. Use the arrows to move between tasks.
 - **Branch Session** starts a separate conversation in the same project. **New branch session** attaches an excerpt to the first message and leaves unsent drafts in the source. Only the main chat can create branches. Older nested branches appear alongside the other branches of that chat. Only the user can create a branch or send messages to it. The branch stays editable in its own tab. The user can stop a turn there.
 - **Worktree** is a separate Git working directory. Choose **New worktree…** in a Git project for file isolation. Worktrees belong to the project and have their own sessions.
 
-On desktop, open a delegated task to pause or resume a queued assignment or switch to the child chat. The mobile view is read-only. The parent manages follow-ups until you take control and answers questions using the available context. If a decision is missing, the parent asks in the main chat. A provider permission request appears in that chat for your review. Closing the parent, switching conversations or using `/clear` closes its attached tasks and disconnects independent branches. Shell-owned workers and older split layouts keep their existing controls.
+On desktop, open a delegated task to pause or resume a queued assignment or switch to the child chat. The mobile view is read-only. The parent manages follow-ups until you take control and answers questions using the available context. If a decision is missing, the parent asks in the main chat. Only the main chat or a session under your direct control can show its own permission card. Closing the parent, switching conversations or using `/clear` closes its attached tasks and disconnects independent branches. Shell-owned workers and older split layouts keep their existing controls.
 
 ### Answering a question
 
@@ -107,7 +107,7 @@ Choose a suggested response or type in **Other answer (optional)** and press Ent
 
 ## Restoring a chat after restart
 
-TernaryCode reloads recent messages from the selected account’s local session log. Opening Overview can read a visible chat without starting its CLI. The workspace keeps draft text, queued text, attachment paths, and recent display metadata. Review the messages under **Queue paused** and choose **Resume queue** to continue. Interrupted tools and approval prompts do not resume automatically.
+TernaryCode reloads recent messages from the selected account’s local session log. The workspace keeps draft text, queued text, attachment paths, and recent display metadata. Review the messages under **Queue paused** and choose **Resume queue** to continue. Interrupted tools and approval prompts do not resume automatically.
 
 Keep files attached to drafts and queued messages in place until you send them. For sent images, the desktop app can recover PNG, JPEG and WebP data embedded in Codex and Claude Code logs. Recovered images are kept locally in the app’s `chat-attachments` directory. A path typed into a message is insufficient to recover a file.
 

@@ -117,7 +117,7 @@ impl Task {
             "running" | "working" => t("Running"),
             "blocked" => t("Blocked"),
             "failed" | "errored" => t("Failed"),
-            "needs_input" => t("Needs approval"),
+            "needs_input" => t("Needs input"),
             "ready" => t("Ready"),
             "starting" | "pendingInit" => t("Starting"),
             "rate_limited" => t("Rate limited"),
@@ -188,14 +188,6 @@ impl App {
             if c.agents.archived.len() >= 64 { c.agents.archived.remove(0); }
             c.agents.archived.push(row);
         }
-    }
-
-    pub(crate) fn inline_approval(&self, parent: PaneId) -> Option<PaneId> {
-        let c = self.chats.get(&parent)?;
-        if c.pending_approval.is_some() || c.pending_question.is_some() { return None; }
-        self.team.children(parent)
-            .filter(|&id| self.chats.get(&id).is_some_and(|c| c.pending_approval.is_some()))
-            .min()
     }
 
     pub(crate) fn worker_workspace_info(&self, id: PaneId) -> Option<WorkspaceInfo> {

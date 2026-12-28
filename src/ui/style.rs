@@ -17,8 +17,7 @@ use tc_core::model::{AccentColor, BackdropMode, Settings, ThemeMode, UiTheme, pa
 /// Colors of one theme.
 ///
 /// Two layers carry the window: the **base** (`chrome`: the window itself, under the sidebar,
-/// the top bar and the status bar) and the **sheets** (`canvas`: panes, drawers, panels, Grid
-/// tiles, where the work is; the terminal's background). What is raised above a sheet (the
+/// the top bar and the status bar) and the **sheets** (`canvas`: panes, drawers, panels, where the work is; the terminal's background). What is raised above a sheet (the
 /// selected row, the tab in front, a card, a dialog, a menu) has its own colour. Lines and
 /// hover fills are translucent, so they work over any layer.
 #[derive(Clone, Copy, Debug)]
@@ -757,7 +756,7 @@ pub fn icon_font(size: f32) -> FontId {
 pub const RADIUS: u8 = 6;
 /// Sheets (panes, panels, tiles) (radius/lg 12).
 pub const RADIUS_LG: u8 = 12;
-/// Rows of a list: sidebar places, palette and inbox rows, cards (7–8).
+/// Rows of a list: sidebar places, palette rows, cards (7–8).
 pub const RADIUS_ROW: u8 = 7;
 /// Dialogs, the palette, settings (radius/xl 16).
 pub const RADIUS_DIALOG: u8 = 16;

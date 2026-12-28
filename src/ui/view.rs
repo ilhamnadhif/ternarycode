@@ -116,7 +116,7 @@ impl App {
     }
 
     /// Terminals take keys only while nothing floating over them does: a dialog, the palette,
-    /// the Review, the Inbox, a management view, a full-width non-terminal Center Stage tab,
+    /// the Review, a management view, a full-width non-terminal Center Stage tab,
     /// a browser page, a menu popup, or the attention list.
     pub fn terminals_take_keys(&self) -> bool {
         let stage_blocks_term = self.view == tc_core::model::View::Focus
@@ -135,12 +135,10 @@ impl App {
             && self.automation_draft.is_none()
             && self.palette.is_none()
             && !self.review_full()
-            && !self.attention_open
             && !self.monitor_popover
             && !self.updater.dialog_open
             && self.browser_focus.is_none()
             && self.pane_search.is_none()
-            && self.view != tc_core::model::View::Inbox
             && self.view != tc_core::model::View::Automations
             && !crate::ade::is_management_view(self.view)
             && !egui::Popup::is_any_open(&self.ctx)
@@ -186,11 +184,6 @@ impl App {
         }
         match self.view {
             tc_core::model::View::Focus => self.focus_view(ui),
-            tc_core::model::View::Grid => {
-                let body = self.overview_bar(ui);
-                ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| self.grid_view(ui));
-            }
-            tc_core::model::View::Inbox => self.inbox_view(ui),
             tc_core::model::View::Automations => self.automations_view(ui),
             tc_core::model::View::Profiles | tc_core::model::View::Monitor | tc_core::model::View::Pairing => {}
         }
@@ -246,7 +239,7 @@ impl App {
         painter.galley(pos2(col.left(), y), g.clone(), p.text);
         y += g.size().y + 18.0;
         let mut job = egui::text::LayoutJob::simple(
-            t("A project is a folder. Its terminals start there, its agents tell this window when they need you, and the Overview shows all of them at once.").to_string(),
+            t("Choose a folder to start a chat, open a terminal or resume a recent session.").to_string(),
             egui::FontId::proportional(style::BODY),
             p.text_muted,
             640.0_f32.min(w),
@@ -291,7 +284,11 @@ impl App {
         y = drop.bottom() + 18.0;
 
         // The keys worth learning first, at the foot under a line (18 · 1 · 18 · keys 18).
-        let hints: Vec<(&str, &str)> = [(Action::PickPreset, t("run an agent")), (Action::NextAttention, t("go to the agent that waits")), (Action::ToggleGrid, t("every project at once")), (Action::Palette, t("every command"))]
+        let hints: Vec<(&str, &str)> = [
+            (Action::PickPreset, t("run an agent")),
+            (Action::NextAttention, t("go to the agent that waits")),
+            (Action::Palette, t("every command")),
+        ]
             .into_iter()
             .filter_map(|(a, what)| Some((kit::keys(&a)?, what)))
             .collect();

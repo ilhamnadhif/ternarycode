@@ -1184,7 +1184,6 @@ impl App {
             if let Some(back) = self.dialog_back.take() {
                 self.dialog = Some(back);
             } else {
-                // In the Grid, the tile typed into.
                 self.focus_request = self.target_pane().or_else(|| self.current_pane());
             }
         }

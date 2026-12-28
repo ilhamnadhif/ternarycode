@@ -39,7 +39,7 @@
   function finish(p) { setSt(p, 'done'); S.seen[p] = S.view === p; }
   function setSt(p, st) { S.st[p] = st; S.since[p] = vt; if (st === 'inp' || st === 'done') S.seen[p] = false; }
 
-  // The Inbox: what waits for you, in the order ⌘J visits it.
+  // Attention queue: what waits for you, in the order ⌘J visits it.
   function queue() {
     return P.filter(p => S.st[p] === 'inp' || ((S.st[p] === 'done' || S.st[p] === 'fail') && !S.seen[p]))
       .map(p => ({ p, st: S.st[p], since: S.since[p] ?? 0 }))
@@ -260,7 +260,7 @@
     const prof = S.view === 'storefront' ? `claude1 · ${usagePct()}%` : S.view === 'ternarycode' ? 'codex1 · 18%' : S.view === 'api-gateway' ? 'claude2 · 12%' : '';
     return {
       q, html: win({
-        sb: sidebar({ projects, inbox: q.length, navAttr: { inbox: 'data-jump' }, usage: { a: 'CC', label: 'Claude · claude1', pct: usagePct(), reset: 'resets 2h 14m' } }),
+        sb: sidebar({ projects, usage: { a: 'CC', label: 'Claude · claude1', pct: usagePct(), reset: 'resets 2h 14m' } }),
         bar: projectBar({ p: proj, ...sc.bar }),
         stage: stage(sc.tabs, sc.body, prof),
         status: statusBar({ branch: sc.bar.branch, waiting, running, mem: `${182 + Math.floor(vt / 4000) % 7} MB` }),
@@ -297,7 +297,7 @@
     if (S.stage[cur] === 1) return { key: 'ask-' + cur, icon: IF('chat-circle-dots', 'c-wait'),
       text: `<b>${ASK[cur].who}</b> asks to run <code>${ASK[cur].cmd}</code>.`, act: { label: 'Approve', keys: ['↵'], fn: answer } };
     if (n) return { key: 'next-' + n.p + n.st, icon: n.st === 'inp' ? IF('chat-circle-dots', 'c-wait') : IF('check-circle', 'c-done'),
-      text: n.st === 'inp' ? `<b>${n.p}</b> needs you. It’s in your Inbox.` : `<b>${n.p}</b> is done. ${DONE[n.p]}`,
+      text: n.st === 'inp' ? `<b>${n.p}</b> needs you.` : `<b>${n.p}</b> is done. ${DONE[n.p]}`,
       act: { label: n.st === 'inp' ? 'Go there' : 'Take a look', keys: JUMP, fn: jump } };
     const answered = S.stage.storefront === 3 && S.stage.ternarycode === 3 && S.st['api-gateway'] === 'done';
     if (answered) return { key: 'end', icon: IF('check-circle', 'c-done'), end: true,
@@ -341,7 +341,6 @@
   host.addEventListener('click', e => {
     const t = e.target;
     if (t.closest('[data-approve]')) { userDrove = true; answer(); render(); return; }
-    if (t.closest('[data-jump]')) { userDrove = true; jump(); render(); return; }
     const el = t.closest('[data-p]');
     if (!el) return;
     userDrove = true; goTo(el.dataset.p); render();

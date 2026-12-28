@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Satu workspace native untuk semua project dan AI coding agent Anda.</b><br>
-  Chat AI native, tab shell biasa, status setiap agent sekilas pandang, satu Inbox untuk semua yang menunggu Anda, failover multi-akun dengan batas 5 jam &amp; mingguan yang asli, browser yang bisa dikendalikan agent, dan companion ponsel — ditulis dengan Rust untuk macOS, Windows, dan Linux.
+  Chat AI native, tab shell biasa, status setiap agent sekilas pandang, failover multi-akun dengan batas 5 jam &amp; mingguan yang asli, browser yang bisa dikendalikan agent, dan companion ponsel — ditulis dengan Rust untuk macOS, Windows, dan Linux.
 </p>
 
 <p align="center">
@@ -26,7 +26,7 @@
   <a href="README.md">English</a>
 </p>
 
-![Claude Code minta izin menjalankan perintah di storefront: chat native menampilkan permintaan dengan Reject dan Approve, sementara sidebar dan Inbox menandainya perlu perhatian](docs/screenshots/focus.png)
+![Claude Code minta izin menjalankan perintah di storefront: chat native menampilkan permintaan dengan Reject dan Approve, sementara sidebar menandainya perlu perhatian](docs/screenshots/focus.png)
 
 Menjalankan **Claude Code**, **Codex**, atau **Antigravity CLI (`agy`)** di banyak project biasanya berarti jendela terminal berserakan, logout-login ulang saat kuota akun habis, dan menebak agent mana yang sedang menunggu. TernaryCode menyatukan semua project, sesi, akun, dan halaman web dalam satu aplikasi native yang cepat.
 
@@ -35,8 +35,7 @@ Tanpa Electron dan tanpa server perantara: terbuka ~0,2 detik, CPU 0% saat diam,
 ## Sorotan
 
 - **Chat native dan tab shell.** Sesi AI, termasuk sesi anak dan automation AI yang berjalan di tab, terbuka di chat. Klik **+** untuk membuka shell biasa. Changes, Files, History, dan Browser terbuka di satu panel di sampingnya (`⇧⌘L`, `⇧⌘E` untuk memenuhi jendela).
-- **Tahu agent mana yang butuh Anda.** Status *Needs input*, *Running*, *Done*, dan *Failed* muncul bersama chat native; pertanyaan tampil dengan **Approve ↵** di percakapan. **Inbox** berisi semua yang menunggu, `⌘J` melompat ke yang berikutnya.
-- **Semua project sekaligus.** **Overview** (`⌘0`) menampilkan pane aktif (dan halaman web) setiap project; buka pane untuk bekerja di chat atau shell.
+- **Pantau status agent.** Sidebar menampilkan sesi yang berjalan, menunggu, selesai, atau gagal. Tekan `⌘J` untuk membuka sesi yang menunggu jawaban.
 - **Akun tanpa repot logout.** Beberapa akun Claude Code dan Codex dengan login terpisah, pemakaian 5 jam dan mingguan asli dari server, dan failover 1-klik (atau otomatis) yang melanjutkan percakapan yang sama di akun berikutnya.
 - **Browser yang bisa dikendalikan agent** — WebKit, WebView2, atau WebKitGTK — sementara Anda menonton, plus PDF, Word, PowerPoint, Excel, CSV, dan gambar di tempat.
 - **Review lalu kirim.** Diff per run, per branch, atau per commit, draf pesan commit dari file yang dipilih, dan Commit & Push / pull request dengan satu tombol. Worktree memberi tiap agent branch sendiri.
@@ -73,7 +72,7 @@ TernaryCode memperbarui dirinya sendiri (`.deb`, `.rpm`, dan `.zip` portabel lew
 
 1. **Tambah project**: **+** di sidebar, jatuhkan folder ke jendela, atau jalankan `ternarycode .` di terminal mana pun. Proyek tanpa tab menampilkan **Run agent**, **Open terminal** dan **Recent sessions**. Tutup tab terakhir untuk kembali ke halaman ini. Terminal yang menjalankan CLI secara manual tetap memakai ikon terminal.
 2. **Jalankan agent** (`⇧⌘A`). Pilih Claude Code, Codex, Antigravity, OpenCode, atau GitHub Copilot di kolom chat. OpenCode dan Copilot memakai login CLI masing-masing dan dibuka di chat terpisah. Buka **Sessions** untuk melanjutkan percakapan.
-3. **Jawab di tempat ia bertanya**: Approve atau Reject di pane, atau `⌘J` ke agent berikutnya yang menunggu. Semua yang menunggu ada di **Inbox**.
+3. **Jawab di tempat ia bertanya**: Approve atau Reject di pane, atau `⌘J` ke agent berikutnya yang menunggu.
 4. **Tambahkan akun lain** (opsional): **Settings → Accounts → Add account**, login sekali per akun, geser untuk mengatur urutan failover.
 
 ## Fitur
@@ -90,11 +89,11 @@ Setelah ada tugas, **Agents** muncul di samping ikon pencarian chat. Pilih tugas
 | **Branch Session** | Setelah giliran chat utama selesai, pilih **New branch session**. Cabang hanya satu tingkat. Pesan pertama membawa cuplikan konteks tanpa draf. Percakapan berjalan sendiri di folder yang sama. |
 | **Worktree** | Pilih **New worktree…** pada proyek Git untuk bekerja di folder terpisah. Sesi di dalamnya dikelompokkan menurut folder. |
 
-Di desktop, buka detail tugas untuk melihat progres, menjeda tugas dalam antrean, atau membuka chat anak. Di Companion, detail tugas hanya bisa dibaca. Sesi utama menjawab pertanyaan berdasarkan konteks dan meminta keputusan Anda di chat utama jika diperlukan. Permintaan izin tetap perlu Anda tinjau. Menutup atau membersihkan chat utama dengan `/clear` juga menutup tugas yang terikat padanya. Anda bisa menghentikan atau melanjutkan branch dari tabnya. Klik kanan sesi dan pilih **New branch session** untuk membuka cabang secara manual. Hanya Anda yang dapat mengelola cabang dan mengirim pesan ke sana. Draf, lampiran, dan antrean Anda tetap terlindungi.
+Di desktop, buka detail tugas untuk melihat progres, menjeda tugas dalam antrean, atau membuka chat anak. Di Companion, detail tugas hanya bisa dibaca. Sesi utama menjawab pertanyaan berdasarkan konteks dan meminta keputusan Anda di chat utama jika diperlukan. Anda tetap meninjau permintaan izin dari sesi utama. Menutup atau membersihkan chat utama dengan `/clear` juga menutup tugas yang terikat padanya. Anda bisa menghentikan atau melanjutkan branch dari tabnya. Klik kanan sesi dan pilih **New branch session** untuk membuka cabang secara manual. Hanya Anda yang dapat mengelola cabang dan mengirim pesan ke sana. Draf, lampiran, dan antrean Anda tetap terlindungi.
 
 Setiap chat menyimpan hingga 64 catatan lokal dan 64 tugas terbaru. Saat aplikasi dibuka kembali, peringatan kuota lama tampil ringkas di pesan asal. Catatan yang kehilangan kaitan dengan pesan asal bisa dibaca di **Sessions → Earlier notices**. Tugas yang masih berjalan saat aplikasi ditutup ditandai terputus sampai ada pembaruan dari agen.
 
-**Gunakan delegasi hanya di proyek tepercaya.** Dengan mode otomatis, audit Codex yang hanya membaca berkas memakai folder saat ini. Tugas yang dapat menulis di proyek Git memakai worktree terpisah dari commit terakhir. Di luar Git, penulis berbagi folder dan berjalan bergiliran. Panel **Agents** menampilkan lokasi kerja tiap tugas. Laporan selesai belum berarti perubahan sudah digabung. Sesi anak mengikuti batas izin sesi utama. Gunakan **Open child chat** dan **Take control** untuk mengirim pesan langsung. [Alur kerja dan anggaran](docs/terminal-agents.md#isolated-assignments-and-workflows).
+**Gunakan delegasi hanya di proyek tepercaya.** Dengan mode otomatis, audit Codex yang hanya membaca berkas memakai folder saat ini. Tugas yang dapat menulis di proyek Git memakai worktree terpisah dari commit terakhir. Di luar Git, penulis berbagi folder dan berjalan bergiliran. Panel **Agents** menampilkan lokasi kerja tiap tugas. Laporan selesai belum berarti perubahan sudah digabung. Sesi anak native mengikuti batas izin sesi utama tanpa kartu izin tersendiri. Jika provider meminta akses tambahan, tugas berhenti dan sesi utama menerima laporan kegagalan. Gunakan **Open child chat** dan **Take control** untuk mengirim pesan langsung. [Alur kerja dan anggaran](docs/terminal-agents.md#isolated-assignments-and-workflows).
 
 Buka **Agents** untuk melihat urutan tugas. Pilih satu tugas, lalu klik ikon dua panel pada tugas lain untuk membandingkan laporan. Atur jumlah tugas paralel, batas biaya harian dan pemulihan setelah aplikasi ditutup di **Settings → General → Delegated agents**. Pemulihan otomatis perlu diaktifkan juga pada tiap tugas yang aman diulang.
 
@@ -102,7 +101,7 @@ Gunakan [pratinjau dan templat](docs/terminal-agents.md#preview-and-templates) u
 
 Gunakan `agent_providers` untuk memeriksa CLI yang terpasang, cakupan profil, dan pengaturan sesi anak. Sebelum membuka sesi, gunakan `agent_models` untuk mencocokkan perintah CLI, konfigurasi MCP, dukungan tool pada model, dan pilihan effort dengan tugasnya. Dukungan yang belum diketahui bukan bukti bahwa tool bisa digunakan. Anak bisa bertanya lewat `agent_ask`; induk melihat pertanyaan lewat `agent_status` dan membalas lewat `agent_answer` tanpa berpindah tab.
 
-Coba minta ke agent utama: **“Pakai `agent_spawn` TernaryCode untuk membuat tiga video dengan tiga sesi Claude Code, model Sonnet dan effort high. Pakai folder output berbeda. Pantau limit dan laporkan hasilnya.”** Buka worktree di sidebar untuk meninjau perubahan sebelum menggabungkannya.
+Coba minta ke agent utama: **“Pakai `agent_spawn` TernaryCode untuk membuat tiga video dengan tiga sesi Claude Code, model Sonnet dan effort high. Pakai folder output berbeda. Pantau limit dan laporkan hasilnya.”** Buka worktree lewat **Agents → Open child chat** untuk meninjau perubahan sebelum menggabungkannya.
 
 Cari ID model lewat pemilih model di chat atau `agent_models`. Untuk membuka sesi kosong, panggil `agent_spawn` tanpa `prompt`. Induk bisa memantau lewat `agent_status`, mengirim tugas lanjutan lewat `agent_send`, membuka chat anak lewat `agent_focus`, dan menutupnya lewat `agent_close`. Anak mengirim hasil dengan `agent_report`. Setelah restart, hierarki dipulihkan dan sesi anak bisa dilanjutkan jika ID percakapannya diketahui. [Contoh perintah dan batasan](docs/terminal-agents.md).
 
@@ -110,8 +109,8 @@ Cari ID model lewat pemilih model di chat atau `agent_models`. Untuk membuka ses
 
 ![Changes di samping pane kerja: file yang diubah run ini, diff per hunk, dan draf pesan commit dari file yang dipilih](docs/screenshots/changes.png)
 
-- **Sidebar**: Search (`⌘K` mencari apa saja), Inbox, Overview, lalu project Anda dengan urutan yang Anda pilih (`⌥⌘↑` / `⌥⌘↓`, `⌘1`–`⌘9`). Project terpilih menampilkan sesi dan worktree-nya.
-- **Pane** menampilkan agent, status, timer, dan akun. Pertanyaan dan hasil agent muncul di sidebar dan Inbox. Batas pemakaian, error, dan tombol melanjutkan sesi tetap di chat.
+- **Sidebar**: Search (`⌘K` mencari apa saja), Automations, lalu project Anda dengan urutan yang Anda pilih (`⌥⌘↑` / `⌥⌘↓`, `⌘1`–`⌘9`). Project terpilih menampilkan sesi dan worktree-nya.
+- **Pane** menampilkan agent, status, timer, dan akun. Pertanyaan dan hasil agent muncul di sidebar. Batas pemakaian, error, dan tombol melanjutkan sesi tetap di chat.
 - **Panel kanan**: **Changes** (run ini, branch, commit terakhir), **Files** (tree dan editor dengan language server), **History** (commit, pull request, fetch), **Browser**. `⇧⌘E` memenuhi jendela; `⌥⌘Z` (Zen) memfokuskan area kerja.
 - **Command palette** (`⌘K`): project, sesi (live dan yang bisa dilanjutkan), file, output setiap pane, dan semua perintah.
 
@@ -124,18 +123,6 @@ Cari ID model lewat pemilih model di chat atau `agent_models`. Untuk membuka ses
 - **Analyze impact…** merangkum referensi, file tes, dan error yang diketahui secara lokal tanpa membuka sesi agent.
 - **Local History** menyimpan salinan versi sebelumnya di `local-history.json` dalam folder data aplikasi. Batasnya 48 versi atau 4 MiB untuk seluruh project, maksimum 512 KiB per versi. Draf yang belum disimpan hanya ada di memori. **Restore to editor** memuat versi ke editor, lalu Anda dapat menyimpannya ke disk. Gunakan **Clear file history** untuk menghapus riwayat file.
 - `Alt+Shift+L` mengedit semua kemunculan dan `Esc` menghentikan pengeditan serentak. Preview SQLite memerlukan `sqlite3` dan hanya membaca hingga 100 baris per tabel.
-
-### Inbox dan Overview
-
-**Inbox** mengumpulkan pertanyaan, permintaan izin, kegagalan, batas pemakaian, dan hasil yang belum Anda lihat dari semua project. Hasil yang selesai saat Anda melihat chat langsung dianggap sudah dibaca. Pertanyaan tetap menunggu sampai Anda menjawabnya atau memilih **Mark seen**.
-
-Tekan **O** untuk membuka sesi tanpa mengambil keputusan. Pada pertanyaan, **Enter** membuka kartu jawaban di chat. Jika **Approve** dan **Reject** muncul, **Enter** menyetujui tindakan sekali dan **Esc** menolaknya. **Mark seen** menyembunyikan pemberitahuan tanpa mengirim jawaban.
-
-![Inbox: semua yang menunggu Anda, pertanyaan agent, serta Approve, Reject, Open pane](docs/screenshots/inbox.png)
-
-**Overview** menampilkan pesan dan balasan terbaru serta permintaan yang menunggu jawaban di tiap chat AI. Klik chat untuk melanjutkan di Focus. Shell tetap bisa dipakai langsung di panelnya. Ukuran font chat dan shell mengikuti pengaturan masing-masing dan menyesuaikan ruang panel.
-
-![Overview: pane aktif setiap project berdampingan](docs/screenshots/overview.png)
 
 ### Review dan statistik
 
@@ -174,7 +161,7 @@ Mode Live dan Background memakai pilihan yang tersimpan. Jika model dipilih, per
 
 Nyalakan **Settings → Phone**, pindai kode QR, dan ikuti setiap agent dari ponsel di Wi-Fi yang sama (atau tunnel Anda sendiri): output live, instruksi lanjutan, dan pindah akun. Pertanyaan, permintaan izin, dan plan dari chat Codex, Claude Code, atau Antigravity muncul sebagai kartu interaktif. TernaryCode memeriksa bahwa permintaan masih berlaku sebelum menerapkan jawaban Anda. Setiap ponsel mendapat token sendiri yang bisa dicabut.
 
-Setelah memperbarui TernaryCode di komputer, muat ulang Companion di ponsel. Buka **Projects** untuk memulai atau melanjutkan sesi dalam proyek atau worktree, **Inbox** untuk menjawab permintaan, atau **Accounts** untuk memeriksa kuota. Pilih akun, model, effort, dan izin dari kolom chat. File proyek yang ditautkan di chat dapat diunduh hingga 12 MiB untuk format yang didukung.
+Setelah memperbarui TernaryCode di komputer, muat ulang Companion di ponsel. Buka **Projects** untuk memulai atau melanjutkan sesi dalam proyek atau worktree, atau **Accounts** untuk memeriksa kuota. Pilih akun, model, effort, dan izin dari kolom chat. File proyek yang ditautkan di chat dapat diunduh hingga 12 MiB untuk format yang didukung.
 
 **Perangkat yang dipasangkan bisa melihat dan mengedit teks chat yang belum dikirim.** Draf disinkronkan per sesi, termasuk saat koneksi pulih. Jika kedua perangkat mengubah teks, periksa kedua versi sebelum memilih. Lampiran tetap di perangkat asal hingga dikirim. Input shell dan sesi cabang hanya baca tidak ikut disinkronkan. Pasangkan hanya perangkat yang Anda percaya.
 
@@ -187,7 +174,6 @@ Di Windows dan Linux, `⌘` adalah `Ctrl+Shift` (`⌥` tetap `Alt`). `Ctrl+C` te
 | `⌘K` · `⌘P` | `Ctrl+Shift+K` · `Ctrl+Shift+P` | command palette · pindah project |
 | `⌘J` · `⇧⌘J` | `Ctrl+Shift+J` · `Ctrl+Alt+J` | agent berikutnya yang menunggu · kembali |
 | `⇧⌘A` | `Ctrl+Shift+A` | jalankan agent |
-| `⌘0` | `Ctrl+Shift+0` | Overview |
 | `⇧⌘R` · `⌘E` · `⇧⌘B` | `Ctrl+Shift+R` · `Ctrl+Shift+Y` · `Ctrl+Shift+Alt+B` | Changes · Files · Browser |
 | `⇧⌘L` · `⇧⌘E` | `Ctrl+Shift+L` · `Ctrl+Alt+E` | tampilkan/sembunyikan panel · penuhi jendela |
 | `⇧⌘C` | `Ctrl+Shift+Alt+C` | commit, push & pull request |

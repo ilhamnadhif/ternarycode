@@ -340,7 +340,7 @@ function fitInput(){
   if(inp){inp.style.height="auto";inp.style.height=inp.scrollHeight+"px";}
 }
 const folder=()=>`<svg class="folder" viewBox="0 0 26 23" fill="none" aria-hidden="true"><path d="M1 5Q1 2 4 2H9L12 5H22Q25 5 25 8V17Q25 20 22 20H4Q1 20 1 17Z" fill="currentColor" opacity=".59"/><rect x="1" y="7" width="24" height="13.5" rx="2.7" fill="currentColor"/><path d="M2 8H24" stroke="#fff" opacity=".25"/></svg>`;
-const tabs=['Projects','Inbox','Accounts'],navs=['FOLDERS','TRAY','USER_CIRCLE'];
+const tabs=['Projects','Accounts'],navs=['FOLDERS','USER_CIRCLE'];
 
 const i=k=>`<i aria-hidden="true">${icons[k]||""}</i>`;
 const B=(act,html,cls="",id="",label="",off=false)=>`<button type="button" class="${cls}" data-act="${act}" data-id="${esc(id)}"${label?' aria-label="'+esc(label)+'"':""}${disabled(off)}>${html}</button>`;
@@ -356,10 +356,10 @@ const types=Object.keys(providers).slice(0,3);
 const providerTabs=(act,selected,shell=false)=>seg(act,(shell?types.concat("shell"):types).map(k=>[k,agentTile(k,20)+(k==="antigravity"?"Agy":k==="claude"?"Claude":providers[k])]),selected);
 function nav(){
   const n=state.panes.filter(attn).length;
-  return tabs.map((t,j)=>`<button data-act="tab" data-tab="${t.toLowerCase()}" class="${on(t.toLowerCase()===tab)}"><span class="navicon">${i(navs[j])}${j===1&&n?`<span class="badge">${n>99?"99+":n}</span>`:""}</span>${t}</button>`).join("");
+  return tabs.map((t,j)=>`<button data-act="tab" data-tab="${t.toLowerCase()}" class="${on(t.toLowerCase()===tab)}"><span class="navicon">${i(navs[j])}${j===0&&n?`<span class="badge">${n>99?"99+":n}</span>`:""}</span>${t}</button>`).join("");
 }
 function topBar(){
-  const action=tab==="accounts"?icon("events","CLOCK_COUNTER_CLOCKWISE","Recent activity"):tab==="inbox"?icon("seen-all","CHECKS","Mark all seen"):icon("search","MAGNIFYING_GLASS","Search");
+  const action=tab==="accounts"?icon("events","CLOCK_COUNTER_CLOCKWISE","Recent activity"):icon("search","MAGNIFYING_GLASS","Search");
   return '<header>'+row(APP_LOGO+' TernaryCode','brand')+gap+
     B("open-settings",`<span class="dot ${connected?'green':'amber'}"></span>`+clip(connected?state.host_os:"Reconnecting")+i("CARET_DOWN"),"host")+'</header>'+
     row(g("<h1>"+tabs.find(t=>t.toLowerCase()===tab)+"</h1>")+action,"title");
@@ -407,12 +407,6 @@ function projects(){
       </button>${closed?"":entries.map(repo).join("")}</section>`;
   }
   return group("active","Active")+group("idle","Idle")||empty("folder","No projects","Open a project on your desktop.");
-}
-function inbox(){
-  return state.panes.filter(attn).map(p=>'<section class="notice">'+hit(p)+
-    B("focus",esc(p.prompt?.question||p.prompt?.title||p.message||p.rate_limit?.reason||p.chat?.items.at(-1)?.text||"Open session"),"jump",p.id)+
-    (p.prompt||p.read_only?"":B(p.rate_limit?"dismiss_limit":"seen",p.rate_limit?"Dismiss limit":"Mark seen","chip blue",p.id))+'</section>').join("")||
-    empty("tray","You're all caught up","Questions, approvals and results will appear here.");
 }
 // Match the desktop's quota_percent. Only a fully spent window reads 100%.
 const usedPercent=v=>v>=100?100:Math.min(99,Math.max(0,Math.round(v)));
@@ -845,7 +839,7 @@ function render(){
   }else{
     patch($("header"),topBar());
     $("list").className=tab==="projects"?"":"pad";
-    patch($("list"),tab==="projects"?projects():tab==="inbox"?inbox():accounts());
+    patch($("list"),tab==="projects"?projects():accounts());
     patch(root.querySelector(".bnav"),nav());
   }
   if(lastSheet?.url&&lastSheet!==modal)URL.revokeObjectURL(lastSheet.url);
@@ -971,9 +965,6 @@ async function action(button){
     if(folded.has(key))folded.delete(key);else folded.add(key);
   }
   else if(act==="launch-kind")modal.kind=id;
-  else if(act==="seen-all"){
-    for(const x of state.panes.filter(x=>attn(x)&&!x.prompt&&!x.read_only&&!x.rate_limit))await input(x.id,"seen");
-  }
   else if(["events","search","find","budget","attach","permission","post","queue","conflict","mode"].includes(act))modal={type:act,pane,query:""};
   else if(act==="engine"||act==="open-accounts"){
     modal={type:act==="engine"?"engine":"profiles",pane,query:""};

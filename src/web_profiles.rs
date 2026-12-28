@@ -347,7 +347,6 @@ impl App {
             self.dialog_back = Some(open);
         }
         self.monitor_popover = false;
-        self.attention_open = false;
         self.palette = None;
         self.dialog = Some(dialog);
     }

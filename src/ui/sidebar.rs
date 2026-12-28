@@ -1,4 +1,4 @@
-//! The sidebar (Slate): the places on top (Search, Inbox, Overview), then the projects in the
+//! The sidebar (Slate): the places on top (Search, Automations), then the projects in the
 //! order the user chose (⌘1–9 never move), the selected one opening its sessions (its tabs) and
 //! worktrees, and Settings cleanly at the foot. Typing in Search
 //! filters the projects in place.
@@ -162,25 +162,9 @@ impl App {
         y = search.bottom() + GAP;
         let searching = typing || !self.project_filter.trim().is_empty();
 
-        // ----- Inbox, Overview, Automations --------------------------------------------------
+        // ----- Automations --------------------------------------------------
         if !searching {
-            let waiting = self.inbox_count();
-            let inbox = Rect::from_min_size(pos2(inner_l, y), vec2(inner_r - inner_l, sc.nav_h));
-            let r = nav_item(ui, inbox, icons::TRAY, t("Inbox"), (waiting > 0).then_some(waiting), None, self.view == View::Inbox, sc, &p, 0);
-            #[cfg(debug_assertions)]
-            crate::devtest::record("nav:inbox", inbox);
-            if r.on_hover_text(kit::tip(t("Everything that waits for you"), Action::ToggleAttention)).clicked() {
-                self.actions.push(Action::ToggleAttention);
-            }
-            let overview = inbox.translate(vec2(0.0, sc.nav_h + 2.0));
-            let keys = kit::keys(&Action::ToggleGrid);
-            let r = nav_item(ui, overview, icons::SQUARES_FOUR, t("Overview"), None, keys, self.view == View::Grid && !self.attention_open, sc, &p, 0);
-            #[cfg(debug_assertions)]
-            crate::devtest::record("nav:overview", overview);
-            if r.on_hover_text(t("Every project at once")).clicked() {
-                self.actions.push(Action::SetView(if self.view == View::Grid { View::Focus } else { View::Grid }));
-            }
-            let automations = overview.translate(vec2(0.0, sc.nav_h + 2.0));
+            let automations = Rect::from_min_size(pos2(inner_l, y), vec2(inner_r - inner_l, sc.nav_h));
             let auto_running = self.running_automations_count();
             let auto_alerts = self.unreviewed_automation_alerts_count();
             let auto_keys = if auto_running > 0 { None } else { kit::keys(&Action::ToggleAutomations) };
@@ -384,7 +368,7 @@ impl App {
         let hold = ui.rect_contains_pointer(list) || typing;
         let active_ids = self.sidebar_active(hold);
         let now = std::time::Instant::now();
-        let in_focus = !filtering && self.view == View::Focus && !self.attention_open;
+        let in_focus = !filtering && self.view == View::Focus;
         let mut lines: Vec<Line> = Vec::new();
         let mut counts = (0usize, 0usize);
         let mut summary = [0usize; 4];
@@ -394,7 +378,7 @@ impl App {
                 let pr = &self.projects[i];
                 let marks = if dim { Vec::new() } else { super::palette::matched(&query, &pr.name) };
                 if pr.is_worktree() {
-                    let wt_active = self.project_activity(pr.id, now) == super::grid::Activity::Active;
+                    let wt_active = self.project_activity(pr.id, now) == super::activity::Activity::Active;
                     let last = matches.get(pos + 1).is_none_or(|&(j, _)| self.projects[j].parent != pr.parent);
                     lines.push(Line::Worktree {
                         idx: i,
@@ -454,7 +438,7 @@ impl App {
                         .layout
                         .panes()
                         .into_iter()
-                        .filter(|id| !self.browsers.contains_key(id))
+                        .filter(|id| !self.browsers.contains_key(id) && !self.native_chat_child(*id))
                         .collect();
                     for (p_idx, pane_id) in tab_panes.into_iter().enumerate() {
                         rows.push((k, pane_id, p_idx == 0));
@@ -474,7 +458,7 @@ impl App {
                     self.projects
                         .iter()
                         .enumerate()
-                        .filter(|(_, x)| x.parent == Some(pr.id))
+                        .filter(|(_, x)| x.parent == Some(pr.id) && self.sidebar_project_visible(x))
                         .map(|(j, _)| j)
                         .collect()
                 } else {
@@ -530,7 +514,7 @@ impl App {
                     let wt_live_rows: Vec<(usize, tc_core::PaneId, bool)> =
                         wt_all_rows.iter().copied().filter(|(_, pid, _)| is_live_pane(*pid)).collect();
                     let wt_active = !wt_live_rows.is_empty()
-                        || self.project_activity(wt.id, now) == super::grid::Activity::Active;
+                        || self.project_activity(wt.id, now) == super::activity::Activity::Active;
                     let wt_rows = if wt_selected {
                         wt_all_rows
                     } else if wt_active {
@@ -701,6 +685,8 @@ impl App {
                                 if !ui.is_rect_visible(rect) {
                                     continue;
                                 }
+                                #[cfg(debug_assertions)]
+                                crate::devtest::record(format!("sidebar-worktree:{id}"), rect);
                                 #[cfg(debug_assertions)]
                                 crate::devtest::record(format!("project:{}", pr.name), rect.intersect(ui.clip_rect()));
                                 let body = cols.guides(ui, rect, path, &p);
@@ -910,18 +896,15 @@ impl App {
             self.mark_dirty();
         }
         if let Some(a) = pick {
-            if self.attention_open {
-                self.attention_open = false;
-            }
             self.actions.push(a);
         }
     }
 
     /// Root projects currently under the sidebar's Active group: something runs, waits, or can be
-    /// resumed in them or their worktrees now (the Grid's rule), or did less than `active_linger`
+    /// resumed in them or their worktrees now, or did less than `active_linger`
     /// ago. Companion also refreshes this when the desktop sidebar is hidden.
     pub(crate) fn refresh_active_projects(&mut self) {
-        use super::grid::Activity;
+        use super::activity::Activity;
         let now = std::time::Instant::now();
         let linger = active_linger();
         let mut wake: Option<std::time::Duration> = None;
@@ -967,7 +950,7 @@ impl App {
             let mut rank: Option<usize> = None;
             for pid in std::iter::once(id).chain(self.worktrees_of(id)) {
                 let Some(pr) = self.project(pid) else { continue };
-                for pane in pr.panes().iter().filter_map(|x| self.panes.get(x)) {
+                for pane in pr.panes().iter().filter(|id| !self.native_chat_child(**id)).filter_map(|x| self.panes.get(x)) {
                     let cand = match pane.tracker.status {
                         Status::NeedsInput => Some(3),
                         Status::Failed(_) if pane.tracker.wants_attention() => Some(2),
@@ -997,7 +980,7 @@ impl App {
             .layout
             .panes()
             .into_iter()
-            .filter(|id| !self.browsers.contains_key(id))
+            .filter(|id| !self.browsers.contains_key(id) && !self.native_chat_child(*id))
             .count()
             == 1;
         let pane_title = |p: &crate::pane::Pane| -> String {
@@ -1035,7 +1018,7 @@ impl App {
             };
         }
         let server = pane.and_then(|p| p.live_servers().min_by_key(|s| s.port).map(|s| s.url.as_str()));
-        let n = self.team.children(pane_id).filter(|&id| !self.team.inline(id)).count();
+        let n = self.team.children(pane_id).filter(|&id| !self.native_chat_child(id)).count();
         let manual = link.is_some() && !self.team.read_only(pane_id);
         // Keep the full notice in Detail and the tooltip, even on a narrow sidebar.
         let notice = match state {
@@ -1077,7 +1060,7 @@ impl App {
             agent: self.pane_avatar(pane_id),
             meta,
             status,
-            on: self.view == View::Focus && self.active == Some(project) && pr.active_tab == k && tab.focused == pane_id && !self.attention_open,
+            on: self.view == View::Focus && self.active == Some(project) && pr.active_tab == k && tab.focused == pane_id,
         })
     }
 
@@ -1115,25 +1098,20 @@ impl App {
         }
     }
 
-    /// The rows of the project list (indexes into `projects`, and whether a row is only there
-    /// for a worktree found under it, dimmed). While the search is empty: every project, each
-    /// followed by its worktrees unless they are folded away. While it holds letters: the
-    /// projects whose name (or a worktree's) holds them in order, best first, each followed by
-    /// its worktrees found.
+    fn sidebar_project_visible(&self, pr: &crate::project::Project) -> bool {
+        if pr.parent.is_none() || !pr.panel.pages.is_empty() {
+            return true;
+        }
+        let panes = pr.panes();
+        panes.is_empty() || panes.iter().any(|&id| !self.native_chat_child(id))
+    }
+
+    /// Search results in score order. Keep a dimmed parent above matching worktrees.
     fn project_matches(&self) -> Vec<(usize, bool)> {
         let query = self.project_filter.trim();
-        let top = |p: &crate::project::Project| p.parent.is_none_or(|x| self.project(x).is_none());
-        if query.is_empty() {
-            return self
-                .projects
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| top(p) || !p.parent.and_then(|x| self.project(x)).is_some_and(|x| x.folded))
-                .map(|(i, _)| (i, false))
-                .collect();
-        }
+        let top = |p: &crate::project::Project| p.parent.is_none_or(|x| self.project(x).is_none()) && self.sidebar_project_visible(p);
         let score = |i: usize| super::palette::score(query, &self.projects[i].name);
-        let kids = |id: tc_core::ProjectId| self.projects.iter().enumerate().filter(move |(_, k)| k.parent == Some(id)).map(|(k, _)| k);
+        let kids = |id: tc_core::ProjectId| self.projects.iter().enumerate().filter(move |(_, k)| k.parent == Some(id) && self.sidebar_project_visible(k)).map(|(k, _)| k);
         let mut groups: Vec<(usize, i32, bool)> = Vec::new();
         for (i, pr) in self.projects.iter().enumerate().filter(|(_, p)| top(p)) {
             let own = score(i);
@@ -1167,7 +1145,7 @@ impl App {
         if let Some(g) = &pr.git {
             ui.label(egui::RichText::new(format!("{} {}", icons::GIT_BRANCH, branch_text(g))).size(style::SMALL).color(p.text));
         }
-        for pane in pr.panes().iter().filter_map(|x| self.panes.get(x)) {
+        for pane in pr.panes().iter().filter(|id| !self.native_chat_child(**id)).filter_map(|x| self.panes.get(x)) {
             let s = pane.tracker.status;
             let quiet = matches!(s, Status::Idle | Status::Unknown | Status::Ended);
             let (icon, c) = if quiet { (icons::TERMINAL, p.text_faint) } else { (status::icon(s), status::color(s, &p)) };
@@ -1218,7 +1196,7 @@ impl App {
             ui.label(egui::RichText::new(line).size(style::SMALL).color(p.text));
         }
         if !list_sessions { return; }
-        for pane in pr.panes().iter().filter_map(|x| self.panes.get(x)) {
+        for pane in pr.panes().iter().filter(|id| !self.native_chat_child(**id)).filter_map(|x| self.panes.get(x)) {
             let s = pane.tracker.status;
             let quiet = matches!(s, Status::Idle | Status::Unknown | Status::Ended);
             let (icon, c) = if quiet { (icons::TERMINAL, p.text_faint) } else { (status::icon(s), status::color(s, &p)) };
@@ -1368,7 +1346,7 @@ fn selected_row(painter: &egui::Painter, rect: Rect, radius: u8, p: &style::Pale
     painter.rect_filled(bar, CornerRadius::same(2), p.accent_text);
 }
 
-/// A place at the top (Inbox, Overview): its icon, its name, a count of what waits, its keys.
+/// A navigation item: its icon, its name, a count of what waits, its keys.
 #[allow(clippy::too_many_arguments)]
 fn nav_item(ui: &mut Ui, rect: Rect, icon: &str, label: &str, count: Option<usize>, keys: Option<&str>, on: bool, sc: SidebarScale, p: &style::Palette, running: usize) -> egui::Response {
     let r = ui.interact(rect, egui::Id::new(("nav", label)), Sense::click());

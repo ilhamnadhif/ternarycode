@@ -371,13 +371,8 @@ elif sys.argv[1] == "manage":
         for i in (3, 4, 5):
             assert mcp("agent_send", {"id": i, "prompt": "story %d\n'$HOME'" % turn})["submitted"] == i
             call("agent_send", {"id": i, "prompt": "busy"}, reject=True)
-        for i in (3, 4, 5):
+            # This non-Git fixture has a single shared writer slot.
             wait_worker(i, lambda r: r["report"] == "finished %d" % turn and r["can_send"])
-    call("agent_send", {"id": 4, "prompt": "inbox-allow"})
-    wait_worker(4, lambda r: r["report"] == "session decision" and r["can_send"])
-    call("agent_send", {"id": 4, "prompt": "inbox-question"})
-    wait_worker(4, lambda r: r["state"] == "needs_input" and not r["can_send"])
-    call("agent_send", {"id": 4, "prompt": "approve"}, reject=True)
     assert call("agent_send", {"id": 5, "prompt": "ongoing"})["submitted"] == 5
     call("agent_close", {"id": 5}, reject=True)
     call("agent_close", {"id": 5, "confirm_interrupt": True})
@@ -386,11 +381,16 @@ elif sys.argv[1] == "manage":
     res = call("agent_spawn", {"provider":"antigravity","model":"gemini-4-hydrogen-high","tasks":[
         {"title":"Mismatch","prompt":"must not run"}, {"title":"Initial task","prompt":"story 1 $HOME"}]})
     assert res["created"] == [6, 7]
-    wait_worker(6, lambda r: r["model_mismatch"] and "not sent" in (r["report"] or ""))
+    wait_worker(6, lambda r: r["model_mismatch"] and r["state"] == "paused" and "not sent" in r["job"]["issue"])
     call("agent_send", {"id":6, "prompt":"no wrong tier"}, reject=True)
     wait_worker(7, lambda r: r["report"] == "finished 1" and r["can_send"])
-    for i in (6, 7):
-        call("agent_close", {"id":i})
+    # The mismatched assignment is paused and still holds an unsent prompt.
+    call("agent_close", {"id": 6}, reject=True)
+    call("agent_close", {"id": 6, "confirm_interrupt": True})
+    call("agent_close", {"id": 7})
+    call("agent_send", {"id": 4, "prompt": "card-question"})
+    wait_worker(4, lambda r: r["state"] == "needs_input" and not r["can_send"])
+    call("agent_send", {"id": 4, "prompt": "approve"}, reject=True)
     assert mcp("agent_focus", {"id": 4})["focused"] == 4
     print("MANAGE-OK")
 elif sys.argv[1] == "restored":

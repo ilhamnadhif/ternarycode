@@ -2,8 +2,7 @@
 //! drawer (the two take turns there). Each agent has a page of its own in it and so does the
 //! user, under a strip of their tabs; the page in front follows the terminal the user picks.
 //! Terminals are never squeezed for it: side by side they show stacked while it is open, or
-//! it floats over them. A Grid tile big enough shows it too, its page zoomed out so that it
-//! keeps the layout it has in Focus.
+//! it floats over them.
 
 use eframe::egui::{self, Align2, CornerRadius, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use tc_core::agent::AgentKind;
@@ -19,11 +18,6 @@ use crate::project::Panel;
 pub const TABS_H: f32 = 40.0;
 /// The least width a terminal gets beside the panel (else its panes show stacked).
 pub const MIN_COLS: usize = 60;
-/// A tile shows its project's panel from this width of its body on.
-const TILE_PANEL_MIN_W: f32 = 560.0;
-const TILE_PANEL_MIN_H: f32 = 200.0;
-/// The least a page in a tile is zoomed to (smaller text is not read).
-const MIN_ZOOM: f32 = 0.5;
 /// A page tab: its height, the least and most it is wide, the room between tabs, inside its
 /// sides and between what it shows.
 const TAB_H: f32 = 28.0;
@@ -253,13 +247,7 @@ impl App {
         ui.painter().hline(strip.x_range(), strip.bottom() - 0.5, Stroke::new(1.0, p.border));
         if let Some(front) = self.panel_of(project).and_then(Panel::shown) {
             let page = Rect::from_min_max(pos2(rect.left(), strip.bottom()), rect.max);
-            if let Some(b) = self.browsers.get_mut(&front) {
-                b.zoom_want = 1.0;
-            }
             self.browser_pane(ui, front, page, false, true);
-            if let Some(panel) = self.panel_mut(project) {
-                panel.focus_width = page.width();
-            }
         }
         // Filling the window: Esc puts it back beside the terminals (unless a page has the keys).
         if self.panel_of(project).is_some_and(|x| x.max)
@@ -627,29 +615,6 @@ impl App {
         }
         (resp.clicked() && !closed && !toggled, closed, drag_started)
     }
-
-    /// The page a tile shows beside its terminals, and its zoom: when its project's panel shows
-    /// in Focus and the tile (`body_w` × `body_h` inside) has room for it.
-    pub fn tile_panel(&self, project: ProjectId, body_w: f32, body_h: f32) -> Option<(PaneId, f32)> {
-        if !tile_fits_panel(body_w, body_h) {
-            return None;
-        }
-        let page = self.panel_page(project)?;
-        let panel = self.panel_of(project)?;
-        // Settings: pages fit the tile (laid out at its width) instead.
-        if !self.settings.browser_grid_zoom {
-            return Some((page, 1.0));
-        }
-        let w = (body_w * panel.share()).round();
-        // As wide as in Focus, smaller: the layout stays the same.
-        let reference = if panel.focus_width > 0.0 { panel.focus_width } else { self.last_full_body.map_or(1280.0, |b| b.width()) * panel.share() };
-        Some((page, (w / reference.max(1.0)).clamp(MIN_ZOOM, 1.0)))
-    }
-}
-
-/// A tile (its body `w` × `h`) has room for its project's Browser panel.
-pub fn tile_fits_panel(w: f32, h: f32) -> bool {
-    w >= TILE_PANEL_MIN_W && h >= TILE_PANEL_MIN_H
 }
 
 /// An agent in a page's tab: its kind (when known), its letters (without a logo), its number

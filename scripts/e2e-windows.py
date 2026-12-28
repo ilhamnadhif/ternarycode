@@ -160,9 +160,6 @@ def scenarios():
                                   "expect-chat-composer unsent draft;; wait-shown session-pane:2")
     yield "native-chat-branch", (turn + draft + "click chat-history;; wait-shown chat-branch;; "
                                  "click chat-branch;; sleep 500;; wait-chat-ready;; expect-chat-branch")
-    yield "native-chat-inbox", (chat + "chat-send inbox-question;; wait-chat-state question;; click nav:inbox;; "
-                                "wait-shown inbox-open;; expect-hidden inbox-approve;; click inbox-open;; "
-                                "wait-shown chat-question-card;; click chat-q-opt-0;; wait-chat-reply Resolved 701")
     yield "native-chat-close", (chat + draft + "click tab-close:1;; expect-dialog open;; key esc;; "
                                 "sleep 300;; expect-dialog closed;; expect-chat-composer unsent draft")
     yield "native-chat-worktree", (chat + "click chat-btn-plus;; wait-shown chat-pop-attach;; expect-hidden chat-worktree;; key esc;; "
@@ -170,30 +167,15 @@ def scenarios():
                                    "wait-pane-mode terminal;; action worktree codex isolated main;; sleep 2000;; wait-chat-ready;; "
                                    "expect-native-chat codex;; expect-chat-worktree")
     # Activate only the parent test process. A background window must keep its unread badge.
-    yield "native-chat-foreground", (chat + "mark-pane;; chat-set-mode untrusted;; chat-send inbox-allow;; "
-                                     "wait-chat-state approval;; click nav:inbox;; wait-shown inbox-approve;; "
-                                     "key enter;; wait-shown att-review:3;; wait-queue 1;; click inbox-open;; "
+    yield "native-chat-foreground", (chat + "mark-pane;; chat-set-mode untrusted;; chat-send card-allow;; "
+                                     "wait-chat-state approval;; wait-shown chat-btn-allow;; click chat-btn-allow;; "
                                      "wait-shown chat-composer;; expect-focused-marked;; wait-chat-reply Resolved 702;; "
                                      "spawn & '{focus}';; sleep 3500;; "
                                      "expect-looked-at yes;; wait-queue 0")
-    # A finished turn stays unread while another window has OS focus. Exercise the
-    # explicit Seen action so an unattended run also checks that the queue empties.
-    yield "native-chat-approvals", (chat + "mark-pane;; chat-send inbox-question;; wait-chat-state question;; "
-                                    "click nav:inbox;; wait-shown inbox-open;; click inbox-seen;; wait-queue 0;; "
-                                    "sleep 1800;; click nav:inbox;; wait-shown chat-question-card;; click chat-q-opt-0;; "
-                                    "wait-chat-reply Resolved 701;; chat-set-mode untrusted;; chat-send inbox-allow;; "
-                                    "wait-chat-state approval;; click nav:inbox;; wait-shown inbox-approve;; "
-                                    "key enter;; wait-shown att-review:3;; click inbox-seen;; wait-queue 0;; "
-                                    "click nav:inbox;; wait-shown chat-composer;; expect-focused-marked;; wait-chat-reply Resolved 702;; "
-                                    "chat-send inbox-deny;; wait-chat-state approval;; click nav:inbox;; "
-                                    "wait-shown inbox-reject;; click inbox-reject;; wait-shown att-review:3;; "
-                                    "click inbox-all-seen;; wait-queue 0;; click nav:inbox;; wait-shown chat-composer;; "
-                                    "wait-chat-reply Resolved 703")
-    yield "native-chat-overview", (chat + "mark-pane;; chat-send inbox-question;; wait-chat-state question;; "
-                                   "action add-project-shell {beta};; sleep 1300;; action grid;; action grid-all;; "
-                                   "wait-shown tile-message:3;; expect-shown tile-chat:3;; expect-shown tile-prompt:3;; "
-                                   "wait-shown tile-pane:5;; expect-fill 5;; click tile-chat:3;; "
-                                   "wait-shown chat-question-card;; expect-focused-marked")
+    yield "native-chat-approvals", (chat + "chat-send card-question;; wait-chat-state question;; "
+                                   "wait-shown chat-question-card;; click chat-q-opt-0;; wait-chat-reply Resolved 701;; "
+                                   "chat-set-mode untrusted;; chat-send card-deny;; wait-chat-state approval;; "
+                                   "wait-shown chat-btn-deny;; click chat-btn-deny;; wait-chat-reply Resolved 703")
     yield "native-chat-worker", (chat + "chat-send tree fixture;; wait-chat-reply Tree ready 4;; " + draft +
                                  "wait-chat-reply Parent answered;; expect-chat-composer unsent draft;; "
                                  "wait-shown chat-agents;; expect-hidden session-pane:4;; click chat-agent:worker-4;; "
@@ -202,7 +184,7 @@ def scenarios():
     yield "terminal", (r"wait-pane-mode terminal;; keys Write-Output (177 * 39)\r;; wait-screen 6903;; "
                        "wait-status idle;; action find;; sleep 350;; keys 6903;; wait-shown terminal-find:1;; "
                        "key esc;; wait-hidden terminal-find:1;; action split-right;; wait-tabs 0:2,3;; "
-                       "action grid;; sleep 900;; expect-fill 2;; expect-fill 3")
+                       "sleep 900;; expect-fill 2;; expect-fill 3")
     yield "hooks", ("expect-project alpha;; hook-latency claude PermissionRequest needs-input;; "
                     "hook-latency claude Stop idle|done")
     yield "projects", ("action add-project-shell {beta};; sleep 1300;; expect-project beta;; action new-tab;; "

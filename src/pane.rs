@@ -77,8 +77,6 @@ const MAX_TITLE: usize = 100;
 #[repr(u8)]
 pub enum Shown {
     Hidden = 0,
-    /// A Grid tile not being typed into: a preview, ~30 frames a second is plenty.
-    Preview = 1,
     /// In Focus, not being typed into: at most one frame per display refresh.
     Visible = 2,
     /// Has the keyboard: reads this close share one frame (typing echo stays immediate).
@@ -88,7 +86,6 @@ pub enum Shown {
 impl Shown {
     fn from_u8(v: u8) -> Self {
         match v {
-            1 => Self::Preview,
             2 => Self::Visible,
             3 => Self::Typing,
             _ => Self::Hidden,
@@ -106,7 +103,6 @@ impl Shown {
         Duration::from_millis(match self {
             Self::Typing => 4,
             Self::Visible => 16,
-            Self::Preview => 33,
             Self::Hidden => 500,
         })
     }
@@ -118,8 +114,7 @@ impl Shown {
     }
 
     /// When output that arrives now is drawn: the next tick of this kind's period, on a clock
-    /// all panes share, so output from many panes lands in the same frames (four busy Grid
-    /// tiles make ~30 frames a second, not one frame per line each prints). How long until it,
+    /// all panes share, so output from many panes lands in the same frames. How long until it,
     /// and which tick it is (its time on that clock).
     pub fn output_tick(self) -> (Duration, u64) {
         let period = self.period().as_nanos() as u64;
@@ -239,9 +234,6 @@ fn probed(servers: &mut Vec<Server>, port: u16, answers: bool) -> bool {
     }
     was != answers
 }
-
-/// Files a run changed, and the lines it added and removed.
-pub type DiffStat = (usize, u32, u32);
 
 fn submitted_input(mut keys: &[u8]) -> bool {
     const START: &[u8] = b"\x1b[200~";
@@ -382,9 +374,6 @@ pub struct Pane {
     /// The tree of the working copy when the current agent run started, when it started, and
     /// the agent (FR-E4).
     pub run_snapshot: Option<(String, Instant, AgentKind)>,
-    /// What the agent's run changed when it finished (files, lines added, removed), for the
-    /// status it was worked out at (`tracker.since`); `None` inside while it is worked out.
-    pub done_stats: Option<(Instant, Option<DiffStat>)>,
     /// A new agent run may start (no agent since the last snapshot).
     pub snapshot_armed: bool,
     pub snapshot_pending: bool,
@@ -513,7 +502,6 @@ impl Pane {
             last_output: Instant::now(),
             scrollback_limit: spawn.scrollback,
             run_snapshot: None,
-            done_stats: None,
             snapshot_armed: true,
             snapshot_pending: false,
             checkpoints: Vec::new(),

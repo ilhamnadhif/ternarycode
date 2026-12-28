@@ -45,8 +45,6 @@ pub enum AppMsg {
     /// A file's lines that differ from a base (for the marks beside its line numbers), and
     /// what they were worked out for.
     LineMarks(PathBuf, String, Vec<tc_git::LineMark>),
-    /// What an agent's run changed by the time it finished (files, added, removed).
-    DoneStats(PaneId, Instant, Option<(usize, u32, u32)>),
     /// Whether a pane's local server answered on its port.
     ServerProbe(PaneId, u16, bool),
     /// The files of a project, for quick open.
@@ -360,16 +358,6 @@ pub struct EditorAskDraft {
     pub focus: bool,
 }
 
-/// The tab a Grid tile shows, by a pane of it (tab indices change when tabs move or close).
-#[derive(Clone, Copy, Debug)]
-pub struct GridPick {
-    pub pane: PaneId,
-    /// Picked by the user from the tile's strip: held until something new waits in another tab.
-    pub manual: bool,
-    /// The latest ask of the project's panes when it was picked (newer ones release it).
-    pub asks: u64,
-}
-
 /// The find bar of one pane (⌘F).
 pub struct PaneSearch {
     pub pane: PaneId,
@@ -417,12 +405,6 @@ pub struct App {
     pub jumps: Jumps,
     pub dialog: Option<Dialog>,
     pub palette: Option<Palette>,
-    pub attention_open: bool,
-    /// The Inbox view: the pane of the row chosen, its place in the list (the row that takes
-    /// its place when it leaves), and the filter.
-    pub inbox_sel: Option<PaneId>,
-    pub inbox_ix: usize,
-    pub inbox_filter: ui::inbox_ui::InboxFilter,
     /// Move keyboard focus to this pane's terminal when it is drawn next.
     pub focus_request: Option<PaneId>,
     pub actions: Vec<Action>,
@@ -449,14 +431,8 @@ pub struct App {
     pub ship_checks_at: crate::ship::ChecksAt,
     /// The commit box's message takes the keyboard in the next frame (⇧⌘C).
     pub ship_focus: bool,
-    /// The row of the attention list the keyboard is on.
-    pub attention_sel: usize,
-    /// The first row the expanded inbox shows (it scrolls to keep the keyboard's row in view),
-    /// and where it was drawn this frame (a click outside it closes it).
-    pub inbox_scroll: usize,
     /// The welcome screen's repositories and agents found (first run).
     pub onboarding: crate::onboarding::Onboarding,
-    pub inbox_rect: Option<egui::Rect>,
     /// What the sidebar's project search holds, and the row of its results the keyboard is on.
     pub project_filter: String,
     pub project_filter_sel: usize,
@@ -567,21 +543,13 @@ pub struct App {
     /// Anyway).
     skip_agent_check: bool,
     pub cell: Option<egui::Vec2>,
-    /// How terminals are drawn, worked out once a frame (every Grid tile asks): the frame, the
+    /// How terminals are drawn, worked out once a frame: the frame, the
     /// theme, the style.
     pub term_style_memo: std::cell::Cell<Option<((u64, bool), tc_term::widget::TermStyle<'static>)>>,
     shells_ready_logged: bool,
     /// Frames in a row whose logic, or drawing, panicked (each retry waits longer).
     logic_panics: u32,
     ui_panics: u32,
-    /// The pane taking the keyboard in the Grid.
-    pub grid_focus: Option<PaneId>,
-    /// The tab each Grid tile shows (projects with several tabs), until the Grid is left.
-    pub grid_pick: HashMap<ProjectId, GridPick>,
-    /// Columns of the Grid (0 = automatic).
-    pub grid_columns: u32,
-    /// Which projects the Grid shows.
-    pub grid_filter: tc_core::model::GridFilter,
     /// Language servers for the editor (IDE features).
     pub lsp: crate::lsp::Lsp,
     /// A buffer change waits to go to its server: look again then.
@@ -638,7 +606,6 @@ pub struct App {
     pub browser_console_ratio: f32,
     pub browser_console_max: bool,
     pub automations_list_w: f32,
-    pub inbox_list_w: f32,
     /// Inline review comments per project, sent to the active agent on demand.
     pub diff_comments: HashMap<ProjectId, Vec<crate::ui::review::DiffComment>>,
     /// Active inline comment composer draft `(project, draft)` in Changes.
@@ -651,7 +618,7 @@ pub struct App {
     pub last_restore_undo: Option<(ProjectId, PathBuf, String, String)>,
     /// Where each pane was drawn last frame (for overlays).
     pub pane_rects: HashMap<PaneId, egui::Rect>,
-    /// Where each terminal was drawn last frame, in the Focus view and in the Grid: files
+    /// Where each terminal was drawn last frame, in the Focus view: files
     /// dropped on one have their paths typed there.
     pub term_rects: Vec<(PaneId, egui::Rect)>,
     /// Where the Code Editor's Files column was drawn last frame (if visible).
@@ -734,7 +701,7 @@ pub struct App {
     pub profile_draft: Option<crate::ade::ProfileDraft>,
     /// True while a manual Antigravity OS keyring vault operation is running off the UI thread.
     pub agy_vault_busy: bool,
-    /// Last workspace view (`Focus` or `Grid`) before opening Profiles / Monitor / Pairing.
+    /// Last workspace view before opening Profiles / Monitor / Pairing.
     pub prev_view: View,
     /// Search/filter query in the Agent Logs drawer tab.
     pub logs_filter: String,
@@ -959,10 +926,6 @@ impl App {
             jumps: Jumps::default(),
             dialog: None,
             palette: None,
-            attention_open: false,
-            inbox_sel: None,
-            inbox_ix: 0,
-            inbox_filter: Default::default(),
             focus_request: None,
             actions: Vec::new(),
             save_due: None,
@@ -981,10 +944,7 @@ impl App {
             ship: HashMap::new(),
             ship_checks_at: HashMap::new(),
             ship_focus: false,
-            attention_sel: 0,
-            inbox_scroll: 0,
             onboarding: Default::default(),
-            inbox_rect: None,
             project_filter: String::new(),
             project_filter_sel: 0,
             project_filter_reveal: false,
@@ -1042,10 +1002,6 @@ impl App {
             shells_ready_logged: false,
             logic_panics: 0,
             ui_panics: 0,
-            grid_focus: None,
-            grid_pick: HashMap::new(),
-            grid_columns: 0,
-            grid_filter: tc_core::model::GridFilter::All,
             lsp: crate::lsp::Lsp::default(),
             lsp_repaint_after: None,
             editor_seen_at: Instant::now(),
@@ -1082,7 +1038,6 @@ impl App {
             browser_console_ratio: 0.32,
             browser_console_max: false,
             automations_list_w: 348.0,
-            inbox_list_w: 420.0,
             diff_comments: HashMap::new(),
             diff_draft: None,
             diff_comment_seq: 0,
@@ -1270,12 +1225,7 @@ impl App {
         tc_term::widget::grid_for(ui::focus::term_rect(rect, single), cell)
     }
 
-    /// Gives panes of a project the grid they have in the Focus view (that of its tab in view,
-    /// or of all its tabs): after panes were closed, split or moved elsewhere (Ctrl+D in a Grid
-    /// tile), and for the panes a Grid tile shows (restored with a size guessed from the saved
-    /// window, or last seen in a smaller window). The sizes are worked out as the Focus view
-    /// does, so opening the project resizes nothing more. In the Focus view the terminal widget
-    /// does this itself.
+    /// Resize background terminals to match the space they would have in Focus.
     pub fn fit_to_focus(&mut self, ctx: &egui::Context, project: ProjectId, tab_in_view: bool) {
         if self.view == View::Focus && self.active == Some(project) {
             return;
@@ -1333,21 +1283,6 @@ impl App {
         }
     }
 
-    /// Back from the Grid: every project's panes take their Focus size again, so switching
-    /// projects in the Focus view never resizes a terminal.
-    fn fit_all_to_focus(&mut self, ctx: &egui::Context) {
-        let ids: Vec<ProjectId> = self.projects.iter().map(|p| p.id).collect();
-        for id in ids {
-            self.fit_to_focus(ctx, id, false);
-        }
-    }
-
-    /// Every way into the Focus view: from the Grid, the panes get their Focus size back (Gate
-    /// C) and the Grid's keyboard tile is forgotten. Set `active` first (its panes are sized as
-    /// they are drawn).
-    /// Projects are listed by name (sidebar, Grid, ⌘1–⌘9): one order, the same every time,
-    /// whatever was added or renamed last.
-    /// Worktrees follow their project, by name.
     /// Orders projects in the workspace: alphabetically by name unless the user explicitly
     /// reordered them via Move Up/Down, always keeping each project's worktrees beneath it.
     pub fn sort_projects(&mut self) {
@@ -1421,13 +1356,7 @@ impl App {
     }
 
     pub(crate) fn show_focus(&mut self) {
-        if std::mem::replace(&mut self.view, View::Focus) == View::Grid {
-            let ctx = self.ctx.clone();
-            self.fit_all_to_focus(&ctx);
-        }
-        self.grid_focus = None;
-        // The tiles choose again next time (a tab picked by hand is held only in the Grid).
-        self.grid_pick.clear();
+        self.view = View::Focus;
     }
 
     pub(crate) fn new_pane(&mut self, ctx: &egui::Context, project: ProjectId, cwd: PathBuf, size: tc_term::core::GridSize) -> PaneId {
@@ -1452,8 +1381,6 @@ impl App {
         self.team.history = ws.worker_history.clone();
         self.next_id = ws.next_id.max(1);
         self.view = ws.view;
-        self.grid_columns = ws.grid_columns;
-        self.grid_filter = ws.filter();
         self.sidebar_folded = ws.sidebar_folded.iter().cloned().collect();
         for p in &ws.projects {
             self.next_id = self.next_id.max(p.id + 1);
@@ -1666,10 +1593,7 @@ impl App {
                 })
                 .collect(),
             active: self.active,
-            view: if crate::ade::is_management_view(self.view) || matches!(self.view, View::Inbox | View::Automations) { View::Focus } else { self.view },
-            grid_columns: self.grid_columns,
-            grid_active_only: self.grid_filter == tc_core::model::GridFilter::Active,
-            grid_filter: Some(self.grid_filter),
+            view: View::Focus,
             next_id: self.next_id,
             sidebar_folded: {
                 let mut v: Vec<String> = self.sidebar_folded.iter().cloned().collect();
@@ -1825,20 +1749,15 @@ impl App {
         self.active_project().and_then(Project::current_pane)
     }
 
-    /// The pane commands act on: in the Grid, the tile being typed into; else the focused pane
-    /// of the open project.
     pub fn target_pane(&self) -> Option<PaneId> {
         match self.view {
-            View::Grid => self.grid_focus,
             View::Focus => self.current_pane(),
-            View::Inbox | View::Automations | View::Profiles | View::Monitor | View::Pairing => None,
+            View::Automations | View::Profiles | View::Monitor | View::Pairing => None,
         }
     }
 
-    /// The pane "this pane" commands act on (split, find, where ⌘J starts from): the target
-    /// pane, else (in the Grid with no tile typed into) the open project's focused pane.
     pub(crate) fn command_pane(&self) -> Option<PaneId> {
-        self.target_pane().or_else(|| self.current_pane())
+        self.current_pane()
     }
 
     /// The pane commands act on, when it is a shell nobody has used yet (Run Agent uses it).
@@ -1857,8 +1776,7 @@ impl App {
         self.command_pane().filter(|id| self.team.link(*id).is_none() && self.panes.get(id).is_some_and(Pane::takes_agent_with_respawn))
     }
 
-    /// The project "this project" commands act on (new tab, agents): the command pane's (a
-    /// Grid tile's project is not made the open one).
+    /// Project used for new tabs and agent launches, including projects without panes.
     pub(crate) fn command_project(&self) -> Option<ProjectId> {
         self.command_pane().and_then(|id| self.panes.get(&id)).map(|p| p.project).or(self.active)
     }
@@ -2050,7 +1968,6 @@ impl App {
             || self.chat_image_preview.is_some()
             || self.automation_draft.is_some()
             || self.palette.is_some()
-            || self.attention_open
             || self.monitor_popover
             || self.updater.dialog_open
     }
@@ -2088,8 +2005,7 @@ impl App {
                 }
                 self.current_pane()
             }
-            View::Grid => self.grid_focus,
-            View::Inbox | View::Automations | View::Profiles | View::Monitor | View::Pairing => None,
+            View::Automations | View::Profiles | View::Monitor | View::Pairing => None,
         }
     }
 
@@ -2239,11 +2155,21 @@ impl App {
         )
     }
 
+    /// The parent chat presents its own task list and completion summary.
+    /// Terminal parents have no Agents menu and still need individual rows.
+    pub(crate) fn native_chat_child(&self, id: PaneId) -> bool {
+        self.team.link(id).is_some_and(|link| self.pane_mode(link.parent) == tc_core::model::PaneMode::Chat)
+    }
+
+    fn managed_chat_child(&self, id: PaneId) -> bool {
+        self.team.read_only(id) && self.native_chat_child(id)
+    }
+
     pub fn attention_queue(&self) -> Vec<Entry> {
         let mut q: Vec<Entry> = self
             .panes
             .values()
-            .filter(|p| !self.team.inline(p.id) && p.tracker.wants_attention())
+            .filter(|p| !self.team.inline(p.id) && !self.managed_chat_child(p.id) && p.tracker.wants_attention())
             .map(|p| Entry {
                 pane: p.id,
                 status: p.tracker.status,
@@ -2597,13 +2523,6 @@ impl App {
         let mut companion_dirty = false;
         while let Ok(msg) = self.app_rx.try_recv() {
             match msg {
-                AppMsg::DoneStats(pane, since, stats) => {
-                    if let Some(x) = self.panes.get_mut(&pane)
-                        && x.done_stats.as_ref().is_some_and(|(at, _)| *at == since)
-                    {
-                        x.done_stats = Some((since, Some(stats.unwrap_or((0, 0, 0)))));
-                    }
-                }
                 AppMsg::LineMarks(path, key, marks) => {
                     for e in self.editors.values_mut() {
                         for f in e.files.iter_mut().filter(|f| f.path == path && f.marks_key.as_deref() == Some(key.as_str())) {
@@ -3491,7 +3410,10 @@ impl App {
                 self.notified.insert(pane.id, pane.tracker.ask);
                 continue;
             }
-            if self.team.inline(pane.id) && !self.chats.get(&pane.id).is_some_and(|c| c.pending_approval.is_some()) { continue; }
+            if self.managed_chat_child(pane.id) {
+                self.notified.insert(pane.id, pane.tracker.ask);
+                continue;
+            }
             if !pane.tracker.wants_attention() {
                 continue;
             }
@@ -3536,7 +3458,7 @@ impl App {
         let badge = if self.settings.notifications.dock_badge {
             self.panes
                 .values()
-                .filter(|p| !self.team.inline(p.id) && p.tracker.wants_attention() && p.tracker.status == Status::NeedsInput)
+                .filter(|p| !self.team.inline(p.id) && !self.managed_chat_child(p.id) && p.tracker.wants_attention() && p.tracker.status == Status::NeedsInput)
                 .count()
         } else {
             0
@@ -3670,7 +3592,6 @@ impl App {
         self.worktree_dirty.remove(&id);
         self.tab_history.remove(&id);
         self.sidebar_active_until.remove(&id);
-        self.grid_pick.remove(&id);
         self.lsp.navigation.forget(id);
         self.session_lists.retain(|(_, p, _), _| *p != project.path);
         self.worktree_facts.remove(&project.path);
@@ -3747,9 +3668,6 @@ impl App {
         self.jumps.forget(id);
         self.notified.remove(&id);
         self.answer_jobs.remove(&id);
-        if self.grid_focus == Some(id) {
-            self.grid_focus = None;
-        }
         if self.pane_search.as_ref().is_some_and(|s| s.pane == id) {
             self.pane_search = None;
         }
@@ -3760,7 +3678,6 @@ impl App {
     }
 
     fn split(&mut self, ctx: &egui::Context, dir: SplitDir) -> Option<PaneId> {
-        // In the Grid, the tile typed into (its project need not be the open one).
         let Some(current) = self.command_pane() else { return self.new_tab(ctx) };
         let (project, cwd) = match self.panes.get(&current) {
             Some(p) => (p.project, p.cwd.clone()),
@@ -3834,7 +3751,6 @@ impl App {
         pr.tabs.push(Tab { layout: Layout::Pane(id), focused: id, title: None, zoomed: None });
         pr.active_tab = pr.tabs.len() - 1;
         self.monitor_popover = false;
-        self.attention_open = false;
         self.palette = None;
         self.active = Some(project);
         self.show_focus();
@@ -3852,7 +3768,7 @@ impl App {
     }
 
     /// A new tab whose shell starts in `cwd` (the project folder by default), in the project
-    /// commands act on (in the Grid, that of the tile typed into).
+    /// commands act on.
     pub(crate) fn new_tab_in(&mut self, ctx: &egui::Context, cwd: Option<PathBuf>) -> Option<PaneId> {
         let project = self.command_project()?;
         let cwd = cwd.unwrap_or(self.project(project)?.path.clone());
@@ -3896,11 +3812,10 @@ impl App {
         let active_tab_of_open_project = self.view == View::Focus
             && self.active == Some(project_id)
             && self.project(project_id).is_some_and(|p| p.tab_of(id) == Some(p.active_tab));
-        let in_focused_grid_tile = self.view == View::Grid && self.grid_focus == Some(id);
         let take_focus = self.terminals_take_keys()
             && !self.text_field_focused(ctx)
             && !self.files_tree_owns_clipboard(ctx)
-            && (active_tab_of_open_project || in_focused_grid_tile);
+            && active_tab_of_open_project;
         let Some(p) = self.project_mut(project_id) else {
             return;
         };
@@ -3920,15 +3835,7 @@ impl App {
         }
         self.drop_pane(id);
         if take_focus {
-            let next = if in_focused_grid_tile {
-                self.project(project_id).and_then(Project::current_pane)
-            } else {
-                self.current_pane()
-            };
-            if in_focused_grid_tile {
-                self.grid_focus = next;
-            }
-            self.focus_request = next;
+            self.focus_request = self.current_pane();
         }
         self.mark_dirty();
         self.fit_to_focus(ctx, project_id, false);
@@ -4111,7 +4018,7 @@ impl App {
             self.toast_err(t("Could not open a shell.").into());
             return;
         };
-        // An explicit launch must reveal its destination even from Overview or the editor.
+        // An explicit launch must reveal its destination even from the editor.
         if place.is_some() { self.focus_pane(pane); } else { self.ensure_terminals_visible(); }
         // Only a plain shell preset reaches this path.
         if let Some(p) = place {
@@ -4674,7 +4581,7 @@ impl App {
 
     pub fn dispatch(&mut self, ctx: &egui::Context, action: Action) {
         // Parent-managed children lock composer actions. The user can still
-        // decide an outstanding approval from the parent card or Inbox. The
+        // decide an outstanding approval in the active chat. The
         // receiving chat checks the exact request ID and waiting state.
         match &action {
             Action::ChatSend { pane, .. } | Action::ChatSteer { pane, .. }
@@ -5056,7 +4963,7 @@ impl App {
             Action::ClosePane => {
                 // ⌘W closes what has the keyboard: the browser page, else the active non-terminal
                 // Center Stage tab (file/diff/history/logs), else the terminal pane typed into
-                // (in the Grid, the tile), asking first when a program runs there.
+                // and ask first when a program runs there.
                 if !self.overlay_open()
                     && let Some(id) = self.browser_focused_page(ctx)
                 {
@@ -5139,29 +5046,6 @@ impl App {
                 }
             }
             Action::FocusPane(id) => self.focus_pane(id),
-            Action::GridShowTab(project, index) => {
-                let chosen = self.project(project).and_then(|p| {
-                    let pane = p.tabs.get(index)?.focused;
-                    let asks = p.panes().iter().filter_map(|id| self.panes.get(id)).map(|x| x.tracker.ask).max().unwrap_or(0);
-                    let typing = self.grid_focus.is_some_and(|f| p.tab_of(f).is_some());
-                    Some((pane, asks, typing))
-                });
-                if let Some((pane, asks, typing)) = chosen {
-                    // Typing into this tile: the keyboard follows to the tab chosen.
-                    if typing {
-                        self.grid_focus = None;
-                        self.focus_request = (self.pane_mode(pane) == tc_core::model::PaneMode::Terminal).then_some(pane);
-                    }
-                    self.grid_pick.insert(project, crate::app::GridPick { pane, manual: true, asks });
-                }
-            }
-            Action::OpenGridTile => {
-                if self.view == View::Grid
-                    && let Some(pane) = self.grid_focus
-                {
-                    self.focus_pane(pane);
-                }
-            }
             // A page with the keyboard: ⌘[ ⌘] go back and forward in it.
             Action::NextPane | Action::PrevPane if self.browser_focus.is_some_and(|id| self.browsers.contains_key(&id)) => {
                 if let Some(b) = self.browser_focus.and_then(|id| self.browsers.get(&id)) {
@@ -5209,14 +5093,6 @@ impl App {
                 self.mark_dirty();
             }
             Action::WakePane(id) => self.wake(ctx, id),
-            Action::GridFilter(f) => {
-                self.grid_filter = f;
-                self.mark_dirty();
-            }
-            Action::GridColumns(n) => {
-                self.grid_columns = n.min(4);
-                self.mark_dirty();
-            }
             Action::RestartShell(id) => self.restart_shell(ctx, id),
             Action::NextAttention => {
                 let queue = self.attention_queue();
@@ -5229,12 +5105,6 @@ impl App {
                 if let Some(pane) = self.jumps.back().filter(|p| self.panes.contains_key(p)) {
                     self.focus_pane(pane);
                 }
-            }
-            Action::ToggleAttention => {
-                // The Inbox view (⌥⌘J); again, back to where it was opened from.
-                let v = if self.view == View::Inbox { self.inbox_back() } else { View::Inbox };
-                self.dialog = None;
-                self.dispatch(ctx, Action::SetView(v));
             }
             Action::ToggleAutomations => {
                 let v = if self.view == View::Automations {
@@ -5348,7 +5218,6 @@ impl App {
                     self.toast(t("Add a project first.").into());
                 } else {
                     self.monitor_popover = false;
-                    self.attention_open = false;
                     self.palette = None;
                     let preferred = self.active_project().and_then(|p| p.preset.clone());
                     let selected = preferred.and_then(|id| self.run_agent_presets().iter().position(|p| p.id == id)).unwrap_or(0);
@@ -5370,11 +5239,10 @@ impl App {
             Action::SetView(v) => {
                 self.monitor_popover = false;
                 self.drawer_maximized = false;
-                if matches!(v, View::Inbox | View::Automations) && self.view != v {
+                if v == View::Automations && self.view != v {
                     // Back (Esc, shortcut again) goes where it was opened from. The terminal or page that
                     // had the keyboard lets go of it so the list's keys take over.
                     self.prev_view = self.view;
-                    self.attention_open = false;
                     self.palette = None;
                     ctx.memory_mut(|m| {
                         if let Some(f) = m.focused() {
@@ -5382,12 +5250,7 @@ impl App {
                         }
                     });
                     self.release_page_keyboard();
-                    // Out of the Grid: the panes get their Focus size back, as on the way to Focus.
-                    if self.view == View::Grid {
-                        self.fit_all_to_focus(ctx);
-                        self.grid_pick.clear();
-                    }
-                    if v == View::Automations && self.automation_sel.is_none() {
+                    if self.automation_sel.is_none() {
                         self.automation_sel = self.automations.first().map(|a| a.id.clone());
                         self.automation_run_ix = 0;
                     }
@@ -5401,31 +5264,23 @@ impl App {
                     self.exit_zen_mode();
                     self.view = v;
                 }
-                self.grid_focus = None;
                 self.focus_request = if v == View::Focus { self.current_pane() } else { None };
                 self.mark_dirty();
             }
-            Action::ToggleGrid => {
-                let v = if self.view == View::Grid { View::Focus } else { View::Grid };
-                self.dispatch(ctx, Action::SetView(v));
-            }
             Action::Settings => {
                 self.monitor_popover = false;
-                self.attention_open = false;
                 self.palette = None;
                 self.release_page_keyboard();
                 self.dialog = Some(Dialog::Settings(ui::settings::SettingsPage::General));
             }
             Action::Integrations => {
                 self.monitor_popover = false;
-                self.attention_open = false;
                 self.palette = None;
                 self.release_page_keyboard();
                 self.dialog = Some(Dialog::Settings(ui::settings::SettingsPage::Integrations));
             }
             Action::About => {
                 self.monitor_popover = false;
-                self.attention_open = false;
                 self.palette = None;
                 self.release_page_keyboard();
                 self.dialog = Some(Dialog::Settings(ui::settings::SettingsPage::About));
@@ -5878,12 +5733,7 @@ impl App {
             }
             Action::Find => {
                 if let Some(pane) = self.command_pane() {
-                    // From the Grid: the tile typed into, in the Focus view (its find bar is there).
-                    if self.view == View::Grid {
-                        self.focus_pane(pane);
-                    } else {
                         self.ensure_terminals_visible();
-                    }
                     if self.pane_mode(pane) == tc_core::model::PaneMode::Chat
                         && let Some(chat) = self.chats.get_mut(&pane)
                     {
@@ -6040,8 +5890,7 @@ impl App {
                 }
             }
             Action::FontBigger | Action::FontSmaller | Action::FontReset
-                if (self.view == View::Grid && !self.text_field_focused(ctx) && self.overview_chat_hovered(ctx))
-                    || (self.view == View::Focus
+                    if (self.view == View::Focus
                         && self.current_pane().is_some_and(|id| self.pane_mode(id) == tc_core::model::PaneMode::Chat)
                         && (self.chat_focused(ctx)
                             || (!self.editor_keyboard && !self.text_field_focused(ctx)
@@ -6305,7 +6154,6 @@ impl App {
                         p.remember_dismissed_limit(sig);
                     }
                     p.last_words = None;
-                    p.done_stats = None;
                     p.tracker.dismiss_notice(now);
                     self.notified.insert(pane, p.tracker.ask);
                 }
@@ -6455,7 +6303,6 @@ impl App {
 
     pub fn open_palette(&mut self, mode: PaletteMode) {
         self.pane_search = None;
-        self.attention_open = false;
         self.monitor_popover = false;
         self.dialog = None;
         self.release_page_keyboard();
@@ -6561,10 +6408,7 @@ impl App {
 
     /// Sends (or inserts without Enter) a prompt template to the active project's agent/terminal pane.
     pub fn send_prompt_template(&mut self, ctx: &egui::Context, title: &str, body: &str, submit: bool) {
-        let target = match (self.view, self.grid_focus) {
-            (View::Grid, Some(id)) => Some(id),
-            _ => self.command_project().and_then(|p| self.ship_agent_pane(p).map(|a| a.0)).or_else(|| self.command_pane()),
-        };
+        let target = self.command_project().and_then(|p| self.ship_agent_pane(p).map(|a| a.0)).or_else(|| self.command_pane());
         let Some(target) = target else {
             self.toast_err(t("No terminal pane available to receive this prompt.").to_string());
             return;
@@ -6630,23 +6474,12 @@ impl App {
             self.actions.push(Action::SelectProjectIndex(0));
         }
         if cfg!(target_os = "macos") {
-            // Not in the menu: a terminal in Focus keeps ⌘↵ for itself.
-            if self.view == View::Grid
-                && self.grid_focus.is_some()
-                && ctx.input_mut(|inp| inp.consume_shortcut(&KeyboardShortcut::new(cmd, Key::Enter)))
-            {
-                self.actions.push(Action::OpenGridTile);
-            }
             return;
         }
         // The editor's text keeps Ctrl+Shift+- for its own Forward (as in VS Code on Linux).
         let forward = self.settings.lsp && self.editor_has_keyboard(ctx);
         for (mods, key, action) in shortcuts() {
             if *action == Action::FontSmaller && forward {
-                continue;
-            }
-            // Elsewhere Ctrl+Shift+Enter stays the terminal's.
-            if *action == Action::OpenGridTile && (self.view != View::Grid || self.grid_focus.is_none()) {
                 continue;
             }
             if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(*mods, *key))) {
@@ -7141,7 +6974,7 @@ impl App {
         self.budget_checked = now;
         let blink = self.settings.cursor_blink;
         let configured = self.settings.scrollback;
-        // On screen in the last frame (a Grid tile too), not only the open project's tab.
+        // On screen in the last frame, not only the open project's tab.
         let shown = |p: &Pane| p.shown.load(std::sync::atomic::Ordering::Relaxed) != crate::pane::Shown::Hidden as u8;
         // Release GPU/Galley render caches for panes hidden off-screen for >30 s (or exited).
         for pane in self.panes.values_mut() {
@@ -7304,7 +7137,7 @@ impl App {
         self.term_rects.clear();
         self.files_rect = None;
         self.files_drop_rows.clear();
-        // A drag the view it began in no longer sees (⌘0 or ⌘B while dragging) ends with the
+        // A drag the view it began in no longer sees (⌘B while dragging) ends with the
         // button: otherwise its ghost would follow the pointer, repainting, until a later click.
         if !ctx.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
             self.tab_drag = None;
@@ -7385,7 +7218,6 @@ fn shortcuts() -> &'static [(egui::Modifiers, egui::Key, Action)] {
         use egui::{Key, Modifiers};
         let cmd = Modifiers::CTRL | Modifiers::SHIFT;
         let mut keys = vec![
-            (cmd | Modifiers::ALT, Key::J, Action::ToggleAttention),
             (cmd | Modifiers::ALT, Key::A, Action::ToggleAutomations),
             (cmd | Modifiers::ALT, Key::K, Action::ClearScrollback),
             (cmd | Modifiers::ALT, Key::B, Action::ShowBrowser),
@@ -7408,8 +7240,6 @@ fn shortcuts() -> &'static [(egui::Modifiers, egui::Key, Action)] {
             (Key::O, Action::QuickOpen),
             (Key::Comma, Action::Settings),
             (Key::Q, Action::Quit),
-            (Key::Num0, Action::ToggleGrid),
-            (Key::Enter, Action::OpenGridTile),
             (Key::S, Action::SaveFile),
             (Key::F, Action::Find),
             (Key::G, Action::FindAll),
@@ -7533,7 +7363,7 @@ impl eframe::App for App {
         } else {
             self.ui_panics = 0;
         }
-        // A covered composer (overview, terminal, another tab) must never record in the background.
+        // A covered composer (terminal, another tab) must never record in the background.
         let active = self.current_pane();
         for (id, chat) in &mut self.chats {
             if let Some(d) = chat.dictation.as_mut() {

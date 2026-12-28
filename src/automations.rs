@@ -3,7 +3,7 @@
 //! Each automation runs on a local cron/interval/one-shot schedule (or manual `Run now`) in a
 //! managed background session off the UI thread — never cluttering the user's main project tabs.
 //! Supports isolated Git worktrees (auto-cleaned when clean, preserved for 1-click Review/Focus
-//! when changes exist), multi-account rate-limit auto-failover, quiet-when-clean Inbox triage,
+//! when changes exist), multi-account rate-limit auto-failover, quiet-when-clean alerts,
 //! overlap guards, max-runtime timeouts, and clean cancellation.
 
 use std::collections::BTreeSet;
@@ -462,16 +462,17 @@ pub struct AutomationRun {
     pub summary_body: String,
     pub log_lines: Vec<String>,
     pub reviewed: bool,
-    pub notified_inbox: bool,
+    #[serde(alias = "notified_inbox")]
+    pub alerted: bool,
     /// Live pane ID when executed in `ExecutionMode::LiveSession` (runtime-only; not persisted).
     #[serde(skip)]
     pub live_pane: Option<tc_core::PaneId>,
 }
 
 impl AutomationRun {
-    /// Whether this run currently demands the user's attention in Inbox / Automations.
+    /// Whether this run currently demands the user's attention in Automations.
     pub fn unreviewed_alert(&self) -> bool {
-        self.notified_inbox
+        self.alerted
             && !self.reviewed
             && matches!(self.status, RunStatus::NeedsReview | RunStatus::Failed)
     }
@@ -1314,7 +1315,7 @@ pub struct RunOutcome {
     pub deletions: u32,
     pub summary_title: String,
     pub summary_body: String,
-    pub notified_inbox: bool,
+    pub alerted: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2118,7 +2119,7 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
                 deletions: 0,
                 summary_title: "Project folder not found".into(),
                 summary_body: format!("Directory `{}` does not exist.", paths::contract_tilde(&spec.project_path)),
-                notified_inbox: true,
+                alerted: true,
             },
         }));
         ctx.request_repaint();
@@ -2181,7 +2182,7 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
                         deletions: 0,
                         summary_title: "Could not create the isolated worktree".into(),
                         summary_body: format!("{e} — the run did not start. Choose Project folder to run without isolation."),
-                        notified_inbox: true,
+                        alerted: true,
                     },
                 }));
                 ctx.request_repaint();
@@ -2452,7 +2453,7 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
         work_dir = spec.project_path.clone();
     }
 
-    // 4. Derive status, summary, and Inbox routing.
+    // 4. Derive status, summary, and notification policy.
     let timed_out = spec.timed_out.load(Ordering::SeqCst);
     let cancelled = !timed_out && spec.cancel.load(Ordering::SeqCst);
     let non_empty: Vec<&str> = collected_lines
@@ -2462,7 +2463,7 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
         .collect();
     let tail_snippet = non_empty.iter().rev().take(2).rev().copied().collect::<Vec<_>>().join(" · ");
 
-    let (status, notified_inbox, summary_title, summary_body) = if timed_out {
+    let (status, alerted, summary_title, summary_body) = if timed_out {
         (
             RunStatus::Failed,
             true,
@@ -2514,7 +2515,7 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
             RunStatus::Clean,
             false,
             "Clean run — no action needed (quiet)".into(),
-            if tail_snippet.is_empty() { "Finished cleanly; Inbox stayed quiet.".into() } else { tail_snippet },
+            if tail_snippet.is_empty() { t("Finished without changes.").into() } else { tail_snippet },
         )
     };
 
@@ -2564,7 +2565,7 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
             deletions,
             summary_title,
             summary_body,
-            notified_inbox,
+            alerted,
         },
     }));
     ctx.request_repaint();
@@ -2630,7 +2631,7 @@ impl App {
         self.active_automation_runs.len()
     }
 
-    /// Number of unreviewed Automation alerts (findings, diffs, failures) waiting in Inbox.
+    /// Number of unreviewed Automation alerts (findings, diffs, failures) waiting in Automations.
     pub fn unreviewed_automation_alerts_count(&self) -> usize {
         self.automations
             .iter()
@@ -3015,7 +3016,7 @@ impl App {
             },
             log_lines: Vec::new(),
             reviewed: false,
-            notified_inbox: false,
+            alerted: false,
             live_pane: None,
         };
 
@@ -3284,7 +3285,7 @@ impl App {
                     deletions: 0,
                     summary_title: "Project folder not found".into(),
                     summary_body: format!("Directory `{}` does not exist.", paths::contract_tilde(&project_path)),
-                    notified_inbox: true,
+                    alerted: true,
                 },
             }));
             ctx.request_repaint();
@@ -3850,7 +3851,7 @@ impl App {
                 non_empty.iter().rev().take(2).rev().copied().collect::<Vec<_>>().join(" · ")
             });
 
-            let (status, notified_inbox, summary_title, summary_body) = if cancelled {
+            let (status, alerted, summary_title, summary_body) = if cancelled {
                 (
                     RunStatus::Cancelled,
                     false,
@@ -3934,7 +3935,7 @@ impl App {
                     deletions,
                     summary_title,
                     summary_body,
-                    notified_inbox,
+                    alerted,
                 },
             }));
             ctx.request_repaint();
@@ -4074,8 +4075,8 @@ impl App {
                         r.deletions = outcome.deletions;
                         r.summary_title = outcome.summary_title.clone();
                         r.summary_body = outcome.summary_body.clone();
-                        r.notified_inbox = outcome.notified_inbox;
-                        if outcome.notified_inbox {
+                        r.alerted = outcome.alerted;
+                        if outcome.alerted {
                             notify_info = Some((a.name.clone(), a.project_name.clone(), outcome.summary_title));
                         }
                     }
@@ -4640,7 +4641,7 @@ mod tests {
             })
             .expect("finished outcome");
         assert_eq!(fin1.status, RunStatus::Clean);
-        assert!(!fin1.notified_inbox);
+        assert!(!fin1.alerted);
         assert!(fin1.worktree_branch.is_none(), "empty worktree must be auto-cleaned");
 
         // 2. Run that edits a file: worktree must be preserved with diff stats & NeedsReview!
@@ -4689,7 +4690,7 @@ mod tests {
             })
             .expect("finished outcome 2");
         assert_eq!(fin2.status, RunStatus::NeedsReview);
-        assert!(fin2.notified_inbox);
+        assert!(fin2.alerted);
         assert_eq!(fin2.files_changed, 1);
         assert_eq!(fin2.additions, 1);
         assert!(fin2.worktree_branch.is_some(), "dirty worktree must be kept for review");

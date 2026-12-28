@@ -53,10 +53,7 @@ pub fn key_labels(action: &crate::actions::Action) -> Option<(&'static str, &'st
         A::SwitchProject => ("⌘P", "Ctrl+Shift+P"),
         A::NextAttention => ("⌘J", "Ctrl+Shift+J"),
         A::BackAttention => ("⇧⌘J", "Ctrl+Alt+J"),
-        A::ToggleAttention => ("⌥⌘J", "Ctrl+Shift+Alt+J"),
         A::ToggleAutomations => ("⌥⌘A", "Ctrl+Shift+Alt+A"),
-        A::ToggleGrid => ("⌘0", "Ctrl+Shift+0"),
-        A::OpenGridTile => ("⌘↵", "Ctrl+Shift+Enter"),
         A::SaveFile => ("⌘S", "Ctrl+Shift+S"),
         A::Find => ("⌘F", "Ctrl+Shift+F"),
         A::FindAll => ("⇧⌘F", "Ctrl+Shift+G"),
@@ -72,7 +69,6 @@ pub fn key_labels(action: &crate::actions::Action) -> Option<(&'static str, &'st
         A::PrevPane => ("⌘[", "Ctrl+Shift+["),
         A::FontBigger => ("⌘=", "Ctrl+Shift+="),
         A::FontSmaller => ("⌘-", "Ctrl+Shift+-"),
-        // ⌘0 is the Grid.
         A::FontReset => ("", "Ctrl+Shift+Backspace"),
         A::SelectProjectIndex(i) if *i < 9 => (MAC_DIGITS[*i], DIGITS[*i]),
         // The editor's own, while its text has the keyboard (`App::ide_keys`).
@@ -982,7 +978,7 @@ pub fn pill(ui: &mut Ui, icon: Option<&str>, text: &str, fg: Color32, bg: Color3
 
 /// How wide [`paint_state_pill`] draws.
 /// An agent's mark in a 16 px square (its logo, or a terminal glyph when it has none or none
-/// runs): beside a pane's name, in the Inbox and in tiles.
+/// runs): beside a pane's name.
 pub fn paint_agent_avatar(painter: &egui::Painter, rect: Rect, agent: Option<tc_core::agent::AgentKind>, p: &style::Palette) {
     if let Some(a) = agent
         && super::agent_logo::paint(painter, rect.shrink(1.0), a, p.text, false)
@@ -1907,4 +1903,37 @@ pub fn vsplit_ratio(
         }
     }
     (changed, r.drag_stopped())
+}
+
+/// Where `kit::segmented` puts its segments of words only (`labels`) in `rect`, each as wide
+/// as its word, for the development scripts' clicks.
+#[cfg(debug_assertions)]
+pub(super) fn word_segments(ui: &Ui, rect: Rect, labels: &[String]) -> Vec<Rect> {
+    let mut x = rect.left() + 2.0;
+    labels
+        .iter()
+        .map(|l| {
+            let w = ui.painter().layout_no_wrap(l.clone(), style::medium(12.0), egui::Color32::PLACEHOLDER).size().x + 20.0;
+            let r = Rect::from_min_size(egui::pos2(x, rect.top() + 2.0), vec2(w, rect.height() - 4.0));
+            x += w + 2.0;
+            r
+        })
+        .collect()
+}
+
+/// Where `kit::notice` puts its buttons in `rect` (dismiss, primary, secondary), for the
+/// development scripts' clicks.
+#[cfg(debug_assertions)]
+pub(super) fn notice_buttons(ui: &Ui, rect: Rect, primary: Option<(&str, Option<&str>)>, secondary: Option<&str>, dismiss: bool) -> (Option<Rect>, Option<Rect>, Option<Rect>) {
+    let cy = rect.center().y;
+    let mut right = rect.right() - 8.0;
+    let mut at = |w: f32| {
+        let r = Rect::from_min_max(egui::pos2(right - w, cy - 12.0), egui::pos2(right, cy + 12.0));
+        right -= w + 6.0;
+        r
+    };
+    let d = dismiss.then(|| at(24.0));
+    let p = primary.map(|(label, keys)| at(button_width(ui, None, label, keys, true)));
+    let s = secondary.map(|label| at(button_width(ui, None, label, None, true)));
+    (d, p, s)
 }

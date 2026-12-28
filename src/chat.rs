@@ -1,6 +1,6 @@
 //! Hybrid Agent Chat runtime bridge: connects `tc-chat` structured drivers (`claude stream-json`,
 //! `codex app-server`, and ACP for `agy`) to `App` panes,
-//! profiles, Turn Checkpoints, Inbox attention, and the `Chat <-> Terminal` handoff guard.
+//! profiles, Turn Checkpoints, attention indicators, and the `Chat <-> Terminal` handoff guard.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -74,7 +74,7 @@ pub(crate) enum QueueMode {
 enum PendingSteer {
     Composer(QueuedPrompt),
     Queued(usize),
-    Answer { request_id: String, text: String },
+    Answer { request_id: String, text: String, caption: String },
 }
 
 /// Messages sent from `tc-chat` background driver tasks back into `App::process_messages`.
@@ -635,17 +635,14 @@ impl ChatSession {
     fn finish_steer(&mut self, accepted: bool) {
         let mut question = None;
         let prompt = match self.pending_steer.take() {
-            Some(PendingSteer::Answer { request_id, text }) => {
+            Some(PendingSteer::Answer { request_id, text, caption }) => {
                 if !accepted {
                     self.push_system(t("Answer not confirmed. Check the question before trying again.").into(), true);
                     return;
                 }
                 // A new card (or approval) may have arrived while waiting for the ack.
-                question = Some(t("Answer").to_owned());
-                if let Some(q) = self.pending_question.as_ref().filter(|q| q.request_id == request_id) {
-                    if q.questions.len() == 1 && !q.first_prompt().trim().is_empty() {
-                        question = Some(q.first_prompt().split_whitespace().collect::<Vec<_>>().join(" "));
-                    }
+                question = Some(caption);
+                if self.pending_question.as_ref().is_some_and(|q| q.request_id == request_id) {
                     self.pending_question = None;
                     self.question_draft = QuestionDraft::default();
                     if self.turn_state == TurnState::WaitingQuestion { self.turn_state = TurnState::Running; }
@@ -1897,6 +1894,17 @@ impl App {
             }
         }
 
+        // Another session can refresh this account's cached catalog while a
+        // worker waits for a slot. Request the assignment's original selection.
+        // The live driver's response still has to match before the first send.
+        let (model, effort) = if self.team.read_only(pane_id)
+            && let Some(link) = self.team.link(pane_id).filter(|l| l.provider == agent)
+        {
+            let (expected, level) = crate::model_catalog::chat_selection(agent, link.model.as_deref(), link.effort.as_deref());
+            (expected.map(str::to_owned).or(model), level.map(str::to_owned).or(effort))
+        } else {
+            (model, effort)
+        };
         let mode = self.team.child_mode(pane_id, agent, &self.chats).map(str::to_owned)
             .or(mode).or_else(|| self.default_chat_mode_for(agent));
         let bypass_permissions = is_bypass_mode(agent, mode.as_deref())
@@ -1917,8 +1925,7 @@ impl App {
         }
     }
 
-    /// Read only the selected profile's local transcript. Overview can request
-    /// this without starting a driver or reconnecting any background tools.
+    /// Read only the selected profile's local transcript without starting a driver or reconnecting any background tools.
     pub(crate) fn load_chat_history(&mut self, pane_id: PaneId) {
         let Some(chat) = self.chats.get_mut(&pane_id) else { return };
         if !chat.needs_rehydrate || chat.handoff_syncing || chat.last_error.is_some()
@@ -1943,10 +1950,6 @@ impl App {
             let _ = tx.send(AppMsg::Chat(ChatMsg::Hydrated { agent, pane: pane_id, session_id, items, delegations }));
             ctx.request_repaint();
         });
-    }
-
-    pub(crate) fn has_saved_messages(&self, id: PaneId) -> bool {
-        self.chats.get(&id).is_some_and(|c| !c.show_onboarding() || !c.restored_rows.is_empty())
     }
 
     /// Spawns (or respawns) the live structured driver for a Chat pane.
@@ -2652,7 +2655,7 @@ impl App {
             return false;
         }
         self.ensure_chat_driver(pane_id);
-        let parent_bypass = self.team.parent_bypass(pane_id, &self.chats);
+        let managed = self.team.read_only(pane_id);
         let child_mode = self.chats.get(&pane_id).and_then(|chat| self.team.child_mode(pane_id, chat.agent, &self.chats));
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return false;
@@ -2707,7 +2710,9 @@ impl App {
         }
         let attachments = explicit_attachments.unwrap_or_else(|| chat.attachments.clone());
         let cmd = ChatCommand::SendPrompt {
-            no_approval: parent_bypass && chat.agent == AgentKind::Codex,
+            // Keep the stricter trusted-command policy. If an operation needs
+            // escalation its request is stopped at the event boundary below.
+            no_approval: managed && chat.agent == AgentKind::Codex && chat.mode.as_deref() != Some("untrusted"),
             text: wire_text.clone(),
             attachments: attachments.clone(),
             model: chat.model.clone(),
@@ -3813,6 +3818,7 @@ impl App {
         decision: ApprovalDecision,
         option_id: Option<String>,
     ) {
+        if self.team.read_only(pane_id) { return; }
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return;
         };
@@ -3936,7 +3942,14 @@ impl App {
                         self.toast_err(t("Answer not sent. Check the agent connection.").into());
                         return false;
                     }
-                    chat.pending_steer = Some(PendingSteer::Answer { request_id, text: formatted });
+                    // Multiple questions already appear beside each answer in formatted.
+                    // Capture the prompt now, before a newer card can replace it.
+                    let caption = if pending.questions.len() == 1 && !pending.first_prompt().trim().is_empty() {
+                        pending.first_prompt().trim().to_owned()
+                    } else {
+                        t("Answer").to_owned()
+                    };
+                    chat.pending_steer = Some(PendingSteer::Answer { request_id, text: formatted, caption });
                     return true;
                 }
                 // send_chat_turn_with clears the question only after accepting the reply.
@@ -4119,6 +4132,19 @@ impl App {
                 if chat.driver_gen != generation {
                     return;
                 }
+                // Some drivers still issue an interactive request in non-interactive
+                // mode. Retire its generation so late events cannot revive the card
+                // or mark this task successful. Never grant extra rights to a worker.
+                let event = if self.team.read_only(pane) && matches!(event, ChatEvent::ApprovalRequested(_)) {
+                    chat.stop_driver();
+                    self.team.turn_ended(pane, Some("permission_required"));
+                    ChatEvent::TurnCompleted {
+                        error: Some(t("The provider requires extra permission. Continue in the main session or narrow the task.").into()),
+                        usage: None,
+                    }
+                } else {
+                    event
+                };
                 let is_turn_done = matches!(event, ChatEvent::TurnCompleted { .. });
                 let replayed = matches!(event, ChatEvent::HistoryReplayed(_));
                 let steered = matches!(event, ChatEvent::SteerResult { .. });
@@ -4461,7 +4487,7 @@ impl App {
         }
     }
 
-    /// Compact plain-text transcript tail for Inbox detail, Command Palette mini-sheet,
+    /// Compact plain-text transcript tail for the Command Palette mini-sheet
     /// and Mobile Companion streaming when a pane runs in Pure Chat mode.
     /// Walks items in reverse and stops as soon as `max_lines` are gathered (`O(max_lines)`).
     pub(crate) fn chat_preview_lines(&self, pane_id: PaneId, max_lines: usize) -> Vec<String> {
@@ -5503,7 +5529,7 @@ mod handoff_merge_tests {
 
     #[test]
     fn async_answer_ack_only_closes_the_matching_question_and_preserves_input() {
-        let cards = serde_json::json!([{"id":"format","question":"Format?", "options":["JSON","TOML"]}]);
+        let cards = serde_json::json!([{"id":"format","question":"Format?\nJSON  or TOML?", "options":["JSON","TOML"]}]);
         let question = |id| tc_chat::parse_questions_json(id, QuestionSubmitMode::ReplyMessage, &cards).unwrap();
         for (accepted, replacement) in [(true, false), (false, false), (true, true)] {
             let mut chat = ChatSession::new(AgentKind::Codex, None, None);
@@ -5513,7 +5539,7 @@ mod handoff_merge_tests {
             chat.composer_text = "draft".into();
             chat.attachments.push(ChatAttachment::from_path("draft.png".into()));
             chat.queued_prompts.push_back(QueuedPrompt { text: "later".into(), attachments: vec![] });
-            chat.pending_steer = Some(PendingSteer::Answer { request_id: "7".into(), text: "JSON".into() });
+            chat.pending_steer = Some(PendingSteer::Answer { request_id: "7".into(), text: "JSON".into(), caption: question("7").first_prompt().into() });
             assert!(chat.sending_answer("7") && !chat.sending_answer("8"));
             if replacement { chat.apply_event(ChatEvent::QuestionRequested(question("8"))); }
             chat.question_draft.custom.insert(0, "typed".into());
@@ -5524,9 +5550,11 @@ mod handoff_merge_tests {
             assert_eq!(chat.queued_prompts[0].text, "later");
             assert_eq!(chat.items.iter().filter(|i| matches!(i, ChatItem::Steer { text, .. } if text == "JSON")).count(),
                 usize::from(accepted));
-            if accepted && !replacement {
+            if accepted {
                 assert!(chat.items.iter().any(|item| matches!(item,
-                    ChatItem::Steer { question: Some(q), .. } if q == "Format?")));
+                    ChatItem::Steer { question: Some(q), .. } if q == "Format?\nJSON  or TOML?")));
+            }
+            if accepted && !replacement {
                 assert!(chat.pending_question.is_none() && chat.question_draft.custom.is_empty());
                 assert_eq!(chat.turn_state, TurnState::Running);
             } else {

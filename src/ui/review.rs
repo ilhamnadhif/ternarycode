@@ -209,7 +209,7 @@ impl App {
 
     /// Opens the review for the current pane: its agent run when there is a snapshot, else
     /// changes since the last commit.
-    /// Review of the active project, in the Code drawer (over the panes from the Grid).
+    /// Review of the active project, in the Code drawer.
     /// `base`: what to compare with; `None` chooses: a worktree since it branched, else since
     /// the last commit (the count "N changed" shows).
     pub fn open_review(&mut self, base: Option<Base>) {

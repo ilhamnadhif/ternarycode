@@ -662,14 +662,13 @@ pub struct Browser {
     pub picker: Option<PickerState>,
     /// What the page's last search found: (matches, found one), filled by the page's answer.
     pub(crate) find_result: Arc<Mutex<Option<(usize, bool)>>>,
-    /// The zoom the user chose for the page (⌘= / ⌘−), on top of `zoom_want`.
+    /// The zoom the user chose for the page (⌘= / ⌘−).
     pub user_zoom: f32,
     /// Pictures of the page, decoded and waiting to become a texture.
     pub(crate) picture: Picture,
     /// When a picture was asked for (one at a time).
     pub(crate) picture_asked: Option<Instant>,
-    /// The page's last picture, and when it came: shown in its place while something covers
-    /// it, and small in the Grid while an agent uses it.
+    /// Last frame and capture time, for use when the page is covered.
     pub still: Option<(eframe::egui::TextureHandle, Instant)>,
     /// Since when something is drawn over the page (its picture shows meanwhile).
     pub(crate) covered_since: Option<Instant>,
@@ -704,10 +703,8 @@ pub struct Browser {
     pub(crate) offscreen: bool,
     /// Dimmed under a question.
     pub(crate) dimmed: bool,
-    /// The zoom its page is drawn at (1: as in Focus; smaller in a Grid tile, which keeps the
-    /// layout it has in Focus), and the zoom where it is drawn this frame.
+    /// Last page zoom applied to the native webview.
     pub(crate) zoom: f32,
-    pub zoom_want: f32,
     /// How round its page's corners are (points, at the window's zoom), as laid and as its frame
     /// wants this frame (within its frame's rounded border).
     pub(crate) corner: f32,
@@ -764,7 +761,6 @@ impl Browser {
             offscreen: false,
             dimmed: false,
             zoom: 1.0,
-            zoom_want: 1.0,
             corner: 0.0,
             corner_want: 0.0,
         }

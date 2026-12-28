@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>One native workspace for all your projects and AI coding agents.</b><br>
-  Native AI chats, regular shell tabs, every agent's status at a glance, one Inbox for what waits for you, multi-account failover with real 5-hour &amp; weekly limits, a browser your agents can drive, and a phone companion — written in Rust for macOS, Windows, and Linux.
+  Native AI chats, regular shell tabs, every agent's status at a glance, multi-account failover with real 5-hour &amp; weekly limits, a browser your agents can drive, and a phone companion — written in Rust for macOS, Windows, and Linux.
 </p>
 
 <p align="center">
@@ -26,7 +26,7 @@
   <a href="README.id.md">Bahasa Indonesia</a>
 </p>
 
-![Claude Code asks to run a command in storefront: the native chat shows the request with Reject and Approve, while the sidebar and Inbox show it needs attention](docs/screenshots/focus.png)
+![Claude Code asks to run a command in storefront: the native chat shows the request with Reject and Approve, while the sidebar shows it needs attention](docs/screenshots/focus.png)
 
 Running **Claude Code**, **Codex**, or **Antigravity CLI (`agy`)** across several projects usually means scattered terminal windows, logging out and in again when an account hits its limit, and guessing which agent is waiting for you. TernaryCode puts every project, session, account and page in one fast native app.
 
@@ -35,8 +35,7 @@ No Electron, no cloud middleman: it launches in ~0.2 s, idles at 0% CPU, and kee
 ## Highlights
 
 - **Native chat and shell tabs.** Each AI conversation opens in chat, including child sessions and live AI automations. Use **+** to open a regular shell. Changes, Files, History and the Browser open in one panel beside them (`⇧⌘L`, `⇧⌘E` to fill the window).
-- **Know which agent needs you.** *Needs input*, *Running*, *Done* and *Failed* appear with native chat sessions; a question shows with **Approve ↵** in the conversation. The **Inbox** lists everything that waits, `⌘J` jumps to the next one.
-- **Every project at once.** The **Overview** (`⌘0`) shows each project's live panes (and its page) in tiles; open a pane to work in its chat or shell.
+- **Know which agent needs you.** The sidebar shows which chats are running, waiting, done or failed. Press `⌘J` to jump to a waiting session.
 - **Accounts without the logout dance.** Several Claude Code and Codex accounts with isolated logins, real server-reported 5-hour and weekly usage, and one-click (or automatic) failover that resumes the same conversation on the next account.
 - **A browser your agents can drive** — WebKit, WebView2 or WebKitGTK — while you watch, plus PDF, Word, PowerPoint, Excel, CSV and images in place.
 - **Review and ship.** Diffs per run, branch or commit, a commit draft based on selected files, and Commit & Push / pull request in one button. Worktrees give each agent its own branch.
@@ -75,7 +74,7 @@ TernaryCode updates itself (the `.deb`, `.rpm`, and portable `.zip` through a ne
 
 1. **Add a project**: **+** in the sidebar, drop a folder on the window, or run `ternarycode .` in any terminal. Projects without tabs show **Run agent**, **Open terminal** and **Recent sessions**. Close the last tab to return here. A terminal keeps its icon when you start an agent CLI manually.
 2. **Run an agent** (`⇧⌘A`). Choose Claude Code, Codex, Antigravity, OpenCode or GitHub Copilot in the chat composer. OpenCode and Copilot use their own CLI sign-in and open in a separate chat. Open **Sessions** to resume a conversation.
-3. **Answer it where it asks**: Approve or Reject in the pane, or `⌘J` to the next agent that waits. Everything waiting is in the **Inbox**.
+3. **Answer it where it asks**: Approve or Reject in the pane, or `⌘J` to the next agent that waits.
 4. **Add your other accounts** (optional): **Settings → Accounts → Add account**, sign in once per account, drag to set the failover order.
 
 ## Features
@@ -90,7 +89,7 @@ Check `agent_providers` for installed CLIs, profile scope and worker settings. B
 
 Ask your main agent: **“Use TernaryCode `agent_spawn` to make three videos in three Claude Code sessions, Sonnet with high effort. Give each its own output folder. Watch for limits and report the results.”**
 
-In native chats, delegated work and provider subagents appear alongside the request in the main conversation. On desktop, open a delegated task to inspect progress, pause a queued assignment or open the child chat. The mobile Companion shows a read-only view. The parent handles questions it can answer from the conversation and asks you for missing decisions. Review permission requests in the main chat. Worktrees appear in the sidebar. Review and merge each branch there.
+In native chats, delegated work and provider subagents appear alongside the request in the main conversation. On desktop, open a delegated task to inspect progress, pause a queued assignment or open the child chat. The mobile Companion shows a read-only view. The parent handles questions it can answer from the conversation and asks you for missing decisions. Managed native tasks run without their own approval cards. If a provider requires extra permission, the parent receives a failure report. Use **Agents → Open child chat** to access the worktree and review its changes.
 
 Ask the main agent to delegate a task. Once the chat has tasks, **Agents** appears beside search with **Active** tasks and **History**. Branches and child sessions cannot start additional TernaryCode subagents. Right-click a main chat and choose **New branch session** to open an editable conversation. Branches are one level deep. Only you can manage its tab and send it messages. Each chat retains up to 64 local notices and 64 recent tasks. On restart, past quota warnings appear collapsed at their original turns. Open **Sessions → Earlier notices** for notices whose original turns are unavailable.
 
@@ -100,8 +99,8 @@ Use the chat model picker or `agent_models` to find the provider's model IDs. Om
 
 ![Changes beside the work panes: the files this run touched, a hunk diff, and a commit draft based on selected files](docs/screenshots/changes.png)
 
-- **Sidebar**: Search (`⌘K` searches everything), Inbox, Overview, then your projects in the order you choose (`⌥⌘↑` / `⌥⌘↓`, `⌘1`–`⌘9`). The selected project opens its sessions and worktrees.
-- **Panes** show the agent, status, timer and account. Questions and completions appear in the sidebar and Inbox. Usage limits, errors and resume controls stay in the chat.
+- **Sidebar**: Search (`⌘K` searches everything), Automations, then your projects in the order you choose (`⌥⌘↑` / `⌥⌘↓`, `⌘1`–`⌘9`). The selected project opens its sessions and worktrees.
+- **Panes** show the agent, status, timer and account. Questions and completions appear in the sidebar. Usage limits, errors and resume controls stay in the chat.
 - **The right panel**: **Changes** (this run, the branch, the last commit), **Files** (tree and editor with language servers), **History** (commits, pull requests, fetch), **Browser**. `⇧⌘E` fills the window; `⌥⌘Z` (Zen) focuses the work area.
 - **Command palette** (`⌘K`): projects, sessions (live and resumable), files, output of every pane, and every command.
 
@@ -114,18 +113,6 @@ Use the chat model picker or `agent_models` to find the provider's model IDs. Om
 - **Analyze impact…** summarizes references, test files and known errors locally. It does not start an agent.
 - **Local History** stores previous file contents in `local-history.json` in the app data folder. It keeps up to 48 versions or 4 MiB across all projects, with a 512 KiB limit per version. Unsaved drafts stay in memory. **Restore to editor** loads a version into the buffer. Save to write it to disk or use **Clear file history** to remove that file’s snapshots.
 - `Alt+Shift+L` edits all occurrences and `Esc` stops. Read-only SQLite previews require `sqlite3` and display up to 100 rows per table.
-
-### Inbox and Overview
-
-**Inbox** collects questions, permission requests, failures, usage limits and unread results across projects. A result that arrives while you are looking at the chat counts as read. Questions stay in Inbox until you answer or select **Mark seen**.
-
-Press **O** to open the session without making a decision. For a question, **Enter** opens the answer card in chat. When **Approve** and **Reject** are visible, **Enter** allows the action once and **Esc** declines it. **Mark seen** hides the notice without sending an answer.
-
-![The Inbox: everything that waits for you, with the agent's question and Approve, Reject, Open pane](docs/screenshots/inbox.png)
-
-**Overview** shows the latest prompt, reply and pending requests in each AI chat. Click a chat to continue in Focus. Shells stay interactive in their tiles. The two use separate font settings that scale to the available space.
-
-![The Overview: live panes for every project side by side](docs/screenshots/overview.png)
 
 ### Review and usage
 
@@ -165,7 +152,7 @@ Live and background runs use the saved selection. With a selected model, automat
 
 Turn on **Settings → Phone**, scan the QR code, and follow native agent chats from your phone on the same Wi-Fi (or your own tunnel): live conversation, follow-ups and account switches. Questions, permission requests and plans appear as interactive cards. TernaryCode checks that a request is still current before applying your answer. Each phone gets its own revocable token.
 
-After updating TernaryCode on your computer, reload Companion on your phone. Open **Projects** to start or resume a session within a project or worktree, **Inbox** to answer requests, or **Accounts** to check quotas. Use the chat composer to choose an account, model, effort and permissions. Linked project files of supported types can be downloaded up to 12 MiB.
+After updating TernaryCode on your computer, reload Companion on your phone. Open **Projects** to start or resume a session within a project or worktree, or **Accounts** to check quotas. Use the chat composer to choose an account, model, effort and permissions. Linked project files of supported types can be downloaded up to 12 MiB.
 
 **Paired devices can see and edit unsent chat text.** Drafts sync by session, including after a reconnect. If both sides changed the text, review the two versions before choosing one. Attachments stay on the device where you picked them until you send. Shell input and read-only branches are excluded. Only pair trusted devices.
 
@@ -178,7 +165,6 @@ On Windows and Linux, `⌘` is `Ctrl+Shift` (`⌥` stays `Alt`). `Ctrl+C` remain
 | `⌘K` · `⌘P` | `Ctrl+Shift+K` · `Ctrl+Shift+P` | command palette · switch project |
 | `⌘J` · `⇧⌘J` | `Ctrl+Shift+J` · `Ctrl+Alt+J` | next waiting agent · back |
 | `⇧⌘A` | `Ctrl+Shift+A` | run an agent |
-| `⌘0` | `Ctrl+Shift+0` | Overview |
 | `⇧⌘R` · `⌘E` · `⇧⌘B` | `Ctrl+Shift+R` · `Ctrl+Shift+Y` · `Ctrl+Shift+Alt+B` | Changes · Files · Browser |
 | `⇧⌘L` · `⇧⌘E` | `Ctrl+Shift+L` · `Ctrl+Alt+E` | show/hide the panel · fill the window |
 | `⇧⌘C` | `Ctrl+Shift+Alt+C` | commit, push & pull request |

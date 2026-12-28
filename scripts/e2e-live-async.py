@@ -11,7 +11,7 @@ import tempfile
 import uuid
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--case", choices=["answer", "answer-draft", "image", "queue-image", "custom",
+parser.add_argument("--case", choices=["answer", "long-answer", "answer-draft", "image", "queue-image", "custom",
                                        "queue-resume", "queue-stop"], default="answer")
 parser.add_argument("--profile", help="Use a configured Codex CLI profile instead of the default login")
 parser.add_argument("--no-shots", action="store_true")
@@ -47,6 +47,12 @@ key = "Yes" + secrets.token_hex(3)
 prompt = ("Use functions.request_user_input_async NOW with exactly one question 'Which color?' "
           f"with options '{key}' and 'No'. After asking, run sleep 10 using exec_command while waiting for my answer. "
           "This tests live questions during a running turn. Only after receiving the reply, respond Received plus a space and the selected option exactly.")
+if args.case == "long-answer":
+    question = ("Would you like the weekly summary to include every active project, the latest completed tasks, "
+                "and a list of pending decisions? You can change your preferences later. The summary is for your "
+                "own review and will remain local to this device. No other project members will receive a copy. "
+                "Should the summary also include a separate section for archived tasks?")
+    prompt = prompt.replace("Which color?", question)
 if args.case == "queue-stop":
     steps += ["chat-send Run sleep 15 in the terminal and then reply Done.", "wait-shown chat-steer-ready",
               "click chat-composer", f"keys Reply only {key}", "key enter", "expect-chat-queued 1",
@@ -103,11 +109,13 @@ else:
         steps += ["expect-chat-composer unrelated draft", "expect-chat-attachments 1", "expect-chat-queued 0"]
     steps += [f"wait-chat-reply Received {key}"]
     presentation = ["wait-shown chat-answer-caption"]
+    if args.case == "long-answer":
+        presentation.append("expect-height chat-answer-caption 48 260")
 if args.case not in ("queue-resume", "queue-stop"):
     presentation += ["wait-shown chat-steer-bubble"]
 env = {k:v for k,v in os.environ.items() if not k.startswith(("TERNARYCODE_", "CODEX_"))}
 env.update(TERNARYCODE_DATA_DIR=str(data), TERNARYCODE_SHOT_DIR=str(work),
-           TERNARYCODE_DEV_WAIT="38", TERNARYCODE_DEV_FAIL_FAST="1")
+           TERNARYCODE_DEV_KEEP_VISIBLE="1", TERNARYCODE_DEV_WAIT="38", TERNARYCODE_DEV_FAIL_FAST="1")
 
 
 def run_desktop(commands, log_path):
@@ -165,4 +173,9 @@ elif args.case == "queue-resume":
         raise RuntimeError("Queued follow-ups were lost, duplicated, reordered or included the draft")
 else:
     verify_turn(data, project, settings["profiles"][0], int(args.case in ("image", "queue-image")))
+if args.case == "long-answer":
+    workspace = json.loads((data / "workspace.json").read_text())
+    if not any(row.get("question") == question for repo in workspace["projects"] for pane in repo["panes"]
+               for row in ((pane.get("chat") or {}).get("resume") or {}).get("rows", [])):
+        raise RuntimeError("Full question missing from the saved reply")
 print("PASS", args.case)

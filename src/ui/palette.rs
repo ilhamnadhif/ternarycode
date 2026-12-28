@@ -528,11 +528,9 @@ impl App {
                 add(icons::GIT_MERGE, &tf("Merge into {}…", &[&base]), Action::MergeWorktree(id));
                 add(icons::TRASH, t("Remove Worktree…"), Action::RemoveWorktree(id));
             }
-            add(icons::SQUARES_FOUR, t("Grid of All Projects"), Action::ToggleGrid);
             add(icons::TERMINAL_WINDOW, t("Focus View"), Action::SetView(tc_core::model::View::Focus));
             add(icons::BELL, t("Go to Next Waiting Agent"), Action::NextAttention);
             add(icons::ARROW_LEFT, t("Back to Where I Was"), Action::BackAttention);
-            add(icons::TRAY, t("Show Attention List"), Action::ToggleAttention);
             add(icons::CLOCK, t("Automations"), Action::ToggleAutomations);
             add(icons::PLUS_CIRCLE, t("New Automation…"), Action::NewAutomation(None));
             add(icons::PLAY, t("Run Agent…"), Action::PickPreset);
@@ -1388,7 +1386,6 @@ impl App {
                     e.refocus = true;
                 }
             } else {
-                // In the Grid, the tile typed into.
                 self.focus_request = self.target_pane().or_else(|| self.current_pane());
             }
         } else {

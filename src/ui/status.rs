@@ -174,7 +174,7 @@ pub fn described(tracker: &Tracker) -> String {
     }
 }
 
-/// "12s", "4m", "2h" since `at`: the short age of lists (the inbox, the attention list).
+/// "12s", "4m", "2h" since `at`: the short age of lists (the attention list).
 pub fn short_age(at: std::time::Instant) -> String {
     let s = at.elapsed().as_secs();
     if s < 60 {

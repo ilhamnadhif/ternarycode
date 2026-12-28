@@ -714,8 +714,7 @@ pub const CHECKS_EVERY: Duration = Duration::from_secs(60);
 const FACTS_FRESH: Duration = Duration::from_secs(300);
 
 impl App {
-    /// ⇧⌘C: the commit box of the project in view, its message taking the keyboard. From the
-    /// Grid it goes to the project's Focus first (the box is in the Code drawer).
+    /// ⇧⌘C: the commit box of the project in view, its message taking the keyboard.
     pub fn ship_open(&mut self) {
         let Some(project) = self.active else { return };
         self.exit_zen_mode();

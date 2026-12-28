@@ -134,7 +134,7 @@ impl App {
         let on = filters.iter().position(|f| *f == self.automation_filter).unwrap_or(0);
         let r = ui.push_id("auto-filter", |ui| kit::segmented(ui, &options, on));
         #[cfg(debug_assertions)]
-        for (rect, name) in super::grid::word_segments(ui, r.response.rect, &labels)
+        for (rect, name) in kit::word_segments(ui, r.response.rect, &labels)
             .into_iter()
             .zip(["auto-filter:all", "auto-filter:active", "auto-filter:review", "auto-filter:paused"])
         {
@@ -411,7 +411,7 @@ impl App {
                                         );
                                         ui.label(
                                             RichText::new(t(
-                                                "Each scheduled run spins up a fresh session in an isolated Git worktree, stays quiet when everything is clean, and lands in your Inbox only when diffs or failures need review.",
+                                                "Each scheduled run spins up a fresh session in an isolated Git worktree, stays quiet when everything is clean, and alerts you when changes or failures need review.",
                                             ))
                                             .font(FontId::proportional(style::BODY))
                                             .color(p.text_muted),
@@ -1647,7 +1647,7 @@ fn draw_config_tab(ui: &mut Ui, auto: &Automation) -> bool {
                 SessionMode::Fresh => t("Fresh session per run").to_string(),
                 SessionMode::Continue => t("Continue last session").to_string(),
             }),
-            (t("Quiet when clean"), if auto.quiet_when_clean { t("On — notify Inbox only on changes or failures").to_string() } else { t("Off — notify Inbox on every run").to_string() }),
+            (t("Quiet when clean"), if auto.quiet_when_clean { t("On — notify me only on changes or failures").to_string() } else { t("Off — notify me on every run").to_string() }),
             (t("Guardrails"), format!(
                 "{}{} · {} min timeout · {}",
                 if auto.agent != AgentKind::Custom && auto.auto_approve {
@@ -2154,7 +2154,7 @@ impl App {
     fn automation_general(&self, ui: &mut Ui, draft: &mut AutomationDraft, project_choices: &[(std::path::PathBuf, String)]) {
         let p = style::pal(ui);
         modal_card(ui, t("General"), |ui| {
-            form_row(ui, t("Name"), t("Short title shown in Automations and Inbox"), |ui| {
+            form_row(ui, t("Name"), t("Short title shown in Automations"), |ui| {
                 let r = kit::field(
                     ui,
                     egui::Id::new("auto-field-name"),
@@ -2597,7 +2597,7 @@ fn automation_guardrails(ui: &mut Ui, draft: &mut AutomationDraft) {
         form_row(
             ui,
             t("Quiet when clean"),
-            t("Only alert Inbox when files changed or a run fails"),
+            t("Only notify me when files changed or a run fails"),
             |ui| {
                 let sw = kit::switch(ui, &mut draft.quiet_when_clean);
                 #[cfg(debug_assertions)]

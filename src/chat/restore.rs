@@ -200,7 +200,7 @@ impl ChatSession {
                 }),
                 ChatItem::Steer { text, attachments, question, .. } => rows.push(Row {
                     key: key(true, visible(text)), files: files(attachments), steer: true,
-                    question: question.as_deref().map(|q| crate::profiles::redact_secrets(q, secrets).chars().take(256).collect()),
+                    question: question.as_deref().map(|q| crate::profiles::redact_secrets(q, secrets)),
                     ..Default::default()
                 }),
                 ChatItem::Assistant { text, metrics, .. } => rows.push(Row {
@@ -370,7 +370,7 @@ mod tests {
         let mut chat = ChatSession::new(AgentKind::Codex, None, Some("thread".into()));
         chat.push_user("first".into());
         chat.items.push(ChatItem::Steer {
-            id: 2, text: "Blue".into(), attachments: vec![], question: Some("Which private-token?".into()),
+            id: 2, text: "Blue".into(), attachments: vec![], question: Some(format!("Which private-token?\n{} End?", "word ".repeat(85))),
         });
         chat.items.push(ChatItem::Steer {
             id: 3, text: "Review".into(), attachments: vec![ChatAttachment::from_path("notes.txt".into())],
@@ -379,7 +379,7 @@ mod tests {
         let mut restored = reopen(&chat);
         restored.install_history(vec![prompt("first"), prompt("Blue"), prompt("Review\n\nAttached files:\n- notes.txt")]);
         assert!(matches!(&restored.items[1], ChatItem::Steer { question: Some(q), text, .. }
-            if text == "Blue" && q.starts_with("Which") && !q.contains("private-token")));
+            if text == "Blue" && q.starts_with("Which") && q.ends_with(" End?") && q.contains('\n') && !q.contains("private-token")));
         assert!(matches!(&restored.items[2], ChatItem::Steer { attachments, text, question: None, .. }
             if text == "Review" && attachments[0].display_name == "notes.txt"));
         assert_eq!(restored.prompt_history, ["first"]);

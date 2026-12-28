@@ -134,7 +134,6 @@ impl App {
                 Some((t("Reload Page"), A::BrowserReload)),
                 None,
                 Some((t("Focus View"), A::SetView(View::Focus))),
-                Some((t("Overview"), A::ToggleGrid)),
                 Some((t("Accounts & Usage…"), A::OpenProfiles)),
                 Some((t("Phone…"), A::OpenPhonePairing)),
                 None,
@@ -157,7 +156,6 @@ impl App {
                 None,
                 Some((t("Go to Next Waiting Agent"), A::NextAttention)),
                 Some((t("Back to Where I Was"), A::BackAttention)),
-                Some((t("Inbox"), A::ToggleAttention)),
                 Some((t("Automations"), A::ToggleAutomations)),
             ]);
         });

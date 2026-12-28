@@ -6,7 +6,7 @@
 #
 #   scripts/perf.sh [label]     results also in $TMPDIR/tc-perf-<label>.txt
 #   BIN=… HOOK=… scripts/perf.sh base    measures another build (e.g. an older commit's)
-#   ONLY=grid scripts/perf.sh             only the situations whose name contains "grid"
+#   ONLY=focus scripts/perf.sh             only the situations whose name contains "grid"
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -67,11 +67,11 @@ measure() {
         'BEGIN { printf "%-34s CPU %5.1f%%   frames/s %5.1f   memory %s MB\n", n, (b-a)/(w/1000)*100, f/(w/1000), m }' | tee -a "$OUT"
 }
 
-# (a) Grid 3×3: one tile streams ~50 lines a second (one program), eight full but idle.
+# (a) Focus: one project streams ~50 lines a second (one program), eight full but idle.
 S="sleep 1500;; $(add 9) "
 for i in $(seq 1 9); do S="$S action select-name p$i;; sleep 300;; keys $FILL;; sleep 300;;"; done
-S="$S action select-name p1;; sleep 300;; keys $PRINTER;; action grid;; sleep 500;; action grid-columns 3;; sleep 3000;; $MEASURE"
-measure "grid-3x3-one-streaming" "$S"
+S="$S action select-name p1;; sleep 300;; keys $PRINTER;; sleep 3000;; $MEASURE"
+measure "focus-one-streaming" "$S"
 
 # (b) Focus on an idle project while nine others stream out of view: one program each, then a
 # shell loop each.
@@ -87,11 +87,11 @@ done
 S="sleep 1500;; $(add 2) action select-name p1;; sleep 300;; keys $HOOKS;; action select-name p2;; sleep 3000;; $MEASURE"
 measure "focus-idle-hooks-40-per-s" "$S"
 
-# (d) Launch with 29 git projects, Grid view: time to the first frame and CPU of the first 8 s.
+# (d) Launch with 29 git projects, Focus view: time to the first frame and CPU of the first 8 s.
 case "launch" in *"${ONLY:-}"*) ;; *) echo "results in $OUT (logs in $WORK)"; exit 0 ;; esac
 D="$WORK/data-launch"; mkdir -p "$D"
 printf '{"theme":"dark","window":[60,40,1440,900],"check_updates":false}\n' > "$D/settings.json"
-TERNARYCODE_DATA_DIR="$D" TERNARYCODE_DEV_SCRIPT="sleep 1500;; $(add 29) action grid;; sleep 1500;; quit" \
+TERNARYCODE_DATA_DIR="$D" TERNARYCODE_DEV_SCRIPT="sleep 1500;; $(add 29) sleep 1500;; quit" \
     perl -e 'alarm shift; exec @ARGV' 120 "$BIN" > "$WORK/launch-setup.log" 2>&1
 for run in 1 2 3; do
     # `time -p` writes its user/sys lines into the same log.

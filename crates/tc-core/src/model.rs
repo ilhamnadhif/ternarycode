@@ -17,14 +17,8 @@ pub const WORKSPACE_VERSION: u32 = 1;
 pub enum View {
     /// One project: wide code editor + collapsible terminal/agent drawer.
     #[default]
+    #[serde(alias = "grid", alias = "inbox", alias = "overview", alias = "spotlight")]
     Focus,
-    /// All projects at once. (Spotlight, one project large and the others as a strip, was
-    /// removed: workspaces saved in it open in the Grid.)
-    #[serde(alias = "spotlight")]
-    Grid,
-    /// Everything that waits for the user, from every project: a list and the chosen one's
-    /// question, its terminal's last lines and what can be done about it.
-    Inbox,
     /// Scheduled and recurring background agent automations with isolated runs and worktrees.
     Automations,
     /// Multi-account agent profiles and rate-limit failover configuration.
@@ -251,14 +245,6 @@ pub struct Workspace {
     pub projects: Vec<ProjectSave>,
     pub active: Option<ProjectId>,
     pub view: View,
-    /// Columns of the Grid view (0 = automatic).
-    pub grid_columns: u32,
-    /// The Grid shows only projects where something runs or waits (written for older
-    /// versions; `grid_filter` says it now).
-    pub grid_active_only: bool,
-    /// Which projects the Grid shows. Files written before it existed have only
-    /// `grid_active_only`.
-    pub grid_filter: Option<GridFilter>,
     pub next_id: u64,
     /// The sidebar's groups folded away ("active", "idle").
     pub sidebar_folded: Vec<String>,
@@ -266,25 +252,6 @@ pub struct Workspace {
     /// sorted alphabetically by name on load and whenever a project is added or renamed).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub custom_order: bool,
-}
-
-/// Which projects the Grid shows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GridFilter {
-    #[default]
-    All,
-    /// Where something runs or waits.
-    Active,
-    /// Only what waits for the user (the attention queue).
-    Waiting,
-}
-
-impl Workspace {
-    /// The Grid's filter, from the field older versions wrote when it is missing.
-    pub fn filter(&self) -> GridFilter {
-        self.grid_filter.unwrap_or(if self.grid_active_only { GridFilter::Active } else { GridFilter::All })
-    }
 }
 
 /// The shape of the terminal cursor.
@@ -875,9 +842,6 @@ pub struct Settings {
     /// An agent's page shows the project's Browser panel (else only the Browser button says so).
     #[serde(default = "yes")]
     pub browser_agent_beside: bool,
-    /// Pages in Grid tiles keep the layout they have in Focus, zoomed out (else they fit the tile).
-    #[serde(default = "yes")]
-    pub browser_grid_zoom: bool,
     /// Agents ask the user before opening a site not on the lists (else they open any site).
     #[serde(default)]
     pub browser_agent_ask: bool,
@@ -1186,7 +1150,6 @@ impl Default for Settings {
             browser_agent_ask: false,
             browser_agent_sites: agent_sites(),
             browser_agent_js: false,
-            browser_grid_zoom: true,
             skipped_version: None,
             last_update_check: None,
             window: None,
@@ -1533,20 +1496,15 @@ mod tests {
     }
 
     #[test]
-    fn a_workspace_saved_in_spotlight_opens_in_the_grid() {
-        let ws: Workspace = serde_json::from_str(r#"{"version": 1, "view": "spotlight"}"#).unwrap();
-        assert_eq!(ws.view, View::Grid);
+    fn removed_views_reopen_in_focus() {
+        for name in ["spotlight", "grid", "overview", "inbox"] {
+            let ws: Workspace = serde_json::from_value(serde_json::json!({
+                "version": 1, "view": name, "grid_active_only": true
+            })).unwrap();
+            assert_eq!(ws.view, View::Focus);
+        }
     }
 
-    #[test]
-    fn grid_shows_every_project_unless_active_only_was_chosen() {
-        // Workspaces saved before the choice existed (or with an older field) show all.
-        let ws: Workspace = serde_json::from_str(r#"{"version": 1, "grid_columns": 2, "grid_all": false}"#).unwrap();
-        assert!(!ws.grid_active_only);
-        let only = Workspace { grid_active_only: true, ..Default::default() };
-        let back: Workspace = serde_json::from_str(&serde_json::to_string(&only).unwrap()).unwrap();
-        assert!(back.grid_active_only);
-    }
 
     #[test]
     fn old_settings_move_to_the_dark_default_once() {
@@ -1785,7 +1743,7 @@ mod tests {
         let back: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(back, s);
         // Views serialize cleanly and fall back gracefully on unknown strings.
-        for v in [View::Focus, View::Grid, View::Inbox, View::Automations, View::Profiles, View::Monitor, View::Pairing] {
+        for v in [View::Focus, View::Automations, View::Profiles, View::Monitor, View::Pairing] {
             let enc = serde_json::to_string(&v).unwrap();
             let dec: View = serde_json::from_str(&enc).unwrap();
             assert_eq!(dec, v);

@@ -306,7 +306,7 @@ impl App {
     }
 
     /// A worktree's menu: Review against its base, Merge, its path, its project, Remove. On its
-    /// title in the project header, its row in the sidebar (right-click) and its Grid tile.
+    /// title in the project header and its row in the sidebar (right-click).
     pub fn worktree_menu(&mut self, ui: &mut Ui, id: ProjectId) {
         kit::menu_body(ui);
         let Some(w) = self.project(id) else { return };
