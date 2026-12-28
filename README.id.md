@@ -96,7 +96,7 @@ Setiap chat menyimpan hingga 64 catatan lokal dan 64 tugas terbaru. Saat aplikas
 
 **Gunakan delegasi hanya di proyek tepercaya.** Tiap tugas lokal di proyek Git memakai worktree sendiri dari commit terakhir. Sesi anak mengikuti batas izin sesi utama. Gunakan **Open child chat** dan **Take control** untuk mengirim pesan langsung. [Alur kerja dan anggaran](docs/terminal-agents.md#isolated-assignments-and-workflows).
 
-Buka **Agents** untuk melihat urutan tugas. Pilih satu tugas, lalu klik ikon dua panel pada tugas lain untuk membandingkan laporan. Atur jumlah tugas paralel, batas harian dan pemulihan setelah aplikasi ditutup di **Settings → General → Delegated agents**. Pemulihan otomatis perlu diaktifkan juga pada tiap tugas yang aman diulang.
+Buka **Agents** untuk melihat urutan tugas. Pilih satu tugas, lalu klik ikon dua panel pada tugas lain untuk membandingkan laporan. Atur jumlah tugas paralel, batas biaya harian dan pemulihan setelah aplikasi ditutup di **Settings → General → Delegated agents**. Pemulihan otomatis perlu diaktifkan juga pada tiap tugas yang aman diulang.
 
 Gunakan [pratinjau dan templat](docs/terminal-agents.md#preview-and-templates) untuk memeriksa pilihan model dan perkiraan pemakaian sebelum agen dijalankan. Setelah perubahan di-commit, pilih **Merge into… → Test before merging** untuk menguji hasil gabungan di checkout sementara. Jalankan hanya kode tepercaya.
 

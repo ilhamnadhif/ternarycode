@@ -1106,7 +1106,6 @@ impl WorkerMetrics {
 #[serde(default)]
 pub struct DelegationSettings {
     pub parallel: usize,
-    pub daily_tokens: u64,
     pub daily_usd: f64,
     pub usd_per_million: f64,
     pub recover: bool,
@@ -1116,7 +1115,7 @@ pub struct DelegationSettings {
 
 impl Default for DelegationSettings {
     fn default() -> Self {
-        Self { parallel: 4, daily_tokens: 0, daily_usd: 0.0, usd_per_million: 0.0,
+        Self { parallel: 4, daily_usd: 0.0, usd_per_million: 0.0,
             recover: false, templates: BTreeMap::new() }
     }
 }

@@ -84,7 +84,7 @@ TernaryCode updates itself (the `.deb`, `.rpm`, and portable `.zip` through a ne
 
 **Delegate only in trusted projects.** Delegation creates one worktree per local Git task at committed HEAD. Children inherit permission restrictions. Open the child chat to take control or return it to the parent. [Workflows and budgets](docs/terminal-agents.md#isolated-assignments-and-workflows).
 
-Open **Agents** to follow dependencies and compare two reports. Set concurrency, daily limits and recovery in **Settings → General → Delegated agents**. Recovery also requires each task to opt in. [Preview a workflow](docs/terminal-agents.md#preview-and-templates) before launching or [test the combined commit](docs/terminal-agents.md#test-and-merge) before merging trusted changes.
+Open **Agents** to follow dependencies and compare two reports. Set concurrency, daily cost limits and recovery in **Settings → General → Delegated agents**. Recovery also requires each task to opt in. [Preview a workflow](docs/terminal-agents.md#preview-and-templates) before launching or [test the combined commit](docs/terminal-agents.md#test-and-merge) before merging trusted changes.
 
 Check `agent_providers` for installed CLIs, profile scope and worker settings. Before launching, use `agent_models` to compare CLI commands, MCP configuration, model tool support and reasoning levels with the task. Unknown support is not a successful tool test. Workers can ask for clarification with `agent_ask`; the parent sees questions in `agent_status` and replies with `agent_answer` without switching tabs.
 

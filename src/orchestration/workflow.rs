@@ -6,7 +6,6 @@ use super::*;
 #[derive(Clone, Default, serde::Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Budget {
-    tokens: Option<u64>,
     usd: Option<f64>,
     usd_per_million: Option<f64>,
 }
@@ -22,7 +21,7 @@ impl Budget {
 
     pub(super) fn valid(&self, provider: AgentKind) -> bool {
         (self.usd.is_none() || self.usd_per_million.is_some() || provider == AgentKind::Claude)
-            && self.tokens != Some(0) && [self.usd, self.usd_per_million].into_iter().flatten()
+            && [self.usd, self.usd_per_million].into_iter().flatten()
             .all(|v| v.is_finite() && v > 0.0 && v <= 1_000_000.0)
     }
 }
@@ -80,8 +79,7 @@ impl Job {
         if let Some(cost) = usage.session_cost_usd.or(estimate) {
             self.usd = Some(self.usd.unwrap_or_default().max(cost));
         }
-        let reached = self.budget.tokens.is_some_and(|n| self.tokens >= n)
-            || self.budget.usd.zip(self.usd).is_some_and(|(max, used)| used >= max);
+        let reached = self.budget.usd.zip(self.usd).is_some_and(|(max, used)| used >= max);
         let hit = reached && !self.exhausted;
         self.exhausted |= reached;
         hit
@@ -97,7 +95,17 @@ impl Worker {
     }
 
     pub(super) fn restore_job(&mut self, value: Option<&Value>, recover: bool) {
-        let Some(mut job) = value.and_then(|v| serde_json::from_value::<Job>(v.clone()).ok()) else { return };
+        let Some(mut saved) = value.cloned() else { return };
+        // Migrate only persisted jobs. New MCP requests must never silently ignore a limit.
+        if let Some(budget) = saved.get_mut("budget").and_then(Value::as_object_mut) {
+            budget.remove("tokens");
+        }
+        let Ok(mut job) = serde_json::from_value::<Job>(saved) else { return };
+        if job.exhausted && !job.budget.usd.zip(job.usd).is_some_and(|(max, used)| used >= max) {
+            job.exhausted = false;
+            job.state = "interrupted".into();
+            job.resume = false;
+        }
         job.retry_limit = job.retry_limit.min(2);
         job.retries = job.retries.min(2);
         self.sandbox = job.sandbox;
@@ -181,7 +189,7 @@ impl Team {
                 }
             }
         }
-        if j.tokens > 0 && j.budget.tokens.is_none() {
+        if j.tokens > 0 {
             let price = j.usd.map(|usd| format!(" · ${usd:.4}")).unwrap_or_default();
             lines.push(tf("Used · {} tokens{}", &[&j.tokens.to_string(), &price]));
         }
@@ -192,9 +200,6 @@ impl Team {
             lines.push(tf("Estimate · {} tokens{}", &[&j.expected_tokens.to_string(), &cost]));
         }
         if j.verify.enabled() && w.state == "done" { lines.push(t("Result checks passed").into()); }
-        if let Some(n) = j.budget.tokens {
-            lines.push(tf("{} / {} tokens", &[&j.tokens.to_string(), &n.to_string()]));
-        }
         if let Some(max) = j.budget.usd {
             let current = j.usd.map(|v| format!("${v:.4}")).unwrap_or_else(|| "—".into());
             lines.push(format!("{current} / ${max:.4}"));
@@ -360,6 +365,21 @@ impl App {
         for (&id, w) in &mut self.team.workers {
             if self.chats.get(&id).is_some_and(|chat| chat.turn_state.is_busy()) { continue; }
             if let Some(passed) = w.job.outcome(w.state) {
+                // This transition runs once, after report verification and cost checks.
+                // Manual chats and terminal panes publish their own turn notifications.
+                if !w.manual && self.chats.contains_key(&id) && let Some(pane) = self.panes.get_mut(&id) {
+                    if passed {
+                        pane.tracker.chat_attention(Status::Done, None, now);
+                    } else if w.state == "failed" {
+                        let error = self.chats.get(&id).and_then(|chat| chat.last_error.clone());
+                        pane.tracker.chat_attention(Status::Failed(1), error, now);
+                    } else if matches!(w.state, "blocked" | "unreported") {
+                        let issue = w.job.issue.clone().unwrap_or_else(|| {
+                            if w.state == "unreported" { t("No report") } else { t("Blocked") }.into()
+                        });
+                        pane.tracker.chat_attention(Status::NeedsInput, Some(issue), now);
+                    }
+                }
                 let row = self.team.history.entry(self.team.usage.day.clone()).or_default().entry(w.link.provider).or_default();
                 let count = if passed { &mut row.passed } else { &mut row.failed };
                 *count = count.saturating_add(1);
@@ -473,15 +493,13 @@ mod tests {
     #[test]
     fn daily_limits_apply_even_after_closing_the_worker() {
         let mut team = Team::default();
-        let mut limits = tc_core::model::DelegationSettings { daily_usd: 2.0,daily_tokens:150, ..Default::default() };
+        let mut limits = tc_core::model::DelegationSettings { daily_usd: 2.0, ..Default::default() };
         team.usage.tokens = 149;
         assert!(!team.over_daily(&limits));
         team.usage.usd = 2.0;
         assert!(team.over_daily(&limits));
         limits.daily_usd = 0.0;
-        team.usage.tokens = 150;
-        assert!(team.over_daily(&limits));
-        limits.daily_tokens = 0;
+        team.usage.tokens = u64::MAX;
         assert!(!team.over_daily(&limits));
     }
 
@@ -523,11 +541,32 @@ mod tests {
     }
 
     #[test]
-    fn restricts_replay_and_keeps_budget_after_restore() {
+    fn legacy_token_limits_do_not_lock_workers_or_replay_stopped_turns() {
+        let link = WorkerLink { parent: 8, provider: AgentKind::Codex, model: None, effort: None };
+        let mut worker = Worker::new(link, "restored");
+        let mut saved = json!({"budget":{"tokens":1,"usd":2.0},"tokens":15000,"usd":0.5,
+            "state":"budget","exhausted":true,"sandbox":"read_only","report":"checkpoint"});
+        worker.restore_job(Some(&saved), true);
+        assert_eq!(worker.state, "interrupted");
+        assert!(!worker.job.pending && !worker.job.exhausted);
+        assert_eq!(worker.report.as_deref(), Some("checkpoint"));
+        assert_eq!(worker.sandbox, Sandbox::ReadOnly);
+        assert_eq!(worker.job.tokens, 15000);
+        assert!(worker.job.summary()["budget"].get("tokens").is_none());
+        saved["usd"] = json!(2.0);
+        worker.restore_job(Some(&saved), true);
+        assert!(worker.job.exhausted);
+        assert_eq!(worker.state, "budget");
+        assert!(serde_json::from_value::<Budget>(json!({"tokens":10})).is_err());
+    }
+
+    #[test]
+    fn restricts_replay_and_enforces_cost_only() {
         assert!(transient("Connection reset by peer"));
         assert!(!transient("Rate limit, connection reset"));
-        let mut j = Job { pending: true, budget: Budget { tokens: Some(100), ..Default::default() }, ..Default::default() };
-        assert!(j.observe(&tc_chat::ContextUsage { session_total_tokens: 100, ..Default::default() }));
+        let mut j = Job { pending: true, budget: Budget { usd: Some(1.0), ..Default::default() }, ..Default::default() };
+        assert!(!j.observe(&tc_chat::ContextUsage { session_total_tokens: 100_000_000, ..Default::default() }));
+        assert!(j.observe(&tc_chat::ContextUsage { session_cost_usd: Some(1.0), ..Default::default() }));
         assert!(!j.observe(&Default::default()));
         assert!(j.exhausted);
     }

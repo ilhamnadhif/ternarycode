@@ -75,7 +75,7 @@ const NAV: [Option<(SettingsPage, &str, &str)>; 14] = [
 /// accounts and presets, is matched by `App::page_matches`).
 fn page_rows(page: SettingsPage) -> &'static [&'static str] {
     match page {
-        SettingsPage::General => &["Delegated agents", "Daily token limit", "Daily cost limit", "Parallel tasks", "Recovery", "Estimated USD per million tokens", "Command line", "Data folder", "Worktrees", "Where new worktrees go", "Branch names start with", "When a branch is merged"],
+        SettingsPage::General => &["Delegated agents", "Daily cost limit", "Parallel tasks", "Recovery", "Estimated USD per million tokens", "Command line", "Data folder", "Worktrees", "Where new worktrees go", "Branch names start with", "When a branch is merged"],
         SettingsPage::Appearance => &[
             "Theme",
             "Surface palette",
@@ -814,7 +814,6 @@ impl App {
         let labels = [
             (t("Parallel tasks"),t("Maximum concurrent assignments across projects.")),
             (t("Recovery"),t("Resume opted-in work after restart. Retrying can repeat tools.")),
-            (t("Daily token limit"), t("All delegated agents. Zero disables the limit.")),
             (t("Daily cost limit"),t("USD at reported usage. Zero disables the limit.")),
             (t("Estimated USD per million tokens"),price_note),
         ];
@@ -827,12 +826,9 @@ impl App {
                 kit::switch(ui, &mut limits.recover);
             });
             c.row(labels[2].0, labels[2].1, |ui| {
-                ui.add(egui::DragValue::new(&mut limits.daily_tokens).speed(1000).range(0..=1_000_000_000));
-            });
-            c.row(labels[3].0, labels[3].1, |ui| {
                 ui.add(egui::DragValue::new(&mut limits.daily_usd).speed(0.05).range(0.0..=1_000_000.0).prefix("$"));
             });
-            c.row(labels[4].0, labels[4].1, |ui| {
+            c.row(labels[3].0, labels[3].1, |ui| {
                 ui.add(egui::DragValue::new(&mut limits.usd_per_million).speed(0.05).range(0.0..=1_000_000.0).prefix("$"));
             });
         });

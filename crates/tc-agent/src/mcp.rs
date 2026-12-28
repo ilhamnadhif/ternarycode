@@ -102,7 +102,7 @@ fn team_tools() -> Value {
                         "depends_on":{"type":"array","items":{"type":"integer","minimum":1,"maximum":7},"uniqueItems":true,"description":"1-based earlier tasks in this batch. Starts after their successful reports and receives their results as data, not their files."},
                         "retries":{"type":"integer","minimum":0,"maximum":2,"description":"Opt in only for idempotent work. Retry transient connection failures with backoff."},
                         "budget":{"type":"object","additionalProperties":false,"properties":{
-                            "tokens":{"type":"integer","minimum":1},"usd":{"type":"number","exclusiveMinimum":0},
+                            "usd":{"type":"number","exclusiveMinimum":0},
                             "usd_per_million":{"type":"number","exclusiveMinimum":0,"description":"User-specified blended rate when provider does not report cost."}}},
                         "route":{"type":"string","enum":["auto","simple","research","implementation","review"],"description":"Opt in to automatic model selection among inspected models when no exact model was requested."},
                         "sandbox":{"type":"string","enum":["inherit","read_only","workspace"],"description":"Codex supports read_only (plan) and workspace. Parent restrictions always apply."},"title":{"type":"string","maxLength":80},"prompt":{"type":"string","maxLength":12000}}}});

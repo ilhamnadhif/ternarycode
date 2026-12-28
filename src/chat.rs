@@ -4110,7 +4110,14 @@ impl App {
                 };
                 // A connection error can happen just by choosing an account.
                 // Only an in-flight turn can require a failover and continuation.
-                let had_turn = chat.turn_started_at.is_some();
+                let started_at = chat.turn_started_at;
+                let had_turn = started_at.is_some();
+                // Codex can emit Error and TurnCompleted for the same quota hit.
+                // Preserve the original notice through the rest of that turn.
+                let limit_announced = started_at.is_some_and(|start| {
+                    self.panes.get(&pane).and_then(|p| p.rate_limit.as_ref())
+                        .is_some_and(|b| b.auto_switched_to.is_none() && b.created_at >= start)
+                });
                 let rate_limit_candidate = match &event {
                     ChatEvent::TurnCompleted { error: Some(e), .. } => Some(e.clone()),
                     ChatEvent::Error(e) => Some(e.clone()),
@@ -4217,6 +4224,7 @@ impl App {
                         p.session_title = Some(title);
                     }
                     match new_turn_state {
+                        TurnState::Running | TurnState::Idle if limit_announced => {}
                         TurnState::Running => {
                             if p.tracker.status != Status::Running {
                                 p.tracker.status = Status::Running;
@@ -4247,11 +4255,22 @@ impl App {
                                 p.turn_before_pending = false;
                                 want_turn_checkpoint = Some((pane, p.project, agent, cp_label, before));
                             }
-                            let status = if turn_err.is_some() { Status::Failed(1) } else { Status::Done };
-                            p.tracker.chat_attention(status, turn_err, Instant::now());
+                            // A delegated turn may still be missing a report or awaiting
+                            // file checks. Only the settled assignment can announce success.
+                            if self.team.awaiting_outcome(pane) || (self.team.read_only(pane) && turn_err.is_none()) {
+                                p.tracker.dismiss_notice(Instant::now());
+                                p.tracker.status = Status::Idle;
+                            } else {
+                                let status = if turn_err.is_some() { Status::Failed(1) } else { Status::Done };
+                                p.tracker.chat_attention(status, turn_err, Instant::now());
+                            }
                         }
                         TurnState::Idle if is_exited || (is_error && was_busy) => {
-                            if matches!(p.tracker.status, Status::Running | Status::NeedsInput)
+                            if self.team.awaiting_outcome(pane) {
+                                // A disconnected worker may be about to retry.
+                                p.tracker.dismiss_notice(Instant::now());
+                                p.tracker.status = Status::Idle;
+                            } else if matches!(p.tracker.status, Status::Running | Status::NeedsInput)
                                 || last_error_after.is_some()
                             {
                                 if last_error_after.is_some() {
@@ -4292,7 +4311,9 @@ impl App {
                         }
                     }
                     if had_turn && let Some(hit) = crate::profiles::detect_rate_limit(&err_text) {
-                        self.handle_rate_limit(ctx, pane, hit);
+                        if !limit_announced {
+                            self.handle_rate_limit(ctx, pane, hit);
+                        }
                         // The event belongs to the old account. Never drain a new driver's queue here.
                         return;
                     }

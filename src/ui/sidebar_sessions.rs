@@ -52,7 +52,7 @@ impl App {
         while let Some(((tab, pane, first_in_tab), path)) = stack.pop() {
             let nested = children.remove(&pane).unwrap_or_default();
             let expandable = !nested.is_empty();
-            lines.push(Line::Session { project, tab, pane, first_in_tab, path: path.clone(), expandable });
+            lines.push(Line::Session { project, tab, pane, first_in_tab, path: path.clone(), expandable, single_worker: false });
             if !expandable || self.sidebar_folded.contains(&format!("session:{pane}")) { continue; }
             for (i, &row) in nested.iter().enumerate().rev() {
                 stack.push((row, path.child(i+1 == nested.len())));
@@ -145,6 +145,44 @@ fn clipped(painter: &egui::Painter, left: f32, right: f32, cy: f32, text: &str,
     painter.galley(pos2(left, cy - g.size().y / 2.0), g, color);
 }
 
+/// Keep the checkout visible without repeating its generated branch name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CheckoutMark {
+    Clean,
+    Changed(usize),
+    Ahead(usize),
+    Merged,
+}
+
+impl CheckoutMark {
+    pub(super) fn from_git(git: Option<&crate::project::GitInfo>) -> Self {
+        match git {
+            Some(g) if g.changed > 0 => Self::Changed(g.changed),
+            Some(g) if g.merged => Self::Merged,
+            Some(g) if g.ahead > 0 => Self::Ahead(g.ahead),
+            _ => Self::Clean,
+        }
+    }
+
+    fn paint(self, painter: &egui::Painter, body: Rect, space: f32, cols: Columns, p: &style::Palette) -> f32 {
+        let (label, ink) = match self {
+            Self::Changed(n) => (tf("{} chg", &[&n.to_string()]), p.accent_text),
+            Self::Ahead(n) => (format!("↑{n}"), p.text_muted),
+            Self::Merged => (t("merged").to_owned(), p.ok),
+            Self::Clean => (String::new(), p.text_muted),
+        };
+        let g = painter.layout_no_wrap(label, style::mono(cols.data), ink);
+        let show = g.size().x > 0.0 && space >= g.size().x + 92.0;
+        let width = if show { 23.0 + g.size().x } else { 14.0 };
+        let at = pos2(body.right() - cols.pad - width, body.center().y);
+        painter.text(at + vec2(7.0, 0.0), Align2::CENTER_CENTER, icons::GIT_FORK, style::icon_font(14.0), ink);
+        if show {
+            painter.galley(at + vec2(19.0, -g.size().y / 2.0), g, ink);
+        }
+        width + 6.0
+    }
+}
+
 pub(super) fn paint_session_row(ui: &Ui, body: Rect, s: &SessionRow, hover: bool, detail: bool,
     cols: Columns, p: &style::Palette)
 {
@@ -161,6 +199,9 @@ pub(super) fn paint_session_row(ui: &Ui, body: Rect, s: &SessionRow, hover: bool
     kit::paint_agent_avatar(&painter, av.expand(1.0), s.agent, p);
     let x = av.right()+cols.gap;
     let mut right = body.right()-cols.pad;
+    if let Some(mark) = s.checkout {
+        right -= mark.paint(&painter, body, right - x, cols, p);
+    }
     let terminal = s.role == Role::Terminal;
     if terminal {
         if let Some(st) = s.status {
@@ -195,7 +236,8 @@ pub(super) fn paint_session_row(ui: &Ui, body: Rect, s: &SessionRow, hover: bool
         None if terminal => &s.meta,
         None => s.account.as_deref().unwrap_or(&s.meta),
     };
-    let ink = if s.limited { p.rate_limited } else if s.compact_notice.is_some() && !s.manual { p.warn }
+    let ink = if s.limited { p.rate_limited }
+        else if s.compact_notice.is_some() && !s.manual && matches!(s.status, Some(Status::NeedsInput | Status::Failed(_))) { p.warn }
         else if s.meta.starts_with(':') && terminal { p.ok } else if s.on { p.text_muted } else { p.text_faint };
     let mut title_y = cy;
     if !meta.is_empty() {
@@ -222,6 +264,18 @@ pub(super) fn paint_session_row(ui: &Ui, body: Rect, s: &SessionRow, hover: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkout_keeps_local_changes_visible_after_merge() {
+        let mut git = crate::project::GitInfo::default();
+        assert_eq!(CheckoutMark::from_git(Some(&git)), CheckoutMark::Clean);
+        git.ahead = 2;
+        assert_eq!(CheckoutMark::from_git(Some(&git)), CheckoutMark::Ahead(2));
+        git.merged = true;
+        assert_eq!(CheckoutMark::from_git(Some(&git)), CheckoutMark::Merged);
+        git.changed = 1;
+        assert_eq!(CheckoutMark::from_git(Some(&git)), CheckoutMark::Changed(1));
+    }
 
     #[test]
     fn guides_follow_siblings_and_cap_deep_branch_indentation() {

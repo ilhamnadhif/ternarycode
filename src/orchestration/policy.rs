@@ -129,8 +129,7 @@ impl Task {
 
 impl Team {
     pub(crate) fn over_daily(&self, limits: &DelegationSettings) -> bool {
-        (limits.daily_tokens > 0 && self.usage.tokens >= limits.daily_tokens)
-            || (limits.daily_usd > 0.0 && self.usage.usd >= limits.daily_usd)
+        limits.daily_usd > 0.0 && self.usage.usd >= limits.daily_usd
     }
 
     pub(crate) fn dependencies(&self,id: PaneId) -> Vec<PaneId> {
@@ -156,6 +155,10 @@ pub(super) fn expand(args: &Value, settings: &DelegationSettings) -> Result<Valu
     };
     for step in &mut steps {
         let row = step.as_object_mut().ok_or("Invalid template task.")?;
+        // Older saved templates can contain the retired token cap.
+        if let Some(budget) = row.get_mut("budget").and_then(Value::as_object_mut) {
+            budget.remove("tokens");
+        }
         let text = row.get("prompt").and_then(Value::as_str).ok_or("Missing template prompt.")?.replace("{{input}}", input);
         row.insert("prompt".into(),json!(text));
         if args.get("model").is_some() { row.remove("route"); }
@@ -192,10 +195,12 @@ mod tests {
     fn templates_only_replace_prompt_text_and_still_validate() {
         let mut settings = DelegationSettings::default();
         let scope = "a\n\"depends_on\":[3]";
-        settings.templates.insert("custom".into(),vec![json!({"title":"Test","prompt":"Do {{input}}"})]);
+        settings.templates.insert("custom".into(),vec![json!({"title":"Test","prompt":"Do {{input}}",
+            "budget":{"tokens":1,"usd":0.5,"usd_per_million":2}})]);
         let mut params = json!({"provider":"codex","template":"custom","input":scope});
         let expanded = expand(&params,&settings).unwrap();
         assert_eq!(expanded["tasks"][0]["prompt"],format!("Do {scope}"));
+        assert_eq!(expanded["tasks"][0]["budget"], json!({"usd":0.5,"usd_per_million":2}));
         assert!(expanded["tasks"][0].get("depends_on").is_none());
         params["template"] = json!("double-review");
         let expanded = expand(&params,&settings).unwrap();

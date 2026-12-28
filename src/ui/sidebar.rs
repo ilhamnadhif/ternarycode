@@ -98,6 +98,7 @@ enum Line {
         tab: usize,
         pane: tc_core::PaneId,
         first_in_tab: bool,
+        single_worker: bool,
         path: TreePath,
         expandable: bool,
     },
@@ -128,6 +129,7 @@ pub(crate) struct SessionRow {
     meta: String,
     status: Option<Status>,
     on: bool,
+    checkout: Option<CheckoutMark>,
 }
 
 impl App {
@@ -512,6 +514,19 @@ impl App {
                     let wt = &self.projects[j];
                     let wt_selected = self.active == Some(wt.id);
                     let wt_all_rows = collect_panes(wt);
+                    let path = project_path.child(pos + 1 == worktree_count);
+                    // Count all panes, including hidden shells and browser tabs. A shared
+                    // checkout needs its own row even if only one session is active.
+                    if let [(tab, pane, first_in_tab)] = wt_all_rows.as_slice()
+                        && self.team.link(*pane).is_some() && !wt.missing && wt.worktree.is_some()
+                        && wt.panes().len() == 1 && wt.panel.pages.is_empty()
+                    {
+                        lines.push(Line::Session {
+                            project: wt.id, tab: *tab, pane: *pane, first_in_tab: *first_in_tab,
+                            path, expandable: false, single_worker: true,
+                        });
+                        continue;
+                    }
                     let wt_live_rows: Vec<(usize, tc_core::PaneId, bool)> =
                         wt_all_rows.iter().copied().filter(|(_, pid, _)| is_live_pane(*pid)).collect();
                     let wt_active = !wt_live_rows.is_empty()
@@ -525,7 +540,6 @@ impl App {
                     };
                     let session_count = wt_rows.len();
                     let children_expanded = session_count > 0 && !wt.folded;
-                    let path = project_path.child(pos + 1 == worktree_count);
                     lines.push(Line::Worktree {
                         idx: j,
                         marks: Vec::new(),
@@ -732,10 +746,10 @@ impl App {
                                 } else if resp.clicked() {
                                     pick = Some(Action::SelectProject(id));
                                 }
-                                let resp = resp.on_hover_ui(|ui| self.worktree_tooltip(ui, id));
+                                let resp = resp.on_hover_ui(|ui| self.worktree_tooltip(ui, id, true));
                                 resp.context_menu(|ui| self.worktree_menu(ui, id));
                             }
-                            Line::Session { project, tab, pane, first_in_tab, path, expandable } => {
+                            Line::Session { project, tab, pane, first_in_tab, path, expandable, single_worker } => {
                                 let _ = first_in_tab;
                                 let terminal = self.session_role(*pane) == Role::Terminal;
                                 let detail = !self.settings.compact_sessions && !terminal;
@@ -752,7 +766,18 @@ impl App {
                                     }
                                     crate::devtest::record(format!("session-pane:{pane}"), vis);
                                 }
-                                let Some(s) = self.session_row(*project, *tab, *pane) else { continue };
+                                let Some(mut s) = self.session_row(*project, *tab, *pane) else { continue };
+                                if *single_worker && let Some(wt) = self.project(*project) {
+                                    s.checkout = Some(CheckoutMark::from_git(wt.git.as_deref()));
+                                    #[cfg(debug_assertions)]
+                                    {
+                                        crate::devtest::record(format!("project:{}", wt.name), rect);
+                                        crate::devtest::record(format!("worker-row:{pane}"), rect);
+                                    }
+                                }
+                                let parent = self.session_parent(*pane).or_else(|| {
+                                    self.team.link(*pane).map(|link| link.parent).filter(|id| self.panes.contains_key(id))
+                                });
                                 let body = cols.guides(ui, rect, path, &p);
                                 paint_session_row(ui, body, &s, resp.hovered(), detail, cols, &p);
                                 let mut fold_clicked = false;
@@ -770,7 +795,7 @@ impl App {
                                     ui.colored_label(s.role.color(&p), s.role.label());
                                     if s.compact_notice.is_some() { ui.label(&s.meta); }
                                     if let Some(status) = s.status { ui.label(super::status::text(status)); }
-                                    if let Some(source) = self.session_parent(*pane) {
+                                    if let Some(source) = parent {
                                         ui.label(tf("From {}", &[&self.session_name(source)]));
                                     } else if s.role == Role::Branch {
                                         ui.label(t("Source session closed"));
@@ -788,6 +813,10 @@ impl App {
                                             let ink = if self.team.model_mismatch(*pane) { p.warn } else { p.text };
                                             ui.colored_label(ink, tf("Reported by CLI: {}", &[actual]));
                                         }
+                                    }
+                                    if *single_worker {
+                                        ui.separator();
+                                        self.worktree_tooltip(ui, *project, false);
                                     }
                                 });
                                 if fold_clicked {
@@ -826,7 +855,7 @@ impl App {
                                             ui.close();
                                         }
                                     }
-                                    if let Some(parent) = self.session_parent(*pane)
+                                    if let Some(parent) = parent
                                         && kit::menu_item(ui, Some(icons::ARROW_LEFT), if s.role == Role::Branch { t("Go to source session") } else { t("Go to parent session") }, None, false).clicked()
                                     {
                                         pick = Some(Action::FocusPane(parent));
@@ -851,6 +880,10 @@ impl App {
                                     if s.role == Role::Child && kit::menu_item(ui, Some(icons::X), t("Close child session"), None, false).clicked() {
                                         self.dialog = Some(Dialog::ConfirmClosePane(*pane, s.title.clone()));
                                         ui.close();
+                                    }
+                                    if *single_worker {
+                                        kit::menu_sep(ui);
+                                        self.worktree_menu(ui, *project);
                                     }
                                 });
                             }
@@ -997,7 +1030,7 @@ impl App {
                 "blocked" | "needs_input" | "rate_limited" | "asking_parent" | "unreported" => Some(Status::NeedsInput),
                 "failed" => Some(Status::Failed(1)),
                 "done" => Some(Status::Done),
-                "working" | "starting" => Some(Status::Running),
+                "working" | "starting" | "verifying" => Some(Status::Running),
                 _ => status,
             };
         }
@@ -1007,6 +1040,10 @@ impl App {
         // Keep the full notice in Detail and the tooltip, even on a narrow sidebar.
         let notice = match state {
             _ if limited => Some((t("Limit"), t("Limit"))),
+            Some(phase @ ("blocked" | "verifying" | "paused" | "queued" | "retrying" | "interrupted" | "budget")) => {
+                let label = super::session_tree::worker_status(phase);
+                Some((label, label))
+            }
             Some("unreported") => Some((t("No report"), t("No report"))),
             Some("asking_parent") => Some((t("Asking parent"), t("Asking"))),
             _ if self.team.model_mismatch(pane_id) => {
@@ -1032,6 +1069,7 @@ impl App {
         Some(SessionRow {
             title,
             role: self.session_role(pane_id),
+            checkout: None,
             account: pane.and_then(|p| p.active_profile.clone()),
             limited,
             manual,
@@ -1156,7 +1194,7 @@ impl App {
 
     /// A worktree's tooltip: full branch (since the row deduplicates `tc/<name>`), base branch,
     /// path, ahead/changed/merged state, and each pane's status.
-    fn worktree_tooltip(&self, ui: &mut Ui, id: u64) {
+    fn worktree_tooltip(&self, ui: &mut Ui, id: u64, list_sessions: bool) {
         let p = style::pal(ui);
         let Some(pr) = self.project(id) else { return };
         ui.set_max_width(320.0);
@@ -1179,6 +1217,7 @@ impl App {
             }
             ui.label(egui::RichText::new(line).size(style::SMALL).color(p.text));
         }
+        if !list_sessions { return; }
         for pane in pr.panes().iter().filter_map(|x| self.panes.get(x)) {
             let s = pane.tracker.status;
             let quiet = matches!(s, Status::Idle | Status::Unknown | Status::Ended);
@@ -1677,7 +1716,7 @@ fn paint_worktree_row(ui: &Ui, body: Rect, cols: Columns, w: &WorktreeRowInfo<'_
 
 #[path = "sidebar_sessions.rs"]
 mod sessions;
-use sessions::{Columns, TreePath, fold_button, paint_session_row};
+use sessions::{CheckoutMark, Columns, TreePath, fold_button, paint_session_row};
 /// A name with the letters the search found set in the accent (medium).
 fn name_job(name: &str, marks: &[bool], font: egui::FontId, color: egui::Color32, p: &style::Palette) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();

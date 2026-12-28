@@ -32,7 +32,6 @@ ternarycode call agent_spawn '{
     {"title":"Inventory","route":"simple","sandbox":"read_only","retries":1,
      "prompt":"Identify the modules that read saved workspaces. Report their paths."},
     {"title":"Review","route":"review","sandbox":"read_only","depends_on":[1],
-     "budget":{"tokens":120000},
      "prompt":"Review the listed modules for compatibility problems. Report findings."}
   ]
 }'
@@ -44,7 +43,7 @@ ternarycode call agent_spawn '{
 - `route` selects a compatible model from the inspected catalog on the selected provider. The strategies are `simple`, `research`, `implementation` and `review`. Use `auto` to pick a strategy from prompt length and English or Indonesian keywords. These strategies rank model families and supported effort levels. Use a batch-level `model` and optional `effort` for an exact choice. Combining an exact model with routing is rejected.
 - `sandbox` defaults to `inherit`. A parent in Plan mode passes the planning restriction on to the child. Codex also supports `read_only` (Plan) and `workspace` (workspace writes with network disabled). Strict Codex approval settings take precedence. Claude and Antigravity use their provider permission modes. A worktree shares Git storage with its repository and does not provide an OS security boundary.
 - `retries` defaults to zero. Use 1 or 2 only for work safe to repeat. After a transient connection error the retry waits two seconds, then four seconds on a second failure. Quota, authentication and permission failures need attention. A retry can repeat a tool call and consume quota.
-- `budget.tokens` and `budget.usd` cover the child session including follow-ups. The app sends an interrupt at the first reported usage at or above a threshold and blocks new submissions. Reporting can be delayed, partial or unavailable, so usage can exceed a threshold. For a USD limit outside Claude, set a positive `budget.usd_per_million` blended rate or configure the default in Settings. The estimate uses total tokens. Provider cost takes precedence when available. This control cannot guarantee a billing cap.
+- `budget.usd` covers the child session including follow-ups. The app sends an interrupt at the first reported usage at or above a threshold and blocks new submissions. Reporting can be delayed, partial or unavailable, so usage can exceed a threshold. For a USD limit outside Claude, set a positive `budget.usd_per_million` blended rate or configure the default in Settings. The estimate uses total tokens. Provider cost takes precedence when available. This control cannot guarantee a billing cap.
 - The workspace checkpoint includes pending assignments, edges, permission settings, retry counts, usage and the last report. Known profile secrets are scrubbed. Keep secrets out of prompts and reports. By default, review unsent tasks after restart and choose **Resume task**. Inspect interrupted work before sending another turn.
 
 ### Scheduling and recovery
@@ -53,7 +52,7 @@ Open **Settings → General → Delegated agents**. The default allows four para
 
 Automatic recovery requires both **Recovery** in Settings and `"resume":true` on the original task. To restart a turn interrupted while running, it also needs a remaining retry. For example, `"retries":1` allows one retry across provider failures and restarts. Manually paused work stays paused. Only enable recovery for tasks that can safely repeat earlier operations. A checkpoint can miss a side effect that already happened.
 
-Daily limits reset at local midnight. Zero disables a limit. Usage from closed workers still counts. A daily USD limit requires an estimated rate for new assignments. Unpriced tokens are shown separately when no cost or estimate is available. At the limit, the app interrupts active work and pauses pending tasks. Review paused tasks before resuming them when the limit clears. Delayed usage reports can allow overspending.
+The daily cost limit resets at local midnight. Zero disables the limit. Usage from closed workers still counts. A daily USD limit requires an estimated rate for new assignments. Unpriced tokens are shown separately when no cost or estimate is available. At the limit, the app interrupts active work and pauses pending tasks. Review paused tasks before resuming them when the limit clears. Delayed usage reports can allow overspending.
 
 ### Preview and templates
 

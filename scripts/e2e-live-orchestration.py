@@ -46,13 +46,13 @@ def recovery(folder):
     key = secrets.token_hex(4)
     prompt = f"Only call agent_report state done with exactly {key}. Never touch files."
     tasks = [dict(title="Recover", retries=1, prompt=prompt),
-             dict(title="Check budget", depends_on=[1], prompt=prompt, budget=dict(tokens=1))]
+             dict(title="Check budget", depends_on=[1], prompt=prompt, budget=dict(usd=0.000001, usd_per_million=1))]
     status = call("agent_spawn", provider="codex", model=MODEL, effort="low", tasks=tasks)
     interrupted = False
     deadline = time.monotonic() + 100
     last = None
     while time.monotonic() < deadline:
-        status = call("agent_status", after=status["cursor"], wait_seconds=1)
+        status = call("agent_status", after=status["cursor"], wait_seconds=25)
         first, second = status["workers"]
         states = first["state"], second["state"]
         if last != states:
@@ -63,7 +63,7 @@ def recovery(folder):
             interrupted = True
         if second["state"] == "budget":
             assert first["job"]["attempt"] == 2 and first["report"] == key and interrupted
-            assert second["job"]["tokens"] >= 1 and not second["can_send"]
+            assert second["job"]["usd"] >= 0.000001 and not second["can_send"]
             call("agent_focus", id=second["id"])
             (folder / "passed").touch()
             return
@@ -94,17 +94,19 @@ def scenario(folder, name):
         (folder / "submitted").touch()
         return
     if name == "gates":
-        call("agent_providers", provider="codex")
-        call("agent_models", provider="codex")
+        discover()
         result = call("agent_spawn", **args, tasks=[dict(title="Wait", after=[source["id"]], prompt=prompt)])
         assert result["workers"][1]["job"]["depends_on"] == [source["id"]]
     corrected = False
     deadline = time.monotonic() + 110
     while time.monotonic() < deadline:
-        result = call("agent_status", after=result["cursor"], wait_seconds=2)
+        result = call("agent_status", after=result["cursor"], wait_seconds=25)
         workers = result["workers"]
         source = workers[0]
         print([w["state"] for w in workers], flush=True)
+        for worker in workers:
+            if worker["state"] in ("rate_limited", "failed"):
+                raise RuntimeError(f"Codex {MODEL}: worker {worker['id']} {worker['state']}")
         if name == "analytics" and all(w["state"] == "done" for w in workers):
             assert len(workers) == 2 and all(w["report"] == code for w in workers)
             (folder / "passed").touch()
@@ -114,6 +116,7 @@ def scenario(folder, name):
                 assert "missing.txt" in source["job"]["issue"] and workers[1]["state"] == "queued"
                 assert not workers[1]["job"]["tokens"]
                 assert not (Path(source["cwd"]) / "missing.txt").exists()
+                assert "Source · Done" not in (folder / "log").read_text(errors="replace")
                 call("agent_send", id=source["id"], prompt=(
                     f"New task. Create missing.txt with only {code} using apply_patch in this working directory. "
                     f"Then call agent_report with state done and message exactly {code}."))
@@ -195,21 +198,28 @@ def crash_restart(folder, project, env):
     print("PASS: crash recovery and verified restart")
 
 
+def discover():
+    row, = call("agent_providers", provider="codex")["providers"]
+    assert row["native_chat"] and row["installed"] and row["worker_full_access_requested"] is False
+    data = call("agent_models", provider="codex", profile=row["selected_profile"], query=MODEL)
+    model = next(x for x in data["models"] if x["id"] == MODEL)
+    assert "low" in model["efforts"] and model["tool_calls"] is True
+    assert data["environment"]["mcp_configured"] and "inherit" in row["permission_policy"]
+    assert "--sandbox" in data["cli"]["flags"] and data["cli"]["commands"]
+    assert "agent_report" in data["worker_tools"]
+    return data
+
+
 def parent(folder):
     project = folder / "project"
     assert Path.cwd().resolve() == project
-    row, = call("agent_providers", provider="codex")["providers"]
-    assert row["native_chat"] and row["installed"] and row["worker_full_access_requested"] is False
-    data = call("agent_models", provider="codex")
-    model = next(x for x in data["models"] if x["id"] == MODEL)
-    assert "low" in model["efforts"] and model["tool_calls"] is not False
-    assert "agent_report" in data["worker_tools"]
+    data = discover()
     if (folder / "scenario").exists():
         return scenario(folder, (folder / "scenario").read_text())
     if (folder / "recover").exists():
         return recovery(folder)
     code = secrets.token_hex(5)
-    tasks = [dict(title="Write note", sandbox="workspace", route="simple", budget=dict(tokens=200000, usd=1, usd_per_million=1),
+    tasks = [dict(title="Write note", sandbox="workspace", route="simple", budget=dict(usd=1, usd_per_million=1),
                   prompt=f"Create result.txt containing just {code} using apply_patch in this working directory. "
                          f"Call agent_report state done with exactly {code}. No other actions."),
              dict(title="Review note", sandbox="read_only", route="simple", depends_on=[1],
@@ -233,7 +243,7 @@ def parent(folder):
     last = []
     deadline = time.monotonic() + 125
     while time.monotonic() < deadline:
-        status = call("agent_status", after=cursor, wait_seconds=2)
+        status = call("agent_status", after=cursor, wait_seconds=25)
         cursor = status["cursor"]
         first, second = status["workers"]
         states = [(w["state"], w["observed_model"], w["error"]) for w in (first, second)]
@@ -268,7 +278,12 @@ def run(recover=False, case=None):
     if case:
         (folder / "scenario").write_text(case)
         (folder / "code").write_text(secrets.token_hex(6))
-        settings["delegation"] = dict(recover=True, parallel=1, daily_tokens=1 if case == "daily" else 0)
+        settings["delegation"] = dict(recover=True, parallel=1, daily_usd=0.000001 if case == "daily" else 0, usd_per_million=1)
+    if profile := os.environ.get("TC_LIVE_CODEX_PROFILE"):
+        import runpy
+        config = runpy.run_path(str(ROOT / "scripts/e2e-native-live.py"))["settings"]([profile])
+        assert config["profiles"][0]["agent"] == "codex"
+        settings.update(profiles=config["profiles"], presets=config["presets"])
     (data / "settings.json").write_text(json.dumps(settings))
     command = shlex.join([sys.executable, str(Path(__file__).resolve()), str(folder)])
     steps = ["sleep 1300", f"action add-project-shell {project}", "sleep 1600",
@@ -284,6 +299,9 @@ def run(recover=False, case=None):
         steps += ["action settings", "sleep 500", "click settings:Analytics", "wait-shown analytics-summary",
                   "sleep 700", "shot analytics", "key esc", "sleep 400", "restart-in-place", "sleep 2500",
                   "action settings", "sleep 500", "click settings:Analytics", "wait-shown analytics-summary", "quit"]
+    elif case == "gates":
+        steps += ["expect-shown worker-row:4", "expect-shown worker-row:6", "right-click worker-row:4",
+                  "sleep 500", "shot worker-menu", "key esc", "quit"]
     elif case:
         steps.append("quit")
     elif recover:
@@ -310,6 +328,11 @@ def run(recover=False, case=None):
     assert (folder / "passed").exists()
     projects = json.loads((data / "workspace.json").read_text())["projects"]
     if case:
+        if case == "gates":
+            notifications = [line for line in (folder / "log").read_text(errors="replace").splitlines()
+                             if "DEVTEST LOG: notify" in line and "Source ·" in line]
+            assert len([line for line in notifications if "Source · Done" in line]) == 1, notifications
+            assert "missing.txt" in notifications[0], notifications
         if case == "analytics":
             ws = json.loads((data / "workspace.json").read_text())
             rows = [r for day in ws["worker_history"].values() for r in day.values()]
@@ -323,6 +346,9 @@ def run(recover=False, case=None):
     children = [p for p in projects if p.get("parent")]
     assert len(children) == 2 and all(p["panes"][0]["worker"]["parent"] == 2 for p in children)
     if recover:
+        alerts = [line for line in (folder / "log").read_text(errors="replace").splitlines()
+                  if "DEVTEST LOG: notify" in line and "Recover ·" in line]
+        assert len(alerts) == 1 and "Recover · Done" in alerts[0], alerts
         assert {p["panes"][0]["worker_job"]["state"] for p in children} == {"done", "budget"}
         ws = json.loads((data / "workspace.json").read_text())
         rows = [r for day in ws["worker_history"].values() for r in day.values()]

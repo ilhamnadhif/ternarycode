@@ -23,7 +23,7 @@ Build the app and hook with `cargo build --locked -p ternarycode -p tc-agent`. R
 | `e2e-live-async.py --case queue-stop --light` | Stop aborted the original turn. One follow-up stayed queued until Resume was clicked, then completed once. Recovery after a quota error was checked by unit tests only. |
 | `e2e-live-parent.py --workflow` | A native parent discovers MCP tools and delegates to two read-only workers. Both report the same random code from the test repository. The test checks the dependency, task comparison, manual controls and analytics. Earlier attempts failed when the parent skipped tool calls or misread the catalog. The working prompt names the deferred tools and filters by model ID. |
 | `e2e-live-orchestration.py --analytics` | Two settled reports persist across restart. Unpriced usage is labeled explicitly. The test checks both the displayed summary and the saved counts. |
-| `e2e-live-orchestration.py --recover` | Termination of the test worker's Codex process triggers one retry. Its successor hits a one-token budget. Analytics records one successful and one unsuccessful assignment. |
+| `e2e-live-orchestration.py --recover` | Termination of the test worker's Codex process triggers one retry. Its successor hits a low USD limit based on an estimated rate. Analytics records one successful and one unsuccessful assignment. |
 | `e2e-live-history.py` | Four real turns containing 1,200 input lines in total. The application restored the same thread and last response. Timing was collected separately by reopening this thread. |
 
 ## Local measurements

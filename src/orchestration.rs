@@ -601,6 +601,10 @@ impl Team {
         self.workers.get(&id).is_some_and(|w| !w.manual)
     }
 
+    pub(crate) fn awaiting_outcome(&self, id: PaneId) -> bool {
+        self.workers.get(&id).is_some_and(|w| !w.manual && w.job.measuring)
+    }
+
     pub(crate) fn report(&self, id: PaneId) -> Option<&str> {
         self.workers.get(&id)?.report.as_deref()
     }
@@ -1590,7 +1594,7 @@ impl App {
         if batch.preview {
             return Ok(json!({"preview":true, "created":[], "tasks":estimates,
                 "recovery_enabled":limits.recover,"usage":self.team.usage,"parallel":limits.parallel.clamp(1,MAX_TOTAL),
-                "daily_tokens":limits.daily_tokens,"daily_usd":limits.daily_usd}));
+                "daily_usd":limits.daily_usd}));
         }
         if self.team.over_daily(limits) { return Err("Daily agent budget reached.".into()); }
         if limits.daily_usd > 0.0 && batch.tasks.iter().any(|t| t.budget.rate(limits).is_none()) {
