@@ -252,10 +252,7 @@ impl App {
                 let progress = tab.layout.panes().iter().filter_map(|id| self.panes.get(id)).find_map(|pane| pane.progress);
                 // A browser tab: Some(whether its page is asleep).
                 let web = self.browsers.get(&tab.focused).map(|b| b.asleep && !b.url.is_empty());
-                let agent = self
-                    .panes
-                    .get(&tab.focused)
-                    .and_then(|pane| pane.tracker.agent.or_else(|| self.team.link(pane.id).map(|l| l.provider)));
+                let agent = self.pane_avatar(tab.focused);
                 (i, label, waiting, doing, tab.focused, progress, web, agent)
             })
             .collect();
@@ -457,6 +454,11 @@ impl App {
             .unwrap_or_default();
         let on_terminal = stage_view == crate::project::StageView::Terminal;
 
+        if tabs.is_empty() && on_terminal && editor_files.is_empty() && stage_tools.is_empty() {
+            paint_sheet_fill(ui.painter(), stage, p.canvas, &p, SheetLook::Plain);
+            self.project_home(ui, pid, stage.shrink(1.0));
+            return;
+        }
         let style = self.term_style(ui);
         let scheme = style.scheme;
         self.cell = Some(style.cell);
@@ -538,7 +540,7 @@ impl App {
                                 let hint = if tabs.len() > 1 {
                                     t("Drag to reorder, or onto a pane to split it").to_string()
                                 } else {
-                                    t("Closing the last tab opens a fresh terminal").to_string()
+                                    t("Closing the last tab returns to the project home").to_string()
                                 };
                                 let mut tip = match waiting {
                                     Some((_, said)) => format!("{said}\n{hint}"),
@@ -811,6 +813,7 @@ impl App {
         let p = style::pal(ui);
         let style = self.term_style(ui);
         let Some(tab) = self.project(pid).and_then(|p| p.tab()) else {
+            self.project_home(ui, pid, panes_area);
             return;
         };
         let focused = tab.focused;
@@ -1576,7 +1579,7 @@ impl App {
         let painter = painter.with_clip_rect(clip);
         let mut x = rect.left() + 12.0;
         let mark = Rect::from_center_size(pos2(x + 8.0, cy), vec2(16.0, 16.0));
-        kit::paint_agent_avatar(&painter, mark, agent, &p);
+        kit::paint_agent_avatar(&painter, mark, self.pane_avatar(pane_id), &p);
         x += 16.0 + 8.0;
         let label_c = if focused { p.text } else { p.text_muted };
         let mut job = egui::text::LayoutJob::simple_singleline(label.clone(), style::medium(style::SMALL), label_c);

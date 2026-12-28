@@ -71,8 +71,8 @@ TernaryCode memperbarui dirinya sendiri (`.deb`, `.rpm`, dan `.zip` portabel lew
 
 ## Mulai cepat
 
-1. **Tambah project**: **+** di sidebar, jatuhkan folder ke jendela, atau jalankan `ternarycode .` di terminal mana pun.
-2. **Jalankan agent** (`⇧⌘A`). Pilih Claude Code, Codex, atau Antigravity di kolom chat. Buka **Sessions** untuk melanjutkan percakapan.
+1. **Tambah project**: **+** di sidebar, jatuhkan folder ke jendela, atau jalankan `ternarycode .` di terminal mana pun. Proyek tanpa tab menampilkan **Run agent**, **Open terminal** dan **Recent sessions**. Tutup tab terakhir untuk kembali ke halaman ini. Terminal yang menjalankan CLI secara manual tetap memakai ikon terminal.
+2. **Jalankan agent** (`⇧⌘A`). Pilih Claude Code, Codex, Antigravity, OpenCode, atau GitHub Copilot di kolom chat. OpenCode dan Copilot memakai login CLI masing-masing dan dibuka di chat terpisah. Buka **Sessions** untuk melanjutkan percakapan.
 3. **Jawab di tempat ia bertanya**: Approve atau Reject di pane, atau `⌘J` ke agent berikutnya yang menunggu. Semua yang menunggu ada di **Inbox**.
 4. **Tambahkan akun lain** (opsional): **Settings → Accounts → Add account**, login sekali per akun, geser untuk mengatur urutan failover.
 
@@ -137,7 +137,15 @@ Tekan **O** untuk membuka sesi tanpa mengambil keputusan. Pada pertanyaan, **Ent
 
 ![Overview: pane aktif setiap project berdampingan](docs/screenshots/overview.png)
 
+### Review dan statistik
+
+Tandai file yang sudah diperiksa dengan ikon centang di bagian atas diff. Tanda berlaku untuk perbandingan saat ini dan dihapus saat data dimuat ulang. Klik baris untuk berkomentar. Salin semua komentar beserta file, nomor baris, dan cuplikan kode, atau kirim ke agen aktif. PR yang memiliki komentar menyediakan **Copy review prompt**.
+
+**Settings → Analytics** merangkum tugas yang didelegasikan per hari lokal dan provider selama maksimal 30 hari. Persentase keberhasilan dihitung dari laporan sukses di antara tugas yang mencapai status akhir. Percobaan ulang dihitung satu kali saat selesai. Tanda plus pada biaya berarti masih ada token yang belum memiliki harga. Tarif perkiraan per sejuta token untuk tugas berikutnya dapat diatur di General. Gunakan tagihan provider untuk melihat biaya aktual.
+
 ### Akun dan pemakaian
+
+Aktifkan **Protect API key** di akun Codex atau Claude Code untuk menyimpan kunci di keyring sistem. Jika CLI 1Password sudah terpasang dan sudah login, referensi seperti `op://Private/Service/API key` juga bisa dipakai. Pengaturan menyimpan referensinya. Hanya chat native yang membacanya saat diluncurkan. Proses provider menerima kunci lewat variabel lingkungan, jadi gunakan preset tepercaya. Terminal dan automation tidak membaca kunci dari referensi ini. Kunci lama di pengaturan tetap seperti semula sampai perlindungan diaktifkan dan akun disimpan. Variabel tambahan di Extra environment tetap berupa teks biasa.
 
 ![Settings → Accounts: akun sesuai urutan failover dengan pemakaian 5 jam dan mingguan, kebijakan batas, dan kejadian terbaru](docs/screenshots/accounts.png)
 

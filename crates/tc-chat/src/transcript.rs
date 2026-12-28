@@ -576,18 +576,7 @@ fn parse_claude_records(records: &[Value], images: ImageResolver) -> Vec<ChatIte
     out
 }
 
-fn is_codex_synthetic_user_block(t: &str) -> bool {
-    let trimmed = t.trim_start();
-    trimmed.starts_with("<environment_context>")
-        || trimmed.starts_with("<permissions")
-        || trimmed.starts_with("<user_instructions>")
-        || trimmed.starts_with("<INSTRUCTIONS>")
-        || trimmed.starts_with("<AGENTS.md")
-        || trimmed.starts_with("# AGENTS.md instructions")
-        || trimmed.starts_with("<turn_aborted>")
-        || trimmed.starts_with("<skill")
-        || trimmed.starts_with("<multi_agent")
-}
+use tc_agent::sessions::is_codex_synthetic_user_block;
 
 // Consume only protocol triplets. Literal tags typed in a text block stay literal.
 fn codex_prompt(content: &Value, images: ImageResolver) -> (String, Vec<ChatAttachment>) {

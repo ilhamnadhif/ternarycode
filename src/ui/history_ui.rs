@@ -1512,6 +1512,9 @@ impl App {
                                     let base = Some(pr.head_oid.clone());
                                     asks.fix_in_worktree = Some((slug, base, prompt));
                                 }
+                                if total_comments > 0 && kit::button_ex(ui, kit::Kind::Secondary, Some(icons::COPY), t("Copy review prompt"), false).clicked() {
+                                    ui.ctx().copy_text(crate::history::format_pr_comments_worktree_prompt(pr));
+                                }
                                 let pr_ci_failed = h
                                     .open_prs
                                     .iter()

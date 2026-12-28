@@ -1,3 +1,4 @@
+use crate::ui::kit;
 use std::collections::HashSet;
 use tc_core::status::Status;
 use crate::profiles::ProjectSessionItem;
@@ -37,7 +38,7 @@ impl App {
     fn chat_session_rows(&self, pane: PaneId) -> Vec<ProjectSessionItem> {
         let (Some(source), Some(chat)) = (self.panes.get(&pane), self.chats.get(&pane)) else { return Vec::new() };
         let mut rows = self.merged_project_sessions(source.project);
-        rows.retain(|s| tc_chat::supported(s.agent));
+        rows.retain(|s| tc_chat::interactive(s.agent));
         for row in &mut rows {
             if let Some(id) = row.live_pane && self.pane_mode(id) == PaneMode::Chat
                 && let Some(c) = self.chats.get(&id)
@@ -170,7 +171,8 @@ impl App {
                                 } else if status == State::Running {
                                     painter.circle_filled(right.left_center()-vec2(8.0,0.0), 3.0, color);
                                 }
-                                agent_logo::paint(&painter, Rect::from_center_size(r.left_center()+vec2(19.0,0.0),vec2(17.0,17.0)),row.agent,p.text,false);
+                                let avatar = (role(row) != Some(Role::Terminal)).then_some(row.agent);
+                                kit::paint_agent_avatar(&painter, Rect::from_center_size(r.left_center()+vec2(19.0,0.0),vec2(19.0,19.0)),avatar,p);
                                 let x = r.left()+37.0;
                                 let available = (right.left()-x-22.0).max(1.0);
                                 let mut subtitle = match &row.profile_id {

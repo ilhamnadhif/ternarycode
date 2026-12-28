@@ -233,7 +233,7 @@ pub fn bypass_mode_id(agent: AgentKind) -> Option<&'static str> {
         AgentKind::Codex => Some("never"),
         AgentKind::Gemini => Some("yolo"),
         AgentKind::Antigravity | AgentKind::OpenCode => Some(CHAT_BYPASS_MODE_ID),
-        AgentKind::Custom | AgentKind::Devin => None,
+        AgentKind::Copilot | AgentKind::Custom | AgentKind::Devin => None,
     }
 }
 
@@ -259,7 +259,7 @@ pub fn is_bypass_mode(agent: AgentKind, mode: Option<&str>) -> bool {
                 || m.eq_ignore_ascii_case("bypass")
                 || m.eq_ignore_ascii_case("bypassPermissions")
         }
-        AgentKind::Antigravity | AgentKind::OpenCode | AgentKind::Custom | AgentKind::Devin => {
+        AgentKind::Antigravity | AgentKind::OpenCode | AgentKind::Copilot | AgentKind::Custom | AgentKind::Devin => {
             m.eq_ignore_ascii_case("bypass") || m.eq_ignore_ascii_case("bypassPermissions")
         }
     }
@@ -368,7 +368,7 @@ impl ProviderCapabilities {
                 supports_modes: true,
                 supports_images: true,
             },
-            AgentKind::Custom | AgentKind::Devin => Self {
+            AgentKind::Copilot | AgentKind::Custom | AgentKind::Devin => Self {
                 protocol_label: "acp",
                 supports_resume: false,
                 supports_steer: false,
@@ -452,7 +452,7 @@ pub fn fallback_models(agent: AgentKind) -> Vec<ModelOption> {
             ModelOption { id: "gemini-2.5-pro".into(), label: "Gemini 2.5 Pro".into(), tag: Some("Pro".into()), efforts: Vec::new() },
             ModelOption { id: "gemini-2.5-flash".into(), label: "Gemini 2.5 Flash".into(), tag: Some("Flash".into()), efforts: Vec::new() },
         ],
-        AgentKind::Custom | AgentKind::Devin => vec![
+        AgentKind::Copilot | AgentKind::Custom | AgentKind::Devin => vec![
             ModelOption { id: "default".into(), label: "Server default".into(), tag: Some("ACP".into()), efforts: Vec::new() },
         ],
     }
@@ -489,7 +489,7 @@ pub fn fallback_modes(agent: AgentKind) -> Vec<ModeOption> {
             ModeOption { id: "plan".into(), label: "Plan".into(), description: "Read-only mode".into() },
             ModeOption { id: "yolo".into(), label: "Bypass".into(), description: "Skip all permission prompts and auto-approve every tool".into() },
         ],
-        AgentKind::Custom | AgentKind::Devin => vec![
+        AgentKind::Copilot | AgentKind::Custom | AgentKind::Devin => vec![
             ModeOption { id: "default".into(), label: "Default".into(), description: "Use the ACP server's default mode".into() },
         ],
     };
@@ -505,6 +505,7 @@ pub fn default_program(agent: AgentKind) -> &'static str {
         AgentKind::Antigravity => "agy",
         AgentKind::OpenCode => "opencode",
         AgentKind::Gemini => "gemini",
+        AgentKind::Copilot => "copilot",
         AgentKind::Custom | AgentKind::Devin => "acp",
     }
 }
@@ -599,7 +600,13 @@ impl ContextUsage {
 #[derive(Clone, Debug)]
 pub enum ChatItem {
     /// An acknowledged instruction within a turn, not a new turn boundary.
-    Steer { id: u64, text: String },
+    Steer {
+        id: u64,
+        text: String,
+        attachments: Vec<ChatAttachment>,
+        /// A reply sent to an in-progress question, displayed with its context.
+        question: Option<String>,
+    },
     User {
         id: u64,
         text: String,
@@ -944,6 +951,7 @@ pub enum ChatCommand {
     Steer {
         turn_id: String,
         text: String,
+        attachments: Vec<ChatAttachment>,
     },
     Compact,
     Interrupt,

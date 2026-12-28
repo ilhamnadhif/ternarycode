@@ -48,6 +48,7 @@ pub(super) struct Job {
     paused: bool,
     #[serde(skip)]
     daily_stop: bool,
+    pub(super) measuring: bool,
     sandbox: Sandbox,
     state: String,
     report: Option<String>,
@@ -60,6 +61,17 @@ impl Job {
             "expected_tokens":self.expected_tokens,"estimated_usd":self.estimated_usd,"depends_on":self.dependencies, "attempt":self.retries+1, "route":self.route,
             "budget":self.budget, "tokens":self.tokens, "usd":self.usd, "exhausted":self.exhausted,
             "pending":self.pending, "paused":self.paused})
+    }
+
+    fn outcome(&mut self, state: &str) -> Option<bool> {
+        if !self.measuring { return None; }
+        let passed = match state {
+            "done" => true,
+            "failed" | "blocked" | "budget" | "unreported" | "rate_limited" | "interrupted" => false,
+            _ => return None,
+        };
+        self.measuring = false;
+        Some(passed)
     }
 
     fn observe(&mut self, usage: &tc_chat::ContextUsage) -> bool {
@@ -237,9 +249,13 @@ impl App {
         let mut changed = false;
         let mut done = HashMap::new();
         let limits = &self.settings.delegation;
-        let day = chrono::Local::now().date_naive().to_string();
+        let today = chrono::Local::now().date_naive();
+        let day = today.to_string();
         if self.team.usage.day != day {
+            let start = (today - chrono::Days::new(29)).to_string();
+            self.team.history.retain(|date, _| date >= &start && date <= &day);
             self.team.usage = tc_core::model::WorkerUsage { day, ..Default::default() };
+            changed = true;
         }
         let mut slots = self.available_slots();
         let needs_reports = self.team.workers.values().any(|w| w.job.pending && !w.job.dependencies.is_empty());
@@ -250,11 +266,18 @@ impl App {
             let delta = w.job.tokens.saturating_sub(prev.0);
             let usage = &mut self.team.usage;
             usage.tokens = usage.tokens.saturating_add(delta);
+            let unpriced_before = usage.unpriced_tokens;
             let cost = if let Some(usd) = w.job.usd { (usd-prev.1).max(0.0) }
                 else if let Some(rate) = w.job.budget.rate(limits) { delta as f64 * rate / 1_000_000.0 }
                 else { usage.unpriced_tokens = usage.unpriced_tokens.saturating_add(delta); 0.0 };
             usage.usd += cost;
-            changed |= delta > 0 || cost > 0.0;
+            if delta > 0 || cost > 0.0 {
+                let row = self.team.history.entry(usage.day.clone()).or_default().entry(w.link.provider).or_default();
+                row.add(&tc_core::model::WorkerMetrics {
+                    tokens: delta, usd: cost, unpriced: usage.unpriced_tokens - unpriced_before, ..Default::default()
+                });
+                changed = true;
+            }
             if hit {
                 stop.push(id);
                 w.state = "budget";
@@ -333,6 +356,16 @@ impl App {
                 changed = true;
             }
         }
+        // Each submitted turn contributes at most once, after its final provider state.
+        for (&id, w) in &mut self.team.workers {
+            if self.chats.get(&id).is_some_and(|chat| chat.turn_state.is_busy()) { continue; }
+            if let Some(passed) = w.job.outcome(w.state) {
+                let row = self.team.history.entry(self.team.usage.day.clone()).or_default().entry(w.link.provider).or_default();
+                let count = if passed { &mut row.passed } else { &mut row.failed };
+                *count = count.saturating_add(1);
+                changed = true;
+            }
+        }
         if !stop.is_empty() { self.save_now(); }
         for id in stop {
             self.chat_stop(id);
@@ -381,6 +414,19 @@ pub(super) fn route_model(catalog: &Catalog, inspected: &HashMap<String, Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outcome_requires_a_submission_and_only_counts_once() {
+        let mut job = Job::default();
+        assert_eq!(job.outcome("done"), None);
+        job.measuring = true;
+        assert_eq!(job.outcome("verifying"), None);
+        assert_eq!(job.outcome("blocked"), Some(false));
+        assert_eq!(job.outcome("blocked"), None);
+        job.measuring = true;
+        assert_eq!(job.outcome("done"), Some(true));
+        assert_eq!(job.outcome("done"), None);
+    }
 
     #[test]
     fn recovery_is_opt_in_preserves_pauses_and_bounds_replays() {

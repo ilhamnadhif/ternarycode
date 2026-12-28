@@ -456,27 +456,55 @@ fn codex(project: &Path, root: &Path, limit: usize) -> Vec<Session> {
     let project_canon = fs::canonicalize(project).ok();
     let mut out = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
-    let mut looked = 0;
-    'days: for year in names_desc(&root.join("sessions")) {
-        for month in names_desc(&year) {
-            for day in names_desc(&month) {
-                for file in names_desc(&day) {
-                    if file.extension().is_none_or(|x| x != "jsonl") {
-                        continue;
-                    }
-                    looked += 1;
-                    if looked > 2000 || seen_ids.len() >= limit {
-                        break 'days;
-                    }
-                    if let Some(s) = codex_session(&file, project, project_canon.as_deref(), &titles) {
-                        seen_ids.insert(s.id.clone());
-                        out.push(s);
-                    }
-                }
-            }
+    // A resumed thread keeps its original date directory. Apply the scan
+    // budget to recently written rollouts, not the newest creation dates.
+    let mut files: Vec<_> = codex_files(root).map(|f| (modified(&f), f)).collect();
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, file) in files.into_iter().take(2000) {
+        if out.len() >= limit { break; }
+        if let Some(s) = codex_session(&file, project, project_canon.as_deref(), &titles)
+            && seen_ids.insert(s.id.clone())
+        {
+            out.push(s);
         }
     }
     out
+}
+
+/// Codex stores generated instructions with the user role.
+pub fn is_codex_synthetic_user_block(t: &str) -> bool {
+    let trimmed = t.trim_start();
+    trimmed.starts_with("<environment_context>")
+        || trimmed.starts_with("<permissions")
+        || trimmed.starts_with("<user_instructions>")
+        || trimmed.starts_with("<INSTRUCTIONS>")
+        || trimmed.starts_with("<AGENTS.md")
+        || trimmed.starts_with("# AGENTS.md instructions")
+        || trimmed.starts_with("<turn_aborted>")
+        || trimmed.starts_with("<skill")
+        || trimmed.starts_with("<multi_agent")
+}
+
+/// Rollouts may have only response items, only events, or both.
+fn codex_prompt_line(line: &str) -> Option<String> {
+    if !line.contains("user_message") && !line.contains("UserMessage") && !line.contains("\"user\"") {
+        return None;
+    }
+    let record: Value = serde_json::from_str(line).ok()?;
+    let p = &record["payload"];
+    let visible = |s: &str| {
+        let s = s.trim();
+        !s.is_empty() && !is_codex_synthetic_user_block(s)
+            && !s.starts_with("<image name=[Image #") && s != "</image>"
+    };
+    let content = match p["type"].as_str()? {
+        "user_message" => return text(&p["message"]).filter(|s| visible(s)),
+        "item_completed" if p["item"]["type"] == "UserMessage" => &p["item"]["content"],
+        "message" if record["type"] == "response_item" && p["role"] == "user" => &p["content"],
+        _ => return None,
+    };
+    if let Some(s) = content.as_str() { return visible(s).then(|| s.to_owned()); }
+    content.as_array()?.iter().filter_map(|b| b["text"].as_str()).find(|s| visible(s)).map(str::to_owned)
 }
 
 fn codex_session(path: &Path, project: &Path, project_canon: Option<&Path>, titles: &HashMap<String, String>) -> Option<Session> {
@@ -494,14 +522,12 @@ fn codex_session(path: &Path, project: &Path, project_canon: Option<&Path>, titl
         Some(t) => Some(t.clone()),
         // Else its first prompt, near the start.
         None => lines.take(400).find_map(|l| {
-            if !l.contains("\"user_message\"") {
-                return None;
-            }
-            let v: Value = serde_json::from_str(&l).ok()?;
+            let prompt = codex_prompt_line(&l)?;
             if branch.is_none() {
+                let v: Value = serde_json::from_str(&l).ok()?;
                 branch = text(&v["payload"]["git"]["branch"]);
             }
-            text(&v["payload"]["message"]).filter(|s| typed_prompt(s))
+            Some(prompt)
         }),
     }?;
     Some(Session { id, title: one_line(&title), updated: modified(path), branch })
@@ -850,21 +876,7 @@ pub fn begun_with(agent: AgentKind, project: &Path, roots: &Roots, prompt: &str,
                             }
                             let Some(id) = text(&payload["id"]).or_else(|| text(&payload["session_id"])) else { continue };
                             let at = payload["timestamp"].as_str().or(meta["timestamp"].as_str()).and_then(parse_iso_unix);
-                            let first = lines.take(600).find_map(|l| {
-                                if !l.contains("UserMessage") && !l.contains("user_message") {
-                                    return None;
-                                }
-                                let v: Value = serde_json::from_str(&l).ok()?;
-                                let p = &v["payload"];
-                                let t = if p["type"] == "item_completed" && p["item"]["type"] == "UserMessage" {
-                                    p["item"]["content"].as_array()?.iter().find_map(|b| text(&b["text"]))
-                                } else if p["type"] == "user_message" {
-                                    text(&p["message"])
-                                } else {
-                                    None
-                                }?;
-                                typed_prompt(&t).then_some(t)
-                            });
+                            let first = lines.take(600).find_map(|l| codex_prompt_line(&l));
                             consider(at, first, id);
                         }
                     }
@@ -1001,13 +1013,7 @@ pub fn title(agent: AgentKind, cwd: &Path, roots: &Roots, id: &str) -> Option<St
             named.or_else(|| {
                 let path = crate::transcript::find(agent, roots, cwd, id)?;
                 let f = File::open(path).ok()?;
-                BufReader::new(f).lines().map_while(Result::ok).take(600).find_map(|l| {
-                    if !l.contains("\"user_message\"") {
-                        return None;
-                    }
-                    let v: Value = serde_json::from_str(&l).ok()?;
-                    text(&v["payload"]["message"]).filter(|s| typed_prompt(s))
-                })
+                BufReader::new(f).lines().map_while(Result::ok).take(600).find_map(|l| codex_prompt_line(&l))
             })
         }
         AgentKind::Gemini => {
@@ -3170,6 +3176,31 @@ mod tests {
         write(&path, &text);
         let got = list(AgentKind::Claude, Path::new("/p"), &Roots::under(home.path()), 5);
         assert_eq!(got[0].title, "Late title");
+    }
+
+    #[test]
+    fn codex_recent_activity_in_an_old_rollout_beats_newer_folders() {
+        let home = tempfile::tempdir().unwrap();
+        let roots = Roots::under(home.path());
+        let records = |id: &str, prompt: &str| {
+            [
+                serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":"/work/example"}}),
+                serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user",
+                    "content":[{"type":"input_text","text":"# AGENTS.md instructions for /work/example"}]}}),
+                serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user",
+                    "content":[{"type":"input_text","text":"<environment_context>cwd</environment_context>"}]}}),
+                serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user",
+                    "content":[{"type":"input_image"},{"type":"input_text","text":prompt}]}}),
+            ].map(|v| v.to_string()).join("\n")
+        };
+        let newer = roots.codex.join("sessions/2026/11/02/rollout-b.jsonl");
+        write(&newer, &records("bbb", "other"));
+        age(&newer, 120);
+        write(&roots.codex.join("sessions/2026/01/01/rollout-a.jsonl"), &records("aaa", "resume here"));
+        let rows = list(AgentKind::Codex, Path::new("/work/example"), &roots, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "aaa");
+        assert_eq!(rows[0].title, "resume here");
     }
 
     #[test]

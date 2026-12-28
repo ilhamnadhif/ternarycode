@@ -93,11 +93,13 @@ On desktop, open a delegated task to pause or resume a queued assignment or swit
 
 ### Answering a question
 
-Choose a suggested response or type in **Other answer (optional)** and press Enter. For a multiple-choice question that allows several answers, you can include your own text alongside the checked options. On a card with several questions, Enter moves to the next unanswered question or submits the completed answers. The field has its own draft. A queue paused for a reply stays paused until you select **Resume queue**.
+Choose a suggested response or type in **Other answer (optional)** and press Enter. For a multiple-choice question that allows several answers, you can include your own text alongside the checked options. On a card with several questions, Enter moves to the next unanswered question or submits the completed answers. The field has its own draft.
+
+**After reply** means your follow-ups are waiting for the question. When the agent finishes processing your answer successfully, the queue sends one follow-up at a time in order. Dismissing a reply card also releases that wait. A successful retry or automatic account continuation can resume a queue held by a failed turn. **Stop** keeps the remaining messages paused until you choose **Resume queue**.
 
 ## Restoring a chat after restart
 
-TernaryCode reloads recent messages from the selected account’s local session log. Opening Overview can read a visible chat without starting its CLI. The workspace keeps draft text, queued text, attachment paths, and recent display metadata. Review **Up next** and choose **Resume queue** to continue. Interrupted tools and approval prompts do not resume automatically.
+TernaryCode reloads recent messages from the selected account’s local session log. Opening Overview can read a visible chat without starting its CLI. The workspace keeps draft text, queued text, attachment paths, and recent display metadata. Review the messages under **Queue paused** and choose **Resume queue** to continue. Interrupted tools and approval prompts do not resume automatically.
 
 Keep files attached to drafts and queued messages in place until you send them. For sent images, the desktop app can recover PNG, JPEG and WebP data embedded in Codex and Claude Code logs. Recovered images are kept locally in the app’s `chat-attachments` directory. A path typed into a message is insufficient to recover a file.
 

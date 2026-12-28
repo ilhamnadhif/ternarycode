@@ -31,13 +31,16 @@ task = ("Use TernaryCode MCP agent_providers then agent_models and agent_spawn f
         f"Give it only this task: call agent_report state done with message {key} without touching files. "
         f"Monitor with agent_status. Keep child open. When reported reply only Verified{key}. No other work.")
 if workflow:
-    task = ("Use TernaryCode MCP agent_providers then agent_models and agent_spawn for exactly two native "
-            "read-only child Codex sessions in ONE batch model gpt-6-luna effort low sandbox read_only both. "
-            "First title Scan, prompt read file probe and call agent_report state done with only its content. "
-            "Second title Check, depends_on [1], prompt only call agent_report state done with the first report exactly. "
-            "Actually call all these MCP tools and poll agent_status until BOTH are done. Keep both children open. "
-            "Do not inspect probe yourself. Reply only Verified followed by the reported code with no space.")
-steps = ["sleep 1100", f"action add-project {project}", "sleep 1400", "action run codex",
+    batch = dict(provider="codex", model="gpt-6-luna", effort="low", tasks=[
+        dict(title="Scan", sandbox="read_only", prompt="Read file probe. Call agent_report state done with its content only."),
+        dict(title="Check", sandbox="read_only", depends_on=[1],
+             prompt="Call agent_report state done with the first report exactly.")])
+    task = ("Delegate this read-only test in this trusted repo. Use functions.exec and await tools.mcp__ternarycode__agent_providers "
+            'with {"provider":"codex"}, then mcp__ternarycode__agent_models with {"provider":"codex","query":"gpt-6-luna"}. '
+            f"After confirming the model and effort, call mcp__ternarycode__agent_spawn with {json.dumps(batch)}. "
+            "Poll agent_status until both children have reported. Keep them open. Do not read probe yourself. "
+            "Reply only Verified followed by the reported 8 hex digits with no space.")
+steps = ["sleep 1100", f"action add-project-shell {project}", "sleep 1400", "action run codex",
          "wait-chat-ready", "wait-shown chat-composer", "click chat-trigger-model",
          "wait-shown chat-model:gpt-6-luna", "click chat-model:gpt-6-luna", "sleep 1300",
          "click chat-trigger-effort", "wait-shown chat-effort-low", "click chat-effort-low",
@@ -48,6 +51,8 @@ steps = ["sleep 1100", f"action add-project {project}", "sleep 1400", "action ru
          "wait-shown chat-composer", "shot manual", "click worker-control:5", "click worker-parent:5",
          "sleep 800", "quit"]
 if workflow:
+    steps[-1:-1] = ["action settings", "sleep 500", "click settings:Analytics", "wait-shown analytics-summary",
+                    "sleep 700", "shot analytics", "key esc", "sleep 300"]
     at = steps.index("click open-worker:5")
     steps[at:at] = ["wait-shown workflow-node:7", "click workflow-node:7", "sleep 500", "shot dag",
                     "click workflow-compare:5", "wait-shown agent-compare-back", "sleep 700", "shot comparison",
@@ -62,6 +67,8 @@ ws = json.loads((data / "workspace.json").read_text())
 child = next(p for pr in ws["projects"] for p in pr["panes"] if p["id"] == 5)
 assert child["worker_job"]["report"] == key and child["chat"]["mode"] == "plan"
 if workflow:
+    rows = [r for day in ws["worker_history"].values() for r in day.values()]
+    assert sum(r["passed"] for r in rows) == 2 and sum(r["tokens"] for r in rows) > 0, rows
     second = next(p for pr in ws["projects"] for p in pr["panes"] if p["id"] == 7)
     assert second["worker_job"]["report"] == key and second["worker_job"]["dependencies"] == [5]
 print("PASS: native parent and child via MCP, read-only sandbox and interactive sidebar")

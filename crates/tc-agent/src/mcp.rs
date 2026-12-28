@@ -19,8 +19,9 @@ const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-0
 
 pub const TEAM_GUIDE: &str = "For user-requested sessions use TernaryCode tools, not internal subagents. \
 Branches are manual only. For branch requests explain how to use New branch session in the session menu. Never substitute a worker. \
+If the tools are deferred, discover the exact names ending in __agent_providers, __agent_models, __agent_spawn and __agent_status before concluding they are missing. \
 Before each sub-session batch call agent_providers to inspect installation, profile and configuration, then agent_models for that CLI and account. \
-Omit query unless filtering by model name or ID. Never use task keywords. If matched is zero but total is positive, inspect the returned catalog or retry without query. If MCP tools are missing or stale, use `ternarycode tools` and \
+When a model ID is specified use that ID as query and check the returned model and effort. Omit query unless filtering by model name or ID. Never use task keywords. If matched is zero but total is positive, inspect the returned catalog or retry without query. If MCP tools are missing or stale, use `ternarycode tools` and \
 `ternarycode call TOOL JSON` in this same terminal instead, including for discovery. Never print pane credentials. \
 Before spawning, decide whether the task needs tools. Inspect cli.commands/flags, the model's tool_calls, \
 environment.mcp_configured, worker_tools and the worker permission policy. Never assume unknown means supported. \

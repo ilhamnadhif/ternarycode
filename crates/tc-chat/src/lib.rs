@@ -11,7 +11,7 @@ pub mod model;
 pub mod transcript;
 pub mod transport;
 
-pub use drivers::{DriverHandle, spawn_driver, supported};
+pub use drivers::{DriverHandle, interactive, spawn_driver, supported};
 pub use handoff::{
     HandoffGuard, SwitchDecision, terminal_handoff_command, terminal_handoff_command_with_config,
 };

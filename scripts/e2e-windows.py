@@ -190,7 +190,7 @@ def scenarios():
                                     "click inbox-all-seen;; wait-queue 0;; click nav:inbox;; wait-shown chat-composer;; "
                                     "wait-chat-reply Resolved 703")
     yield "native-chat-overview", (chat + "mark-pane;; chat-send inbox-question;; wait-chat-state question;; "
-                                   "action add-project {beta};; sleep 1300;; action grid;; action grid-all;; "
+                                   "action add-project-shell {beta};; sleep 1300;; action grid;; action grid-all;; "
                                    "wait-shown tile-message:3;; expect-shown tile-chat:3;; expect-shown tile-prompt:3;; "
                                    "wait-shown tile-pane:5;; expect-fill 5;; click tile-chat:3;; "
                                    "wait-shown chat-question-card;; expect-focused-marked")
@@ -205,7 +205,7 @@ def scenarios():
                        "action grid;; sleep 900;; expect-fill 2;; expect-fill 3")
     yield "hooks", ("expect-project alpha;; hook-latency claude PermissionRequest needs-input;; "
                     "hook-latency claude Stop idle|done")
-    yield "projects", ("action add-project {beta};; sleep 1300;; expect-project beta;; action new-tab;; "
+    yield "projects", ("action add-project-shell {beta};; sleep 1300;; expect-project beta;; action new-tab;; "
                        "wait-tabs 0:4 1:5;; click project-filter;; sleep 300;; keys alp;; sleep 400;; "
                        "expect-shown project:alpha;; expect-hidden project:beta;; key enter;; sleep 400;; "
                        "expect-project alpha;; expect-shown project:beta;; action select 1;; sleep 400;; "
@@ -307,7 +307,7 @@ Start-Sleep 1
     (data / "settings.json").write_text(json.dumps(settings))
     steps = steps.format(focus=focus.as_posix().replace("'", "''"), info=info.as_posix(),
                          fixtures=fixtures.as_posix(), sid=sid, repo=repo.as_posix(), beta=beta.as_posix())
-    steps = f"sleep 1100;; action add-project {repo.as_posix()};; sleep 1600;; {steps}"
+    steps = f"sleep 1100;; action add-project-shell {repo.as_posix()};; sleep 1600;; {steps}"
     checks = 0
     for index, phase in enumerate(steps.split(";; relaunch;; ")):
         env["TERNARYCODE_DEV_SCRIPT"] = f"{phase};; shot result-{index};; quit"

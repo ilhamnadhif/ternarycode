@@ -67,10 +67,18 @@ impl App {
         (parent != id && self.panes.get(&parent)?.project == pane.project).then_some(parent)
     }
 
+    /// Foreground detection is used for status, never to rebrand a shell tab.
+    pub(crate) fn pane_avatar(&self, id: PaneId) -> Option<tc_core::agent::AgentKind> {
+        if let Some(link) = self.team.link(id) { return Some(link.provider); }
+        let pane = self.panes.get(&id)?;
+        if pane.mode.is_terminal() { return None; }
+        self.chats.get(&id).map(|c| c.agent).or(pane.tracker.agent).or(pane.last_agent)
+    }
+
     pub(super) fn session_role(&self, id: PaneId) -> Role {
         if self.team.link(id).is_some() { Role::Child }
         else if self.panes.get(&id).is_some_and(|pane| pane.branch.is_some()) { Role::Branch }
-        else if self.chats.contains_key(&id) || self.panes.get(&id).is_some_and(|p| p.tracker.agent.or(p.last_agent).is_some()) {
+        else if self.pane_avatar(id).is_some() {
             Role::Session
         } else { Role::Terminal }
     }

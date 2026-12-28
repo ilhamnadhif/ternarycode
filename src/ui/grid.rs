@@ -452,7 +452,7 @@ impl App {
                     let waits = panes.iter().filter_map(|id| self.panes.get(id)).any(|x| x.tracker.wants_attention());
                     let resume = panes.iter().filter_map(|id| self.panes.get(id)).find_map(|x| x.resume.as_ref().map(|(a, _)| a.label().to_string()));
                     let web = self.browsers.get(&tab.focused).map(|b| b.asleep && !b.url.is_empty());
-                    let agent = (self.pane_mode(tab.focused) == PaneMode::Chat).then(|| self.resolve_pane_agent(tab.focused));
+                    let agent = self.pane_avatar(tab.focused);
                     StripTab { label, status, waits, resume, web, agent }
                 })
                 .collect()
@@ -716,6 +716,14 @@ impl App {
         // Body: inset so the terminal's square corners stay inside the card's round ones.
         let body = Rect::from_min_max(pos2(rect.left() + 4.0, body_top), pos2(rect.right() - 4.0, body_bottom));
         let Some(pane_id) = pane_id else {
+            if body.is_positive() {
+                let r = ui.interact(body, egui::Id::new(("tile-home",project_id)), Sense::click());
+                let color = if r.hovered() { p.accent_text } else { p.text_muted };
+                painter.with_clip_rect(body).text(body.center(),Align2::CENTER_CENTER,t("Open project"),style::medium(13.0),color);
+                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.actions.push(Action::SelectProject(project_id));
+                }
+            }
             if border != Stroke::NONE {
                 painter.rect_stroke(rect, radius, border, egui::StrokeKind::Inside);
             }

@@ -1042,6 +1042,10 @@ impl App {
     pub(crate) fn finish_profile_delete(&mut self, id: &str) {
         if let Some(p) = self.profile_by_id(id) {
             self.delete_profile_sdk_cache(p.agent, id);
+            if let Some(value) = &p.api_key && !self.settings.profiles.iter().any(|q| q.id != id && q.api_key.as_ref() == Some(value))
+                && let Err(e) = crate::profile_secrets::remove(value) {
+                self.toast_err(e);
+            }
         }
         self.settings.profiles.retain(|x| x.id != id);
         self.profiles_rt.remove(id);
@@ -1054,6 +1058,7 @@ impl App {
             }
         }
         for proj in &mut self.projects {
+            proj.recent_chats.retain(|s| s.profile_id.as_deref() != Some(id));
             if proj.active_profile.as_deref() == Some(id) {
                 proj.active_profile = None;
             }
@@ -1149,6 +1154,9 @@ impl App {
                                                     !profiles::supports_multi_profile(new_agent) || !has_default;
                                                 draft.config_dir.clear();
                                             }
+                                            draft.api_key.clear();
+                                            draft.reveal_key = false;
+                                            draft.protect_key = true;
                                             draft.agent = new_agent;
                                             if !profiles::supports_multi_profile(new_agent) {
                                                 draft.use_default_auth = true;
@@ -1183,14 +1191,27 @@ impl App {
                                 c.row(t("Name"), "", |ui| {
                                     kit::field(ui, egui::Id::new("prof-name"), &mut draft.name, None, "Claude 2", 200.0, false);
                                 });
-                                c.row(t("API key"), t("Optional: used instead of signing in."), |ui| {
+                                if crate::profile_secrets::key_name(draft.agent).is_some() {
+                                    let message = if draft.protect_key {
+                                        t("Native chats only. Use the system keyring or enter op://vault/item/field for 1Password.")
+                                    } else {
+                                        t("A plain API key is saved in local settings. Enable to move it to the system keyring.")
+                                    };
+                                    c.row(t("Protect API key"), message, |ui| {
+                                        kit::switch(ui, &mut draft.protect_key);
+                                    });
+                                }
+                                c.row(t("API key"), t("Optional. Clear to use CLI sign-in."), |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    key_field(ui, egui::Id::new("prof-key"), &mut draft.api_key, draft.reveal_key, 200.0);
+                                    let field = key_field(ui, egui::Id::new("prof-key"), &mut draft.api_key, draft.reveal_key, 200.0);
+                                    #[cfg(debug_assertions)]
+                                    crate::devtest::record("profile-key", field.rect);
+                                    field.on_hover_text(t("Replace this value to change the credential."));
                                     if kit::icon_button_ex(ui, icons::EYE, t("Show/Hide Key"), draft.reveal_key, 28.0).clicked() {
                                         draft.reveal_key = !draft.reveal_key;
                                     }
                                 });
-                                c.row(t("Extra environment"), t("KEY=value, one per line."), |ui| {
+                                c.row(t("Extra environment"), t("KEY=value, one per line. Stored as plain text."), |ui| {
                                     mono_field(ui, egui::Id::new("prof-extra-env"), &mut draft.extra_env_text, "ANTHROPIC_BASE_URL=https://…", 236.0, true);
                                 });
                                 c.row(t("In the failover order"), t("Off: the account is kept but never picked."), |ui| {
@@ -1236,6 +1257,26 @@ impl App {
             self.ensure_mutable_profiles();
             let saved_agent = draft.agent;
             let editing = draft.editing_id.clone();
+            let previous = existing.iter().find(|p| Some(&p.id) == editing.as_ref()).and_then(|p| p.api_key.clone());
+            let key = draft.api_key.trim();
+            if !key.is_empty() {
+                let protected = crate::profile_secrets::protected(key);
+                if let Some(name) = crate::profile_secrets::key_name(draft.agent) {
+                    if protected || draft.protect_key {
+                        if draft.extra_env_text.lines().any(|s| s.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name))) {
+                            self.toast_err(t("Remove the duplicate API key from Extra environment.").into());
+                            return;
+                        }
+                        match crate::profile_secrets::store(key) {
+                            Ok(reference) => draft.api_key = reference,
+                            Err(e) => { self.toast_err(e); return; }
+                        }
+                    }
+                } else if protected {
+                    self.toast_err(t("Protected keys require a Codex or Claude native chat.").into());
+                    return;
+                }
+            }
             let in_use = editing.as_deref().is_some_and(|id| self.profile_has_session(id));
             let next_order = self.settings.profiles.iter().map(|x| x.fallback_order).max().unwrap_or(0).saturating_add(1);
             if let Some(old_id) = editing
@@ -1297,6 +1338,11 @@ impl App {
                 }
                 self.settings.profiles.push(new_prof);
             }
+            if let Some(value) = previous
+                && !self.settings.profiles.iter().any(|q| q.api_key.as_ref() == Some(&value))
+                && let Err(e) = crate::profile_secrets::remove(&value) {
+                self.toast_err(e);
+            }
             self.profile_draft = None;
             reset_view(ctx);
             select_provider(ctx, Some(saved_agent));
@@ -1339,6 +1385,9 @@ impl App {
         for proj in &mut self.projects {
             if proj.active_profile.as_deref() == Some(old_id) {
                 proj.active_profile = Some(new_id.to_string());
+            }
+            for entry in &mut proj.recent_chats {
+                if entry.profile_id.as_deref() == Some(old_id) { entry.profile_id = Some(new_id.into()); }
             }
         }
         let mut renamed = false;

@@ -55,9 +55,8 @@ pub async fn run(
         Ok(p) => p,
         Err(err) => {
             emit(ChatEvent::Error(format!(
-                "Could not start `{} {}`: {err}",
-                cfg.program,
-                args.join(" ")
+                "Could not start `{}` over ACP: {err}",
+                cfg.program
             )));
             emit(ChatEvent::Exited {
                 code: None,
@@ -174,9 +173,9 @@ pub async fn run(
                         // Auto-approve TernaryCode's own Browser MCP tools so agents never double-prompt,
                         // and auto-approve every tool prompt whenever permission Bypass is active
                         // (unless explicitly in read-only `plan` mode).
-                        let bypass_now = bypass_active
+                        let bypass_now = cfg.agent != AgentKind::Copilot && bypass_active
                             && !cfg.mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("plan"));
-                        let auto_opt = if is_tc_browser_mcp {
+                        let auto_opt = if cfg.agent != AgentKind::Copilot && is_tc_browser_mcp {
                             options
                                 .iter()
                                 .find(|o| o.decision == ApprovalDecision::AllowOnce)
@@ -245,7 +244,7 @@ pub async fn run(
                             continue;
                         }
                         if id_num == session_req_id && session_req_was_load {
-                            emit(ChatEvent::Error(format!("Could not resume Antigravity session: {msg}")));
+                            emit(ChatEvent::Error(format!("Could not resume {} session: {msg}", cfg.agent.label())));
                             break;
                         }
                         if handle_acp_handshake_error(
@@ -306,7 +305,7 @@ pub async fn run(
                         if let Some(res_id) = cfg.resume_session_id.as_deref().filter(|s| !s.is_empty())
                         {
                             if !can_load_session {
-                                emit(ChatEvent::Error("This Antigravity version cannot resume a session.".into()));
+                                emit(ChatEvent::Error(format!("This {} version cannot resume a session.", cfg.agent.label())));
                                 break;
                             }
                             session_req_was_load = true;
@@ -337,11 +336,11 @@ pub async fn run(
                             .map(str::to_string)
                             .or_else(|| session_req_was_load.then(|| cfg.resume_session_id.clone()).flatten());
                         if session_req_was_load && sid != cfg.resume_session_id {
-                            emit(ChatEvent::Error("Antigravity returned a different session. Resume cancelled.".into()));
+                            emit(ChatEvent::Error(format!("{} returned a different session. Resume cancelled.", cfg.agent.label())));
                             break;
                         }
                         if sid.as_deref().is_none_or(str::is_empty) {
-                            emit(ChatEvent::Error("Antigravity did not return a session ID.".into()));
+                            emit(ChatEvent::Error(format!("{} did not return a session ID.", cfg.agent.label())));
                             break;
                         }
                         session_id = sid.clone();
@@ -869,6 +868,7 @@ fn acp_args_for(agent: AgentKind, cwd: &str, bypass_permissions: bool, extra: &[
             }
             a
         }
+        AgentKind::Copilot => vec!["--acp".into(), "--stdio".into()],
         AgentKind::OpenCode => vec!["acp".into(), "--cwd".into(), cwd.to_string()],
         AgentKind::Gemini => {
             let mut a = vec!["--acp".into()];
@@ -1801,6 +1801,14 @@ fn handle_acp_handshake_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copilot_uses_stdio_and_never_injects_approval_flags() {
+        for bypass in [false, true] {
+            assert_eq!(acp_args_for(AgentKind::Copilot, "/repo", bypass, &[]), ["--acp", "--stdio"]);
+        }
+        assert!(bypass_mode_id(AgentKind::Copilot).is_none());
+    }
 
     #[test]
     fn extract_acp_diff_trims_unchanged_prefix_and_suffix() {

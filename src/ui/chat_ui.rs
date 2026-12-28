@@ -35,7 +35,7 @@ mod sessions;
 
 const MAX_COL_W: f32 = 824.0;
 
-fn truncated_label(painter: &egui::Painter, left: egui::Pos2, width: f32, text: &str, font: FontId, color: Color32) {
+pub(super) fn truncated_label(painter: &egui::Painter, left: egui::Pos2, width: f32, text: &str, font: FontId, color: Color32) {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.0));
     let galley = painter.layout_job(job);
@@ -179,7 +179,7 @@ impl App {
         is_focused: bool,
     ) {
         // Retain unsupported legacy session IDs without running a CLI or a shell.
-        if let Some(chat) = self.chats.get(&pane_id).filter(|c| !tc_chat::supported(c.agent)) {
+        if let Some(chat) = self.chats.get(&pane_id).filter(|c| !tc_chat::interactive(c.agent)) {
             let title = crate::i18n::tf("{} · This saved provider has no native chat driver.", &[chat.agent.label()]);
             ui.painter_at(rect).text(rect.center(), Align2::CENTER_CENTER, title, style::medium(14.0), style::pal(ui).text_muted);
             return;
@@ -872,25 +872,32 @@ impl App {
             let center = feed_rect.center();
             let painter = ui.painter_at(feed_rect);
             let narrow = feed_rect.width() < 470.0;
-            let stacked = narrow && feed_rect.height() > 250.0;
+            let stacked = narrow && feed_rect.height() > 250.0 && feed_rect.width() >= 105.0;
             let y = center.y - if stacked { 42.0 } else { 5.0 };
             let logo = Rect::from_center_size(pos2(center.x,y-50.0),vec2(38.0,38.0));
-            agent_logo::paint(&painter,logo,chat.agent,p.text,false);
+            if feed_rect.contains_rect(logo) { agent_logo::paint(&painter,logo,chat.agent,p.text,false); }
             let font = if feed_rect.width() < 320.0 { 18.0 } else { 26.0 };
-            painter.text(pos2(center.x,y),Align2::CENTER_CENTER,t("What are we building?"),style::medium(font),p.text);
+            let title = t("What are we building?");
+            let title_w = painter.layout_no_wrap(title.into(), style::medium(font), p.text).size().x.min((feed_rect.width()-16.0).max(1.0));
+            truncated_label(&painter, pos2(center.x-title_w/2.0, y), title_w+1.0, title, style::medium(font), p.text);
             if chat.handoff_syncing || chat.turn_state == TurnState::Connecting {
                 let label = if chat.handoff_syncing {t("Resuming conversation…")} else {t("Connecting…")};
                 painter.text(pos2(center.x,y+44.0),Align2::CENTER_CENTER,label,FontId::proportional(13.0),p.text_muted);
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-            } else if !narrow || stacked {
+            } else if (!narrow && feed_rect.height() >= 140.0) || stacked {
                 let choices = [
                     (icons::LIST,t("Plan a fix"),t("Plan a fix for "),112.0),
                     (icons::GIT_BRANCH,t("Review changes"),t("Review my changes and flag any risks."),152.0),
                     (icons::MAGNIFYING_GLASS,t("Explore codebase"),t("Explain how this codebase is organized."),164.0),
                 ];
+                if feed_rect.bottom() - y > if stacked { 180.0 } else { 104.0 } && feed_rect.width() >= 290.0 {
+                    painter.text(pos2(center.x, y + if stacked { 162.0 } else { 86.0 }), Align2::CENTER_CENTER,
+                        t("Choose a prompt to edit it before sending."), style::medium(12.0), p.text_muted);
+                }
                 let mut x = center.x - 222.0;
                 let mut cy = y+48.0;
                 for (idx, (icon,label,prompt,w)) in choices.into_iter().enumerate() {
+                    let w = if stacked { 186.0_f32.min(feed_rect.width()-18.0) } else { w };
                     let cx = if stacked {center.x} else {x+w*0.5};
                     let r = Rect::from_center_size(pos2(cx,cy),vec2(w,32.0));
                     if stacked { cy += 39.0; } else { x += w+8.0; }
@@ -898,10 +905,12 @@ impl App {
                         .on_hover_cursor(CursorIcon::PointingHand);
                     #[cfg(debug_assertions)]
                     crate::devtest::record(format!("chat-starter-{idx}"),r);
-                    if resp.hovered() { painter.rect_filled(r,8,p.hover); }
+                    let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+                    if hover > 0.0 { painter.rect_filled(r,8,p.hover.gamma_multiply(hover)); }
                     painter.rect_stroke(r,8,Stroke::new(1.0,p.border),StrokeKind::Inside);
                     painter.text(r.left_center()+vec2(21.0,0.0),Align2::CENTER_CENTER,icon,style::icon_font(15.0),p.text_muted);
-                    painter.text(r.left_center()+vec2(36.0,0.0),Align2::LEFT_CENTER,label,style::medium(13.0),p.text);
+                    truncated_label(&painter, r.left_center()+vec2(36.0,0.0), w-43.0, label, style::medium(13.0), p.text);
+                    let resp = resp.on_hover_text(prompt);
                     if resp.clicked() {
                         if !chat.composer_text.is_empty() { chat.composer_text.push('\n'); }
                         chat.composer_text.push_str(prompt);
@@ -921,7 +930,7 @@ impl App {
         // Only gather image thumbnails when the conversation actually has attached images.
         let has_images = self.chats.get(&pane_id).is_some_and(|c| {
             c.items.iter().any(|it| match it {
-                ChatItem::User { attachments, .. } => attachments.iter().any(|a| a.is_image),
+                ChatItem::User { attachments, .. } | ChatItem::Steer { attachments, .. } => attachments.iter().any(|a| a.is_image),
                 _ => false,
             })
         });
@@ -935,7 +944,7 @@ impl App {
                     c.items
                         .iter()
                         .flat_map(|it| match it {
-                            ChatItem::User { attachments, .. } => attachments.as_slice(),
+                            ChatItem::User { attachments, .. } | ChatItem::Steer { attachments, .. } => attachments.as_slice(),
                             _ => &[],
                         })
                         .filter(|a| a.is_image)
@@ -2326,6 +2335,7 @@ impl App {
 
         let total_q = q.questions.len();
         let Some(chat) = self.chats.get_mut(&pane_id) else { return };
+        let sending = chat.sending_answer(&q.request_id);
         let draft = &mut chat.question_draft;
         let active_step = draft.active_step.min(total_q - 1);
         let mut focused_opt = draft.focused_opt;
@@ -2353,7 +2363,7 @@ impl App {
         // Keyboard arrow navigation (`↑` / `↓` / `←` / `→` + `Enter`, plus `1–6` / `Space` when
         // composer isn't focused). Runs BEFORE composer TextEdit so empty-composer arrows move
         // directly through choices just like TUI menus!
-        if kb_nav_active && opt_count > 0 {
+        if !sending && kb_nav_active && opt_count > 0 {
             let mut moved_focus: Option<usize> = None;
             let mut picked_idx: Option<usize> = None;
             let mut step_delta: i32 = 0;
@@ -2423,6 +2433,7 @@ impl App {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
 
+                if sending { ui.disable(); }
                 // Top Step Strip when multiple questions exist (1 / 3, clickable step pills + mode hint).
                 if total_q > 1 {
                     ui.horizontal_wrapped(|ui| {
@@ -2492,7 +2503,9 @@ impl App {
                         );
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let hint = if qi.multi_select {
+                            let hint = if sending {
+                                t("Sending answer…")
+                            } else if qi.multi_select {
                                 t("Select one or more")
                             } else {
                                 t("Choose or type")
@@ -2510,7 +2523,8 @@ impl App {
                 // Question Prompt Row (wrapped cleanly, never overflows)
                 if total_q == 1 {
                     ui.horizontal_top(|ui| {
-                        let hint = if ui.available_width() < 260.0 { "" }
+                        let hint = if sending { t("Sending answer…") }
+                            else if ui.available_width() < 260.0 { "" }
                             else if qi.multi_select { t("Select one or more") } else { t("Choose or type") };
                         let hint_g = ui.painter().layout_no_wrap(hint.to_string(), FontId::proportional(11.5), p.text_faint);
                         let prompt_w = (ui.available_width() - hint_g.size().x - 16.0).max(1.0);
@@ -2780,6 +2794,7 @@ impl App {
             ui.ctx().request_repaint();
         }
 
+        if sending { return; }
         if let Some(h) = hovered_opt
             && let Some(chat) = self.chats.get_mut(&pane_id)
         {
@@ -3780,7 +3795,7 @@ fn load_prompt_into_composer(
         && prev_atts.iter().zip(&attachments).all(|(a, b)| a.path == b.path);
     if (!prev_text.is_empty() || !prev_atts.is_empty()) && !same_draft {
         // A displaced draft has never been submitted. Require explicit resume.
-        chat.queue_paused = true;
+        chat.queue_mode = crate::chat::QueueMode::NeedsResume;
         chat.queued_prompts.push_back(crate::chat::QueuedPrompt {
             text: prev_text,
             attachments: prev_atts,
@@ -4269,6 +4284,27 @@ fn user_bubble_width(col_w: f32) -> f32 {
     (col_w * 0.78).clamp(80.0, 510.0)
 }
 
+/// A quiet, right-aligned caption keeps in-turn guidance distinct from a new turn.
+fn steer_caption(ui: &mut Ui, col_w: f32, question: Option<&str>, p: &style::Palette) {
+    let (icon, label, tip) = match question {
+        Some(q) => (icons::ARROW_U_UP_LEFT, q, q),
+        None => (icons::ARROW_ELBOW_LEFT_UP, t("Steer"), t("Sent during the current turn")),
+    };
+    let (row, _) = ui.allocate_exact_size(vec2(col_w, 17.0), Sense::hover());
+    let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), style::medium(11.5), p.text_muted);
+    let available = (user_bubble_width(col_w).min(col_w) - 24.0).max(1.0);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(available);
+    let galley = ui.painter().layout_job(job);
+    let origin = row.right_center() - vec2(galley.size().x + 4.0, galley.size().y * 0.5);
+    let r = Rect::from_min_max(pos2(origin.x - 19.0, row.top()), row.max);
+    let pt = ui.painter_at(row);
+    pt.text(r.left_center() + vec2(7.0, 0.0), Align2::CENTER_CENTER, icon, style::icon_font(13.0), p.text_muted);
+    pt.galley(origin, galley, p.text_muted);
+    ui.interact(r, ui.next_auto_id().with("steer-caption"), Sense::hover()).on_hover_text(tip);
+    #[cfg(debug_assertions)]
+    crate::devtest::record(if question.is_some() { "chat-answer-caption" } else { "chat-steer-caption" }, r);
+}
+
 struct FeedRow {
     start: usize,
     end: usize,
@@ -4329,13 +4365,15 @@ fn build_feed_rows(chat: &ChatSession, col_w: f32, width_key: u32, font_size: f3
                 };
                 (e, gid, sig, h)
             }
-            ChatItem::User { id, text, attachments } => {
+            ChatItem::User { id, text, attachments } | ChatItem::Steer { id, text, attachments, .. } => {
                 let sig = (text.len() as u64) ^ ((attachments.len() as u64) << 32);
                 let lines = (text.len() as f32 / user_chars).ceil().max(1.0);
                 let images = attachments.iter().filter(|a| a.is_image).count();
                 let strip = if images > 0 { ATTACHMENT_SIDE + 5.0 } else { 0.0 };
-                let h = 20.0 + lines * font_size * 1.5 + strip + (attachments.len() - images) as f32 * 31.0;
-                (i + 1, *id, sig, h)
+                let steer = matches!(chat.items[i], ChatItem::Steer { .. });
+                let bubble = if text.is_empty() { 0.0 } else { 20.0 + lines * font_size * 1.5 };
+                let h = bubble + strip + (attachments.len() - images) as f32 * 31.0;
+                (i + 1, *id, sig ^ (u64::from(steer) << 63), h + if steer { 22.0 } else { 0.0 })
             }
             ChatItem::Assistant { id, text, done, .. } => {
                 let sig = (text.len() as u64) ^ (if *done { 1 << 63 } else { 0 });
@@ -4351,7 +4389,7 @@ fn build_feed_rows(chat: &ChatSession, col_w: f32, width_key: u32, font_size: f3
                 let sig = (groups.len() as u64) ^ (if *loading { 1 << 63 } else { 0 });
                 (i + 1, *id, sig, 160.0)
             }
-            ChatItem::SystemNote { id, text, .. } | ChatItem::Steer { id, text } => {
+            ChatItem::SystemNote { id, text, .. } => {
                 let sig = text.len() as u64;
                 let lines = (text.len() as f32 / chars_per_line).ceil().max(1.0);
                 (i + 1, *id, sig, 24.0 + lines * 18.0)
@@ -4359,7 +4397,7 @@ fn build_feed_rows(chat: &ChatSession, col_w: f32, width_key: u32, font_size: f3
         };
 
         // Text wrapping and line heights also depend on the chat point size.
-        let sig = if matches!(chat.items[start], ChatItem::User { .. } | ChatItem::Assistant { .. }) {
+        let sig = if matches!(chat.items[start], ChatItem::User { .. } | ChatItem::Steer { .. } | ChatItem::Assistant { .. }) {
             sig ^ (u64::from(font_size.to_bits()) << 16)
         } else {
             sig
@@ -4586,7 +4624,7 @@ fn render_single_chat_row(
         ui.add_space(4.0);
     }
     match &chat.items[i] {
-            ChatItem::User { id, text, attachments } => {
+            ChatItem::User { id, text, attachments } | ChatItem::Steer { id, text, attachments, .. } => {
                 let item_id = *id;
                 let is_search_hit = active_search_id == Some(item_id);
                 // Cohesive right-aligned user turn: crisp image preview cards & file pills flush with
@@ -4594,10 +4632,17 @@ fn render_single_chat_row(
                 let text = text.clone();
                 let attachments: Vec<ChatAttachment> = attachments.clone();
                 let max_bubble_w = user_bubble_width(col_w);
+                let steer = match &chat.items[i] {
+                    ChatItem::Steer { question, .. } => Some(question.as_deref()),
+                    _ => None,
+                };
 
                 ui.vertical(|ui| {
                     ui.set_width(col_w);
                     ui.spacing_mut().item_spacing.y = 5.0;
+                    if let Some(question) = steer {
+                        steer_caption(ui, col_w, question, p);
+                    }
 
                     if !attachments.is_empty() {
                         let mut img_atts = Vec::new();
@@ -4716,7 +4761,9 @@ fn render_single_chat_row(
                             rich_text::user_bubble(ui, &text, col_w, font_size, p, &mut actions_out.clicked_link)
                         };
                         #[cfg(debug_assertions)]
-                        if i == 0 {
+                        if steer.is_some() {
+                            crate::devtest::record("chat-steer-bubble", bubble_r);
+                        } else if i == 0 {
                             crate::devtest::record("chat-user-bubble-0", bubble_r);
                         }
                         let just_copied = chat
@@ -5287,17 +5334,6 @@ fn render_single_chat_row(
                     });
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
                 }
-            }
-            ChatItem::Steer { id, text } => {
-                let color = if active_search_id == Some(*id) { p.warn } else { p.accent_text };
-                let block = ui.horizontal_top(|ui| {
-                    ui.add_space(10.0);
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(t("Steered")).font(style::medium(11.0)).color(color));
-                        ui.label(RichText::new(text).font(FontId::proportional(font_size)).color(p.text));
-                    });
-                }).response.rect;
-                ui.painter().vline(block.left()+1.0,block.y_range(),Stroke::new(2.0,color));
             }
             ChatItem::ResolvedTrace { ok, label, detail, .. } => {
                 ui.horizontal_wrapped(|ui| {

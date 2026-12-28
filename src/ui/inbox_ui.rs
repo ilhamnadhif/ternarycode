@@ -591,7 +591,7 @@ impl App {
                 project: self.project_label(pane.project),
                 letters: project.letters(),
                 color: project.color32(),
-                agent: pane.tracker.agent.or(pane.last_agent),
+                agent: self.pane_avatar(pane.id),
                 what,
                 age: status::short_age(item.since),
             });
@@ -710,7 +710,7 @@ impl App {
         if room(x) > 60.0 {
             painter.text(pos2(x + 5.0, cy), Align2::CENTER_CENTER, icons::CARET_RIGHT, style::icon_font(10.0), p.text_faint);
             x += 10.0 + 8.0;
-            paint_avatar(&painter, Rect::from_min_size(pos2(x, cy - 8.0), vec2(16.0, 16.0)), agent, &p);
+            paint_avatar(&painter, Rect::from_min_size(pos2(x, cy - 8.0), vec2(16.0, 16.0)), self.pane_avatar(item.pane), &p);
             x += 16.0 + 8.0;
             let g = one_line(&painter, &task, style::semibold(style::HEADING), p.text_muted, room(x));
             painter.galley(pos2(x, cy - g.size().y / 2.0), g, p.text_muted);

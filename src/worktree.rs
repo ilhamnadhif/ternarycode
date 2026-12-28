@@ -658,7 +658,7 @@ impl App {
         }
         let mut settings = made.chat.unwrap_or_default();
         if let Some(agent) = settings.agent.or_else(|| preset.as_ref().and_then(|p| p.agent)) {
-            if !tc_chat::supported(agent) {
+            if !tc_chat::interactive(agent) {
                 self.toast_err(t("Choose a native chat provider for the worktree.").into());
                 self.mark_dirty();
                 return;

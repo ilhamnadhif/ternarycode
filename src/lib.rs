@@ -63,6 +63,7 @@ mod inline_agents;
 pub mod pane;
 pub mod paths;
 pub mod platform;
+mod profile_secrets;
 pub mod profiles;
 pub mod project;
 pub mod prompt_answer;

@@ -241,7 +241,7 @@ impl App {
                             continue;
                         }
                         let Some(x) = self.panes.get(&pane) else { continue };
-                        it = Item::new(Lead::Agent(Some(s.agent)), s.title.clone(), Action::FocusPane(pane));
+                        it = Item::new(Lead::Agent(self.pane_avatar(pane)), s.title.clone(), Action::FocusPane(pane));
                         it.detail = project.clone();
                         it.right = Right::Live(status::short_age(x.tracker.since), x.tracker.status);
                         it.preview = Preview::Pane(pane);
@@ -447,7 +447,7 @@ impl App {
                 it.detail = preset.command.clone();
                 it.mono_detail = true;
                 it.right = Right::Word(match preset.agent {
-                    Some(a) if tc_chat::supported(a) && matches!(preset.id.as_str(), "codex" | "claude" | "antigravity") => t("Chat UI").to_string(),
+                    Some(a) if tc_chat::interactive(a) && matches!(preset.id.as_str(), "codex" | "claude" | "antigravity" | "copilot" | "opencode") => t("Chat UI").to_string(),
                     other => self.hooks_note(other.unwrap_or(AgentKind::Custom)),
                 });
                 it.group = tf("Run agent in {}", &[&project]);

@@ -127,7 +127,7 @@ pub fn classify(agent: AgentKind, event: &str, kind: Option<&str>) -> Option<Hoo
             _ => None,
         },
         // A plain vocabulary for agents without their own (documented for custom presets).
-        AgentKind::Custom => match event {
+        AgentKind::Copilot | AgentKind::Custom => match event {
             "start" => Some(SessionStart),
             "working" => Some(Working),
             "needs-input" => Some(NeedsInput),

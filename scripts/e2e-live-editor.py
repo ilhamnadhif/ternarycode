@@ -97,7 +97,7 @@ def main():
     with sqlite3.connect(p / "prices.sqlite") as db:
         db.executescript("CREATE TABLE prices(name, total); INSERT INTO prices VALUES ('Tea', 100), ('Coffee', 50);")
     steps = [
-        "sleep 900", f"action add-project {p}", "sleep 1300",
+        "sleep 900", f"action add-project-shell {p}", "sleep 1300",
         r"keys clear; for i in 1 2 3 4 5 6 7 8; do echo '[Preview](hero banner.png)'; done\r",
         "wait-screen Preview", "sleep 300", "mouse move pane:2@0.055,0.06", "sleep 1200", "shot hover",
         "mouse cmd-move pane:2@0.055,0.06", "mouse cmd-down pane:2@0.055,0.06", "mouse cmd-up pane:2@0.055,0.06",

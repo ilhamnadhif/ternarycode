@@ -110,7 +110,8 @@ pub(super) fn toolbar(ui: &Ui, pane: PaneId, c: &ChatSession, bar: Rect, tr: &mu
     let running = c.turn_state.is_busy() && !c.can_reply_directly();
     let queue = c.should_queue() && !c.can_reply_directly();
     let can_send = !c.composer_text.trim().is_empty() || !c.attachments.is_empty();
-    let steer = c.can_steer() && !crate::chat::is_local_chat_command(&c.composer_text);
+    let show_steer = c.capabilities.supports_steer;
+    let blocker = c.steer_prompt_blocker(&c.composer_text, &c.attachments);
     let blue = if p.is_dark() { Color32::from_rgb(46,115,237) } else { Color32::from_rgb(23,102,233) };
     let mut end = bar.right();
     if running || !queue {
@@ -135,7 +136,7 @@ pub(super) fn toolbar(ui: &Ui, pane: PaneId, c: &ChatSession, bar: Rect, tr: &mu
         let keys = bar.width() >= 470.0;
         let mac = cfg!(target_os="macos");
         for secondary in [false, true] {
-            if secondary && (!steer || bar.width() < 188.0) { break; }
+            if secondary && (!show_steer || bar.width() < 140.0) { break; }
             let (tag, label, tip) = if secondary {
                 ("chat-btn-steer",t("Steer"),if mac { t("Guide this turn (Cmd+Enter)") } else { t("Guide this turn (Ctrl+Enter)") })
             } else {
@@ -145,14 +146,25 @@ pub(super) fn toolbar(ui: &Ui, pane: PaneId, c: &ChatSession, bar: Rect, tr: &mu
             let w = (pt.layout_no_wrap(label.into(),style::medium(size),p.text).size().x+20.0+key_w)
                 .min((end-bar.left()-52.0).max(24.0));
             let r = centered(end-w,y,w,side);
-            let resp = button(ui,pane,tag,r,false).on_hover_text(tip);
+            #[cfg(debug_assertions)]
+            if secondary && c.steer_unavailable().is_none() {
+                crate::devtest::record("chat-steer-ready", r);
+            }
+            let disabled = secondary && blocker.is_some();
+            let resp = if secondary && let Some(reason) = blocker {
+                #[cfg(debug_assertions)]
+                crate::devtest::record("chat-steer-disabled", r);
+                ui.interact(r,Id::new((tag,pane)),Sense::hover()).on_hover_text(reason)
+            } else {
+                button(ui,pane,tag,r,false).on_hover_text(tip)
+            };
             if secondary {
-                clicked.steer = resp.clicked() && can_send;
+                clicked.steer = resp.clicked() && !disabled;
             } else {
                 clicked.send = resp.clicked() && can_send;
                 pt.rect_filled(r,9,if can_send { blue } else { p.subtle });
             }
-            let col = if !can_send { p.text_faint } else if secondary { p.text } else { Color32::WHITE };
+            let col = if disabled { p.text_muted } else if !can_send { p.text_faint } else if secondary { p.text } else { Color32::WHITE };
             if w < 48.0 {
                 pt.text(r.center(),Align2::CENTER_CENTER,if secondary { icons::LIGHTNING } else { icons::LIST },style::icon_font(16.0),col);
             } else {
@@ -556,7 +568,7 @@ pub(super) fn queue_shelf(ui: &mut Ui, pane: PaneId, c: &mut ChatSession, rect: 
     let radius = CornerRadius { nw: 14, ne: 14, sw: 4, se: 4 };
     pt.rect_filled(rect,radius,fill);
     pt.rect_stroke(rect,radius,Stroke::new(1.0,p.border),StrokeKind::Inside);
-    let paused = c.queue_paused || !c.turn_state.is_busy() || c.can_reply_directly();
+    let paused = c.queue_is_paused();
     let pending = c.steering_row();
     let can_resume = writable && !c.turn_state.is_busy() && c.queue_edit.is_none() && pending.is_none();
     let y = rect.top()+19.0;
@@ -590,7 +602,9 @@ pub(super) fn queue_shelf(ui: &mut Ui, pane: PaneId, c: &mut ChatSession, rect: 
     }
     let mut x = mid.x+13.0;
     if fold.width() > 140.0 {
-        let title = if paused { t("Queue paused") } else { t("Up next") };
+        let title = if paused { t("Queue paused") }
+            else if c.pending_question.is_some() { t("After reply") }
+            else { t("Up next") };
         x = pt.text(pos2(x,y),Align2::LEFT_CENTER,title,style::semibold(12.0),fg).right()+7.0;
     }
     let count = pt.layout_no_wrap(c.queued_prompts.len().to_string(),style::medium(11.0),p.text_muted);
@@ -627,15 +641,24 @@ pub(super) fn queue_shelf(ui: &mut Ui, pane: PaneId, c: &mut ChatSession, rect: 
             if pending == Some(ix) {
                 end -= 27.0;
                 crate::ui::status::paint_spinner(&pt,pos2(end+12.0,y),13.0,p.accent_text);
-            } else if writable && c.can_steer_row(ix) {
+            } else if writable && c.capabilities.supports_steer && !editing {
                 let full = r.width() >= 270.0;
                 let w = if full { 60.0 } else { 26.0 };
                 let steer = centered(end-w-3.0,y,w,25.0);
                 end = steer.left();
-                let resp = button(ui,pane,&format!("chat-queue-steer-{ix}"),steer,false)
-                    .on_hover_text(t("Send this message to the active turn now"));
-                if resp.clicked() { action = Some(QueueAction::Steer(ix)); }
-                let color = if resp.hovered() { p.accent_text } else { p.text_muted };
+                let blocked = if c.queue_edit.is_some() { Some(t("Finish editing the queue first.")) }
+                    else { c.steer_prompt_blocker(&q.text, &q.attachments) };
+                let color = if let Some(reason) = blocked {
+                    ui.interact(steer,Id::new(("queue-steer-disabled",pane,ix)),Sense::hover()).on_hover_text(reason);
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record(format!("chat-queue-steer-disabled-{ix}"), steer);
+                    p.text_faint
+                } else {
+                    let resp = button(ui,pane,&format!("chat-queue-steer-{ix}"),steer,false)
+                        .on_hover_text(t("Send this message to the active turn now"));
+                    if resp.clicked() { action = Some(QueueAction::Steer(ix)); }
+                    if resp.hovered() { p.accent_text } else { p.text_muted }
+                };
                 let anchor = if full { steer.left_center()+vec2(12.0,0.0) } else { steer.center() };
                 pt.text(anchor,Align2::CENTER_CENTER,icons::ARROW_ELBOW_LEFT_UP,style::icon_font(14.0),color);
                 if full { pt.text(anchor+vec2(10.0,0.0),Align2::LEFT_CENTER,t("Steer"),style::medium(12.0),color); }

@@ -1,6 +1,8 @@
 //! egui user interface.
 
 pub mod agent_logo;
+mod analytics;
+mod project_home;
 pub mod automations_ui;
 pub mod caption;
 pub mod chat_autocomplete;

@@ -129,6 +129,7 @@ pub struct Review {
     pub new_dirs: Vec<(String, usize)>,
     pub dir_of: Vec<Option<usize>>,
     pub folded: HashSet<usize>,
+    reviewed: HashSet<usize>,
     /// Files that differ from the last commit: the ones the commit box can take.
     pub uncommitted: HashSet<String>,
     /// The last commit's short id ("Since last commit · HEAD 1a2b3c4").
@@ -291,6 +292,7 @@ impl App {
             new_dirs: Vec::new(),
             dir_of: Vec::new(),
             folded: HashSet::new(),
+            reviewed: HashSet::new(),
             uncommitted: HashSet::new(),
             head_short: None,
         });
@@ -437,6 +439,7 @@ impl App {
                 r.fell_back = fell_back;
                 match files {
                     Ok(f) => {
+                        r.reviewed.clear();
                         r.files = f;
                         r.from = Some(from);
                         r.to = Some(to);
@@ -1295,6 +1298,12 @@ impl App {
         {
             r.folded.insert(d);
         }
+        if let Some(i) = asks.toggle_reviewed
+            && let Some(r) = self.review.as_mut()
+            && i < r.files.len() && !r.loading && !r.reviewed.remove(&i)
+        {
+            r.reviewed.insert(i);
+        }
         if let Some(i) = asks.toggle_in
             && let Some(r) = self.review.as_ref()
             && let Some(f) = r.files.get(i)
@@ -1410,6 +1419,14 @@ impl App {
                         Some((d, n)) => (d.to_string(), n.to_string()),
                         None => (String::new(), rel.clone()),
                     };
+                    let reviewed = r.reviewed.contains(i);
+                    let name = if reviewed { format!("✓ {name}") } else { name };
+                    resp.context_menu(|ui| {
+                        if ui.button(if reviewed { t("Mark unread") } else { t("Mark reviewed") }).clicked() {
+                            asks.toggle_reviewed = Some(*i);
+                            ui.close();
+                        }
+                    });
                     let sub = match &f.old_path {
                         Some(old) => format!("← {old}"),
                         None => folder,
@@ -1492,6 +1509,20 @@ impl App {
                     crate::devtest::record("review-open", open.rect);
                     if open.on_hover_text(format!("{}   ↵", t("Open in editor"))).clicked() {
                         asks.open = true;
+                    }
+                }
+                if inner.width() > if wide { 500.0 } else { 240.0 } {
+                    let checked = r.reviewed.contains(&r.selected);
+                    let count = format!("{}/{}", r.reviewed.len(), r.files.len());
+                    let tip = if checked { t("Mark unread") } else { t("Mark reviewed") };
+                    let mark = kit::icon_button_ex(ui, icons::CHECK_CIRCLE, &format!("{tip} · {count}"), checked, 26.0);
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record(if checked { "review-marked" } else { "review-mark" }, mark.rect);
+                    if mark.clicked() {
+                        asks.toggle_reviewed = Some(r.selected);
+                    }
+                    if inner.width() > 700.0 {
+                        ui.label(RichText::new(count).font(style::mono(style::DATA)).color(p.text_muted));
                     }
                 }
                 if hunks > 1 {
@@ -1597,7 +1628,12 @@ impl App {
             let right_edge = ui
                 .scope_builder(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let send = kit::button_ex(ui, kit::Kind::Primary, Some(icons::PAPER_PLANE_TILT), t("Send to agent"), true);
+                    let compact = inner.width() < 430.0;
+                    let send = if compact {
+                        kit::icon_button_ex(ui, icons::PAPER_PLANE_TILT, t("Send to agent"), false, 26.0)
+                    } else {
+                        kit::button_ex(ui, kit::Kind::Primary, Some(icons::PAPER_PLANE_TILT), t("Send to agent"), true)
+                    };
                     #[cfg(debug_assertions)]
                     crate::devtest::record("review-comments-send", send.rect);
                     if send.on_hover_text(t("Send all review comments to the active agent")).clicked() {
@@ -1606,10 +1642,16 @@ impl App {
                     let insert = kit::button_ex(ui, kit::Kind::Secondary, None, t("Insert"), true);
                     #[cfg(debug_assertions)]
                     crate::devtest::record("review-comments-insert", insert.rect);
-                    if insert.on_hover_text(t("Insert review comments into terminal without pressing Enter")).clicked() {
+                    if insert.on_hover_text(t("Insert review comments into the agent without sending")).clicked() {
                         send_comments = Some(false);
                     }
-                    let clear = kit::button_ex(ui, kit::Kind::Ghost, None, t("Clear"), true);
+                    let copy = kit::icon_button_ex(ui, icons::COPY, t("Copy all review comments"), false, 26.0);
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record("review-comments-copy", copy.rect);
+                    if copy.clicked() && let Some(list) = self.diff_comments.get(&project) {
+                        ui.ctx().copy_text(format_diff_comments_prompt(list));
+                    }
+                    let clear = kit::icon_button_ex(ui, icons::TRASH, t("Clear all comments"), false, 26.0);
                     if clear.clicked() {
                         clear_comments = true;
                     }
@@ -1795,10 +1837,9 @@ impl App {
         };
         let target = self
             .ship_agent_pane(project)
-            .map(|(id, _)| id)
-            .or_else(|| self.project(project).and_then(crate::project::Project::current_pane));
+            .map(|(id, _)| id);
         let Some(target) = target else {
-            self.toast_err(t("No terminal pane available to receive review comments.").to_string());
+            self.toast_err(t("Open an agent to receive review comments, or copy them to the clipboard.").to_string());
             return;
         };
         let prompt = format_diff_comments_prompt(&comments);
@@ -2063,6 +2104,7 @@ pub(super) const BARS_W: f32 = 5.0 * 6.0 + 4.0 * 2.0;
 struct Asks {
     select: Option<usize>,
     toggle_in: Option<usize>,
+    toggle_reviewed: Option<usize>,
     fold: Option<usize>,
     switch: Option<Base>,
     checkpoint: Option<Option<u64>>,

@@ -949,7 +949,7 @@ pub async fn run(
                             }));
                         }
                     }
-                    ChatCommand::Steer { turn_id, text } => {
+                    ChatCommand::Steer { turn_id, text, attachments } => {
                         let id = next_id();
                         if let Some(tid) = thread_id.as_deref()
                             && current_turn_id.as_ref() == Some(&turn_id)
@@ -958,7 +958,7 @@ pub async fn run(
                                 "jsonrpc": "2.0", "id": id, "method": "turn/steer",
                                 "params": {
                                     "threadId": tid, "expectedTurnId": turn_id,
-                                    "input": [{ "type": "text", "text": text }]
+                                    "input": turn_input(&text, &attachments)
                                 }
                             }))
                         {
@@ -1102,16 +1102,11 @@ fn codex_sandbox_mode(mode: Option<&str>) -> &'static str {
     }
 }
 
-fn send_turn_start(
-    proc: &NdjsonProcess,
-    id: i64,
-    thread_id: &str,
-    pp: &PendingPrompt,
-    cwd: &str,
-) -> bool {
+// The Codex protocol accepts the same UserInput array on start and steer.
+fn turn_input(text: &str, attachments: &[ChatAttachment]) -> Vec<Value> {
     let mut input_items = Vec::new();
     let mut extra_files = Vec::new();
-    for att in &pp.attachments {
+    for att in attachments {
         if att.is_image {
             input_items.push(json!({
                 "type": "localImage",
@@ -1122,22 +1117,32 @@ fn send_turn_start(
         }
     }
     let final_text = if extra_files.is_empty() {
-        pp.text.clone()
-    } else if pp.text.trim().is_empty() {
+        text.to_owned()
+    } else if text.trim().is_empty() {
         extra_files.iter().map(|p| format!("@{p}")).collect::<Vec<_>>().join(" ")
     } else {
         format!(
             "{}\n\nAttached files:\n{}",
-            pp.text,
+            text,
             extra_files.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n")
         )
     };
     input_items.push(json!({ "type": "text", "text": final_text }));
 
+    input_items
+}
+
+fn send_turn_start(
+    proc: &NdjsonProcess,
+    id: i64,
+    thread_id: &str,
+    pp: &PendingPrompt,
+    cwd: &str,
+) -> bool {
     let mut params = json!({
         "threadId": thread_id,
         "cwd": cwd,
-        "input": input_items
+        "input": turn_input(&pp.text, &pp.attachments)
     });
     let clean_model = pp
         .model

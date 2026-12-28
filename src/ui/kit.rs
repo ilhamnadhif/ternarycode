@@ -1411,26 +1411,31 @@ pub fn menu_item(ui: &mut Ui, icon: Option<&str>, label: &str, keys: Option<&str
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
     if ui.is_rect_visible(rect) {
         let hovered = enabled && resp.hovered();
-        let painter = ui.painter();
+        let mut painter = ui.painter().clone();
+        // Disabled rows use muted ink. Undo just egui's extra opacity
+        // multiplier on this row, keeping popup fades and other widgets intact.
+        let alpha = ui.visuals().disabled_alpha();
+        if !enabled && alpha > 0.0 {
+            painter.set_opacity((painter.opacity() / alpha).min(1.0));
+        }
         if hovered {
             painter.rect_filled(rect, CornerRadius::same(6), p.subtle);
         }
-        let fade = |c: Color32| if enabled { c } else { c.gamma_multiply(0.45) };
-        let (text_c, icon_c, keys_c) = if danger {
+        let (text_c, icon_c, keys_c) = if !enabled {
+            (p.text_muted, p.text_muted, p.text_muted)
+        } else if danger {
             (p.err, p.err, p.text_faint)
         } else if hovered {
             (p.text, p.text, p.text_faint)
-        } else if !enabled {
-            (p.text_ghost, p.text_ghost, p.text_ghost)
         } else {
             (p.text, p.text_muted, p.text_faint)
         };
         if let Some(i) = icon {
-            painter.text(egui::pos2(rect.left() + 8.0 + 7.5, rect.center().y), Align2::CENTER_CENTER, i, style::icon_font(14.0), fade(icon_c));
+            painter.text(egui::pos2(rect.left() + 8.0 + 7.5, rect.center().y), Align2::CENTER_CENTER, i, style::icon_font(14.0), icon_c);
         }
-        painter.galley(egui::pos2(rect.left() + 32.0, rect.center().y - label_g.size().y / 2.0), label_g, fade(text_c));
+        painter.galley(egui::pos2(rect.left() + 32.0, rect.center().y - label_g.size().y / 2.0), label_g, text_c);
         if let Some(g) = keys_g {
-            painter.galley(egui::pos2(rect.right() - 8.0 - g.size().x, rect.center().y - g.size().y / 2.0), g, fade(keys_c));
+            painter.galley(egui::pos2(rect.right() - 8.0 - g.size().x, rect.center().y - g.size().y / 2.0), g, keys_c);
         }
     }
     resp

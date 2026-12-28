@@ -83,6 +83,9 @@ def scenario(folder, name):
     if name == "crash":
         first.update(resume=True, retries=1)
     jobs = [first]
+    if name == "analytics":
+        jobs.append(dict(title="Check", sandbox="read_only", depends_on=[1],
+                         prompt="Read the first task report from this message and call agent_report state done with the same code."))
     if name == "daily":
         jobs.append(dict(title="Held", prompt=prompt))
     result = call("agent_spawn", **args, tasks=jobs)
@@ -102,6 +105,10 @@ def scenario(folder, name):
         workers = result["workers"]
         source = workers[0]
         print([w["state"] for w in workers], flush=True)
+        if name == "analytics" and all(w["state"] == "done" for w in workers):
+            assert len(workers) == 2 and all(w["report"] == code for w in workers)
+            (folder / "passed").touch()
+            return
         if name == "gates":
             if source["state"] == "blocked" and not corrected:
                 assert "missing.txt" in source["job"]["issue"] and workers[1]["state"] == "queued"
@@ -264,7 +271,7 @@ def run(recover=False, case=None):
         settings["delegation"] = dict(recover=True, parallel=1, daily_tokens=1 if case == "daily" else 0)
     (data / "settings.json").write_text(json.dumps(settings))
     command = shlex.join([sys.executable, str(Path(__file__).resolve()), str(folder)])
-    steps = ["sleep 1300", f"action add-project {project}", "sleep 1600",
+    steps = ["sleep 1300", f"action add-project-shell {project}", "sleep 1600",
              f"pane-input {command} > {folder}/result 2>&1\\r", f"wait-file {folder}/finished",
              "sleep 1500", "shot workers"]
     if case == "cleanup":
@@ -273,6 +280,10 @@ def run(recover=False, case=None):
                   "sleep 500", "shot cleanup", "click dialog-ok", "wait-toast Tests passed", "sleep 1800", "quit"]
     elif case == "crash":
         steps = steps[:4] + ["sleep 85000", "quit"]
+    elif case == "analytics":
+        steps += ["action settings", "sleep 500", "click settings:Analytics", "wait-shown analytics-summary",
+                  "sleep 700", "shot analytics", "key esc", "sleep 400", "restart-in-place", "sleep 2500",
+                  "action settings", "sleep 500", "click settings:Analytics", "wait-shown analytics-summary", "quit"]
     elif case:
         steps.append("quit")
     elif recover:
@@ -299,6 +310,10 @@ def run(recover=False, case=None):
     assert (folder / "passed").exists()
     projects = json.loads((data / "workspace.json").read_text())["projects"]
     if case:
+        if case == "analytics":
+            ws = json.loads((data / "workspace.json").read_text())
+            rows = [r for day in ws["worker_history"].values() for r in day.values()]
+            assert sum(r["passed"] for r in rows) == 2 and sum(r["tokens"] for r in rows) > 0, rows
         if case == "cleanup":
             assert not Path((folder / "checkout").read_text()).exists()
             assert (project / "note.txt").read_text().strip() == (folder / "code").read_text()
@@ -309,7 +324,10 @@ def run(recover=False, case=None):
     assert len(children) == 2 and all(p["panes"][0]["worker"]["parent"] == 2 for p in children)
     if recover:
         assert {p["panes"][0]["worker_job"]["state"] for p in children} == {"done", "budget"}
-        print("PASS: automatic reconnect, one retry and budget enforcement")
+        ws = json.loads((data / "workspace.json").read_text())
+        rows = [r for day in ws["worker_history"].values() for r in day.values()]
+        assert sum(r["passed"] for r in rows) == sum(r["failed"] for r in rows) == 1, rows
+        print("PASS: automatic reconnect, one retry, budget enforcement and one outcome per assignment")
         return
     jobs = {p["panes"][0]["id"]:p["panes"][0]["worker_job"] for p in children}
     assert jobs[4]["state"] == "done" and jobs[6]["state"] == "paused" and jobs[6]["pending"]
@@ -343,7 +361,7 @@ def run(recover=False, case=None):
 if __name__ == "__main__":
     if sys.argv[1:] == ["--recover"]:
         run(recover=True)
-    elif len(sys.argv) == 2 and sys.argv[1] in ("--crash","--gates","--daily","--cleanup"):
+    elif len(sys.argv) == 2 and sys.argv[1] in ("--crash","--gates","--daily","--cleanup","--analytics"):
         run(case=sys.argv[1][2:])
     elif len(sys.argv) == 2 and Path(sys.argv[1]).is_dir():
         directory = Path(sys.argv[1])
@@ -354,4 +372,4 @@ if __name__ == "__main__":
     elif len(sys.argv) == 1:
         run()
     else:
-        raise SystemExit("usage: e2e-live-orchestration.py [--recover|--crash|--gates|--daily|--cleanup]")
+        raise SystemExit("usage: e2e-live-orchestration.py [--recover|--crash|--gates|--daily|--cleanup|--analytics]")

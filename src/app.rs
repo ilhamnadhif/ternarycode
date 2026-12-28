@@ -1449,6 +1449,7 @@ impl App {
     fn restore(&mut self, ctx: &egui::Context, live_terminals: &HashSet<PaneId>) {
         let ws: Workspace = tc_core::persist::load_json(&paths::workspace_file());
         self.team.usage = ws.worker_usage.clone();
+        self.team.history = ws.worker_history.clone();
         self.next_id = ws.next_id.max(1);
         self.view = ws.view;
         self.grid_columns = ws.grid_columns;
@@ -1519,7 +1520,7 @@ impl App {
                         }
                         chat.needs_rehydrate = chat.session_id.is_some();
                         // A removed or disabled account must never silently fall through to a different login.
-                        if !tc_chat::supported(agent) {
+                        if !tc_chat::interactive(agent) {
                             chat.last_error = Some(t("This saved provider has no native chat driver.").into());
                         } else if info.profile.as_ref().is_some_and(|id| !valid_profiles.iter()
                             .any(|p| &p.id == id && p.agent == agent && p.enabled)) {
@@ -1551,32 +1552,20 @@ impl App {
                     zoomed: None,
                 });
             }
-            if project.tabs.is_empty() {
-                let id = self.new_id();
-                let size = self.grid_in(&Layout::Pane(id), id);
-                let pane = Pane::new(id, project.id, project.path.clone(), size, &self.spawn_ctx(ctx, None), false);
-                self.panes.insert(id, pane);
-                project.tabs.push(Tab {
-                    layout: Layout::Pane(id),
-                    focused: id,
-                    title: None,
-                    zoomed: None,
-                });
-            }
-            project.active_tab = restored.active.min(project.tabs.len() - 1);
+            project.active_tab = restored.active.min(project.tabs.len().saturating_sub(1));
             self.team.restore(&project, &pane_info, project.parent.and_then(|id| owners.get(&id)).unwrap_or(&none), self.settings.delegation.recover);
             // Keep the old workspace format on disk, but don't mount a child as a tab.
             // Preserve unusual legacy splits and shell-owned workers as-is.
-            let mut focus = project.tabs[project.active_tab].focused;
+            let mut focus = project.current_pane();
             project.tabs.retain(|tab| {
                 let Layout::Pane(id) = tab.layout else { return true };
                 let Some(parent) = self.team.link(id).map(|w| w.parent) else { return true };
                 if !pane_info.contains_key(&parent) || !self.chats.contains_key(&parent) || !self.chats.contains_key(&id) { return true; }
                 self.team.hide_worker(id, self.chats[&parent].agents.completed_report(id));
-                if focus == id { focus = parent; }
+                if focus == Some(id) { focus = Some(parent); }
                 false
             });
-            project.active_tab = project.tab_of(focus).unwrap_or(0);
+            project.active_tab = focus.and_then(|id| project.tab_of(id)).unwrap_or(0);
             self.restore_branch_links(&project);
             // The panel's pages, asleep until shown: those saved in it (in its order), then those
             // taken out of tabs.
@@ -1630,6 +1619,7 @@ impl App {
         let secrets = self.known_profile_secrets();
         Workspace {
             worker_usage: self.team.usage.clone(),
+            worker_history: self.team.history.clone(),
             version: WORKSPACE_VERSION,
             projects: self
                 .projects
@@ -1655,9 +1645,8 @@ impl App {
                             preset: pane.preset.clone(),
                             profile: pane.active_profile.clone(),
                             mode: pane.mode,
-                            keep_terminal: pane.mode.is_terminal() && pane.last_agent.is_some()
-                                && (pane.preset.is_some() || self.team.link(pane.id).is_some()
-                                    || pane.last_agent.is_some_and(|a| !tc_chat::supported(a))),
+                            // A CLI detected inside a shell does not change the user's choice of tab.
+                            keep_terminal: pane.mode.is_terminal(),
                             chat: self.save_chat_with_timeline(pane.id, &secrets),
                             ..Default::default()
                         })
@@ -1942,7 +1931,7 @@ impl App {
         if self.team.read_only(id) { return false; }
         let Some(pane) = self.panes.get(&id) else { return false };
         if pane.mode == tc_core::model::PaneMode::Chat {
-            return self.chats.get(&id).is_some_and(|c| tc_chat::supported(c.agent));
+            return self.chats.get(&id).is_some_and(|c| tc_chat::interactive(c.agent));
         }
         self.terminal_prompt_target(id).is_some()
     }
@@ -3567,14 +3556,13 @@ impl App {
     // Run Agent uses the same ordering for opening, shortcuts and dispatch.
     // Keep all other presets available for the palette and existing sessions.
     pub fn run_agent_presets(&self) -> Vec<Preset> {
-        self.presets().into_iter().filter(|p| matches!(p.id.as_str(), "claude" | "codex" | "antigravity")).collect()
+        self.presets().into_iter().filter(|p| matches!(p.id.as_str(), "claude" | "codex" | "antigravity" | "copilot" | "opencode")).collect()
     }
 
     fn add_project(&mut self, ctx: &egui::Context, path: PathBuf) {
         let path = paths::canonical(&path);
         if let Some(existing) = self.projects.iter().find(|p| p.path == path).map(|p| p.id) {
-            self.active = Some(existing);
-            self.focus_request = self.current_pane();
+            self.dispatch(ctx, Action::SelectProject(existing));
             return;
         }
         if !path.is_dir() {
@@ -3584,21 +3572,13 @@ impl App {
         let id = self.new_id();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        let size = self.grid_in(&Layout::Pane(0), 0);
-        let pane = self.new_pane(ctx, id, path.clone(), size);
-        let mut project = Project::from_save(&tc_core::model::ProjectSave {
+        let project = Project::from_save(&tc_core::model::ProjectSave {
             id,
             name,
             path,
             color: (self.projects.len() % crate::project::COLORS.len()) as u8,
             ..Default::default()
         });
-        project.tabs = vec![Tab {
-            layout: Layout::Pane(pane),
-            focused: pane,
-            title: None,
-            zoomed: None,
-        }];
         self.watchers
             .watch(project.id, project.path.clone(), self.app_tx.clone(), ctx.clone());
         let project_path = project.path.clone();
@@ -3609,7 +3589,7 @@ impl App {
         self.refresh_project_sessions(id, project_path);
         self.active = Some(id);
         self.show_focus();
-        self.focus_request = Some(pane);
+        self.focus_request = None;
         self.mark_dirty();
     }
 
@@ -3719,6 +3699,7 @@ impl App {
     }
 
     pub(crate) fn drop_pane(&mut self, id: PaneId) {
+        self.remember_closed_session(id);
         self.drop_inline_children(id);
         self.detach_branch_links(id);
         self.team.remove(id);
@@ -3780,7 +3761,7 @@ impl App {
 
     fn split(&mut self, ctx: &egui::Context, dir: SplitDir) -> Option<PaneId> {
         // In the Grid, the tile typed into (its project need not be the open one).
-        let current = self.command_pane()?;
+        let Some(current) = self.command_pane() else { return self.new_tab(ctx) };
         let (project, cwd) = match self.panes.get(&current) {
             Some(p) => (p.project, p.cwd.clone()),
             // Beside a browser pane: a shell in the project's folder.
@@ -3813,7 +3794,7 @@ impl App {
         preset: &Preset, profile: Option<String>, settings: &tc_core::model::ChatPaneSave,
     ) -> PaneId {
         let agent = preset.agent.expect("native provider");
-        debug_assert!(tc_chat::supported(agent));
+        debug_assert!(tc_chat::interactive(agent));
         let id = self.new_id();
         let size = self.grid_in(&Layout::Pane(0), 0);
         let mut pane = Pane::new(id, project, cwd, size, &self.spawn_ctx(ctx, None), false);
@@ -3835,7 +3816,7 @@ impl App {
         &mut self, ctx: &egui::Context, project: ProjectId, agent: AgentKind,
         profile: Option<String>, session: Option<String>,
     ) -> Option<PaneId> {
-        if !tc_chat::supported(agent) { return None; }
+        if !tc_chat::interactive(agent) { return None; }
         let cwd = self.project(project)?.path.clone();
         if !cwd.is_dir() {
             self.toast_err(t("Project folder is unavailable.").into());
@@ -3932,35 +3913,10 @@ impl App {
             if tab.zoomed == Some(id) || tab.layout.panes().len() <= 1 {
                 tab.zoomed = None;
             }
-        } else if p.tabs.len() > 1 {
-            p.tabs.remove(tab_idx);
-            // The tab in view stays in view when one before it closes.
-            if tab_idx < p.active_tab {
-                p.active_tab -= 1;
-            }
-            p.active_tab = p.active_tab.min(p.tabs.len() - 1);
         } else {
-            // The project's last pane: keep the project, give it a fresh shell.
-            self.drop_pane(id);
-            let cwd = self.project(project_id).map(|p| p.path.clone()).unwrap_or_default();
-            let size = self.grid_in(&Layout::Pane(0), 0);
-            let new = self.new_pane(ctx, project_id, cwd, size);
-            if let Some(p) = self.project_mut(project_id) {
-                p.tabs[0] = Tab {
-                    layout: Layout::Pane(new),
-                    focused: new,
-                    title: None,
-                    zoomed: None,
-                };
-            }
-            if take_focus {
-                if in_focused_grid_tile {
-                    self.grid_focus = Some(new);
-                }
-                self.focus_request = Some(new);
-            }
-            self.mark_dirty();
-            return;
+            p.tabs.remove(tab_idx);
+            if tab_idx < p.active_tab { p.active_tab -= 1; }
+            p.active_tab = p.active_tab.min(p.tabs.len().saturating_sub(1));
         }
         self.drop_pane(id);
         if take_focus {
@@ -4098,8 +4054,8 @@ impl App {
             return;
         }
         if let Some(agent) = preset.agent {
-            if !tc_chat::supported(agent) {
-                self.toast_err(t("Native chat supports Codex, Claude Code and Antigravity.").into());
+            if !tc_chat::interactive(agent) {
+                self.toast_err(t("This provider is unavailable in native chat.").into());
                 return;
             }
             let Some(project) = self.command_project() else { return };
@@ -4276,7 +4232,7 @@ impl App {
                 AgentKind::Claude => "acceptEdits",
                 AgentKind::Codex => "on-request",
                 AgentKind::OpenCode => "build",
-                AgentKind::Gemini | AgentKind::Custom | AgentKind::Devin => "default",
+                AgentKind::Gemini | AgentKind::Copilot | AgentKind::Custom | AgentKind::Devin => "default",
             }
         }
         self.settings.skip_permissions.retain(|s| s != agent.slug());
@@ -4318,7 +4274,7 @@ impl App {
 
     fn resume(&mut self, ctx: &egui::Context, pane: PaneId) {
         if let Some((agent, _)) = self.panes.get(&pane).and_then(|p| p.resume.as_ref()) {
-            if !tc_chat::supported(*agent) {
+            if !tc_chat::interactive(*agent) {
                 self.toast_err(t("This saved provider has no native chat driver.").into());
                 return;
             }
@@ -5325,13 +5281,13 @@ impl App {
                     .and_then(|id| self.run_agent_presets().into_iter().find(|p| p.id == id))
                     .and_then(|p| p.agent)
                     .or_else(|| self.project(project)?.active_profile.as_deref()
-                        .and_then(|id| self.profile_by_id(id)).map(|p| p.agent).filter(|a| tc_chat::supported(*a)))
+                        .and_then(|id| self.profile_by_id(id)).map(|p| p.agent).filter(|a| tc_chat::interactive(*a)))
                     .unwrap_or(AgentKind::Codex);
                 self.create_native_tab(ctx, project, agent, None, None);
             }
             Action::ChatBranch(source) => { self.branch_chat(ctx, source); }
             Action::ChatProvider(pane, agent, model) => {
-                if !tc_chat::supported(agent) { return; }
+                if !tc_chat::interactive(agent) { return; }
                 let Some(c) = self.chats.get_mut(&pane) else { return };
                 c.active_popover = crate::chat::ChatPopover::None;
                 if c.agent == agent { return; }
@@ -5340,6 +5296,18 @@ impl App {
                     return;
                 }
                 let project = self.panes.get(&pane).map(|p| p.project);
+                if !crate::profiles::supports_profile(agent) || !crate::profiles::supports_profile(c.agent) {
+                    // A CLI login has no profile to switch. Preserve this conversation and its draft.
+                    if let Some(project) = project {
+                        if let Some((program, _)) = self.missing_agent(&self.preset_for_agent(agent)) {
+                            self.toast_err(tf("Install {} from Run agent first.", &[&program]));
+                        } else if let Some(id) = self.create_native_tab(ctx, project, agent, None, None)
+                            && let Some(model) = model {
+                            self.chat_select_model(id, model);
+                        }
+                    }
+                    return;
+                }
                 if let Some(target) = self.preferred_profile_for(agent, project) {
                     self.switch_pane_profile_and_resume(ctx, pane, &target.id, false);
                     if let Some(c) = self.chats.get(&pane)

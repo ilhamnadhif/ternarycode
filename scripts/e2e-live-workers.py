@@ -275,7 +275,7 @@ def main():
         settings = folder / "data/settings.json"
         settings.write_text(json.dumps({"worker_full_access": False, "browser_agents": not args.devin_parent,
                                         "browser_agent_ask": True, "browser_agent_sites": ["127.0.0.1"], "failover": {"mode": "manual"}}))
-        steps = ["sleep 1300", f"action add-project {folder}/project", "sleep 1600"]
+        steps = ["sleep 1300", f"action add-project-shell {folder}/project", "sleep 1600"]
         command = shlex.join([sys.executable, str(Path(__file__).resolve()), "--parent", temp, *sys.argv[1:]])
         env = dict(os.environ, TERNARYCODE_DATA_DIR=str(folder / "data"),
                    TERNARYCODE_DEV_WAIT="300" if args.roundtrip else "160")

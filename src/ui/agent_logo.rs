@@ -30,10 +30,19 @@ pub fn paint(painter: &egui::Painter, r: Rect, agent: AgentKind, ink: Color32, d
         AgentKind::Claude => ("claude", CLAUDE, CLAUDE_COLOR),
         AgentKind::Codex => ("openai", OPENAI, ink),
         AgentKind::Devin => ("devin", DEVIN, ink),
-        // Antigravity CLI (`agy`) replaced Gemini CLI: render Antigravity's logo in its own colours.
-        AgentKind::Antigravity | AgentKind::Gemini => ("antigravity", ANTIGRAVITY, Color32::WHITE),
+        AgentKind::Gemini => {
+            painter.text(r.center(), egui::Align2::CENTER_CENTER, super::icons::SPARKLE,
+                super::style::icon_font(r.height()), fade(Color32::from_rgb(80, 142, 242)));
+            return true;
+        }
+        AgentKind::Antigravity => ("antigravity", ANTIGRAVITY, Color32::WHITE),
         AgentKind::OpenCode => {
             opencode(painter, r, fade(ink));
+            return true;
+        }
+        AgentKind::Copilot => {
+            painter.text(r.center(), egui::Align2::CENTER_CENTER, super::icons::GITHUB_LOGO,
+                super::style::icon_font(r.height()), fade(ink));
             return true;
         }
         AgentKind::Custom => {

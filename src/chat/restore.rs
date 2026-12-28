@@ -86,6 +86,8 @@ pub(super) struct Row {
     sent: Option<String>,
     steer: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    question: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     metrics: Option<TurnMetrics>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     activity: Vec<Activity>,
@@ -140,14 +142,18 @@ fn prompt_row<'a>(rows: &mut HashMap<String, Vec<Row>>, text: &'a str) -> (&'a s
 
 impl ChatSession {
     pub(crate) fn save_input(&self, secrets: &[String]) -> Option<Value> {
-        if self.attachments.is_empty() && self.queued_prompts.is_empty() && self.items.is_empty()
+        let mut draft_files = files(&self.attachments);
+        if let Some(prompt) = self.unconfirmed_composer() {
+            draft_files.extend(files(&prompt.attachments));
+        }
+        if draft_files.is_empty() && self.queued_prompts.is_empty() && self.items.is_empty()
             && self.restored_rows.is_empty() && !self.context_usage.has_data() && self.plan.is_empty()
             && self.proposed_plan.is_none() { return None; }
         let redact = |s: &str| crate::profiles::redact_secrets(s, secrets);
         let mut plan = self.plan.clone();
         for step in &mut plan { step.label = redact(&step.label); }
         serde_json::to_value(Resume {
-            draft_files: files(&self.attachments),
+            draft_files,
             queue: self.queued_prompts.iter().map(|q| (q.text.clone(), files(&q.attachments))).collect(),
             collapsed: self.queue_collapsed,
             editing: self.queue_edit.clone(),
@@ -166,7 +172,7 @@ impl ChatSession {
         let Ok(saved) = serde_json::from_value::<Resume>(value.clone()) else { return };
         self.attachments = attachments(saved.draft_files);
         self.queued_prompts = saved.queue.into_iter().map(|(text, f)| QueuedPrompt { text, attachments: attachments(f) }).collect();
-        self.queue_paused = !self.queued_prompts.is_empty();
+        self.queue_mode = if self.queued_prompts.is_empty() { QueueMode::Automatic } else { QueueMode::NeedsResume };
         self.queue_collapsed = saved.collapsed;
         self.queue_edit = saved.editing.filter(|(index, _)| *index < self.queued_prompts.len());
         self.context_usage = saved.usage;
@@ -192,7 +198,11 @@ impl ChatSession {
                     key: key(true, visible(text)), files: files(attachments),
                     sent: self.sent_at.get(id).cloned(), ..Default::default()
                 }),
-                ChatItem::Steer { text, .. } => rows.push(Row { key: key(true, text), steer: true, ..Default::default() }),
+                ChatItem::Steer { text, attachments, question, .. } => rows.push(Row {
+                    key: key(true, visible(text)), files: files(attachments), steer: true,
+                    question: question.as_deref().map(|q| crate::profiles::redact_secrets(q, secrets).chars().take(256).collect()),
+                    ..Default::default()
+                }),
                 ChatItem::Assistant { text, metrics, .. } => rows.push(Row {
                     key: key(false, text), metrics: metrics.clone(), ..Default::default()
                 }),
@@ -246,9 +256,7 @@ impl ChatSession {
                     let (prompt, row) = prompt_row(&mut rows, visible(text));
                     *text = prompt.to_owned();
                     if let Some(saved) = row.as_ref() {
-                        if saved.steer {
-                            *item = ChatItem::Steer { id: *id, text: text.clone() };
-                        } else if !saved.files.is_empty() {
+                        if !saved.files.is_empty() {
                             let mut embedded = current.iter().filter(|a| a.is_image);
                             let mut restored = attachments(saved.files.clone());
                             for file in &mut restored {
@@ -257,6 +265,12 @@ impl ChatSession {
                                 }
                             }
                             *current = restored;
+                        }
+                        if saved.steer {
+                            *item = ChatItem::Steer {
+                                id: *id, text: std::mem::take(text), attachments: std::mem::take(current),
+                                question: saved.question.clone(),
+                            };
                         }
                     }
                     if matches!(item, ChatItem::User { .. }) { stamps.push(row.as_ref().and_then(|r| r.sent.clone())); }
@@ -333,7 +347,7 @@ mod tests {
         for path in ["one.png", "two.png"] {
             chat.push_user_with_attachments("same".into(), vec![ChatAttachment::from_path(path.into())]);
         }
-        chat.items.push(ChatItem::Steer { id: 3, text: "follow up".into() });
+        chat.items.push(ChatItem::Steer { id: 3, text: "follow up".into(), attachments: vec![], question: None });
         chat.items.push(ChatItem::Assistant { id: 4, text: "answer".into(), done: true,
             metrics: Some(TurnMetrics { duration_ms: Some(999), total_tokens: 42, ..Default::default() }) });
         chat.context_usage.used_tokens = 123;
@@ -352,6 +366,26 @@ mod tests {
     }
 
     #[test]
+    fn steering_restores_reply_context_and_files_without_creating_a_turn() {
+        let mut chat = ChatSession::new(AgentKind::Codex, None, Some("thread".into()));
+        chat.push_user("first".into());
+        chat.items.push(ChatItem::Steer {
+            id: 2, text: "Blue".into(), attachments: vec![], question: Some("Which private-token?".into()),
+        });
+        chat.items.push(ChatItem::Steer {
+            id: 3, text: "Review".into(), attachments: vec![ChatAttachment::from_path("notes.txt".into())],
+            question: None,
+        });
+        let mut restored = reopen(&chat);
+        restored.install_history(vec![prompt("first"), prompt("Blue"), prompt("Review\n\nAttached files:\n- notes.txt")]);
+        assert!(matches!(&restored.items[1], ChatItem::Steer { question: Some(q), text, .. }
+            if text == "Blue" && q.starts_with("Which") && !q.contains("private-token")));
+        assert!(matches!(&restored.items[2], ChatItem::Steer { attachments, text, question: None, .. }
+            if text == "Review" && attachments[0].display_name == "notes.txt"));
+        assert_eq!(restored.prompt_history, ["first"]);
+    }
+
+    #[test]
     fn file_only_and_mixed_prompts_restore_without_transport_text() {
         let mut chat = ChatSession::new(AgentKind::Codex, None, Some("one".into()));
         for text in ["", "read this"] {
@@ -365,6 +399,24 @@ mod tests {
     }
 
     #[test]
+    fn unconfirmed_steer_restores_text_and_files_on_restart_or_rejection() {
+        let mut chat = ChatSession::new(AgentKind::Codex, None, None);
+        chat.composer_text = "new".into();
+        chat.attachments.push(ChatAttachment::from_path("new.png".into()));
+        chat.pending_steer = Some(PendingSteer::Composer(QueuedPrompt {
+            text: "pending".into(), attachments: vec![ChatAttachment::from_path("pending.png".into())],
+        }));
+        let restored = reopen(&chat);
+        assert!(restored.pending_steer.is_none() && restored.queued_prompts.is_empty());
+        assert_eq!(restored.composer_text, "new\npending");
+        assert_eq!(restored.attachments.len(), 2);
+        assert_eq!(restored.attachments[1].display_name, "pending.png");
+        chat.finish_steer(false);
+        assert_eq!(chat.attachments, restored.attachments);
+        assert_eq!(chat.composer_text, restored.composer_text);
+    }
+
+    #[test]
     fn pending_input_never_auto_sends_or_crosses_sessions() {
         let mut chat = ChatSession::new(AgentKind::Claude, None, Some("one".into()));
         chat.attachments.push(ChatAttachment::from_path("draft.png".into()));
@@ -372,7 +424,7 @@ mod tests {
         chat.queue_edit = Some((0, "changed".into()));
         chat.queue_collapsed = true;
         let new = reopen(&chat);
-        assert!(new.queue_paused && new.queue_collapsed && new.driver.is_none());
+        assert!(new.queue_mode == QueueMode::NeedsResume && new.queue_collapsed && new.driver.is_none());
         assert_eq!(new.queue_edit, chat.queue_edit);
         assert_eq!(new.attachments, chat.attachments);
         assert_eq!(new.queued_prompts[0].attachments, chat.attachments);

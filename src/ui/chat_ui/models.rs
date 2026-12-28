@@ -2,7 +2,9 @@ use super::*;
 use crate::ui::profiles_ui::{Meter, profile_meters};
 use tc_chat::ModelOption;
 
-const PROVIDERS: [AgentKind; 3] = [AgentKind::Codex, AgentKind::Claude, AgentKind::Antigravity];
+const PROVIDERS: [AgentKind; 5] = [
+    AgentKind::Codex, AgentKind::Claude, AgentKind::Antigravity, AgentKind::OpenCode, AgentKind::Copilot,
+];
 
 fn provider_name(agent: AgentKind) -> &'static str {
     if agent == AgentKind::Antigravity { "Antigravity" } else { agent.label() }
@@ -58,8 +60,8 @@ impl App {
         let left = (width*0.36).round();
         let x = (if narrow { panel.left() } else { anchor.left()-8.0 })
             .clamp(screen.left()+7.0,screen.right()-width-7.0);
-        let height = (panel.top()-screen.top()-20.0).max(260.0)
-            .min(if narrow { 383.0 } else { 334.0 }).min(screen.height()-16.0);
+        let height = (panel.top()-screen.top()-20.0).max(288.0)
+            .min(if narrow { 389.0 } else { 377.0 }).min(screen.height()-16.0);
         let y = (panel.top()-9.0).max(screen.top()+height+6.0);
         let list_height = height-49.0;
         let short = height<310.0;
@@ -105,7 +107,9 @@ impl App {
                     let pad = if narrow {5.0} else {10.0};
                     let inset = if narrow {6.0} else {10.0};
                     let head_h = if short {25.0} else {39.0};
-                    let h = if short {31.0} else if narrow {41.0} else {39.0};
+                    let row = Rect::from_min_size(pos2(area.left()+pad,area.bottom()-if short {39.0} else {47.0}),vec2(left-2.0*pad,34.0));
+                    let account_top = row.top()-if short {25.0} else {34.0};
+                    let h = ((account_top-area.top()-head_h-4.0)/providers.len() as f32-2.0).clamp(1.0,39.0);
                     let heading = area.top()+head_h/2.0;
                     let start = area.top()+head_h;
                     let rail_x = area.left()+pad;
@@ -122,7 +126,7 @@ impl App {
                         #[cfg(debug_assertions)]
                         {
                             crate::devtest::record(format!("chat-provider:{}",kind.slug()),r);
-                            if i==2 { crate::devtest::record("chat-provider-bottom",r); }
+                            if i+1==providers.len() { crate::devtest::record("chat-provider-bottom",r); }
                         }
                         if active || resp.hovered() { pt.rect_filled(r,9,if active {p.border_strong} else {p.hover}); }
                         let fg = if active || resp.hovered() {p.text} else {p.text_muted};
@@ -131,7 +135,10 @@ impl App {
                         let label = provider_name(kind);
                         let lead = inset*2.0+logo;
                         truncated_label(pt,r.left_center()+vec2(lead,0.0),rail_w-lead-3.0,label,name_font.clone(),fg);
-                        if resp.on_hover_text(label).clicked() {
+                        let tip = if !active && (!crate::profiles::supports_profile(kind) || !crate::profiles::supports_profile(agent)) {
+                            crate::i18n::tf("Open {} in a new chat", &[label])
+                        } else { label.to_string() };
+                        if resp.on_hover_text(tip).clicked() {
                             filter.clear();
                             if active { switch_view = Some(ChatPopover::AgentModel); }
                             else { action = Some(Action::ChatProvider(pane,kind,None)); }
@@ -139,20 +146,20 @@ impl App {
                     }
                     let provider = providers.iter().find(|pr| pr.agent==agent).unwrap_or(&providers[0]);
                     let account = provider.profile.as_deref().unwrap_or(t("Default"));
-                    let row = Rect::from_min_size(pos2(rail_x,area.bottom()-if short {39.0} else {47.0}),vec2(rail_w,34.0));
-                    let account_top = row.top()-if short {25.0} else {34.0};
+                    let managed = crate::profiles::supports_profile(agent);
                     pt.hline(rail_x+7.0..=split-pad-7.0,account_top,Stroke::new(1.0,p.border));
                     pt.text(pos2(rail_x+inset,(account_top+row.top())*0.5),Align2::LEFT_CENTER,t("Account"),style::medium(12.0),p.text_faint);
-                    let resp = ui.interact(row,Id::new(("chat-account",pane)),Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                    let resp = ui.interact(row,Id::new(("chat-account",pane)),if managed {Sense::click()} else {Sense::hover()});
                     #[cfg(debug_assertions)]
                     crate::devtest::record("chat-account",row);
                     pt.rect_filled(row,9,p.hover);
                     pt.rect_stroke(row,9,Stroke::new(1.0,if resp.hovered() || account_view.is_some() { p.accent_text } else { p.border_strong }),StrokeKind::Inside);
                     if !narrow { pt.text(row.left_center()+vec2(18.0,0.0),Align2::CENTER_CENTER,icons::USER_CIRCLE,style::icon_font(16.0),p.text_muted); }
                     let lead = if narrow {7.0} else {33.0};
+                    let account = if managed {account} else {t("CLI login")};
                     truncated_label(pt,row.left_center()+vec2(lead,0.0),rail_w-lead-24.0,account,name_font,p.text);
-                    chevron(pt,row.right_center()-vec2(14.0,0.0),p.text_faint);
-                    if resp.on_hover_text(crate::i18n::tf("Choose account · {}", &[account])).clicked() {
+                    if managed { chevron(pt,row.right_center()-vec2(14.0,0.0),p.text_faint); }
+                    if managed && resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(crate::i18n::tf("Choose account · {}", &[account])).clicked() {
                         filter.clear();
                         switch_view = Some(if account_view.is_some() {ChatPopover::AgentModel} else {ChatPopover::Account(agent)});
                     }

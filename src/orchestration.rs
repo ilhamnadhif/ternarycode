@@ -493,6 +493,7 @@ impl Inbox {
 #[derive(Default)]
 pub(crate) struct Team {
     pub(crate) usage: tc_core::model::WorkerUsage,
+    pub(crate) history: tc_core::model::WorkerHistory,
     checking: HashMap<PaneId, tokio::sync::oneshot::Receiver<Result<(),String>>>,
     workers: BTreeMap<PaneId, Worker>,
     inboxes: HashMap<PaneId, Inbox>,
@@ -644,6 +645,7 @@ impl Team {
             worker.chat_ready = false;
             worker.report = None;
             worker.job.issue = None;
+            worker.job.measuring = true;
             worker.exchange = None;
             self.update(id, "working", None, None);
         }

@@ -161,7 +161,7 @@ def run(args, folder):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         command = shlex.join([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:],
                               "--launch", str(folder), "--url", f"http://127.0.0.1:{server.server_port}"])
-        steps = ["sleep 1200", f"action add-project {folder}/project", "sleep 1500", f"pane-input {command}\\r",
+        steps = ["sleep 1200", f"action add-project-shell {folder}/project", "sleep 1500", f"pane-input {command}\\r",
                  f"wait-file {folder}/finished"]
         # The observer can finish while the parent is still in a 25s long
         # poll. Sample across the poll and the subsequent reply, not just once.

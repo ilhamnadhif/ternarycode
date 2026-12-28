@@ -228,8 +228,9 @@ impl App {
         painter.rect(r, CornerRadius::same(style::RADIUS_ROW), if resp.hovered() { p.subtle } else { p.hover },
             Stroke::new(1.0, edge), StrokeKind::Inside);
         let at = pos2(r.left() + 14.0, cy);
-        if let Some(agent) = focus.agent {
-            kit::paint_agent_avatar(painter, Rect::from_center_size(at, vec2(14.0, 14.0)), Some(agent), &p);
+        if focus.agent.is_some() {
+            let avatar = focus.pane.and_then(|id| self.pane_avatar(id));
+            kit::paint_agent_avatar(painter, Rect::from_center_size(at, vec2(14.0, 14.0)), avatar, &p);
         } else {
             painter.text(at, Align2::CENTER_CENTER, icons::USER_CIRCLE, style::icon_font(15.0), p.text_muted);
         }

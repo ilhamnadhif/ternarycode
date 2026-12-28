@@ -245,6 +245,8 @@ impl Default for CompanionSettings {
 pub struct Workspace {
     #[serde(default)]
     pub worker_usage: WorkerUsage,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub worker_history: WorkerHistory,
     pub version: u32,
     pub projects: Vec<ProjectSave>,
     pub active: Option<ProjectId>,
@@ -295,6 +297,16 @@ pub enum CursorShape {
     Underline,
 }
 
+/// Metadata only. Provider storage remains authoritative for the transcript.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecentChat {
+    pub agent: AgentKind,
+    pub id: String,
+    pub profile_id: Option<String>,
+    pub title: String,
+    pub updated: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectSave {
@@ -305,6 +317,8 @@ pub struct ProjectSave {
     pub color: u8,
     /// Preset started by "New agent" in this project.
     pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_chats: Vec<RecentChat>,
     pub tabs: Vec<TabSave>,
     pub active_tab: usize,
     pub panes: Vec<PaneSave>,
@@ -1065,6 +1079,29 @@ pub struct WorkerUsage {
     pub unpriced_tokens: u64,
 }
 
+/// Local calendar day → provider totals. No repository, account or conversation data.
+pub type WorkerHistory = BTreeMap<String, BTreeMap<AgentKind, WorkerMetrics>>;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerMetrics {
+    pub tokens: u64,
+    pub usd: f64,
+    pub unpriced: u64,
+    pub passed: u64,
+    pub failed: u64,
+}
+
+impl WorkerMetrics {
+    pub fn add(&mut self, other: &Self) {
+        self.tokens = self.tokens.saturating_add(other.tokens);
+        self.usd += other.usd;
+        self.unpriced = self.unpriced.saturating_add(other.unpriced);
+        self.passed = self.passed.saturating_add(other.passed);
+        self.failed = self.failed.saturating_add(other.failed);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DelegationSettings {
@@ -1685,10 +1722,10 @@ mod tests {
             builtin: false,
         });
         let all = s.presets();
-        assert_eq!(all.len(), 6);
+        assert_eq!(all.len(), crate::agent::builtin_presets().len() + 1);
         assert_eq!(all[0].command, "claude --model opus");
         assert!(all[0].builtin);
-        assert_eq!(all[5].id, "aider");
+        assert_eq!(all.last().unwrap().id, "aider");
         // An edited built-in that is no longer one (Gemini CLI's, saved before Antigravity CLI
         // replaced it): the user's own now, so it can be deleted.
         s.presets.push(Preset {
@@ -1701,7 +1738,7 @@ mod tests {
             builtin: true,
         });
         let all = s.presets();
-        assert_eq!(all.len(), 7);
+        assert_eq!(all.len(), crate::agent::builtin_presets().len() + 2);
         assert!(all.iter().any(|p| p.id == "antigravity" && p.command == "agy" && p.builtin));
         assert!(all.iter().any(|p| p.id == "gemini" && !p.builtin));
     }

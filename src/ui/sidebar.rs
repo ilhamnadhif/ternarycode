@@ -799,12 +799,29 @@ impl App {
                                     kit::menu_body(ui);
                                     ui.set_width(250.0);
                                     if s.role == Role::Session && self.chats.contains_key(pane) {
-                                        let branch = ui.add_enabled_ui(self.can_branch_chat(*pane), |ui| {
+                                        let available = self.can_branch_chat(*pane);
+                                        let branch = ui.add_enabled_ui(available, |ui| {
                                             kit::menu_item(ui, Some(icons::GIT_BRANCH), t("New branch session"), None, false)
                                         }).inner;
                                         #[cfg(debug_assertions)]
                                         crate::devtest::record("session-new-branch", branch.rect);
-                                        if branch.on_disabled_hover_text(t("Send a message and wait for the turn to finish first.")).clicked() {
+                                        if !available {
+                                            let reason = match self.chats[pane].turn_state {
+                                                tc_chat::TurnState::Connecting => t("Waiting for the agent to connect."),
+                                                tc_chat::TurnState::Idle => t("Send a message to start this session."),
+                                                tc_chat::TurnState::WaitingApproval => t("Resolve the pending approval first."),
+                                                tc_chat::TurnState::WaitingQuestion => t("Answer the pending question first."),
+                                                tc_chat::TurnState::Running => t("Available when this turn finishes."),
+                                            };
+                                            ui.horizontal_top(|ui| {
+                                                ui.add_space(32.0);
+                                                ui.add(egui::Label::new(egui::RichText::new(reason).size(12.0).color(p.text_muted)).wrap());
+                                            });
+                                            ui.add_space(5.0);
+                                            #[cfg(debug_assertions)]
+                                            crate::devtest::record("session-branch-unavailable", branch.rect);
+                                        }
+                                        if available && branch.clicked() {
                                             pick = Some(Action::ChatBranch(*pane));
                                             ui.close();
                                         }
@@ -1019,7 +1036,7 @@ impl App {
             limited,
             manual,
             compact_notice: notice.map(|(_, short)| short),
-            agent: pane.and_then(|x| x.tracker.agent.or(x.last_agent)).or_else(|| link.map(|l| l.provider)),
+            agent: self.pane_avatar(pane_id),
             meta,
             status,
             on: self.view == View::Focus && self.active == Some(project) && pr.active_tab == k && tab.focused == pane_id && !self.attention_open,

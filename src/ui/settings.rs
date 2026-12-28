@@ -26,6 +26,7 @@ pub enum SettingsPage {
     Agents,
     /// Agent accounts (profiles), their usage and the failover policy.
     Accounts,
+    Analytics,
     /// Browser panes: where web pages open, sleeping, logins, what agents may do.
     Browser,
     Editor,
@@ -53,12 +54,13 @@ const PAD_BOTTOM: f32 = 30.0;
 const GAP: f32 = 24.0;
 
 /// The nav, in order (None: the line before Updates), with each page's icon and name.
-const NAV: [Option<(SettingsPage, &str, &str)>; 13] = [
+const NAV: [Option<(SettingsPage, &str, &str)>; 14] = [
     Some((SettingsPage::General, icons::GEAR_SIX, "General")),
     Some((SettingsPage::Appearance, icons::PALETTE, "Appearance")),
     Some((SettingsPage::Terminal, icons::TERMINAL_WINDOW, "Terminal")),
     Some((SettingsPage::Agents, icons::SPARKLE, "Agents")),
     Some((SettingsPage::Accounts, icons::USER_CIRCLE, "Accounts")),
+    Some((SettingsPage::Analytics, icons::GAUGE, "Analytics")),
     Some((SettingsPage::Browser, icons::GLOBE_SIMPLE, "Browser")),
     Some((SettingsPage::Editor, icons::CODE, "Editor")),
     Some((SettingsPage::Prompts, icons::BOOK_OPEN, "Prompts")),
@@ -106,6 +108,7 @@ fn page_rows(page: SettingsPage) -> &'static [&'static str] {
             }
         }
         SettingsPage::Agents | SettingsPage::Integrations => &["Command", "Resume", "Environment", "Status signals", "Browser tools", "Add preset", "Hook program"],
+        SettingsPage::Analytics => &["Tokens", "Success rate", "Cost", "Delegated agents", "Usage history"],
         SettingsPage::Accounts => &["Agents running", "Healthy accounts", "Rate-limited", "When an account hits its limit", "Switch", "Fall back to another provider", "Retry a limited account after", "Accounts, in failover order", "Add account", "Active sessions", "Recent events"],
         SettingsPage::Browser => &["Open web pages in TernaryCode", "When an agent opens a page", "Put pages to sleep after", "Pages in Grid tiles", "Profiles", "Global profile", "New profile", "Logins & cookies", "Agents can use the browser", "Ask before agents open a site", "Sites agents may open without asking", "Agents may run JavaScript in pages", "Sites added for a project"],
         SettingsPage::Editor => &["Language features", "Start servers only when needed", "Completion while typing", "Format on save", "Found on this computer", "CodeLens", "Inlay hints", "Minimap", "Language server"],
@@ -438,6 +441,7 @@ fn page_head_text(page: SettingsPage) -> (&'static str, String) {
         SettingsPage::Agents | SettingsPage::Integrations => {
             (t("Agents"), tf("Presets you start with {}, and how each agent tells TernaryCode it needs you.", &[kit::keys(&Action::PickPreset).unwrap_or("")]))
         }
+        SettingsPage::Analytics => (t("Agent analytics"), t("Delegated turns across projects. Only daily totals per provider are stored, on this device.").into()),
         SettingsPage::Accounts => (t("Accounts & usage"), t("Manage sign-ins, usage limits and automatic switching.").into()),
         SettingsPage::Browser => (t("Browser"), t("Web pages beside your terminals, for you and your agents.").into()),
         SettingsPage::Editor => (t("Editor"), t("For reading code, and small edits.").into()),
@@ -616,7 +620,7 @@ impl App {
             keep = false;
         }
         let mut saved_x = close.left() - 12.0;
-        if body.width() >= 480.0 {
+        if body.width() >= 480.0 && *page != SettingsPage::Analytics {
             let g = galley(ui, t("Saved as you change them"), FontId::proportional(style::SMALL), p.text_faint, None, 16.0);
             let cy = close.center().y;
             saved_x -= g.size().x;
@@ -674,6 +678,7 @@ impl App {
                             SettingsPage::Appearance => self.appearance_page(ui, &search),
                             SettingsPage::Terminal => self.terminal_page(ui, &search),
                             SettingsPage::Agents | SettingsPage::Integrations => self.agents_page(ui, &search),
+                            SettingsPage::Analytics => self.agent_analytics(ui),
                             SettingsPage::Accounts => self.accounts_page(ui, &search, account_view),
                             SettingsPage::Browser => self.browser_page(ui, &search),
                             SettingsPage::Editor => self.editor_page(ui, &search),

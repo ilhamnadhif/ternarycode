@@ -15,7 +15,7 @@ use tc_chat::{
     SessionSettings, SlashCommand, ToolStatus, TurnMetrics, TurnState, default_program,
     diff_line_counts, ensure_bypass_mode_option, fallback_models, fallback_modes,
     is_bypass_mode, parse_markdown_questions, resolve_effort, resolve_mode_id, resolve_model_id,
-    spawn_driver, split_command_line,
+    split_command_line,
 };
 use tc_core::PaneId;
 use tc_core::agent::AgentKind;
@@ -60,11 +60,21 @@ pub struct QueuedPrompt {
     pub attachments: Vec<ChatAttachment>,
 }
 
+/// A question is already a turn state. Only failures and explicit holds
+/// need to block the FIFO beyond the lifetime of the current turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueueMode {
+    Automatic,
+    AwaitingRetry,
+    NeedsResume,
+}
+
 /// A queued message stays in place until the driver confirms delivery.
 /// Structural queue edits are locked during this short interval.
 enum PendingSteer {
-    Composer(String),
+    Composer(QueuedPrompt),
     Queued(usize),
+    Answer { request_id: String, text: String },
 }
 
 /// Messages sent from `tc-chat` background driver tasks back into `App::process_messages`.
@@ -196,7 +206,7 @@ pub struct ChatSession {
     pub queued_prompts: VecDeque<QueuedPrompt>,
     pub queue_collapsed: bool,
     pub queue_edit: Option<(usize, String)>,
-    pub queue_paused: bool,
+    pub(crate) queue_mode: QueueMode,
     stop_requested: bool,
     active_turn_id: Option<String>,
     pending_steer: Option<PendingSteer>,
@@ -341,7 +351,7 @@ impl ChatSession {
             queued_prompts: VecDeque::new(),
             queue_collapsed: false,
             queue_edit: None,
-            queue_paused: false,
+            queue_mode: QueueMode::Automatic,
             stop_requested: false,
             active_turn_id: None,
             pending_steer: None,
@@ -458,7 +468,7 @@ impl ChatSession {
             let locate = |s: &str| s.to_ascii_lowercase().find(&q);
             match it {
                 ChatItem::User { id, text, .. }
-                | ChatItem::Steer { id, text }
+                | ChatItem::Steer { id, text, .. }
                 | ChatItem::Assistant { id, text, .. }
                 | ChatItem::Thinking { id, text, .. }
                 | ChatItem::SystemNote { id, text, .. } => {
@@ -484,9 +494,26 @@ impl ChatSession {
         }
     }
 
+    fn unconfirmed_composer(&self) -> Option<&QueuedPrompt> {
+        match &self.pending_steer {
+            Some(PendingSteer::Composer(prompt)) => Some(prompt),
+            _ => None,
+        }
+    }
+
+    fn append_draft(draft: &mut String, text: &str) {
+        if !draft.is_empty() && !text.is_empty() { draft.push('\n'); }
+        draft.push_str(text);
+    }
+
     pub fn to_save(&self) -> ChatPaneSave {
+        // If the app quits before confirmation, restore the input without retrying it.
+        let mut draft = self.composer_text.clone();
+        if let Some(prompt) = self.unconfirmed_composer() {
+            Self::append_draft(&mut draft, &prompt.text);
+        }
         ChatPaneSave {
-            draft: self.composer_text.clone(),
+            draft,
             session_id: self.session_id.clone(),
             pending_context: self.pending_handoff.as_ref().map(|h| (h.from_agent, h.from_profile.clone(), h.inline_context.clone())),
             ..self.fresh_settings()
@@ -508,12 +535,71 @@ impl ChatSession {
             && self.pending_question.as_ref().is_some_and(|q| q.submit_mode == QuestionSubmitMode::ReplyMessage)
     }
 
+    pub(crate) fn queue_is_paused(&self) -> bool {
+        self.queue_mode != QueueMode::Automatic || !self.turn_state.is_busy()
+    }
+
+    fn can_advance_queue(&self) -> bool {
+        self.queue_mode == QueueMode::Automatic && self.turn_state == TurnState::Idle
+            && self.last_error.is_none() && !self.queued_prompts.is_empty()
+            && self.pending_question.is_none() && self.pending_approval.is_none()
+            && self.queue_edit.is_none() && self.pending_steer.is_none()
+    }
+
+    fn queue_turn_failed(&mut self) {
+        if self.queue_mode == QueueMode::Automatic {
+            self.queue_mode = QueueMode::AwaitingRetry;
+        }
+    }
+
+    // A failed dispatch must leave the queue untouched. Even after an accepted
+    // retry, only its successful completion may send the next prompt.
+    pub(crate) fn queue_retry_submitted(&mut self) {
+        if self.queue_mode == QueueMode::AwaitingRetry {
+            self.queue_mode = QueueMode::Automatic;
+        }
+    }
+
     pub(crate) fn should_queue(&self) -> bool {
         self.turn_state.is_busy() || self.pending_approval.is_some() || !self.queued_prompts.is_empty()
     }
 
-    pub(crate) fn can_steer(&self) -> bool {
-        self.attachments.is_empty() && self.turn_accepts_steer()
+    pub(crate) fn steer_unavailable(&self) -> Option<&'static str> {
+        if !self.capabilities.supports_steer {
+            Some(t("This provider does not support Steer."))
+        } else if self.pending_approval.is_some() || self.turn_state == TurnState::WaitingApproval {
+            Some(t("Resolve the approval before steering."))
+        } else if self.pending_question.as_ref().is_some_and(|q| q.submit_mode == QuestionSubmitMode::Rpc) {
+            Some(t("Answer the blocking question before steering."))
+        } else if self.pending_steer.is_some() {
+            Some(t("Waiting for the agent to confirm delivery."))
+        } else if self.stop_requested || self.compact_requested {
+            Some(t("Steer is unavailable while stopping or compacting."))
+        } else if !self.turn_state.is_busy() || self.can_reply_directly() {
+            Some(t("Steer needs a running turn."))
+        } else if self.active_turn_id.is_none() || self.driver.is_none() {
+            Some(t("Waiting for the agent to start the turn."))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn steer_prompt_blocker(&self, text: &str, attachments: &[ChatAttachment]) -> Option<&'static str> {
+        self.steer_unavailable().or_else(|| {
+            if is_local_chat_command(text) {
+                Some(t("Local commands cannot be steered."))
+            } else if !self.capabilities.supports_images && attachments.iter().any(|a| a.is_image) {
+                Some(t("This provider does not accept images."))
+            } else if text.trim().is_empty() && attachments.is_empty() {
+                Some(t("Add a message or file to steer this turn."))
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(crate) fn sending_answer(&self, id: &str) -> bool {
+        matches!(&self.pending_steer, Some(PendingSteer::Answer { request_id, .. }) if request_id == id)
     }
 
     pub(crate) fn steering_row(&self) -> Option<usize> {
@@ -524,26 +610,44 @@ impl ChatSession {
     }
 
     pub(crate) fn can_steer_row(&self, i: usize) -> bool {
-        self.queue_edit.is_none() && self.turn_accepts_steer()
-            && self.queued_prompts.get(i).is_some_and(|q| q.attachments.is_empty()
-                && !q.text.trim().is_empty() && !is_local_chat_command(&q.text))
+        self.queue_edit.is_none() && self.queued_prompts.get(i)
+            .is_some_and(|q| self.steer_prompt_blocker(&q.text, &q.attachments).is_none())
     }
 
-    fn turn_accepts_steer(&self) -> bool {
-        self.turn_state == TurnState::Running && self.capabilities.supports_steer
-            && self.active_turn_id.is_some() && self.driver.is_some()
-            && self.pending_steer.is_none() && !self.stop_requested && !self.compact_requested
-            && self.pending_approval.is_none() && self.pending_question.is_none()
+    fn send_steer(&self, text: &str, attachments: &[ChatAttachment]) -> bool {
+        let (Some(driver), Some(turn_id)) = (&self.driver, &self.active_turn_id) else { return false };
+        self.steer_unavailable().is_none() && driver.send(ChatCommand::Steer {
+            turn_id: turn_id.clone(), text: text.into(), attachments: attachments.to_vec(),
+        })
     }
 
     fn finish_steer(&mut self, accepted: bool) {
-        let text = match self.pending_steer.take() {
-            Some(PendingSteer::Composer(text)) => text,
+        let mut question = None;
+        let prompt = match self.pending_steer.take() {
+            Some(PendingSteer::Answer { request_id, text }) => {
+                if !accepted {
+                    self.push_system(t("Answer not confirmed. Check the question before trying again.").into(), true);
+                    return;
+                }
+                // A new card (or approval) may have arrived while waiting for the ack.
+                question = Some(t("Answer").to_owned());
+                if let Some(q) = self.pending_question.as_ref().filter(|q| q.request_id == request_id) {
+                    if q.questions.len() == 1 && !q.first_prompt().trim().is_empty() {
+                        question = Some(q.first_prompt().split_whitespace().collect::<Vec<_>>().join(" "));
+                    }
+                    self.pending_question = None;
+                    self.question_draft = QuestionDraft::default();
+                    if self.turn_state == TurnState::WaitingQuestion { self.turn_state = TurnState::Running; }
+                }
+                QueuedPrompt { text, attachments: vec![] }
+            }
+            Some(PendingSteer::Composer(prompt)) => prompt,
             Some(PendingSteer::Queued(i)) if accepted => {
                 let Some(prompt) = self.queued_prompts.remove(i) else { return };
-                prompt.text
+                prompt
             }
             Some(PendingSteer::Queued(_)) => {
+                self.queue_mode = QueueMode::NeedsResume;
                 self.push_system(t("Steer was not confirmed. The message is still in the queue.").into(), true);
                 return;
             }
@@ -551,20 +655,19 @@ impl ChatSession {
         };
         if accepted {
             let id = self.alloc_id();
-            self.items.push(ChatItem::Steer { id, text });
+            self.items.push(ChatItem::Steer { id, text: prompt.text, attachments: prompt.attachments, question });
             self.jump_to_bottom();
         } else {
-            // A second draft may already exist by the time the RPC fails.
-            if !self.composer_text.is_empty() { self.composer_text.push('\n'); }
-            self.composer_text.push_str(&text);
+            Self::append_draft(&mut self.composer_text, &prompt.text);
+            self.attachments.extend(prompt.attachments);
             self.cursor_to_end = true;
-            self.push_system(t("Steer was not confirmed. Your text is back in the composer.").into(), true);
+            self.push_system(t("Steer was not confirmed. Your draft is back in the composer.").into(), true);
         }
     }
 
     fn end_turn_controls(&mut self) {
         // A late or missing acknowledgement must not trigger an automatic duplicate send.
-        if self.steering_row().is_some() { self.queue_paused = true; }
+        if self.steering_row().is_some() { self.queue_mode = QueueMode::NeedsResume; }
         self.active_turn_id = None;
         self.stop_requested = false;
         self.finish_steer(false);
@@ -993,7 +1096,7 @@ impl ChatSession {
             ChatEvent::SteerResult { turn_id, accepted } => {
                 if self.active_turn_id.as_ref() == Some(&turn_id) { self.finish_steer(accepted); }
             }
-            ChatEvent::TurnInterrupted => self.queue_paused = true,
+            ChatEvent::TurnInterrupted => self.queue_mode = QueueMode::NeedsResume,
             ChatEvent::TurnStarted { turn_id } => {
                 self.active_turn_id = turn_id.filter(|id| !id.is_empty());
                 // A click on Stop can precede Codex's first turn/started notification.
@@ -1295,8 +1398,10 @@ impl ChatSession {
             }
             ChatEvent::TurnCompleted { error, usage } => {
                 self.end_turn_controls();
-                if error.is_some() || self.queue_edit.is_some() {
-                    self.queue_paused = true;
+                if self.queue_edit.is_some() {
+                    self.queue_mode = QueueMode::NeedsResume;
+                } else if error.is_some() {
+                    self.queue_turn_failed();
                 }
                 if error.is_none() { self.compact_requested = false; self.retry_request = None; }
                 let think_elapsed = self
@@ -1419,8 +1524,7 @@ impl ChatSession {
                 }
 
                 if waiting_reply_question {
-                    // The shelf shows “Queue paused”. Answering the card must not resume it.
-                    if !self.queued_prompts.is_empty() { self.queue_paused = true; }
+                    // WaitingQuestion blocks dispatch until the answer turn completes.
                     self.turn_state = TurnState::WaitingQuestion;
                 } else {
                     self.turn_state = TurnState::Idle;
@@ -1448,7 +1552,7 @@ impl ChatSession {
                 }
             }
             ChatEvent::Error(msg) => {
-                if self.turn_state.is_busy() { self.queue_paused = true; }
+                if self.turn_state.is_busy() { self.queue_turn_failed(); }
                 self.sdk_syncing = false;
                 self.last_error = Some(msg.clone());
                 self.push_system(msg, true);
@@ -1469,7 +1573,7 @@ impl ChatSession {
             }
             ChatEvent::Exited { code, stderr_tail } => {
                 self.end_turn_controls();
-                self.queue_paused = true;
+                self.queue_turn_failed();
                 self.driver = None;
                 self.driver_ready = false;
                 self.driver_profile_id = None;
@@ -1733,7 +1837,7 @@ impl App {
             && self.settings.integration(agent) != Integration::Off
             && self.hook_bin.bin.exists()
             && match agent {
-                AgentKind::Antigravity | AgentKind::Gemini => true,
+                AgentKind::Antigravity | AgentKind::Gemini | AgentKind::Copilot => true,
                 AgentKind::OpenCode => !env.contains_key(integrate::ENV_OPENCODE_CONFIG),
                 _ => false,
             };
@@ -1807,7 +1911,7 @@ impl App {
     pub(crate) fn load_chat_history(&mut self, pane_id: PaneId) {
         let Some(chat) = self.chats.get_mut(&pane_id) else { return };
         if !chat.needs_rehydrate || chat.handoff_syncing || chat.last_error.is_some()
-            || !tc_chat::supported(chat.agent) { return; }
+            || !tc_chat::interactive(chat.agent) { return; }
         let Some(session_id) = chat.session_id.clone() else { return };
         if chat.loading_history.as_ref() == Some(&session_id) { return; }
         let Some(pane) = self.panes.get(&pane_id) else { return };
@@ -1846,7 +1950,7 @@ impl App {
 
     fn ensure_chat_driver_inner(&mut self, pane_id: PaneId, set_connecting: bool) {
         if matches!(self.team.state(pane_id), Some("paused" | "queued" | "budget" | "retrying")) { return; }
-        if self.chats.get(&pane_id).is_some_and(|c| !tc_chat::supported(c.agent) || c.driver.is_some()) {
+        if self.chats.get(&pane_id).is_some_and(|c| !tc_chat::interactive(c.agent) || c.driver.is_some()) {
             return;
         }
         if let Some(c) = self.chats.get(&pane_id)
@@ -1972,6 +2076,9 @@ impl App {
             assert!(program.is_file() && program.parent() == Some(std::path::Path::new(&dir)),
                 "Native chat fixture is missing. Refusing to launch an installed CLI.");
         }
+        let reference = cfg.env.get("TC_AGENT_PROFILE").and_then(|id| self.profile_by_id(id))
+            .filter(|p| p.agent == agent).and_then(|p| p.api_key)
+            .filter(|s| crate::profile_secrets::protected(s));
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return;
         };
@@ -1986,7 +2093,8 @@ impl App {
 
         let tx = self.app_tx.clone();
         let ctx = self.ctx.clone();
-        let handle = spawn_driver(self.rt.handle(), cfg, move |event| {
+        let prepare = crate::profile_secrets::prepare(cfg, reference);
+        let handle = tc_chat::drivers::spawn_prepared(self.rt.handle(), prepare, move |event| {
             let coalesce = matches!(
                 event,
                 ChatEvent::TextDelta(_)
@@ -2246,7 +2354,7 @@ impl App {
     pub(crate) fn can_branch_chat(&self, id: PaneId) -> bool {
         self.team.link(id).is_none() && self.panes.get(&id).is_some_and(|p| p.branch.is_none())
             && self.chats.get(&id).is_some_and(|c|
-                tc_chat::supported(c.agent) && c.has_turns && c.turn_state == TurnState::Idle)
+                tc_chat::interactive(c.agent) && c.has_turns && c.turn_state == TurnState::Idle)
     }
 
     pub(crate) fn branch_chat(&mut self, ctx: &egui::Context, source: PaneId) -> Option<PaneId> {
@@ -2443,7 +2551,7 @@ impl App {
     pub(crate) fn submit_chat_context(&mut self, id: PaneId, text: &str) -> bool {
         if text.trim().is_empty() || self.team.read_only(id) { return false; }
         let Some(chat) = self.chats.get_mut(&id) else { return false };
-        if !tc_chat::supported(chat.agent) { return false; }
+        if !tc_chat::interactive(chat.agent) { return false; }
         let prompt = QueuedPrompt { text: text.trim().into(), attachments: vec![] };
         if chat.should_queue() {
             chat.queued_prompts.push_back(prompt);
@@ -2462,7 +2570,7 @@ impl App {
             && let Some(chat) = self.chats.get_mut(&id)
         {
             chat.queued_prompts.pop_front();
-            chat.queue_paused = false;
+            chat.queue_mode = QueueMode::Automatic;
         }
     }
 
@@ -2594,7 +2702,7 @@ impl App {
         }
         chat.retry_request = (!coordination).then(|| (display_text.clone(), wire_text, attachments.clone()));
         chat.pending_handoff = None;
-        if chat.queued_prompts.is_empty() { chat.queue_paused = false; }
+        if chat.queued_prompts.is_empty() { chat.queue_mode = QueueMode::Automatic; }
         if chat.turn_state == TurnState::Idle {
             chat.clear_plan();
         }
@@ -2666,6 +2774,7 @@ impl App {
     /// Starts a clean fresh conversation in this Chat pane (/clear).
     pub(crate) fn chat_new_session(&mut self, pane_id: PaneId) {
         if self.team.link(pane_id).is_some() { self.toast_err(t("Open a new chat to switch conversations.").into()); return; }
+        self.remember_closed_session(pane_id);
         self.detach_chat_relationships(pane_id);
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return;
@@ -2694,7 +2803,7 @@ impl App {
         chat.clear_plan();
         chat.queued_prompts.clear();
         chat.queue_edit = None;
-        chat.queue_paused = false;
+        chat.queue_mode = QueueMode::Automatic;
         chat.queue_collapsed = false;
         chat.last_error = None;
         chat.has_turns = false;
@@ -2769,12 +2878,15 @@ impl App {
             self.ensure_chat_driver(pane_id);
             return;
         };
-        if text.trim() == "/compact" && attachments.is_empty() {
+        let submitted = if text.trim() == "/compact" && attachments.is_empty() {
             self.ensure_chat_driver(pane_id);
-            self.submit_compaction(pane_id, true);
-            return;
+            self.submit_compaction(pane_id, true)
+        } else {
+            self.send_chat_turn_with(pane_id, text, wire, Some(attachments), false)
+        };
+        if submitted && let Some(chat) = self.chats.get_mut(&pane_id) {
+            chat.queue_retry_submitted();
         }
-        self.send_chat_turn_with(pane_id, text, wire, Some(attachments), false);
     }
 
     /// Toggles the in-Chat Session Switcher popover and asynchronously loads recent sessions
@@ -2836,6 +2948,7 @@ impl App {
             }
             return;
         }
+        self.remember_closed_session(pane_id);
         self.detach_chat_relationships(pane_id);
         if let Some(chat) = self.chats.get_mut(&pane_id) {
             chat.stop_driver();
@@ -2853,7 +2966,7 @@ impl App {
             chat.clear_plan();
             chat.queued_prompts.clear();
             chat.queue_edit = None;
-            chat.queue_paused = false;
+            chat.queue_mode = QueueMode::Automatic;
             chat.queue_collapsed = false;
             chat.pending_approval = None;
             chat.pending_question = None;
@@ -2928,7 +3041,7 @@ impl App {
             chat.push_user("/compact".into());
         }
         let now = Instant::now();
-        if chat.queued_prompts.is_empty() { chat.queue_paused = false; }
+        if chat.queued_prompts.is_empty() { chat.queue_mode = QueueMode::Automatic; }
         chat.compact_requested = chat.agent == AgentKind::Codex;
         chat.turn_state = TurnState::Running;
         chat.turn_started_at = Some(now);
@@ -3521,10 +3634,8 @@ impl App {
     pub(crate) fn steer_queued_prompt(&mut self, pane: PaneId, index: usize) {
         let Some(chat) = self.chats.get_mut(&pane) else { return };
         if self.team.read_only(pane) || !chat.can_steer_row(index) { return; }
-        let text = chat.queued_prompts[index].text.trim().to_owned();
-        if let (Some(driver), Some(turn_id)) = (&chat.driver, &chat.active_turn_id)
-            && driver.send(ChatCommand::Steer { turn_id: turn_id.clone(), text })
-        {
+        let q = &chat.queued_prompts[index];
+        if chat.send_steer(q.text.trim(), &q.attachments) {
             chat.pending_steer = Some(PendingSteer::Queued(index));
         } else {
             self.toast(t("Steer is unavailable. The message is still in the queue.").into());
@@ -3536,11 +3647,14 @@ impl App {
         let text = text.trim();
         if self.team.read_only(pane_id) { return false; }
         if text.is_empty() && chat.attachments.is_empty() { return false; }
-        if chat.can_steer()
-            && let (Some(driver), Some(turn_id)) = (&chat.driver, &chat.active_turn_id)
-            && driver.send(ChatCommand::Steer { turn_id: turn_id.clone(), text: text.into() })
-        {
-            chat.pending_steer = Some(PendingSteer::Composer(text.into()));
+        if let Some(reason) = chat.steer_prompt_blocker(text, &chat.attachments) {
+            self.toast(reason.into());
+            return false;
+        }
+        if chat.send_steer(text, &chat.attachments) {
+            chat.pending_steer = Some(PendingSteer::Composer(QueuedPrompt {
+                text: text.into(), attachments: std::mem::take(&mut chat.attachments),
+            }));
             chat.composer_text.clear();
             chat.history_cursor = None;
             chat.history_draft.clear();
@@ -3552,7 +3666,8 @@ impl App {
     }
 
     pub(crate) fn chat_stop(&mut self, pane_id: PaneId) {
-        if self.chats.get(&pane_id).is_some_and(ChatSession::can_reply_directly) {
+        if let Some(chat) = self.chats.get_mut(&pane_id).filter(|c| c.can_reply_directly()) {
+            chat.queue_mode = QueueMode::NeedsResume;
             self.chat_dismiss_question(pane_id);
             return;
         }
@@ -3560,7 +3675,7 @@ impl App {
             && chat.turn_state.is_busy()
             && let Some(driver) = &chat.driver
         {
-            chat.queue_paused = true;
+            chat.queue_mode = QueueMode::NeedsResume;
             chat.stop_requested = true;
             chat.plan_dismissed = true;
             if chat.agent != AgentKind::Codex || chat.active_turn_id.is_some() {
@@ -3769,10 +3884,6 @@ impl App {
                 }
             }
             QuestionSubmitMode::ReplyMessage => {
-                if !chat.can_reply_directly() {
-                    self.toast(t("Wait for the current turn to finish before replying.").into());
-                    return false;
-                }
                 let formatted = if pending.questions.len() == 1 {
                     let q = &pending.questions[0];
                     answers
@@ -3791,6 +3902,20 @@ impl App {
                         .collect::<Vec<_>>()
                         .join("\n")
                 };
+                // An async Codex question does not stop the current turn. Route the
+                // answer to that exact turn without consuming a draft or queued prompt.
+                if !chat.can_reply_directly() {
+                    if let Some(reason) = chat.steer_unavailable() {
+                        self.toast(reason.into());
+                        return false;
+                    }
+                    if !chat.send_steer(&formatted, &[]) {
+                        self.toast_err(t("Answer not sent. Check the agent connection.").into());
+                        return false;
+                    }
+                    chat.pending_steer = Some(PendingSteer::Answer { request_id, text: formatted });
+                    return true;
+                }
                 // send_chat_turn_with clears the question only after accepting the reply.
                 return self.dispatch_detached_prompt(pane_id, QueuedPrompt { text: formatted, attachments: vec![] });
             }
@@ -3807,6 +3932,7 @@ impl App {
             self.chat_stop(pane_id);
             return;
         }
+        let held_for_reply = self.chats.get(&pane_id).is_some_and(ChatSession::can_reply_directly);
         if let Some(chat) = self.chats.get_mut(&pane_id) {
             chat.pending_question = None;
             chat.question_draft = QuestionDraft::default();
@@ -3821,6 +3947,9 @@ impl App {
                 Status::Running
             } else { Status::Idle };
             pane.tracker.message = None;
+        }
+        if held_for_reply && self.chats.get(&pane_id).is_some_and(ChatSession::can_advance_queue) {
+            self.resume_chat_queue(pane_id);
         }
     }
 
@@ -4201,13 +4330,7 @@ impl App {
                         }
                         self.ensure_chat_driver_silent(pane);
                     }
-                    if is_turn_done
-                        && new_turn_state == TurnState::Idle
-                        && self
-                            .chats
-                            .get(&pane)
-                            .is_some_and(|c| had_turn && !c.queue_paused && c.last_error.is_none() && !c.queued_prompts.is_empty())
-                    {
+                    if is_turn_done && had_turn && self.chats.get(&pane).is_some_and(ChatSession::can_advance_queue) {
                         self.resume_chat_queue(pane);
                     }
                 }
@@ -4241,7 +4364,7 @@ impl App {
                     chat.composer_text = prompt;
                 } else {
                     chat.queued_prompts.push_front(QueuedPrompt { text: prompt, attachments: vec![] });
-                    chat.queue_paused = true;
+                    chat.queue_mode = QueueMode::NeedsResume;
                 }
             } else {
                 prepared.push((id, prompt));
@@ -4661,7 +4784,7 @@ pub(crate) fn build_chat_handoff_transcript(
 
     for item in items {
         match item {
-            ChatItem::User { text, attachments, .. } => {
+            ChatItem::User { text, attachments, .. } | ChatItem::Steer { text, attachments, .. } => {
                 flush_tools(&mut pending_tools, &mut blocks);
                 let mut body = truncate_handoff_chars(text.trim(), 1_400);
                 if !attachments.is_empty() {
@@ -4675,10 +4798,6 @@ pub(crate) fn build_chat_handoff_transcript(
                 if !body.is_empty() {
                     blocks.push(format!("**User:**\n{body}"));
                 }
-            }
-            ChatItem::Steer { text, .. } => {
-                flush_tools(&mut pending_tools, &mut blocks);
-                blocks.push(format!("**User:**\n{}", truncate_handoff_chars(text.trim(), 1_400)));
             }
             ChatItem::Assistant { text, .. } => {
                 flush_tools(&mut pending_tools, &mut blocks);
@@ -5266,7 +5385,7 @@ mod handoff_merge_tests {
     }
 
     #[test]
-    fn reply_question_keeps_pending_messages_paused_after_the_answer() {
+    fn reply_question_holds_the_queue_only_until_the_answer_completes() {
         let mut chat = ChatSession::new(AgentKind::Codex, None, None);
         chat.apply_event(ChatEvent::TurnStarted { turn_id: Some("ask".into()) });
         chat.queued_prompts.push_back(QueuedPrompt { text: "later".into(), attachments: vec![] });
@@ -5275,12 +5394,34 @@ mod handoff_merge_tests {
         chat.apply_event(ChatEvent::QuestionRequested(q));
         chat.apply_event(ChatEvent::TurnCompleted { error: None, usage: None });
         assert!(chat.can_reply_directly());
-        assert!(chat.queue_paused);
+        assert!(!chat.can_advance_queue());
         chat.pending_question = None;
         chat.apply_event(ChatEvent::TurnStarted { turn_id: Some("reply".into()) });
         chat.apply_event(ChatEvent::TurnCompleted { error: None, usage: None });
-        assert!(chat.queue_paused);
+        assert!(chat.can_advance_queue());
         assert_eq!(chat.queued_prompts[0].text, "later");
+    }
+
+    #[test]
+    fn queue_waits_for_a_successful_retry_and_keeps_explicit_holds() {
+        for held in [false, true] {
+            let mut chat = ChatSession::new(AgentKind::Codex, None, None);
+            chat.apply_event(ChatEvent::TurnStarted { turn_id: Some("original".into()) });
+            chat.queued_prompts.push_back(QueuedPrompt { text: "next".into(), attachments: vec![] });
+            if held { chat.queue_mode = QueueMode::NeedsResume; }
+            for _ in 0..2 {
+                chat.apply_event(ChatEvent::Error("usage limit".into()));
+                chat.apply_event(ChatEvent::TurnCompleted { error: Some("usage limit".into()), usage: None });
+                assert!(!chat.can_advance_queue());
+                assert_eq!(chat.queue_mode, if held { QueueMode::NeedsResume } else { QueueMode::AwaitingRetry });
+                chat.queue_retry_submitted();
+                chat.apply_event(ChatEvent::TurnStarted { turn_id: Some("continuation".into()) });
+                assert!(!chat.can_advance_queue());
+                assert_eq!(chat.queue_is_paused(), held);
+            }
+            chat.apply_event(ChatEvent::TurnCompleted { error: None, usage: None });
+            assert_eq!(chat.can_advance_queue(), !held);
+        }
     }
 
     #[test]
@@ -5296,7 +5437,7 @@ mod handoff_merge_tests {
             let error = (reason == "error").then(|| "failure".into());
             chat.apply_event(ChatEvent::TurnCompleted { error, usage: None });
             assert!(chat.should_queue());
-            assert_eq!(chat.queue_paused, reason != "success");
+            assert_eq!(chat.can_advance_queue(), reason == "success");
             assert!(chat.active_turn_id.is_none());
         }
     }
@@ -5305,14 +5446,64 @@ mod handoff_merge_tests {
     fn stale_steer_ack_cannot_discard_a_new_draft_or_create_a_user_turn() {
         let mut chat = ChatSession::new(AgentKind::Codex, None, None);
         chat.apply_event(ChatEvent::TurnStarted { turn_id: Some("current".into()) });
-        chat.pending_steer = Some(PendingSteer::Composer("update".into()));
+        chat.pending_steer = Some(PendingSteer::Composer(QueuedPrompt { text: "update".into(), attachments: vec![] }));
         chat.composer_text = "new draft".into();
         chat.apply_event(ChatEvent::SteerResult { turn_id: "previous".into(), accepted: true });
-        assert!(matches!(&chat.pending_steer, Some(PendingSteer::Composer(s)) if s == "update"));
+        assert!(matches!(&chat.pending_steer, Some(PendingSteer::Composer(s)) if s.text == "update"));
         chat.apply_event(ChatEvent::TurnCompleted { error: None, usage: None });
         chat.apply_event(ChatEvent::SteerResult { turn_id: "current".into(), accepted: true });
         assert_eq!(chat.composer_text, "new draft\nupdate");
         assert!(!chat.items.iter().any(|i| matches!(i, ChatItem::Steer { .. } | ChatItem::User { .. })));
+    }
+
+    #[test]
+    fn async_answer_ack_only_closes_the_matching_question_and_preserves_input() {
+        let cards = serde_json::json!([{"id":"format","question":"Format?", "options":["JSON","TOML"]}]);
+        let question = |id| tc_chat::parse_questions_json(id, QuestionSubmitMode::ReplyMessage, &cards).unwrap();
+        for (accepted, replacement) in [(true, false), (false, false), (true, true)] {
+            let mut chat = ChatSession::new(AgentKind::Codex, None, None);
+            chat.apply_event(ChatEvent::TurnStarted { turn_id: Some("current".into()) });
+            chat.apply_event(ChatEvent::QuestionRequested(question("7")));
+            assert!(!chat.can_reply_directly());
+            chat.composer_text = "draft".into();
+            chat.attachments.push(ChatAttachment::from_path("draft.png".into()));
+            chat.queued_prompts.push_back(QueuedPrompt { text: "later".into(), attachments: vec![] });
+            chat.pending_steer = Some(PendingSteer::Answer { request_id: "7".into(), text: "JSON".into() });
+            assert!(chat.sending_answer("7") && !chat.sending_answer("8"));
+            if replacement { chat.apply_event(ChatEvent::QuestionRequested(question("8"))); }
+            chat.question_draft.custom.insert(0, "typed".into());
+            chat.apply_event(ChatEvent::SteerResult { turn_id: "current".into(), accepted });
+            assert!(chat.pending_steer.is_none());
+            assert_eq!(chat.composer_text, "draft");
+            assert_eq!(chat.attachments[0].display_name, "draft.png");
+            assert_eq!(chat.queued_prompts[0].text, "later");
+            assert_eq!(chat.items.iter().filter(|i| matches!(i, ChatItem::Steer { text, .. } if text == "JSON")).count(),
+                usize::from(accepted));
+            if accepted && !replacement {
+                assert!(chat.items.iter().any(|item| matches!(item,
+                    ChatItem::Steer { question: Some(q), .. } if q == "Format?")));
+                assert!(chat.pending_question.is_none() && chat.question_draft.custom.is_empty());
+                assert_eq!(chat.turn_state, TurnState::Running);
+            } else {
+                assert_eq!(chat.pending_question.as_ref().unwrap().request_id, if replacement { "8" } else { "7" });
+                assert_eq!(chat.question_draft.custom[&0], "typed");
+                assert_eq!(chat.turn_state, TurnState::WaitingQuestion);
+                chat.apply_event(ChatEvent::TurnCompleted { error: None, usage: None });
+                assert!(chat.can_reply_directly() && !chat.can_advance_queue());
+            }
+        }
+    }
+
+    #[test]
+    fn blocking_questions_and_approvals_require_their_own_response() {
+        let mut chat = ChatSession::new(AgentKind::Codex, None, None);
+        chat.apply_event(ChatEvent::TurnStarted { turn_id: Some("current".into()) });
+        let cards = serde_json::json!([{"id":"format","question":"Format?", "options":["JSON","TOML"]}]);
+        let q = tc_chat::parse_questions_json("7", QuestionSubmitMode::Rpc, &cards).unwrap();
+        chat.apply_event(ChatEvent::QuestionRequested(q));
+        assert_eq!(chat.steer_unavailable(), Some(t("Answer the blocking question before steering.")));
+        chat.turn_state = TurnState::WaitingApproval;
+        assert_eq!(chat.steer_unavailable(), Some(t("Resolve the approval before steering.")));
     }
 
     #[test]
@@ -5331,7 +5522,7 @@ mod handoff_merge_tests {
                 chat.apply_event(ChatEvent::SteerResult { turn_id: "active".into(), accepted });
             } else {
                 chat.apply_event(ChatEvent::TurnCompleted { error: None, usage: None });
-                assert!(chat.queue_paused);
+                assert_eq!(chat.queue_mode, QueueMode::NeedsResume);
             }
             chat.apply_event(ChatEvent::SteerResult { turn_id: "active".into(), accepted: true });
             let left: Vec<_> = chat.queued_prompts.iter().map(|q| q.text.as_str()).collect();
@@ -5357,7 +5548,7 @@ mod handoff_merge_tests {
                     title: "Read".into(), target: format!("file-{n}"), input_preview: None, diff: None,
                 });
             }
-            chat.pending_steer = Some(PendingSteer::Composer("use the sidebar".into()));
+            chat.pending_steer = Some(PendingSteer::Composer(QueuedPrompt { text: "use the sidebar".into(), attachments: vec![] }));
             chat.finish_steer(true);
             assert_eq!(chat.matching_items("sidebar").count(), 1);
             let expected = if error.is_some() { ToolStatus::Error } else { ToolStatus::Done };

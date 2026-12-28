@@ -73,8 +73,8 @@ TernaryCode updates itself (the `.deb`, `.rpm`, and portable `.zip` through a ne
 
 ## Quick start
 
-1. **Add a project**: **+** in the sidebar, drop a folder on the window, or run `ternarycode .` in any terminal.
-2. **Run an agent** (`⇧⌘A`). Choose Claude Code, Codex or Antigravity in the chat composer. Open **Sessions** to resume a conversation.
+1. **Add a project**: **+** in the sidebar, drop a folder on the window, or run `ternarycode .` in any terminal. Projects without tabs show **Run agent**, **Open terminal** and **Recent sessions**. Close the last tab to return here. A terminal keeps its icon when you start an agent CLI manually.
+2. **Run an agent** (`⇧⌘A`). Choose Claude Code, Codex, Antigravity, OpenCode or GitHub Copilot in the chat composer. OpenCode and Copilot use their own CLI sign-in and open in a separate chat. Open **Sessions** to resume a conversation.
 3. **Answer it where it asks**: Approve or Reject in the pane, or `⌘J` to the next agent that waits. Everything waiting is in the **Inbox**.
 4. **Add your other accounts** (optional): **Settings → Accounts → Add account**, sign in once per account, drag to set the failover order.
 
@@ -127,7 +127,15 @@ Press **O** to open the session without making a decision. For a question, **Ent
 
 ![The Overview: live panes for every project side by side](docs/screenshots/overview.png)
 
+### Review and usage
+
+Mark the current file reviewed with the check-circle in the diff header. Marks belong to the current comparison and reset on reload. Click a line to add a note. Copy all notes with their file names, line numbers and snippets, or send them to an active agent. An open PR with comments also offers **Copy review prompt**.
+
+**Settings → Analytics** groups delegated turns by local day and provider for up to 30 days. The success rate counts completed reports among settled turns. A retry counts once when it settles. A plus sign after a cost means some tokens are unpriced. Configure an estimate per million tokens in General for future tasks. Check your provider’s statement for the actual charges.
+
 ### Accounts and usage
+
+In a Codex or Claude Code account, **Protect API key** saves a key to the system keyring. You can also paste a 1Password reference such as `op://Private/Service/API key` with the 1Password CLI installed and signed in. The reference stays in settings. Only a native chat resolves it at launch. The provider process receives the key in its environment. Use trusted presets only. Terminal commands and automations do not resolve these references. Existing plain keys remain unchanged until you enable protection and save. Extra environment variables remain plain text.
 
 ![Settings → Accounts: accounts in failover order with their 5-hour and weekly usage, the limit policy, and recent events](docs/screenshots/accounts.png)
 

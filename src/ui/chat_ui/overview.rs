@@ -28,8 +28,10 @@ fn latest_turn(items: &[ChatItem]) -> Turn<'_> {
                 };
                 break;
             }
-            ChatItem::Steer { text, .. } => {
-                turn.prompt.get_or_insert(text);
+            ChatItem::Steer { text, attachments, .. } if turn.prompt.is_none() => {
+                turn.prompt = if text.trim().is_empty() {
+                    attachments.first().map(|file| file.display_name.as_str())
+                } else { Some(text) };
             }
             ChatItem::ToolCall { title, status, .. } => {
                 turn.tools += 1;
@@ -228,7 +230,7 @@ impl App {
             else if error.is_some() { (t("Needs attention"),p.err) }
             else if busy { (t("Working"),p.accent_text) }
             else if chat.handoff_syncing || chat.turn_state == TurnState::Connecting { (t("Connecting…"),p.text_muted) }
-            else if chat.needs_rehydrate || !tc_chat::supported(chat.agent) { (t("Resume chat"),p.text_muted) }
+            else if chat.needs_rehydrate || !tc_chat::interactive(chat.agent) { (t("Resume chat"),p.text_muted) }
             else if turn.errors > 0 { (t("Finished"),p.warn) }
             else if reply.is_some() || turn.tools > 0 { (t("Finished"),p.ok) }
             else if self.team.read_only(id) { (t("Waiting for a task"),p.text_muted) }
@@ -335,7 +337,7 @@ mod tests {
         let items = [
             ChatItem::User { id: 1, text: "original".into(), attachments: vec![] },
             ChatItem::Assistant { id: 2, text: "old".into(), done: true, metrics: None },
-            ChatItem::Steer { id: 3, text: "change".into() },
+            ChatItem::Steer { id: 3, text: "change".into(), attachments: vec![], question: None },
             ChatItem::Assistant { id: 4, text: "new".into(), done: true, metrics: None },
             ChatItem::SystemNote { id: 5, text: "switched".into(), is_error: false },
         ];

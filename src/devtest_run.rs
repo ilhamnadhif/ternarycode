@@ -896,7 +896,7 @@ impl App {
             "action" => {
                 let (name, rest) = arg.split_once(' ').unwrap_or((arg, ""));
                 let action = match name {
-                    "add-project" => Some(Action::AddProjectPath(crate::app::absolute(rest.trim()))),
+                    "add-project" | "add-project-shell" => Some(Action::AddProjectPath(crate::app::absolute(rest.trim()))),
                     "split-right" => Some(Action::SplitRight),
                     "split-down" => Some(Action::SplitDown),
                     "new-tab" => Some(Action::NewTab),
@@ -1048,7 +1048,11 @@ impl App {
                     _ => None,
                 };
                 match action {
-                    Some(a) => self.actions.push(a),
+                    Some(a) => {
+                        self.actions.push(a);
+                        // Older fixtures explicitly need an initial shell and stable pane IDs.
+                        if name == "add-project-shell" { self.actions.push(Action::NewTab); }
+                    }
                     // Settings, at its Browser page.
                     None if name == "settings-browser" => {
                         self.dialog = Some(crate::app::Dialog::Settings(crate::ui::settings::SettingsPage::Browser));
@@ -1251,6 +1255,10 @@ impl App {
             "log-mem" => {
                 let mb = tc_agent::proc::own_resident_bytes().unwrap_or(0) as f64 / (1024.0 * 1024.0);
                 eprintln!("DEVTEST MEM {arg}: {mb:.1} MB, {} panes", self.panes.len());
+            }
+            "expect-pane-avatar" => {
+                let actual = self.current_pane().map(|id| self.pane_avatar(id).map_or("terminal", |a| a.slug()));
+                self.devtest.check(actual == Some(arg.trim()), &format!("expect-pane-avatar {arg} (got {actual:?})"));
             }
             "expect-alive" => {
                 let alive = self.panes.values().filter(|p| p.alive()).count();
@@ -2352,6 +2360,12 @@ Fitur apa saja yang ingin disertakan?
                     && self.current_pane().and_then(|id| self.panes.get(&id)).is_some_and(|p| pr.path == p.cwd));
                 self.devtest.check(ok, "new native tab uses its worktree directory");
             }
+            "expect-chat-error" => {
+                let ok = self.current_pane().and_then(|id| self.chats.get(&id))
+                    .is_some_and(|c| !c.driver_ready && !c.turn_state.is_busy()
+                        && c.last_error.as_ref().is_some_and(|error| error.contains(arg.trim())));
+                self.devtest.check(ok, "native chat stopped with the expected error");
+            }
             "expect-native-chat" => {
                 let (provider, session) = arg.trim().split_once(' ').unwrap_or((arg.trim(), ""));
                 let ok = self.current_pane().is_some_and(|id| {
@@ -2430,7 +2444,7 @@ Fitur apa saja yang ingin disertakan?
             }
             "expect-restored-queue" => {
                 let ok = self.current_pane().and_then(|id| self.chats.get(&id)).is_some_and(|c| {
-                    c.queue_paused && c.queued_prompts.len() == 2 && c.queued_prompts[0].text == "queue file"
+                    c.queue_mode == crate::chat::QueueMode::NeedsResume && c.queued_prompts.len() == 2 && c.queued_prompts[0].text == "queue file"
                         && c.queued_prompts[0].attachments.len() == 1 && c.queued_prompts[1].text == "queue final"
                         && c.turn_state == tc_chat::TurnState::Idle
                 });

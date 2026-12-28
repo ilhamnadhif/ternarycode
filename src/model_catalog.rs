@@ -570,6 +570,7 @@ impl Target {
                 catalog.cli = cli;
                 return (!catalog.models.is_empty()).then_some(catalog).ok_or_else(empty);
             }
+            AgentKind::Copilot => return Err(t("Open a GitHub Copilot chat to choose a model from its live session.").into()),
             AgentKind::Devin => &["models", "list", "--format", "json"],
             AgentKind::Antigravity => &["models"],
             AgentKind::Codex => &["debug", "models"],

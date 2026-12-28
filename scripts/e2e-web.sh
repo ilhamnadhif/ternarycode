@@ -34,6 +34,8 @@ selected() {
 run() { # name, seconds, script
     local name="$1" secs="$2" script="$3"
     selected "$name" || return 0
+    # These fixtures exercise a project with an initial shell.
+    script="${script//action add-project /action add-project-shell }"
     local data="$WORK/data-$name"
     mkdir -p "$data"
     TERNARYCODE_DATA_DIR="$data" TERNARYCODE_SHOT_DIR="$WORK" TERNARYCODE_DEV_SCRIPT="$script" TERNARYCODE_DOWNLOAD_DIR="$WORK/downloads" \

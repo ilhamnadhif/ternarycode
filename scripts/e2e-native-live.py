@@ -141,7 +141,7 @@ def main():
     git("init", "-q", "-b", "main")
     git("add", "note.txt")
     git("-c", "user.name=E2E", "-c", "user.email=e2e@localhost", "commit", "-qm", "Initial note")
-    launch = ["sleep 1100", f"action add-project {project}", "sleep 1400", f"action run {agent}",
+    launch = ["sleep 1100", f"action add-project-shell {project}", "sleep 1400", f"action run {agent}",
               "wait-chat-ready", "log-chat-state", f"expect-native-chat {agent}", "wait-shown chat-composer"]
     def send(text, answer):
         return ["click chat-composer", f"keys {text}", "click chat-send", "sleep 350",
@@ -191,7 +191,7 @@ def main():
                      "keys Read note.txt with a tool. In two short sentences, report the contents and explain whether the file is empty. No edits.",
                      "click chat-send", "wait-chat-state running", "click nav:overview", "wait-shown tile-chat:3",
                      "shot working", "click tile-chat:3", "wait-shown chat-composer", "expect-focused-marked",
-                     f"wait-chat-reply {marker}", f"action add-project {work}/terminal", "sleep 1100",
+                     f"wait-chat-reply {marker}", f"action add-project-shell {work}/terminal", "sleep 1100",
                      "keys echo OVERVIEW-OK\\r", "wait-screen OVERVIEW-OK", "click nav:overview", "action grid-all",
                      "wait-shown tile-message:3", "expect-shown tile-prompt:3", "expect-fill 5", "shot overview",
                      "click tile-tab:project:0", "wait-shown tile-pane:2", "expect-hidden tile-chat:3", "expect-fill 2",
@@ -271,7 +271,7 @@ def main():
         "queue-steer": [
             "click chat-composer",
             "keys Read note.txt with a tool. Reply only with the prefix Original followed immediately by the file contents. No edits.",
-            "click chat-send", "wait-chat-state running", "wait-shown chat-btn-steer", "remember-chat-session",
+            "click chat-send", "wait-chat-state running", "wait-shown chat-steer-ready", "remember-chat-session",
             "click chat-composer", f"keys Reply only with {label}. No tools.",
             "wait-shown chat-btn-queue", "key enter", "wait-shown chat-queued-card",
             "expect-chat-queued 1", "expect-chat-composer",
@@ -279,7 +279,7 @@ def main():
             *(["key enter", "wait-shown chat-queue-steer-1", "expect-chat-queued 2",
                "click chat-queue-steer-1", "wait-shown chat-queue-steer-0"]
               if args.case == "queue-row-steer" else
-              ["wait-shown chat-btn-steer", "click chat-btn-steer", "wait-shown chat-btn-steer"]),
+              ["wait-shown chat-btn-steer", "click chat-btn-steer", "wait-shown chat-steer-ready"]),
             "expect-chat-composer", "expect-chat-queued 1", "log-chat-state",
             f"wait-chat-reply {label}", f"expect-chat-contains Updated{marker}",
             "expect-chat-queued 0", "expect-chat-composer", "expect-same-chat-session",

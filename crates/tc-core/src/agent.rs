@@ -15,18 +15,20 @@ pub enum AgentKind {
     Gemini,
     Antigravity,
     Devin,
+    Copilot,
     /// A program the user marked as an agent in a custom preset.
     Custom,
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 7] = [
+    pub const ALL: [AgentKind; 8] = [
         AgentKind::Claude,
         AgentKind::Codex,
         AgentKind::OpenCode,
         AgentKind::Gemini,
         AgentKind::Antigravity,
         AgentKind::Devin,
+        AgentKind::Copilot,
         AgentKind::Custom,
     ];
 
@@ -39,6 +41,7 @@ impl AgentKind {
             AgentKind::Gemini => "Gm",
             AgentKind::Antigravity => "AG",
             AgentKind::Devin => "Dv",
+            AgentKind::Copilot => "CP",
             AgentKind::Custom => "AI",
         }
     }
@@ -51,6 +54,7 @@ impl AgentKind {
             AgentKind::Gemini => "Gemini CLI",
             AgentKind::Antigravity => "Antigravity CLI",
             AgentKind::Devin => "Devin CLI",
+            AgentKind::Copilot => "GitHub Copilot",
             AgentKind::Custom => "Agent",
         }
     }
@@ -64,6 +68,7 @@ impl AgentKind {
             AgentKind::Gemini => "gemini",
             AgentKind::Antigravity => "antigravity",
             AgentKind::Devin => "devin",
+            AgentKind::Copilot => "copilot",
             AgentKind::Custom => "custom",
         }
     }
@@ -134,6 +139,7 @@ pub fn builtin_presets() -> Vec<Preset> {
             "agy",
             "agy --continue",
         ),
+        p("copilot", "GitHub Copilot", AgentKind::Copilot, "copilot", "copilot --continue"),
         p("devin", "Devin CLI", AgentKind::Devin, "devin", "devin --continue"),
     ]
 }
@@ -154,6 +160,8 @@ pub fn install_command(agent: AgentKind) -> Option<&'static str> {
         AgentKind::OpenCode => "npm install -g opencode-ai",
         AgentKind::Antigravity if windows => "irm https://antigravity.google/cli/install.ps1 | iex",
         AgentKind::Antigravity => "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        AgentKind::Copilot if windows => "npm.cmd install -g @github/copilot",
+        AgentKind::Copilot => "npm install -g @github/copilot",
         AgentKind::Devin if windows => "irm https://cli.devin.ai/install.ps1 | iex",
         AgentKind::Devin => "curl -fsSL https://cli.devin.ai/install.sh | bash",
         AgentKind::Custom => return None,
@@ -276,6 +284,7 @@ pub fn recognize(argv: &[String], exe: Option<&str>) -> Option<AgentKind> {
             "opencode" => Some(AgentKind::OpenCode),
             "gemini" => Some(AgentKind::Gemini),
             "agy" | "antigravity" => Some(AgentKind::Antigravity),
+            "copilot" => Some(AgentKind::Copilot),
             "devin" | "devin-cli" => Some(AgentKind::Devin),
             _ => None,
         }
@@ -435,7 +444,7 @@ mod tests {
             assert_eq!(AgentKind::from_slug(a.slug()), Some(a));
         }
         let presets = builtin_presets();
-        assert_eq!(presets.len(), 5);
+        assert_eq!(presets.len(), 6);
         assert!(presets.iter().all(|p| p.resume.is_some() && p.builtin));
     }
 

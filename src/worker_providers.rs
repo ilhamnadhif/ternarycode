@@ -161,6 +161,7 @@ impl App {
                 Some(if file.is_file() { file } else { dir.join("opencode.jsonc") })
             }), "models --pure --verbose", "disabled"),
             AgentKind::Devin => (Some(tc_agent::integrate::devin_config_dir(&paths::home_dir()).join("config.json")), "models list --format json", "background"),
+            AgentKind::Copilot => (None, "ACP session catalog", "CLI default"),
             AgentKind::Custom => (None, "inspect --help then list models", "probe required"),
         };
         let installed = self.worker_path().and_then(|path| {

@@ -532,6 +532,7 @@ pub fn resolved_config_dir(profile: &AgentProfile, home: &Path, data_dir: &Path)
             AgentKind::Devin => tc_agent::integrate::devin_config_dir(home),
             AgentKind::Antigravity => env_path("AGY_DATA_DIR")
                 .unwrap_or_else(|| home.join(".gemini").join("antigravity-cli")),
+            AgentKind::Copilot => home.join(".copilot"),
             AgentKind::Custom => data_dir.join("profiles").join(sanitize_id(&profile.id)),
         };
     }
@@ -584,7 +585,7 @@ pub fn profile_env(profile: &AgentProfile, home: &Path, data_dir: &Path) -> BTre
                 env.insert("XDG_CONFIG_HOME".into(), cfg.to_string_lossy().into_owned());
                 env.insert("XDG_DATA_HOME".into(), dat.to_string_lossy().into_owned());
             }
-            AgentKind::Devin | AgentKind::Custom => {
+            AgentKind::Copilot | AgentKind::Devin | AgentKind::Custom => {
                 env.insert("TC_PROFILE_DIR".into(), dir_s);
             }
         }
@@ -610,6 +611,9 @@ pub fn profile_env(profile: &AgentProfile, home: &Path, data_dir: &Path) -> BTre
         }
     }
     if let Some(key) = profile.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        // Only the native driver can resolve protected keys. Keep references
+        // out of PTY command strings, tool probes and process environments.
+        let key = if crate::profile_secrets::protected(key) { "" } else { key };
         match profile.agent {
             AgentKind::Claude => {
                 env.insert("ANTHROPIC_API_KEY".into(), key.into());
@@ -623,6 +627,7 @@ pub fn profile_env(profile: &AgentProfile, home: &Path, data_dir: &Path) -> BTre
             AgentKind::Devin => {
                 env.insert("DEVIN_API_KEY".into(), key.into());
             }
+            AgentKind::Copilot => { env.insert("COPILOT_GITHUB_TOKEN".into(), key.into()); }
             AgentKind::OpenCode | AgentKind::Custom => {
                 env.insert("TC_API_KEY".into(), key.into());
             }
@@ -693,6 +698,7 @@ pub fn profile_unset_env(profile: &AgentProfile) -> Vec<&'static str> {
                 unset.push("TC_API_KEY");
             }
         }
+        AgentKind::Copilot => {}
         AgentKind::Custom => {
             if !has_key {
                 unset.push("TC_API_KEY");
@@ -788,6 +794,7 @@ pub fn login_command(agent: AgentKind) -> &'static str {
         AgentKind::Gemini => "gemini",
         AgentKind::OpenCode => "opencode auth login",
         AgentKind::Devin => "devin auth login",
+        AgentKind::Copilot => "copilot login",
         AgentKind::Antigravity => "agy acp --login",
         AgentKind::Custom => "echo 'Configure credentials for this custom profile'",
     }
@@ -801,6 +808,7 @@ pub fn default_command(agent: AgentKind) -> &'static str {
         AgentKind::Gemini => "gemini",
         AgentKind::OpenCode => "opencode",
         AgentKind::Devin => "devin",
+        AgentKind::Copilot => "copilot",
         AgentKind::Antigravity => "agy",
         AgentKind::Custom => "",
     }

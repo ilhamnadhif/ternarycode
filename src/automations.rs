@@ -1103,6 +1103,7 @@ pub fn automation_agent_label(agent: AgentKind) -> &'static str {
         AgentKind::Antigravity => "Antigravity CLI",
         AgentKind::OpenCode => "OpenCode",
         AgentKind::Devin => "Devin CLI",
+        AgentKind::Copilot => "GitHub Copilot",
         AgentKind::Custom => "Shell command",
         AgentKind::Gemini => "Gemini CLI",
     }
@@ -1745,6 +1746,16 @@ fn build_command(
             c.args(["-p", prompt, "--output-format", "text"]);
             c
         }
+        AgentKind::Copilot => {
+            let (mut c, prompt) = agent_command("copilot");
+            match session {
+                SessionArg::Resume(id) => { c.args(["--resume", id]); }
+                SessionArg::Latest => { c.arg("--continue"); }
+                _ => {}
+            }
+            c.args(["-p", &prompt]);
+            c
+        }
         AgentKind::Devin => {
             let (mut c, prompt) = agent_command("devin");
 
@@ -1969,6 +1980,14 @@ pub(crate) fn build_live_base_command(
                 SessionArg::Latest | SessionArg::New(_) => parts.push("--last".into()),
             }
             parts.push(prompt_expr.to_string());
+        }
+        AgentKind::Copilot => {
+            match session {
+                SessionArg::Resume(id) => parts.push(format!("--resume {id}")),
+                SessionArg::Latest => parts.push("--continue".into()),
+                _ => {}
+            }
+            parts.push(format!("-i {prompt_expr}"));
         }
         AgentKind::Devin => {
             match session {

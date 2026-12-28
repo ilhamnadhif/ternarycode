@@ -21,6 +21,7 @@ pub struct Project {
     pub path: PathBuf,
     pub color: u8,
     pub preset: Option<String>,
+    pub recent_chats: Vec<tc_core::model::RecentChat>,
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
     pub git: Option<std::sync::Arc<GitInfo>>,
@@ -352,6 +353,7 @@ impl Project {
             path: saved.path.clone(),
             color: saved.color,
             preset: saved.preset.clone(),
+            recent_chats: saved.recent_chats.clone(),
             tabs: Vec::new(),
             active_tab: 0,
             git: None,
@@ -469,6 +471,7 @@ impl Project {
             path: self.path.clone(),
             color: self.color,
             preset: self.preset.clone(),
+            recent_chats: self.recent_chats.clone(),
             tabs: self
                 .tabs
                 .iter()
@@ -922,6 +925,21 @@ mod tests {
     }
 
     #[test]
+    fn empty_project_keeps_history_without_inventing_a_tab() {
+        let old: ProjectSave = serde_json::from_str(r#"{"id":42,"name":"shop","path":"/work/shop"}"#).unwrap();
+        let mut project = Project::from_save(&old);
+        assert!(project.recent_chats.is_empty());
+        project.recent_chats.push(tc_core::model::RecentChat {
+            agent: tc_core::agent::AgentKind::Codex, id: "thread".into(), profile_id: Some("work".into()),
+            title: "A previous session".into(), updated: 100,
+        });
+        let data = serde_json::to_vec(&project.save(vec![])).unwrap();
+        let restored = Project::from_save(&serde_json::from_slice(&data).unwrap());
+        assert!(restored.current_pane().is_none() && restored.tabs.is_empty());
+        assert_eq!(restored.recent_chats, project.recent_chats);
+    }
+
+    #[test]
     fn unified_stage_tool_tabs_open_dedup_and_fallback_to_terminal() {
         let save = ProjectSave {
             id: 1,
@@ -929,6 +947,7 @@ mod tests {
             path: PathBuf::from("/tmp/demo"),
             color: 0,
             preset: None,
+            recent_chats: Vec::new(),
             tabs: Vec::new(),
             active_tab: 0,
             panes: Vec::new(),

@@ -137,8 +137,7 @@ fn page(items: &[ChatItem], secrets: &[String], budget: usize) -> Page {
         let clean = |text: &str| clipped(text, budget, secrets);
         let mut row = match item {
             ChatItem::Thinking { .. } => continue,
-            ChatItem::Steer { text, .. } => json!({"role":"user", "text":clean(text), "files":[]}),
-            ChatItem::User { text, attachments, .. } => json!({
+            ChatItem::User { text, attachments, .. } | ChatItem::Steer { text, attachments, .. } => json!({
                 "role":"user", "text":clean(text),
                 "files":attachments.iter().take(16).map(|f| clipped(&f.display_name, 180, secrets)).collect::<Vec<_>>()
             }),
@@ -213,8 +212,8 @@ pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String], writable: bool) -
         "editable_queue":chat.queued_prompts.iter().take(10)
             .map(|q| chat.steering_row().is_none() && q.attachments.is_empty() && q.text.len()<=256 && shareable(&q.text,secrets)).collect::<Vec<_>>(),
         "commands":chat.commands, "queue":queue, "bypass":tc_chat::is_bypass_mode(chat.agent, chat.mode.as_deref()),
-        "steer":chat.can_steer(),
-        "queue_paused":chat.queue_paused || chat.turn_state == TurnState::Idle,
+        "steer":chat.attachments.is_empty() && chat.steer_unavailable().is_none(),
+        "queue_paused":chat.queue_is_paused(),
         "resume_queue":if writable { resume_token(chat) } else { None },
         "items":messages.items, "older":messages.older, "thread":thread_id(chat),
         "model":chat.model, "model_label":chat.current_model_label(),
@@ -265,7 +264,11 @@ impl App {
                 if !q.attachments.is_empty() || expected != q.text || !c.attachments.is_empty() { return unavailable; }
                 let mut q = c.queued_prompts.remove(index).unwrap();
                 std::mem::swap(&mut q.text, &mut c.composer_text);
-                if !q.text.is_empty() { c.queued_prompts.insert(index, q); }
+                if !q.text.is_empty() {
+                    // The displaced composer draft has never been submitted.
+                    c.queue_mode = crate::chat::QueueMode::NeedsResume;
+                    c.queued_prompts.insert(index, q);
+                }
             }
             "edit" => {
                 c.composer_text = text;
@@ -287,7 +290,7 @@ impl App {
                 }
                 self.chats.get_mut(&pane).unwrap().composer_text.clear();
             }
-            "steer" if c.can_steer() && !text.trim().is_empty() && files.is_empty() => {
+            "steer" if c.attachments.is_empty() && c.steer_unavailable().is_none() && !text.trim().is_empty() && files.is_empty() => {
                 if !self.chat_steer(pane, text) { return unavailable; }
             }
             _ => return json!({"error":"This action is no longer available."}),

@@ -27,7 +27,7 @@ function Run($name, $secs, $steps) {
     New-Item -ItemType Directory -Force $data | Out-Null
     $env:TERNARYCODE_DATA_DIR = $data
     $env:TERNARYCODE_SHOT_DIR = $Work
-    $env:TERNARYCODE_DEV_SCRIPT = $steps
+    $env:TERNARYCODE_DEV_SCRIPT = $steps.Replace("action add-project ", "action add-project-shell ")
     $env:TERNARYCODE_DOWNLOAD_DIR = Join-Path $Work "downloads"
     # A virtual machine running the x64 build through emulation is slow: waits are longer.
     $env:TERNARYCODE_DEV_WAIT = "40"

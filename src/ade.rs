@@ -115,6 +115,7 @@ pub struct ProfileDraft {
     pub config_dir: String,
     pub api_key: String,
     pub reveal_key: bool,
+    pub protect_key: bool,
     pub extra_env_text: String,
     pub limit_5h_text: String,
     pub limit_weekly_text: String,
@@ -131,6 +132,7 @@ impl ProfileDraft {
             AgentKind::Gemini => "gemini",
             AgentKind::OpenCode => "opencode",
             AgentKind::Devin => "devin",
+            AgentKind::Copilot => "copilot",
             AgentKind::Antigravity => "agy",
             AgentKind::Custom => "agent",
         };
@@ -163,6 +165,7 @@ impl ProfileDraft {
             config_dir: String::new(),
             api_key: String::new(),
             reveal_key: false,
+            protect_key: true,
             extra_env_text: String::new(),
             limit_5h_text: String::new(),
             limit_weekly_text: String::new(),
@@ -189,6 +192,7 @@ impl ProfileDraft {
             agent: p.agent,
             config_dir: p.config_dir.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
             api_key: p.api_key.clone().unwrap_or_default(),
+            protect_key: p.api_key.as_deref().is_none_or(crate::profile_secrets::protected),
             reveal_key: false,
             extra_env_text,
             limit_5h_text: p.limit_5h_tokens.map(|b| b.to_string()).unwrap_or_default(),
@@ -919,7 +923,7 @@ impl App {
             for agent in AgentKind::ALL.into_iter().filter(|&a| tc_agent::sessions::listable(a)) {
                 // A shared Antigravity transcript does not identify a historical login.
                 let default_prof = profiles::session_profile(agent, None, None, &profiles).map(|p| p.id.clone());
-                for s in tc_agent::sessions::list(agent, &project_path, &default_roots, 8) {
+                for s in tc_agent::sessions::list(agent, &project_path, &default_roots, 100) {
                     items.push(history_item(s, agent, default_prof.clone()));
                 }
             }
@@ -940,7 +944,7 @@ impl App {
                     gemini: dir.clone(),
                     antigravity: dir,
                 };
-                for s in tc_agent::sessions::list(prof.agent, &project_path, &roots, 8) {
+                for s in tc_agent::sessions::list(prof.agent, &project_path, &roots, 100) {
                     items.push(history_item(s, prof.agent, Some(prof.id.clone())));
                 }
             }
@@ -949,6 +953,32 @@ impl App {
             let _ = tx.send(AppMsg::ProjectSessions(project_id, items));
             ctx.request_repaint();
         });
+    }
+
+    /// Keep a project-local resume pointer even if the provider's index is delayed
+    /// or only contains sessions from a different login.
+    pub(crate) fn remember_closed_session(&mut self, id: PaneId) {
+        let (Some(pane), Some(chat)) = (self.panes.get(&id), self.chats.get(&id)) else { return };
+        if self.team.link(id).is_some() || !chat.capabilities.supports_resume || !chat.has_turns { return; }
+        let Some(sid) = chat.session_id.as_ref().filter(|s| tc_agent::sessions::valid_session_id(s)) else { return };
+        let project = pane.project;
+        let title = pane.title.as_deref().or_else(|| pane.conversation_name())
+            .or_else(|| chat.items.iter().find_map(|item| match item {
+                tc_chat::ChatItem::User { text, .. } => text.lines().next(),
+                _ => None,
+            })).unwrap_or(chat.agent.label());
+        let entry = tc_core::model::RecentChat {
+            agent: chat.agent, id: sid.clone(), profile_id: pane.active_profile.clone(),
+            title: profiles::redact_secrets(title, &self.known_profile_secrets()).chars().take(120).collect(),
+            updated: profiles::now_unix_secs().max(0) as u64,
+        };
+        let Some(pr) = self.project_mut(project) else { return };
+        pr.recent_chats.retain(|s| s.agent != entry.agent || s.id != entry.id);
+        pr.recent_chats.insert(0, entry);
+        pr.recent_chats.truncate(200);
+        self.invalidate_project_session_cache(project);
+        self.request_project_sessions_refresh(project, Duration::ZERO);
+        self.mark_dirty();
     }
 
     /// Merged live panes + historical disk sessions for `project_id`, newest / live first.
@@ -965,8 +995,10 @@ impl App {
                 if !pane.is_live() {
                     continue;
                 }
-                let Some(agent) = pane.tracker.agent else { continue };
-                let sid = pane.agent_session.clone().unwrap_or_else(|| format!("pane-{pane_id}"));
+                let chat = self.chats.get(&pane_id);
+                let Some(agent) = chat.map(|c| c.agent).or(pane.tracker.agent) else { continue };
+                let sid = chat.and_then(|c| c.session_id.clone()).or_else(|| pane.agent_session.clone())
+                    .unwrap_or_else(|| format!("pane-{pane_id}"));
                 live_ids.insert((agent, sid.clone()));
                 let title = pane
                     .title
@@ -988,13 +1020,19 @@ impl App {
                 });
             }
         }
-        if let Some(disk) = self.project_sessions.get(&project_id) {
-            for item in disk {
-                if !live_ids.contains(&(item.agent, item.id.clone())) {
-                    out.push(item.clone());
-                }
-            }
+        let mut history = self.project_sessions.get(&project_id).cloned().unwrap_or_default();
+        if let Some(project) = self.project(project_id) {
+            history.extend(project.recent_chats.iter().filter_map(|s| {
+                if !tc_agent::sessions::valid_session_id(&s.id) { return None; }
+                Some(ProjectSessionItem {
+                    id: s.id.clone(), agent: s.agent, title: s.title.clone(), profile_id: s.profile_id.clone(),
+                    updated: SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(s.updated))?,
+                    live_pane: None, branch: None, status: Status::Idle,
+                })
+            }));
         }
+        latest_sessions(&mut history);
+        out.extend(history.into_iter().filter(|item| !live_ids.contains(&(item.agent, item.id.clone()))));
         out
     }
 
@@ -1497,7 +1535,7 @@ impl App {
                 fresh.composer_text = std::mem::take(&mut old.composer_text);
                 fresh.attachments = std::mem::take(&mut old.attachments);
                 fresh.queued_prompts = std::mem::take(&mut old.queued_prompts);
-                fresh.queue_paused = old.queue_paused;
+                fresh.queue_mode = old.queue_mode;
                 fresh.queue_edit = old.queue_edit.take();
                 fresh.queue_collapsed = old.queue_collapsed;
                 fresh.driver_gen = old.driver_gen;
@@ -1540,6 +1578,11 @@ impl App {
         } else {
             true
         };
+        if submitted && auto && (keep_sid || auto_handoff_resume)
+            && let Some(chat) = self.chats.get_mut(&pane_id)
+        {
+            chat.queue_retry_submitted();
+        }
         if auto && keep_sid && let Some(chat) = self.chats.get_mut(&pane_id) {
             chat.resume_source = Some(from_profile_id);
             if !submitted && self.restore_failed_chat_resume(pane_id) { return; }
@@ -1650,7 +1693,7 @@ impl App {
         {
             p.active_profile = Some(prof_id.clone());
         }
-        if tc_chat::supported(agent) {
+        if tc_chat::interactive(agent) {
             self.create_native_tab(ctx, project, agent, profile_id, Some(session_id));
         } else {
             self.toast_err(t("This saved provider has no native chat driver.").into());
@@ -3795,7 +3838,7 @@ fn latest_sessions(items: &mut Vec<ProjectSessionItem>) {
     items.sort_by_key(|s| std::cmp::Reverse(s.updated));
     let mut seen = HashSet::new();
     items.retain(|s| seen.insert((s.agent, s.id.clone())));
-    items.truncate(20);
+    items.truncate(500);
 }
 
 #[cfg(test)]
