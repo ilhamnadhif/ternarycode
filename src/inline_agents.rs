@@ -260,6 +260,20 @@ impl App {
         })
     }
 
+    /// A new driver cannot track the previous CLI's private subagent IDs.
+    /// Keep their original provider and stop counting disconnected work as running.
+    pub(crate) fn archive_native_subagents(&mut self, parent: PaneId) {
+        if self.chats.get(&parent).is_none_or(|c| c.subagents.is_empty()) { return; }
+        let tasks = self.project_tasks(parent, Some(&self.known_profile_secrets()));
+        let Some(chat) = self.chats.get_mut(&parent) else { return };
+        chat.subagents.clear();
+        chat.agents.archived.retain(|t| !t.native);
+        for mut task in tasks.into_iter().filter(|t| t.native) {
+            if task.in_progress() { task.state = "interrupted".into(); }
+            chat.agents.archived.push(task);
+        }
+    }
+
     pub(crate) fn inline_tasks(&self, parent: PaneId) -> Vec<Task> {
         self.project_tasks(parent, None)
     }

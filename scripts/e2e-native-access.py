@@ -39,7 +39,9 @@ else:
     steps += ["click chat-trigger-model", "sleep 450", "expect-chat-picker-layout", "shot picker"]
     if case == "onboarding" and shutil.which("opencode"):
         steps += ["click chat-provider:opencode", "wait-chat-ready", "expect-native-chat opencode",
-                  "click session-pane:2", "sleep 500", "expect-chat-composer Explain how this codebase is organized."]
+                  "expect-hidden session-pane:3", "expect-chat-composer Explain how this codebase is organized.",
+                  "wait-shown chat-provider:codex", "click chat-provider:codex", "sleep 500", "wait-chat-ready",
+                  "expect-native-chat codex", "expect-hidden session-pane:3", "expect-chat-composer Explain how this codebase is organized."]
 if args.reply:
     if case != "copilot":
         parser.error("--reply requires copilot")

@@ -57,6 +57,7 @@ struct Snapshot {
 fn history_path() -> PathBuf { crate::paths::data_dir().join("local-history.json") }
 
 struct View {
+    zoom: f32,
     path: PathBuf,
     rev: u64,
     mode: Mode,
@@ -87,7 +88,7 @@ impl Row {
 
 impl Reader {
     pub(super) fn start(&mut self, f: &OpenFile, mode: Mode) {
-        self.current = Some(View { path: f.path.clone(), rev: f.rev, mode, table: None, request: None,
+        self.current = Some(View { zoom: 1.0, path: f.path.clone(), rev: f.rev, mode, table: None, request: None,
             rows: Vec::new(), visible: Vec::new(), folded: HashSet::new(), selected: 0, confirm_clear: false, initialized: false });
     }
 
@@ -283,7 +284,9 @@ impl App {
                 #[cfg(debug_assertions)]
                 crate::devtest::record("reader-close", back.rect);
                 if back.clicked() { close = true; }
-                ui.strong(f.name());
+                let (r, _) = ui.allocate_exact_size(egui::vec2(86.0,24.0), egui::Sense::hover());
+                super::docview_ui::zoom_controls(ui, &mut v.zoom, r.right(), r.center().y, 0.8, 2.5);
+                ui.add(egui::Label::new(RichText::new(f.name()).strong()).truncate());
                 if mode == Mode::Tables && let Some(name) = &v.table {
                     ui.label(name);
                     if ui.button(t("Tables")).clicked() { table = Some(None); }
@@ -344,17 +347,19 @@ impl App {
                 }
             }
             let mut changed = false;
-            egui::ScrollArea::both().id_salt(("projection", &v.path, mode as u8, &v.table)).show_rows(ui, 22.0, v.visible.len(), |ui, range| {
+            let row_height = (22.0*v.zoom).max(22.0);
+            egui::ScrollArea::both().id_salt(("projection", &v.path, mode as u8, &v.table)).show_rows(ui, row_height, v.visible.len(), |ui, range| {
                 for j in range {
                     let i = v.visible[j];
                     let row = &v.rows[i];
                     let foldable = row.end > i + 1;
                     let hidden = v.folded.contains(&i);
-                    let mut text = RichText::new(&row.text);
-                    if row.heading { text = text.strong().size(16.0); }
+                    let mut text = RichText::new(&row.text).size(13.0*v.zoom);
+                    if row.heading { text = text.strong().size(16.0*v.zoom); }
                     if row.code { text = text.monospace(); }
                     ui.horizontal(|ui| {
-                        ui.add_space((row.indent.min(24) * 14) as f32);
+                        ui.set_min_height(row_height);
+                        ui.add_space((row.indent.min(24) * 14) as f32 * v.zoom);
                         if let Some(line) = row.line { ui.weak(format!("{:4}", line + 1)); }
                         if foldable {
                             let fold = ui.small_button(if hidden { "+" } else { "-" });

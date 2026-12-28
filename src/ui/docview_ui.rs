@@ -13,7 +13,7 @@ use tc_doc::office::{Block, Para, ParaStyle, Picture, Span};
 
 use super::{icons, kit, style};
 use crate::app::App;
-use crate::docview::{Content, DocMatch, DocView, MAX_DOC_MATCHES, Pic, State};
+use crate::docview::{Content, DocMatch, DocView, Fit, MAX_DOC_MATCHES, Pic, State};
 use crate::i18n::{t, tf};
 
 const BAR_H: f32 = 40.0;
@@ -22,7 +22,7 @@ const TABS_H: f32 = 36.0;
 const CELL_BAR_H: f32 = 40.0;
 /// The toolbar's small icon buttons.
 const ICON_S: f32 = 24.0;
-const ZOOMS: [f32; 13] = [0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0];
+const ZOOMS: &[f32] = &[0.1, 0.25, 0.33, 0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0];
 
 /// What a click in the document's toolbar asks of the app.
 enum Ask {
@@ -51,7 +51,8 @@ impl App {
         view.poll(&ctx);
         // A workbook of several sheets says what it is beside their tabs, at its foot.
         let sheets = matches!(&view.state, State::Ready(Content::Sheet(b)) if b.sheets.len() > 1);
-        let bar = Rect::from_min_size(body.min, vec2(body.width(), BAR_H));
+        let stacked = body.width() < 440.0 && body.height() >= 200.0 && matches!(view.state, State::Ready(_));
+        let bar = Rect::from_min_size(body.min, vec2(body.width(), if stacked { BAR_H+32.0 } else { BAR_H }));
         let status = Rect::from_min_max(pos2(body.left(), body.bottom() - if sheets { 0.0 } else { STATUS_H }), body.max);
         let content = Rect::from_min_max(pos2(body.left(), bar.bottom()), pos2(body.right(), status.top()));
         // A click in the document gives it the keyboard (a terminal takes the keyboard back
@@ -83,11 +84,16 @@ impl App {
         }
         #[cfg(debug_assertions)]
         crate::devtest::record("doc-body", content);
+        let old_fit = view.fit;
+        let old_zoom = view.zoom;
+        let resized = view.viewport != content.size();
+        view.viewport = content.size();
         let mut ask = None;
-        if bar.width() < 420.0 {
+        let min_width = if stacked { 280.0 } else { 440.0 };
+        if bar.width() < min_width {
             ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| {
                 egui::ScrollArea::horizontal().id_salt(("doc-bar", project)).show(ui, |ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(420.0, BAR_H), Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(vec2(min_width, bar.height()), Sense::hover());
                     toolbar(ui, view, r, &root, &mut ask);
                 });
             });
@@ -106,8 +112,25 @@ impl App {
             if ui.rect_contains_pointer(content) {
                 let z = ui.input(|i| i.zoom_delta());
                 if (z - 1.0).abs() > 0.001 {
-                    view.zoom = (view.zoom * z).clamp(0.25, 5.0);
+                    let min = zoom_floor(view);
+                    view.zoom = (view.zoom * z).clamp(min.min(view.zoom), 5.0_f32.max(view.zoom));
+                    view.fit = Fit::Manual;
                 }
+            }
+            // Preserve the page when switching modes or resizing a split pane.
+            // An explicit navigation request always wins over the old anchor.
+            let mut zoom_center = None;
+            if (resized && view.fit != Fit::Manual) || old_fit != view.fit || old_zoom != view.zoom {
+                if let Some(pdf) = &mut view.pdf {
+                    if pdf.jump.is_none() && view.fit == Fit::Manual {
+                        zoom_center = pdf.center;
+                    }
+                    pdf.jump.get_or_insert(pdf.page);
+                }
+                if matches!(view.state, State::Ready(Content::Slides(_))) {
+                    view.slide_jump.get_or_insert(view.slide);
+                }
+                if view.cell.is_some() { view.scroll_to_cell = true; }
             }
             match &view.state {
                 State::Loading => loading(ui, content),
@@ -118,13 +141,14 @@ impl App {
                 State::Ready(Content::Pdf) => {
                     // Pages lie on the sunken colour.
                     ui.painter().rect_filled(content, CornerRadius::ZERO, p.inset);
-                    pdf_body(ui, view, content, doc_focused);
+                    pdf_body(ui, view, content, doc_focused, zoom_center);
                 }
                 State::Ready(Content::Text(_) | Content::Slides(_)) => rich_body(ui, view, content, &p),
                 State::Ready(Content::Sheet(_)) => sheet_focused = sheet_body(ui, view, content, &p),
                 State::Ready(Content::Image) => image_body(ui, view, content, &p, &mut self.gallery),
             }
         });
+        if old_zoom != view.zoom || old_fit != view.fit { ctx.request_repaint(); }
         // The find bar floats at the document's top right (under a sheet's cell bar).
         if view.find.is_some() {
             let top = content.top() + 8.0 + if matches!(view.state, State::Ready(Content::Sheet(_))) { CELL_BAR_H } else { 0.0 };
@@ -181,6 +205,10 @@ pub fn end_doc_selection_frame(ctx: &egui::Context) {
 fn toolbar(ui: &mut Ui, view: &mut DocView, rect: Rect, root: &std::path::Path, ask: &mut Option<Ask>) {
     let p = style::pal(ui);
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.border));
+    let stacked = rect.height() > BAR_H;
+    #[cfg(debug_assertions)]
+    if stacked { crate::devtest::record("doc-stacked", rect); }
+    let rect = Rect::from_min_size(rect.min, vec2(rect.width(), BAR_H));
     let inner = rect.shrink2(vec2(10.0, 0.0));
     let cy = inner.center().y;
     // What the arrows at the left move through: a PDF's pages, or a deck's slides.
@@ -201,7 +229,11 @@ fn toolbar(ui: &mut Ui, view: &mut DocView, rect: Rect, root: &std::path::Path, 
         right = r.left() - 6.0;
         ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| kit::icon_button_ex(ui, icon, tip, false, ICON_S)).inner.clicked()
     };
-    if !matches!(view.state, State::Failed(_)) {
+    if matches!(view.state, State::Failed(_)) {
+        if button(ui, icons::COPY, t("Copy Path")) {
+            ui.ctx().copy_text(view.path.display().to_string());
+        }
+    } else {
         if button(ui, icons::FOLDER_OPEN, reveal_label()) {
             *ask = Some(Ask::Reveal);
         }
@@ -215,7 +247,13 @@ fn toolbar(ui: &mut Ui, view: &mut DocView, rect: Rect, root: &std::path::Path, 
         view.open_find();
     }
     if ready {
-        right = zoom_controls(ui, view, right, cy) - 6.0;
+        let min = zoom_floor(view);
+        let (edge, y) = if stacked { (inner.right(), rect.bottom()+13.0) } else { (right,cy) };
+        let (left, manual) = zoom_controls(ui, &mut view.zoom, edge, y, min, 5.0);
+        if manual { view.fit = Fit::Manual; }
+        let compact = inner.width() < if stacked { 275.0 } else { 520.0 };
+        let start = fit_controls(ui, view, left - 6.0, y, compact);
+        if !stacked { right = start; }
     }
     if view.kind == tc_doc::Kind::Csv {
         let narrow = inner.width() < 420.0;
@@ -296,7 +334,10 @@ fn toolbar(ui: &mut Ui, view: &mut DocView, rect: Rect, root: &std::path::Path, 
                 jump(view, n_typed.clamp(1, n) - 1);
             }
             ui.label(egui::RichText::new(tf("of {}", &[&n.to_string()])).size(style::SMALL).color(p.text_faint));
-            if kit::icon_button_ex(ui, icons::CARET_DOWN, next, false, ICON_S).clicked() {
+            let next = kit::icon_button_ex(ui, icons::CARET_DOWN, next, false, ICON_S);
+            #[cfg(debug_assertions)]
+            crate::devtest::record("doc-next", next.rect);
+            if next.clicked() {
                 jump(view, (page + 1).min(n - 1));
             }
         } else {
@@ -314,36 +355,88 @@ fn reveal_label() -> &'static str {
     if cfg!(target_os = "macos") { t("Show in Finder") } else { t("Show in Folder") }
 }
 
-/// − 100% + in one outlined pill whose right edge is at `right`: the percentage goes back to
-/// 100%. Returns its left edge.
-fn zoom_controls(ui: &mut Ui, view: &mut DocView, right: f32, cy: f32) -> f32 {
+fn zoom_floor(view: &DocView) -> f32 {
+    match view.state {
+        State::Ready(Content::Pdf | Content::Image) => 0.1,
+        _ => 0.5,
+    }
+}
+
+fn fit_controls(ui: &mut Ui, view: &mut DocView, mut right: f32, cy: f32, compact: bool) -> f32 {
+    let toggle = matches!(view.state, State::Ready(Content::Text(_)));
+    let mut option = |mode: Fit, label: &str, icon: &str, tip: &str| {
+        let selected = view.fit == mode && (mode != Fit::Manual || view.zoom == 1.0);
+        let w = if compact { ICON_S } else { kit::button_width(ui, None, label, None, true) };
+        let r = Rect::from_min_size(pos2(right-w, cy-12.0), vec2(w,24.0));
+        right = r.left()-4.0;
+        let response = ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+            if compact { kit::icon_button_ex(ui, icon, tip, selected, ICON_S) }
+            else { kit::button_full(ui, kit::Kind::Ghost, None, label, true, selected).on_hover_text(tip) }
+        }).inner;
+        #[cfg(debug_assertions)]
+        crate::devtest::record(match mode { Fit::Page => "doc-fit-page", Fit::Width => "doc-fit-width", Fit::Manual => "doc-actual" }, response.rect);
+        if response.clicked() && (!selected || toggle) {
+            view.fit = if selected { Fit::Manual } else { mode };
+            view.zoom = 1.0;
+        }
+    };
+    match &view.state {
+        State::Ready(Content::Pdf | Content::Slides(_)) => {
+            option(Fit::Width, t("Fit width"), icons::ARROWS_OUT, t("Fit width"));
+            let label = if view.pdf.is_some() { t("Fit page") } else { t("Fit slide") };
+            option(Fit::Page, label, icons::ARROWS_IN, label);
+        }
+        State::Ready(Content::Sheet(_)) => {
+            option(Fit::Width, t("Fit columns"), icons::COLUMNS, t("Fit columns down to 67% to keep cells readable"));
+        }
+        State::Ready(Content::Text(_)) => {
+            option(Fit::Width, t("Full width"), icons::ARROWS_OUT, t("Use the full reading width"));
+        }
+        State::Ready(Content::Image) => {
+            option(Fit::Manual, t("1:1"), icons::ARROWS_OUT, t("Actual pixels"));
+            option(Fit::Page, t("Fit image"), icons::ARROWS_IN, t("Fit image"));
+        }
+        _ => {}
+    }
+    right
+}
+
+/// Shared by document, source and structured previews. The center resets even
+/// when the effective scale is already 100% and auto fit is active.
+pub(super) fn zoom_controls(ui: &mut Ui, zoom: &mut f32, right: f32, cy: f32, min: f32, max: f32) -> (f32, bool) {
     let p = style::pal(ui);
-    let pct = format!("{:.0}%", view.zoom * 100.0);
+    let pct = format!("{:.0}%", *zoom * 100.0);
     let g = ui.painter().layout_no_wrap(pct, style::mono(style::DATA), p.text_muted);
     const B: f32 = 20.0;
-    let w = 2.0 + B + 4.0 + g.size().x.max(30.0) + 4.0 + B + 2.0;
+    let w = 2.0 + B + 4.0 + g.size().x.max(34.0) + 4.0 + B + 2.0;
     let rect = Rect::from_min_max(pos2(right - w, cy - 12.0), pos2(right, cy + 12.0));
     ui.painter().rect_stroke(rect, CornerRadius::same(style::RADIUS_ROW), Stroke::new(1.0, p.border_strong), egui::StrokeKind::Inside);
     let minus = Rect::from_center_size(pos2(rect.left() + 2.0 + B / 2.0, cy), vec2(B, B));
     let plus = Rect::from_center_size(pos2(rect.right() - 2.0 - B / 2.0, cy), vec2(B, B));
-    let mid = Rect::from_min_max(pos2(minus.right() + 2.0, rect.top() + 3.0), pos2(plus.left() - 2.0, rect.bottom() - 3.0));
-    let button = |ui: &mut Ui, r: Rect, icon: &str, tip: &str| ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| kit::icon_button_ex(ui, icon, tip, false, B)).inner.clicked();
-    if button(ui, minus, icons::MINUS, t("Zoom out")) {
-        view.zoom = ZOOMS.iter().rev().copied().find(|z| *z < view.zoom - 0.01).unwrap_or(view.zoom);
+    let mid = Rect::from_min_max(pos2(minus.right() + 2.0, rect.top()), pos2(plus.left() - 2.0, rect.bottom()));
+    let before = *zoom;
+    let mut button = |ui: &mut Ui, r: Rect, icon: &str, tip: &str, value: Option<f32>| {
+        let clicked = ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+            if value.is_none() { ui.disable(); }
+            kit::icon_button_ex(ui, icon, tip, false, B)
+        }).inner.clicked();
+        if clicked && let Some(z) = value { *zoom = z; }
+    };
+    button(ui, minus, icons::MINUS, t("Zoom out"), ZOOMS.iter().rev().copied().find(|z| *z >= min && *z < before - 0.001));
+    button(ui, plus, icons::PLUS, t("Zoom in"), ZOOMS.iter().copied().find(|z| *z <= max && *z > before + 0.001));
+    let resp = ui.interact(mid, ui.id().with("reset-zoom"), Sense::click());
+    #[cfg(debug_assertions)]
+    {
+        crate::devtest::record("zoom-reset", mid);
+        crate::devtest::record("zoom-in", plus);
+        crate::devtest::record("zoom-out", minus);
+        crate::devtest::record(format!("zoom-pct:{:.0}", before * 100.0), rect);
     }
-    if button(ui, plus, icons::PLUS, t("Zoom in")) {
-        view.zoom = ZOOMS.iter().copied().find(|z| *z > view.zoom + 0.01).unwrap_or(view.zoom);
-    }
-    let resp = ui.interact(mid, egui::Id::new(("doc-zoom", "reset")), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(mid, CornerRadius::same(4), p.hover);
-    }
-    let color = if resp.hovered() { p.text } else { p.text_muted };
-    ui.painter().galley(pos2(mid.center().x - g.size().x / 2.0, mid.center().y - g.size().y / 2.0), g, color);
-    if resp.on_hover_text(t("Actual size")).clicked() {
-        view.zoom = 1.0;
-    }
-    rect.left()
+    if resp.hovered() { ui.painter().rect_filled(mid, CornerRadius::same(4), p.hover); }
+    ui.painter().galley(mid.center() - g.size()/2.0, g, p.text_muted);
+    let reset = resp.on_hover_text(t("Reset zoom to 100%")).clicked();
+    if reset { *zoom = 1.0; }
+    (rect.left(), reset || *zoom != before)
 }
 
 /// What the document is ("PDF · 12 pages · 1.4 MB"; an image's format too).
@@ -438,7 +531,7 @@ fn failed(ui: &mut Ui, rect: Rect, error: &str, ask: &mut Option<Ask>) {
         e if e.contains("binary") => (
             icons::FILE,
             t("This binary file cannot be displayed"),
-            t("TernaryCode cannot preview binary or unsupported files. You can open it in its default app or reveal it in Finder.").to_string(),
+            t("Open this file in its default app or show it in its folder.").to_string(),
         ),
         e if e.to_ascii_lowercase().contains("password") || e.to_ascii_lowercase().contains("encrypted") => (
             icons::LOCK_SIMPLE, t("This document is password-protected"), t("Open it in its default app to enter the password.").to_string(),
@@ -719,7 +812,16 @@ fn quantize(scale: f32) -> f32 {
     2f32.powf(steps / 4.0)
 }
 
-fn pdf_body(ui: &mut Ui, view: &mut DocView, rect: Rect, doc_focused: bool) {
+fn pdf_scale(fit: Fit, manual: f32, size: egui::Vec2, page: (f32, f32)) -> f32 {
+    let width = (size.x - 50.0).max(1.0) / page.0.max(1.0);
+    match fit {
+        Fit::Manual => manual,
+        Fit::Width => width,
+        Fit::Page => width.min((size.y - 40.0).max(1.0) / page.1.max(1.0)),
+    }.clamp(1e-5, 5.0)
+}
+
+fn pdf_body(ui: &mut Ui, view: &mut DocView, rect: Rect, doc_focused: bool, zoom_center: Option<[f32; 2]>) {
     let p = style::pal(ui);
     let Some(pdf) = view.pdf.as_mut() else { return };
     if pdf.pages.is_empty() {
@@ -727,17 +829,18 @@ fn pdf_body(ui: &mut Ui, view: &mut DocView, rect: Rect, doc_focused: bool) {
     }
     let margin = 20.0;
     let gap = 16.0;
-    let avail = (rect.width() - margin * 2.0 - 10.0).max(80.0);
-    let max_w = pdf.pages.iter().map(|p| p.0).fold(1.0f32, f32::max);
-    // Fit the width (but small pages are not blown up past twice their size).
-    let k = (avail.min(max_w * 2.0) / max_w * view.zoom).max(1e-4);
+    let whole = view.fit == Fit::Page;
+    let scales: Vec<_> = pdf.pages.iter().map(|&size| pdf_scale(view.fit, view.zoom, rect.size(), size)).collect();
     let mut tops = Vec::with_capacity(pdf.pages.len());
     let mut y = margin;
-    for (_, h) in &pdf.pages {
+    let mut max_w = 0.0_f32;
+    for ((w,h), k) in pdf.pages.iter().zip(&scales) {
+        max_w = max_w.max(w*k);
         tops.push(y);
-        y += h * k + gap;
+        // Equal slots keep a short landscape page centered between portrait pages.
+        y += if whole { rect.height().max(1.0) } else { h*k + gap };
     }
-    let total = vec2(max_w * k + margin * 2.0, y - gap + margin);
+    let total = vec2(max_w + margin * 2.0, if whole { y-margin } else { y-gap+margin });
     // White pages faded into the sheet's colour at the edges would look soiled.
     ui.spacing_mut().scroll.fade.strength = 0.0;
     let mut area = egui::ScrollArea::both()
@@ -746,20 +849,32 @@ fn pdf_body(ui: &mut Ui, view: &mut DocView, rect: Rect, doc_focused: bool) {
     if let Some(j) = pdf.jump.take()
         && let Some(top) = tops.get(j)
     {
-        area = area.vertical_scroll_offset(top - margin);
+        if let Some([x, y]) = zoom_center {
+            let left = (total.x - pdf.pages[j].0 * scales[j]) / 2.0;
+            area = area.horizontal_scroll_offset((left + x * scales[j] - rect.width()/2.0).max(0.0))
+                .vertical_scroll_offset((top + y * scales[j] - rect.height()/2.0).max(0.0));
+        } else {
+            area = area.vertical_scroll_offset(top - margin);
+        }
     }
     // The search's current match, a third down the view.
     let find_jump = view.find.as_mut().filter(|f| f.jump).and_then(|f| {
         f.jump = false;
         match f.matches.get(f.current?)? {
-            DocMatch::Pdf { page, rects } => Some((*page, rects.first()?[1])),
+            DocMatch::Pdf { page, rects } => Some((*page, *rects.first()?)),
             _ => None,
         }
     });
-    if let Some((page, y)) = find_jump
+    if let Some((page, hit)) = find_jump
         && let Some(top) = tops.get(page)
     {
-        area = area.vertical_scroll_offset((top + y * k - rect.height() / 3.0).max(0.0));
+        let (w,h) = pdf.pages[page];
+        let y = hit[1].clamp(0.0, h);
+        let x = hit[0].clamp(0.0, w);
+        let left = (total.x - w * scales[page]) / 2.0;
+        area = area.horizontal_scroll_offset((left + x * scales[page] - rect.width()/4.0).max(0.0));
+        let offset = if whole { top - margin } else { (top + y * scales[page] - rect.height() / 3.0).max(top - margin) };
+        area = area.vertical_scroll_offset(offset.max(0.0));
     }
     let (all, current) = match_colors(ui.visuals().dark_mode);
     let current_match = view.find.as_ref().and_then(|f| f.current);
@@ -779,21 +894,21 @@ fn pdf_body(ui: &mut Ui, view: &mut DocView, rect: Rect, doc_focused: bool) {
         .unwrap_or_default();
     let Some(pdf) = view.pdf.as_mut() else { return };
     let ppp = ui.ctx().pixels_per_point();
-    let scale = quantize(k * ppp);
     let pages = pdf.pages.clone();
     let sel_fill = ui.visuals().selection.bg_fill.gamma_multiply(0.45);
     area.show_viewport(ui, |ui, vp| {
         let (r, resp) = ui.allocate_exact_size(vec2(total.x.max(vp.width()), total.y), Sense::click_and_drag());
         let o = r.min;
         let page_rect = |i: usize| {
-            let (w, h) = (pages[i].0 * k, pages[i].1 * k);
-            Rect::from_min_size(pos2(o.x + (r.width() - w) / 2.0, o.y + tops[i]), vec2(w, h))
+            let size = vec2(pages[i].0, pages[i].1) * scales[i];
+            let pad = if whole { (rect.height()-size.y)/2.0 - margin } else { 0.0 };
+            Rect::from_min_size(pos2(o.x + (r.width() - size.x)/2.0, o.y + tops[i] + pad), size)
         };
         // A point of the view as a page and a point on it (in points), clamped to the page.
         let page_at = |pos: Pos2| -> (usize, [f32; 2]) {
             let i = tops.partition_point(|&t| o.y + t <= pos.y).saturating_sub(1);
             let pr = page_rect(i);
-            let q = (pos.clamp(pr.min, pr.max) - pr.min) / k;
+            let q = (pos.clamp(pr.min, pr.max) - pr.min) / scales[i];
             (i, [q.x, q.y])
         };
         // Find visible pages in O(log N) so 500+ page PDFs stay fast on every scroll frame.
@@ -802,7 +917,7 @@ fn pdf_body(ui: &mut Ui, view: &mut DocView, rect: Rect, doc_focused: bool) {
             .saturating_sub(1);
         let vis_end = tops.partition_point(|&t| t <= vp.max.y);
         let visible: Vec<usize> = (vis_start..vis_end)
-            .filter(|&i| tops[i] + pages[i].1 * k >= vp.min.y && tops[i] <= vp.max.y)
+            .filter(|&i| page_rect(i).intersects(ui.clip_rect()))
             .collect();
         // Selecting text: drag over it, double-click a word, click elsewhere to clear.
         if let Some(h) = resp.hover_pos()
@@ -815,8 +930,8 @@ fn pdf_body(ui: &mut Ui, view: &mut DocView, rect: Rect, doc_focused: bool) {
         }
         if let (Some(&first), Some(&last)) = (visible.first(), visible.last()) {
             // The pages shown, and one either side so scrolling finds them ready.
-            for i in first.saturating_sub(1)..(last + 2).min(pages.len()) {
-                view.want_page(i, scale);
+            for (i, k) in scales.iter().enumerate().take(last+2).skip(first.saturating_sub(1)) {
+                view.want_page(i, quantize(k * ppp));
             }
             view.keep_pages(first.saturating_sub(2)..(last + 3).min(pages.len()));
         }
@@ -826,9 +941,12 @@ fn pdf_body(ui: &mut Ui, view: &mut DocView, rect: Rect, doc_focused: bool) {
         } else if vp.max.y >= total.y - 1.0 {
             pages.len().saturating_sub(1)
         } else {
-            let mid = vp.center().y;
+            let mid = vp.center().y + if whole { margin } else { 0.0 };
             tops.partition_point(|&t| t <= mid).saturating_sub(1)
         };
+        let (middle, point) = page_at(o + vp.center().to_vec2());
+        pdf.center = (middle == pdf.page).then_some(point);
+        view.zoom = scales[pdf.page];
         if resp.drag_started()
             && let Some(at) = ui.input(|i| i.pointer.press_origin())
         {
@@ -865,8 +983,12 @@ fn pdf_body(ui: &mut Ui, view: &mut DocView, rect: Rect, doc_focused: bool) {
         }
         let painter = ui.painter();
         for i in visible {
-            let (w, h) = (pages[i].0 * k, pages[i].1 * k);
-            let page = Rect::from_min_size(pos2(o.x + (r.width() - w) / 2.0, o.y + tops[i]), vec2(w, h));
+            let k = scales[i];
+            let page = page_rect(i);
+            #[cfg(debug_assertions)]
+            if i == pdf.page && rect.expand(1.0).contains_rect(page) {
+                crate::devtest::record("doc-whole-page", page);
+            }
             painter.add(egui::epaint::Shadow { offset: [0, 2], blur: 6, spread: 0, color: Color32::from_black_alpha(64) }.as_shape(page, CornerRadius::ZERO));
             painter.rect_filled(page, CornerRadius::ZERO, Color32::WHITE);
             match pdf.textures.get(&i) {
@@ -885,9 +1007,14 @@ fn pdf_body(ui: &mut Ui, view: &mut DocView, rect: Rect, doc_focused: bool) {
                     painter.text(page.center(), Align2::CENTER_CENTER, tf("Page {}", &[&(i + 1).to_string()]), egui::FontId::proportional(style::SMALL), p.text_faint);
                 }
             }
+            let painter = ui.painter_at(page);
             for (_, rects, is_current) in page_matches.iter().filter(|(pg, _, _)| *pg == i) {
                 for r in rects {
                     let hr = Rect::from_min_max(page.min + vec2(r[0] * k, r[1] * k), page.min + vec2(r[2] * k, r[3] * k)).expand(1.0);
+                    #[cfg(debug_assertions)]
+                    if *is_current && page.contains_rect(hr) && rect.contains_rect(hr) {
+                        crate::devtest::record("doc-visible-match", hr);
+                    }
                     painter.rect_filled(hr, CornerRadius::same(2), if *is_current { current } else { all });
                 }
             }
@@ -906,7 +1033,8 @@ fn pdf_body(ui: &mut Ui, view: &mut DocView, rect: Rect, doc_focused: bool) {
 
 /// A Word or PowerPoint file laid out for one width, zoom and theme.
 pub struct Layout {
-    key: (u32, u32, bool),
+    key: (u32, u32, bool, Fit, u32),
+    zoom: f32,
     items: Vec<Item>,
     height: f32,
     /// A deck: where each slide starts (its "Slide N" label).
@@ -1194,19 +1322,20 @@ impl Builder<'_> {
     }
 }
 
-fn build_layout(ui: &Ui, content: &Content, width: f32, zoom: f32, key: (u32, u32, bool)) -> Layout {
+fn build_layout(ui: &Ui, content: &Content, width: f32, zoom: f32, key: (u32, u32, bool, Fit, u32)) -> Layout {
     let p = style::pal(ui);
     let margin = 28.0;
     match content {
         Content::Text(doc) => {
-            let col = (width - margin * 2.0).min(760.0 * zoom.max(0.6)).max(160.0);
+            let available = (width - margin * 2.0).max(100.0);
+            let col = if key.3 == Fit::Width { available } else { available.min(760.0 * zoom.max(0.6)) };
             let x = ((width - col) / 2.0).max(margin);
             let mut b = Builder { ui, p, zoom, pictures: &doc.images, items: Vec::new() };
             let y = b.blocks(&doc.blocks, x, col, margin, 14.5 * zoom);
-            Layout { key, items: b.items, height: y + margin, slides: Vec::new() }
+            Layout { key, zoom, items: b.items, height: y + margin, slides: Vec::new() }
         }
         Content::Slides(deck) => {
-            let card_w = (width - margin * 2.0).clamp(200.0, 960.0) * zoom;
+            let card_w = 900.0 * zoom;
             let x = ((width - card_w) / 2.0).max(margin);
             // Text sized for the card, as on the slide.
             let s = card_w / 900.0;
@@ -1236,25 +1365,49 @@ fn build_layout(ui: &Ui, content: &Content, width: f32, zoom: f32, key: (u32, u3
                 }
                 y = card_top + h + 28.0;
             }
-            Layout { key, items: b.items, height: y + margin, slides }
+            Layout { key, zoom, items: b.items, height: y + margin, slides }
         }
-        _ => Layout { key, items: Vec::new(), height: 0.0, slides: Vec::new() },
+        _ => Layout { key, zoom, items: Vec::new(), height: 0.0, slides: Vec::new() },
     }
 }
 
 fn rich_body(ui: &mut Ui, view: &mut DocView, rect: Rect, p: &style::Palette) {
     let width = (((rect.width() - 10.0) / 8.0).floor() * 8.0).max(80.0);
-    let key = (width.to_bits(), view.zoom.to_bits(), ui.visuals().dark_mode);
+    if let State::Ready(Content::Slides(deck)) = &view.state && view.fit != Fit::Manual {
+        let available = (width - 56.0).max(1.0);
+        let aspect = if deck.aspect.is_finite() { deck.aspect.clamp(0.3, 4.0) } else { 16.0 / 9.0 };
+        let w = if view.fit == Fit::Page { available.min((rect.height()-76.0) * aspect) } else { available };
+        view.zoom = (w / 900.0).clamp(0.1, 5.0);
+    }
+    let height = if view.fit == Fit::Page { rect.height().to_bits() } else { 0 };
+    let key = (width.to_bits(), view.zoom.to_bits(), ui.visuals().dark_mode, view.fit, height);
     let dragging = ui.ctx().input(|i| i.pointer.any_down());
     // Defer full DOCX/PPTX re-layout while actively dragging a divider; rebuild immediately on release.
     if view.layout.as_ref().is_none_or(|l| l.key != key)
         && (!dragging || view.layout.is_none())
         && let State::Ready(content) = &view.state
     {
-        view.layout = Some(build_layout(ui, content, width, view.zoom, key));
+        let mut layout = build_layout(ui, content, width, view.zoom, key);
+        // Imported decks may have flowing content taller than the slide aspect.
+        // Bound the correction to one additional layout per viewport change.
+        if view.fit == Fit::Page && !layout.slides.is_empty() {
+            let tallest = layout.slides.iter().enumerate().map(|(i, top)| {
+                layout.slides.get(i+1).copied().unwrap_or(layout.height-28.0) - top - 48.0
+            }).fold(1.0, f32::max);
+            let available = (rect.height()-76.0).max(1.0);
+            if tallest > available + 1.0 {
+                let corrected = (view.zoom * available / tallest).max(0.1);
+                layout = build_layout(ui, content, width, corrected, key);
+                view.zoom = corrected;
+            }
+        }
+        view.layout = Some(layout);
         if view.find.is_some() {
             ui.ctx().request_repaint();
         }
+    }
+    if view.fit == Fit::Page && let Some(layout) = &view.layout {
+        view.zoom = layout.zoom;
     }
     let ctx = ui.ctx().clone();
     let mut wanted = Vec::new();
@@ -1380,11 +1533,18 @@ fn sheet_body(ui: &mut Ui, view: &mut DocView, rect: Rect, p: &style::Palette) -
     let grid_rect = Rect::from_min_max(pos2(rect.left(), rect.top() + CELL_BAR_H), if multi { pos2(rect.right(), tabs.top()) } else { rect.max });
     let bar = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + CELL_BAR_H));
     let Some(sheet) = book.sheets.get(view.sheet) else { return false };
+    let last_row = sheet.origin.0 as usize + sheet.rows;
+    let number_width = (last_row.max(1).to_string().len() as f32 * style::DATA * 0.62 + 20.0).max(36.0);
+    let col_width = |w: &u16| (*w as f32 * style::DATA * 0.62 + 18.0).clamp(46.0, 380.0);
+    if view.fit == Fit::Width {
+        let total = 16.0 + number_width + sheet.widths.iter().map(col_width).sum::<f32>();
+        // Leave room for the scroll bar and fractional column rounding.
+        view.zoom = ((grid_rect.width() - 12.0 - sheet.widths.len() as f32 * 0.5) / total).clamp(0.67, 1.25);
+    }
     let z = view.zoom;
     let fs = style::DATA * z;
     let row_h = (26.0 * z).round().max(12.0);
-    let char_w = fs * 0.62;
-    let widths: Vec<f32> = sheet.widths.iter().map(|w| (*w as f32 * char_w + 18.0 * z).clamp(46.0 * z, 380.0 * z).round()).collect();
+    let widths: Vec<f32> = sheet.widths.iter().map(|w| (col_width(w) * z).round()).collect();
     let mut xs = Vec::with_capacity(widths.len() + 1);
     let mut acc = 0.0;
     xs.push(0.0);
@@ -1392,8 +1552,7 @@ fn sheet_body(ui: &mut Ui, view: &mut DocView, rect: Rect, p: &style::Palette) -
         acc += w;
         xs.push(acc);
     }
-    let last_row = sheet.origin.0 as usize + sheet.rows;
-    let rn_w = (last_row.max(1).to_string().len() as f32 * char_w + 20.0 * z).max(36.0 * z).round();
+    let rn_w = (number_width * z).round();
     let head_h = (24.0 * z).round().max(12.0);
     let font = style::mono(fs);
     // The header row (the sheet's first) stays in view under the column letters.
@@ -1737,16 +1896,12 @@ fn image_body(ui: &mut Ui, view: &mut DocView, rect: Rect, p: &style::Palette, g
     let Some(Pic::Ready(tex)) = view.pictures.get(&0) else { return };
     let ppp = ui.ctx().pixels_per_point();
     let margin = 24.0;
-    // Pixel for pixel when it fits, else fitted; then the zoom.
     let natural = vec2(iw as f32 / ppp, ih as f32 / ppp);
-    let fit = ((rect.width() - margin * 2.0).max(0.0) / natural.x.max(1.0))
-        .min((rect.height() - margin * 2.0).max(0.0) / natural.y.max(1.0))
-        .min(1.0);
-    if gallery.actual_size && fit > 0.0 {
-        view.zoom = 1.0 / fit;
-        gallery.actual_size = false;
+    if view.fit == Fit::Page {
+        view.zoom = ((rect.width()-2.0*margin).max(1.0) / natural.x.max(1.0))
+            .min((rect.height()-2.0*margin).max(1.0) / natural.y.max(1.0)).min(1.0);
     }
-    let size = natural * fit * view.zoom;
+    let size = natural * view.zoom;
     let size = vec2(size.x.max(1.0), size.y.max(1.0));
     let tex = tex.id();
     egui::ScrollArea::both()
@@ -1805,5 +1960,27 @@ impl KindLabel for tc_doc::sheet::Cell {
             Cell::Bool(_) => t("True or false"),
             Cell::Error(_) => t("Error"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_pdf_pages_fit_each_viewport_without_distortion() {
+        for size in [vec2(340.0, 690.0), vec2(1130.0, 800.0), vec2(900.0, 230.0)] {
+            for page in [(612.0, 792.0), (792.0, 612.0), (595.0, 3600.0)] {
+                let k = pdf_scale(Fit::Page, 3.0, size, page);
+                assert!(k > 0.0 && k.is_finite());
+                let dx = size.x - 50.0 - k*page.0;
+                let dy = size.y - 40.0 - k*page.1;
+                assert!(dx >= -0.001 && dy >= -0.001 && dx.min(dy) < 0.001);
+                let width = pdf_scale(Fit::Width, 0.3, size, page);
+                assert!((width*page.0 - size.x + 50.0).abs() < 0.001);
+                assert_eq!(pdf_scale(Fit::Manual, 1.25, size, page), 1.25);
+            }
+        }
+        assert!(pdf_scale(Fit::Page, 1.0, vec2(0.0, 0.0), (0.0, 0.0)).is_finite());
     }
 }

@@ -650,7 +650,11 @@ impl App {
                 right -= w + 6.0;
             }
         }
-        let Some(file) = self.editors.get(&project).and_then(|e| e.file()) else { return };
+        let Some(file) = self.editors.get_mut(&project).and_then(|e| e.file_mut()) else { return };
+        if right - rect.left() > 190.0 {
+            let (edge, _) = super::docview_ui::zoom_controls(ui, &mut file.text_zoom, right, rect.center().y, 0.8, 2.5);
+            right = edge - 6.0;
+        }
         let crumb_clip = Rect::from_min_max(rect.min, pos2((right - 6.0).max(rect.left()), rect.max.y));
         let crumb_end = ui
             .scope_builder(egui::UiBuilder::new().max_rect(crumb_clip), |ui| {
@@ -829,6 +833,7 @@ impl App {
         let Some(editor) = self.editors.get_mut(&project) else { return };
         let crate::editor::Editor { files, active, find, refocus, cursors, .. } = editor;
         let Some(file) = files.get_mut(side.map_or(*active, |s| s.0)) else { return };
+        let font_size = font_size * file.text_zoom;
         let mut inactive_find = None;
         let mut inactive_cursors = None;
         let find = if primary { find } else { &mut inactive_find };

@@ -55,6 +55,8 @@ pub struct Pdf {
     kept: std::ops::Range<usize>,
     /// The page at the middle of the view (0-based).
     pub page: usize,
+    /// Last visible center in page coordinates, for manual zoom.
+    pub center: Option<[f32; 2]>,
     /// Scroll to this page on the next frame.
     pub jump: Option<usize>,
     /// Each page's text, once a search (or selecting with the mouse) asked for it.
@@ -165,11 +167,17 @@ impl DocFind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Fit { Manual, Page, Width }
+
 pub struct DocView {
     pub kind: Kind,
     pub path: PathBuf,
     pub state: State,
-    /// 1 = fit the view's width (pages, slides, pictures) or the normal text size.
+    /// Auto fit is recomputed from the viewport until the user zooms manually.
+    pub fit: Fit,
+    pub viewport: egui::Vec2,
+    /// 1 = 100% (one point per PDF point, one physical pixel per image pixel).
     pub zoom: f32,
     pub sheet: usize,
     /// The selected cell of the sheet (row, column).
@@ -210,6 +218,12 @@ impl DocView {
             kind,
             path,
             state: State::Loading,
+            fit: match kind {
+                Kind::Pdf | Kind::Slides => Fit::Width,
+                Kind::Image | Kind::Preview => Fit::Page,
+                _ => Fit::Manual,
+            },
+            viewport: egui::Vec2::ZERO,
             zoom: 1.0,
             sheet: 0,
             cell: None,
@@ -239,6 +253,8 @@ impl DocView {
         let (tx, rx) = mpsc::channel();
         Self {
             kind: Kind::Unsupported,
+            fit: Fit::Manual,
+            viewport: egui::Vec2::ZERO,
             path,
             state: State::Failed("binary file cannot be shown here".into()),
             zoom: 1.0,
@@ -289,6 +305,7 @@ impl DocView {
                     asked: HashMap::new(),
                     kept: 0..0,
                     page,
+                    center: None,
                     jump: (page > 0).then_some(page),
                     text: Vec::new(),
                     text_asked: false,
@@ -537,7 +554,10 @@ impl DocView {
             }
             .to_string(),
         );
+        out.push(format!("fit={:?}", self.fit).to_lowercase());
+        out.push(format!("zoom={:.0}", self.zoom * 100.0));
         if let Some(pdf) = &self.pdf {
+            out.push(format!("page={}", pdf.page + 1));
             out.push(format!("pages={}", pdf.pages.len()));
             out.push(format!("rendered={}", pdf.textures.len()));
         }

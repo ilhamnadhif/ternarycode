@@ -71,7 +71,7 @@ TernaryCode memperbarui dirinya sendiri (`.deb`, `.rpm`, dan `.zip` portabel lew
 ## Mulai cepat
 
 1. **Tambah project**: **+** di sidebar, jatuhkan folder ke jendela, atau jalankan `ternarycode .` di terminal mana pun. Proyek tanpa tab menampilkan **Run agent**, **Open terminal** dan **Recent sessions**. Tutup tab terakhir untuk kembali ke halaman ini. Terminal yang menjalankan CLI secara manual tetap memakai ikon terminal.
-2. **Jalankan agent** (`⇧⌘A`). Pilih Claude Code, Codex, Antigravity, OpenCode, atau GitHub Copilot di kolom chat. OpenCode dan Copilot memakai login CLI masing-masing dan dibuka di chat terpisah. Buka **Sessions** untuk melanjutkan percakapan.
+2. **Jalankan agent** (`⇧⌘A`). Pilih Claude Code, Codex, Antigravity, OpenCode, atau GitHub Copilot di kolom chat. Saat berganti provider, tab, pesan, dan draf tetap terlihat. Setiap provider memulai sesinya sendiri. Pesan berikutnya menyertakan konteks terbaru kecuali Anda menutup pemberitahuan alih konteks. OpenCode dan Copilot memakai login CLI masing-masing. Buka **Sessions** untuk melanjutkan percakapan.
 3. **Jawab di tempat ia bertanya**: Approve atau Reject di pane, atau `⌘J` ke agent berikutnya yang menunggu.
 4. **Tambahkan akun lain** (opsional): **Settings → Accounts → Add account**, login sekali per akun, geser untuk mengatur urutan failover.
 
@@ -79,7 +79,7 @@ TernaryCode memperbarui dirinya sendiri (`.deb`, `.rpm`, dan `.zip` portabel lew
 
 ### Sesi paralel
 
-Setelah ada tugas, **Agents** muncul di samping ikon pencarian chat. Pilih tugas di **Active** atau **History** untuk membaca detailnya. Gunakan **Settings → Appearance → Sidebar → Session rows** untuk beralih antara **Detail** dan **Compact**.
+Tombol **Agents** di samping pencarian menampilkan jumlah agen yang berjalan. Jika tidak ada yang berjalan, tombol menampilkan jumlah tugas yang menunggu atau total riwayat. Pilih tugas di **Active** atau **History** untuk membaca detailnya. Gunakan **Settings → Appearance → Sidebar → Session rows** untuk beralih antara **Detail** dan **Compact**.
 
 | Jenis | Cara pakai |
 | --- | --- |
@@ -156,6 +156,7 @@ Mode Live dan Background memakai pilihan yang tersimpan. Jika model dipilih, per
 - Tautan web di chat, terminal, dan web pendamping terbuka di panel **Browser** proyek di desktop. Setelan browser untuk program shell hanya berlaku saat program tersebut meminta browser.
 - Web view native yang dikendalikan agent lewat tool MCP (navigasi, klik, ketik, baca, screenshot) sementara Anda menonton; ambil alih kapan saja.
 - Panel Files menampilkan PDF, Word, PowerPoint, Excel, OpenDocument, RTF, tabel, dan gambar. Pratinjau Office lama dan OpenDocument berfokus pada teks. ZIP menampilkan daftar isi, sedangkan iWork menggunakan pratinjau bawaan jika tersedia. Gunakan aplikasi default untuk tampilan asli.
+- Pilih **Fit page** atau **Fit width** untuk PDF, **Fit slide** untuk presentasi, **Full width** untuk dokumen teks, **Fit columns** untuk tabel, dan **1:1** untuk gambar. Skala **Fit columns** minimal 67% agar teks tetap terbaca. Geser ke samping untuk tabel yang sangat lebar. Klik persentase zoom untuk kembali ke 100% di dokumen, editor kode, dan pratinjau terstruktur.
 
 ### Ponsel
 

@@ -5167,37 +5167,28 @@ impl App {
                     self.toast(t("Stop or wait for the current turn before switching accounts").into());
                     return;
                 }
-                let project = self.panes.get(&pane).map(|p| p.project);
-                if !crate::profiles::supports_profile(agent) || !crate::profiles::supports_profile(c.agent) {
-                    // A CLI login has no profile to switch. Preserve this conversation and its draft.
-                    if let Some(project) = project {
-                        if let Some((program, _)) = self.missing_agent(&self.preset_for_agent(agent)) {
-                            self.toast_err(tf("Install {} from Run agent first.", &[&program]));
-                        } else if let Some(id) = self.create_native_tab(ctx, project, agent, None, None)
-                            && let Some(model) = model {
-                            self.chat_select_model(id, model);
-                        }
-                    }
+                if let Some((program, _)) = self.missing_agent(&self.preset_for_agent(agent)) {
+                    self.toast_err(tf("Install {} from Run agent first.", &[&program]));
                     return;
                 }
-                if let Some(target) = self.preferred_profile_for(agent, project) {
+                if crate::profiles::supports_profile(agent) {
+                    let Some(target) = self.chat_provider_profile(pane, agent) else {
+                        self.toast(t("Enable an account for this provider in Accounts first.").into());
+                        return;
+                    };
                     self.switch_pane_profile_and_resume(ctx, pane, &target.id, false);
-                    if let Some(c) = self.chats.get(&pane)
-                        && c.agent == agent
-                        && self.panes.get(&pane).and_then(|pn| pn.active_profile.as_ref()) == Some(&target.id)
-                    {
-                        if let Some(model) = model {
-                            if c.models.iter().any(|m| m.id == model) {
-                                self.chat_select_model(pane, model);
-                            } else {
-                                self.toast(t("Model unavailable for this account").into());
-                            }
-                        } else if let Some(c) = self.chats.get_mut(&pane) {
-                            c.active_popover = crate::chat::ChatPopover::AgentModel;
-                        }
+                } else {
+                    self.switch_cli_chat(ctx, pane, agent);
+                }
+                let Some(c) = self.chats.get_mut(&pane).filter(|c| c.agent == agent) else { return };
+                if let Some(model) = model {
+                    if c.models.iter().any(|m| m.id == model) {
+                        self.chat_select_model(pane, model);
+                    } else {
+                        self.toast(t("Model unavailable for this account").into());
                     }
                 } else {
-                    self.toast(t("Enable an account for this provider in Accounts first.").into());
+                    c.active_popover = crate::chat::ChatPopover::AgentModel;
                 }
             }
             Action::TerminalPreset | Action::PickWorktree(_) => {

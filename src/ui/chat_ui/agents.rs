@@ -4,6 +4,47 @@ use crate::inline_agents::{AgentView, Task};
 use crate::i18n::tf;
 use crate::ui::kit;
 
+/// Count the same rows as the menu. Waiting, paused and queued tasks must
+/// never inflate the number of agents executing work.
+#[derive(Default, Debug, PartialEq)]
+pub(super) struct Counts {
+    pub running: usize,
+    pub waiting: usize,
+    pub history: usize,
+}
+
+impl Counts {
+    pub fn of(tasks: &[Task]) -> Self {
+        let mut result = Self::default();
+        for task in tasks {
+            if task.active() || task.state == "background" {
+                result.running += 1;
+            } else if task.in_progress() {
+                result.waiting += 1;
+            } else {
+                result.history += 1;
+            }
+        }
+        result
+    }
+
+    pub fn badge(&self, p: &style::Palette) -> (String, Color32) {
+        if self.running > 0 {
+            (tf("{} running", &[&self.running.to_string()]), p.accent_text)
+        } else if self.waiting > 0 {
+            (tf("{} waiting", &[&self.waiting.to_string()]), p.warn)
+        } else {
+            (tf("{} total", &[&self.history.to_string()]), p.text_muted)
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        tf("{} running · {} waiting · {} in history", &[
+            &self.running.to_string(), &self.waiting.to_string(), &self.history.to_string(),
+        ])
+    }
+}
+
 fn color(task: &Task, p: &style::Palette) -> Color32 {
     if task.finished() { p.ok } else if task.failed() { p.warn }
     else if task.active() { p.accent_text } else { p.text_muted }
@@ -115,6 +156,7 @@ pub(super) fn menu(ctx: &egui::Context, pane: PaneId, anchor: Rect, chat_height:
                 .max_height((max_height - margin.y).max(1.0))
                 .scroll_source(egui::scroll_area::ScrollSource::ALL)
                 .show(ui, |ui| {
+                let counts = Counts::of(tasks);
                 let mut first = true;
                 for (active, label) in [(true,t("Active")), (false,t("History"))] {
                     let mut rows = tasks.iter().rev().filter(|task| task.in_progress() == active).peekable();
@@ -122,8 +164,13 @@ pub(super) fn menu(ctx: &egui::Context, pane: PaneId, anchor: Rect, chat_height:
                     if !first { ui.separator(); }
                     first = false;
                     let (head,_) = ui.allocate_exact_size(vec2(ui.available_width(),25.0),Sense::hover());
-                    ui.painter().text(head.left_center()+vec2(10.0,0.0),Align2::LEFT_CENTER,
-                        label,style::semibold(11.5),p.text_muted);
+                    let caption = if active {
+                        tf("{} · {} running · {} waiting", &[label, &counts.running.to_string(), &counts.waiting.to_string()])
+                    } else {
+                        format!("{label} · {}", counts.history)
+                    };
+                    truncated_label(ui.painter(), head.left_center()+vec2(10.0,0.0),
+                        head.width()-20.0, &caption, style::semibold(11.5), p.text_muted);
                     for (_index, task) in rows.enumerate() {
                         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(),50.0),Sense::hover());
                         let click = ui.interact(r,ui.id().with(&task.key),Sense::click());
@@ -484,5 +531,22 @@ fn dependency_map(ui: &mut Ui, tasks: &[Task], current: PaneId, view: &mut Agent
                 view.compare = Some(*id);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_keep_waiting_and_interrupted_agents_out_of_running() {
+        let tasks = ["working", "background", "needs_input", "paused", "queued", "done", "interrupted"]
+            .map(|state| serde_json::from_value(serde_json::json!({
+                "key":state, "provider":"codex", "native":false, "state":state, "title":"Review",
+                "model":"", "brief":"", "question":"", "answer":"", "report":"", "activity":[]
+            })).unwrap());
+        assert_eq!(Counts::of(&tasks), Counts { running: 2, waiting: 3, history: 2 });
+        assert_eq!(Counts::of(&tasks[5..]), Counts { running: 0, waiting: 0, history: 2 });
+        assert_eq!(Counts::of(&[]), Counts::default());
     }
 }

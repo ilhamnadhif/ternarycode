@@ -32,7 +32,6 @@ pub(crate) struct Gallery {
     picking: bool,
     copy: bool,
     strip: bool,
-    pub(super) actual_size: bool,
 }
 
 pub(super) fn decode(path: &Path, max: u32) -> Option<egui::ColorImage> {
@@ -138,7 +137,6 @@ impl App {
             _ => None,
         });
         let mut step = 0;
-        let mut fit = false;
         let mut attach = false;
         let mut fullscreen = false;
         let g = &mut self.gallery;
@@ -165,8 +163,6 @@ impl App {
                     crate::devtest::record("gallery-strip", strip.rect);
                     if strip.clicked() { g.strip = !g.strip; }
                     ui.separator();
-                    fit = button(ui, t("Fit"));
-                    if button(ui, "1:1") { g.actual_size = true; }
                     if button(ui, t("Copy image")) { g.copy = true; }
                     if button(ui, t("Copy Path")) { ui.ctx().copy_text(path.display().to_string()); }
                     if ui.selectable_label(g.picking, t("Pick color")).clicked() {
@@ -220,7 +216,6 @@ impl App {
         } else {
             g.pixels = None;
         }
-        if fit && let Some(doc) = self.editor_mut().and_then(|e| e.file_mut()).and_then(|f| f.doc.as_mut()) { doc.zoom = 1.0; }
         if fullscreen {
             let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));

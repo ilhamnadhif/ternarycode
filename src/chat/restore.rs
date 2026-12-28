@@ -306,6 +306,8 @@ impl ChatSession {
             }
             items.extend(suffix);
         }
+        // Replayed transcripts have their own item IDs and a single provider.
+        if !items.is_empty() { self.provider_spans.clear(); }
         self.items = self.agents.replay(&self.items, items);
         self.restored_rows.clear();
         self.sent_at.clear();

@@ -43,7 +43,7 @@ impl App {
             let profile = if kind == agent {
                 self.resolved_pane_profile_id(source, kind, &profiles)
             } else {
-                self.preferred_profile_for(kind, Some(source.project)).map(|pr| pr.id)
+                self.chat_provider_profile(pane, kind).map(|pr| pr.id)
             };
             let accounts = profiles.iter().filter(|pr| pr.agent == kind && pr.enabled).map(|pr| {
                 let meters = self.profiles_rt.get(&pr.id)
@@ -135,8 +135,8 @@ impl App {
                         let label = provider_name(kind);
                         let lead = inset*2.0+logo;
                         truncated_label(pt,r.left_center()+vec2(lead,0.0),rail_w-lead-3.0,label,name_font.clone(),fg);
-                        let tip = if !active && (!crate::profiles::supports_profile(kind) || !crate::profiles::supports_profile(agent)) {
-                            crate::i18n::tf("Open {} in a new chat", &[label])
+                        let tip = if !active {
+                            crate::i18n::tf("Continue this chat with {}", &[label])
                         } else { label.to_string() };
                         if resp.on_hover_text(tip).clicked() {
                             filter.clear();
@@ -235,7 +235,15 @@ impl App {
                         let blocked = agent == AgentKind::Antigravity && self.agy_vault_busy;
                         column.add_enabled_ui(!blocked, |ui| {
                             ScrollArea::vertical().id_salt(("chat-models",pane,agent,&query)).auto_shrink([false,true]).show(ui, |ui| {
-                                if models.is_empty() { ui.label(t("No matching models")); }
+                                if models.is_empty() {
+                                    if c.turn_state == TurnState::Connecting || c.sdk_syncing {
+                                        ui.horizontal(|ui| { ui.spinner(); ui.label(t("Loading models…")); });
+                                    } else if let Some(error) = &c.last_error {
+                                        ui.colored_label(p.err, error);
+                                    } else {
+                                        ui.label(t("No matching models"));
+                                    }
+                                }
                                 for (i,(kind,m)) in models.iter().enumerate() {
                                     let active = *kind == agent;
                                     let selected = active && c.model.as_ref() == Some(&m.id);

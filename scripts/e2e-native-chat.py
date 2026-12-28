@@ -516,6 +516,13 @@ const note = "<img src=x onerror=alert(1)>"; // literal
             emit(method="item/agentMessage/delta", params=dict(delta="Confirmed decline"))
             emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
             continue
+        if "TernaryCode coordination event. Child results or blockers" in line:
+            row = team("agent_status")["workers"][0]
+            assert row["control"] == "parent" and not row["question"]
+            assert row["state"] == "unreported" and row["can_send"], row["state"]
+            emit(method="item/agentMessage/delta", params=dict(delta="Child returned without a report"))
+            emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
+            continue
         if "TernaryCode coordination event" in line:
             row = team("agent_status")["workers"][0]
             if row["question"]["source"] == "chat":

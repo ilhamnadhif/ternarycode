@@ -73,7 +73,7 @@ TernaryCode updates itself (the `.deb`, `.rpm`, and portable `.zip` through a ne
 ## Quick start
 
 1. **Add a project**: **+** in the sidebar, drop a folder on the window, or run `ternarycode .` in any terminal. Projects without tabs show **Run agent**, **Open terminal** and **Recent sessions**. Close the last tab to return here. A terminal keeps its icon when you start an agent CLI manually.
-2. **Run an agent** (`⇧⌘A`). Choose Claude Code, Codex, Antigravity, OpenCode or GitHub Copilot in the chat composer. OpenCode and Copilot use their own CLI sign-in and open in a separate chat. Open **Sessions** to resume a conversation.
+2. **Run an agent** (`⇧⌘A`). Choose Claude Code, Codex, Antigravity, OpenCode or GitHub Copilot in the chat composer. Changing providers keeps your tab, messages and draft. Each provider starts its own session. The next message includes recent context unless you dismiss the handoff banner. OpenCode and Copilot use their own CLI sign-in. Open **Sessions** to resume a conversation.
 3. **Answer it where it asks**: Approve or Reject in the pane, or `⌘J` to the next agent that waits.
 4. **Add your other accounts** (optional): **Settings → Accounts → Add account**, sign in once per account, drag to set the failover order.
 
@@ -91,7 +91,7 @@ Ask your main agent: **“Use TernaryCode `agent_spawn` to make three videos in 
 
 In native chats, delegated work and provider subagents appear alongside the request in the main conversation. On desktop, open a delegated task to inspect progress, pause a queued assignment or open the child chat. The mobile Companion shows a read-only view. The parent handles questions it can answer from the conversation and asks you for missing decisions. Managed native tasks run without their own approval cards. If a provider requires extra permission, the parent receives a failure report. Use **Agents → Open child chat** to access the worktree and review its changes.
 
-Ask the main agent to delegate a task. Once the chat has tasks, **Agents** appears beside search with **Active** tasks and **History**. Branches and child sessions cannot start additional TernaryCode subagents. Right-click a main chat and choose **New branch session** to open an editable conversation. Branches are one level deep. Only you can manage its tab and send it messages. Each chat retains up to 64 local notices and 64 recent tasks. On restart, past quota warnings appear collapsed at their original turns. Open **Sessions → Earlier notices** for notices whose original turns are unavailable.
+Ask the main agent to delegate a task. The **Agents** button beside search shows how many agents are running. When none are running, it shows waiting tasks or the total in history. Open the menu to see the breakdown and individual reports. Branches and child sessions cannot start additional TernaryCode subagents. Right-click a main chat and choose **New branch session** to open an editable conversation. Branches are one level deep. Only you can manage its tab and send it messages. Each chat retains up to 64 local notices and 64 recent tasks. On restart, past quota warnings appear collapsed at their original turns. Open **Sessions → Earlier notices** for notices whose original turns are unavailable.
 
 Use the chat model picker or `agent_models` to find the provider's model IDs. Omit the prompt in `agent_spawn` to open a blank session. The parent can monitor with `agent_status`, send follow-ups with `agent_send`, show a chat with `agent_focus` and close it with `agent_close`. Children return results with `agent_report`. The hierarchy survives restart; TernaryCode offers to resume a worker when its exact conversation ID is known. [Tool examples, supported CLIs and limits](docs/terminal-agents.md).
 
@@ -147,6 +147,7 @@ Live and background runs use the saved selection. With a selected model, automat
 - A native web view your agents drive through MCP tools (navigate, click, type, read, screenshot) while you watch; take over any time.
 - **Browser profiles** keep logins apart: a client's Google and GitHub in one, yours in another. Projects follow the Global profile unless they pick their own (the profile chip in the browser's toolbar, or the project's menu); a worktree uses its project's, and agents' pages and sign-in pop-ups use the project's too. Settings → Browser → Profiles (macOS 14 or later, Windows, Linux).
 - Preview PDF, Word, PowerPoint, Excel, OpenDocument, RTF, delimited tables and images in Files. Legacy Office and OpenDocument previews focus on text, ZIP archives list their contents, and iWork files use their embedded preview when available. Open in the default app for full fidelity.
+- Choose **Fit page** or **Fit width** in a PDF, **Fit slide** in a deck, **Full width** in a text document, **Fit columns** in a spreadsheet, or **1:1** for an image. Fit columns keeps the scale at 67% or above. Scroll across very wide tables. In documents, code and structured previews, click the zoom percentage to return to 100%.
 
 ### Phone
 

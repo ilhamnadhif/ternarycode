@@ -1324,7 +1324,36 @@ impl App {
             self.toast_err(tf("Profile {} not found or disabled.", &[target_profile_id]));
             return;
         };
-        if target.agent == AgentKind::Antigravity && !self.agy_launch_ready(Some(&target.id)) {
+        self.switch_chat_login(ctx, pane_id, target.agent, Some(&target), auto);
+    }
+
+    pub(crate) fn chat_provider_profile(&self, pane: PaneId, agent: AgentKind) -> Option<AgentProfile> {
+        let project = self.panes.get(&pane)?.project;
+        if profiles::supports_multi_profile(agent)
+            && let Some((id, _)) = self.chats.get(&pane)?.provider_choices.get(&agent)
+            && let Some(pr) = self.profile_by_id(id).filter(|p| p.enabled && p.agent == agent)
+            && self.profiles_rt.get(id).is_none_or(|rt| rt.is_ready(&pr, Instant::now()))
+        {
+            return Some(pr);
+        }
+        self.preferred_profile_for(agent, Some(project))
+    }
+
+    /// OpenCode and Copilot use their CLI login. They have no account directory
+    /// to migrate or profile catalog to seed, but share the same chat handoff.
+    pub(crate) fn switch_cli_chat(&mut self, ctx: &egui::Context, pane_id: PaneId, agent: AgentKind) {
+        if !profiles::supports_profile(agent) {
+            self.switch_chat_login(ctx, pane_id, agent, None, false);
+        }
+    }
+
+    fn switch_chat_login(
+        &mut self, ctx: &egui::Context, pane_id: PaneId, agent: AgentKind,
+        profile: Option<&AgentProfile>, auto: bool,
+    ) {
+        let profile_id = profile.map(|pr| pr.id.clone());
+        let login = profile_id.as_deref().unwrap_or_else(|| agent.slug());
+        if agent == AgentKind::Antigravity && !self.agy_launch_ready(Some(login)) {
             return;
         }
         // Never type commands into a shell or interrupt a user-started process.
@@ -1332,7 +1361,7 @@ impl App {
             if !auto { self.toast(t("Open this conversation in Chat to switch accounts.").into()); }
             return;
         }
-        if !tc_chat::supported(target.agent) {
+        if !tc_chat::supported(agent) && (!tc_chat::interactive(agent) || profile.is_some() || auto || self.team.link(pane_id).is_some()) {
             self.toast_err(t("This provider has no native chat driver.").into());
             return;
         }
@@ -1349,7 +1378,7 @@ impl App {
                 } else {
                     self.project(p.project).map(|pr| pr.path.clone()).unwrap_or_default()
                 };
-                let from_agent = p.tracker.agent.or(p.last_agent).unwrap_or(target.agent);
+                let from_agent = self.chats.get(&pane_id).map(|c| c.agent).or(p.tracker.agent).or(p.last_agent).unwrap_or(agent);
                 let from_id = self
                     .resolved_pane_profile_id(p, from_agent, &profiles)
                     .unwrap_or_else(|| from_agent.slug().to_string());
@@ -1372,19 +1401,19 @@ impl App {
             return;
         };
 
-        let home = paths::home_dir();
         let data = paths::data_dir();
-        let preset = self.preset_for_agent(target.agent);
-        let codex_root = |profile: &AgentProfile| {
-            self.model_target(preset.clone(), Some(project_id), Some(&profile.id)).ok()
-                .map(|t| t.config_roots().codex)
-                .unwrap_or_else(|| profiles::resolved_config_dir(profile, &home, data))
-        };
-        let to_root = if target.agent == AgentKind::Codex { codex_root(&target) }
-            else { profiles::resolved_config_dir(&target, &home, data) };
-
-        let same_provider = from_agent == target.agent;
-        if same_provider {
+        let preset = self.preset_for_agent(agent);
+        let same_agent = from_agent == agent;
+        if same_agent {
+            let Some(target) = profile else { return };
+            let home = paths::home_dir();
+            let codex_root = |profile: &AgentProfile| {
+                self.model_target(preset.clone(), Some(project_id), Some(&profile.id)).ok()
+                    .map(|t| t.config_roots().codex)
+                    .unwrap_or_else(|| profiles::resolved_config_dir(profile, &home, data))
+            };
+            let to_root = if agent == AgentKind::Codex { codex_root(target) }
+                else { profiles::resolved_config_dir(target, &home, data) };
             let source = profiles.iter().find(|p| p.id == from_profile_id && p.agent == from_agent);
             let roots = profiles::session_roots(source, &home, data);
             let from_root = match from_agent {
@@ -1400,7 +1429,7 @@ impl App {
                 session_id = None;
             }
             if let Some(sid) = &session_id {
-                if !tc_agent::sessions::copy_session_between_roots(target.agent, &pane_cwd, &from_root, &to_root, sid) {
+                if !tc_agent::sessions::copy_session_between_roots(agent, &pane_cwd, &from_root, &to_root, sid) {
                     self.toast_err(t("Switch paused. Session history is missing, locked or has conflicting changes. The original tab is still active.").into());
                     return;
                 }
@@ -1412,19 +1441,18 @@ impl App {
 
         // Pure Chat UI panes switch accounts in-place by stopping the current structured driver,
         // migrating the session file across isolated roots when same-provider, and reconnecting.
-        let same_agent = from_agent == target.agent;
         let keep_sid = same_agent && session_id.is_some();
         let retry_compact = auto && self.chats.get(&pane_id).is_some_and(|c| c.compact_requested);
         if retry_compact && !keep_sid { return; }
         let now = Instant::now();
         if let Some(pane) = self.panes.get_mut(&pane_id) {
-            pane.active_profile = Some(target.id.clone());
+            pane.active_profile = profile_id.clone();
             pane.preset = Some(preset.id.clone());
-            pane.last_agent = Some(target.agent);
-            pane.tracker.agent = Some(target.agent);
+            pane.last_agent = Some(agent);
+            pane.tracker.agent = Some(agent);
             if auto {
                 if let Some(banner) = &mut pane.rate_limit {
-                    banner.auto_switched_to = Some(target.id.clone());
+                    banner.auto_switched_to = profile_id.clone();
                 }
             } else {
                 pane.rate_limit = None;
@@ -1436,15 +1464,15 @@ impl App {
             }
         }
         if self.team.link(pane_id).is_some() {
-            self.team.switching(pane_id, &target.id, target.agent);
+            self.team.switching(pane_id, login, agent);
         } else if let Some(proj) = self.project_mut(project_id) {
-            proj.active_profile = Some(target.id.clone());
+            proj.active_profile = profile_id.clone();
             proj.preset = Some(preset.id.clone());
         }
         let mut auto_handoff_resume = false;
         let mut handed_over = false;
         if same_agent {
-            self.sync_chat_pane_sdk_for_profile(pane_id, target.agent, &target.id);
+            self.sync_chat_pane_sdk_for_profile(pane_id, agent, login);
             if let Some(chat) = self.chats.get_mut(&pane_id) {
                 chat.pending_driver_reconnect = false;
                 chat.recent_sessions.clear();
@@ -1453,7 +1481,7 @@ impl App {
                 // Manual selections are reflected in the picker. Only a real
                 // failover is part of the conversation.
                 if auto && keep_sid {
-                    chat.push_system(tf("Usage limit · Auto-switched from {} to {}", &[&from_profile_id, &target.id]), false);
+                    chat.push_system(tf("Usage limit · Auto-switched from {} to {}", &[&from_profile_id, login]), false);
                 } else if !keep_sid {
                     chat.session_id = None;
                 }
@@ -1461,6 +1489,7 @@ impl App {
             }
         } else {
             let secrets = self.known_profile_secrets();
+            self.archive_native_subagents(pane_id);
             let mut carried_items: Vec<tc_chat::ChatItem> = Vec::new();
             let mut carried_next_id = 1u64;
             let mut carried_history: Vec<String> = Vec::new();
@@ -1476,7 +1505,7 @@ impl App {
                         tc_chat::ChatItem::User { .. } | tc_chat::ChatItem::Assistant { .. }
                     )
                 });
-                if has_convo {
+                if has_convo && (old.has_turns || old.pending_handoff.is_none()) {
                     let full_md = crate::chat::build_chat_handoff_transcript(
                         &old.items,
                         &old.plan,
@@ -1502,7 +1531,6 @@ impl App {
                         handoff_path,
                         inline_context: safe_inline,
                     });
-                    handed_over = true;
                 }
                 carried_items = std::mem::take(&mut old.items);
                 for it in &mut carried_items {
@@ -1523,14 +1551,33 @@ impl App {
                 carried_plan_exp = old.plan_explanation.take();
             }
 
-            let mut fresh = crate::chat::ChatSession::new(target.agent, None, None);
-            fresh.mode = self.default_chat_mode_for(target.agent);
+            let mut fresh = crate::chat::ChatSession::new(agent, None, None);
+            fresh.mode = self.default_chat_mode_for(agent);
             if let Some(old) = self.chats.get_mut(&pane_id) {
                 if pending_handoff.is_none() {
                     pending_handoff = old.pending_handoff.take();
                 }
                 fresh.agents = std::mem::take(&mut old.agents);
-                fresh.subagents = std::mem::take(&mut old.subagents);
+                fresh.provider_spans = std::mem::take(&mut old.provider_spans);
+                if carried_next_id > fresh.provider_spans.last().map_or(1, |&(end, _)| end) {
+                    fresh.provider_spans.push((carried_next_id, from_agent));
+                }
+                fresh.provider_choices = std::mem::take(&mut old.provider_choices);
+                if old.model.is_some() {
+                    fresh.provider_choices.insert(from_agent, (from_profile_id.clone(), tc_chat::SessionSettings {
+                        model: old.model.take(), effort: old.effort.take(), mode: None,
+                    }));
+                }
+                if !auto && let Some((id, choice)) = fresh.provider_choices.get(&agent)
+                    && id == login
+                {
+                    fresh.model.clone_from(&choice.model);
+                    fresh.effort.clone_from(&choice.effort);
+                }
+                fresh.sent_at = std::mem::take(&mut old.sent_at);
+                fresh.plan_collapsed = old.plan_collapsed;
+                fresh.plan_dismissed = old.plan_dismissed;
+                fresh.proposed_plan = old.proposed_plan.take();
                 fresh.composer_text = std::mem::take(&mut old.composer_text);
                 fresh.attachments = std::mem::take(&mut old.attachments);
                 fresh.queued_prompts = std::mem::take(&mut old.queued_prompts);
@@ -1544,10 +1591,11 @@ impl App {
             fresh.prompt_history = carried_history;
             fresh.plan = carried_plan;
             fresh.plan_explanation = carried_plan_exp;
+            handed_over = pending_handoff.is_some();
             fresh.pending_handoff = pending_handoff;
             if auto && handed_over {
                 fresh.push_system(tf("Auto-handed over from {} ({}) to {} ({}) — continuing task…",
-                    &[from_agent.label(), &from_profile_id, target.agent.label(), &target.id]), false);
+                    &[from_agent.label(), &from_profile_id, agent.label(), login]), false);
                 auto_handoff_resume = true;
             }
             self.chats.insert(pane_id, fresh);
@@ -1555,7 +1603,9 @@ impl App {
         if same_agent {
             self.ensure_chat_driver_silent(pane_id);
         } else {
-            self.sync_chat_pane_sdk_for_profile(pane_id, target.agent, &target.id);
+            if let Some(id) = &profile_id {
+                self.sync_chat_pane_sdk_for_profile(pane_id, agent, id);
+            }
             self.ensure_chat_driver(pane_id);
         }
         let submitted = if retry_compact {
@@ -1589,29 +1639,29 @@ impl App {
         let msg = if !submitted {
             // The new login is active, but the driver rejected the continuation.
             // Do not retry blindly or replace the user's draft with that prompt.
-            let note = tf("Switched to {}, but the task did not resume. Check the connection and selected model before continuing.", &[&target.id]);
+            let note = tf("Switched to {}, but the task did not resume. Check the connection and selected model before continuing.", &[login]);
             if let Some(chat) = self.chats.get_mut(&pane_id) {
                 chat.push_system(note.clone(), true);
             }
             note
         } else if auto && handed_over {
-            format!("Auto-handed over to {} ({})", target.agent.label(), target.id)
+            format!("Auto-handed over to {} ({})", agent.label(), login)
         } else if auto {
-            format!("Auto-switched to {}", target.id)
+            format!("Auto-switched to {}", login)
         } else if handed_over {
-            format!("Handed over to {} ({})", target.agent.label(), target.id)
+            format!("Handed over to {} ({})", agent.label(), login)
         } else {
-            format!("Switched account to {}", target.id)
+            format!("Switched account to {login}")
         };
         self.push_agent_log(
             LogLevel::Failover,
             Some(project_id),
             Some(pane_id),
-            Some(target.id.clone()),
+            profile_id.clone(),
             msg.clone(),
         );
         if !submitted { self.toast_err(msg); } else if auto { self.toast_ok(msg); }
-        self.force_usage_refresh_now(ctx, target.agent == AgentKind::Antigravity);
+        self.force_usage_refresh_now(ctx, agent == AgentKind::Antigravity);
         self.mark_dirty();
         self.push_companion_now();
     }

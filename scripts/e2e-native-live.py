@@ -117,6 +117,10 @@ def main():
             parser.error("Use a single identifier per argument")
     config = settings(args.profiles)
     agent = config["profiles"][0]["agent"]
+    if args.case == "opencode-handoff":
+        if agent != "codex" or not shutil.which("opencode") or not args.model or not args.effort:
+            parser.error("opencode-handoff needs Codex, OpenCode, --model and --effort")
+        config["presets"].append(dict(id="opencode", agent="opencode", name="OpenCode", command=shutil.which("opencode")))
     queue_test = args.case in ("queue-steer", "queue-row-steer")
     if queue_test and agent != "codex":
         parser.error("queue-steer requires a Codex profile")
@@ -173,6 +177,19 @@ def main():
     task = ("improving the wording in note.txt. Read that file only with a file reader. Use your structured planning tool "
             "to propose three steps. Do not edit. End with PLANREADY.")
     cases = {
+        "opencode-handoff": select_model + remember + draft + [
+            "click chat-trigger-model", "wait-shown chat-provider:opencode", "click chat-provider:opencode",
+            "sleep 500", "wait-chat-ready", "expect-native-chat opencode", "expect-hidden session-pane:4",
+            "expect-chat-composer keep my draft", f"expect-chat-contains {label}", "wait-shown chat-author:codex", "shot handoff",
+            "click chat-model-filter", "keys deepseek-v4.1-flash-free",
+            "wait-shown chat-model:opencode/deepseek-v4.1-flash-free", "click chat-model:opencode/deepseek-v4.1-flash-free",
+            "sleep 1200", "expect-chat-settings model=opencode/deepseek-v4.1-flash-free",
+        ] + clear + recall + [
+            "click chat-trigger-model", "wait-shown chat-provider:codex", "click chat-provider:codex", "sleep 500",
+            "wait-chat-ready", "expect-native-chat codex", "expect-hidden session-pane:4", f"expect-chat-profile {destination}",
+            f"expect-chat-contains {label}", f"expect-chat-settings model={args.model} effort={args.effort}", "key esc",
+            "wait-shown chat-author:opencode", "wait-shown chat-author:codex",
+        ],
         "companion": draft + [
             "action toggle-companion", "sleep 850", "action open-companion-web", "wait-browser TernaryCode Companion",
             "wait-web !!document.querySelector('[data-act=focus]') => true",

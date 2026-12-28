@@ -231,7 +231,11 @@ pub struct ChatSession {
     pub items: Vec<ChatItem>,
     pub(crate) agents: crate::inline_agents::AgentView,
     pub(crate) subagents: BTreeMap<String, Subagent>,
+    /// Per-tab return choices only. Session IDs and grants never cross providers.
+    pub(crate) provider_choices: HashMap<AgentKind, (String, SessionSettings)>,
     pub next_item_id: u64,
+    /// Exclusive item ID boundaries of earlier providers in this tab.
+    pub provider_spans: Vec<(u64, AgentKind)>,
     pub pending_approval: Option<PendingApproval>,
     pub pending_question: Option<PendingQuestion>,
     pub question_draft: QuestionDraft,
@@ -374,8 +378,10 @@ impl ChatSession {
             copied_item: None,
             copied_code_key: None,
             next_item_id: 1,
+            provider_spans: Vec::new(),
             items: Vec::new(), agents,
             subagents: BTreeMap::new(),
+            provider_choices: HashMap::new(),
             pending_approval: None,
             pending_question: None,
             question_draft: QuestionDraft::default(),
@@ -857,6 +863,11 @@ impl ChatSession {
         draft.custom.remove(&step);
         draft.selections.insert(step, values);
         true
+    }
+
+    pub fn previous_provider(&self, item: u64) -> Option<AgentKind> {
+        let i = self.provider_spans.partition_point(|(end, _)| *end <= item);
+        self.provider_spans.get(i).map(|&(_, agent)| agent)
     }
 
     pub fn current_model_label(&self) -> String {
@@ -2271,6 +2282,7 @@ impl App {
                     chat.subagents.clear();
                     chat.agents = Default::default();
                     chat.sent_at.clear();
+                    chat.provider_spans.clear();
                     chat.restored_rows.clear();
                     chat.prompt_history.clear();
                     chat.clear_plan();
@@ -2813,6 +2825,7 @@ impl App {
         chat.retry_request = None; chat.items.clear();
         chat.subagents.clear();
         chat.sent_at.clear();
+        chat.provider_spans.clear();
         chat.restored_rows.clear();
         chat.prompt_history.clear();
         chat.row_heights.clear();
@@ -2985,6 +2998,7 @@ impl App {
             chat.subagents.clear();
             chat.agents = Default::default();
             chat.sent_at.clear();
+            chat.provider_spans.clear();
             chat.restored_rows.clear();
             chat.prompt_history.clear();
             chat.row_heights.clear();

@@ -92,6 +92,8 @@ impl VirtualLines {
 }
 
 pub struct OpenFile {
+    /// Local to this tab. Never changes the terminal or other editors.
+    pub text_zoom: f32,
     pub path: PathBuf,
     pub text: String,
     /// The text as loaded or last saved.
@@ -489,6 +491,7 @@ pub fn load(path: &Path) -> Result<OpenFile, OpenError> {
     let (lines, max_line_bytes, crlf) = (count_lines(&text), max_line_len(&text), text.contains("\r\n"));
     let virtual_only = truncated || text.len() > MAX_TEXTEDIT_BYTES || max_line_bytes > MAX_HIGHLIGHT_LINE_LEN;
     Ok(OpenFile {
+        text_zoom: 1.0,
         path: path.to_path_buf(),
         saved: text.clone(),
         text,
@@ -542,6 +545,7 @@ impl OpenFile {
 
     fn from_doc(path: PathBuf, doc: crate::docview::DocView) -> Self {
         Self {
+            text_zoom: 1.0,
             doc: Some(Box::new(doc)),
             mtime: mtime(&path),
             path,

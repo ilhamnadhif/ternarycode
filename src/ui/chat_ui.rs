@@ -122,31 +122,34 @@ impl App {
         let room = right - r.right();
         let mut search_right = right;
         if !tasks.is_empty() && room >= 70.0 {
-            let active = tasks.iter().filter(|task| task.in_progress()).count();
+            let counts = agents::Counts::of(tasks);
+            let (status, ink) = counts.badge(&p);
             let open = chat.active_popover == ChatPopover::Agents;
-            let label = t("Agents");
-            let title = painter.layout_no_wrap(label.into(), style::medium(13.0), p.text);
-            let count = painter.layout_no_wrap(active.to_string(), style::semibold(11.0), p.accent_text);
-            let badge = (count.size().x + 10.0).max(17.0);
-            let full = 51.0 + title.size().x + if active > 0 { badge + 7.0 } else { 0.0 };
+            let title = painter.layout_no_wrap(t("Agents").into(), style::medium(13.0), p.text);
+            let count = painter.layout_no_wrap(status, style::semibold(11.0), ink);
+            let badge = count.size().x + 14.0;
+            let full = 56.0 + title.size().x + badge;
             let wide = room >= full + 44.0;
-            let width = if wide { full } else { 30.0 };
+            let compact = room >= badge + 38.0 + 44.0;
+            let width = if wide { full } else if compact { badge + 38.0 } else { 30.0 };
             let b = Rect::from_min_size(pos2(right-width,y-14.0),vec2(width,28.0));
-            if button(b, "chat-subsessions", label, open) {
+            if button(b, "chat-subsessions", &counts.summary(), open) {
                 chat.active_popover = if open { ChatPopover::None } else { ChatPopover::Agents };
             }
+            #[cfg(debug_assertions)]
+            crate::devtest::record(format!("agent-counts:{}:{}:{}", counts.running, counts.waiting, counts.history), b);
             agents::icon(&painter, b.left_center()+vec2(15.0,0.0), p.text);
             if wide {
                 painter.galley(pos2(b.left()+30.0,y-title.size().y/2.0),title,p.text);
-                if active > 0 {
-                    let center = pos2(right-21.0-badge/2.0,y);
-                    painter.rect_filled(Rect::from_center_size(center,vec2(badge,17.0)),9,style::soft(p.accent_text,0.14));
-                    painter.galley(center-count.size()/2.0,count,p.accent_text);
-                }
                 painter.text(b.right_center()-vec2(10.0,0.0),Align2::CENTER_CENTER,
                     if open { icons::CARET_UP } else { icons::CARET_DOWN },style::icon_font(10.0),p.text_faint);
-            } else if active > 0 {
-                painter.circle_filled(b.right_top()+vec2(-4.0,5.0),2.5,p.accent_text);
+            }
+            if compact {
+                let center = pos2(right - if wide { 19.0 } else { 7.0 } - badge/2.0,y);
+                painter.rect_filled(Rect::from_center_size(center,vec2(badge,18.0)),9,style::soft(ink,0.13));
+                painter.galley(center-count.size()/2.0,count,ink);
+            } else if counts.running + counts.waiting > 0 {
+                painter.circle_filled(b.right_top()+vec2(-4.0,5.0),2.5,ink);
             }
             search_right = b.left()-10.0;
             painter.vline(b.left()-5.0, y-7.0..=y+7.0, Stroke::new(1.0,p.border_strong));
@@ -1763,14 +1766,13 @@ impl App {
 
         let label_left = rect.left() + 26.0;
         let label_avail = (xr.left() - 6.0 - label_left).max(20.0);
+        let source = if crate::profiles::supports_profile(from_agent) {
+            format!("{} ({from_profile})", from_agent.label())
+        } else { from_agent.label().to_owned() };
         let text = if label_avail < 180.0 {
-            format!("Handover: {}", from_profile)
+            crate::i18n::tf("From {}", &[from_agent.label()])
         } else {
-            format!(
-                "Context from {} ({}) · attaches on next message",
-                from_agent.label(),
-                from_profile
-            )
+            crate::i18n::tf("Context from {} · attaches on next message", &[&source])
         };
         let mut job = egui::text::LayoutJob::simple_singleline(text, style::medium(11.0), p.text_muted);
         job.wrap = egui::text::TextWrapping::truncate_at_width(label_avail);
@@ -1778,17 +1780,9 @@ impl App {
         let tip_r = Rect::from_min_max(rect.min, pos2(xr.left() - 2.0, rect.max.y));
         ui.painter().galley(pos2(label_left, cy - g.size().y * 0.5), g, p.text_muted);
         let tip = if has_file {
-            format!(
-                "Prior conversation from {} ({}) will be handed over cleanly on your next message (full transcript also saved).",
-                from_agent.label(),
-                from_profile
-            )
+            crate::i18n::tf("Your next message includes recent context from {} and a path to a longer local excerpt.", &[&source])
         } else {
-            format!(
-                "Prior conversation from {} ({}) will be handed over cleanly on your next message.",
-                from_agent.label(),
-                from_profile
-            )
+            crate::i18n::tf("Your next message includes recent context from {}.", &[&source])
         };
         ui.interact(tip_r, Id::new(("chat-handoff-tip", pane_id)), Sense::hover())
             .on_hover_text(tip);
@@ -4613,8 +4607,11 @@ fn render_single_chat_row(
     {
         let (header, _) = ui.allocate_exact_size(vec2(col_w, 22.0), Sense::hover());
         let logo = Rect::from_center_size(header.left_center()+vec2(10.5,0.0), vec2(21.0,21.0));
-        agent_logo::paint(ui.painter(),logo,chat.agent,p.text,false);
-        let name = if chat.agent == AgentKind::Antigravity { "Agy" } else { chat.agent.label() };
+        let author = chat.previous_provider(chat.items[i].id()).unwrap_or(chat.agent);
+        agent_logo::paint(ui.painter(),logo,author,p.text,false);
+        #[cfg(debug_assertions)]
+        crate::devtest::record(format!("chat-author:{}", author.slug()), header);
+        let name = if author == AgentKind::Antigravity { "Agy" } else { author.label() };
         let title = ui.painter().text(header.left_center()+vec2(30.0,0.0),Align2::LEFT_CENTER,name,style::semibold(14.0),p.text);
         if i > 0 && let Some(time) = chat.sent_at.get(&chat.items[i-1].id()) {
             ui.painter().text(title.right_center()+vec2(11.0,0.0),Align2::LEFT_CENTER,time,FontId::proportional(12.0),p.text_faint);
@@ -5297,14 +5294,23 @@ fn render_single_chat_row(
                     if just_copied {
                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
                     }
-                    let show_retry = can_retry && last_assistant_idx == Some(i);
+                    let earlier = chat.previous_provider(item_id);
+                    let author = earlier.unwrap_or(chat.agent);
+                    let show_retry = earlier.is_none() && can_retry && last_assistant_idx == Some(i);
+                    let (model, effort, protocol) = if earlier.is_some() {
+                        (author.label().to_owned(), None, tc_chat::ProviderCapabilities::default_for(author).protocol_label)
+                    } else {
+                        (chat.current_model_label(),
+                         chat.effort.as_deref().filter(|_| chat.capabilities.supports_effort && !chat.efforts.is_empty()),
+                         chat.capabilities.protocol_label)
+                    };
                     let (clicked_copy, clicked_retry) = render_turn_footer(
                         ui,
-                        chat.agent,
-                        &chat.current_model_label(),
-                        chat.effort.as_deref().filter(|_| chat.capabilities.supports_effort && !chat.efforts.is_empty()),
+                        author,
+                        &model,
+                        effort,
                         metrics.as_ref(),
-                        chat.capabilities.protocol_label,
+                        protocol,
                         just_copied,
                         show_retry,
                         p,
