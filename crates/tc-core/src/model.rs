@@ -517,6 +517,9 @@ pub struct ChatPaneSave {
     /// Redacted, bounded context waiting for the first message on a branch or handoff.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_context: Option<(AgentKind, String, String)>,
+    /// Original session to resume if the user returns before sending a prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_provider_session: Option<String>,
     pub agent: Option<AgentKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,

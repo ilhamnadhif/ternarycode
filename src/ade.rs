@@ -1329,8 +1329,10 @@ impl App {
 
     pub(crate) fn chat_provider_profile(&self, pane: PaneId, agent: AgentKind) -> Option<AgentProfile> {
         let project = self.panes.get(&pane)?.project;
+        let chat = self.chats.get(&pane)?;
+        let source = chat.pending_handoff.as_ref().filter(|h| h.manual_switch && h.from_agent == agent);
         if profiles::supports_multi_profile(agent)
-            && let Some((id, _)) = self.chats.get(&pane)?.provider_choices.get(&agent)
+            && let Some(id) = source.map(|h| &h.from_profile).or_else(|| chat.provider_choices.get(&agent).map(|(id, _)| id))
             && let Some(pr) = self.profile_by_id(id).filter(|p| p.enabled && p.agent == agent)
             && self.profiles_rt.get(id).is_none_or(|rt| rt.is_ready(&pr, Instant::now()))
         {
@@ -1424,7 +1426,9 @@ impl App {
                 _ => source.map(|p| profiles::resolved_config_dir(p, &home, data)).unwrap_or_else(|| to_root.clone()),
             };
             let has_turn = self.chats.get(&pane_id).is_some_and(|c| c.has_turns);
-            if !has_turn && self.chats.get(&pane_id).is_some_and(|c| c.items.is_empty() && !c.needs_rehydrate) {
+            if !has_turn && self.chats.get(&pane_id).is_some_and(|c|
+                (c.items.is_empty() || c.pending_handoff.is_some()) && !c.needs_rehydrate)
+            {
                 // Some providers allocate a provisional ID before the first turn.
                 session_id = None;
             }
@@ -1470,7 +1474,6 @@ impl App {
             proj.preset = Some(preset.id.clone());
         }
         let mut auto_handoff_resume = false;
-        let mut handed_over = false;
         if same_agent {
             self.sync_chat_pane_sdk_for_profile(pane_id, agent, login);
             if let Some(chat) = self.chats.get_mut(&pane_id) {
@@ -1505,7 +1508,7 @@ impl App {
                         tc_chat::ChatItem::User { .. } | tc_chat::ChatItem::Assistant { .. }
                     )
                 });
-                if has_convo && (old.has_turns || old.pending_handoff.is_none()) {
+                if has_convo && old.pending_handoff.is_none() {
                     let full_md = crate::chat::build_chat_handoff_transcript(
                         &old.items,
                         &old.plan,
@@ -1518,17 +1521,12 @@ impl App {
                     );
                     let safe_full = profiles::redact_secrets(&full_md, &secrets);
                     let safe_inline = profiles::redact_secrets(&inline_md, &secrets);
-                    let handoff_path = profiles::write_chat_handoff_context(
-                        data,
-                        pane_id,
-                        from_agent.label(),
-                        &from_profile_id,
-                        &safe_full,
-                    );
                     pending_handoff = Some(crate::chat::PendingChatHandoff {
                         from_agent,
                         from_profile: from_profile_id.clone(),
-                        handoff_path,
+                        manual_switch: !auto,
+                        source_session: if auto { None } else { session_id },
+                        full_context: Some(safe_full),
                         inline_context: safe_inline,
                     });
                 }
@@ -1591,9 +1589,22 @@ impl App {
             fresh.prompt_history = carried_history;
             fresh.plan = carried_plan;
             fresh.plan_explanation = carried_plan_exp;
-            handed_over = pending_handoff.is_some();
-            fresh.pending_handoff = pending_handoff;
-            if auto && handed_over {
+            // Browsing other providers never creates a turn. Returning to the
+            // same login can resume the original conversation without an excerpt.
+            if !auto && let Some(h) = &pending_handoff
+                && h.manual_switch && h.from_agent == agent && h.from_profile == login
+                && let Some(sid) = &h.source_session
+            {
+                fresh.session_id = Some(sid.clone());
+                fresh.has_turns = true;
+                fresh.needs_rehydrate = fresh.items.is_empty();
+                if let Some(pane) = self.panes.get_mut(&pane_id) {
+                    pane.agent_session = Some(sid.clone());
+                }
+            } else {
+                fresh.pending_handoff = pending_handoff;
+            }
+            if auto && fresh.pending_handoff.is_some() {
                 fresh.push_system(tf("Auto-handed over from {} ({}) to {} ({}) — continuing task…",
                     &[from_agent.label(), &from_profile_id, agent.label(), login]), false);
                 auto_handoff_resume = true;
@@ -1636,31 +1647,23 @@ impl App {
             chat.resume_source = Some(from_profile_id);
             if !submitted && self.restore_failed_chat_resume(pane_id) { return; }
         }
-        let msg = if !submitted {
-            // The new login is active, but the driver rejected the continuation.
-            // Do not retry blindly or replace the user's draft with that prompt.
-            let note = tf("Switched to {}, but the task did not resume. Check the connection and selected model before continuing.", &[login]);
-            if let Some(chat) = self.chats.get_mut(&pane_id) {
-                chat.push_system(note.clone(), true);
-            }
-            note
-        } else if auto && handed_over {
-            format!("Auto-handed over to {} ({})", agent.label(), login)
-        } else if auto {
-            format!("Auto-switched to {}", login)
-        } else if handed_over {
-            format!("Handed over to {} ({})", agent.label(), login)
-        } else {
-            format!("Switched account to {login}")
-        };
-        self.push_agent_log(
-            LogLevel::Failover,
-            Some(project_id),
-            Some(pane_id),
-            profile_id.clone(),
-            msg.clone(),
-        );
-        if !submitted { self.toast_err(msg); } else if auto { self.toast_ok(msg); }
+        if auto {
+            let msg = if !submitted {
+                // The new login is active, but the driver rejected the continuation.
+                // Do not retry blindly or replace the user's draft with that prompt.
+                let note = tf("Switched to {}, but the task did not resume. Check the connection and selected model before continuing.", &[login]);
+                if let Some(chat) = self.chats.get_mut(&pane_id) {
+                    chat.push_system(note.clone(), true);
+                }
+                note
+            } else if auto_handoff_resume {
+                tf("Auto-handed over to {} ({})", &[agent.label(), login])
+            } else {
+                tf("Auto-switched to {}", &[login])
+            };
+            self.push_agent_log(LogLevel::Failover, Some(project_id), Some(pane_id), profile_id, msg.clone());
+            if !submitted { self.toast_err(msg); } else { self.toast_ok(msg); }
+        }
         self.force_usage_refresh_now(ctx, agent == AgentKind::Antigravity);
         self.mark_dirty();
         self.push_companion_now();

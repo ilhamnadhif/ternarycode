@@ -133,6 +133,16 @@ for line in sys.stdin:
             emit(type="system", subtype="init", session_id=sid)
             emit(type="control_response", response=dict(
                 request_id=req["request_id"], subtype="success", response={}))
+        elif req.get("type") == "user" and os.environ.get("TC_TEST_PICKER"):
+            if "next request" in line:
+                assert "conversation_handoff" not in line
+                reply = "No repeat"
+            else:
+                assert line.count("<conversation_handoff ") == 1 and "Codex (" in line
+                assert "Original session resumed" in line and "unsent draft" in line
+                reply = "Received Codex context"
+            emit(type="assistant", message=dict(content=[dict(type="text", text=reply)]))
+            emit(type="result", subtype="success", result=reply, is_error=False)
         elif req.get("type") == "user" and "handoff-marker" in line:
             time.sleep(.6)
             emit(type="result", subtype="error_during_execution", result="Rate limit reached", is_error=True)
@@ -164,7 +174,7 @@ for line in sys.stdin:
             team("agent_report", state="done", message="Reviewed layout")
             emit(type="assistant", message=dict(content=[dict(type="text", text="TREE-WORKER")]))
             emit(type="result", subtype="success", result="TREE-WORKER", is_error=False)
-    elif provider == "agy":
+    elif provider in ("agy", "opencode"):
         if method == "initialize":
             emit(jsonrpc="2.0", id=rid, result=dict(protocolVersion=1, agentCapabilities=dict(loadSession=True)))
         elif method in ("session/new", "session/load"):
@@ -179,6 +189,7 @@ for line in sys.stdin:
                 options[1]["currentValue"] = req["params"]["value"]
             emit(jsonrpc="2.0", id=rid, result=dict(configOptions=options))
         elif method == "session/prompt":
+            assert provider != "opencode", "Preview must not send a prompt"
             if "confirm selection" in line:
                 assert options[1]["currentValue"] == "high"
                 assert "--dangerously-skip-permissions" not in sys.argv
@@ -221,6 +232,7 @@ for line in sys.stdin:
             emit(id=rid, result=dict(data=[dict(id="test-codex", displayName="Test Codex",
                 supportedReasoningEfforts=[dict(reasoningEffort=e) for e in ("low", "high")])]))
     elif method in ("thread/start", "thread/resume"):
+        resumed = method == "thread/resume" and req["params"]["threadId"] == session
         if account.parent.name == "Agent Homes":
             selected = req["params"].get("threadId", "new")
             if selected != "new":
@@ -316,6 +328,11 @@ for line in sys.stdin:
             emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
             continue
         emit(method="turn/started", params=dict(turn=dict(id="t1")))
+        if os.environ.get("TC_TEST_PICKER") and "unsent draft" in line:
+            assert resumed and "conversation_handoff" not in line
+            emit(method="item/agentMessage/delta", params=dict(delta="Original session resumed"))
+            emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
+            continue
         if "queue file edited" in line:
             assert any(item["type"] == "localImage" for item in req["params"]["input"])
             queue_steps.append("file")

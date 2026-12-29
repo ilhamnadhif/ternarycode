@@ -155,7 +155,10 @@ impl QuestionDraft {
 pub struct PendingChatHandoff {
     pub from_agent: AgentKind,
     pub from_profile: String,
-    pub handoff_path: Option<PathBuf>,
+    /// Keep picker changes silent until a driver accepts the next prompt.
+    pub manual_switch: bool,
+    pub source_session: Option<String>,
+    pub full_context: Option<String>,
     pub inline_context: String,
 }
 
@@ -415,8 +418,14 @@ impl ChatSession {
             driver_profile_id: None,
             resume_source: None,
             sdk_syncing: false,
-            pending_handoff: saved.and_then(|s| s.pending_context.as_ref()).map(|(agent, profile, text)| PendingChatHandoff {
-                from_agent: *agent, from_profile: profile.clone(), inline_context: text.clone(), handoff_path: None,
+            pending_handoff: saved.and_then(|s| {
+                let (from, profile, text) = s.pending_context.as_ref()?;
+                Some(PendingChatHandoff {
+                    from_agent: *from, from_profile: profile.clone(), inline_context: text.clone(),
+                    manual_switch: *from != agent || s.pending_provider_session.is_some(),
+                    source_session: s.pending_provider_session.clone(),
+                    full_context: None,
+                })
             }),
             has_turns: saved.is_some_and(|s| s.session_id.is_some()),
             from_terminal_agent: false,
@@ -524,6 +533,7 @@ impl ChatSession {
             draft,
             session_id: self.session_id.clone(),
             pending_context: self.pending_handoff.as_ref().map(|h| (h.from_agent, h.from_profile.clone(), h.inline_context.clone())),
+            pending_provider_session: self.pending_handoff.as_ref().and_then(|h| h.source_session.clone()),
             ..self.fresh_settings()
         }
     }
@@ -2394,7 +2404,9 @@ impl App {
         let pending = PendingChatHandoff {
             from_agent: agent,
             from_profile: profile.clone().unwrap_or_else(|| agent.slug().into()),
-            handoff_path: None,
+            manual_switch: false,
+            source_session: None,
+            full_context: None,
             inline_context: crate::profiles::redact_secrets(&context, &self.known_profile_secrets()),
         };
         let id = self.create_native_tab(ctx, project, agent, profile, None)?;
@@ -2703,7 +2715,11 @@ impl App {
                 ho.from_agent.label(),
                 ho.from_profile
             );
-            if let Some(ref hp) = ho.handoff_path {
+            if let Some(full) = &ho.full_context
+                && let Some(hp) = crate::profiles::write_chat_handoff_context(
+                    crate::paths::data_dir(), pane_id, ho.from_agent.label(), &ho.from_profile, full,
+                )
+            {
                 wrapped.push_str(&format!(" file=\"{}\"", hp.display()));
             }
             wrapped.push_str(
@@ -2738,7 +2754,9 @@ impl App {
             return false;
         }
         chat.retry_request = (!coordination).then(|| (display_text.clone(), wire_text, attachments.clone()));
-        chat.pending_handoff = None;
+        let switch_note = chat.pending_handoff.take()
+            .filter(|h| h.manual_switch && h.from_agent != chat.agent)
+            .map(|h| crate::i18n::tf("Context from {} · Continued with {}", &[h.from_agent.label(), chat.agent.label()]));
         if chat.queued_prompts.is_empty() { chat.queue_mode = QueueMode::Automatic; }
         if chat.turn_state == TurnState::Idle {
             chat.clear_plan();
@@ -2750,6 +2768,9 @@ impl App {
         } else {
             self.team.cancel_followup(pane_id);
             chat.push_user_with_attachments(display_text.clone(), attachments);
+        }
+        if let Some(note) = &switch_note {
+            chat.push_system(note.clone(), false);
         }
         if clear_composer {
             chat.composer_text.clear();
@@ -2790,6 +2811,10 @@ impl App {
             want_turn_before = Some(pane.project);
         }
         if let Some(proj_id) = want_turn_before {
+            if let Some(note) = switch_note {
+                let profile = self.panes[&pane_id].active_profile.clone();
+                self.push_agent_log(crate::profiles::LogLevel::Info, Some(proj_id), Some(pane_id), profile, note);
+            }
             self.spawn_turn_before_snapshot(pane_id, proj_id);
         }
         true
@@ -4968,6 +4993,24 @@ fn truncate_handoff_chars(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod handoff_merge_tests {
     use super::*;
+
+    #[test]
+    fn provider_preview_keeps_the_source_session_across_restart() {
+        let mut chat = ChatSession::new(AgentKind::Claude, None, None);
+        chat.pending_handoff = Some(PendingChatHandoff {
+            from_agent: AgentKind::Codex, from_profile: "one".into(),
+            manual_switch: true, source_session: Some("original".into()),
+            inline_context: "excerpt".into(), full_context: Some("longer excerpt".into()),
+        });
+        let saved = chat.to_save();
+        let restored = ChatSession::new(AgentKind::Claude, Some(&saved), None);
+        let pending = restored.pending_handoff.unwrap();
+        assert!(pending.manual_switch);
+        assert_eq!(pending.source_session.as_deref(), Some("original"));
+        assert_eq!(pending.inline_context, "excerpt");
+        assert!(pending.full_context.is_none());
+        assert!(restored.items.is_empty());
+    }
 
     #[test]
     fn onboarding_survives_legacy_switch_notices_but_never_hides_errors_or_messages() {

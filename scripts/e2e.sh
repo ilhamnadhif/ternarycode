@@ -80,14 +80,14 @@ printf '#!/bin/sh\nprintf "  Local:   http://localhost:%%s/\\n" "$1"\nexec nc -l
 printf 'png' > "$WORK/drop me.png"
 
 # Native panes use isolated JSON protocol processes and never invoke installed agents.
-if [ -z "$ONLY" ] || [[ "native-chat native-chat-compact-card native-chat-child-approval native-chat-queue native-chat-dictation native-chat-find native-chat-manual native-chat-agents native-chat-images native-chat-restart native-chat-old-images native-chat-pick native-chat-timeline native-chat-panels native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-limit native-chat-limit-compact native-chat-limit-late native-chat-limit-missing native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-question-history native-chat-close companion-web-chat companion-web-links companion-web-rich companion-web-agents companion-web-usage quit-restore-2" == *"$ONLY"* ]]; then
+if [ -z "$ONLY" ] || [[ "native-chat native-chat-switch native-chat-compact-card native-chat-child-approval native-chat-queue native-chat-dictation native-chat-find native-chat-manual native-chat-agents native-chat-images native-chat-restart native-chat-old-images native-chat-pick native-chat-timeline native-chat-panels native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-limit native-chat-limit-compact native-chat-limit-late native-chat-limit-missing native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-question-history native-chat-close companion-web-chat companion-web-links companion-web-rich companion-web-agents companion-web-usage quit-restore-2" == *"$ONLY"* ]]; then
     export TERNARYCODE_DEV_CHAT_BIN="$WORK/native"
     mkdir -p "$WORK/native"
-    for cli in codex claude agy; do
+    for cli in codex claude agy opencode; do
         cp scripts/e2e-native-chat.py "$WORK/native/$cli"
         chmod +x "$WORK/native/$cli"
     done
-    for scenario in native-chat native-chat-compact-card native-chat-child-approval native-chat-queue native-chat-dictation native-chat-find native-chat-manual native-chat-agents native-chat-images native-chat-restart native-chat-old-images native-chat-pick native-chat-timeline native-chat-panels native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-question-history native-chat-close companion-web-chat companion-web-links companion-web-rich companion-web-agents companion-web-usage quit-restore-2; do
+    for scenario in native-chat native-chat-switch native-chat-compact-card native-chat-child-approval native-chat-queue native-chat-dictation native-chat-find native-chat-manual native-chat-agents native-chat-images native-chat-restart native-chat-old-images native-chat-pick native-chat-timeline native-chat-panels native-chat-worktree native-chat-import native-chat-restore native-chat-branch native-chat-tree native-chat-agy native-chat-legacy native-chat-ui native-chat-question-history native-chat-close companion-web-chat companion-web-links companion-web-rich companion-web-agents companion-web-usage quit-restore-2; do
         mkdir -p "$WORK/data-$scenario"
         window=''
         if [ "$scenario" = native-chat-child-approval ]; then window='"window":[40,60,1180,760],'; fi
@@ -96,6 +96,7 @@ if [ -z "$ONLY" ] || [[ "native-chat native-chat-compact-card native-chat-child-
 {${window}"presets":[
  {"id":"codex","name":"Codex","agent":"codex","command":"$WORK/native/codex"},
  {"id":"claude","name":"Claude","agent":"claude","command":"$WORK/native/claude"},
+ {"id":"opencode","name":"OpenCode","agent":"opencode","command":"$WORK/native/opencode"},
  {"id":"antigravity","name":"Antigravity","agent":"antigravity","command":"$WORK/native/agy"}]}
 JSON
     done
@@ -362,6 +363,11 @@ FIXTURE
     run native-chat-manual 60 "$turn;; chat-send tolong buka branch session cari berita di luar negeri;; wait-chat-reply Manual branch only;; wait-chat-state idle;; expect-hidden session-pane:4;; expect-hidden chat-more;; $draft;; right-click session-pane:3;; wait-shown session-new-branch;; click session-new-branch;; wait-chat-ready;; wait-shown session-pane:4;; expect-chat-branch;; expect-hidden chat-tree;; chat-send wait-for-branch-stop;; wait-chat-state running;; sleep 400;; click chat-send;; wait-chat-state idle;; click chat-history;; wait-shown chat-pop-sessions;; expect-hidden chat-delegate;; expect-hidden chat-branch;; key esc;; wait-hidden chat-pop-sessions;; chat-send branch spawn check;; wait-chat-reply Branch spawn denied;; expect-hidden chat-subsessions;; right-click session-pane:4;; expect-hidden session-new-branch;; quit"
     TERNARYCODE_AGENT_HOME="$WORK/native" TERNARYCODE_DEV_WAIT=10 run native-chat-timeline 65 "$tree;; restart-in-place;; sleep 2400;; wait-chat-ready;; expect-hidden session-pane:4;; wait-shown chat-agent:worker-4;; click chat-subsessions;; wait-shown subsession:worker-4;; sleep 350;; shot subsessions;; click subsession:worker-4;; wait-shown chat-agent-close;; expect-task-report Reviewed layout;; shot timeline-restored;; quit"
     run native-chat-branch 45 "$turn;; $draft;; click chat-history;; wait-shown chat-branch;; click chat-branch;; sleep 500;; wait-chat-ready;; expect-native-chat codex;; expect-chat-branch;; restart-in-place;; sleep 2400;; wait-chat-ready;; expect-chat-branch;; quit"
+    # Only the submitted provider gets the original context and a single timeline note.
+    preview="sleep 500;; wait-chat-ready;; expect-chat-composer unsent draft;; expect-hidden chat-handoff-banner;; expect-chat-notes 0"
+    back="$turn;; $draft;; $change;; click chat-provider:claude;; $preview;; click chat-provider:codex;; $preview;; key esc;; click chat-send;; wait-chat-reply Original session resumed;; wait-chat-state idle;; expect-chat-notes 0"
+    pick="$draft;; $change;; click chat-provider:opencode;; $preview;; expect-native-chat opencode;; click chat-provider:claude;; $preview;; expect-native-chat claude;; key esc;; click chat-send"
+    TC_TEST_PICKER=1 run native-chat-switch 50 "$back;; $pick;; wait-chat-reply Received Codex context;; wait-chat-state idle;; expect-chat-contains Context from Codex · Continued with Claude Code;; expect-chat-notes 1;; chat-send next request;; wait-chat-reply No repeat;; expect-chat-notes 1;; quit"
     run native-chat 55 "$turn;; $draft;; $change;; shot e2e-native-model;; expect-chat-picker-layout;; click chat-provider:claude;; sleep 500;; wait-chat-ready;; expect-native-chat claude;; expect-chat-composer unsent draft;; wait-shown chat-provider:antigravity;; click chat-provider:antigravity;; sleep 500;; wait-chat-ready;; expect-native-chat antigravity;; expect-chat-composer unsent draft;; expect-chat-notes 0;; shot e2e-native-handoff;; quit"
     run native-chat-close 40 "$launch;; click chat-composer;; keys hold-for-close-audit;; click chat-send;; sleep 250;; wait-chat-state running;; click tab-close:1;; expect-dialog open;; key esc;; sleep 250;; expect-dialog closed;; wait-chat-state running;; sleep 2200;; wait-chat-state idle;; click chat-composer;; keys unsent close draft;; sleep 250;; click tab-close:1;; expect-dialog open;; key esc;; sleep 250;; expect-dialog closed;; expect-chat-composer unsent close draft;; quit"
     # Use the real project menu. A direct worktree action would bypass the launch dialog.

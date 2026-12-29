@@ -355,7 +355,7 @@ impl App {
                     ih,
                     !c.attachments.is_empty(),
                     c.attachments.iter().any(|a| a.is_image),
-                    c.pending_handoff.is_some(),
+                    c.pending_handoff.as_ref().is_some_and(|h| !h.manual_switch),
                 )
             })
             .unwrap_or((None, None, min_input, false, false, false));
@@ -1718,16 +1718,17 @@ impl App {
         info
     }
 
-    /// Subtle dismissible banner above the composer indicating cross-provider conversation handover
-    /// context is armed and will attach automatically on the next prompt.
+    /// Branches and interrupted automatic handoffs retain their dismissible preview.
     fn render_handoff_banner(&mut self, ui: &mut Ui, pane_id: PaneId, rect: Rect) {
         let Some((from_agent, from_profile, has_file)) = self.chats.get(&pane_id).and_then(|c| {
             c.pending_handoff
                 .as_ref()
-                .map(|h| (h.from_agent, h.from_profile.clone(), h.handoff_path.is_some()))
+                .map(|h| (h.from_agent, h.from_profile.clone(), h.full_context.is_some()))
         }) else {
             return;
         };
+        #[cfg(debug_assertions)]
+        crate::devtest::record("chat-handoff-banner", rect);
         let p = style::pal(ui);
         let dark = p.is_dark();
         let rad = CornerRadius::same(9);
