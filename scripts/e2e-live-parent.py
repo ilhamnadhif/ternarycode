@@ -57,8 +57,8 @@ steps = ["sleep 1100", f"action add-project-shell {project}", "sleep 1400", "act
          "expect-shown session-pane:3", "expect-hidden session-pane:5", "expect-hidden worker-row:5",
          "expect-hidden sidebar-worktree:4", "shot main", "click chat-subsessions",
          "wait-shown subsession:worker-5", "click subsession:worker-5", "wait-shown workspace-path:5", "sleep 900", "shot detail",
-         "click open-worker:5", "wait-shown worker-control:5", "click worker-control:5",
-         "wait-shown chat-composer", "shot manual", "click worker-control:5", "click worker-parent:5",
+         "click open-worker:5", "wait-shown worker-read-only:5", "expect-hidden worker-control:5",
+         "expect-hidden chat-composer", "shot read-only", "click worker-parent:5",
          "sleep 800", "quit"]
 if bypass:
     at = steps.index("click chat-composer")

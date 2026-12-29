@@ -81,7 +81,7 @@ TernaryCode updates itself (the `.deb`, `.rpm`, and portable `.zip` through a ne
 
 ### Parallel chat sessions
 
-**Delegate only in trusted projects.** In automatic mode, read-only Codex audits see the current files. Write-capable tasks in Git get separate worktrees at committed HEAD. Outside Git, writers share the folder and run in sequence. Check each workspace in **Agents** and review changes before merging. Children inherit permission restrictions. Open the child chat to take control or return it to the parent. [Workflows and budgets](docs/terminal-agents.md#isolated-assignments-and-workflows).
+**Delegate only in trusted projects.** In automatic mode, read-only Codex audits see the current files. Write-capable tasks in Git get separate worktrees at committed HEAD. Outside Git, writers share the folder and run in sequence. Check each workspace in **Agents** and review changes before merging. Children inherit permission restrictions. Child chats are read-only. Send follow-ups and decisions through the main agent. [Workflows and budgets](docs/terminal-agents.md#isolated-assignments-and-workflows).
 
 Open **Agents** to follow dependencies and compare two reports. Set concurrency, daily cost limits and recovery in **Settings → General → Delegated agents**. Recovery also requires each task to opt in. [Preview a workflow](docs/terminal-agents.md#preview-and-templates) before launching or [test the combined commit](docs/terminal-agents.md#test-and-merge) before merging trusted changes.
 
@@ -89,11 +89,17 @@ Check `agent_providers` for installed CLIs, profile scope and worker settings. B
 
 Ask your main agent: **“Use TernaryCode `agent_spawn` to make three videos in three Claude Code sessions, Sonnet with high effort. Give each its own output folder. Watch for limits and report the results.”**
 
-In native chats, delegated work and provider subagents appear alongside the request in the main conversation. On desktop, open a delegated task to inspect progress, pause a queued assignment or open the child chat. The mobile Companion shows a read-only view. The parent handles questions it can answer from the conversation and asks you for missing decisions. Managed native tasks run without their own approval cards. If a provider requires extra permission, the parent receives a failure report. Use **Agents → Open child chat** to access the worktree and review its changes.
+TernaryCode manages delegation by default. To run Claude Code workflows, including Ultracode, turn on **Settings → General → Delegated agents → Provider subagents** and open a new main Claude chat. This disables TernaryCode delegation for that connection. **Agents** shows the workflow and the individual tasks Claude reports. A workflow summary alone gives no reliable count of agents. [Delegation settings and limits](docs/terminal-agents.md#who-manages-delegation)
+
+In native chats, delegated work and reported provider subagents appear alongside the request in the main conversation. Open a delegated task to inspect progress on desktop or mobile. Ask the main agent to pause or resume queued work. The parent handles questions it can answer from the conversation and asks you for missing decisions. Managed native tasks run without their own approval cards. If a provider requires extra permission, the parent receives a failure report. Use **Agents → View child chat** to access the worktree and review its changes.
 
 Ask the main agent to delegate a task. The **Agents** button beside search shows how many agents are running. When none are running, it shows waiting tasks or the total in history. Open the menu to see the breakdown and individual reports. Branches and child sessions cannot start additional TernaryCode subagents. Right-click a main chat and choose **New branch session** to open an editable conversation. Branches are one level deep. Only you can manage its tab and send it messages. Each chat retains up to 64 local notices and 64 recent tasks. On restart, past quota warnings appear collapsed at their original turns. Open **Sessions → Earlier notices** for notices whose original turns are unavailable.
 
 Use the chat model picker or `agent_models` to find the provider's model IDs. Omit the prompt in `agent_spawn` to open a blank session. The parent can monitor with `agent_status`, send follow-ups with `agent_send`, show a chat with `agent_focus` and close it with `agent_close`. Children return results with `agent_report`. The hierarchy survives restart; TernaryCode offers to resume a worker when its exact conversation ID is known. [Tool examples, supported CLIs and limits](docs/terminal-agents.md).
+
+Each main chat can run up to eight managed tasks at once. Completed reports stay in **Agents** and take no slots. The app-wide default is eight. Adjust it in **Settings → General → Delegated agents → Parallel tasks**.
+
+Select **Edit** on a queued prompt to change text, images or files in the main composer. Saving keeps the queue order. Cancelling preserves the original. Both return you to your draft.
 
 ### The workspace
 
@@ -115,6 +121,8 @@ Use the chat model picker or `agent_models` to find the provider's model IDs. Om
 - `Alt+Shift+L` edits all occurrences and `Esc` stops. Read-only SQLite previews require `sqlite3` and display up to 100 rows per table.
 
 ### Review and usage
+
+Open **History → CI/CD** to monitor GitHub Actions or GitLab pipelines. Sign in with `gh auth login` or `glab auth login` for your repository host. Select one of the 30 latest runs to inspect up to 500 jobs and open a job log on the forge. The view is read-only. While visible it refreshes every 12 seconds during active work and every minute otherwise.
 
 Mark the current file reviewed with the check-circle in the diff header. Marks belong to the current comparison and reset on reload. Click a line to add a note. Copy all notes with their file names, line numbers and snippets, or send them to an active agent. An open PR with comments also offers **Copy review prompt**.
 

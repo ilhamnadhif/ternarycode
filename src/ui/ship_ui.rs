@@ -13,9 +13,9 @@ use crate::i18n::{t, tf};
 use crate::ship::{self, Failure, Plan, RunReq, StepKind, StepState};
 
 /// Room around the composer's parts, and between them.
-const PAD_X: f32 = 14.0;
-const PAD_TOP: f32 = 12.0;
-const PAD_BOTTOM: f32 = 14.0;
+const PAD_X: f32 = 10.0;
+const PAD_TOP: f32 = 6.0;
+const PAD_BOTTOM: f32 = 10.0;
 const GAP: f32 = 10.0;
 const GO_H: f32 = 32.0;
 const LINE_H: f32 = 16.0;
@@ -249,8 +249,7 @@ impl App {
         } else if let Some(plan) = &plan {
             let commits = plan.has(&StepKind::Commit) || plan.pr_step().is_some() || plan.blocked.is_some() || n_files > 0;
             if commits {
-                let can_write = !paths.is_empty() && agent.is_some_and(ship::can_write);
-                let h = if writing.is_some() { MSG_WRITING_H } else { message_height(ui, &message, w - 22.0 - if can_write { 34.0 } else { 0.0 }) };
+                let h = if writing.is_some() { MSG_WRITING_H } else { message_height(ui, &message, w - 22.0) };
                 parts.push(Part::Message(h));
                 if writing.is_some() || written_by.is_some() || write_error.is_some() {
                     parts.push(Part::Source);
@@ -335,7 +334,7 @@ impl App {
                 Part::Commands(c) => c.len() as f32 * 15.0 + 14.0,
             }
         };
-        let header_h = if run.is_none() { 26.0 } else { 0.0 };
+        let header_h = if run.is_none() { 32.0 } else { 0.0 };
         let total: f32 = parts.iter().map(height).sum::<f32>() + GAP * (parts.len().saturating_sub(1)) as f32;
         let top = (area.bottom() - total - header_h - PAD_TOP - PAD_BOTTOM).max(area.top());
         let rect = Rect::from_min_max(pos2(area.left(), top), area.max);
@@ -347,19 +346,29 @@ impl App {
             let hdr = Rect::from_min_size(pos2(rect.left() + PAD_X, rect.top() + 2.0), vec2(w, header_h - 2.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(hdr).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                kit::icon(ui, icons::GIT_COMMIT, 12.0, p.text_faint);
-                let title = if n_files > 0 {
-                    tf("Commit · {}", &[&crate::i18n::count(n_files, t("1 file"), t("{} files"))])
-                } else {
-                    t("Commit & ship").to_string()
-                };
-                ui.label(egui::RichText::new(title).font(style::medium(style::SMALL)).color(p.text_faint));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let btn = kit::icon_button_ex(ui, icons::CARET_DOWN, t("Minimize commit box"), false, 20.0);
+                let can_write = agent.filter(|a| !paths.is_empty() && ship::can_write(*a) && parts.iter().any(|part| matches!(part, Part::Message(_))));
+                egui::Sides::new().shrink_left().truncate().show(ui, |ui| {
+                    ui.label(egui::RichText::new(t("Commit")).font(style::semibold(style::BODY)).color(p.text));
+                    let count = crate::i18n::count(n_files, t("1 file"), t("{} files"));
+                    ui.label(egui::RichText::new(count).size(style::SMALL).color(p.text_muted));
+                }, |ui| {
+                    let btn = kit::icon_button_ex(ui, icons::CARET_DOWN, t("Minimize commit box"), false, 22.0);
                     #[cfg(debug_assertions)]
                     crate::devtest::record("ship-collapse", btn.rect);
                     if btn.clicked() {
                         self.ship_box_collapsed = true;
+                    }
+                    if let Some(a) = can_write {
+                        if writing.is_some() {
+                            let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                            super::status::paint_spinner(ui.painter(), r.center(), 12.0, p.info);
+                        } else {
+                            let tip = tf("Write with {} from the selected changes", &[a.label()]);
+                            let write = kit::icon_button_ex(ui, icons::SPARKLE, &tip, false, 22.0);
+                            #[cfg(debug_assertions)]
+                            crate::devtest::record("ship-write", write.rect);
+                            if write.clicked() { asks.push(Ask::Write); }
+                        }
                     }
                 });
             });
@@ -431,19 +440,17 @@ impl App {
                                 Part::Message(_) => {
                                     let id = App::ship_message_id(project);
                                     let focused = ui.memory(|m| m.has_focus(id));
-                                    let can_write = agent.filter(|a| !paths.is_empty() && ship::can_write(*a));
                                     if focused && writing.is_none() {
                                         painter.rect_stroke(row.expand(3.0), CornerRadius::same(12), Stroke::new(3.0, style::soft(p.accent, 0.25)), egui::StrokeKind::Inside);
                                     }
                                     let stroke = if focused || writing.is_some() { p.accent } else { p.border_strong };
                                     painter.rect(row, CornerRadius::same(9), p.inset, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
-                                    let btn_w = if can_write.is_some() { 26.0 + 8.0 } else { 0.0 };
                                     if writing.is_some() {
                                         // The agent writes it: three bars that breathe.
                                         let t_now = ui.input(|i| i.time) as f32;
                                         let a = 0.75 + 0.25 * (t_now * 3.0).sin();
                                         let x0 = row.left() + 12.0;
-                                        let tw = row.width() - 12.0 - 10.0 - btn_w;
+                                        let tw = row.width() - 12.0 - 10.0;
                                         let bars = [(row.top() + 12.0, 12.0, 0.55, p.subtle), (row.top() + 32.0, 10.0, 0.8, p.hover), (row.top() + 50.0, 10.0, 0.45, p.hover)];
                                         for (y, h, f, c) in bars {
                                             let r = Rect::from_min_size(pos2(x0, y), vec2(tw * f, h));
@@ -451,7 +458,7 @@ impl App {
                                         }
                                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
                                     } else {
-                                        let text_rect = Rect::from_min_max(pos2(row.left() + 12.0, row.top() + 10.0), pos2(row.right() - 10.0 - btn_w, row.bottom() - 10.0));
+                                        let text_rect = Rect::from_min_max(pos2(row.left() + 12.0, row.top() + 10.0), pos2(row.right() - 10.0, row.bottom() - 10.0));
                                         let mut text = message.clone();
                                         let (title_c, body_c) = (p.text, p.text_muted);
                                         let mut layouter = move |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
@@ -493,26 +500,6 @@ impl App {
                                     }
                                     #[cfg(debug_assertions)]
                                     crate::devtest::record("ship-message", row);
-                                    // ✦: the agent that did the work writes it from the diff.
-                                    if let Some(a) = can_write {
-                                        let br = Rect::from_min_size(pos2(row.right() - 10.0 - 26.0, row.top() + 10.0), vec2(26.0, 26.0));
-                                        let resp = ui.interact(br, egui::Id::new(("ship-write", project)), Sense::click());
-                                        let fill = if resp.hovered() && writing.is_none() { style::soft(p.accent, 0.26) } else { p.accent_tint };
-                                        painter.rect_filled(br, CornerRadius::same(style::RADIUS), fill);
-                                        if writing.is_some() {
-                                            super::status::paint_spinner(&painter, br.center(), 12.0, p.info);
-                                        } else {
-                                            painter.text(br.center(), Align2::CENTER_CENTER, icons::SPARKLE, style::icon_font(14.0), p.accent_text);
-                                        }
-                                        #[cfg(debug_assertions)]
-                                        crate::devtest::record("ship-write", br);
-                                        if writing.is_none() && resp.hovered() {
-                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                        }
-                                        if resp.on_hover_text(tf("Write with {} from the selected changes", &[a.label()])).clicked() && writing.is_none() {
-                                            asks.push(Ask::Write);
-                                        }
-                                    }
                                 }
                                 Part::Source => {
                                     let (text, link, color) = if let Some(a) = writing {
@@ -709,21 +696,30 @@ impl App {
                                     let row = if stacked { Rect::from_min_size(row.min, vec2(row.width(), LINE_H)) } else { row };
                                     let to = to_line(plan, prefs.action, is_gitlab);
                                     let font = style::mono(style::DATA);
-                                    let link = plan.can_branch.then_some(if is_gitlab { t("Branch & MR…") } else { t("Branch & PR…") });
-                                    let link_g = link.map(|l| painter.layout_no_wrap(l.to_string(), egui::FontId::proportional(style::SMALL), p.text_faint));
-                                    let room = (if stacked { row.right() } else { button_left - 12.0 }) - (row.left() + 18.0);
-                                    let link_w = link_g.as_ref().map_or(0.0, |g| g.size().x + 10.0);
-                                    let show_link = link_w > 0.0 && room - link_w > 90.0;
-                                    painter.text(pos2(row.left() + 6.0, row.center().y), Align2::CENTER_CENTER, icons::GIT_BRANCH, style::icon_font(12.0), p.text_faint);
-                                    let mut job = egui::text::LayoutJob::simple_singleline(to, font, p.text_faint);
-                                    job.wrap = egui::text::TextWrapping::truncate_at_width((room - if show_link { link_w } else { 0.0 }).max(10.0));
+                                    let right = if stacked { row.right() } else { button_left - 12.0 };
+                                    let room = right - row.left() - 18.0;
+                                    let link = if is_gitlab { t("Branch & MR") } else { t("Branch & PR") };
+                                    let show_link = plan.can_branch && room >= 64.0;
+                                    let compact = room < 180.0;
+                                    let link_g = if compact {
+                                        painter.layout_no_wrap(icons::GIT_PULL_REQUEST.into(), style::icon_font(15.0), p.accent_text)
+                                    } else {
+                                        painter.layout_no_wrap(link.into(), style::medium(style::SMALL), p.accent_text)
+                                    };
+                                    let link_w = if show_link { link_g.size().x + 14.0 } else { 0.0 };
+                                    painter.text(pos2(row.left() + 6.0, row.center().y), Align2::CENTER_CENTER, icons::GIT_BRANCH, style::icon_font(13.0), p.text_muted);
+                                    let mut job = egui::text::LayoutJob::simple_singleline(to.clone(), font, p.text_muted);
+                                    job.wrap = egui::text::TextWrapping::truncate_at_width((room - link_w).max(1.0));
                                     let g = painter.layout_job(job);
-                                    let gw = g.size().x;
-                                    painter.galley(pos2(row.left() + 18.0, row.center().y - g.size().y / 2.0), g, p.text_faint);
-                                    if show_link && let Some(g) = link_g {
-                                        let lr = Rect::from_min_size(pos2(row.left() + 18.0 + gw + 10.0, row.center().y - g.size().y / 2.0), g.size());
+                                    if g.elided {
+                                        let bounds = Rect::from_min_max(row.min, pos2(right - link_w, row.bottom()));
+                                        ui.interact(bounds, egui::Id::new(("ship-target", project)), Sense::hover()).on_hover_text(to);
+                                    }
+                                    painter.galley(pos2(row.left() + 18.0, row.center().y - g.size().y / 2.0), g, p.text_muted);
+                                    if show_link {
+                                        let lr = Rect::from_min_size(pos2(right - link_g.size().x, row.center().y - link_g.size().y / 2.0), link_g.size());
                                         let resp = ui.interact(lr.expand(3.0), egui::Id::new(("ship-branch-link", project)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                                        painter.galley(lr.min, g, if resp.hovered() { p.text } else { p.accent_text });
+                                        painter.galley_with_override_text_color(lr.min, link_g, if resp.hovered() { p.text } else { p.accent_text });
                                         #[cfg(debug_assertions)]
                                         crate::devtest::record("ship-branch-link", lr);
                                         let branch_tip = if is_gitlab {

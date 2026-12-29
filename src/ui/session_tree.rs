@@ -69,14 +69,14 @@ impl App {
 
     /// Foreground detection is used for status, never to rebrand a shell tab.
     pub(crate) fn pane_avatar(&self, id: PaneId) -> Option<tc_core::agent::AgentKind> {
-        if let Some(link) = self.team.link(id) { return Some(link.provider); }
+        if let Some(link) = self.team.saved_link(id) { return Some(link.provider); }
         let pane = self.panes.get(&id)?;
         if pane.mode.is_terminal() { return None; }
         self.chats.get(&id).map(|c| c.agent).or(pane.tracker.agent).or(pane.last_agent)
     }
 
     pub(super) fn session_role(&self, id: PaneId) -> Role {
-        if self.team.link(id).is_some() { Role::Child }
+        if self.team.read_only(id) { Role::Child }
         else if self.panes.get(&id).is_some_and(|pane| pane.branch.is_some()) { Role::Branch }
         else if self.pane_avatar(id).is_some() {
             Role::Session
@@ -126,45 +126,33 @@ fn valid_parent(id: PaneId, parents: &HashMap<PaneId, PaneId>) -> Option<PaneId>
 
 impl App {
     pub(super) fn worker_bar(&mut self, ui: &mut Ui, id: PaneId, rect: egui::Rect) {
-        let Some(parent) = self.team.link(id).map(|w| w.parent) else { return };
-        let locked = self.team.read_only(id);
+        let parent = self.team.link(id).map(|w| w.parent);
         let p = style::pal(ui);
-        let idle = matches!(self.team.state(id), Some("queued" | "retrying"));
-        let paused = self.team.state(id) == Some("paused");
-        let label = if idle { t("Pause task") } else if paused { t("Resume task") } else if locked { t("Take control") } else { t("Return control") };
-        let icon = if idle { icons::CLOCK } else if paused { icons::PLAY } else if locked { icons::HAND } else { icons::ARROW_U_UP_LEFT };
         ui.painter().rect_filled(rect, 7, p.subtle);
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(5.0, 0.0)))
             .layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
             ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-            if !self.team.budget_hit(id) {
-                let toggle = if rect.width() < 210.0 {
-                    kit::icon_button_ex(ui, icon, label, !locked, 25.0)
-                } else {
-                    kit::button_ex(ui, kit::Kind::Secondary, Some(icon), label, true)
-                };
-                #[cfg(debug_assertions)]
-                crate::devtest::record(format!("worker-control:{id}"), toggle.rect);
-                if toggle.clicked() {
-                    if idle { self.pause_worker_job(id); } else if paused { self.resume_worker_job(id); } else { self.toggle_child_control(id); }
-                }
-            }
-            let back = kit::icon_button_ex(ui, icons::ARROW_LEFT, t("Go to parent session"), false, 25.0);
             #[cfg(debug_assertions)]
-            crate::devtest::record(format!("worker-parent:{id}"), back.rect);
-            if back.clicked() { self.actions.push(Action::FocusPane(parent)); }
+            crate::devtest::record(format!("worker-read-only:{id}"), rect);
+            if let Some(parent) = parent {
+                let back = kit::icon_button_ex(ui, icons::ARROW_LEFT, t("Go to parent session"), false, 25.0);
+                #[cfg(debug_assertions)]
+                crate::devtest::record(format!("worker-parent:{id}"), back.rect);
+                if back.clicked() { self.actions.push(Action::FocusPane(parent)); }
+            }
             let r = ui.available_rect_before_wrap();
-            let caption = if locked { t("Managed by parent") } else { t("Manual control") };
+            let caption = t("Read only");
             let color = Role::Child.color(&p);
             let x = r.left()+9.0;
             if r.width() > 22.0 {
                 ui.painter().text(egui::pos2(x,r.center().y), egui::Align2::CENTER_CENTER,
-                    if locked { icons::LOCK_SIMPLE } else { icons::KEYBOARD }, style::icon_font(14.0), color);
+                    icons::LOCK_SIMPLE, style::icon_font(14.0), color);
             }
             if r.width() > 90.0 {
                 let ws = self.worker_workspace_info(id);
                 let location = ws.as_ref().map(|w| w.branch.as_deref().unwrap_or(w.label)).unwrap_or(Role::Child.label());
-                let text = format!("{} · {} · {}", caption, location, self.session_name(parent));
+                let owner = parent.map_or_else(|| t("Parent session closed").to_owned(), |id| self.session_name(id));
+                let text = format!("{caption} · {location} · {owner}");
                 let mut job = egui::text::LayoutJob::simple_singleline(text, style::medium(12.0), p.text_muted);
                 job.wrap = egui::text::TextWrapping::truncate_at_width(r.width()-24.0);
                 let g = ui.painter().layout_job(job);

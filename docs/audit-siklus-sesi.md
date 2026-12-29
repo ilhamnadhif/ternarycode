@@ -31,7 +31,7 @@ Tiga tindakan pertama cukup untuk penggunaan sehari-hari. Taruh tindakan lanjuta
 | P1 | `Project::panes()` dibentuk dari tab. Sidebar, simpan, restore, fokus, pemeriksaan saat quit, dan pencarian child memakai daftar tersebut. | Menghapus tab saja akan membuat sesi hidup sulit ditemukan atau luput dari penyimpanan. Buat daftar sesi independen sebelum mengubah arti ×. |
 | P1 | Draft teks, judul, sebagian pengaturan, ID dan konteks branch disimpan untuk pane yang ada. Antrean, lampiran draf, pertanyaan, izin, laporan, dan progres subagent tidak seluruhnya masuk data pemulihan. | Draft dapat hilang saat pane dibuang. Setelah restart, tampilkan hal yang benar-benar bisa dipulihkan. Jangan mengirim ulang otomatis. |
 | P1 | Stop chat mengirim interrupt. Setelah turn selesai tanpa error, jalur normal bisa mengambil prompt berikutnya. | Saat pengguna memilih Stop, tahan antrean sampai dipilih Lanjutkan. Uji kondisi balapan ketika jawaban selesai bersamaan dengan Stop. |
-| P1 | Batas worker terbuka adalah **8 per induk, 32 total**, termasuk worker selesai yang masih terbuka. Child tidak dapat membuat worker bertingkat. | Sembunyikan tab tanpa membebaskan slot palsu. Sediakan cara menyimpan hasil lalu mengakhiri worker selesai. Hindari auto-close worker aktif. |
+| P1 | Setiap induk dapat menjalankan **8 tugas sekaligus**. Aplikasi menerima hingga 32 tugas aktif dan mengantre. | Riwayat dan sesi yang siap menerima tugas tidak memakai slot. Menyembunyikan tab aktif tetap mempertahankan slot. |
 
 P0 berarti perlu ditangani sebelum mengubah perilaku tutup secara luas. P1 berarti perlu ditangani sebelum menjanjikan kesinambungan sesi di background.
 
@@ -41,7 +41,7 @@ P0 berarti perlu ditangani sebelum mengubah perilaku tutup secara luas. P1 berar
 |---|---|---|---|
 | Main | Pengguna | Turn berakhir. Tugas turunan dinilai secara terpisah. | Mengikuti folder sesi. |
 | Subagent provider | Provider melalui sesi pemilik | Hanya status akhir yang dilaporkan untuk ID tersebut. Tugas selesai, gagal, dan belum diketahui harus dibedakan. | Mengikuti kemampuan provider. Jangan menjanjikan isolasi. |
-| Child Session | Induk langsung atau pengguna yang mengambil alih | Laporan final untuk penugasan yang tepat. Verifikasi keluaran sebelum menyimpulkan pekerjaan beres. | Terminal di folder proyek induk. Perubahan file bisa langsung terlihat oleh sesi lain. |
+| Child Session | Hanya agen induk langsung | Periksa laporan dan keluaran untuk penugasan terkait. | Izin berkas mengikuti sandbox dan lokasi kerja yang ditetapkan saat delegasi. |
 | Branch Session | Pengguna di percakapan baru | Independen dari sumber. Branch dapat menjadi induk delegasi sendiri. | Berbagi folder dan menerima cuplikan konteks sekali. Percakapan dan perubahan file tidak digabung otomatis. |
 | Worktree | Pengguna melalui Git dan proyek | Tidak punya status pekerjaan sendiri. Tampilkan ringkasan sesi di dalamnya. | Direktori kerja Git lain. Layanan, port, basis data, akun, dan sebagian metadata Git masih bisa dipakai bersama. |
 
@@ -78,19 +78,19 @@ Semua baris berikut adalah **perilaku yang diusulkan untuk diuji**. Hasil pengam
 | B02 | Child mengajukan pertanyaan biasa | Tandai Needs input pada child, induk, dan proyek. Notifikasi membuka pertanyaan yang tepat. Jawaban hanya sekali untuk ID pertanyaan yang masih aktif. |
 | B03 | Izin menjalankan perintah, akses file, atau login diperlukan | Tampilkan permintaan asli pada pemiliknya. Jangan otomatis menyetujui, menolak, atau mengubahnya menjadi pesan biasa. |
 | B04 | Pertanyaan kedaluwarsa, dijawab dari perangkat lain, atau sesi berganti | Tutup permintaan lama dengan alasan. Tolak respons terlambat. Jangan mengirimnya sebagai prompt baru. |
-| B05 | Child sedang dikendalikan induk | Pengguna boleh melihat terminal. Input langsung perlu Take control. Induk memakai Send task atau Answer question hanya bila valid. |
-| B06 | Take control saat pengiriman, pertanyaan, atau persetujuan berlangsung | Selesaikan transaksi lebih dahulu atau batalkan secara eksplisit. Jangan beri dua pihak akses mengetik bersamaan. |
-| B07 | Pengguna memegang kendali lalu menyembunyikan child | Kendali tetap pada pengguna. Parent boleh memantau dan memfokuskan. Kirim, jawab, dan akhiri dari parent tetap terkunci. |
-| B08 | Return control dengan teks terminal belum terkirim | Minta pengguna menyelesaikan atau membersihkan input. Jangan mengirim Enter ke draft pengguna. |
+| B05 | Pengguna melihat sesi anak | Tampilkan aktivitas dan laporan tanpa kolom input. Instruksi lanjutan hanya melalui induk. |
+| B06 | Anak meminta penjelasan | Induk menjawab berdasarkan konteks. Tanyakan keputusan yang belum tersedia di sesi utama. |
+| B07 | Anak memerlukan izin tambahan | Hentikan penugasan yang meminta izin dan laporkan ke induk. Jangan menyetujui permintaan secara otomatis. |
+| B08 | Sesi induk ditutup atau direset | Tab anak yang tersisa tetap hanya-baca setelah aplikasi dimulai ulang. Sesi baru tidak mewarisi kendali. |
 | B09 | Child melapor selesai saat tersembunyi | Simpan laporan per penugasan sebelum menandai selesai. Beri satu tanda belum dibaca. Jangan memindahkan fokus otomatis. |
 | B10 | CLI idle, keluar dengan kode nol, atau tidak memberikan laporan | Bedakan Ready, Exited dan No report. Tampilkan hasil belum terverifikasi. Parent bisa meninjau atau meminta laporan. |
 | B11 | Child gagal, kena limit, atau melaporkan model berbeda | Tampilkan penyebab di detail dan pilihan tindakan yang sesuai. Jangan menganggapnya sukses atau mengulang efek samping secara diam-diam. |
 | B12 | Parent selesai tetapi child masih berjalan | Ringkas sebagai “Jawaban selesai · 2 tugas berjalan”. Jangan menandai seluruh pekerjaan selesai. |
 | B13 | Subagent provider melapor status berulang, sebagian, gagal, atau hilang | Gabungkan per ID. Pisahkan jumlah selesai, gagal, aktif, dan tidak diketahui. Jangan menghitung pemanggilan spawn sebagai keberhasilan. |
-| B14 | Pengguna ingin melihat atau menghentikan subagent provider | Buka detail di sesi pemilik. Tawarkan aksi individual hanya jika kemampuan itu terkonfirmasi. Jika hanya ada Stop turn, jelaskan cakupannya. |
+| B14 | Pengguna ingin melihat atau menghentikan subagent provider | Detail di sesi induk hanya bisa dibaca. Permintaan berhenti disampaikan ke agen utama sesuai kemampuan provider. |
 | B15 | Branch membuat child sendiri atau branch lanjutan | Hak kendali mengikuti induk delegasi langsung. Sumber branch hanya mendapat navigasi ke turunan yang diizinkan. |
 | B16 | Child mencoba membuat child lain atau mengelola sibling | Pertahankan larangan delegasi bertingkat pada worker dan pemeriksaan kepemilikan. Arahkan kembali ke induk. |
-| B17 | Batas delapan per induk atau 32 global tercapai | Jelaskan slot yang terpakai. Tawarkan tinjau dan akhiri worker selesai setelah laporan tersimpan. Sembunyikan tab tidak mengubah kuota worker. |
+| B17 | Delapan tugas induk aktif | Tugas kesembilan menunggu slot. Saat satu selesai, jalankan tugas berikutnya tanpa menutup riwayat. Tolak batch yang melebihi batas 32 tugas aktif dan mengantre. |
 | B18 | Penugasan susulan pada child yang sama | Buat nomor penugasan baru. Hasil lama tetap dapat ditinjau. Laporan lama tidak menutup tugas baru. |
 
 ### C. Stop, reset, dan pengakhiran

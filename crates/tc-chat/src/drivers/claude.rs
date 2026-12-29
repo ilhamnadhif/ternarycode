@@ -17,6 +17,9 @@ use crate::model::{
 use crate::transcript::{extract_text_content, summarize_tool_target, synthesize_edit_diff};
 use crate::transport::NdjsonProcess;
 
+mod tasks;
+use tasks::ClaudeTasks;
+
 pub async fn run(
     mut cfg: ChatAgentConfig,
     mut cmd_rx: mpsc::UnboundedReceiver<ChatCommand>,
@@ -125,6 +128,7 @@ pub async fn run(
     let mut block_tools: HashMap<u64, (String, String, String)> = HashMap::new();
     let mut pending_question_inputs: HashMap<String, Value> = HashMap::new();
     let mut pending_approval_meta: HashMap<String, (String, Option<Value>)> = HashMap::new();
+    let mut tasks = ClaudeTasks::default();
     let mut live_msg_input: u64 = 0;
     let mut live_msg_output: u64 = 0;
 
@@ -137,6 +141,8 @@ pub async fn run(
                 let Ok(v) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
+
+                if tasks.observe(&v, &emit) { continue; }
 
                 if let Some(sid) = v.get("session_id").and_then(Value::as_str)
                     && !sid.is_empty()
@@ -550,8 +556,10 @@ pub async fn run(
                                     if !cid.is_empty() && suppressed_tools.contains(&cid) {
                                         continue;
                                     }
-                                    let is_err = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                                    let output = extract_text_content(b.get("content"));
+                                    let mut output = extract_text_content(b.get("content"));
+                                    let error = tasks.launch_error(&cid, &v["tool_use_result"], &output);
+                                    let is_err = b["is_error"] == true || error.is_some();
+                                    if let Some(reason) = error { output = reason; }
                                     emit(ChatEvent::ToolCompleted {
                                         call_id: cid,
                                         output: (!output.is_empty()).then_some(output),
@@ -658,7 +666,7 @@ pub async fn run(
                     break;
                 };
                 match cmd {
-                    ChatCommand::SendPrompt { text, attachments, .. } => {
+                    ChatCommand::SendPrompt { text, attachments, human_input, .. } => {
                         interrupt_requested = false;
                         streamed_text_in_turn = false;
                         streamed_thinking_in_turn = false;
@@ -668,10 +676,12 @@ pub async fn run(
                         block_tools.clear();
                         emit(ChatEvent::TurnStarted { turn_id: None });
                         let content = build_claude_user_content(&text, &attachments);
-                        let _ = proc.send_json(&json!({
+                        let mut input = json!({
                             "type": "user",
                             "message": { "role": "user", "content": content }
-                        }));
+                        });
+                        if human_input { input["origin"] = json!({"kind":"human"}); }
+                        let _ = proc.send_json(&input);
                     }
                     ChatCommand::Compact => {
                         interrupt_requested = false;
@@ -1046,6 +1056,36 @@ fn build_claude_user_content(text: &str, attachments: &[ChatAttachment]) -> Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_stream_is_isolated_and_notification_uses_original_call() {
+        let mut tasks = ClaudeTasks::default();
+        let events = std::cell::RefCell::new(Vec::new());
+        let emit = |e| events.borrow_mut().push(e);
+        assert!(!tasks.observe(&json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","name":"Agent","id":"call"}
+        ]}}), &emit));
+        assert!(!tasks.observe(&json!({"type":"system","subtype":"task_started",
+            "task_type":"local_bash","task_id":"shell","tool_use_id":"bash"}), &emit));
+        assert!(tasks.observe(&json!({"type":"system","subtype":"task_started",
+            "task_id":"bg","tool_use_id":"call","description":"Review"}), &emit));
+        assert!(tasks.observe(&json!({"type":"assistant","parent_tool_use_id":"call",
+            "message":{"model":"small","content":[{"type":"text","text":"private"},
+            {"type":"tool_use","name":"Read","input":{"path":"private"}}]}}), &emit));
+        assert!(tasks.observe(&json!({"type":"system","subtype":"task_progress","task_id":"bg",
+            "last_tool_name":"Grep"}), &emit));
+        assert!(tasks.observe(&json!({"type":"system","subtype":"task_notification","task_id":"bg",
+            "status":"completed","summary":"Reviewed"}), &emit));
+        let events: Vec<_> = events.into_inner().into_iter().filter(|e| !matches!(e, ChatEvent::SubagentRun { .. })).collect();
+        assert!(matches!(events.as_slice(), [
+            ChatEvent::Subagent { task: Some(task), .. },
+            ChatEvent::SubagentActivity { model: Some(model), step: None, .. },
+            ChatEvent::SubagentActivity { step: Some(read), .. },
+            ChatEvent::SubagentActivity { step: Some(grep), .. },
+            ChatEvent::Subagent { thread, status: Some(status), message: Some(summary), .. },
+        ] if task == "Review" && model == "small" && read == "Read" && grep == "Grep"
+            && thread == "call" && status == "completed" && summary == "Reviewed"));
+    }
 
     #[test]
     fn model_menu_preserves_cli_labels_and_resolves_versioned_aliases() {

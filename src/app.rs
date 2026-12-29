@@ -195,7 +195,7 @@ pub struct RunOptions {
 pub enum Dialog {
     InitGit(ProjectId, PathBuf),
     Impact { project: ProjectId, path: PathBuf, revision: u64, at: usize },
-    WorkerMessage { parent: PaneId, child: PaneId, generation: u64, question: Option<String>, text: String, error: String },
+
     /// The folder typed, a name, the preset to run once it is added (0 = none), and what was
     /// found at the folder (the path checked, and a line about it).
     AddProject { path: String, then: usize, found: Option<(String, Option<String>)> },
@@ -1561,7 +1561,7 @@ impl App {
                         .filter_map(|id| self.panes.get(&id))
                         .map(|pane| PaneSave {
                             id: pane.id,
-                            worker: self.team.link(pane.id).cloned(),
+                            worker: self.team.saved_link(pane.id).cloned(),
                             worker_job: self.team.checkpoint(pane.id, &secrets),
                             branch: pane.branch,
                             session_id: pane.agent_session.clone().filter(|s| tc_agent::sessions::valid_session_id(s)),
@@ -1767,13 +1767,13 @@ impl App {
 
     /// The pane commands act on, when an agent can start in it (Run Agent's "This Tab").
     pub fn idle_command_pane(&self) -> Option<PaneId> {
-        self.command_pane().filter(|id| self.team.link(*id).is_none() && self.panes.get(id).is_some_and(Pane::takes_agent))
+        self.command_pane().filter(|id| !self.team.read_only(*id) && self.panes.get(id).is_some_and(Pane::takes_agent))
     }
 
     /// Same as [`idle_command_pane`], also including an idle shell adopted across an app update
     /// (respawned cleanly in-place when explicitly chosen in the Run Agent dialog).
     pub fn run_dialog_idle_pane(&self) -> Option<PaneId> {
-        self.command_pane().filter(|id| self.team.link(*id).is_none() && self.panes.get(id).is_some_and(Pane::takes_agent_with_respawn))
+        self.command_pane().filter(|id| !self.team.read_only(*id) && self.panes.get(id).is_some_and(Pane::takes_agent_with_respawn))
     }
 
     /// Project used for new tabs and agent launches, including projects without panes.
@@ -3621,6 +3621,7 @@ impl App {
 
     pub(crate) fn drop_pane(&mut self, id: PaneId) {
         self.remember_closed_session(id);
+        self.stop_child_assignments(id);
         self.drop_inline_children(id);
         self.detach_branch_links(id);
         self.team.remove(id);
@@ -3734,6 +3735,12 @@ impl App {
         profile: Option<String>, session: Option<String>,
     ) -> Option<PaneId> {
         if !tc_chat::interactive(agent) { return None; }
+        if let Some(sid) = session.as_deref()
+            && let Some(owner) = self.child_session_owner(agent, sid)
+        {
+            self.focus_pane(owner);
+            return None;
+        }
         let cwd = self.project(project)?.path.clone();
         if !cwd.is_dir() {
             self.toast_err(t("Project folder is unavailable.").into());
@@ -3870,7 +3877,28 @@ impl App {
         out
     }
 
+    // Closing an inspection tab returns the worker to its parent's task list.
+    // Only agent_close ends the underlying inline assignment.
+    fn dismiss_worker_view(&mut self, id: PaneId) -> bool {
+        let Some(parent) = self.team.link(id).map(|link| link.parent) else { return false };
+        if !self.chats.contains_key(&parent) || !self.chats.contains_key(&id) { return false; }
+        if self.team.inline(id) { return true; }
+        let Some(project) = self.panes.get(&parent).map(|pane| pane.project) else { return false };
+        let Some(pr) = self.project_mut(project) else { return false };
+        let Some(index) = pr.tab_of(id) else { return false };
+        if !matches!(pr.tabs[index].layout, Layout::Pane(_)) { return false; }
+        let selected = pr.active_tab == index;
+        pr.tabs.remove(index);
+        if index < pr.active_tab { pr.active_tab -= 1; }
+        pr.active_tab = pr.active_tab.min(pr.tabs.len().saturating_sub(1));
+        self.team.hide_worker(id, None);
+        if selected && self.active == Some(project) { self.focus_pane(parent); }
+        self.mark_dirty();
+        true
+    }
+
     fn request_close_pane(&mut self, id: PaneId) {
+        if self.dismiss_worker_view(id) { return; }
         let impact = self.close_impact(id);
         if impact.is_empty() {
             self.actions.push(Action::ClosePaneNow(id));
@@ -4580,16 +4608,16 @@ impl App {
     }
 
     pub fn dispatch(&mut self, ctx: &egui::Context, action: Action) {
-        // Parent-managed children lock composer actions. The user can still
-        // decide an outstanding approval in the active chat. The
-        // receiving chat checks the exact request ID and waiting state.
+        // Worker commands enter through the authenticated parent, never user shortcuts.
         match &action {
             Action::ChatSend { pane, .. } | Action::ChatSteer { pane, .. }
+            | Action::ChatStop(pane) | Action::StopDelegatedWork(pane) | Action::ChatResolveApproval { pane, .. }
+            | Action::ChatNewSession(pane) | Action::ChatBranch(pane)
             | Action::ChatSelectModel { pane, .. } | Action::ChatSelectEffort { pane, .. }
             | Action::ChatSelectMode { pane, .. }
             | Action::ChatResolveQuestion { pane, .. }
             | Action::ChatDismissQuestion(pane) | Action::ChatPickAttachment(pane)
-            | Action::ChatCompact(pane) | Action::ChatPasteClipboard(pane)
+            | Action::ChatCompact(pane)
             | Action::ChatRetry(pane) | Action::ChatOpenSessions(pane)
             | Action::ChatProvider(pane, ..) | Action::SetPaneProfile(pane, _)
                 if self.team.read_only(*pane) => return,
@@ -4779,6 +4807,8 @@ impl App {
                 }
             }
             Action::CloseTab(i) => {
+                if let Some(Layout::Pane(id)) = self.active_project().and_then(|p| p.tabs.get(i)).map(|t| &t.layout)
+                    && self.dismiss_worker_view(*id) { return; }
                 let busy: Vec<Busy> = self
                     .active_project()
                     .and_then(|p| p.tabs.get(i))
@@ -5016,7 +5046,6 @@ impl App {
                     }
                 }
                 let chat_close = self.view == View::Focus
-                    && self.chat_focused(ctx)
                     && !self.overlay_open()
                     && !self.inspect.preview_open()
                     && self.chat_switch_modal_pane().is_none()
@@ -5024,8 +5053,9 @@ impl App {
                     && !egui::Popup::is_any_open(ctx)
                     && self.current_pane().is_some_and(|id| {
                         self.pane_mode(id) == tc_core::model::PaneMode::Chat
-                            && ctx.memory(|m| m.has_focus(egui::Id::new(("chat-composer", id)))
-                                || m.has_focus(egui::Id::new(("chat-search-input", id))))
+                            && ((self.managed_chat_child(id) && ctx.memory(|m| m.focused().is_none()))
+                                || ctx.memory(|m| m.has_focus(egui::Id::new(("chat-composer", id)))
+                                    || m.has_focus(egui::Id::new(("chat-search-input", id)))))
                     });
                 if (self.terminals_take_keys() || chat_close)
                     && let Some(id) = self.target_pane()
@@ -6219,6 +6249,10 @@ impl App {
             Action::ChatSteer { pane, text } => {
                 self.chat_steer(pane, text);
             }
+            Action::StopDelegatedWork(pane) => {
+                self.stop_child_assignments(pane);
+                self.team.cancel_followup(pane);
+            }
             Action::ChatStop(pane) => {
                 self.chat_stop(pane);
             }
@@ -6263,9 +6297,6 @@ impl App {
             }
             Action::ChatCompact(pane) => {
                 self.chat_compact(pane, false);
-            }
-            Action::ChatPasteClipboard(pane) => {
-                self.chat_paste_clipboard(pane);
             }
             Action::ChatRetry(pane) => {
                 self.chat_retry_last(pane);
@@ -7311,7 +7342,7 @@ pub fn apply_fonts(ctx: &egui::Context, settings: &Settings) {
         path: settings.font_path.clone(),
         index: 0,
     };
-    tc_term::fonts::apply(ctx, &tc_term::fonts::effective_choice(&choice), false);
+    tc_term::fonts::apply(ctx, &tc_term::fonts::effective_choice(&choice), true);
 }
 
 impl eframe::App for App {

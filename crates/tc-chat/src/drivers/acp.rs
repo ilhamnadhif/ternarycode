@@ -1160,6 +1160,17 @@ fn parse_acp_permission_options(v: Option<&Value>) -> Vec<ApprovalOption> {
     out
 }
 
+// ACP implementations frequently send a generic kind such as "other" for
+// a named Task. Prefer explicit names, without guessing from prose titles.
+fn acp_tool_kind(update: &Value, fallback: &str) -> crate::model::ToolKind {
+    for key in ["name", "title"] {
+        if update[key].as_str().is_some_and(|name| classify_tool(name) == crate::model::ToolKind::Subagent) {
+            return crate::model::ToolKind::Subagent;
+        }
+    }
+    classify_tool(fallback)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_acp_update(
     agent: AgentKind,
@@ -1334,9 +1345,7 @@ fn handle_acp_update(
             let diff = extract_acp_diff(update).or_else(|| synthesize_edit_diff(raw_in));
             emit(ChatEvent::ToolStarted {
                 call_id: cid,
-                kind: if update.get("name").and_then(Value::as_str) == Some("invoke_subagent") {
-                    crate::model::ToolKind::Subagent
-                } else { classify_tool(tk) },
+                kind: acp_tool_kind(update, tk),
                 title,
                 target,
                 input_preview: raw_in.and_then(|v| serde_json::to_string_pretty(v).ok()),
@@ -1382,6 +1391,14 @@ fn handle_acp_update(
             }
             if name == "ask_question" || name == "update_steps" || name.eq_ignore_ascii_case("todowrite") {
                 return;
+            }
+            // Some providers only identify the tool and its task in an update.
+            if !cid.is_empty() && acp_tool_kind(update, name) == crate::model::ToolKind::Subagent {
+                emit(ChatEvent::ToolStarted {
+                    call_id: cid.clone(), kind: crate::model::ToolKind::Subagent,
+                    title: name.to_string(), target: summarize_tool_target(name, raw_in),
+                    input_preview: raw_in.and_then(|v| serde_json::to_string_pretty(v).ok()), diff: None,
+                });
             }
             let output = extract_acp_tool_output(update);
             let diff = extract_acp_diff(update).or_else(|| synthesize_edit_diff(raw_in));
@@ -1573,7 +1590,7 @@ fn accumulate_acp_replay(
             items.push(ChatItem::ToolCall {
                 id: alloc(),
                 call_id: cid,
-                kind: classify_tool(tk),
+                kind: acp_tool_kind(update, tk),
                 title,
                 target,
                 input_preview: raw_in.and_then(|v| serde_json::to_string_pretty(v).ok()),
@@ -1801,6 +1818,26 @@ fn handle_acp_handshake_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_task_names_override_generic_acp_kinds_even_on_late_updates() {
+        for agent in [AgentKind::Antigravity, AgentKind::OpenCode, AgentKind::Copilot] {
+            for update in ["tool_call", "tool_call_update"] {
+                let events = std::cell::RefCell::new(Vec::new());
+                handle_acp_update(agent, &json!({"sessionUpdate":update,"toolCallId":"call",
+                    "kind":"other","name":"Task","rawInput":{"description":"inspect"},"status":"completed"}),
+                    false, false, None, &mut Default::default(), &mut None, &mut None, &mut None,
+                    &|e| events.borrow_mut().push(e));
+                let events = events.into_inner();
+                assert!(matches!(events.first(), Some(ChatEvent::ToolStarted {
+                    call_id, kind: crate::model::ToolKind::Subagent, ..
+                }) if call_id == "call"));
+                if update == "tool_call_update" {
+                    assert!(matches!(events.last(), Some(ChatEvent::ToolCompleted { status: ToolStatus::Done, .. })));
+                }
+            }
+        }
+    }
 
     #[test]
     fn copilot_uses_stdio_and_never_injects_approval_flags() {

@@ -2,14 +2,27 @@
 
 **Delegate only in trusted projects.** Children use provider permissions capped at standard access. Browser navigation follows the normal site rules. The main session keeps its own settings.
 
-Managed native tasks run without interactive approval cards. Codex uses `never` for approval within its assigned sandbox unless the parent requires the stricter `untrusted` policy. Claude uses `dontAsk` outside Plan mode. If a driver still requests extra access, TernaryCode stops that turn and reports `permission_required` to the parent. Questions about the task are still delivered. After **Take control**, the user handles the child chat directly.
+Managed native tasks run without interactive approval cards. Codex uses `never` for approval within its assigned sandbox unless the parent requires the stricter `untrusted` policy. Claude uses `dontAsk` outside Plan mode. If a driver still requests extra access, TernaryCode stops that turn and reports `permission_required` to the parent. Questions about the task go to the main agent.
+
+## Who manages delegation
+
+Choose the mode under **Settings → General → Delegated agents** before opening a new main chat. The driver keeps its mode for the connection. Existing managed children, workers and branches cannot opt into provider orchestration.
+
+- With **Provider subagents** off, the main session manages all TernaryCode assignments. The app requests that Codex and Claude Code disable native delegation at launch. A child can ask its parent for help and report results. If a managed worker reports a nested launch or requests permission, its driver stops and the parent receives an error. Automatic recovery is disabled for this failure. Check for provider background work before starting a replacement.
+- With **Provider subagents** on, the provider manages its own tasks. A main Claude Code chat can use [workflows](https://code.claude.com/docs/en/workflows) when supported by the installed CLI and account. This setting permits workflows. It does not start one or change reasoning effort. TernaryCode hides delegation tools and rejects management calls on the connection.
+- **Effort limit** defaults to on. A known main chat tier caps the requested and configured effort of a managed child. A High parent can delegate High or lower. An incompatible or unresolved selection is held before the prompt is sent. In status, compare requested `effort` with `session_effort`. Neither proves the provider's internal computation. This ceiling does not control individual agents inside a provider workflow.
+- **Monitored workers** allows assignment to drivers such as Antigravity that lack preventive launch controls. Detection depends on provider events. It is disabled by default. CLI flags and event monitoring cannot guarantee isolation from subprocesses launched by a shell. Review the worker sandbox separately.
+
+Open **Agents** to inspect read-only results. The Claude driver uses [task events](https://code.claude.com/docs/en/agent-sdk/typescript) to link children by reported IDs. An asynchronous launch receipt leaves a workflow in progress. A summary without per-agent telemetry cannot establish the number, cost or status of individual agents. Reported child tokens are display data and are never added to the parent's aggregate a second time.
+
+**Agents → Stop all delegated tasks** cancels queued work and interrupts managed child chats. Stopping the main turn also interrupts those assignments. This does not reverse changes, stop independent terminal processes or confirm that a remote workflow ended. The parallelism, recovery and daily cost settings apply to managed assignments. A preview includes `estimated_batch_usd`, `daily_remaining_usd` and `estimate_over_daily` when available. Estimates do not reserve funds.
 
 ## Isolated assignments and workflows
 
 With `isolation` set to `auto` (the default), TernaryCode decides where to run each task independently.
 
 - A read-only Codex task uses the parent's current folder, including local changes. Set `sandbox` to `read_only` for inspections. With inherited permissions, TernaryCode also recognizes common English and Indonesian audit requests. For a review that includes fixes, use `workspace` within the parent's permission limits.
-- Write-capable tasks, blank chats and providers without a supported read-only sandbox get a separate Git worktree at committed HEAD. Use **Agents → Open child chat** to access its worktree. Terminal parents without an Agents menu keep their workers in the sidebar. Uncommitted files, ignored files and setup commands stay out of the checkout.
+- Write-capable tasks, blank chats and providers without a supported read-only sandbox get a separate Git worktree at committed HEAD. Use **Agents → View child chat** to access its worktree. Terminal parents without an Agents menu keep their workers in the sidebar. Uncommitted files, ignored files and setup commands stay out of the checkout.
 - Outside Git, automatic tasks use the parent folder. TernaryCode schedules managed writers in the same shared project one at a time. Readers can run concurrently. Use dependencies when an audit must wait for a writer. The scheduler cannot prevent edits by a human, the parent or an external process.
 - A task's `isolation` overrides the batch setting. Use `worktree` for a clean snapshot, including read-only reviews, or `shared` to use the current files explicitly. A required worktree or `verify.changes` needs Git with a local branch and commit. A failed checkout stops the launch. TernaryCode does not initialize Git or commit files automatically.
 
@@ -17,7 +30,7 @@ The **Agents** panel shows the working folder, branch and starting commit for is
 
 Right-click a worktree and select **Merge into…**. The dialog warns about overlapping paths, checks committed branches with Git's three-way merge engine, and offers **Commit & Merge** for uncommitted work. Review the files before committing. Integrate one result at a time. If the target conflicts, resolve the conflict on the worktree branch first. Keep the target clean. The final check uses `git merge-tree --write-tree` and stops on an error. A merge uses the checked commit in a new terminal. Closing the chat leaves the checkout available for review and removal.
 
-In **Agents**, a segment represents one task. Select a task to inspect its dependencies and result. **Open child chat** opens its tab. **Take control** gives you the composer and blocks parent messages. Send or clear drafts before **Return control**. A queued task has **Pause task** and **Resume task** instead. An arrow such as **#4 → #6** means that task 6 needs task 4's successful report.
+In **Agents**, select a task to inspect its dependencies and result. **View child chat** opens a read-only tab. Ask the main agent to pause or resume queued tasks. An arrow such as **#4 → #6** means that task 6 needs task 4's successful report.
 
 The workflow map shows the direction of each dependency. Select a row to inspect the task. Use the split icon on another row to compare reports and recent activity. On narrow windows the comparison stacks vertically. A successful report from a prerequisite passes text to its dependents. File changes stay in the original checkout.
 
@@ -53,13 +66,13 @@ ternarycode call agent_spawn '{
 - `sandbox` defaults to `inherit`. A parent in Plan mode passes the planning restriction on to the child. Codex also supports `read_only` (Plan) and `workspace` (workspace writes with network disabled). Strict Codex approval settings take precedence. Claude and Antigravity use their provider permission modes. A worktree shares Git storage with its repository and does not provide an OS security boundary.
 - `retries` defaults to zero. Use 1 or 2 only for work safe to repeat. After a transient connection error the retry waits two seconds, then four seconds on a second failure. Quota, authentication and permission failures need attention. A retry can repeat a tool call and consume quota.
 - `budget.usd` covers the child session including follow-ups. The app sends an interrupt at the first reported usage at or above a threshold and blocks new submissions. Reporting can be delayed, partial or unavailable, so usage can exceed a threshold. For a USD limit outside Claude, set a positive `budget.usd_per_million` blended rate or configure the default in Settings. The estimate uses total tokens. Provider cost takes precedence when available. This control cannot guarantee a billing cap.
-- The workspace checkpoint includes pending assignments, edges, permission settings, retry counts, usage and the last report. Known profile secrets are scrubbed. Keep secrets out of prompts and reports. By default, review unsent tasks after restart and choose **Resume task**. Inspect interrupted work before sending another turn.
+- The workspace checkpoint includes pending assignments, edges, permission settings, retry counts, usage and the last report. Known profile secrets are scrubbed. Keep secrets out of prompts and reports. By default, review unsent tasks after restart and ask the parent to resume them. Inspect interrupted work before sending another turn.
 
 ### Scheduling and recovery
 
-Open **Settings → General → Delegated agents**. The default allows four parallel assignments across projects. Choose 1–32. A parent may have up to eight open children and the workspace may have up to 32. A queued task needs an open parent and successful, idle prerequisites.
+Open **Settings → General → Delegated agents**. The default allows eight parallel assignments across projects. Choose 1–32. Each parent can run eight assignments at once. Extra work waits for a slot. Up to 32 assignments can be running or queued across the app. Idle chats and completed reports use no slots. Tasks that need exclusive access to the same folder still run in sequence. A queued task needs an open parent and successful, idle prerequisites.
 
-Automatic recovery requires both **Recovery** in Settings and `"resume":true` on the original task. To restart a turn interrupted while running, it also needs a remaining retry. For example, `"retries":1` allows one retry across provider failures and restarts. Manually paused work stays paused. Only enable recovery for tasks that can safely repeat earlier operations. A checkpoint can miss a side effect that already happened.
+Automatic recovery requires both **Recovery** in Settings and `"resume":true` on the original task. To restart a turn interrupted while running, it also needs a remaining retry. For example, `"retries":1` allows one retry across provider failures and restarts. Work paused by the parent stays paused. Only enable recovery for tasks that can safely repeat earlier operations. A checkpoint can miss a side effect that already happened.
 
 The daily cost limit resets at local midnight. Zero disables the limit. Usage from closed workers still counts. A daily USD limit requires an estimated rate for new assignments. Unpriced tokens are shown separately when no cost or estimate is available. At the limit, the app interrupts active work and pauses pending tasks. Review paused tasks before resuming them when the limit clears. Delayed usage reports can allow overspending.
 
@@ -92,16 +105,18 @@ Inspect each task’s proposed workspace, sandbox, model, effort, dependencies, 
 **Agents** appears beside search when the chat has active or past tasks. Select a task under **Active** or **History** to read its details. Switch between **Detail** and **Compact** under **Settings → Appearance → Sidebar → Session rows**.
 
 - **Session** is the main conversation. The sidebar groups related sessions without changing tab order. Opening a live session focuses its existing pane.
-- **Subagents** belong to the provider. The main chat shows their last reported status alongside delegated tasks. A background launch alone does not count as completion.
+- **Subagents** belong to the provider. Codex reports receiver threads, Claude Code reports Agent or Task calls and background notifications, and ACP providers can identify task tools by name. The panel shows only the activity, model and results available from that provider. A background launch alone does not count as completion.
 - **Child Session** runs in the workspace chosen for its task. Ask the main agent to delegate the task. Branches and child sessions cannot start TernaryCode subagents. Open the task in the main conversation for recent activity, the latest question and answer, and the last report. Use the arrows to move between tasks.
 - **Branch Session** starts a separate conversation in the same project. **New branch session** attaches an excerpt to the first message and leaves unsent drafts in the source. Only the main chat can create branches. Older nested branches appear alongside the other branches of that chat. Only the user can create a branch or send messages to it. The branch stays editable in its own tab. The user can stop a turn there.
 - **Worktree** is a separate Git working directory. Choose **New worktree…** in a Git project for file isolation. Worktrees belong to the project and have their own sessions.
 
-On desktop, open a delegated task to pause or resume a queued assignment or switch to the child chat. The mobile view is read-only. The parent manages follow-ups until you take control and answers questions using the available context. If a decision is missing, the parent asks in the main chat. Only the main chat or a session under your direct control can show its own permission card. Closing the parent, switching conversations or using `/clear` closes its attached tasks and disconnects independent branches. Shell-owned workers and older split layouts keep their existing controls.
+Child sessions are read-only on desktop and mobile. This governs chat controls. File access still follows the assigned sandbox. The main agent handles follow-ups and questions. If it needs your decision, it asks in the main chat. Extra permission requests from managed native children stop the turn and are reported to the parent. Closing or resetting the parent closes inline children. Any surviving child tabs remain read-only after restart.
 
 ### Answering a question
 
 Choose a suggested response or type in **Other answer (optional)** and press Enter. For a multiple-choice question that allows several answers, you can include your own text alongside the checked options. On a card with several questions, Enter moves to the next unanswered question or submits the completed answers. The field has its own draft.
+
+Select **Edit** on a queued prompt to reopen it in the main composer. You can preview images, paste a replacement, change attachments and edit text. Saving keeps the prompt in place. Cancelling keeps the original. Both actions restore your separate draft.
 
 **After reply** means your follow-ups are waiting for the question. When the agent finishes processing your answer successfully, the queue sends one follow-up at a time in order. Dismissing a reply card also releases that wait. A successful retry or automatic account continuation can resume a queue held by a failed turn. **Stop** keeps the remaining messages paused until you choose **Resume queue**.
 
@@ -133,7 +148,7 @@ ternarycode call agent_status
 
 ## Checking the environment
 
-Each successful `agent_spawn` consumes the preflight for that provider. Group tasks for the same model and account in one batch, or repeat `agent_providers` and `agent_models` before the next launch. Use `agent_send` for a follow-up to an existing child.
+Each successful `agent_spawn` consumes the preflight for that provider. Group tasks for the same model and account in one batch, or repeat `agent_providers` and `agent_models` before the next launch. Use `agent_send` for a follow-up and `agent_answer` for a pending question. Only the direct parent can call `agent_queue` with a child `id` and an `action` of `pause` or `resume`. Pause applies to unsent work. Check the issue and dependencies in `agent_status` before resuming.
 
 Use `agent_models.query` for a model name or ID. Omit it to list all models. An exact ID returns just that model. If `matched` is zero and `total` is positive, the filter missed every name. Catalogs with up to 12 models return all entries in this case. For larger catalogs, retry without the filter or search by name. Check `worker_tools` separately for task capabilities.
 
@@ -159,7 +174,7 @@ In each parent session, call `agent_providers` then `agent_models` for the chose
 
 ## Open first, assign later
 
-Omit `prompt` to start an interactive session without an initial task. Use the ID returned in `created` in place of `4`:
+Omit `prompt` to open a child session without an initial task. Use the ID returned in `created` in place of `4`:
 
 ```sh
 ternarycode call agent_providers '{"provider":"antigravity"}'
@@ -208,7 +223,7 @@ Closing the last terminal tab leaves a new shell in the project. If a program is
 
 Build with `cargo build --locked -p ternarycode -p tc-agent`. Run `python3 scripts/e2e-worktree-conflicts.py` for real Git checks. Add `--ignored` to check that the merge dialog protects ignored local files. Add `--tested` to verify that a failing command preserves the target and a passing command integrates the tested commit. The following live tests require a signed-in local Codex CLI with GPT-6 Luna and consume quota. They use isolated application data, temporary repositories and the installed CLI.
 
-- `python3 scripts/e2e-live-orchestration.py` checks routing, pause, restart, result propagation and manual control.
+- `python3 scripts/e2e-live-orchestration.py` checks routing, parent queue control, restart, result propagation and read-only tabs.
 - Add `--recover` to terminate one test-only Codex process and verify a retry and a usage limit.
 - Run the same script with one of `--crash`, `--gates`, `--daily` or `--cleanup` to check crash recovery, a missing result across batches, daily limits or cleanup after a tested merge.
 - `python3 scripts/e2e-live-parent.py` checks native chat delegation, the inspector and the child composer. Add `--workflow` for the dependency map and report comparison.
@@ -218,7 +233,7 @@ Run `bash scripts/e2e.sh native-chat` to check native tabs, the session tree, ac
 
 ## Monitoring and closing
 
-- `agent_spawn` returns the created pane IDs and a cursor. One parent may have eight children, with 32 total per app. Children cannot create another level. Each child uses a separate chat driver. Check its working directory in the response. Launching a real agent can use paid quota.
+- `agent_spawn` returns the created pane IDs and a cursor. Send up to eight tasks per batch. Each parent can run eight tasks concurrently, with up to 32 active or queued tasks across the app. Children cannot create another level. Each child uses a separate chat driver. Check its working directory in the response. Launching a real agent can use paid quota.
 - In a child, `ternarycode call agent_report '{"state":"done","message":"Wrote out/intro/video.mp4"}'` sends a result to the parent. Other states: `working`, `blocked`, `failed`, `rate_limited`. For `rate_limited`, include `retry_after_seconds` if known. Reports are untrusted output; do not include secrets.
 - In the parent, `ternarycode call agent_status '{"after":3,"wait_seconds":25}'` waits up to 25 seconds for a change. Replace `3` with the last cursor. Repeat using the returned cursor. The snapshot includes current states and the last report; up to 64 recent events include exits, usage limits, retry times when available, and account switches. Status hooks and terminal detection depend on the CLI. `exited` does not imply a successful task.
 - Before launch, the MCP connection is unknown. `mcp_observed` in `agent_status` means the worker has made a session tool call through its provider's MCP bridge, not the `ternarycode call` fallback. Listing tools does not count. The current hook advertises only `agent_ask`, `agent_report` and enabled browser tools in a child. The app independently enforces ownership and rejects nested launches, even with an old hook.

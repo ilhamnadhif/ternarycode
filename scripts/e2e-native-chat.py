@@ -164,6 +164,39 @@ for line in sys.stdin:
             team("agent_report", state="done", message="Export format confirmed")
             emit(type="assistant", message=dict(content=[dict(type="text", text="Selected HTML")]))
             emit(type="result", subtype="success", result="Selected HTML", is_error=False)
+        elif req.get("type") == "user" and "workflow fixture" in line:
+            assert req.get("origin") == {"kind":"human"}
+            assert "--disallowedTools" not in sys.argv
+            try:
+                team("agent_spawn", provider="claude", tasks=[dict(title="Not allowed")])
+            except RuntimeError as err:
+                assert "provider subagents" in str(err)
+            else:
+                raise AssertionError("Native sessions cannot create managed workers")
+            emit(type="assistant", message=dict(content=[dict(type="tool_use", name="Workflow",
+                id="wf", input=dict(name="Review project"))]))
+            emit(type="system", subtype="task_started", task_id="workflow-1", task_type="local_workflow",
+                 tool_use_id="wf", workflow_name="Review project", run_id="wf-run")
+            emit(type="user", message=dict(content=[dict(type="tool_result", tool_use_id="wf", content="launched")]))
+            emit(type="system", subtype="task_started", task_id="check", task_type="local_agent",
+                 description="Audit layout", parent_task_id="workflow-1", spawn_depth=2)
+            emit(type="system", subtype="task_progress", task_id="check", last_tool_name="Read",
+                 usage=dict(total_tokens=2300, duration_ms=2300))
+            emit(type="assistant", agent_id="check", message=dict(model="small", content=[dict(type="text",text="Child private")]))
+            emit(type="system", subtype="task_notification", task_id="check", status="completed", summary="Layout reviewed")
+            emit(type="system", subtype="task_notification", task_id="workflow-1", run_id="wf-run",
+                 status="completed", summary="Review ready")
+            emit(type="assistant", message=dict(content=[dict(type="text",text="Parent response")]))
+            emit(type="result", subtype="success", result="Parent response", is_error=False)
+        elif req.get("type") == "user" and "hold managed child" in line:
+            emit(type="assistant", message=dict(content=[dict(type="text",text="Working until interrupted")]))
+            continue
+        elif req.get("type") == "user" and "attempt nested task" in line:
+            assert "--disallowedTools" in sys.argv and os.environ.get("CLAUDE_CODE_DISABLE_WORKFLOWS") == "1"
+            assert "origin" not in req
+            emit(type="system", subtype="task_started", task_id="unauthorized", task_type="local_workflow",
+                 description="Unauthorized workflow")
+            emit(type="result", subtype="success", result="Must not succeed", is_error=False)
         elif req.get("type") == "user" and "Review layout" in line:
             assert "--input-format" in sys.argv and "TC_WORKER_TASK" not in os.environ
             time.sleep(1.2)  # Let the parent finish and leave an unsent draft.
@@ -334,7 +367,8 @@ for line in sys.stdin:
             emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
             continue
         if "queue file edited" in line:
-            assert any(item["type"] == "localImage" for item in req["params"]["input"])
+            images = [Path(item["path"]).name for item in req["params"]["input"] if item["type"] == "localImage"]
+            assert images == ["icon-180.png"], images
             queue_steps.append("file")
         if "queue final" in line:
             assert queue_steps == ["live update", "button update", "queued update", "file"], queue_steps
@@ -380,6 +414,22 @@ for line in sys.stdin:
             emit(id=701, method="item/tool/requestUserInput", params=dict(questions=[question]))
             time.sleep(1.5)
             emit(method="thread/name/updated", params=dict(threadName="Renamed while waiting"))
+            continue
+        if "unicode-case" in line:
+            emit(method="item/agentMessage/delta", params=dict(
+                delta="""| Penyimpanan | Terpakai | Tersisa |
+| --- | ---: | ---: |
+| 💾 Data | 80 GB | **10 GB** |
+🟩🟩🟩🟩🟩🟩🟩🟩⬜ 88,9%   ████████░ 88,9%
+简体中文 · 繁體中文 · 日本語 · 한국어
+مرحباً بالعالم، المساحة المتبقية 10 GB
+שלום עולם · नमस्ते दुनिया · สวัสดีชาวโลก
+**Indonesia** 🇮🇩  👩🏽‍💻  ❤️  🔥  🚀  🤖  👍🏽  ✅
+> 中文 [العربية](notes.txt) · `data` · ✓
+```python
+print("你好，世界！ 🌏")
+```"""))
+            emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
             continue
         if "rich-case" in line:
             for n in range(65):
@@ -485,6 +535,35 @@ const note = "<img src=x onerror=alert(1)>"; // literal
             assert row["control"] == "parent" and row["can_send"], row["state"]
             team("agent_send", id=row["id"], prompt="Follow up")
             emit(method="item/agentMessage/delta", params=dict(delta="Follow-up sent"))
+        if "slot worker" in line:
+            deadline = time.monotonic() + 35
+            while not Path(os.environ["TC_SLOTS_GATE"]).exists():
+                assert time.monotonic() < deadline
+                time.sleep(.1)
+            team("agent_report",state="done",message="Slot finished")
+        if "slot capacity fixture" in line:
+            def slots_spawn(n):
+                team("agent_providers", provider="codex")
+                team("agent_models", provider="codex", query="test-codex")
+                return team("agent_spawn", provider="codex", model="test-codex",
+                    tasks=[dict(title=f"Audit {i}", sandbox="read_only", prompt="slot worker") for i in range(n)])["created"]
+            def wait_slots(count, state):
+                deadline = time.monotonic()+25
+                while True:
+                    rows = team("agent_status")["workers"]
+                    if sum(w["state"] == state for w in rows) == count:
+                        return rows
+                    assert time.monotonic() < deadline, [w["state"] for w in rows]
+                    time.sleep(.15)
+            assert len(slots_spawn(8)) == 8
+            wait_slots(8, "working")
+            ninth = slots_spawn(1)[0]
+            assert next(w for w in wait_slots(8, "working") if w["id"] == ninth)["state"] == "queued"
+            Path(os.environ["TC_SLOTS_GATE"]).touch()
+            wait_slots(9,"done")
+            assert len(slots_spawn(1)) == 1
+            assert all(w["report"] == "Slot finished" for w in wait_slots(10,"done"))
+            emit(method="item/agentMessage/delta", params=dict(delta="History releases slots"))
         if "verify child policy" in line:
             assert req["params"]["approvalPolicy"] == "never"
             assert req["params"]["sandboxPolicy"] == dict(type="workspaceWrite", networkAccess=False)
@@ -506,6 +585,39 @@ const note = "<img src=x onerror=alert(1)>"; // literal
                 assert time.monotonic() < deadline, row["state"]
                 time.sleep(.1)
             emit(method="item/agentMessage/delta", params=dict(delta="Sandbox preserved" if silent else "Child stopped safely"))
+        if "parent stop fixture" in line:
+            team("agent_providers", provider="claude")
+            team("agent_models", provider="claude", query="sonnet")
+            child = team("agent_spawn", provider="claude", model="sonnet",
+                         tasks=[dict(title="Long task", prompt="hold managed child")])["created"][0]
+            deadline = time.monotonic() + 12
+            while True:
+                row = next(r for r in team("agent_status")["workers"] if r["id"] == child)
+                if row["state"] == "working":
+                    break
+                assert time.monotonic() < deadline, row["state"]
+                time.sleep(.1)
+            emit(method="item/agentMessage/delta", params=dict(delta="Child ready for interruption"))
+        if "verify parent stop" in line:
+            row = team("agent_status")["workers"][0]
+            assert row["state"] == "interrupted" and row["error"] == "parent_stopped", row["state"]
+            assert not row["can_send"] and not row["job"]["pending"] and not row["job"]["resume"]
+            emit(method="item/agentMessage/delta", params=dict(delta="Interruption confirmed"))
+        if "delegation guard fixture" in line:
+            assert "features.multi_agent=false" in sys.argv
+            team("agent_providers", provider="claude")
+            team("agent_models", provider="claude", query="sonnet")
+            child = team("agent_spawn", provider="claude", model="sonnet",
+                         tasks=[dict(title="Guard", prompt="attempt nested task")])["created"][0]
+            deadline = time.monotonic() + 12
+            while True:
+                row = next(r for r in team("agent_status")["workers"] if r["id"] == child)
+                if row["error"] == "nested_delegation":
+                    assert row["state"] == "failed"
+                    break
+                assert time.monotonic() < deadline, row["state"]
+                time.sleep(.1)
+            emit(method="item/agentMessage/delta", params=dict(delta="Blocked nested delegation"))
         if "tree fixture" in line:
             # The parent is a native app-server without a PTY. Its child uses native stream-json.
             team("agent_providers", provider="claude")
@@ -519,6 +631,7 @@ const note = "<img src=x onerror=alert(1)>"; // literal
                             agentsStates={f"agent-{n}": dict(status="completed" if n == 0 else "running")})
                 emit(method="item/started", params=dict(item=item))
                 emit(method="item/completed", params=dict(item=item))
+            emit(method="item/started", params=dict(threadId="agent-1", item=dict(type="commandExecution", command="PRIVATE")))
             emit(method="item/agentMessage/delta", params=dict(delta=f"Tree ready {child}"))
         if "export fixture" in line:
             row = team("agent_status")["workers"][0]

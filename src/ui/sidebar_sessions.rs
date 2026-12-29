@@ -208,7 +208,7 @@ pub(super) fn paint_session_row(ui: &Ui, body: Rect, s: &SessionRow, hover: bool
             status::paint_glyph(&painter, pos2(right-6.0, cy), st, p, 12.0);
             right -= 17.0;
         }
-    } else if s.manual || s.status.is_some() || s.limited {
+    } else if s.status.is_some() || s.limited {
         // Leave the provider mark intact. Keep the corner indicator inside compact rows.
         let at = pos2(av.right() + 1.0, (av.bottom() + 1.0).min(body.bottom() - 5.5));
         let glyph = |icon: &str, color| {
@@ -217,7 +217,6 @@ pub(super) fn paint_session_row(ui: &Ui, body: Rect, s: &SessionRow, hover: bool
         match s.status {
             _ if s.limited => glyph(icons::HOURGLASS_MEDIUM, p.rate_limited),
             Some(st @ (Status::NeedsInput | Status::Failed(_))) => glyph(icons::WARNING, status::color(st, p)),
-            _ if s.manual => glyph(icons::HAND, p.accent_text),
             Some(Status::Done | Status::CommandDone) => {
                 let tick = vec![at + vec2(-3.8, -0.2), at + vec2(-1.4, 2.2), at + vec2(3.8, -3.0)];
                 painter.add(egui::Shape::line(tick, Stroke::new(1.6, p.ok)));
@@ -237,7 +236,7 @@ pub(super) fn paint_session_row(ui: &Ui, body: Rect, s: &SessionRow, hover: bool
         None => s.account.as_deref().unwrap_or(&s.meta),
     };
     let ink = if s.limited { p.rate_limited }
-        else if s.compact_notice.is_some() && !s.manual && matches!(s.status, Some(Status::NeedsInput | Status::Failed(_))) { p.warn }
+        else if s.compact_notice.is_some() && matches!(s.status, Some(Status::NeedsInput | Status::Failed(_))) { p.warn }
         else if s.meta.starts_with(':') && terminal { p.ok } else if s.on { p.text_muted } else { p.text_faint };
     let mut title_y = cy;
     if !meta.is_empty() {

@@ -17,7 +17,8 @@ use crate::{ENV_PANE, ENV_SOCK, ENV_TOKEN};
 /// is one of these, else in the newest.
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-pub const TEAM_GUIDE: &str = "For user-requested sessions use TernaryCode tools, not internal subagents. \
+pub const TEAM_GUIDE: &str = "When Provider subagents is enabled, use native orchestration only and never call TernaryCode delegation tools. \
+In managed mode, use TernaryCode tools for user-requested sessions. Only the main agent may delegate. Workers must ask their parent for help. \
 Branches are manual only. For branch requests explain how to use New branch session in the session menu. Never substitute a worker. \
 If the tools are deferred, discover the exact names ending in __agent_providers, __agent_models, __agent_spawn and __agent_status before concluding they are missing. \
 Before each sub-session batch call agent_providers to inspect installation, profile and configuration, then agent_models for that CLI and account. \
@@ -41,7 +42,7 @@ Match the exact model and effort; never guess IDs, \
 silently change tier, or ask the user to find an ID. Offer listed choices if ambiguous. \
 For read-only sub-sessions only, use agent_spawn with one title per native chat. Choose only providers with native_chat=true. To only open a session OMIT prompt; do not invent a task. \
 For 'tell it', 'give it a task', etc., find the existing child via agent_status and use agent_send, \
-not instructions for the user to type or a second spawn. Use agent_focus to show a child, agent_close \
+not instructions for the user to type or a second spawn. Children are read only to the user. Workers must not delegate through provider tools, workflows or shell commands. Request a sibling via agent_ask if needed. Manage follow-ups and questions here. Use agent_queue to pause or resume pending assignments after checking agent_status. Use agent_focus to show a child, agent_close \
 only when requested. Monitor assigned tasks via agent_status with after and wait_seconds=25. Continue polling through verification. Read a fresh status before your final reply. Never claim completion from a file appearing or stop while a delegated task is running. \
 On failed or rate_limited, relay the provider/model and safe error to the user; do not retry unchanged credentials. \
 Idle, unreported or done without a result is not proof of task success. Check the report and requested deliverables. \
@@ -155,13 +156,20 @@ fn team_tools() -> Value {
             }}
         },
         {
+            "name":"agent_queue",
+            "description":"Parent only. Pause an unsent queued or retrying task, or resume a paused assignment after reviewing its issue and dependencies in agent_status. Never use this to bypass a denial or change permissions.",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["id","action"],"properties":{
+                "id":{"type":"integer","minimum":1},"action":{"type":"string","enum":["pause","resume"]}
+            }}
+        },
+        {
             "name":"agent_focus",
             "description":"Show an existing child chat to the user by ID. Does not restart it, send input or answer permissions.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"integer","minimum":1}}}
         },
         {
             "name":"agent_status",
-            "description":"Inspect each child’s isolation, cwd, worktree (branch, base, start), verification and report. When control is user, wait for the user to return control before sending, answering or closing. Relay errors and blockers from state, error and report. Never claim success from idle, unreported or done without results. Answer questions with agent_answer. Pass the last cursor as after and wait_seconds=25 to wait for changes.",
+            "description":"Inspect each child’s isolation, cwd, worktree (branch, base, start), verification and report. Children are read only to the user. Manage tasks and clarification in the parent. Use agent_queue for pending assignments. Relay errors and blockers from state, error and report. Never claim success from idle, unreported or done without results. Answer questions with agent_answer. Pass the last cursor as after and wait_seconds=25 to wait for changes.",
             "inputSchema":{"type":"object","additionalProperties":false,"properties":{"after":{"type":"integer","minimum":0},"wait_seconds":{"type":"integer","minimum":0,"maximum":30}}},
             "annotations":{"readOnlyHint":true}
         },
@@ -353,7 +361,10 @@ fn answer_with(
             // The app owns the relationship, including after resume, handoff or
             // closing a parent. An inherited shell variable cannot track it.
             if let Some(pane) = env && let Some(list) = listed.as_array_mut() {
-                if call(pane, "agent_role", &json!({}))["worker"] == true {
+                let role = call(pane, "agent_role", &json!({}));
+                if role["native_only"] == true || !role["worker"].is_boolean() {
+                    list.retain(|t| tools_enabled && t["name"].as_str().is_some_and(|s| s.starts_with("browser_")));
+                } else if role["worker"] == true {
                     let allowed = worker_tools(tools_enabled);
                     list.retain(|t| t["name"].as_str().is_some_and(|s| allowed.contains(&s)));
                 } else if !tools_enabled {
@@ -588,10 +599,25 @@ mod tests {
         // Outside a pane, no tools.
         let list = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"});
         assert_eq!(answer(&list, &None, &none).unwrap()["result"]["tools"], json!([]));
-        let n = answer(&list, &pane(), &none).unwrap()["result"]["tools"].as_array().map(Vec::len).unwrap_or(0);
-        assert_eq!(n, 30);
+        let parent = |_: &Pane, _: &str, _: &Value| json!({"worker":false});
+        let n = answer(&list, &pane(), &parent).unwrap()["result"]["tools"].as_array().map(Vec::len).unwrap_or(0);
+        assert_eq!(n, 31);
         // Closing its page (the tab) is one of them: “close the browser” has a tool.
         assert!(told.contains("browser_close"), "{told}");
+    }
+
+    #[test]
+    fn native_or_unresolved_role_never_lists_management_tools() {
+        for role in [json!({"worker":false,"native_only":true}),json!({"error":"disconnected"}),json!({})] {
+            let call = |_: &Pane, _: &str, _: &Value| role.clone();
+            let list = json!({"id":1,"method":"tools/list"});
+            for browser in [false, true] {
+                let response = answer_with(&list, &pane(), browser, &call).unwrap();
+                let tools = response["result"]["tools"].as_array().unwrap();
+                assert_eq!(!tools.is_empty(), browser);
+                assert!(tools.iter().all(|t| t["name"].as_str().unwrap().starts_with("browser_")));
+            }
+        }
     }
 
     #[test]
@@ -640,10 +666,11 @@ mod tests {
         let disabled = answer_with(&init, &pane(), false, &none).unwrap();
         assert_eq!(disabled["result"]["instructions"], TEAM_GUIDE);
         let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
-        let listed = answer_with(&list, &pane(), false, &none).unwrap();
+        let parent = |_: &Pane, _: &str, _: &Value| json!({"worker":false});
+        let listed = answer_with(&list, &pane(), false, &parent).unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
         assert!(!tools.iter().any(|tool| tool["name"] == "agent_branch"));
-        for name in ["agent_ask", "agent_answer", "agent_status", "agent_send", "agent_report", "agent_focus", "agent_close", "agent_models", "agent_providers"] {
+        for name in ["agent_ask", "agent_queue", "agent_answer", "agent_status", "agent_send", "agent_report", "agent_focus", "agent_close", "agent_models", "agent_providers"] {
             assert!(tools.iter().any(|tool| tool["name"] == name));
         }
         assert_eq!(listed["result"]["tools"][0]["name"], "agent_spawn");

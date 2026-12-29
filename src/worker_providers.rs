@@ -232,6 +232,8 @@ impl App {
             "profile_environment":profile.is_some_and(|p| !p.extra_env.is_empty() || p.api_key.is_some()),
             "worker_full_access_requested":if tc_chat::supported(agent) {Some(false)} else {permission_flag.map(|_| true)}, "permission_policy":"inherit, capped at standard provider permissions","worker_updates":updates,
             "worker_permission_flag":permission_flag,
+            "worker_delegation_controls":crate::orchestration::guard::driver_controls(agent),
+            "monitored_workers_allowed":self.settings.delegation.allow_monitored_workers,
             "mcp_configured":mcp, "mcp_connection":"unknown", "tool_execution_verified":false,
             "browser_enabled":self.settings.browser_agents, "terminal_questions":false, "native_chat":tc_chat::supported(agent),
             "integration":if agent == AgentKind::Custom { json!("terminal tools") } else { json!(self.settings.integration(agent)) }})

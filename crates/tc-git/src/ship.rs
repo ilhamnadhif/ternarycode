@@ -2076,3 +2076,5 @@ mod tests {
         assert!(byte_capped.contains("line-200"));
     }
 }
+
+pub mod ci;

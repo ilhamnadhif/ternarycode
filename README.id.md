@@ -89,11 +89,13 @@ Tombol **Agents** di samping pencarian menampilkan jumlah agen yang berjalan. Ji
 | **Branch Session** | Setelah giliran chat utama selesai, pilih **New branch session**. Cabang hanya satu tingkat. Pesan pertama membawa cuplikan konteks tanpa draf. Percakapan berjalan sendiri di folder yang sama. |
 | **Worktree** | Pilih **New worktree…** pada proyek Git untuk bekerja di folder terpisah. Sesi di dalamnya dikelompokkan menurut folder. |
 
-Di desktop, buka detail tugas untuk melihat progres, menjeda tugas dalam antrean, atau membuka chat anak. Di Companion, detail tugas hanya bisa dibaca. Sesi utama menjawab pertanyaan berdasarkan konteks dan meminta keputusan Anda di chat utama jika diperlukan. Anda tetap meninjau permintaan izin dari sesi utama. Menutup atau membersihkan chat utama dengan `/clear` juga menutup tugas yang terikat padanya. Anda bisa menghentikan atau melanjutkan branch dari tabnya. Klik kanan sesi dan pilih **New branch session** untuk membuka cabang secara manual. Hanya Anda yang dapat mengelola cabang dan mengirim pesan ke sana. Draf, lampiran, dan antrean Anda tetap terlindungi.
+Secara bawaan TernaryCode mengelola delegasi. Untuk memakai workflow Claude Code seperti Ultracode, aktifkan **Settings → General → Delegated agents → Provider subagents**, lalu buka chat utama Claude yang baru. Delegasi TernaryCode dinonaktifkan pada koneksi itu. Panel **Agents** menampilkan workflow dan tugas yang dilaporkan Claude. Jika Claude hanya mengirim ringkasan, jumlah agen di dalamnya tidak diketahui. [Cara kerja dan batas pemantauan](docs/skenario-subagen.md)
+
+Di desktop, buka detail tugas untuk melihat progres atau membuka chat anak. Minta agen utama menjeda atau melanjutkan antrean. Di Companion, detail tugas hanya bisa dibaca. Sesi utama menjawab pertanyaan berdasarkan konteks dan meminta keputusan Anda di chat utama jika diperlukan. Anda tetap meninjau permintaan izin dari sesi utama. Menutup atau membersihkan chat utama dengan `/clear` juga menutup tugas yang terikat padanya. Anda bisa menghentikan atau melanjutkan branch dari tabnya. Klik kanan sesi dan pilih **New branch session** untuk membuka cabang secara manual. Hanya Anda yang dapat mengelola cabang dan mengirim pesan ke sana. Draf, lampiran, dan antrean Anda tetap terlindungi.
 
 Setiap chat menyimpan hingga 64 catatan lokal dan 64 tugas terbaru. Saat aplikasi dibuka kembali, peringatan kuota lama tampil ringkas di pesan asal. Catatan yang kehilangan kaitan dengan pesan asal bisa dibaca di **Sessions → Earlier notices**. Tugas yang masih berjalan saat aplikasi ditutup ditandai terputus sampai ada pembaruan dari agen.
 
-**Gunakan delegasi hanya di proyek tepercaya.** Dengan mode otomatis, audit Codex yang hanya membaca berkas memakai folder saat ini. Tugas yang dapat menulis di proyek Git memakai worktree terpisah dari commit terakhir. Di luar Git, penulis berbagi folder dan berjalan bergiliran. Panel **Agents** menampilkan lokasi kerja tiap tugas. Laporan selesai belum berarti perubahan sudah digabung. Sesi anak native mengikuti batas izin sesi utama tanpa kartu izin tersendiri. Jika provider meminta akses tambahan, tugas berhenti dan sesi utama menerima laporan kegagalan. Gunakan **Open child chat** dan **Take control** untuk mengirim pesan langsung. [Alur kerja dan anggaran](docs/terminal-agents.md#isolated-assignments-and-workflows).
+**Gunakan delegasi hanya di proyek tepercaya.** Dengan mode otomatis, audit Codex yang hanya membaca berkas memakai folder saat ini. Tugas yang dapat menulis di proyek Git memakai worktree terpisah dari commit terakhir. Di luar Git, penulis berbagi folder dan berjalan bergiliran. Panel **Agents** menampilkan lokasi kerja tiap tugas. Laporan selesai belum berarti perubahan sudah digabung. Sesi anak native mengikuti batas izin sesi utama tanpa kartu izin tersendiri. Jika provider meminta akses tambahan, tugas berhenti dan sesi utama menerima laporan kegagalan. Sesi anak hanya bisa dipantau. Sampaikan instruksi lanjutan dan keputusan lewat agen utama. [Alur kerja dan anggaran](docs/terminal-agents.md#isolated-assignments-and-workflows).
 
 Buka **Agents** untuk melihat urutan tugas. Pilih satu tugas, lalu klik ikon dua panel pada tugas lain untuk membandingkan laporan. Atur jumlah tugas paralel, batas biaya harian dan pemulihan setelah aplikasi ditutup di **Settings → General → Delegated agents**. Pemulihan otomatis perlu diaktifkan juga pada tiap tugas yang aman diulang.
 
@@ -101,9 +103,13 @@ Gunakan [pratinjau dan templat](docs/terminal-agents.md#preview-and-templates) u
 
 Gunakan `agent_providers` untuk memeriksa CLI yang terpasang, cakupan profil, dan pengaturan sesi anak. Sebelum membuka sesi, gunakan `agent_models` untuk mencocokkan perintah CLI, konfigurasi MCP, dukungan tool pada model, dan pilihan effort dengan tugasnya. Dukungan yang belum diketahui bukan bukti bahwa tool bisa digunakan. Anak bisa bertanya lewat `agent_ask`; induk melihat pertanyaan lewat `agent_status` dan membalas lewat `agent_answer` tanpa berpindah tab.
 
-Coba minta ke agent utama: **“Pakai `agent_spawn` TernaryCode untuk membuat tiga video dengan tiga sesi Claude Code, model Sonnet dan effort high. Pakai folder output berbeda. Pantau limit dan laporkan hasilnya.”** Buka worktree lewat **Agents → Open child chat** untuk meninjau perubahan sebelum menggabungkannya.
+Coba minta ke agent utama: **“Pakai `agent_spawn` TernaryCode untuk membuat tiga video dengan tiga sesi Claude Code, model Sonnet dan effort high. Pakai folder output berbeda. Pantau limit dan laporkan hasilnya.”** Buka worktree lewat **Agents → View child chat** untuk meninjau perubahan sebelum menggabungkannya.
 
 Cari ID model lewat pemilih model di chat atau `agent_models`. Untuk membuka sesi kosong, panggil `agent_spawn` tanpa `prompt`. Induk bisa memantau lewat `agent_status`, mengirim tugas lanjutan lewat `agent_send`, membuka chat anak lewat `agent_focus`, dan menutupnya lewat `agent_close`. Anak mengirim hasil dengan `agent_report`. Setelah restart, hierarki dipulihkan dan sesi anak bisa dilanjutkan jika ID percakapannya diketahui. [Contoh perintah dan batasan](docs/terminal-agents.md).
+
+Setiap chat utama bisa menjalankan hingga delapan tugas terkelola sekaligus. Laporan yang selesai tetap ada di **Agents** tanpa memakai slot. Batas bawaan untuk seluruh aplikasi juga delapan. Ubah di **Settings → General → Delegated agents → Parallel tasks**.
+
+Pilih **Edit** pada prompt dalam antrean untuk mengubah teks, gambar atau berkas di kotak pesan utama. Simpan untuk mempertahankan urutan atau batalkan untuk mempertahankan pesan asli. Draf sebelumnya akan kembali.
 
 ### Workspace
 
@@ -125,6 +131,8 @@ Cari ID model lewat pemilih model di chat atau `agent_models`. Untuk membuka ses
 - `Alt+Shift+L` mengedit semua kemunculan dan `Esc` menghentikan pengeditan serentak. Preview SQLite memerlukan `sqlite3` dan hanya membaca hingga 100 baris per tabel.
 
 ### Review dan statistik
+
+Buka **History → CI/CD** untuk memantau GitHub Actions atau pipeline GitLab. Masuk ke host repositori melalui `gh auth login` atau `glab auth login`. Pilih salah satu dari 30 eksekusi terbaru untuk melihat hingga 500 job dan membuka log job di situs penyedia. Panel hanya baca ini diperbarui setiap 12 detik selama ada pekerjaan aktif dan setiap menit saat idle, selama panel terlihat.
 
 Tandai file yang sudah diperiksa dengan ikon centang di bagian atas diff. Tanda berlaku untuk perbandingan saat ini dan dihapus saat data dimuat ulang. Klik baris untuk berkomentar. Salin semua komentar beserta file, nomor baris, dan cuplikan kode, atau kirim ke agen aktif. PR yang memiliki komentar menyediakan **Copy review prompt**.
 

@@ -1,6 +1,6 @@
 //! One read-only view of delegated work, shared by native chat and Companion.
 //! Never project the worker's draft, wire instructions, thinking, raw tool input or session ID.
-use crate::{app::App, i18n::t};
+use crate::{app::App, i18n::{t, tf}};
 use serde::{Deserialize, Serialize};
 use tc_chat::{ChatItem, ToolStatus};
 use tc_core::{PaneId, agent::AgentKind};
@@ -9,7 +9,6 @@ use tc_core::{PaneId, agent::AgentKind};
 pub(crate) struct AgentView {
     pub selected: Option<String>,
     pub open_child: Option<PaneId>,
-    pub toggle_queue: Option<PaneId>,
     pub compare: Option<PaneId>,
     pub folded: std::collections::HashMap<Option<u64>, bool>,
     archived: Vec<Task>,
@@ -41,6 +40,14 @@ pub(crate) struct Task {
     #[serde(rename = "provider")]
     pub agent: AgentKind,
     pub native: bool,
+    #[serde(default)]
+    pub workflow: bool,
+    #[serde(default)]
+    pub parent_key: Option<String>,
+    #[serde(default)]
+    pub depth: Option<u8>,
+    #[serde(default)]
+    pub tokens: Option<u64>,
     pub model: String,
     #[serde(default)]
     position: Option<Position>,
@@ -99,14 +106,27 @@ fn progress(items: &[ChatItem], secrets: Option<&[String]>) -> Vec<Step> {
 }
 
 impl Task {
+    pub fn kind(&self) -> &'static str {
+        if self.workflow { t("Workflow") } else if self.native { t("Subagent") } else { t("Delegated agent") }
+    }
+
     pub fn finished(&self) -> bool { matches!(self.state.as_str(), "done" | "completed") }
     pub fn failed(&self) -> bool { matches!(self.state.as_str(), "failed" | "errored" | "blocked" | "rate_limited" | "interrupted" | "budget") }
-    pub fn active(&self) -> bool { matches!(self.state.as_str(), "verifying" | "running" | "working" | "starting" | "pendingInit" | "switching") }
+    pub fn active(&self) -> bool { matches!(self.state.as_str(), "verifying" | "running" | "working" | "starting" | "pendingInit" | "switching" | "background") }
     pub fn in_progress(&self) -> bool {
-        self.active() || matches!(self.state.as_str(), "asking_parent" | "needs_input" | "ready" | "background" | "queued" | "retrying" | "paused")
+        self.active() || matches!(self.state.as_str(), "asking_parent" | "needs_input" | "ready" | "queued" | "retrying" | "paused")
     }
+    fn disconnected(&mut self) {
+        if self.in_progress() {
+            let uncertain = self.native && (self.workflow || self.state == "background");
+            self.state = if uncertain { "unconfirmed" } else { "interrupted" }.into();
+        }
+        for step in &mut self.activity { step.running = false; }
+    }
+
     pub fn label(&self) -> &'static str {
         match self.state.as_str() {
+            "unconfirmed" => t("Status unknown"),
             "verifying" => t("Verifying"),
             "queued" => t("Queued"),
             "paused" => t("Paused"),
@@ -240,13 +260,18 @@ impl App {
         let brief = current.next_if(|(parent, _)| *parent).map(|v| v.1).unwrap_or_default();
         let response = current.map(|v| v.1).collect::<Vec<_>>().join("\n\n");
         let report = clipped(self.team.report(id).or(c.last_error.as_deref()).unwrap_or_default(), 16000);
+        let mut details = self.team.job_details(id);
+        if !c.subagents.is_empty() {
+            details.push(tf("Nested tasks reported · {}. Check for provider background work.", &[&c.subagents.len().to_string()]));
+        }
         Some(Task {
             workspace: self.worker_workspace_info(id),
             anchor: self.team.anchor(id),
-            key: format!("worker-{id}"), native: false, child: Some(id), details: self.team.job_details(id), dependencies: self.team.dependencies(id),
+            key: format!("worker-{id}"), native: false, workflow: false, parent_key: None, depth: None, tokens: None,
+            child: Some(id), details, dependencies: self.team.dependencies(id),
             title: clipped(self.panes.get(&id)?.title.as_deref().unwrap_or(c.agent.label()), 180),
             agent: c.agent, position: None, state: state.into(),
-            model: [model, c.effort.as_deref().or(link.effort.as_deref())].into_iter().flatten().collect::<Vec<_>>().join(" · "),
+            model: [model, c.effort.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" · "),
             history, brief, question: clipped(question, 900), answer: clipped(answer.unwrap_or_default(), 900),
             response: if response == report || response == question { String::new() } else { response },
             report,
@@ -269,7 +294,7 @@ impl App {
         chat.subagents.clear();
         chat.agents.archived.retain(|t| !t.native);
         for mut task in tasks.into_iter().filter(|t| t.native) {
-            if task.in_progress() { task.state = "interrupted".into(); }
+            task.disconnected();
             chat.agents.archived.push(task);
         }
     }
@@ -302,20 +327,39 @@ impl App {
                 }
             } else { tasks.push(live); }
         }
-        for (key, a) in &c.subagents {
+        // Do not expose raw session or task IDs in the saved timeline or Companion.
+        let key_for = |id: &str| {
             use sha2::{Digest, Sha256};
-            let digest = Sha256::digest(key.as_bytes());
-            let key = format!("native-{:032x}", u128::from_be_bytes(digest[..16].try_into().unwrap()));
+            let digest = Sha256::digest(id.as_bytes());
+            format!("native-{:032x}", u128::from_be_bytes(digest[..16].try_into().unwrap()))
+        };
+        let ids: std::collections::HashMap<_,_> = c.subagents.iter().filter_map(|(key, a)|
+            Some((a.task_id.as_deref()?, key_for(key)))).collect();
+        for (key, a) in &c.subagents {
+            let key = key_for(key);
+            let parent_key = a.parent_task.as_deref().and_then(|id| ids.get(id)).filter(|id| **id != key).cloned();
             let previous = tasks.iter().position(|t| t.key == key).map(|i| tasks.remove(i));
-            tasks.push(Task {
-                anchor: a.anchor.or_else(|| previous.as_ref()?.anchor), seconds: None,
+            let mut row = Task {
+                anchor: a.anchor.or_else(|| previous.as_ref()?.anchor), seconds: a.seconds(),
+                workflow: a.workflow, parent_key, depth: a.depth, tokens: a.tokens,
                 key, native: true, workspace: None, child: None, details: vec![], dependencies: vec![], history: vec![], response: String::new(),
-                title: clipped(a.task.as_deref().filter(|v| !v.trim().is_empty()).unwrap_or(t("Subagent")), 180),
+                title: clipped(a.task.as_deref().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| if a.workflow { t("Workflow") } else { t("Subagent") }), 180),
                 agent: c.agent, position: previous.and_then(|t| t.position), state: a.status.clone().unwrap_or_default(),
-                model: String::new(), question: String::new(), answer: String::new(), activity: vec![],
+                model: clipped(a.model.as_deref().unwrap_or_default(), 100),
+                question: String::new(), answer: String::new(), activity: vec![],
                 brief: clipped(a.task.as_deref().unwrap_or_default(), 800),
                 report: clipped(a.message.as_deref().unwrap_or_default(), 1600),
-            });
+            };
+            if row.in_progress() {
+                row.response = std::mem::take(&mut row.report);
+            }
+            for (i, label) in a.activity.iter().enumerate() {
+                let latest = i + 1 == a.activity.len();
+                row.activity.push(Step {
+                    label: clipped(label, 180), failed: false, running: latest && row.in_progress(),
+                });
+            }
+            tasks.push(row);
         }
         // A restored or compacted transcript may no longer contain its launch turn.
         if !tasks.is_empty() {
@@ -371,10 +415,7 @@ pub(crate) fn restore(value: Option<&serde_json::Value>) -> AgentView {
     let mut timeline: Timeline = value.and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
     for row in &mut timeline.tasks {
         row.anchor = None;
-        if row.in_progress() {
-            row.state = "interrupted".into();
-        }
-        for step in &mut row.activity { step.running = false; }
+        row.disconnected();
     }
     // Local notes are not a transcript. Keep them off the feed until the
     // provider supplies the matching turn, even if startup takes several frames.

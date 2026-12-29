@@ -29,6 +29,7 @@ use crate::project::{Project, Tab};
 use crate::{profiles, worker_providers};
 
 mod checkout;
+pub(crate) mod guard;
 mod workflow;
 mod policy;
 
@@ -78,8 +79,11 @@ impl Batch {
     fn validate(&self, parent: PaneId, count: usize) -> Result<WorkerLink, &'static str> {
         let provider = worker_providers::kind(&self.provider)
             .ok_or("Choose a supported CLI provider, not a shell command.")?;
-        if self.tasks.is_empty() || count + self.tasks.len() > MAX_WORKERS {
-            return Err("A parent can have 1-8 open workers. Close finished workers first.");
+        if self.tasks.is_empty() || self.tasks.len() > MAX_WORKERS {
+            return Err("Submit 1-8 assignments in a batch.");
+        }
+        if count + self.tasks.len() > MAX_TOTAL {
+            return Err("The workspace already has too many active or queued assignments.");
         }
         for (index,task) in self.tasks.iter().enumerate() {
             if task.verify.changes && task.isolation.unwrap_or(self.isolation) == checkout::Isolation::Shared {
@@ -270,7 +274,6 @@ struct Worker {
     // Only for the live native turn that delegated this work. Never restored.
     follow: Option<u64>,
     exchange: Option<(String, String)>,
-    manual: bool,
     profile: Option<String>,
     state: &'static str,
     report: Option<String>,
@@ -282,6 +285,7 @@ struct Worker {
     initial: Option<FirstPrompt>,
     submit: Option<PendingSubmit>,
     observed: Option<String>,
+    session_effort: Option<String>,
     chat_ready: bool,
     chat_mismatch: bool,
     chat_approval: bool,
@@ -295,14 +299,15 @@ struct Worker {
 
 impl Worker {
     fn new(link: WorkerLink, state: &'static str) -> Self {
-        Self { checkout: None, job: Default::default(), retry_at: None, sandbox: Sandbox::default(), link, inline: false, restored: state == "restored", anchor: None, notified: None, follow: None, exchange: None, manual: false, profile: None, state, report: None, error: None, mcp_observed: false, last_status: None, started: false,
-            empty: false, initial: None, submit: None, observed: None, chat_ready: false, chat_mismatch: false, chat_approval: false, pending_model: None, scanned: 0,
+        Self { checkout: None, job: Default::default(), retry_at: None, sandbox: Sandbox::default(), link, inline: false, restored: state == "restored", anchor: None, notified: None, follow: None, exchange: None, profile: None, state, report: None, error: None, mcp_observed: false, last_status: None, started: false,
+            empty: false, initial: None, submit: None, observed: None, session_effort: None, chat_ready: false, chat_mismatch: false, chat_approval: false, pending_model: None, scanned: 0,
             question: None, native: None, native_scan: None }
     }
 
     fn result_ready(&self) -> bool {
         !self.job.measuring && (match self.state {
             "done" => self.report.is_some(),
+            "paused" => self.job.issue.is_some(),
             "failed" | "blocked" | "unreported" | "rate_limited" | "interrupted" | "budget" => true,
             _ => false,
         })
@@ -332,11 +337,11 @@ impl Worker {
 
     fn ready(&self, pane: &Pane) -> bool {
         if pane.mode == tc_core::model::PaneMode::Chat {
-            return self.chat_ready && !self.job.pending && !self.manual && self.question.is_none() && self.initial.is_none()
+            return self.chat_ready && !self.job.pending && self.question.is_none() && self.initial.is_none()
                 && !self.mismatch() && matches!(self.state, "ready" | "done" | "unreported" | "blocked")
                 && pane.rate_limit.as_ref().is_none_or(|b| b.auto_switched_to.is_some());
         }
-        !self.manual && self.question.is_none() && self.native.is_none() && self.initial.is_none() && self.submit.is_none()
+        self.question.is_none() && self.native.is_none() && self.initial.is_none() && self.submit.is_none()
             && self.pending_model.is_none() && !self.mismatch() && pane.alive() && !pane.has_pending_command() && pane.resume.is_none()
             && (matches!(self.state, "done" | "unreported" | "blocked" | "ready") || (self.empty && self.state == "active"))
             && matches!(pane.tracker.status, Status::Idle | Status::Done | Status::Unknown)
@@ -517,6 +522,9 @@ pub(crate) struct Team {
     pub(crate) history: tc_core::model::WorkerHistory,
     checking: HashMap<PaneId, tokio::sync::oneshot::Receiver<Result<(),String>>>,
     workers: BTreeMap<PaneId, Worker>,
+    // A visible worker whose parent closed stays inspectable without becoming
+    // an editable session. It cannot receive work or claim a different parent.
+    detached: HashMap<PaneId, WorkerLink>,
     inboxes: HashMap<PaneId, Inbox>,
     pending: Vec<PendingModels>,
     checkouts: Vec<checkout::Pending>,
@@ -526,8 +534,7 @@ impl Team {
     pub(crate) fn child_mode(&self, id: PaneId, agent: AgentKind, chats: &HashMap<PaneId, crate::chat::ChatSession>) -> Option<&'static str> {
         let w = self.workers.get(&id)?;
         let parent = chats.get(&w.link.parent).and_then(|c| Some((c.agent,c.mode.as_deref()?)));
-        let mode = permission(agent, parent, w.sandbox);
-        Some(if w.manual && mode == "dontAsk" { "default" } else { mode })
+        Some(permission(agent, parent, w.sandbox))
     }
 
     pub(crate) fn inline(&self, id: PaneId) -> bool {
@@ -585,6 +592,10 @@ impl Team {
         let ids: HashSet<_> = project.panes().into_iter().collect();
         for &id in &ids {
             let Some(link) = saved.get(&id).and_then(|p| p.worker.as_ref()) else { continue };
+            if saved[&id].worker_job.as_ref().is_some_and(|job| job["detached"] == true) {
+                self.detached.insert(id, link.clone());
+                continue;
+            }
             if (ids.contains(&link.parent) && saved.get(&link.parent).is_some_and(|p| p.worker.is_none())
                 || project.worktree.is_some() && roots.contains(&link.parent))
                 && validate_options(link).is_ok()
@@ -594,11 +605,15 @@ impl Team {
                 if !ids.contains(&link.parent) { worker.checkout.clone_from(&project.worktree); }
                 worker.restore_job(saved[&id].worker_job.as_ref(),recover);
                 self.workers.insert(id, worker);
+            } else {
+                // Invalid or obsolete links must not turn a child into an editable pane.
+                self.detached.insert(id, link.clone());
             }
         }
     }
 
     pub fn remove(&mut self, id: PaneId) {
+        self.detached.remove(&id);
         self.checking.remove(&id);
         self.pending.retain(|q| q.call.pane != id);
         if let Some(mut worker) = self.workers.remove(&id) {
@@ -606,8 +621,9 @@ impl Team {
             self.inboxes.entry(worker.link.parent).or_default().push(id, "closed", None);
         }
         // Closing the main session must not destroy work the user can still inspect.
-        self.workers.retain(|_, w| {
+        self.workers.retain(|&child, w| {
             if w.link.parent != id { return true; }
+            self.detached.insert(child, w.link.clone());
             w.cancel_question();
             false
         });
@@ -626,25 +642,24 @@ impl Team {
         }
     }
 
+    pub(crate) fn saved_link(&self, id: PaneId) -> Option<&WorkerLink> {
+        self.link(id).or_else(|| self.detached.get(&id))
+    }
+
+    pub(crate) fn detached_worker(&self, id: PaneId) -> bool {
+        self.detached.contains_key(&id)
+    }
+
     pub(crate) fn read_only(&self, id: PaneId) -> bool {
-        self.workers.get(&id).is_some_and(|w| !w.manual)
+        self.saved_link(id).is_some()
     }
 
     pub(crate) fn awaiting_outcome(&self, id: PaneId) -> bool {
-        self.workers.get(&id).is_some_and(|w| !w.manual && w.job.measuring)
+        self.workers.get(&id).is_some_and(|w| w.job.measuring)
     }
 
     pub(crate) fn report(&self, id: PaneId) -> Option<&str> {
         self.workers.get(&id)?.report.as_deref()
-    }
-
-    pub(crate) fn message_question(&self, id: PaneId) -> Option<(&str, &str)> {
-        let question = self.workers.get(&id)?.question.as_ref()?;
-        question.answer.is_none().then_some((&question.id, &question.text))
-    }
-
-    pub(crate) fn can_assign(&self, pane: &Pane) -> bool {
-        self.workers.get(&pane.id).is_some_and(|w| w.ready(pane) && (pane.mode == tc_core::model::PaneMode::Chat || pane.agent_input_group(w.link.provider).is_ok()))
     }
 
     fn owns(&self, parent: PaneId, id: PaneId) -> bool {
@@ -673,6 +688,7 @@ impl Team {
 
     pub fn started(&mut self, id: PaneId) {
         if let Some(worker) = self.workers.get_mut(&id) {
+            worker.error = None;
             worker.restored = false;
             worker.empty = false;
             worker.chat_ready = false;
@@ -712,6 +728,7 @@ impl Team {
         w.error = None;
         w.mcp_observed = false;
         w.observed = None;
+        w.session_effort = None;
         w.chat_ready = false;
         w.chat_mismatch = false;
         w.pending_model = None;
@@ -730,6 +747,7 @@ impl Team {
         if let Some(kind) = error {
             let opencode = w.link.provider == AgentKind::OpenCode;
             let message = match kind {
+                "nested_delegation" => t("Child attempted to delegate. The session was stopped. Check for provider background work."),
                 "permission_required" => t("The provider requires extra permission. Continue in the main session or narrow the task."),
                 _ if opencode => tc_agent::protocol::opencode_failure(Some(kind)),
                 _ => "The provider reported a failed turn.",
@@ -737,7 +755,16 @@ impl Team {
             let state = if opencode && kind == "rate_limit" { "rate_limited" } else { "failed" };
             let parent = w.link.parent;
             self.update(id, state, Some(message.into()), None);
-            self.workers.get_mut(&id).unwrap().error = Some(kind.into());
+            let worker = self.workers.get_mut(&id).unwrap();
+            worker.error = Some(kind.into());
+            if matches!(kind, "nested_delegation" | "permission_required") {
+                worker.cancel_question();
+                worker.retry_at = None;
+                worker.job.resume = false;
+                worker.job.retry_limit = 0;
+                worker.job.pending = false;
+                worker.job.prompt.clear();
+            }
             if let Some(event) = self.inboxes.get_mut(&parent).and_then(|i| i.events.back_mut()) {
                 event["error"] = json!(kind);
                 event["report"] = json!(message);
@@ -775,7 +802,7 @@ impl Team {
         let mut stalled = HashSet::new();
         for (&id, w) in &self.workers {
             if w.link.parent != parent { continue; }
-            if w.manual || w.state == "paused" || (w.result_ready() && w.state != "done")
+            if w.state == "paused" || (w.result_ready() && w.state != "done")
                 || (w.state == "queued" && w.job.dependencies.iter().any(|dep| !self.owns(parent, *dep) || stalled.contains(dep)))
             {
                 stalled.insert(id);
@@ -783,7 +810,7 @@ impl Team {
         }
         for (&id, w) in &mut self.workers {
             if w.link.parent != parent || w.follow.is_none() { continue; }
-            if w.manual || w.follow != anchor || w.state == "paused" {
+            if w.follow != anchor || (w.state == "paused" && w.job.issue.is_none()) {
                 w.follow = None;
             } else if w.result_ready() {
                 ready.push(id);
@@ -810,8 +837,8 @@ impl Team {
                 "isolation":if w.checkout.is_some() { "worktree" } else { "shared" },
                 "worktree":w.checkout, "shared_without_git":w.job.non_git,
                 "job":w.job.summary(), "sandbox":w.sandbox, "model":w.link.model, "effort":w.link.effort, "profile":pane.active_profile.as_ref().or(w.profile.as_ref()),
-                "observed_model":w.observed, "model_mismatch":w.mismatch(), "mcp_observed":w.mcp_observed,
-                "control":if w.manual { "user" } else { "parent" },
+                "observed_model":w.observed, "session_effort":w.session_effort, "model_mismatch":w.mismatch(), "mcp_observed":w.mcp_observed,
+                "control":"parent", "delegation_guard":if guard::driver_controls(w.link.provider) { "driver_controls" } else { "monitored" },
                 "can_send":matches!(input, Some(Ok(_))), "input_blocked":input.and_then(Result::err),
                 "state":self.state(id), "question":w.pending_question(),
                 "approval_required":w.state == "needs_input" && w.chat_approval, "report":w.report, "error":w.error, "exit_code":pane.last_cmd_exit,
@@ -930,7 +957,7 @@ fn send(reply: Reply, result: Result<Value, String>) {
 }
 
 fn assignment(prompt: &str) -> String {
-    format!("Task: {}\n\nYou are a TernaryCode worker. Work only on this assignment. For clarification call agent_ask with a question for your parent. If pending, repeat with question_id until answered. Report blockers and the final result via agent_report. Without MCP use ternarycode call TOOL JSON. Never send secrets.", prompt.trim())
+    format!("Task: {}\n\nYou are a TernaryCode worker. Do this assignment yourself. Never delegate, launch another CLI agent, or start a workflow. Request help from the parent with agent_ask. For clarification call agent_ask with a question for your parent. If pending, repeat with question_id until answered. Report blockers and the final result via agent_report. Without MCP use ternarycode call TOOL JSON. Never send secrets.", prompt.trim())
 }
 
 impl App {
@@ -938,12 +965,13 @@ impl App {
     /// instructions out of the visible message, and never consume a user's draft.
     fn assign_chat_worker(&mut self, id: PaneId, text: &str, scheduled: bool) -> Result<(), String> {
         if self.team.over_daily(&self.settings.delegation) { return Err(t("Daily agent budget reached.").into()); }
-        if !scheduled && self.available_slots() == 0 { return Err(t("All agent slots are busy.").into()); }
+        if !scheduled && !self.worker_capacity().reserve(self.team.link(id).ok_or(t("Child session closed"))?.parent) { return Err(t("All agent slots are busy.").into()); }
+        self.check_worker_turn(id)?;
         let chat = self.chats.get(&id).ok_or(t("Child session closed"))?;
         let worker = self.team.workers.get(&id).ok_or(t("Child session closed"))?;
         if worker.job.pending || self.team.budget_hit(id) || !chat.driver_ready || chat.driver.is_none() || chat.turn_state != tc_chat::TurnState::Idle
             || chat.last_error.is_some() || !chat.composer_text.is_empty() || !chat.attachments.is_empty()
-            || !chat.queued_prompts.is_empty() || worker.manual || worker.question.is_some()
+            || !chat.queued_prompts.is_empty() || worker.question.is_some()
             || !chat.matches_selection(worker.link.provider, worker.link.model.as_deref(), worker.link.effort.as_deref())
         {
             return Err(t("Wait for the child session to be ready with the requested model.").into());
@@ -1003,7 +1031,7 @@ impl App {
             let Some(chat) = self.chats.get(&id) else { continue };
             let Some(pane) = self.panes.get(&id) else { continue };
             let parent = self.panes.get(&w.link.parent).filter(|p| p.is_live()).map(|p| p.generation);
-            if matches!(w.state, "queued" | "retrying" | "paused" | "budget" | "verifying") { continue; }
+            if matches!(w.state, "interrupted" | "queued" | "retrying" | "paused" | "budget" | "verifying") { continue; }
             let before = (w.state, w.chat_ready, w.chat_mismatch, w.chat_approval);
             w.chat_approval = chat.turn_state == TurnState::WaitingApproval && chat.pending_approval.is_some();
             let connected = chat.driver_ready && chat.driver.is_some();
@@ -1012,6 +1040,8 @@ impl App {
             if connected {
                 w.chat_mismatch = !chat.matches_selection(w.link.provider, w.link.model.as_deref(), w.link.effort.as_deref());
                 w.observed = chat.model.clone();
+                w.session_effort = model_catalog::chat_selection(chat.agent, chat.model.as_deref(), chat.effort.as_deref())
+                    .1.map(str::to_owned);
             }
             if pane.rate_limit.as_ref().is_some_and(|b| b.auto_switched_to.is_none()) {
                 w.state = "rate_limited";
@@ -1040,7 +1070,7 @@ impl App {
             if let Some(first) = w.initial.take() {
                 if w.chat_mismatch || parent != Some(first.parent_generation) || now >= first.deadline {
                     w.pause_unsent(t("Task not sent. Check the parent session and model before resuming."));
-                } else if w.chat_ready && !w.manual && w.question.is_none() && w.state == "ready" {
+                } else if w.chat_ready && w.question.is_none() && w.state == "ready" {
                     w.job.pending = false;
                     pending.push((id, first.text));
                 } else {
@@ -1056,8 +1086,13 @@ impl App {
         }
         if changed { self.mark_dirty(); ctx.request_repaint(); }
         for (id, text) in pending {
-            if let Err(reason) = self.assign_chat_worker(id, &text, true) {
-                self.team.update(id, "blocked", Some(reason), None);
+            if let Err(reason) = self.assign_chat_worker(id, &text, true)
+                && let Some(w) = self.team.workers.get_mut(&id)
+            {
+                w.job.pending = true;
+                w.pause_unsent(&reason);
+                self.team.inboxes.entry(w.link.parent).or_default().push(id, "paused", None);
+                self.mark_dirty();
             }
         }
     }
@@ -1067,7 +1102,6 @@ impl App {
     pub(crate) fn coordinate_children(&mut self) {
         let mut wake = BTreeMap::new();
         for (&id, w) in &self.team.workers {
-            if w.manual { continue; }
             let Some(key) = w.question.as_ref().filter(|q| q.answer.is_none()).map(|q| q.id.as_str())
                 .or_else(|| w.native.as_ref()?["question_id"].as_str()) else { continue };
             if w.notified.as_deref() == Some(key) { continue; }
@@ -1110,50 +1144,6 @@ impl App {
         self.actions.push(Action::FocusPane(child));
     }
 
-    pub(crate) fn toggle_child_control(&mut self, id: PaneId) {
-        if self.team.inline(id) || self.team.budget_hit(id) { return; }
-        let Some(w) = self.team.workers.get_mut(&id) else { return };
-        if w.state == "verifying" || (w.job.pending && !matches!(w.state, "failed" | "blocked")) || w.submit.is_some() || w.initial.is_some() || w.question.is_some() || self.answer_jobs.contains_key(&id) {
-            self.toast_err(t("Finish the pending message or question before changing control.").into());
-            return;
-        }
-        if w.manual && self.chats.get(&id).is_some_and(|c| c.turn_state.is_busy() || c.pending_approval.is_some() || c.pending_question.is_some()) {
-            self.toast_err(t("Finish the current turn before returning control.").into());
-            return;
-        }
-        if w.manual && (self.panes.get(&id).is_some_and(|p| p.input_draft)
-            || self.chats.get(&id).is_some_and(|c| !c.composer_text.is_empty() || !c.attachments.is_empty() || !c.queued_prompts.is_empty())) {
-            self.toast_err(t("Submit or clear the draft before returning control.").into());
-            return;
-        }
-        w.manual = !w.manual;
-        if w.manual { w.follow = None; w.job.resume = false; w.job.pending = false; w.job.prompt.clear(); }
-        let event = if w.manual { "user_control" } else { "parent_control" };
-        self.team.inboxes.entry(w.link.parent).or_default().push(id, event, None);
-        self.mark_dirty();
-        self.ctx.request_repaint();
-    }
-
-    pub(crate) fn send_worker_message(&mut self, ctx: &egui::Context, parent: PaneId, id: PaneId,
-        question: Option<&str>, text: &str) -> Result<(), String>
-    {
-        let owner = self.panes.get(&parent).filter(|p| p.is_live()).ok_or(t("Session closed"))?;
-        let pane = self.panes.get(&id).filter(|_| self.team.owns(parent, id))
-            .ok_or(t("Child session closed"))?;
-        if let Some(key) = question {
-            return self.answer_worker(ctx, parent, &json!({"id":id,"question_id":key,"answer":text})).map(|_| ());
-        }
-        let prompt = profiles::redact_secrets(text.trim(), &self.known_profile_secrets());
-        if prompt.is_empty() || !valid_prompt(&prompt) || !self.team.can_assign(pane) || self.answer_jobs.contains_key(&id) {
-            return Err(t("Check the task and wait until this child is ready.").into());
-        }
-        if pane.mode == tc_core::model::PaneMode::Chat {
-            return self.assign_chat_worker(id, &prompt, false);
-        }
-        self.team.workers.get_mut(&id).unwrap().paste(ctx, pane, owner.generation, &prompt)?;
-        Ok(())
-    }
-
     // Native chat has no PTY. Its authenticated driver must still be present.
     fn active_team_client(&self, id: PaneId, token: &str) -> Option<&Pane> {
         self.panes.get(&id).filter(|p| {
@@ -1167,9 +1157,6 @@ impl App {
         let Some(parent) = self.team.link(id).map(|l| l.parent) else {
             return send(reply, Err("Only a worker may ask its parent.".into()));
         };
-        if !self.team.read_only(id) {
-            return send(reply, Err("The user controls this child. Ask in the conversation.".into()));
-        }
         let child = &self.panes[&id];
         let Some(owner) = self.panes.get(&parent).filter(|p| p.is_live()) else {
             return send(reply, Err("Parent is no longer available.".into()));
@@ -1222,7 +1209,6 @@ impl App {
         if answer.as_deref().is_some_and(|s| !question_text(s)) { return Err("Invalid answer text.".into()); }
         let answer = answer.map(|s| profiles::redact_secrets(&s, &self.known_profile_secrets()));
         let w = self.team.workers.get_mut(&id).unwrap();
-        if w.manual { return Err("The user controls this child.".into()); }
         if w.mismatch() || self.answer_jobs.contains_key(&id) { return Err("Check model or pending answer first.".into()); }
         if let Some(q) = &mut w.question {
             if q.id != question_id || q.generations != (owner.generation, child.generation) || q.expires <= Instant::now()
@@ -1303,7 +1289,7 @@ impl App {
         for (&id, w) in &mut self.team.workers {
             let Some(pane) = self.panes.get_mut(&id) else { continue };
             if pane.mode == tc_core::model::PaneMode::Chat {
-                let token = self.chats.get(&id).filter(|c| !w.manual && w.question.is_none()
+                let token = self.chats.get(&id).filter(|c| w.question.is_none()
                     && !w.mismatch() && c.agent == w.link.provider && c.driver_ready)
                     .and_then(|c| c.active_question_id());
                 if let Some(token) = token {
@@ -1315,7 +1301,7 @@ impl App {
                 }
                 continue;
             }
-            if w.manual || w.question.is_some() || pane.tracker.status != Status::NeedsInput || !pane.alive()
+            if w.question.is_some() || pane.tracker.status != Status::NeedsInput || !pane.alive()
                 || pane.tracker.agent != Some(w.link.provider) || self.answer_jobs.contains_key(&id)
                 || !matches!(w.link.provider, AgentKind::Claude | AgentKind::Antigravity)
             {
@@ -1444,9 +1430,19 @@ impl App {
             return send(reply, Err("Only a live TernaryCode session can use session tools.".into()));
         }
         let pane = &self.panes[&id];
+        let native_only = self.chats.get(&id).is_some_and(|c| c.native_delegation);
         if call.call == "agent_role" {
-            let _ = reply.send(json!({"worker":self.team.link(id).is_some()}));
+            let _ = reply.send(json!({"worker":self.team.read_only(id), "native_only":native_only}));
             return;
+        }
+        if native_only {
+            return send(reply, Err("This session uses provider subagents. TernaryCode delegation is disabled.".into()));
+        }
+        if self.team.read_only(id) && !matches!(call.call.as_str(), "agent_report" | "agent_ask") {
+            return send(reply, Err("Only the main session can manage delegation. Ask your parent for help.".into()));
+        }
+        if self.team.detached.contains_key(&id) {
+            return send(reply, Err("Parent session closed. This worker is read only.".into()));
         }
         let mut legacy = false;
         if !call.discovery_tools && call.call == "agent_status" && call.args.as_object().is_some_and(|a| a.is_empty())
@@ -1509,6 +1505,7 @@ impl App {
             "agent_branch" => Err("Branches are manual only. Use New branch session in the session menu.".into()),
             "agent_ask" => return self.ask_parent(ctx, id, args, reply),
             "agent_answer" => self.answer_worker(ctx, id, args),
+            "agent_queue" => self.schedule_worker(id, args),
             "agent_status" => {
                 let after = args["after"].as_u64();
                 let wait = args["wait_seconds"].as_u64().unwrap_or(0).min(30);
@@ -1568,9 +1565,6 @@ impl App {
                 else {
                     return send(reply, Err("Not a direct child of this session.".into()));
                 };
-                if !self.team.read_only(child) && call.call != "agent_focus" {
-                    return send(reply, Err("The user controls this child. Wait for control to return.".into()));
-                }
                 if call.call == "agent_focus" {
                     self.actions.push(Action::FocusPane(child));
                     Ok(json!({"focused":child}))
@@ -1621,7 +1615,13 @@ impl App {
     }
 
     fn worker_batch(&self, parent: PaneId, args: &Value) -> Result<(Batch, WorkerLink), String> {
-        if self.team.link(parent).is_some() {
+        if self.chats.get(&parent).is_some_and(|c| c.native_delegation) {
+            return Err("This session uses provider subagents. TernaryCode delegation is disabled.".into());
+        }
+        if self.chats.get(&parent).is_some_and(|c| c.stop_requested) {
+            return Err("Parent is stopping. No new assignments accepted.".into());
+        }
+        if self.team.read_only(parent) {
             return Err("A child cannot create nested workers. Report back to the parent.".into());
         }
         if self.panes.get(&parent).is_some_and(|pane| pane.branch.is_some()) {
@@ -1632,7 +1632,9 @@ impl App {
         for task in &mut batch.tasks {
             task.budget.apply_default(&self.settings.delegation);
         }
-        let link = batch.validate(parent, self.team.children(parent).count())?;
+        let occupied = self.team.workers.iter().filter(|(id,w)| w.job.pending
+            || w.occupies_slot(self.chats.get(id).is_some_and(|c| c.turn_state.is_busy()))).count();
+        let link = batch.validate(parent, occupied)?;
         for task in &mut batch.tasks {
             if task.after.iter().any(|&id| !self.team.owns(parent,id)) {
                 return Err("Only open children of this parent can be prerequisites.".into());
@@ -1642,15 +1644,13 @@ impl App {
                 task.route = Some(policy::classify(&task.prompt).into());
             }
         }
-        if self.team.workers.len() + batch.tasks.len() > MAX_TOTAL {
-            return Err("Close finished worker sessions before starting more.".into());
-        }
         Ok((batch, link))
     }
 
     fn spawn_workers(&mut self, ctx: &egui::Context, call: &CallMsg, catalog: &Catalog, target: Target, trees: Option<&mut checkout::Checkouts>) -> Result<Value, String> {
         let parent = call.pane;
         let (batch, mut link) = self.worker_batch(parent, &call.args)?;
+        let effort_limit = self.effort_limit(parent).map(str::to_owned);
         let owner = &self.panes[&parent];
         let parent_generation = owner.generation;
         let profile_id = target.profile.as_ref().map(|p| p.id.clone());
@@ -1676,6 +1676,11 @@ impl App {
                 selected.effort = level;
                 validate_options(&selected)?;
             }
+            if tc_chat::supported(selected.provider) {
+                guard::check_provider(&self.settings.delegation, selected.provider)?;
+            }
+            let (_, effort) = model_catalog::chat_selection(selected.provider, selected.model.as_deref(), selected.effort.as_deref());
+            guard::check_effort(effort_limit.as_deref(), effort, false)?;
             Ok::<_,String>(selected)
         }).collect::<Result<_,_>>()?;
         validate_options(&link)?;
@@ -1715,10 +1720,15 @@ impl App {
         let estimates: Vec<_> = batch.tasks.iter().zip(&links).enumerate().map(|(index, (task, link))| {
             let (tokens, usd) = task.estimate(limits);
             json!({"workspace":trees.describe(index, task),"title":task.title,"route":task.route,"model":link.model,"effort":link.effort,
+                "effort_limit":self.effort_limit(parent),"delegation_guard":if guard::driver_controls(agent) { "driver_controls" } else { "monitored" },
                 "expected_tokens":tokens,"estimated_usd":usd,"after":task.after,"depends_on":task.depends_on})
         }).collect();
         if batch.preview {
+            let cost: Option<f64> = estimates.iter().map(|row| row["estimated_usd"].as_f64()).sum();
+            let remaining = (limits.daily_usd > 0.0).then(|| (limits.daily_usd - self.team.usage.usd).max(0.0));
             return Ok(json!({"preview":true, "created":[], "tasks":estimates,
+                "estimated_batch_usd":cost, "daily_remaining_usd":remaining,
+                "estimate_over_daily":cost.zip(remaining).map(|(cost, left)| cost > left),
                 "recovery_enabled":limits.recover,"usage":self.team.usage,"parallel":limits.parallel.clamp(1,MAX_TOTAL),
                 "daily_usd":limits.daily_usd}));
         }
@@ -1824,9 +1834,12 @@ mod tests {
             assert_eq!(team.child_mode(2, Claude, &chats), Some("dontAsk"));
             assert_eq!(team.child_mode(2, Codex, &chats), Some("on-request"));
         }
-        team.workers.get_mut(&2).unwrap().manual = true;
-        assert!(!team.read_only(2));
-        assert_eq!(team.child_mode(2, Claude, &chats), Some("default"));
+        let worker = team.workers.get_mut(&2).unwrap();
+        worker.restore_job(Some(&json!({"manual":true,"resume":true,"state":"working","prompt":"old"})), true);
+        assert!(team.read_only(2));
+        assert_eq!(team.state(2), Some("interrupted"));
+        assert_eq!(team.child_mode(2, Claude, &chats), Some("dontAsk"));
+        assert_eq!(team.checkpoint(2, &[]).unwrap()["resume"], false);
         chats.get_mut(&1).unwrap().mode = Some("plan".into());
         assert!(team.read_only(3));
         assert_eq!(team.child_mode(3, Codex, &chats), Some("plan"));
@@ -1836,6 +1849,55 @@ mod tests {
         assert_eq!(worker.state, "failed");
         assert_eq!(worker.error.as_deref(), Some("permission_required"));
         assert!(worker.report.as_deref().unwrap().contains("permission"));
+    }
+
+    #[test]
+    fn blocked_delegation_is_not_retried_or_overwritten_by_disconnect() {
+        let mut team = following_team();
+        let job = &mut team.workers.get_mut(&2).unwrap().job;
+        job.retry_limit = 2;
+        job.resume = true;
+        job.prompt = "attempt nested".into();
+        team.turn_ended(2, Some("nested_delegation"));
+        team.turn_ended(2, Some("provider"));
+        team.turn_ended(2, None);
+        let worker = &team.workers[&2];
+        assert_eq!(worker.error.as_deref(), Some("nested_delegation"));
+        assert_eq!(worker.state, "failed");
+        assert_eq!(worker.job.retry_limit, 0);
+        assert!(!worker.job.resume && worker.job.prompt.is_empty());
+    }
+
+    #[test]
+    fn a_new_conversation_in_the_same_parent_pane_cannot_reclaim_detached_workers() {
+        let mut team = following_team();
+        team.remove(1);
+        let saved = HashMap::from([
+            (1, PaneSave { id: 1, ..Default::default() }),
+            (2, PaneSave { id: 2, worker: team.saved_link(2).cloned(),
+                worker_job: team.checkpoint(2, &[]), ..Default::default() }),
+        ]);
+        let mut project = Project::from_save(&serde_json::from_value(json!({
+            "id":1, "name":"project", "path":"/work"
+        })).unwrap());
+        for id in [1, 2] {
+            project.tabs.push(Tab { layout: Layout::Pane(id), focused: id, title: None, zoomed: None });
+        }
+        let mut restored = Team::default();
+        restored.restore(&project, &saved, &HashSet::new(), true);
+        assert!(restored.read_only(2));
+        assert!(!restored.owns(1, 2));
+        assert!(restored.detached_worker(2));
+    }
+
+    #[test]
+    fn unexpected_pause_notifies_parent_once() {
+        let mut team = following_team();
+        let w = team.workers.get_mut(&2).unwrap();
+        w.state = "paused";
+        w.job.issue = Some("Missing dependency".into());
+        assert_eq!(team.take_results(1, Some(17)), [2]);
+        assert!(team.take_results(1, Some(17)).is_empty());
     }
 
     #[test]
@@ -1898,6 +1960,23 @@ mod tests {
     }
 
     #[test]
+    fn history_never_reserves_slots_and_followups_obey_both_limits() {
+        let link = batch().validate(1, 0).unwrap();
+        let mut capacity = workflow::Capacity::new(10);
+        for state in ["done", "failed", "blocked", "ready", "interrupted", "unreported", "queued", "paused"] {
+            let worker = Worker::new(link.clone(), state);
+            assert!(!worker.occupies_slot(false));
+        }
+        // A report may arrive before the provider's actual end of turn.
+        assert!(Worker::new(link, "done").occupies_slot(true));
+        for _ in 0..8 { assert!(capacity.reserve(1)); }
+        assert!(!capacity.reserve(1));
+        assert!(capacity.reserve(2));
+        assert!(capacity.reserve(2));
+        assert!(!capacity.reserve(3));
+    }
+
+    #[test]
     fn validates_the_whole_batch_before_launching() {
         let mut b = batch();
         let link = b.validate(1, 5).unwrap();
@@ -1905,7 +1984,8 @@ mod tests {
         assert!(cmd.starts_with("claude --model sonnet --effort high "));
         assert_eq!(worker_program(&link, r#""/My Tools/claude" --model 'opus' --effort=low --debug"#),
             r#""/My Tools/claude" --debug --model sonnet --effort high"#);
-        assert!(b.validate(1, 6).is_err());
+        assert!(b.validate(1, 8).is_ok());
+        assert!(b.validate(1, MAX_TOTAL-2).is_err());
         b.tasks[2].prompt.clear();
         assert!(b.validate(1, 0).is_ok());
         b.tasks[2].title.clear();
@@ -2007,6 +2087,9 @@ mod tests {
         assert_eq!(team.inboxes[&1].events.back().unwrap()["state"], "closed");
         team.remove(1);
         assert_eq!(team.link(4), None);
+        assert!(team.read_only(4));
+        team.remove(4);
+        assert!(!team.read_only(4));
         assert!(team.owns(2, 5));
     }
 }

@@ -303,6 +303,7 @@ def parent(folder):
     batch = call("agent_spawn", provider="codex", tasks=tasks)
     assert all(w["model"] == MODEL and w["effort"] == "low" for w in batch["workers"])
     workers = batch["workers"]
+    call("agent_queue", id=workers[1]["id"], action="pause")
     call("agent_focus", id=workers[1]["id"])
     dirs = [Path(w["cwd"]).resolve() for w in workers]
     assert len(set(dirs + [project])) == 3
@@ -381,7 +382,7 @@ def run(recover=False, case=None):
         (folder / "recover").touch()
         steps.append("quit")
     else:
-        steps = steps[:4] + ["wait-shown worker-control:6", "click worker-control:6",
+        steps = steps[:4] + ["wait-shown worker-read-only:6", "expect-hidden worker-control:6",
                              f"wait-file {folder}/finished", "sleep 1200", "shot paused", "quit"]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("TERNARYCODE_", "CODEX_"))}
     env.update(TERNARYCODE_DATA_DIR=str(data), TERNARYCODE_SHOT_DIR=str(folder),
@@ -431,11 +432,11 @@ def run(recover=False, case=None):
     jobs = {p["panes"][0]["id"]:p["panes"][0]["worker_job"] for p in children}
     assert jobs[4]["state"] == "done" and jobs[6]["state"] == "paused" and jobs[6]["pending"]
     env["TERNARYCODE_DEV_SCRIPT"] = ";; ".join([
-        "sleep 1400", "click session-pane:2", "sleep 1100", "click session-pane:6",
-        "wait-shown worker-control:6", "shot resumed", "click worker-control:6",
+        "sleep 1400", "click session-pane:2", "sleep 1100",
+        f"pane-input {shlex.join([sys.executable, str(Path(__file__).resolve()), '--resume-queued'])}\r",
+        "sleep 800", "click session-pane:6", "wait-shown worker-read-only:6", "shot resumed",
         f"wait-file {folder}/reported", "sleep 1300", "shot workers",
-        "click worker-control:6", "wait-shown chat-composer", "shot manual", "click worker-control:6",
-        "wait-hidden chat-composer", "click worker-parent:6", "sleep 500", "quit"])
+        "expect-hidden worker-control:6", "expect-hidden chat-composer", "click worker-parent:6", "sleep 500", "quit"])
     env["TERNARYCODE_DEV_WAIT"] = "35"
     with (folder / "restart").open("w") as out, subprocess.Popen([APP], cwd=project, env=env, stdout=out, stderr=out) as app:
         try:
@@ -454,11 +455,13 @@ def run(recover=False, case=None):
             if app.poll() is None:
                 app.kill()
     assert (folder / "reported").exists() and "DEVTEST DONE" in (folder / "restart").read_text(errors="replace")
-    print("PASS: worktrees, real edit, paused dependency, restart, report, manual control and workspace")
+    print("PASS: worktrees, real edit, paused dependency, restart, report, parent control and workspace")
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--recover"]:
+    if sys.argv[1:] == ["--resume-queued"]:
+        call("agent_queue", id=6, action="resume")
+    elif sys.argv[1:] == ["--recover"]:
         run(recover=True)
     elif len(sys.argv) == 2 and sys.argv[1] in ("--crash","--gates","--daily","--cleanup","--analytics","--mixed","--no-git"):
         run(case=sys.argv[1][2:])

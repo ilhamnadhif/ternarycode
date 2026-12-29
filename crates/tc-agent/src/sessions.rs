@@ -512,6 +512,10 @@ fn codex_session(path: &Path, project: &Path, project_canon: Option<&Path>, titl
     let mut lines = BufReader::new(f).lines().map_while(Result::ok);
     let meta: Value = serde_json::from_str(&lines.next()?).ok()?;
     let payload = &meta["payload"];
+    // Provider-owned threads are inspected through the parent, never resumed as main chats.
+    if payload["source"].get("subagent").is_some() || payload["source"] == "subagent" {
+        return None;
+    }
     let cwd = text(&payload["cwd"])?;
     if !same_folder_canon(Path::new(&cwd), project, project_canon) {
         return None;
@@ -3213,6 +3217,10 @@ mod tests {
         write(&root.join("sessions/2026/11/02/rollout-a.jsonl"), &(meta("aaa", "/work/shop") + "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"add tests\"}}\n"));
         write(&root.join("sessions/2026/11/05/rollout-b.jsonl"), &meta("bbb", "/work/shop"));
         write(&root.join("sessions/2026/11/06/rollout-c.jsonl"), &meta("ccc", "/elsewhere"));
+        write(&root.join("sessions/2026/11/06/rollout-child.jsonl"), concat!(
+            r#"{"type":"session_meta","payload":{"id":"child","cwd":"/work/shop","source":{"subagent":"review"}}}"#, "\n",
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"private task"}}"#, "\n"
+        ));
         // The same session in a second file.
         write(&root.join("sessions/2026/11/01/rollout-b2.jsonl"), &meta("bbb", "/work/shop"));
         age(&root.join("sessions/2026/11/01/rollout-b2.jsonl"), 900);

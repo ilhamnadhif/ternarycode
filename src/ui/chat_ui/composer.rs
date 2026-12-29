@@ -93,6 +93,7 @@ pub(super) struct Buttons {
     pub send: bool,
     pub steer: bool,
     pub stop: bool,
+    pub cancel_edit: bool,
 }
 
 pub(super) fn toolbar(ui: &Ui, pane: PaneId, c: &ChatSession, bar: Rect, tr: &mut ComposerTriggerRects,
@@ -114,7 +115,32 @@ pub(super) fn toolbar(ui: &Ui, pane: PaneId, c: &ChatSession, bar: Rect, tr: &mu
     let blocker = c.steer_prompt_blocker(&c.composer_text, &c.attachments);
     let blue = if p.is_dark() { Color32::from_rgb(46,115,237) } else { Color32::from_rgb(23,102,233) };
     let mut end = bar.right();
-    if running || !queue {
+    if let Some((index, _)) = &c.queue_edit {
+        // Keep save/cancel accessible even when the shelf is folded or pushed off screen.
+        let wide = bar.width() >= 330.0;
+        let save_w = if wide { 82.0 } else { side };
+        let save = centered(end-save_w,y,save_w,side);
+        let cancel = centered(save.left()-gap-side,y,side,side);
+        let response = button(ui,pane,&format!("chat-queue-save-{index}"),save,false)
+            .on_hover_text(t("Save queued message (Enter)"));
+        clicked.send = can_send && response.clicked();
+        pt.rect_filled(save,9,if can_send { blue } else { p.subtle });
+        let ink = if can_send { Color32::WHITE } else { p.text_faint };
+        pt.text(save.left_center()+vec2(side/2.0,0.0),Align2::CENTER_CENTER,icons::CHECK,style::icon_font(16.0),ink);
+        if wide { pt.text(save.left_center()+vec2(30.0,0.0),Align2::LEFT_CENTER,t("Save"),style::medium(12.0),ink); }
+        let response = button(ui,pane,&format!("chat-queue-cancel-{index}"),cancel,false)
+            .on_hover_text(t("Cancel editing (Esc)"));
+        clicked.cancel_edit = response.clicked();
+        pt.text(cancel.center(),Align2::CENTER_CENTER,icons::X,style::icon_font(16.0),if response.hovered() { p.text } else { fg });
+        end = cancel.left()-gap;
+        if running && end-bar.left() >= 105.0 {
+            let stop = centered(end-side,y,side,side);
+            let resp = button(ui,pane,"chat-stop",stop,false).on_hover_text(t("Stop turn and pause queue"));
+            pt.rect_filled(Rect::from_center_size(stop.center(),vec2(11.0,11.0)),2,if resp.hovered(){p.err}else{fg});
+            clicked.stop = resp.clicked();
+            end = stop.left()-gap;
+        }
+    } else if running || !queue {
         let r = centered(end-side,y,side,side);
         let resp = button(ui,pane,if running { "chat-stop" } else { "chat-send" },r,false);
         pt.rect_filled(r,9,if running || !can_send { p.subtle } else { blue });
@@ -132,7 +158,7 @@ pub(super) fn toolbar(ui: &Ui, pane: PaneId, c: &ChatSession, bar: Rect, tr: &mu
         }
         end = r.left()-gap-2.0;
     }
-    if queue {
+    if queue && c.queue_edit.is_none() {
         let keys = bar.width() >= 470.0;
         let mac = cfg!(target_os="macos");
         for secondary in [false, true] {
@@ -558,10 +584,15 @@ impl App {
 pub(super) enum QueueAction {
     Resume,
     Steer(usize),
+    Edit(usize),
+    Preview(std::path::PathBuf),
 }
 
-/// Editing and steering a queue row never borrow the composer's text or files.
-pub(super) fn queue_shelf(ui: &mut Ui, pane: PaneId, c: &mut ChatSession, rect: Rect, writable: bool) -> Option<QueueAction> {
+pub(super) const QUEUE_ROW: f32 = 42.0;
+
+pub(super) fn queue_shelf(ui: &mut Ui, pane: PaneId, c: &mut ChatSession, rect: Rect, writable: bool,
+    mut thumbnail: impl FnMut(&std::path::Path) -> Option<egui::TextureId>) -> Option<QueueAction>
+{
     let p = style::pal(ui);
     let pt = ui.painter_at(rect);
     let fill = if p.is_dark() && !style::is_translucent() { Color32::from_rgb(25,26,30) } else { dock_surface_fill(&p) };
@@ -575,7 +606,11 @@ pub(super) fn queue_shelf(ui: &mut Ui, pane: PaneId, c: &mut ChatSession, rect: 
     let fg = if paused { p.warn } else { p.text };
     let mut action = None;
     let mut right = rect.right()-6.0;
-    if paused {
+    if let Some((i, _)) = &c.queue_edit {
+        let label = crate::i18n::tf("Editing #{}", &[&(i+1).to_string()]);
+        let r = pt.text(pos2(right-7.0,y),Align2::RIGHT_CENTER,label,style::semibold(12.0),p.accent_text);
+        right = r.left();
+    } else if paused {
         let full = rect.width() > 278.0;
         let w = if full { 118.0 } else { 28.0 };
         let r = centered(right-w,y,w,28.0);
@@ -620,34 +655,55 @@ pub(super) fn queue_shelf(ui: &mut Ui, pane: PaneId, c: &mut ChatSession, rect: 
     rows.set_clip_rect(ui.clip_rect().intersect(area));
     let scroll = ScrollArea::vertical().id_salt(("chat-queue",pane)).auto_shrink([false,false]).min_scrolled_height(1.0);
     let mut remove = None;
-    let mut finish = None;
-    crate::ui::kit::show_rows(scroll,&mut rows,35.0,c.queued_prompts.len(),|ui, range| {
+    crate::ui::kit::show_rows(scroll,&mut rows,QUEUE_ROW,c.queued_prompts.len(),|ui, range| {
         for ix in range {
             let q = &c.queued_prompts[ix];
-            let (r,_) = ui.allocate_exact_size(vec2(ui.available_width(),35.0),Sense::hover());
+            let (r,_) = ui.allocate_exact_size(vec2(ui.available_width(),QUEUE_ROW),Sense::hover());
+            if !ui.is_rect_visible(r) { continue; }
             let pt = ui.painter_at(r);
             let editing = c.queue_edit.as_ref().is_some_and(|(i,_)| *i==ix);
             if editing || ui.rect_contains_pointer(r) { pt.rect_filled(r.shrink2(vec2(0.0,2.0)),7,p.hover); }
             let y = r.center().y;
             pt.text(r.left_center()+vec2(15.0,0.0),Align2::CENTER_CENTER,(ix+1).to_string(),style::mono(11.0),p.text_faint);
             let mut x = r.left()+31.0;
-            if !q.attachments.is_empty() && r.width() > 170.0 {
-                pt.text(pos2(x+6.0,y),Align2::CENTER_CENTER,icons::FILE,style::icon_font(14.0),p.text_muted);
-                x += 19.0;
+            let files = if editing { &c.attachments } else { &q.attachments };
+            let text = if editing { &c.composer_text } else { &q.text };
+            let preview_count = if r.width() > 440.0 { 3 } else if r.width() > 285.0 { 2 } else { 1 };
+            let mut shown = 0;
+            for (n, file) in files.iter().enumerate().filter(|(_,a)| a.is_image).take(preview_count) {
+                let Some(texture) = thumbnail(&file.path) else { continue };
+                let thumb = centered(x,y,32.0,32.0);
+                let resp = button(ui,pane,&format!("chat-queue-image-{ix}-{n}"),thumb,false)
+                    .on_hover_text(&file.display_name);
+                paint_rounded_image(&pt,thumb,texture,CornerRadius::same(6));
+                pt.rect_stroke(thumb,6,Stroke::new(1.0,if resp.hovered() { p.accent } else { p.border }),StrokeKind::Inside);
+                if resp.clicked() { action = Some(QueueAction::Preview(file.path.clone())); }
+                x += 36.0;
+                shown += 1;
             }
+            if files.len() > shown && r.width() > 190.0 {
+                let label = if shown == 0 { files.len().to_string() } else { format!("+{}",files.len()-shown) };
+                let badge = centered(x,y,34.0,24.0);
+                pt.rect_filled(badge,5,p.subtle);
+                if shown == 0 { pt.text(badge.left_center()+vec2(9.0,0.0),Align2::CENTER_CENTER,icons::FILE,style::icon_font(13.0),p.text_muted); }
+                pt.text(badge.center()+vec2(if shown==0 {7.0} else {0.0},0.0),Align2::CENTER_CENTER,label,style::medium(11.0),p.text_muted);
+                ui.interact(badge,Id::new(("queue-files",pane,ix)),Sense::hover())
+                    .on_hover_text(files.iter().map(|f| f.display_name.as_str()).collect::<Vec<_>>().join("\n"));
+                x += 38.0;
+            }
+            if shown > 0 { x += 4.0; }
             let close = centered(r.right()-30.0,y,27.0,27.0);
             let edit = centered(close.left()-30.0,y,27.0,27.0);
-            let mut end = edit.left();
+            let mut end = if c.queue_edit.is_some() { r.right()-8.0 } else { edit.left() };
             if pending == Some(ix) {
                 end -= 27.0;
                 crate::ui::status::paint_spinner(&pt,pos2(end+12.0,y),13.0,p.accent_text);
-            } else if writable && c.capabilities.supports_steer && !editing {
+            } else if writable && c.capabilities.supports_steer && c.queue_edit.is_none() {
                 let full = r.width() >= 270.0;
                 let w = if full { 60.0 } else { 26.0 };
                 let steer = centered(end-w-3.0,y,w,25.0);
                 end = steer.left();
-                let blocked = if c.queue_edit.is_some() { Some(t("Finish editing the queue first.")) }
-                    else { c.steer_prompt_blocker(&q.text, &q.attachments) };
+                let blocked = c.steer_prompt_blocker(&q.text, &q.attachments);
                 let color = if let Some(reason) = blocked {
                     ui.interact(steer,Id::new(("queue-steer-disabled",pane,ix)),Sense::hover()).on_hover_text(reason);
                     #[cfg(debug_assertions)]
@@ -670,43 +726,20 @@ pub(super) fn queue_shelf(ui: &mut Ui, pane: PaneId, c: &mut ChatSession, rect: 
                     if resp.hovered() { color } else { p.text_faint });
                 resp.clicked()
             };
-            if let Some((_,text)) = c.queue_edit.as_mut().filter(|(i,_)| *i==ix) {
-                let id = Id::new(("queue-input",pane,ix));
-                let focused = ui.memory(|m| m.has_focus(id));
-                let cancel = (focused || ui.memory(|m| m.had_focus_last_frame(id)))
-                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE,Key::Escape));
-                let save = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE,Key::Enter));
-                let mut field = ui.new_child(UiBuilder::new().max_rect(body));
-                field.set_clip_rect(ui.clip_rect().intersect(body));
-                field.put(body,TextEdit::singleline(text).id(id).font(FontId::proportional(13.0))
-                    .frame(egui::Frame::NONE).desired_width(body.width()));
-                pt.hline(body.x_range(),body.bottom(),Stroke::new(1.0,p.accent));
-                if row_button(ui,"cancel",close,icons::X,t("Cancel"),p.text) || cancel {
-                    finish = Some(false);
-                } else if (row_button(ui,"save",edit,icons::CHECK,t("Save"),p.accent_text) || save)
-                    && (!text.trim().is_empty() || !q.attachments.is_empty())
-                {
-                    finish = Some(true);
-                }
-            } else {
-                let label = if q.text.is_empty() { q.attachments.first().map_or(t("Attachment"),|a| a.display_name.as_str()) } else { &q.text };
-                truncated_label(&pt,body.left_center(),body.width(),label,FontId::proportional(13.0),p.text);
-                if c.queue_edit.is_none() && pending.is_none() {
-                    let text = ui.interact(body,Id::new(("queue-label",pane,ix)),Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label);
-                    if row_button(ui,"remove",close,icons::X,t("Remove from queue"),p.err) {
-                        remove = Some(ix);
-                    } else if row_button(ui,"edit",edit,icons::PENCIL_SIMPLE,t("Edit queued message"),p.text) || text.clicked() {
-                        c.queue_edit = Some((ix,q.text.clone()));
-                        ui.memory_mut(|m| m.request_focus(Id::new(("queue-input",pane,ix))));
-                    }
+            let label = text.trim().lines().next().filter(|s| !s.is_empty())
+                .unwrap_or_else(|| files.first().map_or(t("Attachment"),|a| a.display_name.as_str()));
+            truncated_label(&pt,body.left_center(),body.width(),label,FontId::proportional(13.0),if editing { p.accent_text } else { p.text });
+            if writable && c.queue_edit.is_none() && pending.is_none() && c.dictation.is_none() && c.worktree_prompt.is_none() {
+                let resp = ui.interact(body,Id::new(("queue-label",pane,ix)),Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if text.is_empty() { label } else { text });
+                if row_button(ui,"remove",close,icons::X,t("Remove from queue"),p.err) {
+                    remove = Some(ix);
+                } else if row_button(ui,"edit",edit,icons::PENCIL_SIMPLE,t("Edit queued message"),p.text) || resp.clicked() {
+                    action = Some(QueueAction::Edit(ix));
                 }
             }
         }
     });
     if let Some(ix) = remove { c.queued_prompts.remove(ix); }
-    if let Some(save) = finish && let Some((ix,text)) = c.queue_edit.take() && save {
-        c.queued_prompts[ix].text = text.trim().to_owned();
-    }
     action
 }

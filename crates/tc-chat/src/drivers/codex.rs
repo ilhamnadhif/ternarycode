@@ -123,6 +123,7 @@ pub async fn run(
     let mut active_text_item_id: Option<String> = None;
     let mut streamed_text_ids: HashSet<String> = HashSet::new();
     let mut started_tool_ids: HashSet<String> = HashSet::new();
+    let mut children = HashSet::new();
     let mut assistant_block_open = false;
     let mut emitted_turn_thinking = false;
     let mut last_turn_usage: Option<TurnMetrics> = None;
@@ -597,7 +598,15 @@ pub async fn run(
                     if let (Some(ours), Some(sender)) = (thread_id.as_deref(), params["threadId"].as_str())
                         && sender != ours
                     {
+                        if children.contains(sender) {
+                            child_notification(sender, method, params, &emit);
+                        }
                         continue;
+                    }
+                    if matches!(method, "item/started" | "item/completed") && params["item"]["type"] == "collabAgentToolCall" {
+                        for id in receiver_ids(&params["item"]) {
+                            if children.len() < 128 { children.insert(id.to_owned()); }
+                        }
                     }
                     match method {
                         "thread/settings/updated" => {
@@ -907,7 +916,7 @@ pub async fn run(
                     break;
                 };
                 match cmd {
-                    ChatCommand::SendPrompt { text, attachments, model, effort, mode, no_approval } => {
+                    ChatCommand::SendPrompt { text, attachments, model, effort, mode, no_approval, .. } => {
                         if let Some(m) = model.clone() { current_model = Some(m.clone()); cfg.model = Some(m); }
                         if let Some(e) = effort.clone() { current_effort = Some(e.clone()); cfg.effort = Some(e); }
                         if let Some(md) = mode.clone() { current_mode = Some(md.clone()); cfg.mode = Some(md); }
@@ -1322,12 +1331,41 @@ fn extract_function_call_output_text(output: Option<&Value>) -> Option<String> {
     None
 }
 
+fn receiver_ids(item: &Value) -> impl Iterator<Item = &str> {
+    item["receiverThreadIds"].as_array().into_iter().flatten().filter_map(Value::as_str)
+        .chain(item["agentsStates"].as_object().into_iter().flat_map(|map| map.keys().map(String::as_str)))
+        .filter(|id| !id.is_empty())
+}
+
+fn child_notification(thread: &str, method: &str, params: &Value, emit: &impl Fn(ChatEvent)) {
+    let item = &params["item"];
+    let (status, message) = match method {
+        "turn/started" => (Some("running"), None),
+        "turn/completed" => (params["turn"]["status"].as_str(), params["turn"]["error"]["message"].as_str()),
+        "item/completed" if item["type"] == "agentMessage" && item["phase"] == "final_answer" =>
+            (None, item["text"].as_str()),
+        "item/started" => {
+            let step = match item["type"].as_str() {
+                Some("commandExecution") => "commandExecution",
+                Some("fileChange") => "fileChange",
+                Some("webSearch") => "webSearch",
+                Some("mcpToolCall" | "dynamicToolCall") => item["tool"].as_str().unwrap_or("Tool"),
+                _ => return,
+            };
+            emit(ChatEvent::SubagentActivity { thread: thread.into(), step: Some(step.into()), model: None });
+            return;
+        }
+        _ => return,
+    };
+    emit(ChatEvent::Subagent { thread: thread.into(), task: None, status: status.map(str::to_owned),
+        message: message.map(|s| s.chars().take(1600).collect()) });
+}
+
 fn emit_subagents(item: &Value, emit: &impl Fn(ChatEvent)) {
     let states = &item["agentsStates"];
-    let ids = item["receiverThreadIds"].as_array().into_iter().flatten().filter_map(Value::as_str)
-        .chain(states.as_object().into_iter().flat_map(|map| map.keys().map(String::as_str)));
+    let ids = receiver_ids(item);
     let mut seen = HashSet::new();
-    for thread in ids.filter(|id| !id.is_empty() && seen.insert(*id)) {
+    for thread in ids.filter(|id| seen.insert(*id)) {
         let state = &states[thread];
         let task = (item["tool"] == "spawnAgent").then(|| item["prompt"].as_str()).flatten();
         emit(ChatEvent::Subagent {
@@ -1752,6 +1790,24 @@ fn parse_codex_skills(result: &Value) -> Vec<SlashCommand> {
 #[cfg(test)]
 mod subagent_tests {
     use super::*;
+
+    #[test]
+    fn child_events_only_expose_tool_names_and_final_answers() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let emit = |e| events.borrow_mut().push(e);
+        child_notification("a", "item/started", &json!({"item":{"type":"reasoning"}}), &emit);
+        child_notification("a", "item/started", &json!({"item":{"type":"commandExecution","command":"private"}}), &emit);
+        for phase in ["commentary", "final_answer"] {
+            child_notification("a", "item/completed",
+                &json!({"item":{"type":"agentMessage","phase":phase,"text":phase}}), &emit);
+        }
+        child_notification("a", "turn/completed", &json!({"turn":{"status":"completed"}}), &emit);
+        assert!(matches!(events.into_inner().as_slice(), [
+            ChatEvent::SubagentActivity { thread, step: Some(step), .. },
+            ChatEvent::Subagent { message: Some(answer), .. },
+            ChatEvent::Subagent { status: Some(status), .. },
+        ] if thread == "a" && step == "commandExecution" && answer == "final_answer" && status == "completed"));
+    }
 
     #[test]
     fn one_update_per_receiver_with_provider_status_only() {

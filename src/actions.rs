@@ -372,6 +372,7 @@ pub enum Action {
     ChatSteer { pane: PaneId, text: String },
     /// Stops/interrupts the active turn in a hybrid Chat pane.
     ChatStop(PaneId),
+    StopDelegatedWork(PaneId),
     /// Selects a model inside a hybrid Chat pane.
     ChatSelectModel { pane: PaneId, model: String },
     /// Selects a reasoning effort level inside a hybrid Chat pane.
@@ -400,7 +401,6 @@ pub enum Action {
     ChatPickAttachment(PaneId),
     ChatNewSession(PaneId),
     ChatCompact(PaneId),
-    ChatPasteClipboard(PaneId),
     /// Retries / regenerates the last user prompt in a Chat pane.
     ChatRetry(PaneId),
     /// Opens (or toggles) the in-Chat Session Switcher popover and refreshes recent sessions.

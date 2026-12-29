@@ -2,6 +2,8 @@
 //! paginated `git log`, per-commit changed files and diffs, non-interactive `git fetch`,
 //! and live open Pull Request / Merge Request listing via `gh` and `glab`.
 
+pub(crate) mod ci;
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -21,6 +23,7 @@ pub enum HistoryTab {
     Commits,
     PullRequests,
     Issues,
+    Ci,
 }
 
 /// How many commits each page of `git log` loads.
@@ -47,6 +50,8 @@ pub struct History {
     pub query: String,
     pr_query: String,
     issue_query: String,
+    ci_query: String,
+    pub(crate) ci: ci::Monitor,
     /// Query that was sent to `git log` (empty = full branch history).
     pub active_query: String,
     pub selected: usize,
@@ -101,6 +106,7 @@ impl History {
             HistoryTab::Commits => &self.query,
             HistoryTab::PullRequests => &self.pr_query,
             HistoryTab::Issues => &self.issue_query,
+            HistoryTab::Ci => &self.ci_query,
         }
     }
 
@@ -109,6 +115,7 @@ impl History {
             HistoryTab::Commits => self.query = query,
             HistoryTab::PullRequests => self.pr_query = query,
             HistoryTab::Issues => self.issue_query = query,
+            HistoryTab::Ci => self.ci_query = query,
         }
     }
 
@@ -125,6 +132,8 @@ impl History {
             query: String::new(),
             pr_query: String::new(),
             issue_query: String::new(),
+            ci_query: String::new(),
+            ci: Default::default(),
             active_query: String::new(),
             selected: 0,
             files_loading: false,
@@ -173,6 +182,7 @@ impl History {
 
 /// Background messages delivered back to the UI thread for Commit History & Forge PRs/MRs.
 pub enum HistoryMsg {
+    Ci { load: u64, id: Option<u64>, result: Result<ci::Response, GhError> },
     Log {
         load: u64,
         root: PathBuf,
@@ -576,6 +586,9 @@ impl App {
     /// Handles background messages from [`HistoryMsg`].
     pub fn on_history_msg(&mut self, msg: HistoryMsg) {
         match msg {
+            HistoryMsg::Ci { load, id, result } => {
+                if let Some(h) = self.history.as_mut() { h.ci.receive(load,id,result); }
+            }
             HistoryMsg::Log { load, root, append, result } => {
                 let Some(h) = self.history.as_mut() else { return };
                 if h.load != load {

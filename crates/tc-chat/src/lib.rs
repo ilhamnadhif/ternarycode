@@ -93,6 +93,7 @@ for line in sys.stdin:
                 mode: None, bypass_permissions: false,
             }, move |e| out.lock().unwrap().push(e));
             assert!(handle.send(ChatCommand::SendPrompt {
+                human_input: false,
                 no_approval: false,
                 text: "queued".into(), attachments: Vec::new(), model: None, effort: None, mode: None,
             }));
@@ -168,6 +169,7 @@ for line in sys.stdin:
 
         wait_for(&events, |evs| evs.iter().any(|e| matches!(e, ChatEvent::Ready { .. }))).await;
         handle.send(ChatCommand::SendPrompt {
+            human_input: false,
             no_approval: false,
             text: "run tests".into(),
             attachments: vec![],
@@ -251,6 +253,7 @@ for line in sys.stdin:
 
         wait_for(&events, |evs| evs.iter().any(|e| matches!(e, ChatEvent::Ready { models, .. } if models[0].id == "gpt-6-luna"))).await;
         handle.send(ChatCommand::SendPrompt {
+            human_input: false,
             no_approval: false,
             text: "check clippy".into(),
             attachments: vec![],
@@ -346,6 +349,7 @@ for line in sys.stdin:
 
         wait_for(&events, |evs| evs.iter().any(|e| matches!(e, ChatEvent::Ready { session_id: Some(s), efforts, .. } if s == "acp_ses_42" && efforts.len() == 2))).await;
         handle.send(ChatCommand::SendPrompt {
+            human_input: false,
             no_approval: false,
             text: "hello acp".into(),
             attachments: vec![],
@@ -423,6 +427,7 @@ for line in sys.stdin:
 
         // Send a prompt immediately BEFORE `initialize` replies (simulates typing right after switching accounts).
         handle.send(ChatCommand::SendPrompt {
+            human_input: false,
             no_approval: false,
             text: "continue on account 2".into(),
             attachments: vec![],
@@ -487,6 +492,7 @@ for line in sys.stdin:
 
         // Send prompt immediately before `session/load` completes.
         handle.send(ChatCommand::SendPrompt {
+            human_input: false,
             no_approval: false,
             text: "continue under agy2".into(),
             attachments: vec![],
@@ -564,6 +570,7 @@ for line in sys.stdin:
 
         for (idx, mode) in [(1usize, "on-request"), (2, "plan"), (3, "never"), (4, "untrusted"), (5, "plan"), (6, "on-request"), (7, "on-request")] {
             handle.send(ChatCommand::SendPrompt {
+                human_input: false,
                 no_approval: matches!(idx, 5 | 6),
                 text: format!("turn {idx}"),
                 attachments: vec![],
@@ -676,6 +683,7 @@ for line in sys.stdin:
         wait_for(&events, |evs| evs.iter().any(|e| matches!(e, ChatEvent::Ready { .. }))).await;
 
         handle.send(ChatCommand::SendPrompt {
+            human_input: false,
             no_approval: false,
             text: "git pull".into(),
             attachments: vec![],
@@ -700,6 +708,7 @@ for line in sys.stdin:
 
         let before_t2 = events.lock().unwrap().len();
         handle.send(ChatCommand::SendPrompt {
+            human_input: false,
             no_approval: false,
             text: "git pull again".into(),
             attachments: vec![],
@@ -1061,6 +1070,7 @@ for line in sys.stdin:
 
         wait_for(&events, |evs| evs.iter().any(|e| matches!(e, ChatEvent::Ready { .. }))).await;
         handle.send(ChatCommand::SendPrompt {
+            human_input: false,
             no_approval: false,
             text: "run tests".into(),
             attachments: vec![],
@@ -1090,6 +1100,7 @@ for line in sys.stdin:
         handle.send(ChatCommand::SetMode("plan".into()));
         handle.send(ChatCommand::SetBypass(false));
         handle.send(ChatCommand::SendPrompt {
+            human_input: false,
             no_approval: false,
             text: "draft plan".into(),
             attachments: vec![],
@@ -1246,6 +1257,7 @@ for line in sys.stdin:
 
         // Turn 1 in Bypass -> auto-approved with zero ApprovalRequested events.
         handle.send(ChatCommand::SendPrompt {
+            human_input: false,
             no_approval: false,
             text: "run cargo test".into(),
             attachments: vec![],
@@ -1266,6 +1278,7 @@ for line in sys.stdin:
         handle.send(ChatCommand::SetMode("plan".into()));
         handle.send(ChatCommand::SetBypass(false));
         handle.send(ChatCommand::SendPrompt {
+            human_input: false,
             no_approval: false,
             text: "inspect safely".into(),
             attachments: vec![],
@@ -1305,6 +1318,7 @@ for line in sys.stdin:
         handle.send(ChatCommand::SetMode("bypass".into()));
         handle.send(ChatCommand::SetBypass(true));
         handle.send(ChatCommand::SendPrompt {
+            human_input: false,
             no_approval: false,
             text: "resume bypass".into(),
             attachments: vec![],
@@ -1418,6 +1432,7 @@ for line in sys.stdin:
 
         wait_for(&events, |evs| evs.iter().any(|e| matches!(e, ChatEvent::Ready { .. }))).await;
         handle.send(ChatCommand::SendPrompt {
+            human_input: false,
             no_approval: false,
             text: "bypass check".into(),
             attachments: vec![],
@@ -1447,6 +1462,7 @@ for line in sys.stdin:
         handle.send(ChatCommand::SetMode("on-request".into()));
         handle.send(ChatCommand::SetBypass(false));
         handle.send(ChatCommand::SendPrompt {
+            human_input: false,
             no_approval: false,
             text: "safe check".into(),
             attachments: vec![],
@@ -1620,6 +1636,7 @@ for line in sys.stdin:
             assert_eq!(ready.2, &vec!["low".to_string(), "high".to_string()]);
         }
         h2.send(ChatCommand::SendPrompt {
+            human_input: false,
             no_approval: false,
             text: "hi on agy5".into(),
             attachments: vec![],

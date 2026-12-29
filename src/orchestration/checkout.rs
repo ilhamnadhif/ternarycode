@@ -69,7 +69,7 @@ impl Drop for Checkouts {
 }
 
 pub(super) struct Pending {
-    call: CallMsg,
+    pub(super) call: CallMsg,
     generation: u64,
     reply: Reply,
     target: Target,

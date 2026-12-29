@@ -604,41 +604,6 @@ impl App {
                         keep = false;
                     }
                 }
-                Dialog::WorkerMessage { parent, child, generation, question, text, error } => {
-                    let current = self.panes.get(child).is_some_and(|p| p.generation == *generation)
-                        && self.session_parent(*child) == Some(*parent) && self.team.read_only(*child);
-                    let asking = self.team.message_question(*child);
-                    let valid = current && question.as_deref() == asking.map(|q| q.0);
-                    begin(ui, W_FORM);
-                    let title = if question.is_some() { t("Answer question") } else { t("Send task") };
-                    if header(ui, icons::ARROW_ELBOW_DOWN_RIGHT, p.accent, title, Some(&self.session_name(*child))) {
-                        keep = false;
-                    }
-                    body(ui, |ui| {
-                        // Keep the footer accessible for long questions, tasks and small windows.
-                        egui::ScrollArea::vertical().id_salt(("worker-message", *child))
-                            .max_height((ui.ctx().content_rect().height() - 210.0).clamp(100.0, 480.0))
-                            .auto_shrink([false, true]).show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 8.0;
-                                if !valid { ui.colored_label(p.warn, t("The child or question changed. Reopen this dialog.")); }
-                                else if let Some((_, prompt)) = asking { ui.label(prompt); }
-                                let input = ui.add(egui::TextEdit::multiline(text).desired_rows(4).desired_width(f32::INFINITY));
-                                #[cfg(debug_assertions)]
-                                crate::devtest::record("tree-input", input.rect.intersect(ui.clip_rect()));
-                                if ui.memory(|m| m.focused().is_none()) { input.request_focus(); }
-                                if !error.is_empty() { ui.colored_label(p.err, error.as_str()); }
-                            });
-                    });
-                    let ready = valid && !text.trim().is_empty();
-                    let (cancel, send) = footer(ui, None, t("Send"), Confirm::Primary, ready);
-                    if cancel { keep = false; }
-                    if keep && send && ready {
-                        match self.send_worker_message(ctx, *parent, *child, question.as_deref(), text) {
-                            Ok(()) => keep = false,
-                            Err(e) => *error = e,
-                        }
-                    }
-                }
                 Dialog::Impact { project, path, revision, at } => {
                     begin(ui, W_FORM);
                     let file = path.file_name().and_then(|name| name.to_str());

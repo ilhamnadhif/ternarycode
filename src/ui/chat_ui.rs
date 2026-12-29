@@ -153,10 +153,15 @@ impl App {
             }
             search_right = b.left()-10.0;
             painter.vline(b.left()-5.0, y-7.0..=y+7.0, Stroke::new(1.0,p.border_strong));
-            if chat.active_popover == ChatPopover::Agents
-                && agents::menu(ui.ctx(), pane, b, chat_height, &mut chat.agents, tasks, &p)
-            {
-                chat.active_popover = ChatPopover::None;
+            if chat.active_popover == ChatPopover::Agents {
+                match agents::menu(ui.ctx(), pane, b, chat_height, &mut chat.agents, tasks, &p) {
+                    agents::MenuResult::Stay => {}
+                    agents::MenuResult::Close => chat.active_popover = ChatPopover::None,
+                    agents::MenuResult::StopDelegated => {
+                        chat.active_popover = ChatPopover::None;
+                        self.actions.push(Action::StopDelegatedWork(pane));
+                    }
+                }
             }
         } else if chat.active_popover == ChatPopover::Agents {
             chat.active_popover = ChatPopover::None;
@@ -207,12 +212,6 @@ impl App {
         let rect = if let Some(chat) = self.chats.get_mut(&pane_id) {
             agents::inspector(ui, rect, chat, &tasks, is_focused, self.settings.chat_font_size, &mut link)
         } else { rect };
-        if let Some(child) = self.chats.get_mut(&pane_id).and_then(|chat| chat.agents.toggle_queue.take())
-            && self.team.link(child).is_some_and(|link| link.parent == pane_id)
-        {
-            if self.team.state(child) == Some("paused") { self.resume_worker_job(child); }
-            else { self.pause_worker_job(child); }
-        }
         if let Some(child) = self.chats.get_mut(&pane_id).and_then(|chat| chat.agents.open_child.take()) {
             self.open_worker_tab(pane_id, child);
         }
@@ -271,7 +270,7 @@ impl App {
                             if let Some(issue) = self.team.job_issue(pane_id) {
                                 ui.colored_label(p.warn, issue);
                             }
-                            ui.label(RichText::new(t("Review the request before resuming this task.")).color(p.text_muted));
+                            ui.label(RichText::new(t("Waiting for the parent agent to resume this task.")).color(p.text_muted));
                         }
                     });
                 });
@@ -405,7 +404,7 @@ impl App {
         // A. Queued prompts shelf (tucked sleekly right above the composer when non-empty)
         let queued_rect = if has_queued && stack_top >= tray_floor + 45.0 {
             let visible_rows = queued_count.min(3) as f32;
-            let qh = (38.0 + visible_rows * 35.0).min((body.height() * 0.22).max(73.0));
+            let qh = (38.0 + visible_rows * composer::QUEUE_ROW).min((body.height() * 0.25).max(38.0 + composer::QUEUE_ROW));
             let q_gap = if handoff_rect.is_some() { 5.0 } else { 0.0 };
             let inset_x = 10.0_f32.min((col_w - 160.0).max(0.0) * 0.5);
             let top = (stack_top - q_gap - qh).max(tray_floor);
@@ -1077,6 +1076,10 @@ impl App {
             }
         });
 
+        if read_only {
+            if let Some(url) = feed_actions.clicked_link { self.open_chat_link(ui, pane_id, url); }
+            return;
+        }
         if feed_actions.approve_plan {
             self.chat_approve_plan(pane_id);
         }
@@ -1374,6 +1377,7 @@ impl App {
 
         let mut submit_requested = false;
         let mut steer_requested = false;
+        let mut cancel_edit = false;
         let mut paste_clipboard_now = false;
         let mut shift_tab_cycle_mode = false;
         // Request focus after the TextEdit processes a click on a starter or plan button.
@@ -1440,6 +1444,8 @@ impl App {
                         chat.ac_dismissed_token = Some(ac.trigger.raw_token().to_string());
                         active_ac = None;
                     }
+                } else if dismissing && chat.queue_edit.is_some() && chat.active_popover == ChatPopover::None {
+                    cancel_edit = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
                 } else if focused_now {
                     // 2. Shift+Tab cycles execution mode (including Plan mode) — matches all 4 TUIs!
                     if chat.capabilities.supports_modes
@@ -1474,12 +1480,14 @@ impl App {
                                 }
                                 Some(cur) => cur.saturating_sub(1),
                             };
+                            draft_changed = true;
                             chat.history_cursor = Some(next_idx);
                             chat.composer_text = chat.prompt_history[next_idx].clone();
                             chat.cursor_to_end = true;
                         } else if let Some(cur) = chat.history_cursor
                             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown))
                         {
+                            draft_changed = true;
                             if cur + 1 < chat.prompt_history.len() {
                                 chat.history_cursor = Some(cur + 1);
                                 chat.composer_text = chat.prompt_history[cur + 1].clone();
@@ -1563,9 +1571,11 @@ impl App {
         {
             let sel = self.chats.get(&pane_id).map_or(0, |c| c.ac_selected);
             self.accept_autocomplete_item(pane_id, composer_id, ui.ctx(), &ac, sel);
+            self.mark_dirty();
         }
         if paste_clipboard_now {
-            self.actions.push(Action::ChatPasteClipboard(pane_id));
+            // Resolve attachments before Enter can finish the current edit.
+            self.chat_paste_clipboard(pane_id);
         }
 
         // Clicking the 16px outer padding around the text input focuses composer AFTER TextEdit
@@ -1670,6 +1680,13 @@ impl App {
 
         if buttons.stop {
             self.actions.push(Action::ChatStop(pane_id));
+        } else if chat.queue_edit.is_some() {
+            let cancel = cancel_edit || buttons.cancel_edit;
+            if (cancel || buttons.send || submit_requested || steer_requested) && chat.finish_queue_edit(!cancel) {
+                reset_queue_editor(ui.ctx(), composer_id);
+                self.mark_dirty();
+                return None;
+            }
         } else if buttons.steer || (steer_requested && chat.should_queue() && !chat.can_reply_directly()
             && !(chat.attachments.is_empty() && crate::chat::is_local_chat_command(&chat.composer_text))) {
             self.actions.push(Action::ChatSteer { pane: pane_id, text: chat.composer_text.clone() });
@@ -1686,14 +1703,22 @@ impl App {
         ctx: &egui::Context,
         path: &std::path::Path,
     ) -> Option<egui::TextureId> {
-        if let Some(entry) = self.chat_thumbs.get(path) {
+        Self::cached_thumb(&mut self.chat_thumbs, ctx, path)
+    }
+
+    fn cached_thumb(
+        cache: &mut std::collections::HashMap<std::path::PathBuf, Option<egui::TextureHandle>>,
+        ctx: &egui::Context,
+        path: &std::path::Path,
+    ) -> Option<egui::TextureId> {
+        if let Some(entry) = cache.get(path) {
             return entry.as_ref().map(egui::TextureHandle::id);
         }
-        if self.chat_thumbs.len() >= 64 {
+        if cache.len() >= 64 {
             // Bounded partial eviction (drop 16 entries instead of clearing all 64 GPU textures at once).
-            let drop_keys: Vec<std::path::PathBuf> = self.chat_thumbs.keys().take(16).cloned().collect();
+            let drop_keys: Vec<std::path::PathBuf> = cache.keys().take(16).cloned().collect();
             for k in drop_keys {
-                self.chat_thumbs.remove(&k);
+                cache.remove(&k);
             }
         }
         let handle = std::fs::metadata(path)
@@ -1714,7 +1739,7 @@ impl App {
                 )
             });
         let info = handle.as_ref().map(egui::TextureHandle::id);
-        self.chat_thumbs.insert(path.to_path_buf(), handle);
+        cache.insert(path.to_path_buf(), handle);
         info
     }
 
@@ -1924,16 +1949,24 @@ impl App {
 
     fn render_queued_card(&mut self, ui: &mut Ui, pane_id: PaneId, rect: Rect) {
         let Some(chat) = self.chats.get_mut(&pane_id) else { return };
-        let before = (chat.queue_collapsed, chat.queued_prompts.len(), chat.queue_edit.clone());
-        let action = composer::queue_shelf(ui, pane_id, chat, rect, !self.team.read_only(pane_id));
-        if before.0 != chat.queue_collapsed || before.1 != chat.queued_prompts.len() || before.2 != chat.queue_edit {
-            self.mark_dirty();
-        }
+        let before = (chat.queue_collapsed, chat.queued_prompts.len());
+        let ctx = ui.ctx().clone();
+        let action = composer::queue_shelf(ui, pane_id, chat, rect, !self.team.read_only(pane_id),
+            |path| Self::cached_thumb(&mut self.chat_thumbs, &ctx, path));
+        let mut changed = before != (chat.queue_collapsed, chat.queued_prompts.len());
         match action {
+            Some(composer::QueueAction::Edit(index)) => {
+                if chat.begin_queue_edit(index) {
+                    reset_queue_editor(&ctx, Id::new(("chat-composer", pane_id)));
+                    changed = true;
+                }
+            }
+            Some(composer::QueueAction::Preview(path)) => self.chat_image_preview = Some(path),
             Some(composer::QueueAction::Resume) => self.resume_chat_queue(pane_id),
             Some(composer::QueueAction::Steer(index)) => self.steer_queued_prompt(pane_id, index),
             None => {}
         }
+        if changed { self.mark_dirty(); }
     }
 
     /// Full-resolution in-Chat image attachment lightbox overlay (closes on `Esc`, backdrop click,
@@ -2945,7 +2978,7 @@ impl App {
             AutocompleteKind::Commands { candidates, .. } => {
                 let Some(cmd) = candidates.get(idx) else { return };
                 let full_cmd = format!("{}{}", cmd.trigger_prefix, cmd.name);
-                if cmd.execute_immediately {
+                if cmd.execute_immediately && self.chats.get(&pane_id).is_some_and(|c| c.queue_edit.is_none()) {
                     let busy = self.chats.get(&pane_id).is_some_and(|c| c.turn_state.is_busy());
                     if busy && !crate::chat::is_local_chat_command(&full_cmd) {
                         self.toast(t("Wait for the current turn before running this command").into());
@@ -6137,7 +6170,7 @@ fn list_item(s: &str) -> Option<(ListMarker<'_>, &str)> {
     }
 }
 
-fn render_markdown_prose(
+pub(super) fn render_markdown_prose(
     ui: &mut Ui,
     item_id: u64,
     text: &str,
@@ -6336,7 +6369,7 @@ fn render_code_frame(
                         .id_salt(("chat-code-scroll", block_key))
                         .show(ui, |ui| {
                             let job = rich_text::code_job(code, lang, code_size, p);
-                            ui.add(egui::Label::new(job).extend().selectable(true));
+                            rich_text::code_label(ui, job);
                         });
                 });
         });
@@ -6965,6 +6998,14 @@ fn clicked_outside(ctx: &egui::Context, pop_rect: Rect, trigger_rect: Rect) -> b
 
 /// Moves `TextEdit`'s caret to the end of `composer_text` after programmatic mutations (`+` menu,
 /// autocomplete insertion, history recall, file drop) so subsequent typing appends cleanly.
+fn reset_queue_editor(ctx: &egui::Context, id: Id) {
+    // Never undo into the text of a different prompt.
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    state.clear_undoer();
+    state.store(ctx, id);
+    ctx.request_repaint();
+}
+
 fn set_composer_cursor_end(ctx: &egui::Context, id: Id, char_count: usize) {
     let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
     state

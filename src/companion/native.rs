@@ -1,6 +1,6 @@
 //! Paired devices receive only visible conversation content. Do not serialize
 //! ChatSession wholesale: it also holds drafts, local paths and driver internals.
-use crate::{app::App, chat::ChatSession, profiles::redact_secrets};
+use crate::{app::App, chat::ChatSession, i18n::{t, tf}, profiles::redact_secrets};
 use serde_json::{Value, json};
 use tc_chat::{ChatItem, PlanStepStatus, ToolStatus, TurnState};
 use tc_core::PaneId;
@@ -16,6 +16,7 @@ fn clipped(text: &str, limit: usize, secrets: &[String]) -> String {
 // transcript pagination, keeping the task list available even for large teams.
 pub(crate) fn agent_rows(tasks: Vec<crate::inline_agents::Task>, secrets: &[String]) -> Value {
     let mut budget = 96 * 1024usize;
+    let parents = tasks.iter().filter_map(|task| task.parent_key.clone()).collect::<std::collections::HashSet<_>>();
     Value::Array(tasks.into_iter().map(|mut task| {
         for value in [&mut task.title, &mut task.model, &mut task.brief, &mut task.question,
             &mut task.answer, &mut task.report, &mut task.response].into_iter()
@@ -26,6 +27,15 @@ pub(crate) fn agent_rows(tasks: Vec<crate::inline_agents::Task>, secrets: &[Stri
         let mut row = json!(&task);
         row.as_object_mut().unwrap().remove("position");
         row["label"] = json!(task.label());
+        row["kind"] = json!(task.kind());
+        if task.state == "unconfirmed" {
+            row["visibility"] = json!(t("Connection lost. Background work may still be running."));
+        } else if task.workflow && !parents.contains(&task.key) {
+            row["visibility"] = json!(t("Only the workflow was reported. Individual agents may not be visible."));
+        }
+        if let Some(tokens) = task.tokens {
+            row["usage"] = json!(tf("Reported tokens · {}", &[&tokens.to_string()]));
+        }
         if let Some(ws) = &task.workspace {
             row["workspace"] = json!(ws.label);
             if let Some(branch) = &ws.branch { row["branch"] = json!(clipped(branch, 160, secrets)); }
@@ -84,6 +94,7 @@ fn shareable(text: &str, secrets: &[String]) -> bool {
 }
 
 fn draft(c: &ChatSession, secrets: &[String], force: bool) -> Value {
+    if c.queue_edit.is_some() { return Value::Null; }
     let text = &c.composer_text;
     let revision = c.remote_draft.observe(text, force);
     // Never send a clipped or redacted value back as an editable replacement.
@@ -214,7 +225,7 @@ pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String], writable: bool) -
         "draft":writable.then(|| draft(chat, secrets, false)),
         "driver":chat.driver_gen, "context":{"used":chat.context_usage.used_tokens,"window":chat.context_usage.window_tokens,"total":chat.context_usage.session_total_tokens}, "has_turns":chat.has_turns,
         "editable_queue":chat.queued_prompts.iter().take(10)
-            .map(|q| chat.steering_row().is_none() && q.attachments.is_empty() && q.text.len()<=256 && shareable(&q.text,secrets)).collect::<Vec<_>>(),
+            .map(|q| chat.queue_edit.is_none() && chat.steering_row().is_none() && q.attachments.is_empty() && q.text.len()<=256 && shareable(&q.text,secrets)).collect::<Vec<_>>(),
         "commands":chat.commands, "queue":queue, "bypass":tc_chat::is_bypass_mode(chat.agent, chat.mode.as_deref()),
         "steer":chat.attachments.is_empty() && chat.steer_unavailable().is_none(),
         "queue_paused":chat.queue_is_paused(),
@@ -395,9 +406,9 @@ mod tests {
         assert!(snapshot(&c, &[], false)["resume_queue"].is_null());
         c.queued_prompts[0].text = "two".into();
         assert_ne!(resume_token(&c).unwrap(), old);
-        c.queue_edit = Some((0, "three".into()));
+        assert!(c.begin_queue_edit(0));
         assert!(resume_token(&c).is_none());
-        c.queue_edit = None;
+        assert!(c.finish_queue_edit(false));
         c.turn_state = TurnState::Running;
         assert!(resume_token(&c).is_none());
     }

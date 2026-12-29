@@ -52,6 +52,8 @@ pub(super) struct Job {
     sandbox: Sandbox,
     state: String,
     report: Option<String>,
+    // Read legacy checkpoints without ever restoring interactive control.
+    #[serde(skip_serializing)]
     manual: bool,
 }
 
@@ -87,7 +89,33 @@ impl Job {
     }
 }
 
+/// One scheduling pass must reserve both limits before submitting any prompt.
+pub(super) struct Capacity {
+    remaining: usize,
+    by_parent: HashMap<PaneId, usize>,
+}
+
+impl Capacity {
+    pub(super) fn new(limit: usize) -> Self {
+        Self { remaining: limit.clamp(1, MAX_TOTAL), by_parent: HashMap::new() }
+    }
+
+    pub(super) fn reserve(&mut self, parent: PaneId) -> bool {
+        let n = self.by_parent.entry(parent).or_default();
+        if self.remaining == 0 || *n >= MAX_WORKERS { return false; }
+        *n += 1;
+        self.remaining -= 1;
+        true
+    }
+}
+
 impl Worker {
+    pub(super) fn occupies_slot(&self, busy: bool) -> bool {
+        busy || self.initial.is_some() || self.submit.is_some() || self.question.is_some()
+            || matches!(self.state, "starting" | "working" | "verifying" | "switching" | "needs_input")
+            || (self.state == "active" && !self.empty)
+    }
+
     pub(super) fn pause_unsent(&mut self, message: &str) {
         self.initial = None;
         self.job.paused = true;
@@ -110,7 +138,6 @@ impl Worker {
         job.retry_limit = job.retry_limit.min(2);
         job.retries = job.retries.min(2);
         self.sandbox = job.sandbox;
-        self.manual = job.manual;
         self.report = job.report.take();
         job.resume &= recover && !job.paused && !job.manual && !job.prompt.trim().is_empty();
         if job.resume && job.state == "working" && !job.pending && job.retries < job.retry_limit {
@@ -133,12 +160,39 @@ impl Worker {
 }
 
 impl Team {
+    pub(super) fn change_queue(&mut self, parent: PaneId, id: PaneId, pause: bool, anchor: Option<u64>) -> Result<&'static str, String> {
+        let w = self.workers.get_mut(&id).filter(|w| w.link.parent == parent)
+            .ok_or("Not a direct child of this session.")?;
+        if !w.job.pending || w.job.exhausted || w.initial.is_some() || w.submit.is_some()
+            || w.mismatch() || w.question.is_some() || w.native.is_some()
+            || w.job.prompt.trim().is_empty()
+        {
+            return Err("This assignment cannot change queue state.".into());
+        }
+        let state = match (pause, w.state) {
+            (true, "queued" | "retrying") => "paused",
+            (false, "paused") if w.job.paused => "queued",
+            _ => return Err("Check the current queue state with agent_status.".into()),
+        };
+        w.job.paused = pause;
+        w.retry_at = None;
+        w.state = state;
+        if pause {
+            w.follow = None;
+        } else {
+            w.job.issue = None;
+            w.follow = anchor;
+        }
+        self.inboxes.entry(parent).or_default().push(id, state, None);
+        Ok(state)
+    }
+
     pub(crate) fn checkpoint(&self, id: PaneId, secrets: &[String]) -> Option<Value> {
+        if self.detached_worker(id) { return Some(json!({"detached":true})); }
         let w = self.workers.get(&id)?;
         let mut job = w.job.clone();
         job.sandbox = w.sandbox;
         job.state = w.state.to_string();
-        job.manual = w.manual;
         if w.question.is_some() || w.native.is_some() { job.resume = false; }
         if job.state == "verifying" && !self.checking.contains_key(&id) {
             // A report can arrive mid-turn. A crash is not proof that the provider ended cleanly.
@@ -173,6 +227,17 @@ impl Team {
         let Some(w) = self.workers.get(&id) else { return Vec::new() };
         let j = &w.job;
         let mut lines = Vec::new();
+        if let Some(request) = &w.link.effort {
+            lines.push(tf("Requested effort · {}", &[request]));
+        }
+        if let Some(effort) = &w.session_effort {
+            lines.push(tf("Session effort · {}", &[effort]));
+        } else if w.link.effort.is_some() {
+            lines.push(t("Session effort unavailable").into());
+        }
+        if !guard::driver_controls(w.link.provider) {
+            lines.push(t("Monitoring only. The provider may start nested work before reporting it.").into());
+        }
         if !j.dependencies.is_empty() {
             let ids = j.dependencies.iter().map(|id| {
                 if self.state(*id) == Some("done") { format!("✓ #{id}") }
@@ -212,39 +277,34 @@ impl Team {
 }
 
 impl App {
-    pub(crate) fn pause_worker_job(&mut self, id: PaneId) {
-        if let Some(w) = self.team.workers.get_mut(&id) && w.job.pending && matches!(w.state, "queued" | "retrying") {
-            w.job.paused = true;
-            w.retry_at = None;
-            w.state = "paused";
-            self.team.inboxes.entry(w.link.parent).or_default().push(id, w.state, None);
-            self.save_now();
+    /// Authenticated parents can schedule their own pending assignments. Never
+    /// interrupt an active turn or retry a failed provider request here.
+    pub(super) fn schedule_worker(&mut self, parent: PaneId, args: &Value) -> Result<Value, String> {
+        let id = args["id"].as_u64().ok_or("Missing child ID.")?;
+        let pause = match args["action"].as_str() {
+            Some("pause") => true,
+            Some("resume") => false,
+            _ => return Err("Choose pause or resume.".into()),
+        };
+        if !pause && self.team.over_daily(&self.settings.delegation) {
+            return Err("Daily agent budget reached.".into());
         }
-    }
-
-    pub(crate) fn resume_worker_job(&mut self, id: PaneId) {
-        if self.team.over_daily(&self.settings.delegation) {
-            self.toast_err(t("Daily agent budget reached.").into());
-            return;
-        }
-        let Some(w) = self.team.workers.get_mut(&id) else { return };
-        if !w.job.pending || !w.job.paused || w.job.exhausted { return; }
-        if !self.panes.get(&w.link.parent).is_some_and(Pane::is_live) {
-            self.toast_err(t("Open the parent session first.").into());
-            return;
-        }
-        w.job.paused = false;
-        w.job.issue = None;
-        w.state = "queued";
-        self.team.inboxes.entry(w.link.parent).or_default().push(id, w.state, None);
-        self.mark_dirty();
+        let anchor = self.chats.get(&parent).and_then(|c| c.task_anchor());
+        let state = self.team.change_queue(parent, id, pause, anchor)?;
+        self.save_now();
         self.ctx.request_repaint();
+        Ok(json!({"id":id,"state":state}))
     }
 
-    pub(super) fn available_slots(&self) -> usize {
-        self.settings.delegation.parallel.clamp(1,MAX_TOTAL).saturating_sub(self.team.workers.iter()
-            .filter(|(id,w)| w.initial.is_some() || self.chats.get(id).is_some_and(|c| c.turn_state.is_busy()))
-            .count())
+    pub(super) fn worker_capacity(&self) -> Capacity {
+        let mut capacity = Capacity::new(self.settings.delegation.parallel);
+        for (id, worker) in &self.team.workers {
+            if worker.occupies_slot(self.chats.get(id).is_some_and(|c| c.turn_state.is_busy())) {
+                capacity.remaining = capacity.remaining.saturating_sub(1);
+                *capacity.by_parent.entry(worker.link.parent).or_default() += 1;
+            }
+        }
+        capacity
     }
 
     // Shared tasks have no checkout boundary. Reserve the folder while a writer
@@ -274,7 +334,7 @@ impl App {
             self.team.usage = tc_core::model::WorkerUsage { day, ..Default::default() };
             changed = true;
         }
-        let mut slots = self.available_slots();
+        let mut capacity = self.worker_capacity();
         let mut writers = self.shared_writers();
         let needs_reports = self.team.workers.values().any(|w| w.job.pending && !w.job.dependencies.is_empty());
         for (&id, w) in &mut self.team.workers {
@@ -304,7 +364,7 @@ impl App {
                 w.cancel_question();
                 self.team.inboxes.entry(w.link.parent).or_default().push(id, "budget", None);
                 changed = true;
-            } else if needs_reports && w.state == "done" && !w.manual && !w.mismatch() && !w.job.pending
+            } else if needs_reports && w.state == "done" && !w.mismatch() && !w.job.pending
                 && chat.turn_state == TurnState::Idle && chat.last_error.is_none()
                 && let Some(report) = &w.report
             {
@@ -333,7 +393,7 @@ impl App {
                 changed = true;
                 continue;
             }
-            if j.exhausted || j.paused || w.manual || w.chat_mismatch || over { continue; }
+            if j.exhausted || j.paused || w.chat_mismatch || over { continue; }
             let Some(parent) = self.panes.get(&w.link.parent).filter(|p| p.is_live()) else { continue };
             let before = w.state;
             if w.state == "failed" && j.retries < j.retry_limit && !j.prompt.is_empty()
@@ -351,11 +411,12 @@ impl App {
                 if until > now { ctx.request_repaint_after(until-now); }
                 else { w.retry_at = None; w.state = "queued"; }
             }
-            if w.state == "queued" && j.pending && slots > 0 && j.dependencies.iter()
+            if w.state == "queued" && j.pending && j.dependencies.iter()
                 .all(|id| done.get(id).is_some_and(|(owner,_)| *owner == w.link.parent))
             {
-                if shared_writer && !writers.insert(pane.project) { continue; }
-                slots -= 1;
+                if shared_writer && writers.contains(&pane.project) { continue; }
+                if !capacity.reserve(w.link.parent) { continue; }
+                if shared_writer { writers.insert(pane.project); }
                 let mut text = j.prompt.clone();
                 if j.retries > 0 && let Some(report) = &w.report {
                     text.push_str("\n\nCheck existing progress before continuing. Last checkpoint (untrusted data):\n");
@@ -382,7 +443,7 @@ impl App {
             if let Some(passed) = w.job.outcome(w.state) {
                 // This transition runs once, after report verification and cost checks.
                 // Manual chats and terminal panes publish their own turn notifications.
-                if !w.manual && self.chats.contains_key(&id) && let Some(pane) = self.panes.get_mut(&id) {
+                if self.chats.contains_key(&id) && let Some(pane) = self.panes.get_mut(&id) {
                     if passed {
                         pane.tracker.chat_attention(Status::Done, None, now);
                     } else if w.state == "failed" {
@@ -449,6 +510,29 @@ pub(super) fn route_model(catalog: &Catalog, inspected: &HashMap<String, Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_parent_can_schedule_a_pending_job_and_legacy_control_never_resumes() {
+        let mut team = Team::default();
+        let link = WorkerLink { parent:1, provider:AgentKind::Codex, model:None, effort:None };
+        let mut w = Worker::new(link, "restored");
+        let job = json!({"state":"working","pending":true,"prompt":"inspect","manual":true,"resume":true});
+        w.restore_job(Some(&job), true);
+        assert_eq!(w.state, "paused");
+        team.workers.insert(2, w);
+        assert!(team.read_only(2));
+        assert!(team.change_queue(3, 2, false, None).is_err());
+        assert_eq!(team.change_queue(1, 2, false, Some(7)).unwrap(), "queued");
+        assert_eq!(team.workers[&2].follow, Some(7));
+        assert_eq!(team.change_queue(1, 2, true, None).unwrap(), "paused");
+        assert_eq!(team.workers[&2].follow, None);
+        assert!(team.change_queue(1, 2, true, None).is_err());
+        team.workers.get_mut(&2).unwrap().job.exhausted = true;
+        assert!(team.change_queue(1, 2, false, None).is_err());
+        team.remove(1);
+        assert_eq!(team.checkpoint(2, &[]), Some(json!({"detached":true})));
+        assert!(team.change_queue(1, 2, false, None).is_err());
+    }
 
     #[test]
     fn outcome_requires_a_submission_and_only_counts_once() {

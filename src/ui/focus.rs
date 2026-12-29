@@ -742,6 +742,7 @@ impl App {
                             .get(h.selected_pr)
                             .map(|pr| format!("PR #{}", pr.number))
                             .unwrap_or_else(|| t("Pull Requests").to_string()),
+                        crate::history::HistoryTab::Ci => t("CI/CD").to_owned(),
                         crate::history::HistoryTab::Issues => h
                             .open_issues
                             .get(h.selected_issue)
@@ -893,7 +894,7 @@ impl App {
                 self.failed_notice(ui, pane_id, n);
                 term_rect.max.y = n.top() - 4.0;
             }
-            let worker_bar = self.team.link(pane_id).is_some() && term_rect.height() >= 64.0;
+            let worker_bar = self.team.read_only(pane_id) && term_rect.height() >= 64.0;
             if worker_bar {
                 let mut bar = term_rect;
                 // Keep child controls clear of notifications and the composer.

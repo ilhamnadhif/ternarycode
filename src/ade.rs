@@ -958,7 +958,7 @@ impl App {
     /// or only contains sessions from a different login.
     pub(crate) fn remember_closed_session(&mut self, id: PaneId) {
         let (Some(pane), Some(chat)) = (self.panes.get(&id), self.chats.get(&id)) else { return };
-        if self.team.link(id).is_some() || !chat.capabilities.supports_resume || !chat.has_turns { return; }
+        if self.team.read_only(id) || !chat.capabilities.supports_resume || !chat.has_turns { return; }
         let Some(sid) = chat.session_id.as_ref().filter(|s| tc_agent::sessions::valid_session_id(s)) else { return };
         let project = pane.project;
         let title = pane.title.as_deref().or_else(|| pane.conversation_name())
@@ -984,8 +984,11 @@ impl App {
     pub fn merged_project_sessions(&self, project_id: ProjectId) -> Vec<ProjectSessionItem> {
         let mut out: Vec<ProjectSessionItem> = Vec::new();
         let mut live_ids: HashSet<(AgentKind, String)> = self.chats.iter().filter_map(|(&id, c)| {
-            self.team.inline(id).then_some((c.agent, c.session_id.clone()?))
+            self.team.read_only(id).then_some((c.agent, c.session_id.clone()?))
         }).collect();
+        for chat in self.chats.values().filter(|c| c.agent == AgentKind::Codex) {
+            live_ids.extend(chat.subagents.keys().map(|id| (AgentKind::Codex, id.clone())));
+        }
         let profiles = self.effective_profiles();
         if let Some(proj) = self.project(project_id) {
             let branch = proj.git.as_ref().map(|g| g.branch.clone());
@@ -1320,6 +1323,7 @@ impl App {
         target_profile_id: &str,
         auto: bool,
     ) {
+        if !auto && self.team.read_only(pane_id) { return; }
         let Some(target) = self.profile_by_id(target_profile_id).filter(|p| p.enabled) else {
             self.toast_err(tf("Profile {} not found or disabled.", &[target_profile_id]));
             return;
@@ -1694,7 +1698,7 @@ impl App {
     /// while the user is looking at another tab. Reveal it after a successful
     /// transfer only. Automatic failover must never move focus.
     pub(crate) fn reveal_open_session(&mut self, ctx: &egui::Context, id: PaneId, profile: Option<&str>) {
-        if self.team.inline(id) {
+        if self.team.read_only(id) {
             self.focus_pane(id);
             return;
         }
@@ -2420,6 +2424,7 @@ impl App {
                 self.push_companion_now();
             }
             CompanionCmd::Answer { pane, prompt_id, form_id, option, text, checked, cancel } => {
+                if self.team.read_only(pane) { return; }
                 if self.pane_mode(pane) == tc_core::model::PaneMode::Chat {
                     self.companion_answer_chat(pane, &prompt_id, option, text, checked, cancel);
                     self.push_companion_now();
@@ -2633,7 +2638,7 @@ impl App {
                     chat: self.chats.get(&p.id).filter(|_| p.mode == tc_core::model::PaneMode::Chat)
                         .map(|chat| {
                             let mut v = crate::companion::native::snapshot(chat, &secrets, !self.team.read_only(p.id));
-                            v["branch_source"] = (p.branch.is_none() && self.team.link(p.id).is_none()).into();
+                            v["branch_source"] = (p.branch.is_none() && !self.team.read_only(p.id)).into();
                             let tasks = self.project_tasks(p.id, Some(&secrets));
                             if !tasks.is_empty() {
                                 v["agents"] = crate::companion::native::agent_rows(tasks, &secrets);

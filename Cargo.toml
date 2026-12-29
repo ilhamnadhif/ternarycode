@@ -13,11 +13,16 @@ license = "MIT"
 publish = false
 
 [dependencies]
+# System font fallback, bidirectional shaping, and color emoji in native messages.
+cosmic-text = "0.19.0"
+icu_properties = "2.4"
+unicode-segmentation = "1.13"
 tempfile = "3.27.0"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 dirs = "7.0.0"
 # Metal (wgpu) on macOS, OpenGL elsewhere, as in TernaryShell.
 eframe = { version = "0.36.2", default-features = false, features = ["accesskit", "default_fonts"] }
+html5ever = "0.40.1"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 libc = "0.2.190"
 notify = "8.2.2"

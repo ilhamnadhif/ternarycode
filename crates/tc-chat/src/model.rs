@@ -857,6 +857,14 @@ pub fn parse_plan_steps_json(v: &Value) -> Vec<PlanStep> {
 pub enum ChatEvent {
     /// One update per provider thread. A successful tool call need not mean the agent is done.
     Subagent { thread: String, task: Option<String>, status: Option<String>, message: Option<String> },
+    /// Provider relationship and run counters, kept separate from billable session usage.
+    SubagentRun {
+        thread: String, previous: Option<String>, restart: bool, workflow: bool,
+        task_id: Option<String>, parent: Option<String>, depth: Option<u8>,
+        background: bool, tokens: Option<u64>, duration_ms: Option<u64>,
+    },
+    /// Provider metadata only. Never forward nested prompts, reasoning or raw tool input.
+    SubagentActivity { thread: String, model: Option<String>, step: Option<String> },
     Ready {
         session_id: Option<String>,
         models: Vec<ModelOption>,
@@ -942,6 +950,8 @@ pub enum ChatEvent {
 #[derive(Clone, Debug)]
 pub enum ChatCommand {
     SendPrompt {
+        /// Only unmodified human input can opt into a native workflow via a keyword.
+        human_input: bool,
         /// Suppress Codex approval prompts without widening the assigned sandbox.
         no_approval: bool,
         text: String,
@@ -994,7 +1004,7 @@ pub fn diff_line_counts(diff: &str) -> (usize, usize) {
 /// Classifies a tool name from Claude/Codex/ACP into a canonical [`ToolKind`].
 pub fn classify_tool(name: &str) -> ToolKind {
     let low = name.to_ascii_lowercase();
-    if matches!(low.as_str(), "agent" | "task" | "invoke_subagent") {
+    if matches!(low.as_str(), "agent" | "task" | "subagent" | "invoke_subagent" | "workflow" | "spawn_agent") {
         ToolKind::Subagent
     } else if low.contains("bash") || low.contains("shell") || low.contains("exec") || low.contains("command") || low.contains("terminal") {
         ToolKind::Bash

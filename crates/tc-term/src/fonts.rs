@@ -225,6 +225,31 @@ const SYMBOLS: (&str, &str) = ("symbols", "seguisym.ttf");
 #[cfg(not(any(target_os = "macos", windows)))]
 const SYMBOLS: (&str, &str) = ("symbols", "DejaVuSans.ttf");
 
+// Outline faces for the native UI, editor and terminal. Color-only emoji
+// strikes are drawn separately by the rich-message renderer.
+#[cfg(target_os = "macos")]
+const SCRIPT_FALLBACKS: &[(&str, &str)] = &[
+    ("arabic", "/System/Library/Fonts/GeezaPro.ttc"),
+    ("hebrew", "/System/Library/Fonts/SFHebrew.ttf"),
+    ("thai", "/System/Library/Fonts/ThonburiUI.ttc"),
+    ("devanagari", "/System/Library/Fonts/Supplemental/Devanagari Sangam MN.ttc"),
+    ("bengali", "/System/Library/Fonts/Supplemental/Bangla Sangam MN.ttc"),
+    ("tamil", "/System/Library/Fonts/Supplemental/Tamil Sangam MN.ttc"),
+    ("unicode", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+];
+#[cfg(windows)]
+const SCRIPT_FALLBACKS: &[(&str, &str)] = &[
+    ("segoe", "segoeui.ttf"), ("indic", "Nirmala.ttf"), ("thai", "LeelawUI.ttf"),
+    ("arial", "arial.ttf"), ("historic", "seguihis.ttf"),
+];
+#[cfg(not(any(target_os = "macos", windows)))]
+const SCRIPT_FALLBACKS: &[(&str, &str)] = &[
+    ("arabic", "NotoSansArabic-Regular.ttf"), ("hebrew", "NotoSansHebrew-Regular.ttf"),
+    ("thai", "NotoSansThai-Regular.ttf"), ("devanagari", "NotoSansDevanagari-Regular.ttf"),
+    ("bengali", "NotoSansBengali-Regular.ttf"), ("tamil", "NotoSansTamil-Regular.ttf"),
+    ("unicode", "NotoSans-Regular.ttf"), ("symbols2", "NotoSansSymbols2-Regular.ttf"),
+];
+
 /// The terminal font when none was chosen: JetBrains Mono, bundled, the same on every system.
 fn default_font() -> &'static str {
     JETBRAINS.name
@@ -337,6 +362,9 @@ const JB_BOLD: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf");
 const JB_ITALIC: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Italic.ttf");
 const JB_BOLD_ITALIC: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-BoldItalic.ttf");
 
+/// The same text faces for renderers that also use the system font database.
+pub const MESSAGE_FONTS: &[&[u8]] = &[INTER, INTER_MEDIUM, INTER_SEMIBOLD, JB_REGULAR, JB_MEDIUM, JB_SEMIBOLD];
+
 /// Font families of the UI beyond egui's two: Inter Medium and SemiBold, and the icons alone.
 pub const MEDIUM: &str = "ui-medium";
 pub const SEMIBOLD: &str = "ui-semibold";
@@ -384,9 +412,13 @@ fn mapped(path: &Path) -> Option<&'static [u8]> {
 
 /// Whether `bytes` holds a usable font at `index` (egui panics on a font it can't parse, so
 /// every face is checked before it is handed over).
-fn is_usable_font(bytes: &[u8], index: u32) -> bool {
+fn is_usable_font(bytes: &[u8], index: u32, terminal: bool) -> bool {
     use skrifa::MetadataProvider;
-    skrifa::FontRef::from_index(bytes, index).is_ok_and(|f| f.charmap().map('M').is_some())
+    skrifa::FontRef::from_index(bytes, index).is_ok_and(|f| {
+        // Only a terminal's primary face needs Latin cell metrics.
+        let map = f.charmap();
+        if terminal { map.map('M').is_some() } else { map.mappings().next().is_some() }
+    })
 }
 
 fn add_face(defs: &mut FontDefinitions, key: &str, file: &str, index: u32) -> bool {
@@ -396,7 +428,7 @@ fn add_face(defs: &mut FontDefinitions, key: &str, file: &str, index: u32) -> bo
     let Some(bytes) = mapped(&path) else {
         return false;
     };
-    if !is_usable_font(bytes, index) {
+    if !is_usable_font(bytes, index, matches!(key, TERM_REGULAR | TERM_BOLD | TERM_ITALIC | TERM_BOLD_ITALIC)) {
         return false;
     }
     let mut data = FontData::from_static(bytes);
@@ -439,13 +471,13 @@ pub fn definitions(choice: &FontChoice, load_cjk: bool) -> FontDefinitions {
         fallbacks.push(SYMBOLS.0.into());
     }
     if load_cjk {
-        for (key, path) in CJK_FALLBACKS {
+        for (key, path) in CJK_FALLBACKS.iter().chain(SCRIPT_FALLBACKS) {
             if add_face(&mut defs, key, path, 0) {
                 fallbacks.push(key.to_string());
             }
         }
     }
-    fallbacks.extend(emoji.iter().cloned());
+    fallbacks.extend(emoji);
 
     // Terminal faces. Missing faces fall back to the regular one (egui then synthesizes italics
     // and the renderer fakes bold).
@@ -523,7 +555,8 @@ pub fn definitions(choice: &FontChoice, load_cjk: bool) -> FontDefinitions {
     defs.font_data.insert("PhosphorIcon".into(), font(PHOSPHOR));
     defs.font_data.insert("PhosphorIconFill".into(), font(PHOSPHOR_FILL));
     let ui_family = |first: &str| {
-        let mut family = vec![first.to_string(), "Phosphor".to_string()];
+        // Keep box drawing, shaded blocks and Braille available in prose too.
+        let mut family = vec![first.to_string(), "Phosphor".to_string(), "JetBrainsMono".into(), "Hack".into()];
         family.extend(fallbacks.iter().cloned());
         family
     };
@@ -598,6 +631,23 @@ pub fn effective_choice(choice: &FontChoice) -> FontChoice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prose_and_data_fonts_cover_progress_bars() {
+        let defs = definitions(&Default::default(), true);
+        let sample = if cfg!(target_os = "macos") { "█▉▌░▒▓中あ한ع" } else { "█▉▌░▒▓" };
+        for family in [FontFamily::Proportional, FontFamily::Name(SEMIBOLD.into()), FontFamily::Name(MONO.into())] {
+            for c in sample.chars() {
+                let covered = defs.families[&family].iter().any(|name| {
+                    use skrifa::MetadataProvider;
+                    let data = &defs.font_data[name];
+                    skrifa::FontRef::from_index(&data.font, data.index)
+                        .is_ok_and(|f| f.charmap().map(c).is_some())
+                });
+                assert!(covered, "{family:?} is missing {c}");
+            }
+        }
+    }
 
     /// Settings offers the presets whose files are on this computer: the built-in JetBrains Mono
     /// (the default) and Hack always, never one whose file is missing.

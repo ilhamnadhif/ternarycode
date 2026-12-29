@@ -1,6 +1,7 @@
 //! Selectable Markdown shared by user messages, replies, and table cells.
 //! Parsing never opens a destination or fetches images. Links use the feed's click handler.
 
+mod unicode;
 use super::*;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
@@ -169,13 +170,53 @@ pub(super) fn render_inline_markdown_label(
     clicked_link_out: &mut Option<String>,
 ) {
     let mut rich = inline(text, size, heading, p, size * 1.6);
+    rich.job.wrap.max_width = ui.available_width().max(1.0);
     if rich.links.is_empty() && rich.code.is_empty() {
-        ui.add(egui::Label::new(rich.job).wrap().selectable(true));
+        if let Some(layout) = unicode::layout(ui, &rich.job) {
+            layout.show(ui, &rich.job, None);
+        } else {
+            ui.add(egui::Label::new(rich.job).wrap().selectable(true));
+        }
         return;
     }
-    rich.job.wrap.max_width = ui.available_width().max(1.0);
-    let galley = ui.painter().layout_job(rich.job);
-    show_inline(ui, galley, None, &rich.links, &rich.code, p, clicked_link_out);
+    let layout = MessageLayout::new(ui, &mut rich.job);
+    show_inline(ui, layout, None, &rich, p, clicked_link_out);
+}
+
+pub(super) fn code_label(ui: &mut Ui, job: egui::text::LayoutJob) {
+    if let Some(layout) = unicode::layout(ui, &job) {
+        layout.show(ui, &job, None);
+    } else {
+        ui.add(egui::Label::new(job).extend().selectable(true));
+    }
+}
+
+enum MessageLayout {
+    Standard(std::sync::Arc<egui::Galley>),
+    Shaped(std::sync::Arc<unicode::Layout>),
+}
+
+impl MessageLayout {
+    fn new(ui: &Ui, job: &mut egui::text::LayoutJob) -> Self {
+        match unicode::layout(ui, job) {
+            Some(layout) => Self::Shaped(layout),
+            None => Self::Standard(ui.painter().layout_job(std::mem::take(job))),
+        }
+    }
+
+    fn size(&self) -> egui::Vec2 {
+        match self {
+            Self::Standard(g) => g.size(),
+            Self::Shaped(layout) => layout.size,
+        }
+    }
+
+    fn centered(&self, frame: Rect) -> Rect {
+        match self {
+            Self::Standard(g) => centered_text_rect(frame, g),
+            Self::Shaped(layout) => Rect::from_center_size(frame.center(), layout.size),
+        }
+    }
 }
 
 /// Custom line heights leave extra space below the glyphs. Centre their actual
@@ -201,12 +242,12 @@ pub(super) fn blockquote(
     let padding = vec2(14.0, 8.0);
     let mut rich = inline(text, size, false, p, size * 1.6);
     rich.job.wrap.max_width = (ui.available_width() - 2.0 * padding.x).max(1.0);
-    let galley = ui.painter().layout_job(rich.job);
-    let (frame, _) = ui.allocate_exact_size(galley.size() + padding * 2.0, Sense::hover());
+    let layout = MessageLayout::new(ui, &mut rich.job);
+    let (frame, _) = ui.allocate_exact_size(layout.size() + padding * 2.0, Sense::hover());
     ui.painter().rect_filled(frame, CornerRadius::same(6), style::soft(p.accent_text, 0.065));
     ui.painter().vline(frame.left() + 2.0, frame.top()+4.0..=frame.bottom()-4.0, Stroke::new(2.5, p.accent_text));
-    let text_rect = centered_text_rect(frame, &galley);
-    show_inline(ui, galley, Some(text_rect), &rich.links, &rich.code, p, clicked_link_out);
+    let text_rect = layout.centered(frame);
+    show_inline(ui, layout, Some(text_rect), &rich, p, clicked_link_out);
 }
 
 pub(super) fn user_bubble(
@@ -220,9 +261,9 @@ pub(super) fn user_bubble(
     let max_w = user_bubble_width(col_w);
     let mut rich = inline(text, font_size, false, p, font_size * 1.5);
     rich.job.wrap.max_width = max_w - 32.0;
-    let galley = ui.painter().layout_job(rich.job);
-    let width = (galley.size().x.ceil() + 32.0).clamp(48.0, max_w);
-    let height = (galley.size().y.ceil() + 20.0).max(36.0);
+    let layout = MessageLayout::new(ui, &mut rich.job);
+    let width = (layout.size().x.ceil() + 32.0).clamp(48.0, max_w);
+    let height = (layout.size().y.ceil() + 20.0).max(36.0);
     let row = ui.allocate_exact_size(vec2(col_w, height), Sense::hover()).0;
     let bubble = Rect::from_min_size(pos2(row.right() - width, row.top()), vec2(width, height));
     let radius = CornerRadius { se: 5, ..CornerRadius::same(19) };
@@ -230,25 +271,34 @@ pub(super) fn user_bubble(
     if style::is_translucent() {
         ui.painter().rect_stroke(bubble, radius, Stroke::new(1.0, p.border), StrokeKind::Inside);
     }
-    let text_rect = centered_text_rect(bubble, &galley);
-    show_inline(ui, galley, Some(text_rect), &rich.links, &rich.code, p, clicked_link_out);
+    let text_rect = layout.centered(bubble);
+    show_inline(ui, layout, Some(text_rect), &rich, p, clicked_link_out);
     (row, bubble)
 }
 
 fn show_inline(
     ui: &mut Ui,
-    galley: std::sync::Arc<egui::Galley>,
+    layout: MessageLayout,
     rect: Option<Rect>,
-    links: &[InlineLinkSpan],
-    code_spans: &[(usize, usize)],
+    rich: &Inline,
     p: &style::Palette,
     clicked_link_out: &mut Option<String>,
 ) {
+    let (links, code_spans) = (&rich.links, &rich.code);
     let bg_slot = (!code_spans.is_empty()).then(|| ui.painter().add(egui::Shape::Noop));
-    let label = egui::Label::new(galley.clone()).selectable(true);
-    let resp = match rect {
-        Some(rect) => ui.place(rect, label),
-        None => ui.add(label),
+    let resp = match &layout {
+        MessageLayout::Standard(galley) => {
+            let label = egui::Label::new(galley.clone()).selectable(true);
+            match rect {
+                Some(rect) => ui.place(rect, label),
+                None => ui.add(label),
+            }
+        }
+        MessageLayout::Shaped(layout) => layout.show(ui, &rich.job, rect),
+    };
+    let boxes_for = |start, end| match &layout {
+        MessageLayout::Standard(g) => inline_char_boxes(g, start, end),
+        MessageLayout::Shaped(l) => l.char_boxes(&rich.job.text, start, end),
     };
     if let Some(slot) = bg_slot
         && ui.is_rect_visible(resp.rect)
@@ -264,11 +314,11 @@ fn show_inline(
         let origin = resp.rect.min.to_vec2();
         let max_right = resp.rect.right() + 2.0;
         for &(cs, ce) in code_spans {
-            for raw_box in inline_char_boxes(&galley, cs, ce) {
+            for raw_box in boxes_for(cs, ce) {
                 let shifted = raw_box.translate(origin);
                 let size = shifted.height() / 1.6;
-                let top = shifted.top() + 1.0;
-                let bottom = (shifted.top() + size * 1.24).min(shifted.bottom() - 1.0).max(top + size);
+                let top = shifted.top() + if matches!(layout, MessageLayout::Shaped(_)) { size * 0.18 } else { 1.0 };
+                let bottom = (top + size * 1.24 - 1.0).min(shifted.bottom() - 1.0).max(top + size);
                 let pill_r = Rect::from_min_max(
                     pos2((shifted.left() - 3.5).max(resp.rect.left() - 3.5), top),
                     pos2((shifted.right() + 3.5).min(max_right), bottom),
@@ -290,7 +340,7 @@ fn show_inline(
     #[cfg(debug_assertions)]
     if std::env::var_os("TERNARYCODE_DEV_SCRIPT").is_some() {
         for (index, link) in links.iter().enumerate() {
-            if let Some(first) = inline_char_boxes(&galley, link.char_start, link.char_end).first() {
+            if let Some(first) = boxes_for(link.char_start, link.char_end).first() {
                 crate::devtest::record(format!("chat-link-{index}"), first.translate(resp.rect.min.to_vec2()));
             }
         }
@@ -300,7 +350,7 @@ fn show_inline(
     {
         let origin = resp.rect.min.to_vec2();
         for link in links {
-            let boxes = inline_char_boxes(&galley, link.char_start, link.char_end);
+            let boxes = boxes_for(link.char_start, link.char_end);
             if boxes.iter().any(|r| r.translate(origin).contains(pointer)) {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 for r in boxes {

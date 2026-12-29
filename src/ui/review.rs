@@ -656,35 +656,13 @@ impl App {
 
         let margin = 8.0;
         let mut top = body.top() + 8.0;
-        if since.len() > 1 {
-            let (picked, bottom) = since_well(ui, pos2(body.left() + margin, top), (body.width() - margin * 2.0).max(80.0), &since, base, &p);
-            if picked.is_some() {
-                asks.switch = picked;
-            }
-            top = bottom + 8.0;
-        } else if let Some(only) = since.first() {
-            // Single base: compact 1-line summary header with +adds −dels to maximize file list room.
-            let row = Rect::from_min_size(pos2(body.left() + margin + 2.0, top), vec2((body.width() - (margin + 2.0) * 2.0).max(40.0), 22.0));
-            #[cfg(debug_assertions)]
-            crate::devtest::record(format!("review-base:{:?}", only.base), row);
-            let painter = ui.painter();
-            let cy = row.center().y;
-            let mut right = row.right();
-            if !loading && nfiles > 0 {
-                let mut job = egui::text::LayoutJob::default();
-                job.append(&format!("+{adds}"), 0.0, egui::TextFormat::simple(style::mono(style::DATA), p.ok));
-                job.append(&format!("−{dels}"), 5.0, egui::TextFormat::simple(style::mono(style::DATA), p.err));
-                let g = painter.layout_job(job);
-                right -= g.size().x;
-                painter.galley(pos2(right, cy - g.size().y / 2.0), g, p.text_faint);
-                right -= 8.0;
-            }
-            let mut tj = egui::text::LayoutJob::simple_singleline(only.title.clone(), style::medium(style::SMALL), p.text_muted);
-            tj.wrap = egui::text::TextWrapping::truncate_at_width((right - row.left()).max(20.0));
-            let tg = painter.layout_job(tj);
-            painter.galley(pos2(row.left(), cy - tg.size().y / 2.0), tg, p.text_muted);
-            top = row.bottom() + 6.0;
+        let width = (body.width() - margin * 2.0).max(80.0);
+        let totals = (!loading && nfiles > 0).then_some((adds, dels));
+        let (picked, bottom) = scope_picker(ui, pos2(body.left() + margin, top), width, &since, base, totals);
+        if picked.is_some() {
+            asks.switch = picked;
         }
+        top = bottom + 6.0;
 
         if base == Base::Branch
             && let Some(b) = &branch
@@ -957,8 +935,8 @@ impl App {
             let margin = if wide { 4.0 } else { 12.0 };
             let mut top;
             if wide {
-                // A well of the bases at the top of the column.
-                let (picked, bottom) = since_well(ui, pos2(col.left() + margin, col.top() + 12.0), col.width() - margin * 2.0, &since, base, &p);
+                let totals = (!loading && nfiles > 0).then_some((adds, dels));
+                let (picked, bottom) = scope_picker(ui, pos2(col.left() + margin, col.top() + 12.0), col.width() - margin * 2.0, &since, base, totals);
                 if picked.is_some() {
                     asks.switch = picked;
                 }
@@ -1020,8 +998,9 @@ impl App {
                         asks.toggle_files = true;
                     }
                     right_edge = btn_r.left() - 6.0;
-                    let text = format!("{} · +{adds} −{dels}", crate::i18n::count(nfiles, t("1 file"), t("{} files")));
-                    let g = ui.painter().layout_no_wrap(text, style::mono(style::DATA), p.text_faint);
+                    let mut job = egui::text::LayoutJob::simple_singleline(crate::i18n::count(nfiles, t("1 file"), t("{} files")), style::medium(style::SMALL), p.text_muted);
+                    append_totals(&mut job, adds, dels, &p);
+                    let g = ui.painter().layout_job(job);
                     if seg_right + 12.0 + g.size().x <= right_edge {
                         ui.painter().galley(pos2(right_edge - g.size().x, row.center().y - g.size().y / 2.0), g, p.text_faint);
                     }
@@ -1140,10 +1119,11 @@ impl App {
                 let painter = ui.painter();
                 painter.hline(foot.x_range(), foot.top() + 0.5, Stroke::new(1.0, p.border));
                 let mut job = egui::text::LayoutJob::default();
-                job.append(&format!("+{adds}"), 0.0, egui::TextFormat::simple(style::mono(style::DATA), p.ok));
-                job.append(&format!("−{dels}"), 6.0, egui::TextFormat::simple(style::mono(style::DATA), p.err));
+                append_totals(&mut job, adds, dels, &p);
                 if !note.is_empty() {
-                    job.append("·", 6.0, egui::TextFormat::simple(egui::FontId::proportional(style::SMALL), p.text_ghost));
+                    if !job.text.is_empty() {
+                        job.append("·", 6.0, egui::TextFormat::simple(egui::FontId::proportional(style::SMALL), p.text_ghost));
+                    }
                     job.append(&note, 6.0, egui::TextFormat::simple(egui::FontId::proportional(style::SMALL), p.text_faint));
                 }
                 job.wrap = egui::text::TextWrapping::truncate_at_width(foot.width() - 24.0);
@@ -1460,7 +1440,7 @@ impl App {
                         },
                         &p,
                     );
-                    if resp.clicked() {
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&f.path).clicked() {
                         asks.select = Some(*i);
                     }
                 }
@@ -1584,9 +1564,13 @@ impl App {
         x += lw + gap;
         let a = f.additions.unwrap_or(0);
         let d = f.deletions.unwrap_or(0);
-        let counts = (!f.binary).then(|| painter.layout_no_wrap(format!("+{a} −{d}"), style::mono(style::DATA), p.text_faint));
+        let counts = (!f.binary && (a > 0 || d > 0)).then(|| {
+            let mut job = egui::text::LayoutJob::default();
+            append_totals(&mut job, a, d, &p);
+            painter.layout_job(job)
+        });
         let cw = counts.as_ref().map_or(0.0, |g| g.size().x + gap);
-        let bars_w = if wide && !f.binary { BARS_W + gap } else { 0.0 };
+        let bars_w = if wide && counts.is_some() { BARS_W + gap } else { 0.0 };
         let path = match &f.old_path {
             Some(old) => format!("{old} → {}", f.path),
             None => f.path.clone(),
@@ -2193,64 +2177,81 @@ pub(super) fn unix_age(t: i64) -> String {
     }
 }
 
-/// The bases as a well (the expanded panel's column): an icon, what it is with a mono line
-/// under it, how many files; the one shown raised. Returns the base clicked and the well's
-/// bottom.
-fn since_well(ui: &mut Ui, at: egui::Pos2, width: f32, opts: &[Since], on: Base, p: &style::Palette) -> (Option<Base>, f32) {
-    const ROW: f32 = 48.0;
-    let n = opts.len() as f32;
-    let well = Rect::from_min_size(at, vec2(width, 8.0 + n * ROW + (n - 1.0).max(0.0) * 2.0));
-    ui.painter().rect_filled(well, CornerRadius::same(style::RADIUS_CARD), p.inset);
+/// Keep comparisons one click away. Only the active comparison needs a second line.
+fn scope_picker(ui: &mut Ui, at: egui::Pos2, width: f32, opts: &[Since], on: Base, totals: Option<(u32, u32)>) -> (Option<Base>, f32) {
+    let p = style::pal(ui);
+    let active = opts.iter().position(|s| s.base == on).unwrap_or(0);
+    let Some(current) = opts.get(active) else { return (None, at.y) };
     let mut picked = None;
-    let mut y = well.top() + 4.0;
-    for s in opts {
-        let row = Rect::from_min_size(pos2(well.left() + 4.0, y), vec2(well.width() - 8.0, ROW));
-        y += ROW + 2.0;
-        let sel = s.base == on;
-        let resp = ui.interact(row, egui::Id::new(("review-scope", s.base as u8)), Sense::click());
+    let mut top = at.y;
+    if opts.len() > 1 {
+        let row = Rect::from_min_size(at, vec2(width, kit::SEGMENTED_H));
+        let cell = width / opts.len() as f32;
+        let tips: Vec<_> = opts.iter().map(|s| {
+            let mut text = s.title.clone();
+            if !s.sub.is_empty() { text.push_str(&format!(" · {}", s.sub)); }
+            if let Some(n) = s.count { text.push_str(&format!(" · {}", crate::i18n::count(n, t("1 file"), t("{} files")))); }
+            text
+        }).collect();
+        let segments: Vec<_> = opts.iter().zip(&tips).map(|(s, tip)| {
+            let (short, icon) = match s.base {
+                Base::Run => (t("Run"), icons::SPARKLE),
+                Base::Branch => (t("Branch"), icons::GIT_BRANCH),
+                Base::Head => (t("Commit"), icons::GIT_COMMIT),
+            };
+            let seg = kit::Seg::new(if cell < 90.0 { short } else { &s.label }, tip);
+            if cell >= 108.0 { seg.icon(icon) } else { seg }
+        }).collect();
         #[cfg(debug_assertions)]
-        crate::devtest::record(format!("review-base:{:?}", s.base), row);
-        let painter = ui.painter();
-        if sel {
-            painter.rect(row, CornerRadius::same(8), p.surface, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
-        } else if resp.hovered() {
-            painter.rect_filled(row, CornerRadius::same(8), p.hover);
+        for (s, r) in opts.iter().zip(kit::segment_rects(row, opts.len())) {
+            crate::devtest::record(format!("review-base:{:?}", s.base), r);
         }
-        let icon = match s.base {
-            Base::Run => icons::SPARKLE,
-            Base::Branch => icons::GIT_BRANCH,
-            Base::Head => icons::GIT_COMMIT,
-        };
-        painter.text(pos2(row.left() + 10.0 + 7.0, row.center().y), Align2::CENTER_CENTER, icon, style::icon_font(14.0), if sel { p.accent_text } else { p.text_muted });
-        let count = s.count.map(|c| painter.layout_no_wrap(c.to_string(), style::mono(style::DATA), p.text_faint));
-        let cw = count.as_ref().map_or(0.0, |g| g.size().x + 10.0);
-        let x = row.left() + 10.0 + 14.0 + 10.0;
-        let w = (row.right() - 10.0 - cw - x).max(20.0);
-        let (font, color) = if sel { (style::medium(style::SMALL), p.text) } else { (egui::FontId::proportional(style::SMALL), p.text_muted) };
-        let mut job = egui::text::LayoutJob::simple_singleline(s.title.clone(), font, color);
-        job.wrap = egui::text::TextWrapping::truncate_at_width(w);
-        let g = painter.layout_job(job);
-        let has_sub = !s.sub.is_empty();
-        let ty = if has_sub { row.top() + 8.0 } else { row.center().y - g.size().y / 2.0 };
-        painter.galley(pos2(x, ty), g, color);
-        if has_sub {
-            let mut job = egui::text::LayoutJob::simple_singleline(s.sub.clone(), style::mono(style::DATA), p.text_faint);
-            job.wrap = egui::text::TextWrapping::truncate_at_width(w);
-            let g = painter.layout_job(job);
-            painter.galley(pos2(x, row.top() + 8.0 + 16.0 + 2.0), g, p.text_faint);
+        if let Some(i) = kit::segmented_in(ui, row, egui::Id::new("review-scope"), &segments, active) {
+            picked = Some(opts[i].base);
         }
-        if let Some(g) = count {
-            painter.galley(pos2(row.right() - 10.0 - g.size().x, row.center().y - g.size().y / 2.0), g, p.text_faint);
-        }
-        let resp = resp.on_hover_text(&s.tip);
-        if resp.hovered() && !sel {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if resp.clicked() && !sel {
-            picked = Some(s.base);
+        top = row.bottom() + 4.0;
+    }
+    let row = Rect::from_min_size(pos2(at.x + 4.0, top), vec2(width - 8.0, 20.0));
+    #[cfg(debug_assertions)]
+    if opts.len() == 1 { crate::devtest::record(format!("review-base:{:?}", current.base), row); }
+    let mut right = row.right();
+    let painter = ui.painter();
+    if let Some((a, d)) = totals {
+        right = paint_totals(painter, row.right_center(), a, d, &p);
+    }
+    let label = if current.sub.is_empty() {
+        current.title.clone()
+    } else if current.base == Base::Head {
+        current.sub.clone()
+    } else {
+        format!("{} · {}", current.title, current.sub)
+    };
+    let font = if current.base == Base::Head { style::mono(style::DATA) } else { egui::FontId::proportional(style::SMALL) };
+    let mut job = egui::text::LayoutJob::simple_singleline(label.clone(), font, p.text_muted);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((right - row.left()).max(1.0));
+    let g = painter.layout_job(job);
+    painter.galley(pos2(row.left(), row.center().y - g.size().y * 0.5), g, p.text_muted);
+    ui.interact(row, egui::Id::new("review-scope-summary"), Sense::hover()).on_hover_text(label);
+    (picked, row.bottom())
+}
+
+pub(super) fn append_totals(job: &mut egui::text::LayoutJob, adds: u32, dels: u32, p: &style::Palette) {
+    for (value, sign, color) in [(adds, "+", p.ok), (dels, "−", p.err)] {
+        if value > 0 {
+            let pad = if job.text.is_empty() { 0.0 } else { 7.0 };
+            job.append(&format!("{sign}{value}"), pad, egui::TextFormat::simple(style::mono(style::DATA), color));
         }
     }
-    (picked, well.bottom())
+}
+
+fn paint_totals(painter: &egui::Painter, at: egui::Pos2, adds: u32, dels: u32, p: &style::Palette) -> f32 {
+    if adds == 0 && dels == 0 { return at.x; }
+    let mut job = egui::text::LayoutJob::default();
+    append_totals(&mut job, adds, dels, p);
+    let g = painter.layout_job(job);
+    let x = at.x - g.size().x;
+    painter.galley(pos2(x, at.y - g.size().y * 0.5), g, p.text_muted);
+    x - 8.0
 }
 
 /// The keys of the expanded diff's foot: each key cap, then what it does; returns where they end.
@@ -2306,8 +2307,7 @@ pub(super) struct FileRow<'a> {
     pub indent: f32,
 }
 
-/// One changed file (30 high, radius 7): its box, the change's letter, the name, its folder in
-/// mono, the agent's tile, + and −; selected on the accent's tint.
+/// File identity at the left, diff totals and a fixed status column at the right.
 pub(super) fn paint_file_row(painter: &egui::Painter, rect: Rect, row: &FileRow, p: &style::Palette) {
     if row.selected {
         painter.rect_filled(rect, CornerRadius::same(style::RADIUS_ROW), p.accent_tint);
@@ -2323,10 +2323,13 @@ pub(super) fn paint_file_row(painter: &egui::Painter, rect: Rect, row: &FileRow,
         x += 14.0 + 9.0;
     }
     let (letter, color) = change_letter(row.kind, p);
-    painter.text(pos2(x, cy), Align2::LEFT_CENTER, letter, style::mono_semibold(style::DATA), color);
-    x += 10.0 + 9.0;
-    // From the right: − and +, then the agent.
     let mut right = rect.right() - 10.0;
+    painter.text(pos2(right, cy), Align2::RIGHT_CENTER, letter, style::mono_semibold(style::DATA), color);
+    right -= 18.0;
+    if rect.width() >= 230.0 {
+        icons::paint_entry_icon(painter, pos2(x + 7.0, cy), 14.0, row.name.trim_start_matches("✓ "), false, false, false, false, p);
+        x += 21.0;
+    }
     let small = style::mono(style::DATA);
     if row.binary {
         let g = painter.layout_no_wrap(t("binary").to_string(), small.clone(), p.text_faint);
@@ -2334,12 +2337,7 @@ pub(super) fn paint_file_row(painter: &egui::Painter, rect: Rect, row: &FileRow,
         painter.galley(pos2(right, cy - g.size().y / 2.0), g, p.text_faint);
         right -= 9.0;
     } else if let (Some(a), Some(d)) = (row.adds, row.dels) {
-        for (text, c) in [(format!("−{d}"), p.err), (format!("+{a}"), p.ok)] {
-            let g = painter.layout_no_wrap(text, small.clone(), c);
-            right -= g.size().x;
-            painter.galley(pos2(right, cy - g.size().y / 2.0), g, c);
-            right -= 9.0;
-        }
+        right = paint_totals(painter, pos2(right, cy), a, d, p);
     }
     if let Some(k) = row.agent {
         right -= 16.0;
@@ -2370,7 +2368,7 @@ pub(super) fn paint_file_row(painter: &egui::Painter, rect: Rect, row: &FileRow,
         x += dot;
     }
     if !row.sub.is_empty() && right - x - 9.0 > 24.0 {
-        let mut job = egui::text::LayoutJob::simple_singleline(row.sub.to_string(), small, p.text_faint);
+        let mut job = egui::text::LayoutJob::simple_singleline(row.sub.to_string(), egui::FontId::proportional(style::SMALL), p.text_muted);
         job.wrap = egui::text::TextWrapping::truncate_at_width(right - x - 9.0);
         let g = painter.layout_job(job);
         painter.galley(pos2(x + 9.0, cy - g.size().y / 2.0 + 0.5), g, p.text_faint);
@@ -2384,10 +2382,7 @@ fn paint_folder_row(painter: &egui::Painter, rect: Rect, name: &str, count: usiz
         painter.rect_filled(rect, CornerRadius::same(style::RADIUS_ROW), p.hover);
     }
     let cy = rect.center().y;
-    let mut x = rect.left() + 10.0;
-    if box_slot {
-        x += 14.0 + 9.0;
-    }
+    let mut x = rect.left() + if box_slot { 12.0 } else { 10.0 };
     painter.text(pos2(x + 5.0, cy), Align2::CENTER_CENTER, if folded { icons::CARET_RIGHT } else { icons::CARET_DOWN }, style::icon_font(10.0), p.text_faint);
     x += 10.0 + 6.0;
     painter.text(pos2(x + 7.0, cy), Align2::CENTER_CENTER, if folded { icons::FOLDER_SIMPLE } else { icons::FOLDER_OPEN }, style::icon_font(14.0), p.folder);
@@ -3112,6 +3107,16 @@ pub(super) fn paint_split(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_totals_only_show_changed_lines() {
+        let p = style::palette(true);
+        for (a, d, expected) in [(0, 0, ""), (3, 0, "+3"), (0, 4, "−4"), (1, 2, "+1−2")] {
+            let mut job = egui::text::LayoutJob::default();
+            append_totals(&mut job, a, d, &p);
+            assert_eq!(job.text, expected);
+        }
+    }
 
     #[test]
     fn formats_inline_diff_comments_for_agent() {

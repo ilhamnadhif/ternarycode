@@ -17,7 +17,7 @@ impl Counts {
     pub fn of(tasks: &[Task]) -> Self {
         let mut result = Self::default();
         for task in tasks {
-            if task.active() || task.state == "background" {
+            if task.active() {
                 result.running += 1;
             } else if task.in_progress() {
                 result.waiting += 1;
@@ -70,11 +70,41 @@ fn status_icon(task: &Task) -> &'static str {
     else { icons::CLOCK }
 }
 
+// Preserve the Active / History split. A malformed provider cycle must
+// never recurse forever or cause a task to vanish from the inspector.
+fn grouped_rows(tasks: &[Task], active: bool) -> Vec<&Task> {
+    let mut children = std::collections::HashMap::<&str, Vec<&Task>>::new();
+    let mut roots = Vec::new();
+    for task in tasks.iter().filter(|t| t.in_progress() == active) {
+        if let Some(key) = task.parent_key.as_deref() { children.entry(key).or_default().push(task); }
+        else { roots.push(task); }
+    }
+    if children.is_empty() { roots.reverse(); return roots; }
+    let mut rows = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = tasks.iter().filter(|t| t.in_progress() == active).collect::<Vec<_>>();
+    stack.extend(roots);
+    while let Some(task) = stack.pop() {
+        if !seen.insert(&task.key) { continue; }
+        rows.push(task);
+        if let Some(group) = children.remove(task.key.as_str()) { stack.extend(group); }
+    }
+    rows
+}
+
 fn row(paint: &egui::Painter, r: Rect, task: &Task, selected: bool, hovered: bool, p: &style::Palette) {
     if selected || hovered { paint.rect_filled(r, 8, if selected { p.accent_tint } else { p.hover }); }
     let y = r.center().y;
-    let x = r.left()+41.0;
-    agent_logo::paint(paint, Rect::from_center_size(pos2(r.left()+20.0,y),vec2(18.0,18.0)),task.agent,p.text,false);
+    let indent = if task.parent_key.is_some() || task.depth.is_some_and(|d| d > 1) {
+        14.0 * task.depth.unwrap_or(2).saturating_sub(1).clamp(1, 3) as f32
+    } else { 0.0 };
+    if indent > 0.0 {
+        let corner = pos2(r.left()+indent-4.0, y);
+        paint.line_segment([corner-vec2(0.0,12.0),corner], Stroke::new(1.0,p.border));
+        paint.line_segment([corner,corner+vec2(6.0,0.0)], Stroke::new(1.0,p.border));
+    }
+    let x = r.left()+indent+41.0;
+    agent_logo::paint(paint, Rect::from_center_size(pos2(r.left()+indent+20.0,y),vec2(18.0,18.0)),task.agent,p.text,false);
     let mut end = r.right()-11.0;
     if r.width() > 250.0 {
         paint.text(pos2(end-4.0,y),Align2::CENTER_CENTER,icons::CARET_RIGHT,style::icon_font(12.0),if hovered { p.text } else { p.text_faint });
@@ -98,8 +128,8 @@ fn row(paint: &egui::Painter, r: Rect, task: &Task, selected: bool, hovered: boo
         } else { format!("{edge} · {}", task.agent.label()) }
     });
     if !show_status { meta.push_str(&format!(" · {}",task.label())); }
+    else if task.native { meta.push_str(&format!(" · {}",task.kind())); }
     else if let Some(s) = task.seconds { meta.push_str(&format!(" · {}:{:02}",s/60,s%60)); }
-    else if task.native { meta.push_str(&format!(" · {}",t("Subagent"))); }
     truncated_label(paint,pos2(x,y-9.5),width,&task.title,style::medium(13.0),p.text);
     truncated_label(paint,pos2(x,y+10.0),width,&meta,FontId::proportional(11.5),p.text_muted);
 }
@@ -134,8 +164,10 @@ fn workspace_info(ui: &mut Ui, task: &Task, p: &style::Palette) {
 
 const MENU_MAX_HEIGHT: f32 = 340.0;
 
+pub(super) enum MenuResult { Stay, Close, StopDelegated }
+
 pub(super) fn menu(ctx: &egui::Context, pane: PaneId, anchor: Rect, chat_height: f32, view: &mut AgentView,
-    tasks: &[Task], p: &style::Palette) -> bool
+    tasks: &[Task], p: &style::Palette) -> MenuResult
 {
     let screen = ctx.content_rect();
     let frame = popover_frame(p);
@@ -144,6 +176,7 @@ pub(super) fn menu(ctx: &egui::Context, pane: PaneId, anchor: Rect, chat_height:
     let pos = pos2((anchor.right()-width-margin.x).max(screen.left()+6.0), anchor.bottom()+6.0);
     let max_height = MENU_MAX_HEIGHT.min(chat_height * 0.6).min(screen.bottom() - pos.y - 8.0);
     let mut picked = None;
+    let mut stop = false;
     let popup = egui::Area::new(Id::new(("subsessions",pane))).order(Order::Foreground)
         .fixed_pos(pos).movable(false).show(ctx, |ui| {
         frame.show(ui, |ui| {
@@ -159,7 +192,7 @@ pub(super) fn menu(ctx: &egui::Context, pane: PaneId, anchor: Rect, chat_height:
                 let counts = Counts::of(tasks);
                 let mut first = true;
                 for (active, label) in [(true,t("Active")), (false,t("History"))] {
-                    let mut rows = tasks.iter().rev().filter(|task| task.in_progress() == active).peekable();
+                    let mut rows = grouped_rows(tasks, active).into_iter().peekable();
                     if rows.peek().is_none() { continue; }
                     if !first { ui.separator(); }
                     first = false;
@@ -171,6 +204,13 @@ pub(super) fn menu(ctx: &egui::Context, pane: PaneId, anchor: Rect, chat_height:
                     };
                     truncated_label(ui.painter(), head.left_center()+vec2(10.0,0.0),
                         head.width()-20.0, &caption, style::semibold(11.5), p.text_muted);
+                    if active && tasks.iter().any(|t| t.child.is_some() && t.in_progress() && t.state != "ready") {
+                        let response = ui.small_button(t("Stop all delegated tasks"))
+                            .on_hover_text(t("Interrupt managed child sessions and cancel their queued work."));
+                        #[cfg(debug_assertions)]
+                        crate::devtest::record("stop-all-delegated", response.rect);
+                        stop = response.clicked();
+                    }
                     for (_index, task) in rows.enumerate() {
                         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(),50.0),Sense::hover());
                         let click = ui.interact(r,ui.id().with(&task.key),Sense::click());
@@ -178,6 +218,8 @@ pub(super) fn menu(ctx: &egui::Context, pane: PaneId, anchor: Rect, chat_height:
                         #[cfg(debug_assertions)]
                         {
                             let visible = r.intersect(ui.clip_rect());
+                            if task.workflow { crate::devtest::record("native-workflow", visible); }
+                            if task.parent_key.is_some() { crate::devtest::record("nested-agent", visible); }
                             crate::devtest::record(format!("subsession:{}",task.key), visible);
                             crate::devtest::record(format!("agent-row:{active}:{_index}"), visible);
                         }
@@ -194,7 +236,7 @@ pub(super) fn menu(ctx: &egui::Context, pane: PaneId, anchor: Rect, chat_height:
     crate::devtest::record("agent-menu", popup.response.rect);
     let close = picked.is_some() || clicked_outside(ctx,popup.response.rect,anchor);
     if picked.is_some() { view.selected = picked; }
-    close
+    if stop { MenuResult::StopDelegated } else if close { MenuResult::Close } else { MenuResult::Stay }
 }
 
 pub(super) fn group(ui: &mut Ui, view: &mut AgentView, tasks: &[Task], p: &style::Palette) {
@@ -298,7 +340,7 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: 
                     task.agent.label(),style::medium(13.0),p.text);
                 let mark = panel.text(pos2(lock+4.0,room.center().y),Align2::CENTER_CENTER,
                     icons::LOCK_SIMPLE,style::icon_font(13.0),p.text_faint);
-                ui.interact(mark.expand(4.0),ui.id().with("agent-lock"),Sense::hover()).on_hover_text(t("Read only"));
+                ui.interact(mark.expand(4.0),ui.id().with("agent-lock"),Sense::hover()).on_hover_text(t("Read only. Send instructions in the parent chat."));
             }
         }
     });
@@ -325,7 +367,7 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: 
                         ui.colored_label(color(item,&p),item.label());
                         ui.label(RichText::new(&item.model).size(12.0).color(p.text_muted));
                         workspace_info(ui,item,&p);
-                        if let Some(id) = item.child && kit::secondary(ui,None,t("Open child chat")).clicked() {
+                        if let Some(id) = item.child && kit::secondary(ui,None,t("View child chat")).clicked() {
                             view.open_child = Some(id);
                         }
                         for line in &item.details { ui.label(line); }
@@ -359,25 +401,40 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: 
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(RichText::new(status_icon(task)).font(style::icon_font(15.0)).color(color(task,&p)));
                     ui.label(RichText::new(task.label()).font(style::medium(12.0)).color(p.text));
+                    ui.label(RichText::new("·").color(p.text_faint));
+                    ui.label(RichText::new(task.kind()).size(12.0).color(p.text_muted));
                     let duration = task.seconds.map(|s| format!("{}:{:02}", s/60, s%60));
                     for field in [Some(task.model.as_str()),duration.as_deref()].into_iter().flatten().filter(|s| !s.is_empty()) {
                         ui.label(RichText::new("·").color(p.text_faint));
                         ui.label(RichText::new(field).size(12.0).color(p.text_muted));
                     }
                 });
+                if let Some(parent) = task.parent_key.as_ref().and_then(|k| tasks.iter().find(|t| &t.key == k)) {
+                    if ui.link(tf("Parent · {}", &[&parent.title])).clicked() { view.selected = Some(parent.key.clone()); }
+                } else if task.depth.is_some_and(|n| n > 1) {
+                    ui.colored_label(p.text_muted, t("Nested agent · parent not reported"));
+                }
+                if task.workflow {
+                    let count = tasks.iter().filter(|t| t.parent_key.as_ref() == Some(&task.key)).count();
+                    let label = if count == 0 { t("Only the workflow was reported. Individual agents may not be visible.").to_owned() }
+                        else { tf("Reported child tasks · {}", &[&count.to_string()]) };
+                    ui.add(egui::Label::new(RichText::new(label).size(12.0).color(p.text_muted)).wrap());
+                }
+                if task.state == "unconfirmed" {
+                    ui.colored_label(p.warn, t("Connection lost. Background work may still be running."));
+                }
+                if let Some(tokens) = task.tokens {
+                    ui.colored_label(p.text_muted, tf("Reported tokens · {}", &[&tokens.to_string()]));
+                }
                 workspace_info(ui,task,&p);
                 for line in &task.details {
                     ui.add(egui::Label::new(RichText::new(line).size(12.0).color(p.text_muted)).wrap());
                 }
                 if let Some(child) = task.child {
-                    let open = kit::secondary(ui, Some(icons::ARROW_RIGHT), t("Open child chat"));
+                    let open = kit::secondary(ui, Some(icons::ARROW_RIGHT), t("View child chat"));
                     #[cfg(debug_assertions)]
                     crate::devtest::record(format!("open-worker:{child}"),open.rect);
                     if open.clicked() { view.open_child = Some(child); }
-                    if matches!(task.state.as_str(),"queued" | "paused" | "retrying") {
-                        let label = if task.state == "paused" { t("Resume task") } else { t("Pause task") };
-                        if kit::secondary(ui,None,label).clicked() { view.toggle_queue = Some(child); }
-                    }
                     dependency_map(ui,tasks,child,view,&p);
                 }
                 ui.add_space(7.0);
@@ -424,7 +481,9 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: 
                             for step in &task.activity {
                                 ui.horizontal_top(|ui| {
                                     let (glyph,ink) = if step.failed { (icons::WARNING,p.warn) }
-                                        else if step.running { (icons::CLOCK,p.accent_text) } else { (icons::CHECK,p.text_muted) };
+                                        else if step.running { (icons::CLOCK,p.accent_text) }
+                                        else if task.native { (icons::CIRCLE,p.text_faint) }
+                                        else { (icons::CHECK,p.text_muted) };
                                     ui.label(RichText::new(glyph).font(style::icon_font(15.0)).color(ink));
                                     ui.add(egui::Label::new(RichText::new(&step.label).size(12.0).color(p.text_muted)).wrap());
                                 });
@@ -537,6 +596,21 @@ fn dependency_map(ui: &mut Ui, tasks: &[Task], current: PaneId, view: &mut Agent
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workflow_rows_handle_cycles_and_missing_parents_without_hiding_tasks() {
+        let tasks = [("b","a"),("a","b"),("c","unknown"),("root",""),("child","root")]
+            .map(|(key,parent)| serde_json::from_value(serde_json::json!({
+                "key":key, "provider":"claude", "native":true, "state":"done", "title":"Review",
+                "parent_key":(!parent.is_empty()).then_some(parent), "workflow":key=="root",
+                "model":"", "brief":"", "question":"", "answer":"", "report":"", "activity":[]
+            })).unwrap());
+        let rows = grouped_rows(&tasks, false);
+        assert_eq!(rows[0].key, "root");
+        assert_eq!(rows[1].key, "child");
+        assert_eq!(rows.len(), tasks.len());
+        assert_eq!(rows.iter().map(|t| &t.key).collect::<std::collections::HashSet<_>>().len(), tasks.len());
+    }
 
     #[test]
     fn counts_keep_waiting_and_interrupted_agents_out_of_running() {

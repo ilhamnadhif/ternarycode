@@ -10,7 +10,7 @@ use super::session_tree::Role;
 use tc_core::PaneId;
 use std::collections::{HashMap, HashSet};
 use crate::actions::Action;
-use crate::app::{App, Dialog};
+use crate::app::App;
 use crate::i18n::{t, tf};
 use tc_core::model::View;
 use tc_core::status::Status;
@@ -124,7 +124,6 @@ pub(crate) struct SessionRow {
     account: Option<String>,
     limited: bool,
     compact_notice: Option<&'static str>,
-    manual: bool,
     agent: Option<tc_core::agent::AgentKind>,
     meta: String,
     status: Option<Status>,
@@ -847,26 +846,6 @@ impl App {
                                         pick = Some(Action::FocusPane(parent));
                                         ui.close();
                                     }
-                                    // Keep controls for older, tabbed terminal workers.
-                                    if let Some(link) = self.team.link(*pane)
-                                        && self.team.read_only(*pane) && let Some(child) = self.panes.get(pane)
-                                    {
-                                        let question = self.team.message_question(*pane).map(|(key, _)| key.to_owned());
-                                        let label = if question.is_some() { t("Answer question") } else { t("Send task") };
-                                        if (question.is_some() || self.team.can_assign(child))
-                                            && kit::menu_item(ui, Some(icons::ARROW_RIGHT), label, None, false).clicked()
-                                        {
-                                            self.dialog = Some(Dialog::WorkerMessage {
-                                                parent: link.parent, child: *pane, generation: child.generation, question,
-                                                text: String::new(), error: String::new(),
-                                            });
-                                            ui.close();
-                                        }
-                                    }
-                                    if s.role == Role::Child && kit::menu_item(ui, Some(icons::X), t("Close child session"), None, false).clicked() {
-                                        self.dialog = Some(Dialog::ConfirmClosePane(*pane, s.title.clone()));
-                                        ui.close();
-                                    }
                                     if *single_worker {
                                         kit::menu_sep(ui);
                                         self.worktree_menu(ui, *project);
@@ -1019,7 +998,6 @@ impl App {
         }
         let server = pane.and_then(|p| p.live_servers().min_by_key(|s| s.port).map(|s| s.url.as_str()));
         let n = self.team.children(pane_id).filter(|&id| !self.native_chat_child(id)).count();
-        let manual = link.is_some() && !self.team.read_only(pane_id);
         // Keep the full notice in Detail and the tooltip, even on a narrow sidebar.
         let notice = match state {
             _ if limited => Some((t("Limit"), t("Limit"))),
@@ -1033,7 +1011,6 @@ impl App {
                 status = Some(Status::NeedsInput);
                 Some((t("Model mismatch"), t("Mismatch")))
             }
-            _ if manual => Some((t("Manual"), t("Manual"))),
             _ => None,
         };
         let meta = match (server, pane) {
@@ -1055,7 +1032,6 @@ impl App {
             checkout: None,
             account: pane.and_then(|p| p.active_profile.clone()),
             limited,
-            manual,
             compact_notice: notice.map(|(_, short)| short),
             agent: self.pane_avatar(pane_id),
             meta,

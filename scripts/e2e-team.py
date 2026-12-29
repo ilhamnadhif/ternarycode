@@ -135,6 +135,7 @@ elif os.environ.get("TC_TEST_QUESTIONS") and cli == "claude":
         assert answer["request_id"] == "color"
         assert answer["response"]["updatedInput"]["answers"] == {"Which color?": "Green"}
         call("agent_report", {"state": "done", "message": "green"})
+        emit(type="result", subtype="success", result="Green selected", is_error=False)
     else:
         call("agent_ask", {"question": "Closing?"})
     time.sleep(60)
@@ -145,7 +146,7 @@ elif os.environ.get("TC_TEST_MANAGE") and cli in ("claude", "codex", "agy"):
     worker = not os.environ.get("TC_TEST_PICKER")
     if worker:
         assert {"agent_report", "agent_ask"} <= names
-        assert not names.intersection({"agent_spawn", "agent_send", "agent_answer", "agent_close"})
+        assert not names.intersection({"agent_spawn", "agent_send", "agent_answer", "agent_queue", "agent_close"})
     else:
         assert {"agent_providers", "agent_models", "agent_spawn"} <= names
     if cli in ("agy", "claude"):
@@ -191,6 +192,7 @@ elif cli == "claude":
         elif req["type"] == "user":
             assert f"Task: video {pane}" in line and "$HOME" in line
             call("agent_close", {"id": 2}, reject=True)
+            call("agent_queue", {"id": 5, "action": "pause"}, reject=True)
             call("agent_close", {"id": 5}, reject=True)
             call("agent_spawn", {}, reject=True)
             if pane == 3:
@@ -248,14 +250,14 @@ elif sys.argv[1] == "questions":
     call("agent_ask", {"question": "not a child"}, reject=True)
     call("agent_providers")
     call("agent_models", {"provider":"claude"})
-    result = call("agent_spawn", {"provider":"claude","tasks":[{"title":"First","prompt":"hello"},{"title":"Second","prompt":"hello"}]})
+    # Both writers use the same non-Git folder. Finish the first before
+    # expecting the second to ask its question.
+    result = call("agent_spawn", {"provider":"claude","tasks":[
+        {"title":"First","prompt":"hello"}, {"title":"Second","prompt":"hello","depends_on":[1]}]})
     assert result["created"] == [3, 4]
-    for _ in range(14):
-        result = call("agent_status", {"after":result["cursor"],"wait_seconds":1})
-        if all(w["question"] for w in result["workers"]):
-            break
-    assert len(result["workers"]) == 2
-    for w in result["workers"]:
+
+    def answer_format(child):
+        w = wait_worker(child, lambda row: row["question"])
         assert w["state"] == "asking_parent" and "not-a-real-secret" not in w["question"]["text"], w
         assert not w["can_send"] and w["question"]["text"].startswith("Format for %s?" % w["id"])
         a = {"id":w["id"], "answer":"format-%s" % w["id"], "question_id":w["question"]["question_id"]}
@@ -263,6 +265,7 @@ elif sys.argv[1] == "questions":
         call("agent_send", {"id":w["id"],"prompt":"wrong channel"}, reject=True)
         assert mcp("agent_answer", a)["answered"] == w["id"]
         call("agent_answer", a, reject=True)
+    answer_format(3)
     print("MESSAGES-OK", flush=True)
     w = wait_worker(3, lambda r: r["question"] and r["question"]["source"] == "chat")
     assert w["question"]["options"][1]["label"] == "Green", w
@@ -272,6 +275,7 @@ elif sys.argv[1] == "questions":
     wait_worker(3, lambda r: r["report"] == "green")
     call("agent_answer", a, reject=True)
     print("NATIVE-OK", flush=True)
+    answer_format(4)
     w = wait_worker(4, lambda r: r["question"] and r["question"]["text"] == "Closing?")
     call("agent_close", {"id":4}, reject=True)
     call("agent_close", {"id":4,"confirm_interrupt":True})
@@ -365,6 +369,8 @@ elif sys.argv[1] == "manage":
         wait_worker(i, lambda r: r["can_send"] and not r["model_mismatch"])
     call("agent_send", {"id": 2, "prompt": "not a worker"}, reject=True)
     call("agent_focus", {"id": 2}, reject=True)
+    call("agent_queue", {"id": 2, "action": "resume"}, reject=True)
+    call("agent_queue", {"id": 3, "action": "pause"}, reject=True)
     for prompt in ("", "one\rcommand", "x\x1b[201~", "too big" * 1800):
         call("agent_send", {"id": 3, "prompt": prompt}, reject=True)
     for turn in (1, 2):
@@ -379,10 +385,17 @@ elif sys.argv[1] == "manage":
     call("agent_providers", {"provider":"antigravity"})
     call("agent_models", {"provider":"antigravity"})
     res = call("agent_spawn", {"provider":"antigravity","model":"gemini-4-hydrogen-high","tasks":[
-        {"title":"Mismatch","prompt":"must not run"}, {"title":"Initial task","prompt":"story 1 $HOME"}]})
-    assert res["created"] == [6, 7]
+        {"title":"Mismatch","prompt":"must not run"}, {"title":"Initial task","prompt":"story 1 $HOME"},
+        {"title":"Waiting on mismatch","prompt":"must stay queued","depends_on":[1]}]})
+    assert res["created"] == [6, 7, 8]
     wait_worker(6, lambda r: r["model_mismatch"] and r["state"] == "paused" and "not sent" in r["job"]["issue"])
     call("agent_send", {"id":6, "prompt":"no wrong tier"}, reject=True)
+    call("agent_queue", {"id":6, "action":"resume"}, reject=True)
+    assert mcp("agent_queue", {"id":8, "action":"pause"})["state"] == "paused"
+    wait_worker(8, lambda r: r["state"] == "paused" and r["control"] == "parent")
+    assert mcp("agent_queue", {"id":8, "action":"resume"})["state"] == "queued"
+    wait_worker(8, lambda r: r["state"] == "queued" and r["job"]["pending"])
+    call("agent_close", {"id":8, "confirm_interrupt":True})
     wait_worker(7, lambda r: r["report"] == "finished 1" and r["can_send"])
     # The mismatched assignment is paused and still holds an unsent prompt.
     call("agent_close", {"id": 6}, reject=True)
@@ -396,5 +409,7 @@ elif sys.argv[1] == "manage":
 elif sys.argv[1] == "restored":
     rows = call("agent_status")["workers"]
     assert [r["id"] for r in rows] == [3, 5]
-    assert all(r["state"] in ("restored", "ready") and r["model"] == "sonnet" and r["report"] is None for r in rows)
+    assert all(r["model"] == "sonnet" and r["control"] == "parent" for r in rows)
+    # Restoring a workspace preserves the outcome and report of each assignment.
+    assert [(r["state"], r["report"]) for r in rows] == [("done", "video 3 ready"), ("failed", None)]
     print("RESTORE-OK")

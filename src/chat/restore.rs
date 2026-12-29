@@ -66,6 +66,8 @@ struct Resume {
     queue: Vec<(String, Vec<File>)>,
     collapsed: bool,
     editing: Option<(usize, String)>,
+    // None denotes a legacy text-only editor. Some([]) is an explicit removal.
+    editing_files: Option<Vec<File>>,
     usage: ContextUsage,
     cumulative: bool,
     plan: Vec<PlanStep>,
@@ -142,7 +144,7 @@ fn prompt_row<'a>(rows: &mut HashMap<String, Vec<Row>>, text: &'a str) -> (&'a s
 
 impl ChatSession {
     pub(crate) fn save_input(&self, secrets: &[String]) -> Option<Value> {
-        let mut draft_files = files(&self.attachments);
+        let mut draft_files = files(self.queue_edit.as_ref().map_or(&self.attachments, |(_, q)| &q.attachments));
         if let Some(prompt) = self.unconfirmed_composer() {
             draft_files.extend(files(&prompt.attachments));
         }
@@ -156,7 +158,8 @@ impl ChatSession {
             draft_files,
             queue: self.queued_prompts.iter().map(|q| (q.text.clone(), files(&q.attachments))).collect(),
             collapsed: self.queue_collapsed,
-            editing: self.queue_edit.clone(),
+            editing: self.queue_edit.as_ref().map(|(i, _)| (*i, self.composer_text.clone())),
+            editing_files: self.queue_edit.as_ref().map(|_| files(&self.attachments)),
             usage: self.context_usage.clone(),
             cumulative: self.sdk_reports_session_totals,
             plan,
@@ -174,7 +177,10 @@ impl ChatSession {
         self.queued_prompts = saved.queue.into_iter().map(|(text, f)| QueuedPrompt { text, attachments: attachments(f) }).collect();
         self.queue_mode = if self.queued_prompts.is_empty() { QueueMode::Automatic } else { QueueMode::NeedsResume };
         self.queue_collapsed = saved.collapsed;
-        self.queue_edit = saved.editing.filter(|(index, _)| *index < self.queued_prompts.len());
+        if let Some((index, text)) = saved.editing && self.begin_queue_edit(index) {
+            self.composer_text = text;
+            if let Some(f) = saved.editing_files { self.attachments = attachments(f); }
+        }
         self.context_usage = saved.usage;
         self.sdk_reports_session_totals = saved.cumulative;
         self.plan = saved.plan;
@@ -419,11 +425,59 @@ mod tests {
     }
 
     #[test]
+    fn rich_queue_edit_keeps_the_parked_draft_and_original_fifo_across_restart() {
+        let make = |text: &str, file: &str| QueuedPrompt { text: text.into(),
+            attachments: vec![ChatAttachment::from_path(file.into())] };
+        for save in [false,true] {
+            let mut chat = ChatSession::new(AgentKind::Codex,None,Some("session".into()));
+            let draft = make("draft","draft.png");
+            chat.composer_text = draft.text.clone();
+            chat.attachments = draft.attachments.clone();
+            chat.queued_prompts.extend([make("a","a.png"),make("b","b.png")]);
+            assert!(chat.begin_queue_edit(1));
+            assert!(!chat.begin_queue_edit(0));
+            chat.composer_text.clear();
+            chat.attachments.clear();
+            assert!(!chat.finish_queue_edit(true));
+            let mut chat = reopen(&chat);
+            assert!(chat.attachments.is_empty());
+            let edit = make("pagi\n你好","c.png");
+            chat.composer_text = edit.text.clone();
+            chat.attachments = edit.attachments.clone();
+            let mut chat = reopen(&chat);
+            assert_eq!(chat.composer_text,edit.text);
+            assert_eq!(chat.attachments,edit.attachments);
+            assert_eq!(chat.queued_prompts[1],make("b","b.png"));
+            assert!(chat.finish_queue_edit(save));
+            assert_eq!(chat.composer_text,draft.text);
+            assert_eq!(chat.attachments,draft.attachments);
+            assert_eq!(chat.queued_prompts[0],make("a","a.png"));
+            assert_eq!(chat.queued_prompts[1],if save { edit } else { make("b","b.png") });
+            assert!(!chat.can_advance_queue());
+        }
+    }
+
+    #[test]
+    fn legacy_edit_inherits_attachments_and_allows_image_only_save() {
+        let mut chat = ChatSession::new(AgentKind::Codex,None,Some("session".into()));
+        chat.queued_prompts.push_back(QueuedPrompt { text: "old".into(),
+            attachments: vec![ChatAttachment::from_path("one.png".into())] });
+        let mut resume = chat.save_input(&[]).unwrap();
+        resume.as_object_mut().unwrap().remove("editing_files");
+        resume["editing"] = serde_json::json!([0,""]);
+        chat.restore_input(&resume);
+        assert!(chat.finish_queue_edit(true));
+        assert!(chat.queued_prompts[0].text.is_empty());
+        assert_eq!(chat.queued_prompts[0].attachments[0].display_name,"one.png");
+    }
+
+    #[test]
     fn pending_input_never_auto_sends_or_crosses_sessions() {
         let mut chat = ChatSession::new(AgentKind::Claude, None, Some("one".into()));
         chat.attachments.push(ChatAttachment::from_path("draft.png".into()));
         chat.queued_prompts.push_back(QueuedPrompt { text: "later".into(), attachments: chat.attachments.clone() });
-        chat.queue_edit = Some((0, "changed".into()));
+        assert!(chat.begin_queue_edit(0));
+        chat.composer_text = "changed".into();
         chat.queue_collapsed = true;
         let new = reopen(&chat);
         assert!(new.queue_mode == QueueMode::NeedsResume && new.queue_collapsed && new.driver.is_none());
