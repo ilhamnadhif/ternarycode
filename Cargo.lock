@@ -5153,7 +5153,7 @@ dependencies = [
 
 [[package]]
 name = "ternarycode"
-version = "0.3.102"
+version = "0.3.103"
 dependencies = [
  "arboard",
  "base64 0.22.1",
