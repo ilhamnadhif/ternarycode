@@ -21,6 +21,7 @@ mod parse;
 pub mod ship;
 pub mod worktree;
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -153,6 +154,10 @@ pub fn init_project(dir: &Path, home: &Path) -> Result<(), String> {
 /// untracked files, and deletions. Ignored files are left out unless they are already tracked.
 /// Fails if git cannot index a file, for example a nested repository without commits.
 pub fn snapshot(root: &Path) -> Result<Snapshot, String> {
+    snapshot_index(root).map(|(snapshot, _)| snapshot)
+}
+
+fn snapshot_index(root: &Path) -> Result<(Snapshot, TempIndex), String> {
     let index = git_dir_path(root, "index")?;
     let head = rev_parse(root, "HEAD^{commit}");
     let temp = TempIndex::copy_of(&index)?;
@@ -172,10 +177,7 @@ pub fn snapshot(root: &Path) -> Result<Snapshot, String> {
         "core.splitIndex=false",
         "write-tree",
     ]))?;
-    Ok(Snapshot {
-        tree: parse_oid(&out)?,
-        head,
-    })
+    Ok((Snapshot { tree: parse_oid(&out)?, head }, temp))
 }
 
 /// Returns the tree id of `HEAD`, or `None` in a repository without commits (or outside one).
@@ -300,115 +302,130 @@ pub fn parse_line_marks(diff: &str) -> Vec<LineMark> {
 /// gitignored files (such as `node_modules`, `target`, or `.env`) are never modified or deleted.
 /// Returns a safety [`Snapshot`] taken right before restoring so callers can offer one-click undo.
 pub fn restore_tree(root: &Path, target_tree: &str) -> Result<Snapshot, String> {
+    restore_tree_checked(root, target_tree, None).map_err(|err| match err.recovery {
+        Some(before) => format!("{} (pre-restore tree {})", err.message, before.tree),
+        None => err.message,
+    })
+}
+
+#[derive(Debug)]
+pub struct RestoreError {
+    pub message: String,
+    /// A write was attempted. Keep the original tree available for explicit recovery.
+    pub recovery: Option<Snapshot>,
+}
+
+impl From<String> for RestoreError {
+    fn from(message: String) -> Self {
+        Self { message, recovery: None }
+    }
+}
+
+/// Undo requires the working tree to still match the preceding restore. Check it in the same
+/// temporary index that Git will use to apply the two-tree merge, including untracked files.
+pub fn restore_tree_checked(
+    folder: &Path, target_tree: &str, expected_tree: Option<&str>,
+) -> Result<Snapshot, RestoreError> {
     check_rev(target_tree)?;
-    let target_oid = rev_parse(root, &format!("{target_tree}^{{tree}}"))
+    let root = folder.is_dir().then(|| repo_root(folder)).flatten()
+        .ok_or_else(|| "The repository folder is unavailable.".to_string())?;
+    let target = rev_parse(&root, &format!("{target_tree}^{{tree}}"))
         .ok_or_else(|| format!("snapshot tree {target_tree} is no longer available in git"))?;
-    let before = snapshot(root)?;
-    if before.tree == target_oid {
+    let (before, temp) = snapshot_index(&root)?;
+    if expected_tree.is_some_and(|expected| before.tree != expected) {
+        return Err("Undo stopped because files changed after Restore. Your changes were kept.".to_string().into());
+    }
+    if before.tree == target {
         return Ok(before);
     }
-    let diff = changes(root, &before.tree, &target_oid)?;
-    let mut to_remove: Vec<PathBuf> = Vec::new();
-    let mut to_restore: Vec<String> = Vec::new();
-    for c in diff {
-        match c.kind {
-            ChangeKind::Deleted => {
-                to_remove.push(safe_rel_path(&c.path)?);
-            }
-            ChangeKind::Renamed => {
-                if let Some(old) = c.old_path {
-                    to_remove.push(safe_rel_path(&old)?);
-                }
-                let _ = safe_rel_path(&c.path)?;
-                to_restore.push(c.path);
-            }
-            ChangeKind::Added | ChangeKind::Modified => {
-                let _ = safe_rel_path(&c.path)?;
-                to_restore.push(c.path);
-            }
+
+    // Do not treat a nested repository as a disposable directory. Keep paths as bytes and
+    // disable rename detection so every raw header has exactly one following path.
+    let raw = run(git(&root).args([
+        "diff-tree", "-r", "--raw", "-z", "--no-renames", "--ignore-submodules=none",
+        &before.tree, &target, "--",
+    ]))?;
+    let mut added = Vec::new();
+    let mut removed = HashSet::new();
+    let mut records = raw.split(|b| *b == 0);
+    while let Some(header) = records.next().filter(|h| !h.is_empty()) {
+        let path = records.next().ok_or_else(|| "Incomplete Git diff.".to_string())?;
+        let mut fields = header.split(|b| *b == b' ');
+        let old = fields.next().and_then(|mode| mode.strip_prefix(b":"));
+        let new = fields.next();
+        if old == Some(b"160000") || new == Some(b"160000") {
+            return Err("Cannot restore a changed submodule or nested repository.".to_string().into());
+        }
+        if old == Some(b"000000") {
+            added.push(path_from_bytes(path));
+        } else if new == Some(b"000000") {
+            removed.insert(root.join(path_from_bytes(path)));
         }
     }
-    for rel in &to_remove {
-        let full = root.join(rel);
-        match fs::symlink_metadata(&full) {
-            Ok(meta) => {
-                let res = if meta.file_type().is_dir() {
-                    fs::remove_dir(&full)
-                } else {
-                    fs::remove_file(&full)
-                };
-                if let Err(err) = res
-                    && err.kind() != io::ErrorKind::NotFound
-                {
-                    return Err(format!("could not remove {}: {err}", full.display()));
-                }
-                prune_empty_parents(root, &full);
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(format!("could not inspect {}: {err}", full.display())),
-        }
+    for path in added {
+        // Git may overwrite ignored files, even during a non-forced two-tree merge.
+        check_restore_destination(&root, &path, &removed)?;
     }
-    if !to_restore.is_empty() {
-        let temp = TempIndex::empty()?;
-        run(git(root).env("GIT_INDEX_FILE", &temp.file).args([
-            "-c",
-            "core.splitIndex=false",
-            "read-tree",
-            &target_oid,
-        ]))?;
-        let mut stdin = Vec::new();
-        for p in &to_restore {
-            stdin.extend_from_slice(p.as_bytes());
-            stdin.push(0);
-        }
-        run_with_stdin(
-            git(root).env("GIT_INDEX_FILE", &temp.file).args([
-                "-c",
-                "core.splitIndex=false",
-                "checkout-index",
-                "--force",
-                "--stdin",
-                "-z",
-            ]),
-            &stdin,
-        )?;
+
+    // Use the snapshot index to let Git check for local edits and apply all changes together.
+    // Never reset or force checkout over the user's real index.
+    let apply = |dry_run| {
+        let mut cmd = git(&root);
+        cmd.env("GIT_INDEX_FILE", &temp.file).args([
+            "-c", "core.splitIndex=false", "-c", "submodule.recurse=false",
+            "read-tree", "-m", "-u",
+        ]);
+        if dry_run { cmd.arg("--dry-run"); }
+        run(cmd.args([&before.tree, &target]))
+    };
+    apply(true)?;
+    let failed = |message| RestoreError { message, recovery: Some(before.clone()) };
+    apply(false).map_err(failed)?;
+    if snapshot(&root).map_err(failed)?.tree != target {
+        return Err(failed("The working tree does not match the requested checkpoint.".to_string()));
     }
     Ok(before)
 }
 
-/// Validates a git-relative path so restore operations can never escape `root` or touch `.git`.
-fn safe_rel_path(path: &str) -> Result<PathBuf, String> {
-    let p = Path::new(path);
-    let mut comps = p.components();
-    let first = comps
-        .next()
-        .ok_or_else(|| format!("refusing empty path in restore: {path:?}"))?;
-    let std::path::Component::Normal(head) = first else {
-        return Err(format!("refusing unsafe path in restore: {path:?}"));
-    };
-    if head.to_string_lossy().eq_ignore_ascii_case(".git") {
-        return Err(format!("refusing .git path in restore: {path:?}"));
-    }
-    for c in comps {
-        if !matches!(c, std::path::Component::Normal(_)) {
-            return Err(format!("refusing unsafe path in restore: {path:?}"));
+fn check_restore_destination(root: &Path, rel: &Path, removed: &HashSet<PathBuf>) -> Result<(), String> {
+    let mut path = root.to_owned();
+    let mut parts = rel.components().peekable();
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(format!("Invalid checkpoint path: {}", rel.display()));
+        };
+        path.push(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if parts.peek().is_some() && meta.is_dir() => {}
+            // An existing file may become a directory and vice versa. Only allow
+            // replacements whose entire contents are accounted for by the safety tree.
+            Ok(meta) if meta.is_dir() => return check_replaced_directory(path, removed),
+            Ok(_) if removed.contains(&path) => return Ok(()),
+            Ok(_) => return Err(format!("Restore would overwrite local data at {}.", path.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("Cannot check {}: {e}", path.display())),
         }
     }
-    Ok(p.to_path_buf())
+    Ok(())
 }
 
-/// Removes empty directories strictly beneath `root` after deleting `file`.
-fn prune_empty_parents(root: &Path, file: &Path) {
-    let mut cur = file.parent();
-    while let Some(dir) = cur {
-        if dir == root || !dir.starts_with(root) {
-            break;
+fn check_replaced_directory(path: PathBuf, removed: &HashSet<PathBuf>) -> Result<(), String> {
+    let mut dirs = vec![path];
+    while let Some(dir) = dirs.pop() {
+        let mut entries = fs::read_dir(&dir).map_err(|e| e.to_string())?.peekable();
+        if entries.peek().is_none() {
+            return Err(format!("Restore would replace an untracked directory at {}.", dir.display()));
         }
-        if fs::remove_dir(dir).is_err() {
-            break;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                dirs.push(entry.path());
+            } else if !removed.contains(&entry.path()) {
+                return Err(format!("Restore would overwrite local data at {}.", entry.path().display()));
+            }
         }
-        cur = dir.parent();
     }
+    Ok(())
 }
 
 /// Returns the tree of `HEAD` (`None` without commits) and a [`snapshot`] tree of the working
@@ -490,43 +507,6 @@ fn run(cmd: &mut Command) -> Result<Vec<u8>, String> {
     let output = cmd
         .output()
         .map_err(|err| format!("could not run git: {err}"))?;
-    if output.status.success() {
-        return Ok(output.stdout);
-    }
-    let dir = cmd
-        .get_current_dir()
-        .map(|dir| dir.display().to_string())
-        .unwrap_or_default();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stderr = stderr.trim();
-    let detail = if stderr.is_empty() {
-        match output.status.code() {
-            Some(code) => format!("exit code {code}"),
-            None => "killed by a signal".to_string(),
-        }
-    } else {
-        stderr.to_string()
-    };
-    Err(format!("`{}` failed in {dir}: {detail}", describe(cmd)))
-}
-
-/// Runs `cmd` with `stdin_bytes` piped to stdin and returns its stdout, or an error with stderr.
-fn run_with_stdin(cmd: &mut Command, stdin_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    use std::io::Write;
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| format!("could not run git: {err}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(stdin_bytes)
-            .map_err(|err| format!("could not write to git stdin: {err}"))?;
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|err| format!("could not wait for git: {err}"))?;
     if output.status.success() {
         return Ok(output.stdout);
     }
@@ -633,15 +613,6 @@ struct TempIndex {
 }
 
 impl TempIndex {
-    /// Creates an empty private temporary index path.
-    fn empty() -> Result<Self, String> {
-        let dir = create_private_dir()?;
-        Ok(TempIndex {
-            file: dir.join("index"),
-            dir,
-        })
-    }
-
     /// Creates the directory and copies the real index at `source` into it, if there is one.
     fn copy_of(source: &Path) -> Result<Self, String> {
         let dir = create_private_dir()?;
@@ -791,6 +762,109 @@ mod tests {
         assert_eq!(marks.len(), 1);
     }
 
+    fn restore_repo() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        run(git(repo.path()).args(["init", "-q"])).unwrap();
+        repo
+    }
+
+    #[test]
+    fn restore_from_subfolder_uses_git_root_and_undo_checks_for_intervening_edits() {
+        let repo = restore_repo();
+        let root = repo.path();
+        let sub = root.join("src");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("new.txt"), "old").unwrap();
+        let target = snapshot(root).unwrap();
+        fs::write(root.join("new.txt"), "new").unwrap();
+        let before = restore_tree(&sub, &target.tree).unwrap();
+        assert!(!root.join("new.txt").exists());
+        assert_eq!(fs::read(sub.join("new.txt")).unwrap(), b"old");
+        fs::write(sub.join("new.txt"), "new work").unwrap();
+        assert!(restore_tree_checked(&sub, &before.tree, Some(&target.tree)).is_err());
+        assert_eq!(fs::read(sub.join("new.txt")).unwrap(), b"new work");
+        fs::write(sub.join("new.txt"), "old").unwrap();
+        restore_tree_checked(&sub, &before.tree, Some(&target.tree)).unwrap();
+        assert_eq!(fs::read(root.join("new.txt")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn restore_refuses_ignored_file_and_directory_before_deleting_other_files() {
+        let repo = restore_repo();
+        let root = repo.path();
+        let local = root.join("demo.local");
+        fs::write(&local, "initial").unwrap();
+        let target = snapshot(root).unwrap();
+        fs::write(root.join(".git/info/exclude"), "demo.local\n").unwrap();
+        fs::write(root.join("a-first"), "keep").unwrap();
+        fs::write(&local, "private").unwrap();
+        assert!(restore_tree(root, &target.tree).is_err());
+        assert_eq!(fs::read(&local).unwrap(), b"private");
+        fs::remove_file(&local).unwrap();
+        fs::create_dir(&local).unwrap();
+        fs::write(local.join("keep.txt"), "private").unwrap();
+        assert!(restore_tree(root, &target.tree).is_err());
+        assert_eq!(fs::read(local.join("keep.txt")).unwrap(), b"private");
+        assert_eq!(fs::read(root.join("a-first")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn restore_allows_backed_up_file_directory_swaps_but_protects_ignored_children() {
+        let repo = restore_repo();
+        let root = repo.path();
+        let entry = root.join("entry");
+        fs::write(&entry, "file").unwrap();
+        let target = snapshot(root).unwrap();
+        fs::remove_file(&entry).unwrap();
+        fs::create_dir(&entry).unwrap();
+        fs::write(entry.join("new"), "content").unwrap();
+        fs::write(root.join(".git/info/exclude"), "private\n").unwrap();
+        fs::write(entry.join("private"), "keep").unwrap();
+        assert!(restore_tree(root, &target.tree).is_err());
+        assert_eq!(fs::read(entry.join("private")).unwrap(), b"keep");
+        fs::remove_file(entry.join("private")).unwrap();
+        let before = restore_tree(root, &target.tree).unwrap();
+        assert_eq!(fs::read(&entry).unwrap(), b"file");
+        restore_tree_checked(root, &before.tree, Some(&target.tree)).unwrap();
+        assert_eq!(fs::read(entry.join("new")).unwrap(), b"content");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_exposes_pre_restore_tree_when_checkout_fails() {
+        let repo = restore_repo();
+        let root = repo.path();
+        fs::write(root.join("z.txt"), "original").unwrap();
+        let target = snapshot(root).unwrap();
+        fs::write(root.join("a-first"), "keep").unwrap();
+        fs::remove_file(root.join("z.txt")).unwrap();
+        fs::write(root.join(".git/info/attributes"), "z.txt filter=broken\n").unwrap();
+        run(git(root).args(["config", "filter.broken.smudge", "false"])).unwrap();
+        run(git(root).args(["config", "filter.broken.required", "true"])).unwrap();
+        let before = snapshot(root).unwrap();
+        let err = restore_tree_checked(root, &target.tree, None).unwrap_err();
+        assert_eq!(err.recovery.as_ref(), Some(&before));
+        run(git(root).args(["config", "--remove-section", "filter.broken"])).unwrap();
+        restore_tree(root, &before.tree).unwrap();
+        assert_eq!(fs::read(root.join("a-first")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn restore_rejects_nested_repo_before_mutating_the_tree() {
+        let repo = restore_repo();
+        let root = repo.path();
+        let target = snapshot(root).unwrap();
+        fs::write(root.join("a-first"), "keep").unwrap();
+        let nested = root.join("zz-nested");
+        fs::create_dir(&nested).unwrap();
+        run(git(&nested).args(["init", "-q"])).unwrap();
+        run(git(&nested).args(["-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "init"])).unwrap();
+        let err = restore_tree_checked(root, &target.tree, None).unwrap_err();
+        assert!(err.recovery.is_none());
+        assert_eq!(fs::read(root.join("a-first")).unwrap(), b"keep");
+    }
+
     #[test]
     fn restore_tree_reverts_changes_preserves_ignored_and_supports_undo() {
         let scratch = tempfile::tempdir().unwrap();
@@ -859,7 +933,5 @@ mod tests {
 
         // Invalid tree fails cleanly.
         assert!(restore_tree(root, "0000000000000000000000000000000000000000").is_err());
-        assert!(safe_rel_path(".git/config").is_err());
-        assert!(safe_rel_path("../escape").is_err());
     }
 }

@@ -744,6 +744,9 @@ impl App {
     pub(crate) fn ship_probe(&mut self, project: ProjectId, refresh_path: bool) {
         let Some(p) = self.project(project) else { return };
         let folder = p.path.clone();
+        if refresh_path && let Some(h) = self.history.as_mut().filter(|h| h.project == project) {
+            h.invalidate_forge_requests();
+        }
         let path = if refresh_path { None } else { self.lsp.path_env.clone() };
         let load = next_work();
         let s = self.ship_mut(project);

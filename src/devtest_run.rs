@@ -1027,7 +1027,7 @@ impl App {
                         let mut words = rest.split_whitespace();
                         match (words.next(), words.next(), words.next()) {
                             (Some(preset), Some(name), Some(base)) => {
-                                Some(Action::NewWorktree { preset: preset.into(), name: name.into(), base: base.into(), model: None, profile: None })
+                                Some(Action::NewWorktree { preset: Some(preset.into()), name: name.into(), base: base.into(), model: None, profile: None })
                             }
                             _ => None,
                         }
@@ -2315,9 +2315,10 @@ Fitur apa saja yang ingin disertakan?
                 self.devtest.check(ok, "branch includes sent turns and leaves the source draft in place");
             }
             "expect-chat-worktree" => {
-                let ok = self.active_project().is_some_and(|pr| pr.worktree.is_some()
+                let base = arg.trim();
+                let ok = self.active_project().is_some_and(|pr| pr.worktree.as_ref().is_some_and(|wt| base.is_empty() || wt.base == base)
                     && self.current_pane().and_then(|id| self.panes.get(&id)).is_some_and(|p| pr.path == p.cwd));
-                self.devtest.check(ok, "new native tab uses its worktree directory");
+                self.devtest.check(ok, "new native tab uses its worktree directory and selected base");
             }
             "expect-chat-error" => {
                 let ok = self.current_pane().and_then(|id| self.chats.get(&id))

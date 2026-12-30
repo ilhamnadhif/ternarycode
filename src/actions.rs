@@ -135,9 +135,9 @@ pub enum Action {
     /// Types a command in the project's shell waiting at its prompt, or in a new tab (an
     /// agent's install command).
     TypeInTerminal(String),
-    /// Run Agent → New worktree: makes a worktree of the project in view (called `name`,
-    /// starting at the branch `base`) and starts the preset in it.
-    NewWorktree { preset: String, name: String, base: String, model: Option<ModelSelection>, profile: Option<String> },
+    /// Create from `base`. The sidebar opens a fresh composer without an explicit preset.
+    /// Run Agent supplies its chosen preset and account.
+    NewWorktree { preset: Option<String>, name: String, base: String, model: Option<ModelSelection>, profile: Option<String> },
     /// Folds or unfolds a project's worktrees in the sidebar.
     ToggleWorktrees(ProjectId),
     /// Asks how to remove a worktree (and its branch).

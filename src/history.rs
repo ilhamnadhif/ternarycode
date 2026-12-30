@@ -120,6 +120,19 @@ impl History {
         }
     }
 
+    /// Responses from before setup must never supersede a fresh login check.
+    pub(crate) fn invalidate_forge_requests(&mut self) {
+        self.prs_load = next_work();
+        self.issues_load = next_work();
+        self.prs_loading = false;
+        self.issues_loading = false;
+        self.prs_signed_out = false;
+        self.issues_signed_out = false;
+        if self.ci.signed_out || self.ci.loading.is_some() {
+            self.ci = Default::default();
+        }
+    }
+
     fn new(project: ProjectId, root: PathBuf, split: bool) -> Self {
         Self {
             project,
@@ -277,7 +290,6 @@ impl App {
         }
         h.setup_terminal = None;
         let pid = h.project;
-        if h.ci.signed_out { h.ci = Default::default(); }
         self.ship_probe(pid, true);
     }
 
@@ -604,7 +616,7 @@ impl App {
                 branch
             }
         };
-        self.create_worktree(root_id, preset_id, name, base, None, None, Some(prompt), None);
+        self.create_worktree(root_id, Some(preset_id), name, base, None, None, Some(prompt), None);
     }
 
     /// Handles background messages from [`HistoryMsg`].
@@ -948,6 +960,24 @@ pub fn format_pr_comments_worktree_prompt(pr: &PrDetail) -> String {
 mod tests {
     use super::*;
     use tc_git::ship::{IssueComment, PrReviewComment};
+
+    #[test]
+    fn setup_invalidates_inflight_lists_so_refresh_can_start() {
+        let mut h = History::new(1, PathBuf::new(), false);
+        h.prs_load = next_work();
+        h.issues_load = next_work();
+        h.prs_loading = true;
+        h.issues_loading = true;
+        h.prs_signed_out = true;
+        h.issues_signed_out = true;
+        h.ci.loading = Some(next_work());
+        let old = (h.prs_load, h.issues_load);
+        h.invalidate_forge_requests();
+        assert_ne!(h.prs_load, old.0);
+        assert_ne!(h.issues_load, old.1);
+        assert!(!h.prs_loading && !h.issues_loading && h.ci.loading.is_none());
+        assert!(!h.prs_signed_out && !h.issues_signed_out);
+    }
 
     #[test]
     fn history_filters_are_local_to_each_tab() {

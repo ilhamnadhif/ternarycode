@@ -77,6 +77,8 @@ TernaryCode updates itself (the `.deb`, `.rpm`, and portable `.zip` through a ne
 3. **Answer it where it asks**: Approve or Reject in the pane, or `⌘J` to the next agent that waits.
 4. **Add your other accounts** (optional): **Settings → Accounts → Add account**, sign in once per account, drag to set the failover order.
 
+To work in a separate folder, right-click a Git project and choose **New Worktree…**. Enter a **Name**, select the branch under **From**, then click **Create worktree**. Choose your agent in the chat composer.
+
 ## Features
 
 ### Parallel chat sessions
@@ -145,7 +147,7 @@ In a Codex or Claude Code account, **Protect API key** saves a key to the system
 
 In **Automations → New automation**, choose the project, agent and account. Open **Model** to search the account's catalog. Pick an effort level when the model lists one. Leave the default for tasks that should follow the CLI settings. Select a model ID and a specific account for repeatable runs.
 
-Live and background runs use the saved selection. With a selected model, automatic failover stays with the same provider. Other accounts may have different access to the model. Use **Save & test run** to check that the CLI accepts it. This runs the task immediately and enables its schedule.
+Live and background runs use the saved selection. With a selected model, automatic failover stays with the same provider. Other accounts may have different access to the model. Use **Save & test run** to check that the CLI accepts it. This runs the task once. A new schedule stays paused until you enable it.
 
 ### Browser and documents
 

@@ -120,15 +120,24 @@ jobs:
         shell: pwsh
         run: |
           $setup = (Get-ChildItem dist/TernaryCode-*-windows-x64-setup.exe).FullName
-          Start-Process -Wait -FilePath $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER'
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $install = Start-Process -Wait -PassThru -FilePath $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER'
+          if ($install.ExitCode -ne 0) { throw "Installer exited with $($install.ExitCode)" }
           $dir = "$env:LOCALAPPDATA\Programs\TernaryCode"
           foreach ($f in 'ternarycode.exe', 'ternarycode-hook.exe', 'unins000.exe') {
             if (-not (Test-Path "$dir\$f")) { throw "not installed: $f" }
           }
           $out = Join-Path $env:TEMP 'ternarycode-version.txt'
-          Start-Process -Wait -NoNewWindow -FilePath "$dir\ternarycode.exe" -ArgumentList '--version' -RedirectStandardOutput $out
-          Get-Content $out
-          Start-Process -Wait -FilePath "$dir\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          $app = Start-Process -Wait -PassThru -NoNewWindow -FilePath "$dir\ternarycode.exe" -ArgumentList '--version' -RedirectStandardOutput $out
+          $said = (Get-Content $out -Raw).Trim()
+          if ($app.ExitCode -ne 0 -or $said -ne "TernaryCode $version") {
+            throw "Installed app returned '$said' (exit $($app.ExitCode)), expected TernaryCode $version"
+          }
+          $uninstall = Start-Process -Wait -PassThru -FilePath "$dir\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          if ($uninstall.ExitCode -ne 0) { throw "Uninstaller exited with $($uninstall.ExitCode)" }
+          foreach ($f in 'ternarycode.exe', 'ternarycode-hook.exe') {
+            if (Test-Path "$dir\$f") { throw "Uninstall left $f installed" }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: windows

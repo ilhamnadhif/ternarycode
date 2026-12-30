@@ -19,7 +19,7 @@ pub struct FileEdit {
 /// ordered sequence where multiple `TextDocumentEdit` entries for the same file apply
 /// sequentially against the text produced by earlier entries (each with its own `version`),
 /// whereas `changes` is an unordered map grouped into a stable path order. File creations,
-/// renames and deletions are counted in `skipped`: the app does not apply those.
+/// renames, deletions and non-file URIs are counted in `skipped` so a caller can reject a partial edit.
 pub fn files(edit: &WorkspaceEdit) -> (Vec<FileEdit>, usize) {
     let mut skipped = 0;
     match &edit.document_changes {
@@ -32,6 +32,8 @@ pub fn files(edit: &WorkspaceEdit) -> (Vec<FileEdit>, usize) {
                         version: d.text_document.version,
                         edits: plain(&d.edits),
                     });
+                } else {
+                    skipped += 1;
                 }
             }
             (out, skipped)
@@ -47,6 +49,8 @@ pub fn files(edit: &WorkspaceEdit) -> (Vec<FileEdit>, usize) {
                                 version: d.text_document.version,
                                 edits: plain(&d.edits),
                             });
+                        } else {
+                            skipped += 1;
                         }
                     }
                     DocumentChangeOperation::Op(_) => skipped += 1,
@@ -64,6 +68,8 @@ pub fn files(edit: &WorkspaceEdit) -> (Vec<FileEdit>, usize) {
                         edits: Vec::new(),
                     });
                     e.edits.extend(edits.clone());
+                } else {
+                    skipped += 1;
                 }
             }
             (by_path.into_values().collect(), skipped)

@@ -38,6 +38,15 @@ pub fn since_start() -> Option<Duration> {
     PROCESS_START.get().map(Instant::elapsed)
 }
 
+#[derive(Clone)]
+pub struct RestoreUndo {
+    pub project: ProjectId,
+    pub root: PathBuf,
+    pub safety_tree: String,
+    pub restored_tree: String,
+    pub label: String,
+}
+
 /// Extra messages to the UI thread besides the panes' own.
 pub enum AppMsg {
     Git(ProjectId, Option<GitInfo>, crate::project::Kind),
@@ -156,7 +165,8 @@ pub enum AppMsg {
         project: ProjectId,
         root: PathBuf,
         label: String,
-        result: Result<tc_git::Snapshot, String>,
+        target_tree: String,
+        result: Result<tc_git::Snapshot, tc_git::RestoreError>,
     },
     /// Streaming event or hydrated history from a hybrid Agent Chat driver (`tc-chat`).
     Chat(crate::chat::ChatMsg),
@@ -412,6 +422,7 @@ pub struct App {
     pub(crate) saver: std::sync::Arc<paths::Saver>,
     /// The workspace as last written (to skip writing it unchanged).
     saved_workspace: Vec<u8>,
+    workspace_encoding_failed: bool,
     settings_dirty: bool,
     /// True during frames where any panel/split/sidebar divider is actively being dragged.
     pub divider_dragging: bool,
@@ -612,10 +623,11 @@ pub struct App {
     pub diff_draft: Option<(ProjectId, crate::ui::review::DiffDraft)>,
     pub diff_comment_seq: u64,
     checkpoint_seq: u64,
-    /// Pending confirmation before restoring a checkpoint: `(project, root, target_tree, label)`.
-    pub pending_restore: Option<(ProjectId, PathBuf, String, String)>,
-    /// Safety snapshot from the last checkpoint restore for 1-click undo: `(project, root, safety_tree, label)`.
-    pub last_restore_undo: Option<(ProjectId, PathBuf, String, String)>,
+    /// Review resolves the repository root for this project's restore confirmation.
+    pub pending_restore: Option<(ProjectId, String, String)>,
+    /// Checkpoint writes must not overlap, even when two projects share one Git root.
+    pub restore_busy: bool,
+    pub last_restore_undo: Option<RestoreUndo>,
     /// Where each pane was drawn last frame (for overlays).
     pub pane_rects: HashMap<PaneId, egui::Rect>,
     /// Where each terminal was drawn last frame, in the Focus view: files
@@ -931,6 +943,7 @@ impl App {
             save_due: None,
             saver: Default::default(),
             saved_workspace: Vec::new(),
+            workspace_encoding_failed: false,
             settings_dirty: false,
             divider_dragging: false,
             window_focused: true,
@@ -1044,6 +1057,7 @@ impl App {
             checkpoint_seq: 0,
             pending_restore: None,
             last_restore_undo: None,
+            restore_busy: false,
             pane_rects: HashMap::new(),
             term_rects: Vec::new(),
             files_rect: None,
@@ -1606,9 +1620,9 @@ impl App {
 
     /// Persist a recoverable job's dispatch before giving the driver any work.
     pub(crate) fn persist_dispatch(&mut self) -> bool {
-        self.save_now();
+        let serialized = self.save_now();
         self.saver.flush();
-        self.saver.written(&paths::workspace_file())
+        serialized && self.saver.written(&paths::workspace_file())
     }
 
     pub fn mark_dirty(&mut self) {
@@ -1617,18 +1631,29 @@ impl App {
     }
 
     /// Saves the workspace (and settings, when changed) off the UI thread; an unchanged
-    /// workspace is not written again.
-    pub fn save_now(&mut self) {
+    /// workspace is not written again. Returns whether the workspace could be serialized.
+    pub fn save_now(&mut self) -> bool {
         self.save_due = None;
         // Made again at every save and compared with what was written last: much of what the
         // workspace holds changes without anyone asking for a save (a shell's folder, the page
         // in front, a page's address) and is kept with the next save, at the latest at quit.
-        if let Ok(data) = serde_json::to_vec_pretty(&self.workspace())
-            && data != self.saved_workspace
-        {
-            self.saver.queue(&self.rt, paths::workspace_file(), data.clone());
-            self.saved_workspace = data;
-        }
+        let serialized = match serde_json::to_vec_pretty(&self.workspace()) {
+            Ok(data) => {
+                if data != self.saved_workspace {
+                    self.saver.queue(&self.rt, paths::workspace_file(), data.clone());
+                    self.saved_workspace = data;
+                }
+                true
+            }
+            Err(error) => {
+                self.save_due = Some(Instant::now() + Duration::from_secs(5));
+                if !self.workspace_encoding_failed {
+                    self.toast_err(tf("Could not save the workspace. {}", &[&error.to_string()]));
+                }
+                false
+            }
+        };
+        self.workspace_encoding_failed = !serialized;
         if self.settings_dirty {
             self.settings_dirty = false;
             let long = Duration::from_secs(self.settings.long_command_secs.max(1));
@@ -1650,6 +1675,7 @@ impl App {
             }
         }
         self.save_automations_if_dirty();
+        serialized
     }
 
     /// Keeps the window's place and size for the next start (not while it is full screen,
@@ -3024,10 +3050,13 @@ impl App {
                     // kick off one final job for the latest requested settings now.
                     self.sync_backdrop(ctx);
                 }
-                AppMsg::CheckpointRestored { project, root, label, result } => {
+                AppMsg::CheckpointRestored { project, root, label, target_tree, result } => {
+                    self.restore_busy = false;
                     match result {
                         Ok(safety) => {
-                            self.last_restore_undo = Some((project, root, safety.tree, label.clone()));
+                            self.last_restore_undo = Some(RestoreUndo {
+                                project, root, safety_tree: safety.tree, restored_tree: target_tree, label: label.clone(),
+                            });
                             if let Some(ed) = self.editors.get_mut(&project) {
                                 for f in &mut ed.files {
                                     if !f.dirty && f.path.exists() {
@@ -3042,7 +3071,16 @@ impl App {
                             }
                             self.toast_ok(tf("Restored working tree to {}", &[&label]));
                         }
-                        Err(e) => self.toast_err(e),
+                        Err(err) => {
+                            if let Some(before) = err.recovery {
+                                self.pending_restore = Some((project, before.tree, t("pre-restore state").into()));
+                                self.last_restore_undo = None;
+                                git_refresh.push(project);
+                                self.toast_err(tf("Restore incomplete. Review the recovery option in Changes. {}", &[&err.message]));
+                            } else {
+                                self.toast_err(err.message);
+                            }
+                        }
                     }
                 }
                 AppMsg::Chat(chat_msg) => {
@@ -3727,6 +3765,16 @@ impl App {
         self.chats.insert(id, chat);
         self.panes.insert(id, pane);
         id
+    }
+
+    /// Start with the same editable provider selection in a new chat and a sidebar worktree.
+    pub(crate) fn new_chat_agent(&self, project: ProjectId) -> AgentKind {
+        self.project(project).and_then(|p| p.preset.as_deref())
+            .and_then(|id| self.run_agent_presets().into_iter().find(|p| p.id == id))
+            .and_then(|p| p.agent)
+            .or_else(|| self.project(project)?.active_profile.as_deref()
+                .and_then(|id| self.profile_by_id(id)).map(|p| p.agent).filter(|a| tc_chat::interactive(*a)))
+            .unwrap_or(AgentKind::Codex)
     }
 
     /// Native conversations never spawn a shell, even briefly. A new tab owns its driver.
@@ -5179,12 +5227,7 @@ impl App {
                     self.toast(t("Add a project first.").into());
                     return;
                 };
-                let agent = self.project(project).and_then(|p| p.preset.as_deref())
-                    .and_then(|id| self.run_agent_presets().into_iter().find(|p| p.id == id))
-                    .and_then(|p| p.agent)
-                    .or_else(|| self.project(project)?.active_profile.as_deref()
-                        .and_then(|id| self.profile_by_id(id)).map(|p| p.agent).filter(|a| tc_chat::interactive(*a)))
-                    .unwrap_or(AgentKind::Codex);
+                let agent = self.new_chat_agent(project);
                 self.create_native_tab(ctx, project, agent, None, None);
             }
             Action::ChatBranch(source) => { self.branch_chat(ctx, source); }
@@ -6969,16 +7012,22 @@ impl App {
         root: PathBuf,
         target_tree: String,
         label: String,
+        expected_tree: Option<String>,
     ) {
+        if self.restore_busy {
+            self.toast_err(t("A checkpoint restore is already running.").into());
+            return;
+        }
+        self.restore_busy = true;
         let tx = self.app_tx.clone();
         let ctx = self.ctx.clone();
-        let root_c = root.clone();
         self.rt.spawn_blocking(move || {
-            let result = tc_git::restore_tree(&root_c, &target_tree);
+            let result = tc_git::restore_tree_checked(&root, &target_tree, expected_tree.as_deref());
             let _ = tx.send(AppMsg::CheckpointRestored {
                 project,
-                root: root_c,
+                root,
                 label,
+                target_tree,
                 result,
             });
             ctx.request_repaint();

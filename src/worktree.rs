@@ -51,17 +51,22 @@ pub struct Facts {
 pub struct Made {
     pub root: ProjectId,
     pub name: String,
-    pub path: PathBuf,
     pub branch: String,
     pub base: String,
-    pub preset: String,
+    pub preset: Option<String>,
     pub model: Option<crate::actions::ModelSelection>,
     pub profile: Option<String>,
     /// Optional initial prompt to pass directly into the newly launched agent (e.g. GitHub Issue / PR review).
     pub initial_prompt: Option<String>,
     pub chat: Option<tc_core::model::ChatPaneSave>,
-    /// The commit it started at and the files copied into it.
-    pub result: Result<(String, Vec<String>), String>,
+    result: Result<CreatedWorktree, String>,
+}
+
+/// Once Git has created the checkout, keep it accessible even if setup fails.
+struct CreatedWorktree {
+    start: String,
+    path: PathBuf,
+    copied: Result<Vec<String>, String>,
 }
 
 /// Run Agent's choices for a new worktree.
@@ -69,7 +74,7 @@ pub struct Made {
 pub struct Form {
     /// Work in a new worktree (else in the project's folder).
     pub on: bool,
-    /// Opened directly from a project, with the regular Run Agent defaults.
+    /// Opened from a project. Provider selection happens in the new chat composer.
     pub quick: bool,
     pub name: String,
     /// The name was typed (else it follows the agent chosen).
@@ -309,6 +314,23 @@ pub(crate) fn copy_setup_entry(source: &Path, dest: &Path, entry: &str) -> std::
     copy_path_cow(&from, &to)
 }
 
+fn finish_worktree(repo: &Path, dir: &Path, inside: &Path, start: String, copy: &[String]) -> CreatedWorktree {
+    // Another base branch might not contain the project subfolder. In that case
+    // show the checkout root without copying files or executing anything there.
+    let path = match checked_setup_path(dir, inside, true) {
+        Ok(path) if path.is_dir() => path,
+        _ => {
+            let error = tf("Cannot open project folder {}. Opened the worktree root.", &[&inside.to_string_lossy()]);
+            return CreatedWorktree { start, path: dir.to_owned(), copied: Err(error) };
+        }
+    };
+    let copied = copy.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(|rel| {
+        copy_setup_entry(repo, &path, rel).map_err(|e| format!("{}: {e}", path.join(rel).display()))?;
+        Ok(rel.to_owned())
+    }).collect();
+    CreatedWorktree { start, path, copied }
+}
+
 /// Clones a file or directory using copy-on-write when the OS and filesystem support it
 /// (`cp -c -R -P` APFS `clonefile` on macOS, `cp -a --reflink=auto` on Linux), falling back
 /// cleanly to recursive Rust copy on cross-volume or non-CoW filesystems and Windows.
@@ -544,7 +566,7 @@ impl App {
     pub fn create_worktree(
         &mut self,
         root: ProjectId,
-        preset: String,
+        preset: Option<String>,
         name: String,
         base: String,
         model: Option<crate::actions::ModelSelection>,
@@ -568,7 +590,6 @@ impl App {
             // repository, and the project is the same folder inside it.
             let top = tc_git::repo_root(&repo);
             let inside = top.as_ref().and_then(|top| repo.strip_prefix(top).ok()).unwrap_or(Path::new(""));
-            let path = dir.join(inside);
             // Resolve copy list: explicit per-project setup -> `.ternarycode.toml` -> `.env*` defaults.
             let copy_list: Vec<String> = match saved {
                 Some(s) => s.copy,
@@ -585,23 +606,11 @@ impl App {
                     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
                 let start = tc_git::worktree::add(&repo, &dir, &branch, &base)?;
-                checked_setup_path(&dir, inside, true).map_err(|e| e.to_string())?;
-                let mut copied = Vec::new();
-                for item in &copy_list {
-                    let rel = item.trim();
-                    if rel.is_empty() {
-                        continue;
-                    }
-                    copy_setup_entry(&repo, &path, rel)
-                        .map_err(|e| format!("{}: {e}", path.join(rel).display()))?;
-                    copied.push(rel.to_string());
-                }
-                Ok::<_, String>((start, copied))
+                Ok(finish_worktree(&repo, &dir, inside, start, &copy_list))
             })();
             let _ = tx.send(AppMsg::WorktreeMade(Box::new(Made {
                 root,
                 name,
-                path,
                 branch,
                 base,
                 preset,
@@ -615,19 +624,22 @@ impl App {
         });
     }
 
-    /// A worktree was made: it is listed under its project, opened, and its first tab runs the
-    /// setup command and then the agent.
+    /// Show the worktree under its project, start any configured setup in the terminal,
+    /// then open the composer or launch the requested preset.
     pub fn on_worktree_made(&mut self, ctx: &egui::Context, made: Made) {
-        let (start, copied) = match made.result {
+        let CreatedWorktree { start, path, copied } = match made.result {
             Ok(r) => r,
             Err(e) => {
                 self.toast_err(tf("The worktree was not created: {}", &[&e]));
                 return;
             }
         };
-        let Some(color) = self.project(made.root).map(|p| p.color) else { return };
+        let Some(color) = self.project(made.root).map(|p| p.color) else {
+            self.toast_err(tf("The project was closed. Worktree created at {}", &[&path.to_string_lossy()]));
+            return;
+        };
         let setup = self.worktree_setup_of(made.root);
-        let path = crate::paths::canonical(&made.path);
+        let path = crate::paths::canonical(&path);
         let id = self.new_id();
         let size = self.grid_in(&tc_term::layout::Layout::Pane(0), 0);
         let pane = self.new_pane(ctx, id, path.clone(), size);
@@ -638,7 +650,7 @@ impl App {
             color,
             parent: Some(made.root),
             worktree: Some(WorktreeSave { branch: made.branch, base: made.base.clone(), start }),
-            preset: Some(made.preset.clone()),
+            preset: made.preset.clone(),
             ..Default::default()
         });
         project.tabs = vec![Tab { layout: tc_term::layout::Layout::Pane(pane), focused: pane, title: None, zoomed: None }];
@@ -650,7 +662,20 @@ impl App {
         self.sort_projects();
         self.refresh_git(id);
         self.dispatch(ctx, Action::SelectProject(id));
-        let preset = self.presets().into_iter().find(|p| p.id == made.preset);
+        if made.preset.is_none() {
+            let agent = self.new_chat_agent(made.root);
+            let profile = self.preferred_profile_for(agent, Some(made.root)).map(|p| p.id);
+            self.create_native_tab(ctx, id, agent, profile, None);
+        }
+        let copied = match copied {
+            Ok(files) => files,
+            Err(e) => {
+                self.toast_err(tf("Worktree {} created, but setup failed. {}", &[&made.name, &e]));
+                self.mark_dirty();
+                return;
+            }
+        };
+        let preset = made.preset.as_ref().and_then(|id| self.presets().into_iter().find(|p| p.id == *id));
         let run = setup.run.trim();
         if !run.is_empty() && preset.as_ref().is_none_or(|p| p.agent.is_some()) && let Some(shell) = self.panes.get_mut(&pane) {
             shell.type_command(run.to_string());
@@ -1061,6 +1086,35 @@ body = "Verify release checklist and run tests."
         assert_eq!(parsed_prompts.len(), 1);
         assert_eq!(parsed_prompts[0].title, "Deploy check");
         assert_eq!(parsed_prompts[0].category, "Release");
+    }
+
+    #[test]
+    fn setup_failure_keeps_the_checkout_and_never_copies_into_a_fallback_folder() {
+        let repo = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let dir = checkout.path();
+        let project = dir.join("app");
+        std::fs::write(repo.path().join(".env"), "local").unwrap();
+        let finish = || finish_worktree(repo.path(), dir, Path::new("app"), "commit".into(), &[".env".into()]);
+        let missing = finish();
+        assert_eq!(missing.path, dir);
+        assert!(missing.copied.is_err());
+        assert!(!dir.join(".env").exists());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(repo.path(), &project).unwrap();
+            assert_eq!(finish().path, dir);
+            std::fs::remove_file(&project).unwrap();
+        }
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join(".env"), "tracked").unwrap();
+        let collision = finish();
+        assert_eq!(collision.path, project);
+        assert_eq!(collision.start, "commit");
+        assert!(collision.copied.is_err());
+        assert_eq!(std::fs::read_to_string(project.join(".env")).unwrap(), "tracked");
+        std::fs::remove_file(project.join(".env")).unwrap();
+        assert_eq!(finish().copied.unwrap(), [".env"]);
     }
 
     #[test]

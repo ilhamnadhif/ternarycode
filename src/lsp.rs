@@ -322,6 +322,38 @@ fn open_text<'a>(editors: &'a HashMap<u64, crate::editor::Editor>, path: &Path) 
     files.next().is_none().then_some((f.text.as_str(), f.rev))
 }
 
+fn workspace_edit_files(edit: &lt::WorkspaceEdit) -> Result<Vec<tc_lsp::edit::FileEdit>, String> {
+    let (files, skipped) = tc_lsp::edit::files(edit);
+    if skipped != 0 {
+        return Err(t("This edit includes unsupported file operations. Nothing was applied.").into());
+    }
+    Ok(files)
+}
+
+fn refactor_error(path: &Path, error: crate::editor::SaveError) -> String {
+    let reason = match error {
+        crate::editor::SaveError::ChangedOnDisk => t("Changed on disk. Reload before retrying.").into(),
+        crate::editor::SaveError::Io(e) => e,
+    };
+    tf("Could not edit {}. {}", &[&path.display().to_string(), &reason])
+}
+
+/// Unsaved buffers stay unsaved. A failed automatic save must leave the original text
+/// and revision intact, including when reversing a refactor.
+fn replace_open_text(file: &mut crate::editor::OpenFile, text: &str) -> Result<(), String> {
+    let was_clean = !file.dirty();
+    let old = std::mem::replace(&mut file.text, text.to_owned());
+    if was_clean && let Err(e) = crate::editor::save(file, false) {
+        file.text = old;
+        return Err(refactor_error(&file.path, e));
+    }
+    file.rev += 1;
+    file.lines = crate::editor::count_lines(&file.text);
+    file.max_line_bytes = crate::editor::max_line_len(&file.text);
+    file.refresh_dirty();
+    Ok(())
+}
+
 /// The program to start for a server: a test server in place of every server
 /// (`TERNARYCODE_LSP_OVERRIDE`, debug builds), else the spec's.
 fn program_for(spec: &'static Spec) -> (String, Vec<&'static str>) {
@@ -1706,7 +1738,7 @@ impl App {
     /// was edited since the request (`revs`) or since the server last got its text (typing
     /// within the pause before changes are sent), or when the edit names another version.
     pub fn apply_workspace_edit(&mut self, edit: &lt::WorkspaceEdit, enc: Encoding, revs: Option<&Revs>) -> Result<usize, String> {
-        let (files, _skipped) = tc_lsp::edit::files(edit);
+        let files = workspace_edit_files(edit)?;
         // Check everything first: all or nothing. Multiple `TextDocumentEdit` entries for the
         // same path (LSP `documentChanges`) apply sequentially against the intermediate text.
         let mut plan: Vec<(PathBuf, String, String, bool)> = Vec::new(); // path, original_before, latest_after, open
@@ -1741,30 +1773,32 @@ impl App {
         // Validate read-only open files and drop no-op entries before committing anything.
         plan.retain(|(_, before, after, _)| before != after);
         for (path, _, _, open) in &plan {
-            if *open
-                && self.editors.values().flat_map(|e| e.files.iter()).any(|f| f.path == *path && (f.read_only || f.truncated))
-            {
-                let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-                return Err(tf("{} is open read-only; nothing was applied.", &[&name]));
+            if !open { continue; }
+            if let Some(f) = self.editors.values_mut().flat_map(|e| &mut e.files).find(|f| f.path == *path) {
+                if f.read_only || f.truncated {
+                    return Err(tf("{} is open read-only. Nothing was applied.", &[&path.display().to_string()]));
+                }
+                if !f.dirty() {
+                    crate::editor::check_saved(f).map_err(|e| refactor_error(path, e))?;
+                }
             }
         }
         let mut undo = Vec::new();
         for (path, before, after, open) in plan {
-            if open {
-                if let Some(f) = self.editors.values_mut().flat_map(|e| e.files.iter_mut()).find(|f| f.path == path) {
-                    let was_clean = !f.dirty();
-                    f.text = after.clone();
-                    f.rev += 1;
-                    f.lines = crate::editor::count_lines(&f.text);
-                    f.max_line_bytes = crate::editor::max_line_len(&f.text);
-                    f.refresh_dirty();
-                    if was_clean {
-                        let _ = crate::editor::save(f, false);
-                    }
-                }
-            } else if let Err(e) = write_atomic(&path, &after) {
+            let result = if open {
+                self.editors.values_mut().flat_map(|e| &mut e.files).find(|f| f.path == path)
+                    .ok_or_else(|| t("Editor closed during refactor.").to_string())
+                    .and_then(|f| replace_open_text(f, &after))
+            } else if std::fs::read_to_string(&path).is_ok_and(|text| text == before) {
+                write_atomic(&path, &after)
+            } else {
+                Err(refactor_error(&path, crate::editor::SaveError::ChangedOnDisk))
+            };
+            if let Err(e) = result {
                 if !undo.is_empty() {
+                    let count = undo.len().to_string();
                     self.lsp.ide.undo = Some(RefactorUndo { files: undo, at: Instant::now() });
+                    return Err(tf("{} Already edited {} files. Use Undo Refactor to revert them.", &[&e, &count]));
                 }
                 return Err(e);
             }
@@ -1782,38 +1816,26 @@ impl App {
             self.toast(t("Nothing to undo.").into());
             return;
         };
-        let mut restored = 0;
-        let mut skipped = 0;
+        let count = u.files.len();
+        let mut remaining = Vec::new();
         for (path, before, after) in u.files {
-            if self.editors.values().flat_map(|e| &e.files).filter(|f| f.path == path).nth(1).is_some() {
-                skipped += 1;
-                continue;
-            }
-            if let Some(f) = self.editors.values_mut().flat_map(|e| e.files.iter_mut()).find(|f| f.path == path) {
-                if f.text == after && !f.read_only {
-                    let was_clean = !f.dirty();
-                    f.text = before;
-                    f.rev += 1;
-                    f.lines = crate::editor::count_lines(&f.text);
-                    f.refresh_dirty();
-                    if was_clean {
-                        let _ = crate::editor::save(f, false);
-                    }
-                    restored += 1;
-                } else {
-                    skipped += 1;
-                }
-            } else if std::fs::read_to_string(&path).is_ok_and(|t| t == after) && write_atomic(&path, &before).is_ok() {
-                restored += 1;
+            let mut matches = self.editors.values_mut().flat_map(|e| &mut e.files).filter(|f| f.path == path);
+            let restored = if let Some(f) = matches.next() {
+                matches.next().is_none() && f.text == after && !f.read_only && !f.truncated
+                    && replace_open_text(f, &before).is_ok()
             } else {
-                skipped += 1;
-            }
+                std::fs::read_to_string(&path).is_ok_and(|t| t == after) && write_atomic(&path, &before).is_ok()
+            };
+            if !restored { remaining.push((path, before, after)); }
         }
-        self.toast(if skipped == 0 {
-            tf("Undone in {} files.", &[&restored.to_string()])
+        if remaining.is_empty() {
+            self.toast(tf("Undone in {} files.", &[&count.to_string()]));
         } else {
-            tf("Undone in {} files; {} changed since and were left.", &[&restored.to_string(), &skipped.to_string()])
-        });
+            let skipped = remaining.len();
+            self.lsp.ide.undo = Some(RefactorUndo { files: remaining, at: Instant::now() });
+            self.toast_err(tf("Undone in {} files. Could not restore {} files. Check them and retry Undo Refactor.",
+                &[&(count - skipped).to_string(), &skipped.to_string()]));
+        }
     }
 
     fn run_code_action(&mut self, n: usize) {
@@ -2034,6 +2056,40 @@ fn format_options(text: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refactor_rejects_incomplete_plans_before_writing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = tc_lsp::pos::uri(&dir.path().join("a.rs"));
+        let text_edit = json!({"textDocument":{"uri":uri,"version":null},"edits":[]});
+        for payload in [
+            json!({"documentChanges":[text_edit, {"kind":"create","uri":uri}]}),
+            json!({"changes":{"untitled:buffer":[]}}),
+            json!({"documentChanges":[{"textDocument":{"uri":"untitled:buffer","version":null},"edits":[]}]}),
+        ] {
+            let edit = serde_json::from_value::<lt::WorkspaceEdit>(payload).unwrap();
+            assert!(workspace_edit_files(&edit).is_err());
+        }
+    }
+
+    #[test]
+    fn failed_refactor_and_undo_preserve_open_buffer_and_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rs");
+        std::fs::write(&path, "original").unwrap();
+        let mut f = crate::editor::load(&path).ok().unwrap();
+        std::fs::write(&path, "external").unwrap();
+        let rev = f.rev;
+        assert!(replace_open_text(&mut f, "rename").is_err());
+        assert_eq!((&*f.text, f.rev, f.dirty()), ("original", rev, false));
+        assert!(f.conflict);
+        std::fs::write(&path, "original").unwrap();
+        replace_open_text(&mut f, "rename").unwrap();
+        std::fs::write(&path, "external").unwrap();
+        assert!(replace_open_text(&mut f, "original").is_err());
+        assert_eq!(f.text, "rename");
+        assert_eq!(std::fs::read(&path).unwrap(), b"external");
+    }
 
     #[test]
     fn words_are_found_around_a_char() {

@@ -1524,12 +1524,6 @@ impl App {
         }
         let chosen = presets.get(*selected).cloned();
         let agent = chosen.as_ref().and_then(|x| x.agent);
-        // Pin the account while this dialog is open. A quota refresh must not silently
-        // redirect a selected session or a model to another profile.
-        let target = chosen.clone().and_then(|pr| self.model_target(pr, self.active, account.as_deref()).ok());
-        if account.is_none() {
-            *account = target.as_ref().and_then(|t| t.profile.as_ref()).map(|p| p.id.clone());
-        }
         // The new worktree: what the repository has, a free name for the agent chosen, where
         // it starts from. Cache filesystem-probing name suggestion & validation across frames.
         let projects_len = self.projects.len();
@@ -1541,7 +1535,11 @@ impl App {
         if let Some(r) = &root
             && !wt.typed
         {
-            let stem = chosen.as_ref().map(|x| x.agent.map_or(x.name.clone(), |a| a.slug().to_string())).unwrap_or_default();
+            let stem = if wt.quick {
+                "worktree".to_string()
+            } else {
+                chosen.as_ref().map(|x| x.agent.map_or(x.name.clone(), |a| a.slug().to_string())).unwrap_or_default()
+            };
             let suggest_id = egui::Id::new("run-agent-wt-suggest");
             let suggest_key = (r.0, stem.clone(), facts_key.clone());
             let cached = ui.data(|d| {
@@ -1585,7 +1583,7 @@ impl App {
         });
         let wt_ready = problem.is_none() && facts.as_ref().is_some_and(|f| f.branches.contains(&base));
         if wt.quick {
-            let (Some(r), Some(preset)) = (&root, &chosen) else { return false };
+            let Some(r) = &root else { return false };
             if facts.as_ref().is_some_and(|f| f.branches.is_empty()) {
                 body(ui, |ui| note(ui, t("A worktree starts from a commit. Review your files in Changes and make the first commit here.")));
                 let (cancel, open) = footer(ui, None, t("Open Changes"), Confirm::Primary, true);
@@ -1599,45 +1597,27 @@ impl App {
                 ui.memory_mut(|m| m.request_focus(name_id));
                 kit::select_text(ui.ctx(), name_id, 0, wt.name.chars().count());
             }
-            let mut picked = None;
             body(ui, |ui| {
                 let height = (ui.ctx().content_rect().height() - 200.0).max(130.0);
                 egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    if self.worktree_box(ui, r.0, &r.1, r.3, wt, &base, facts.as_ref(), problem.as_deref(), name_id) {
-                        self.pending_setup = Some(r.0);
-                    }
-                    let names: Vec<_> = presets.iter().map(|a| a.name.as_str()).collect();
-                    picked = self.worktree_agent_row(ui, &names, *selected, account.as_deref(), agent);
+                    self.worktree_box(ui, r.0, &r.1, r.3, wt, &base, facts.as_ref(), problem.as_deref(), name_id);
                 });
             });
-            if let Some(i) = picked {
-                *selected = i;
-                *account = None;
-                return keep;
-            }
-            let setup = self.worktree_setup_of(r.0);
-            let mut create = false;
-            let mut cancel = false;
-            footer_left(ui, |ui| {
-                if setup.copy.is_empty() && setup.run.is_empty() && hint_link(ui, t("Setup…")).clicked() {
-                    self.pending_setup = Some(r.0);
-                }
-            }, |ui| {
-                let ok = ui.add_enabled_ui(wt_ready, |ui| kit::button_keys(ui, kit::Kind::Primary, None, t("Create & run"), Some("↵"), false)).inner;
-                #[cfg(debug_assertions)]
-                crate::devtest::record("dialog-ok", ok.rect);
-                create = ok.clicked();
-                cancel = kit::secondary(ui, None, t("Cancel")).clicked();
-            });
+            let (cancel, create) = footer(ui, None, t("Create worktree"), Confirm::Primary, wt_ready);
             if keep && !cancel && wt_ready && (create || (enter && !menu_open)) {
                 self.actions.push(Action::NewWorktree {
-                    preset: preset.id.clone(), name: wt.name.trim().to_owned(), base,
-                    model: None, profile: account.clone(),
+                    preset: None, name: wt.name.trim().to_owned(), base, model: None, profile: None,
                 });
                 return false;
             }
             return keep && !cancel;
+        }
+        // Pin the account while this dialog is open. A quota refresh must not silently
+        // redirect a selected session or a model to another profile.
+        let target = chosen.clone().and_then(|pr| self.model_target(pr, self.active, account.as_deref()).ok());
+        if account.is_none() {
+            *account = target.as_ref().and_then(|t| t.profile.as_ref()).map(|p| p.id.clone());
         }
         // Which presets' agents report no status (the "no hooks" beside their name).
         let ids: Vec<String> = presets.iter().map(|x| x.id.clone()).collect();
@@ -2165,7 +2145,7 @@ impl App {
         if run && !enabled { return keep; }
         if run && wt.on {
             if wt_ready && let Some(preset) = &chosen {
-                self.actions.push(Action::NewWorktree { preset: preset.id.clone(), name: wt.name.trim().to_string(), base, model: models.selection(), profile: account.clone() });
+                self.actions.push(Action::NewWorktree { preset: Some(preset.id.clone()), name: wt.name.trim().to_string(), base, model: models.selection(), profile: account.clone() });
                 keep = false;
             }
             return keep;
