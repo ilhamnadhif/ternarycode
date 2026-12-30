@@ -1547,13 +1547,14 @@ fn provision_worktree(
     Ok(Some(RunWorktree { repo, dir, branch, base_commit }))
 }
 
-/// Removes a run's worktree and its branch that nothing was done in yet (off the UI thread).
-fn discard_fresh_worktree(repo: PathBuf, dir: PathBuf, branch: String) {
-    std::thread::spawn(move || {
-        if tc_git::worktree::remove(&repo, &dir, false).is_ok() {
-            let _ = tc_git::worktree::delete_branch(&repo, &branch, false);
-        }
-    });
+/// The setup command or the run can leave ignored files even when the diff is empty.
+/// Use the same local-data and branch checks as cleanup after integration.
+fn remove_empty_worktree(repo: &Path, dir: &Path, branch: &str, base: &str) -> bool {
+    if tc_git::worktree::remove_integrated(repo, dir, branch, base).is_err() {
+        return false;
+    }
+    let _ = tc_git::worktree::delete_branch(repo, branch, false);
+    true
 }
 
 /// The program to start for the agent CLI `name` and the prompt to give it (see [`prompt_arg`]).
@@ -2089,6 +2090,44 @@ fn detect_headless_failure(lines: &[String]) -> Option<String> {
     None
 }
 
+#[derive(Default)]
+struct RunChanges {
+    files_changed: usize,
+    additions: u32,
+    deletions: u32,
+    has_new_commits: bool,
+    verified: bool,
+}
+
+/// A missing baseline or a failed Git query is unknown, even when the command succeeded.
+fn run_changes(dir: &Path, before: Option<&tc_git::Snapshot>, worktree_base: Option<&str>) -> RunChanges {
+    let mut result = RunChanges::default();
+    let Some(before) = before else { return result };
+    let Ok(after) = tc_git::snapshot(dir) else { return result };
+    let base = worktree_base.or(before.head.as_deref());
+    result.has_new_commits = after.head.as_deref() != base;
+    if let Ok(changes) = tc_git::changes(dir, &before.tree, &after.tree) {
+        result.verified = before.head.as_deref() == base;
+        result.files_changed = changes.len();
+        result.additions = changes.iter().filter_map(|c| c.additions).sum();
+        result.deletions = changes.iter().filter_map(|c| c.deletions).sum();
+    }
+    if result.has_new_commits && result.files_changed == 0
+        && let (Some(from), Some(to)) = (base, after.head.as_deref())
+        && let Ok((count, added, deleted)) = tc_git::worktree::diff_stat(dir, from, to)
+    {
+        result.files_changed = count;
+        result.additions = added;
+        result.deletions = deleted;
+    }
+    result
+}
+
+fn unverified_outcome(output: String) -> (RunStatus, bool, String, String) {
+    (RunStatus::NeedsReview, true, t("Completed. File changes could not be verified.").into(),
+        if output.is_empty() { t("Check the project folder and run log.").into() } else { output })
+}
+
 fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Context) {
     let started = Instant::now();
     let emit_log = |line: String| {
@@ -2412,41 +2451,13 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
     }
 
     // 3. Inspect git diff & auto-clean untouched worktrees.
-    let mut files_changed = 0usize;
-    let mut additions = 0u32;
-    let mut deletions = 0u32;
-    let mut has_new_commits = false;
-    let mut verified = false;
-    if let Some(before) = &base_snap
-        && let Ok(after) = tc_git::snapshot(&work_dir)
-    {
-        if let Ok(changes) = tc_git::changes(&work_dir, &before.tree, &after.tree) {
-            verified = before.head == wt_base_commit && after.head == wt_base_commit;
-            files_changed = changes.len();
-            additions = changes.iter().filter_map(|c| c.additions).sum();
-            deletions = changes.iter().filter_map(|c| c.deletions).sum();
-        }
-        if let (Some(base_c), Some(now_c)) = (&wt_base_commit, tc_git::worktree::head(&work_dir))
-            && now_c != *base_c
-        {
-            has_new_commits = true;
-            if files_changed == 0
-                && let Ok((fc, a, d)) = tc_git::worktree::diff_stat(&work_dir, base_c, &now_c)
-            {
-                files_changed = fc;
-                additions = a;
-                deletions = d;
-            }
-        }
-    }
+    let RunChanges { files_changed, additions, deletions, has_new_commits, verified } =
+        run_changes(&work_dir, base_snap.as_ref(), wt_base_commit.as_deref());
 
-    if let (Some(repo), Some(branch)) = (&wt_repo_root, &wt_branch)
-        && files_changed == 0
-        && verified && !has_new_commits && wt_base_commit.is_some()
-        && tc_git::worktree::head(&work_dir) == wt_base_commit
-        && tc_git::worktree::remove(repo, &work_dir, false).is_ok()
+    if let (Some(repo), Some(branch), Some(base)) = (&wt_repo_root, &wt_branch, &wt_base_commit)
+        && files_changed == 0 && verified && !has_new_commits
+        && remove_empty_worktree(repo, &work_dir, branch, base)
     {
-        let _ = tc_git::worktree::delete_branch(repo, branch, false);
         emit_log("No file changes — auto-cleaned empty worktree.".into());
         wt_branch = None;
         wt_base_commit = None;
@@ -2485,6 +2496,8 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
             title,
             if tail_snippet.is_empty() { "Check the terminal log below for error details.".into() } else { tail_snippet },
         )
+    } else if !verified {
+        unverified_outcome(tail_snippet)
     } else if files_changed > 0 || has_new_commits {
         let title = if files_changed > 0 {
             format!(
@@ -2493,7 +2506,7 @@ fn execute_run(spec: RunSpec, tx: std::sync::mpsc::Sender<AppMsg>, ctx: egui::Co
                 if files_changed == 1 { "file" } else { "files" }
             )
         } else {
-            "Completed with new commits in worktree".into()
+            t("Completed with a change to Git HEAD").into()
         };
         let body = if tail_snippet.is_empty() {
             "Isolated changes are ready for Review diff or Open in Focus.".into()
@@ -3356,8 +3369,9 @@ impl App {
         // The worktree made for a run that is over already (stopped, timed out, replaced) or
         // that cannot start: nothing was done in it yet.
         let discard = |dir: &Path| {
-            if let (Some(repo), Some(branch)) = (repo.clone(), branch.clone()) {
-                discard_fresh_worktree(repo, dir.to_path_buf(), branch);
+            if let (Some(repo), Some(branch), Some(base)) = (repo.clone(), branch.clone(), base_commit.clone()) {
+                let dir = dir.to_path_buf();
+                std::thread::spawn(move || remove_empty_worktree(&repo, &dir, &branch, &base));
             }
         };
         let Some((auto, run_number, profile, account_used, over)) = self
@@ -3808,32 +3822,8 @@ impl App {
         let tx = self.app_tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn_blocking(move || {
-            let mut files_changed = 0usize;
-            let mut additions = 0u32;
-            let mut deletions = 0u32;
-            let mut has_new_commits = false;
-
-            if let Some(before) = &base_snap
-                && let Ok(after) = tc_git::snapshot(&work_dir)
-            {
-                if let Ok(changes) = tc_git::changes(&work_dir, &before.tree, &after.tree) {
-                    files_changed = changes.len();
-                    additions = changes.iter().filter_map(|c| c.additions).sum();
-                    deletions = changes.iter().filter_map(|c| c.deletions).sum();
-                }
-                if let (Some(base_c), Some(now_c)) = (&wt_base_commit, tc_git::worktree::head(&work_dir))
-                    && now_c != *base_c
-                {
-                    has_new_commits = true;
-                    if files_changed == 0
-                        && let Ok((fc, a, d)) = tc_git::worktree::diff_stat(&work_dir, base_c, &now_c)
-                    {
-                        files_changed = fc;
-                        additions = a;
-                        deletions = d;
-                    }
-                }
-            }
+            let RunChanges { files_changed, additions, deletions, has_new_commits, verified } =
+                run_changes(&work_dir, base_snap.as_ref(), wt_base_commit.as_deref());
 
             let non_empty: Vec<&str> = final_lines
                 .iter()
@@ -3873,6 +3863,8 @@ impl App {
                         tail_snippet
                     },
                 )
+            } else if !verified {
+                unverified_outcome(tail_snippet)
             } else if files_changed > 0 || has_new_commits {
                 let title = if files_changed > 0 {
                     format!(
@@ -3881,7 +3873,7 @@ impl App {
                         if files_changed == 1 { "file" } else { "files" }
                     )
                 } else {
-                    "Completed with new commits in worktree".into()
+                    t("Completed with a change to Git HEAD").into()
                 };
                 let body = if tail_snippet.is_empty() {
                     "Live session tab is still open for follow-up or Review diff.".into()
@@ -4571,30 +4563,7 @@ mod tests {
         assert_eq!(strip_ansi(raw), "PASS done\n");
     }
 
-    #[test]
-    fn real_shell_automation_in_isolated_worktree_preserves_changes_and_cleans_empty_runs() {
-        // Create a real temp git repo so we exercise real worktree add, diff stats, and cleanup.
-        let root = std::env::temp_dir().join(format!("tc-auto-test-{}", now_epoch_secs()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let git = |args: &[&str]| {
-            let st = Command::new("git")
-                .args(args)
-                .current_dir(&root)
-                .env("GIT_AUTHOR_NAME", "Test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.com")
-                .env("GIT_COMMITTER_NAME", "Test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.com")
-                .status()
-                .unwrap();
-            assert!(st.success(), "git {args:?} failed");
-        };
-        git(&["init", "-b", "main"]);
-        std::fs::write(root.join("hello.txt"), "hello\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-m", "init"]);
-
-        // 1. Clean run with no edits: worktree must be auto-cleaned and status == Clean (quiet).
+    fn run_quiet_shell(root: &Path, mode: WorkspaceMode, command: &str) -> RunOutcome {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = egui::Context::default();
         execute_run(
@@ -4602,13 +4571,13 @@ mod tests {
                 auto_id: "a1".into(),
                 run_id: "r1".into(),
                 run_number: 1,
-                name: "Clean Check".into(),
-                project_path: root.clone(),
+                name: "Automation test".into(),
+                project_path: root.to_owned(),
                 agent: AgentKind::Custom,
-                prompt: "echo all-ok".into(),
+                prompt: command.into(),
                 session_mode: SessionMode::Fresh,
                 last_session_id: None,
-                workspace_mode: WorkspaceMode::Worktree,
+                workspace_mode: mode,
                 worktree_setup: WorktreeSetup::default(),
                 quiet_when_clean: true,
                 auto_approve: true,
@@ -4631,77 +4600,73 @@ mod tests {
                 child_pid: Arc::new(Mutex::new(None)),
             },
             tx,
-            ctx.clone(),
-        );
-        let fin1 = rx
-            .try_iter()
-            .find_map(|m| match m {
-                AppMsg::Automation(AutomationMsg::Finished { outcome, .. }) => Some(outcome),
-                _ => None,
-            })
-            .expect("finished outcome");
-        assert_eq!(fin1.status, RunStatus::Clean);
-        assert!(!fin1.alerted);
-        assert!(fin1.worktree_branch.is_none(), "empty worktree must be auto-cleaned");
-
-        // 2. Run that edits a file: worktree must be preserved with diff stats & NeedsReview!
-        let (tx2, rx2) = std::sync::mpsc::channel();
-        execute_run(
-            RunSpec {
-                auto_id: "a1".into(),
-                run_id: "r2".into(),
-                run_number: 2,
-                name: "Edit Fix".into(),
-                project_path: root.clone(),
-                agent: AgentKind::Custom,
-                prompt: "echo fixed >> hello.txt && echo patched-file".into(),
-                session_mode: SessionMode::Fresh,
-                last_session_id: None,
-                workspace_mode: WorkspaceMode::Worktree,
-                worktree_setup: WorktreeSetup::default(),
-                quiet_when_clean: true,
-                auto_approve: true,
-                auto_failover: false,
-                model: None,
-                candidates: vec![None],
-                secrets: Vec::new(),
-                path_env: std::env::var_os("PATH"),
-                extra_env: Vec::new(),
-                hook_env: None,
-                claude_mcp: None,
-                codex_mcp: None,
-                home: paths::home_dir(),
-                data_dir: paths::data_dir().to_path_buf(),
-                worktree_prefix: "tc/".into(),
-                cancel: Arc::new(AtomicBool::new(false)),
-                timed_out: Arc::new(AtomicBool::new(false)),
-                timeout_mins: 30,
-                new_session_id: None,
-                child_pid: Arc::new(Mutex::new(None)),
-            },
-            tx2,
             ctx,
         );
-        let fin2 = rx2
+        rx
             .try_iter()
             .find_map(|m| match m {
                 AppMsg::Automation(AutomationMsg::Finished { outcome, .. }) => Some(outcome),
                 _ => None,
             })
-            .expect("finished outcome 2");
-        assert_eq!(fin2.status, RunStatus::NeedsReview);
-        assert!(fin2.alerted);
-        assert_eq!(fin2.files_changed, 1);
-        assert_eq!(fin2.additions, 1);
-        assert!(fin2.worktree_branch.is_some(), "dirty worktree must be kept for review");
-        assert_eq!(std::fs::read_to_string(root.join("hello.txt")).unwrap(), "hello\n", "main repo untouched!");
+            .expect("finished outcome")
+    }
 
-        // Cleanup test worktree + temp repo.
-        if let Some(br) = &fin2.worktree_branch {
-            let _ = tc_git::worktree::remove(&root, &fin2.workspace_path, true);
-            let _ = tc_git::worktree::delete_branch(&root, br, true);
+    #[test]
+    fn unverifiable_changes_need_review_even_for_quiet_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = run_quiet_shell(dir.path(), WorkspaceMode::ProjectDir, "echo produced > output.txt");
+        assert!(dir.path().join("output.txt").is_file());
+        assert_eq!(result.status, RunStatus::NeedsReview);
+        assert!(result.alerted);
+    }
+
+    #[test]
+    fn real_shell_automation_in_isolated_worktree_preserves_changes_and_cleans_empty_runs() {
+        // Create a real temp git repo so we exercise real worktree add, diff stats, and cleanup.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(root.join("hello.txt"), "hello\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "result.local\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        // 1. Clean run with no edits: worktree must be auto-cleaned and status == Clean (quiet).
+        let clean = run_quiet_shell(root, WorkspaceMode::Worktree, "echo all-ok");
+        assert_eq!(clean.status, RunStatus::Clean);
+        assert!(!clean.alerted);
+        assert!(clean.worktree_branch.is_none(), "empty worktree must be auto-cleaned");
+
+        // A zero Git diff is not sufficient to discard the run's output.
+        for (command, changed) in [
+            ("echo fixed >> hello.txt && echo patched-file", 1),
+            ("echo produced > result.local", 0),
+        ] {
+            let outcome = run_quiet_shell(root, WorkspaceMode::Worktree, command);
+            assert_eq!(outcome.status, RunStatus::NeedsReview);
+            assert!(outcome.alerted);
+            assert_eq!(outcome.files_changed, changed);
+            assert_eq!(outcome.additions as usize, changed);
+            let branch = outcome.worktree_branch.expect("dirty worktree must be kept for review");
+            assert_eq!(std::fs::read_to_string(root.join("hello.txt")).unwrap(), "hello\n");
+            if changed == 0 {
+                assert!(outcome.workspace_path.join("result.local").is_file());
+            }
+            tc_git::worktree::remove(root, &outcome.workspace_path, true).unwrap();
+            tc_git::worktree::delete_branch(root, &branch, true).unwrap();
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -114,24 +114,6 @@ impl App {
         }
     }
 
-    pub(super) fn worktree_agent_row(&self, ui: &mut Ui, names: &[&str], selected: usize, account: Option<&str>, agent: Option<AgentKind>) -> Option<usize> {
-        let p = style::pal(ui);
-        let mut next = None;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            let (r, _) = ui.allocate_exact_size(vec2(LABEL_W, 30.0), Sense::hover());
-            ui.painter().text(r.left_center(), Align2::LEFT_CENTER, t("Agent"), FontId::proportional(style::SMALL), p.text_muted);
-            next = kit::select(ui, "worktree-agent", names[selected], names, 150.0);
-            let bypass = agent.is_some_and(|a| self.default_chat_mode_for(a).is_some());
-            let mut info = account.unwrap_or(t("Default account")).to_owned();
-            if bypass { info = format!("{info} · {}", t("Bypass")); }
-            let w = ui.available_width();
-            cut(ui, &info, FontId::proportional(style::SMALL), if bypass { p.warn } else { p.text_muted }, w)
-                .on_hover_text(if bypass { t("The agent runs every tool without asking you.") } else { t("Uses saved Run Agent settings.") });
-        });
-        next
-    }
-
     /// Run Agent's new worktree: its name (and so its branch), the branch it starts from, its
     /// folder, the project's setup (Edit… opens it), and a notice on changes not committed in
     /// the project (they stay there). Returns whether Edit… was clicked.
@@ -236,8 +218,13 @@ impl App {
                         quiet(ui, &folder, inner - LABEL_W - 10.0).on_hover_text(&folder);
                     });
                 }
-                // An empty setup only needs a link in the compact footer.
-                if wt.quick && config.copy.is_empty() && config.run.is_empty() { return; }
+                // Keep the compact form to Name and From. Show configured setup as a notice.
+                if wt.quick {
+                    if !config.run.is_empty() || !config.copy.is_empty() {
+                        quiet(ui, &setup, inner).on_hover_text(&setup);
+                    }
+                    return;
+                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     label(ui, t("Setup"), 16.0);

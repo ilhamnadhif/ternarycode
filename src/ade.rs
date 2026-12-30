@@ -2451,7 +2451,7 @@ impl App {
                 if self.project(project).is_some_and(|p| !p.is_worktree() && p.git.is_some())
                     && self.launch_account_available(agent, profile_id.as_deref())
                 {
-                    self.create_worktree(project, self.preset_for_agent(agent).id, name, "HEAD".into(),
+                    self.create_worktree(project, Some(self.preset_for_agent(agent).id), name, "HEAD".into(),
                         None, profile_id, None, None);
                 }
             }

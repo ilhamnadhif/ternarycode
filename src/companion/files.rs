@@ -3,8 +3,10 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{io::{Read, Seek, SeekFrom, Write}, path::{Component, Path}};
 
+const CHUNK: usize = 192 * 1024;
 const MAX: usize = 12 * 1024 * 1024;
 
 pub(super) struct Upload {
@@ -25,6 +27,7 @@ struct Request {
     files: Vec<String>,
     name: String,
     offset: usize,
+    checksum: String,
     id: String,
     thread: String,
     thumbnail: bool,
@@ -50,7 +53,7 @@ pub(super) fn links(text: &str) -> Vec<Value> {
     }).take(12).collect()
 }
 
-fn read_chunk(root: &Path, url: &str, offset: usize, thumbnail: bool) -> Option<Value> {
+fn read_chunk(root: &Path, url: &str, offset: usize, checksum: &str, thumbnail: bool) -> Option<Value> {
     use crate::ui::chat_autocomplete::{ResolvedLink, resolve_markdown_link};
     let ResolvedLink::OpenFile { path, .. } = resolve_markdown_link(url, root)? else { return None };
     // Reject traversal, hidden files, symlinks (including intermediate ones) and devices.
@@ -63,13 +66,14 @@ fn read_chunk(root: &Path, url: &str, offset: usize, thumbnail: bool) -> Option<
     }
     let name = checked.file_name()?.to_str()?;
     if !allowed(name) || !checked.canonicalize().ok()?.starts_with(root.canonicalize().ok()?) || !checked.is_file() { return None; }
-    transfer(&checked, name, offset, thumbnail, false)
+    transfer(&checked, name, offset, checksum, thumbnail, false)
 }
 
-fn transfer(path: &Path, name: &str, offset: usize, thumbnail: bool, attachment: bool) -> Option<Value> {
+fn transfer(path: &Path, name: &str, offset: usize, checksum: &str, thumbnail: bool, attachment: bool) -> Option<Value> {
     if !path.symlink_metadata().ok()?.is_file() { return None; }
     let mut f = std::fs::File::open(path).ok()?;
-    let size = usize::try_from(f.metadata().ok()?.len()).ok()?;
+    let metadata = f.metadata().ok()?;
+    let size = usize::try_from(metadata.len()).ok()?;
     if size > MAX || offset > size { return None; }
     if thumbnail || attachment {
         use image::ImageFormat;
@@ -98,9 +102,29 @@ fn transfer(path: &Path, name: &str, offset: usize, thumbnail: bool, attachment:
         }
     }
     f.seek(SeekFrom::Start(offset as u64)).ok()?;
-    let mut bytes = vec![0; (size-offset).min(192*1024)];
+    let mut bytes = vec![0; (size-offset).min(CHUNK)];
     f.read_exact(&mut bytes).ok()?;
-    Some(json!({"size":size,"name":name,"data":STANDARD.encode(bytes)}))
+    let mut reply = json!({"size":size,"name":name,"data":STANDARD.encode(&bytes)});
+    // Pin the remaining chunks on the first read. At most 63 digests per file and
+    // one chunk of memory. No retained file handles or re-hashing the entire file per request.
+    if offset == 0 && size > CHUNK {
+        let mut checksums = Vec::new();
+        for start in (CHUNK..size).step_by(CHUNK) {
+            let part = &mut bytes[..(size - start).min(CHUNK)];
+            f.read_exact(part).ok()?;
+            checksums.push(STANDARD.encode(Sha256::digest(part)));
+        }
+        let after = f.metadata().ok()?;
+        if after.len() != metadata.len() || after.modified().ok()? != metadata.modified().ok()? {
+            return None;
+        }
+        reply["checksums"] = json!(checksums);
+    } else if offset > 0 && (size > CHUNK || !checksum.is_empty())
+        && checksum != STANDARD.encode(Sha256::digest(&bytes))
+    {
+        return None;
+    }
+    Some(reply)
 }
 
 fn upload(state: &ServerState, req: Request, device: &str) -> Option<Value> {
@@ -182,13 +206,13 @@ async fn route(state: &Arc<ServerState>, path: &str, body: &[u8], device: &str) 
             let name = msg["files"][req.index].as_str()?.to_owned();
             return tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                transfer(&path, &name, req.offset, req.thumbnail, true)
+                transfer(&path, &name, req.offset, &req.checksum, req.thumbnail, true)
             }).await.ok()?;
         }
         let url = msg["outputs"][req.index]["url"].as_str()?.to_owned();
         return tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            read_chunk(&root, &url, req.offset, req.thumbnail)
+            read_chunk(&root, &url, req.offset, &req.checksum, req.thumbnail)
         }).await.ok()?;
     }
     let (req, mut staged) = if req.files.is_empty() { (req, StagedFiles::default()) } else {
@@ -224,20 +248,35 @@ pub(super) async fn dispatch(state: &Arc<ServerState>, path: &str, body: &[u8], 
 mod tests {
     use super::*;
     #[test]
+    fn download_rejects_a_rewritten_chunk_even_when_the_size_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("report.txt");
+        std::fs::write(&path, vec![b'A'; CHUNK + 8192]).unwrap();
+        let first = read_chunk(root, "report.txt", 0, "", false).unwrap();
+        let checksum = first["checksums"][0].as_str().unwrap();
+        let last = read_chunk(root, "report.txt", CHUNK, checksum, false).unwrap();
+        assert_eq!(last["data"], STANDARD.encode([b'A'; 8192]));
+        std::fs::write(&path, vec![b'B'; CHUNK + 8192]).unwrap();
+        assert!(read_chunk(root, "report.txt", CHUNK, checksum, false).is_none());
+        assert!(read_chunk(root, "report.txt", CHUNK, "", false).is_none());
+    }
+
+    #[test]
     fn outputs_only_include_local_document_links_and_stay_in_project() {
         let links = links("[file](result.pdf) [site](https://example.org/doc.pdf) [key](.env) `[x](x.txt)`");
         assert_eq!(links.len(), 1);
         let root = std::env::temp_dir().join(random_token(20));
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("result.pdf"), b"document").unwrap();
-        assert_eq!(read_chunk(&root, "result.pdf", 3, false).unwrap()["data"], STANDARD.encode(b"ument"));
-        assert!(transfer(&root.join("result.pdf"), "fake.png", 0, false, true).is_none());
-        assert!(transfer(&root.join("result.pdf"), "result.pdf", 0, false, true).is_none());
-        assert!(read_chunk(&root, "../result.pdf", 0, false).is_none());
-        assert!(read_chunk(&root, "result.pdf", 50, false).is_none());
+        assert_eq!(read_chunk(&root, "result.pdf", 3, "", false).unwrap()["data"], STANDARD.encode(b"ument"));
+        assert!(transfer(&root.join("result.pdf"), "fake.png", 0, "", false, true).is_none());
+        assert!(transfer(&root.join("result.pdf"), "result.pdf", 0, "", false, true).is_none());
+        assert!(read_chunk(&root, "../result.pdf", 0, "", false).is_none());
+        assert!(read_chunk(&root, "result.pdf", 50, "", false).is_none());
         #[cfg(unix)] {
             std::os::unix::fs::symlink(root.join("result.pdf"), root.join("link.pdf")).unwrap();
-            assert!(read_chunk(&root, "link.pdf", 0, false).is_none());
+            assert!(read_chunk(&root, "link.pdf", 0, "", false).is_none());
         }
         std::fs::remove_dir_all(root).unwrap();
     }

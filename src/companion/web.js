@@ -616,14 +616,17 @@ function saveBlob(blob,name){
 async function fetchFile(p,id,thumbnail=false,signal){
   const [message,index]=id.split("-").map(Number), chunks=[];
   const handle=reading.items.find(m=>m.id===message)?.images?.[index];
-  let offset=0,total,name;
+  let offset=0,total,name,checksums;
   do{
-    const body=JSON.stringify({pane:p.id,message,index,offset,id:handle,thread:p.chat.thread,thumbnail});
+    const checksum=offset ? checksums?.[chunks.length-1] : undefined;
+    if(offset&&!checksum)throw Error("Incomplete file. Try again.");
+    const body=JSON.stringify({pane:p.id,message,index,offset,id:handle,thread:p.chat.thread,thumbnail,checksum});
     const data=await api("/api/download",{method:"POST",body,signal},thumbnail);
     if(total!=null&&(total!==data.size||name!==data.name))throw Error("File changed. Try again.");
+    if(!offset)checksums=data.checksums;
     total=data.size;name=data.name;
     const bytes=Uint8Array.from(atob(data.data),x=>x.charCodeAt(0));
-    if(!bytes.length&&offset<total)throw Error("Incomplete file");
+    if(offset+bytes.length>total||(!bytes.length&&offset<total))throw Error("Incomplete file");
     chunks.push(bytes);offset+=bytes.length;
   }while(offset<total);
   const ext=name.split(".").pop().toLowerCase();

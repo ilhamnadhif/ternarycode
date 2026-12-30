@@ -87,7 +87,7 @@ Tombol **Agents** di samping pencarian menampilkan jumlah agen yang berjalan. Ji
 | **Subagent** | Agent internal provider. Buka baris tugas di chat untuk melihat status terakhir yang dilaporkan. |
 | **Delegated agent** | Minta agent utama mendelegasikan tugas. Branch dan sesi anak tidak bisa membuka subagent TernaryCode. Klik tugas di chat utama untuk melihat aktivitas, tanya jawab, dan laporan. |
 | **Branch Session** | Setelah giliran chat utama selesai, pilih **New branch session**. Cabang hanya satu tingkat. Pesan pertama membawa cuplikan konteks tanpa draf. Percakapan berjalan sendiri di folder yang sama. |
-| **Worktree** | Pilih **New worktree…** pada proyek Git untuk bekerja di folder terpisah. Sesi di dalamnya dikelompokkan menurut folder. |
+| **Worktree** | Pilih **New Worktree…** pada proyek Git. Isi **Name**, pilih cabang asal di **From**, lalu klik **Create worktree**. Pilih agen di composer chat yang terbuka. |
 
 Chat utama bisa langsung memakai workflow bawaan seperti Ultracode di Claude Code jika CLI dan akun mendukungnya. Selama tugas bawaan berjalan, agen utama perlu menunggu sebelum membuat penugasan TernaryCode baru. Panel **Agents** menampilkan workflow dan tugas yang dilaporkan Claude. Jika Claude hanya mengirim ringkasan, jumlah agen di dalamnya tidak diketahui. [Cara kerja dan batas pemantauan](docs/skenario-subagen.md)
 
@@ -155,7 +155,7 @@ Aktifkan **Protect API key** di akun Codex atau Claude Code untuk menyimpan kunc
 
 Di **Automations → New automation**, pilih project, agent, dan akun. Buka **Model** untuk mencari model di katalog akun itu. Pilih tingkat penalaran jika model menyediakannya. Gunakan pilihan default untuk tugas yang mengikuti konfigurasi CLI. Pilih ID model dan akun tertentu jika ingin konfigurasi yang konsisten.
 
-Mode Live dan Background memakai pilihan yang tersimpan. Jika model dipilih, perpindahan akun otomatis tetap di provider yang sama. Hak akses model bisa berbeda antar-akun. **Save & test run** langsung menjalankan tugas sekaligus mengaktifkan jadwalnya.
+Mode Live dan Background memakai pilihan yang tersimpan. Jika model dipilih, perpindahan akun otomatis tetap di provider yang sama. Hak akses model bisa berbeda antar-akun. **Save & test run** langsung menjalankan tugas satu kali. Jadwal baru tetap dijeda sampai kamu mengaktifkannya.
 
 ### Browser dan dokumen
 

@@ -586,33 +586,37 @@ pub enum SaveError {
     Io(String),
 }
 
+/// Check by content even when the filesystem timestamp has not changed.
+pub(crate) fn check_saved(file: &mut OpenFile) -> Result<(), SaveError> {
+    // Bound the on-disk read: if the file grew far beyond `saved`, it changed on disk.
+    let limit = file.saved.len().saturating_mul(2).saturating_add(4096) as u64;
+    if std::fs::metadata(&file.path).is_ok_and(|m| m.len() > limit) {
+        file.conflict = true;
+        return Err(SaveError::ChangedOnDisk);
+    }
+    let disk = match std::fs::read(&file.path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            file.conflict = true;
+            return Err(SaveError::ChangedOnDisk);
+        }
+        Err(e) => return Err(SaveError::Io(e.to_string())),
+    };
+    if !is_saved(file, &disk) {
+        file.conflict = true;
+        return Err(SaveError::ChangedOnDisk);
+    }
+    Ok(())
+}
+
 /// Saves the buffer, unless the file on disk changed since it was loaded (then nothing is
 /// written: the user decides). Keeps the file's permissions.
 pub fn save(file: &mut OpenFile, force: bool) -> Result<(), SaveError> {
     if file.read_only {
         return Err(SaveError::Io(crate::i18n::t("This file is read-only.").into()));
     }
-    // By content, whatever the time stamp says: one that counts in seconds (or less finely)
-    // misses an agent's write made in the same tick as the last load or save.
     if !force {
-        // Bound the on-disk read: if the file grew far beyond `saved`, it changed on disk.
-        let limit = file.saved.len().saturating_mul(2).saturating_add(4096) as u64;
-        if std::fs::metadata(&file.path).is_ok_and(|m| m.len() > limit) {
-            file.conflict = true;
-            return Err(SaveError::ChangedOnDisk);
-        }
-        let disk = match std::fs::read(&file.path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                file.conflict = true;
-                return Err(SaveError::ChangedOnDisk);
-            }
-            Err(e) => return Err(SaveError::Io(e.to_string())),
-        };
-        if !is_saved(file, &disk) {
-            file.conflict = true;
-            return Err(SaveError::ChangedOnDisk);
-        }
+        check_saved(file)?;
     }
     // A CRLF file stays one: lines typed here end with LF in the buffer.
     let data = if file.crlf { to_crlf(&file.text) } else { std::borrow::Cow::Borrowed(file.text.as_str()) };

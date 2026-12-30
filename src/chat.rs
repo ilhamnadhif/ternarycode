@@ -3527,11 +3527,10 @@ impl App {
         }
         let cp_info = self.panes.get(&pane_id).and_then(|p| {
             let cp = p.checkpoints.last()?;
-            let root = self.project(p.project).map(|pr| pr.path.clone())?;
-            Some((p.project, root, cp.before_tree.clone(), format!("before Turn {}", cp.turn)))
+            Some((p.project, cp.before_tree.clone(), format!("before Turn {}", cp.turn)))
         });
-        if let Some((proj_id, root, before_tree, label)) = cp_info {
-            self.pending_restore = Some((proj_id, root, before_tree, label));
+        if let Some((proj_id, before_tree, label)) = cp_info {
+            self.pending_restore = Some((proj_id, before_tree, label));
             self.open_review(None);
             self.toast(t("Opened Turn Checkpoint restore in Review").to_string());
         } else if let Some(chat) = self.chats.get_mut(&pane_id) {

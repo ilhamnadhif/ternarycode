@@ -1932,12 +1932,12 @@ impl App {
             });
             top = resp.response.rect.bottom() + 6.0;
             if let Some((tree, label)) = restore_req {
-                self.pending_restore = Some((project, root.clone(), tree, label));
+                self.pending_restore = Some((project, tree, label));
             }
         }
 
         // Pending restore confirmation banner.
-        if let Some((pid, r_root, target_tree, label)) = self.pending_restore.clone()
+        if let Some((pid, target_tree, label)) = self.pending_restore.clone()
             && pid == project
         {
             let card = Rect::from_min_max(pos2(col.left() + margin, top), pos2(col.right() - margin, col.bottom()));
@@ -1978,12 +1978,12 @@ impl App {
             top = resp.response.rect.bottom() + 6.0;
             if confirm {
                 self.pending_restore = None;
-                self.spawn_restore_checkpoint(project, r_root, target_tree, label);
+                self.spawn_restore_checkpoint(project, root, target_tree, label, None);
             } else if cancel {
                 self.pending_restore = None;
             }
-        } else if let Some((pid, u_root, safety_tree, label)) = self.last_restore_undo.clone()
-            && pid == project
+        } else if let Some(undo) = self.last_restore_undo.clone()
+            && undo.project == project
         {
             // Quiet 1-click Undo banner right after a restore.
             let card = Rect::from_min_max(pos2(col.left() + margin, top), pos2(col.right() - margin, col.bottom()));
@@ -1997,7 +1997,7 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(tf("Restored to {}", &[&label])).size(style::SMALL).color(p.text));
+                            ui.label(RichText::new(tf("Restored to {}", &[&undo.label])).size(style::SMALL).color(p.text));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if kit::icon_button_ex(ui, icons::X, t("Dismiss"), false, 20.0).clicked() {
                                     dismiss = true;
@@ -2014,8 +2014,8 @@ impl App {
             });
             top = resp.response.rect.bottom() + 6.0;
             if do_undo {
-                self.last_restore_undo = None;
-                self.spawn_restore_checkpoint(project, u_root, safety_tree, t("pre-restore state").to_string());
+                self.spawn_restore_checkpoint(project, undo.root, undo.safety_tree,
+                    t("pre-restore state").to_string(), Some(undo.restored_tree));
             } else if dismiss {
                 self.last_restore_undo = None;
             }
