@@ -14,6 +14,18 @@ use syntect::parsing::SyntaxSet;
 
 /// Files larger than this open read-only (FR-E6).
 pub const READ_ONLY_ABOVE: u64 = 10 * 1024 * 1024;
+/// Notebook images are often large, single-line values. Only individual cells
+/// enter TextEdit, so the whole serialized document can use a separate limit.
+pub const NOTEBOOK_BYTES: usize = 8 << 20;
+
+pub(crate) fn is_notebook(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
+}
+
+fn buffer_limit(path: &Path) -> usize {
+    if is_notebook(path) { NOTEBOOK_BYTES } else { SHOW_AT_MOST }
+}
+
 /// Only this much of a large file is shown.
 pub const SHOW_AT_MOST: usize = 2 * 1024 * 1024;
 /// Highlighting stops above this size (plain text is shown).
@@ -141,6 +153,8 @@ pub struct OpenFile {
     pub(crate) structure: crate::ui::structure::Structure,
     /// A document (PDF, Word, sheet, image…) shown instead of text.
     pub doc: Option<Box<crate::docview::DocView>>,
+    /// Cell focus, history and the runtime belong to this open file only.
+    pub(crate) notebook: Option<Box<crate::ui::reader::notebook::Session>>,
     /// Lines on disk that differ from the agent's start (or the last commit), marked beside
     /// the line numbers; and what they were worked out for (asked again when that changes).
     pub marks: Vec<tc_git::LineMark>,
@@ -223,6 +237,14 @@ pub const MAX_MATCHES: usize = 10_000;
 impl Find {
     /// Brings the matches up to date with the query and text; returns whether they changed.
     pub fn refresh(&mut self, file: &OpenFile) -> bool {
+        self.refresh_with(file, |query, case| {
+            if query.starts_with(':') { Vec::new() } else { find_all_case(&file.text, query, case) }
+        })
+    }
+
+    /// The search field follows the active tab. Keep the cache key with the matches
+    /// even when the tab searches decoded notebook cells instead of the file text.
+    pub(crate) fn refresh_with(&mut self, file: &OpenFile, search: impl FnOnce(&str, bool) -> Vec<Match>) -> bool {
         if let Some((q, p, rev, case)) = self.key.as_ref()
             && q == &self.query
             && p == &file.path
@@ -231,7 +253,7 @@ impl Find {
         {
             return false;
         }
-        self.matches = if self.query.starts_with(':') { Vec::new() } else { find_all_case(&file.text, &self.query, self.case) };
+        self.matches = search(&self.query, self.case);
         self.current = None;
         self.key = Some((self.query.clone(), file.path.clone(), file.rev, self.case));
         true
@@ -463,17 +485,18 @@ pub fn max_line_len(text: &str) -> usize {
 /// Reads a file for the editor.
 pub fn load(path: &Path) -> Result<OpenFile, OpenError> {
     let meta = std::fs::metadata(path).map_err(|e| OpenError::Io(e.to_string()))?;
+    let limit = buffer_limit(path);
     let read_only = meta.len() > READ_ONLY_ABOVE || meta.permissions().readonly();
     let mut bytes = Vec::new();
     {
         use std::io::Read;
         let f = std::fs::File::open(path).map_err(|e| OpenError::Io(e.to_string()))?;
-        f.take(SHOW_AT_MOST as u64 + 1)
+        f.take(limit as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| OpenError::Io(e.to_string()))?;
     }
-    let truncated = bytes.len() > SHOW_AT_MOST;
-    bytes.truncate(SHOW_AT_MOST);
+    let truncated = bytes.len() > limit;
+    bytes.truncate(limit);
     // Non-UTF-8 previews must never save a transcoded file over the original.
     let (text, lossy) = if let Some(text) = tc_doc::utf16_text(&bytes) {
         (text, true)
@@ -497,7 +520,7 @@ pub fn load(path: &Path) -> Result<OpenFile, OpenError> {
         text,
         dirty: false,
         mtime: Some(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)),
-        read_only: read_only || truncated || lossy || virtual_only,
+        read_only: read_only || truncated || lossy || (virtual_only && !is_notebook(path)),
         truncated,
         conflict: false,
         compare: false,
@@ -520,6 +543,7 @@ pub fn load(path: &Path) -> Result<OpenFile, OpenError> {
         index: None,
         virtual_lines: None,
         syntax: syntax_for(path),
+        notebook: None,
         highlight: Highlight::default(),
         structure: Default::default(),
         doc: None,
@@ -547,6 +571,7 @@ impl OpenFile {
         Self {
             text_zoom: 1.0,
             doc: Some(Box::new(doc)),
+            notebook: None,
             mtime: mtime(&path),
             path,
             text: String::new(),
@@ -647,7 +672,7 @@ pub fn on_disk_change(file: &mut OpenFile) -> bool {
     }
     // Grown past what the editor edits (a log being written to): not read whole, on the UI
     // thread, at every change. Edits are kept (in conflict); else it shows as a big file opens.
-    let grown = std::fs::metadata(&file.path).is_ok_and(|m| m.len() > SHOW_AT_MOST as u64);
+    let grown = std::fs::metadata(&file.path).is_ok_and(|m| m.len() > buffer_limit(&file.path) as u64);
     if grown && file.dirty() {
         file.conflict = true;
         file.compare_diff = None;
@@ -705,7 +730,7 @@ pub fn reload(file: &mut OpenFile) {
         file.mtime = mtime(&file.path);
         return;
     }
-    if file.truncated || file.read_only || std::fs::metadata(&file.path).is_ok_and(|m| m.len() > SHOW_AT_MOST as u64) {
+    if file.truncated || file.read_only || std::fs::metadata(&file.path).is_ok_and(|m| m.len() > buffer_limit(&file.path) as u64) {
         load_again(file);
     } else if let Ok(disk) = std::fs::read_to_string(&file.path) {
         file.lines = count_lines(&disk);
@@ -853,7 +878,7 @@ pub fn syntax_for(path: &Path) -> String {
         "dart" | "kt" | "kts" => "java".to_string(),
         "vue" => "html".to_string(),
         "zsh" | "fish" => "sh".to_string(),
-        "jsonc" => "json".to_string(),
+        "jsonc" | "ipynb" => "json".to_string(),
         "toml" | "lock" | "ini" | "cfg" | "conf" => "ini".to_string(),
         _ if name == "dockerfile" || name == "makefile" => name.clone(),
         _ => ext,

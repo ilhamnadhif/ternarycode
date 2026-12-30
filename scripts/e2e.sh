@@ -312,7 +312,7 @@ LOG
     TC_SLOTS_GATE="$WORK/slots-ready" TERNARYCODE_AGENT_HOME="$WORK/native" TERNARYCODE_DEV_WAIT=45 run native-chat-slots 85 "$launch;; chat-send slot capacity fixture;; wait-chat-reply History releases slots;; wait-shown agent-counts:0:0:10;; quit"
     TERNARYCODE_AGENT_HOME="$WORK/native" TERNARYCODE_DEV_WAIT=18 run native-chat-parent-stop 55 "$launch;; chat-send parent stop fixture;; wait-chat-reply Child ready for interruption;; wait-chat-state idle;; wait-shown chat-subsessions;; click chat-subsessions;; wait-shown stop-all-delegated;; click stop-all-delegated;; wait-shown agent-counts:0:0:1;; chat-send verify parent stop;; wait-chat-reply Interruption confirmed;; quit"
     TERNARYCODE_AGENT_HOME="$WORK/native" TERNARYCODE_DEV_WAIT=18 run native-chat-nesting 50 "$launch;; chat-send delegation guard fixture;; wait-chat-reply Blocked nested delegation;; wait-shown chat-agent:worker-4;; quit"
-    TERNARYCODE_AGENT_HOME="$WORK/native" TERNARYCODE_DEV_WAIT=10 run native-chat-readonly 65 "$tree;; click chat-subsessions;; wait-shown subsession:worker-4;; click subsession:worker-4;; wait-shown open-worker:4;; click open-worker:4;; wait-shown worker-read-only:4;; expect-hidden worker-control:4;; expect-hidden chat-composer;; expect-hidden chat-send;; shot worker-read-only;; action close-pane;; wait-hidden worker-parent:4;; expect-hidden session-pane:4;; expect-inline 4 TREE-WORKER;; wait-shown open-worker:4;; click open-worker:4;; wait-shown worker-parent:4;; click worker-parent:4;; wait-hidden worker-parent:4;; quit"
+    TC_LONG_TRANSCRIPT=1 TERNARYCODE_AGENT_HOME="$WORK/native" TERNARYCODE_DEV_WAIT=10 run native-chat-readonly 65 "$tree;; click chat-subsessions;; wait-shown subsession:worker-4;; click subsession:worker-4;; wait-shown chat-agent-header;; wait-shown chat-agent-body;; expect-hidden open-worker:4;; expect-hidden workflow-node:4;; expect-hidden worker-control:4;; expect-inline 4 TREE-WORKER;; expect-above chat-agent-header chat-agent-body;; expect-hidden chat-agent-report-copy;; remember-rects chat-agent-header chat-agent-body;; scroll chat-agent-body -1600;; sleep 650;; wait-shown chat-agent-report-copy;; expect-same-rects chat-agent-header chat-agent-body;; shot worker-read-only;; click chat-agent-close;; wait-hidden chat-agent-header;; expect-hidden session-pane:4;; wait-shown chat-composer;; quit"
     TERNARYCODE_AGENT_HOME="$WORK/native" TERNARYCODE_DEV_WAIT=10 run native-chat-tree 80 "$tree;; $inspector;; $branch_tree;; click chat-history;; wait-shown chat-pop-sessions;; expect-hidden chat-delegate;; key esc;; wait-hidden chat-pop-sessions;; click chat-composer;; keys /clear;; click chat-send;; sleep 500;; expect-hidden chat-agents;; expect-shown session-pane:5;; expect-tree-detached 4 5;; quit"
     if [ "$(uname)" = Darwin ] && { [ -z "$ONLY" ] || [[ "companion-web-agents" == *"$ONLY"* ]]; }; then
         python3 - "$WORK/data-companion-web-agents/settings.json" <<'PYAGENT'
@@ -379,12 +379,17 @@ FIXTURE
     run native-chat-close 40 "$launch;; click chat-composer;; keys hold-for-close-audit;; click chat-send;; sleep 250;; wait-chat-state running;; click tab-close:1;; expect-dialog open;; key esc;; sleep 250;; expect-dialog closed;; wait-chat-state running;; sleep 2200;; wait-chat-state idle;; click chat-composer;; keys unsent close draft;; sleep 250;; click tab-close:1;; expect-dialog open;; key esc;; sleep 250;; expect-dialog closed;; expect-chat-composer unsent close draft;; quit"
     # Exercise a non-default base branch through the project menu and select the agent in chat.
     if selected native-chat-worktree; then
+        # Other scenarios can leave tc/* branches in the fixture. Look up the
+        # requested base in the same name order as the worktree menu.
         git --no-pager -C "$R" branch worktree-source main || exit 1
+        wt_base_index=$(git -C "$R" for-each-ref --format='%(refname:short)' refs/heads/ |
+            LC_ALL=C sort | awk '$0 == "worktree-source" { print NR - 1 }') || exit 1
+        [[ -n "$wt_base_index" ]] || exit 1
+        wt_start="sleep 1000;; action add-project $R;; sleep 1600;; action new-chat;; wait-chat-ready;; click chat-btn-plus;; wait-shown chat-pop-attach;; expect-hidden chat-worktree;; key esc;; right-click project:repo;; wait-shown project-new-terminal;; click project-new-terminal;; wait-pane-mode terminal"
+        wt_open="right-click project:repo;; wait-shown project-new-worktree;; click project-new-worktree;; wait-shown worktree-name;; expect-project repo;; expect-hidden run-session"
+        wt_create="expect-hidden skip-permissions;; expect-hidden select:worktree-agent;; click select:worktree-base;; wait-shown select-opt:worktree-base:$wt_base_index;; click select-opt:worktree-base:$wt_base_index;; sleep 400;; click worktree-name;; key cmd+a;; keys isolated;; sleep 400;; shot worktree-dialog;; click dialog-ok"
+        run native-chat-worktree 65 "$wt_start;; action add-project $P1;; wait-shown project:alpha;; $wt_open;; key esc;; wait-hidden worktree-name;; wait-pane-mode terminal;; $wt_open;; $wt_create;; wait-project isolated;; wait-shown project:isolated;; wait-chat-ready;; expect-native-chat codex;; expect-chat-worktree worktree-source;; expect-file $WORK/repo.worktrees/isolated/keep.txt keep;; sleep 450;; shot worktree-sidebar;; $change;; click chat-provider:claude;; wait-chat-ready;; expect-native-chat claude;; expect-chat-worktree worktree-source;; quit"
     fi
-    wt_start="sleep 1000;; action add-project $R;; sleep 1600;; action new-chat;; wait-chat-ready;; click chat-btn-plus;; wait-shown chat-pop-attach;; expect-hidden chat-worktree;; key esc;; right-click project:repo;; wait-shown project-new-terminal;; click project-new-terminal;; wait-pane-mode terminal"
-    wt_open="right-click project:repo;; wait-shown project-new-worktree;; click project-new-worktree;; wait-shown worktree-name;; expect-project repo;; expect-hidden run-session"
-    wt_create="expect-hidden skip-permissions;; expect-hidden select:worktree-agent;; click select:worktree-base;; wait-shown select-opt:worktree-base:1;; click select-opt:worktree-base:1;; sleep 400;; click worktree-name;; key cmd+a;; keys isolated;; sleep 400;; shot worktree-dialog;; click dialog-ok"
-    run native-chat-worktree 65 "$wt_start;; action add-project $P1;; wait-shown project:alpha;; $wt_open;; key esc;; wait-hidden worktree-name;; wait-pane-mode terminal;; $wt_open;; $wt_create;; wait-project isolated;; wait-shown project:isolated;; wait-chat-ready;; expect-native-chat codex;; expect-chat-worktree worktree-source;; expect-file $WORK/repo.worktrees/isolated/keep.txt keep;; sleep 450;; shot worktree-sidebar;; $change;; click chat-provider:claude;; wait-chat-ready;; expect-native-chat claude;; expect-chat-worktree worktree-source;; quit"
     run native-chat-import 45 "$start;; action run claude;; wait-chat-ready;; expect-native-chat claude;; $draft;; mark-pane;; click chat-history;; wait-shown chat-sess-Current-0;; wait-shown chat-sess-History-1;; sleep 300;; expect-height chat-sess-History-1 47 49;; shot native-sessions;; click chat-session-search;; keys checkout;; wait-shown chat-sess-History-0;; key cmd+a;; key backspace;; wait-shown chat-sess-History-1;; sleep 300;; expect-height chat-sess-History-1 47 49;; key down;; key enter;; sleep 900;; wait-chat-ready;; expect-native-chat claude 11111111-1111-1111-1111-111111111111;; expect-chat-contains fix the checkout;; expect-chat-title fix the checkout;; click chat-history;; wait-shown chat-sess-Open-1;; expect-hidden chat-sess-item-2;; click chat-sess-Open-1;; sleep 400;; expect-focused-marked;; expect-chat-composer unsent draft;; click chat-history;; wait-shown chat-sess-Current-0;; click chat-sess-Current-0;; wait-hidden chat-pop-sessions;; expect-focused-marked;; expect-chat-composer unsent draft;; chat-demo plan-and-queue;; click chat-history;; wait-shown chat-sess-Open-1;; click chat-sess-Open-1;; sleep 350;; click chat-history;; wait-shown chat-sess-Running-1;; shot native-running;; click chat-sess-Running-1;; sleep 300;; expect-focused-marked;; wait-chat-state running;; expect-chat-composer unsent draft;; quit"
     subject="$launch;; click chat-composer;; keys Tolong Rapikan sidebar sesi agar mudah dibaca;; click chat-send;; sleep 750;; wait-chat-state idle;; expect-chat-contains Native chat reply;; expect-chat-title Rapikan sidebar sesi"
     subject="$subject;; click chat-composer;; keys change the subject;; click chat-send;; sleep 750;; wait-chat-state idle;; expect-chat-title Rapikan sidebar sesi"
@@ -895,6 +900,11 @@ run doc-find 60 "sleep 1000;; action add-project $DOCS;; sleep 1200;; open-file 
 # alpha, and ⌘1 follows; once it stops and the linger expires, beta returns to Idle and
 # Move Up / Move Down reorders within the group (Active lingers 0.6 s here, 30 s normally).
 export TERNARYCODE_ACTIVE_LINGER_MS=600
+# Multiple matches open a list. Single matches reveal the session even in a folded group.
+activity="sleep 900;; action add-project $P1;; sleep 1100;; action add-project $P2;; sleep 1100;; hook 2 claude UserPromptSubmit - Review alpha;; hook 4 claude UserPromptSubmit - Review beta;; wait-shown sidebar-activity:running;; click sidebar-activity:running;; wait-shown sidebar-result:4;; click sidebar-result:2;; wait-project alpha;; wait-hidden sidebar-result:4"
+activity="$activity;; hook 4 claude Stop - Finished beta;; wait-shown sidebar-activity:unread;; expect-above project:alpha project:beta;; click sidebar-group:active;; wait-hidden project:beta;; click sidebar-activity:unread;; wait-project beta;; wait-shown session-pane:4;; wait-hidden sidebar-activity:unread"
+run sidebar-activity 45 "$activity;; hook 2 claude PermissionRequest;; wait-shown sidebar-activity:waiting;; click sidebar-activity:waiting;; wait-project alpha;; wait-queue 1;; shot e2e-sidebar-activity;; quit"
+
 run sidebar-order 60 "sleep 1000;; action add-project $P1;; sleep 1000;; action add-project $P2;; sleep 1200;; expect-above project:alpha project:beta;; expect-project beta;; key cmd+alt+up;; sleep 600;; expect-above project:beta project:alpha;; action select 0;; sleep 400;; expect-project beta;; keys sleep 5\\r;; sleep 3000;; expect-shown sidebar-group:active;; expect-shown sidebar-group:idle;; expect-above project:beta project:alpha;; key ctrl+c;; sleep 1000;; expect-hidden sidebar-group:active;; action select 1;; sleep 400;; expect-project alpha;; action move-up;; sleep 400;; expect-above project:alpha project:beta;; shot e2e-sidebar-order;; quit"
 unset TERNARYCODE_ACTIVE_LINGER_MS
 
@@ -1239,6 +1249,21 @@ for i in $(seq -w 1 20); do
 JSONL
     SCROLL_SCRIPT="$SCROLL_SCRIPT;; action add-project $PD"
 done
+# One unread session below the fold must be reachable from the pinned header.
+# Reading the remaining results should leave requests for input alone.
+if selected sidebar-unread; then
+    activity="$SCROLL_SCRIPT;; sleep 1100;; action select-name proj-01;; sleep 500"
+    for pane in $(seq 2 2 40); do
+        activity="$activity;; hook $pane claude UserPromptSubmit - Reviewing pane $pane"
+    done
+    activity="$activity;; hook 40 claude Stop - Review ready;; wait-shown sidebar-activity:unread;; expect-hidden session-pane:40;; remember-rects sidebar-group:active sidebar-activity:unread"
+    activity="$activity;; scroll sidebar@0.5,0.6 -450;; sleep 550;; wait-hidden project:proj-01;; expect-same-rects sidebar-group:active sidebar-activity:unread;; scroll sidebar@0.5,0.6 900;; sleep 550;; wait-shown project:proj-01"
+    activity="$activity;; click sidebar-activity:unread;; wait-project proj-20;; wait-shown session-pane:40;; wait-hidden sidebar-activity:unread;; wait-hidden project:proj-01"
+    activity="$activity;; hook 2 claude PermissionRequest;; hook 4 claude Stop - First result;; hook 6 claude Stop - Second result;; wait-queue 3;; wait-shown sidebar-activity:unread"
+    activity="$activity;; click sidebar-activity:unread;; wait-shown sidebar-result:4;; expect-shown sidebar-result:6;; click sidebar-mark-read;; wait-hidden sidebar-activity:unread;; wait-queue 1"
+    run sidebar-unread 65 "$activity;; expect-shown sidebar-activity:waiting;; click sidebar-activity:waiting;; wait-project proj-01;; wait-shown session-pane:2;; quit"
+fi
+
 SCROLL_SCRIPT="$SCROLL_SCRIPT;; sleep 1000;; action select-name proj-01;; sleep 800;; expect-shown session:1:0;; scroll sidebar@0.5,0.5 -220;; sleep 300;; scroll sidebar@0.5,0.5 -220;; sleep 300;; scroll sidebar@0.5,0.5 -220;; sleep 300;; scroll sidebar@0.5,0.5 -220;; sleep 300;; expect-hidden project:proj-01;; expect-hidden session:1:0;; expect-shown project:proj-20;; shot e2e-ade-scroll;; scroll sidebar@0.5,0.5 440;; sleep 300;; scroll sidebar@0.5,0.5 440;; sleep 300;; expect-shown project:proj-01;; expect-shown session:1:0;; quit"
 run ade-sidebar-scroll 90 "$SCROLL_SCRIPT"
 

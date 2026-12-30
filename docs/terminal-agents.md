@@ -20,7 +20,7 @@ Open **Agents** to inspect read-only results. The Claude driver uses [task event
 With `isolation` set to `auto` (the default), TernaryCode decides where to run each task independently.
 
 - A read-only Codex task uses the parent's current folder, including local changes. Set `sandbox` to `read_only` for inspections. With inherited permissions, TernaryCode also recognizes common English and Indonesian audit requests. For a review that includes fixes, use `workspace` within the parent's permission limits.
-- Write-capable tasks, blank chats and providers without a supported read-only sandbox get a separate Git worktree at committed HEAD. Use **Agents → View child chat** to access its worktree. Terminal parents without an Agents menu keep their workers in the sidebar. Uncommitted files, ignored files and setup commands stay out of the checkout.
+- Write-capable tasks, blank chats and providers without a supported read-only sandbox get a separate Git worktree at committed HEAD. Select the task in **Agents** and use **Copy Path** to copy the worktree location. Terminal parents without an Agents menu keep their workers in the sidebar. Uncommitted files, ignored files and setup commands stay out of the checkout.
 - Outside Git, automatic tasks use the parent folder. TernaryCode schedules managed writers in the same shared project one at a time. Readers can run concurrently. Use dependencies when an audit must wait for a writer. The scheduler cannot prevent edits by a human, the parent or an external process.
 - A task's `isolation` overrides the batch setting. Use `worktree` for a clean snapshot, including read-only reviews, or `shared` to use the current files explicitly. A required worktree or `verify.changes` needs Git with a local branch and commit. A failed checkout stops the launch. TernaryCode does not initialize Git or commit files automatically.
 
@@ -28,9 +28,9 @@ The **Agents** panel shows the working folder, branch and starting commit for is
 
 Right-click a worktree and select **Merge into…**. The dialog warns about overlapping paths, checks committed branches with Git's three-way merge engine, and offers **Commit & Merge** for uncommitted work. Review the files before committing. Integrate one result at a time. If the target conflicts, resolve the conflict on the worktree branch first. Keep the target clean. The final check uses `git merge-tree --write-tree` and stops on an error. A merge uses the checked commit in a new terminal. Closing the chat leaves the checkout available for review and removal.
 
-In **Agents**, select a task to inspect its dependencies and result. **View child chat** opens a read-only tab. Ask the main agent to pause or resume queued tasks. An arrow such as **#4 → #6** means that task 6 needs task 4's successful report.
+In **Agents**, select a task to inspect its dependencies and result. Use the previous and next arrows to move between tasks in the same panel. The header stays visible as you scroll through the conversation and report. On small panels, **Agent details** shows additional metadata. Ask the main agent to pause or resume queued tasks. An arrow such as **#4 → #6** means that task 6 needs task 4's successful report.
 
-The workflow map shows the direction of each dependency. Select a row to inspect the task. Use the split icon on another row to compare reports and recent activity. On narrow windows the comparison stacks vertically. A successful report from a prerequisite passes text to its dependents. File changes stay in the original checkout.
+A successful report from a prerequisite passes text to its dependents. File changes stay in the original checkout.
 
 ### Test and merge
 
@@ -205,7 +205,7 @@ Only one question is outstanding per worker. Each wait lasts at most 25 seconds,
 
 ## Accounts and usage
 
-The toolbar follows the focused tab, including a split pane or a worker. A plain shell shows **Accounts** instead of another tab's quota. If more than one account is configured for a provider, the sidebar shows the launch account beside ordinary sessions. Open the toolbar menu to compare accounts without changing sessions.
+The toolbar follows the focused tab, including a split pane or a worker. A plain shell shows **Accounts** instead of another tab's quota. In **Detail** mode, session rows show the launch account and current status. In **Compact** mode, an icon indicates status. Open the toolbar menu to compare accounts without changing sessions.
 
 - **Claude and Codex:** Use **Switch** to restart only this tab. TernaryCode resumes the conversation by ID when possible. For isolated accounts it copies the transcript, not the login. New copies include a `.tc-imports` sidecar so inherited turns and quota reports do not count against the receiving account. If the histories diverged, neither is overwritten.
 - **Antigravity:** There is one shared device login. **Use login** changes it without restarting an existing tab. **Switch** changes the login if necessary and restarts the selected tab. Other running processes may retain their original login. **At launch** identifies that original account, not a guarantee about billing. Saved accounts show their last sync, never the device's current usage.
@@ -224,7 +224,7 @@ Build with `cargo build --locked -p ternarycode -p tc-agent`. Run `python3 scrip
 - `python3 scripts/e2e-live-orchestration.py` checks routing, parent queue control, restart, result propagation and read-only tabs.
 - Add `--recover` to terminate one test-only Codex process and verify a retry and a usage limit.
 - Run the same script with one of `--crash`, `--gates`, `--daily` or `--cleanup` to check crash recovery, a missing result across batches, daily limits or cleanup after a tested merge.
-- `python3 scripts/e2e-live-parent.py` checks native chat delegation, the inspector and the child composer. Add `--workflow` for the dependency map and report comparison.
+- `python3 scripts/e2e-live-parent.py` checks native chat delegation, the fixed task header and the read-only inspector. Add `--workflow` to check navigation between dependent tasks.
 - `python3 scripts/e2e-live-answers.py` checks free-text answers, an unsent draft and explicit queue resumption. Add `--multi` to check a multi-step question with both checked and typed answers.
 
 Run `bash scripts/e2e.sh native-chat` to check native tabs, the session tree, account switching, old workspace restoration and child chat controls. Run `bash scripts/e2e.sh automations-live-args` to check delivery of a multiline prompt over ACP and a multiline script in a shell. These tests use isolated protocol fixtures. See [live verification](native-chat-migration.md#live-verification-on-macos) for tests with installed providers.

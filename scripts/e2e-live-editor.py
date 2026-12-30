@@ -63,9 +63,10 @@ def main():
     shutil.copy(ROOT / "docs/screenshots/changes.png", p / "changes.png")
     (p / "report.md").write_text("# Price review\n\n- Tea: 100\n- Coffee: 50\n\n```\norderTotal(70, 30)\n```\n")
     (p / "prices.json").write_text(json.dumps({"prices": [100, 50], "currency": "USD"}))
-    (p / "report.ipynb").write_text(json.dumps({"cells": [
-        {"cell_type": "markdown", "source": ["# Pricing"]},
-        {"cell_type": "code", "source": ["print(70 + 30)"], "outputs": [{"text": ["100"]}]}
+    (p / "report.ipynb").write_text(json.dumps({"nbformat": 4, "nbformat_minor": 4, "metadata": {"language_info": {"name": "python"}}, "cells": [
+        {"cell_type": "markdown", "metadata": {}, "source": ["# Pricing"]},
+        {"cell_type": "code", "metadata": {}, "execution_count": 3, "source": ["print(70 + 30)"],
+         "outputs": [{"output_type": "stream", "name": "stdout", "text": ["100"]}]}
     ]}))
     (p / "usage.txt").write_text("orderFee = 10\norderFee(1)\norderFees = 99\n")
     go_steps = []
@@ -145,9 +146,24 @@ def main():
         f"expect-file {p}/usage.txt newFee(1)", *reader("History"),
         "wait-shown restore-snapshot", "click restore-snapshot", "wait-editor orderFee(1)", f"expect-file {p}/usage.txt newFee(1)",
     ]
-    for file in ("report.md", "prices.json", "report.ipynb"):
+    for file in ("report.md", "prices.json"):
         steps.extend([f"open-file {p}/{file}", f"wait-active {file}", "wait-shown editor-preview", "click editor-preview",
                       "wait-shown reader-row:2", "sleep 300", f"shot {file.split('.')[1]}", "click reader-close"])
+    steps.extend([f"open-file {p}/report.ipynb", "wait-active report.ipynb", "wait-shown reader-row:2",
+                  "shot ipynb", "click notebook-section:0", "wait-hidden reader-row:1", "click notebook-section:0",
+                  "wait-shown reader-row:2", "click notebook-output:1", "wait-hidden reader-row:2", "click notebook-output:1",
+                  "wait-shown reader-row:2", "mouse move reader-row:1", "wait-shown notebook-copy:1",
+                  "expect-hidden reader-close", "expect-hidden editor-preview",
+                  "click notebook-cell:1", "wait-shown notebook-editor:1", "key cmd+a", "keys print(75 + 30)",
+                  "wait-editor print(75 + 30)", "shot notebook-edit", "key esc", "wait-hidden notebook-editor:1",
+                  "click notebook-add-text", "wait-shown notebook-editor:2", "keys ## Notes", "wait-editor ## Notes",
+                  "click notebook-edit", "wait-hidden notebook-editor:2",
+                  "click notebook-more", "wait-shown notebook-up", "click notebook-up",
+                  "wait-hidden notebook-up", "click notebook-more", "wait-shown notebook-down", "click notebook-down",
+                  "wait-hidden notebook-down", "click notebook-save",
+                  "sleep 300", f"expect-file {p}/report.ipynb print(75 + 30)", f"expect-file {p}/report.ipynb ## Notes",
+                  "click notebook-run-all", "wait-shown notebook-confirm-run", "click notebook-cancel-run",
+                  "wait-hidden notebook-confirm-run", "expect-hidden notebook-stop"])
     steps.extend([f"open-file {p}/prices.sqlite", "wait-shown reader-row:0", "click reader-row:0",
                   "wait-shown reader-row:4", "sleep 300", "shot sqlite", "click reader-close"])
     steps += [f"open-file {p}/price.svg", "wait-editor <circle", "wait-shown editor-open-browser",
@@ -174,6 +190,12 @@ def main():
     assert result.returncode == 0 and b"DEVTEST DONE" in result.stderr and b"DEVTEST FAIL" not in result.stderr
     if media:
         assert result.stderr.count(b"DEVTEST PASS: expect-playing") == 2
+
+    notebook = json.loads((p / "report.ipynb").read_text())
+    assert notebook["cells"][1]["outputs"][0]["text"] == ["100"]
+    assert notebook["cells"][1]["execution_count"] == 3
+    assert notebook["cells"][2]["cell_type"] == "markdown"
+    assert notebook["metadata"]["language_info"]["name"] == "python"
 
     # Restore an older version through the actual UI after the process has exited.
     history = folder / "data" / "local-history.json"

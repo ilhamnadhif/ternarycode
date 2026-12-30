@@ -1373,7 +1373,7 @@ struct RunSpec {
     child_pid: Arc<Mutex<Option<u32>>>,
 }
 
-fn kill_pid(pid: u32, force: bool) {
+pub(crate) fn kill_pid(pid: u32, force: bool) {
     #[cfg(unix)]
     {
         if pid <= 1 || pid > i32::MAX as u32 {

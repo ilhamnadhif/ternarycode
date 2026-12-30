@@ -1,5 +1,6 @@
-//! Non-editing projections. Notebook output and restoration previews
-//! never replace the actual editor buffer or save a projection to disk.
+//! Non-editing projections. The notebook editor has its own per-file session.
+pub(crate) mod notebook;
+
 use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -32,7 +33,7 @@ fn extension(path: &Path) -> String {
 
 impl Mode {
     pub(super) fn available(self, path: &Path) -> bool {
-        self != Self::Preview || matches!(extension(path).as_str(), "json" | "md" | "mdx" | "markdown" | "ipynb")
+        self != Self::Preview || matches!(extension(path).as_str(), "json" | "md" | "mdx" | "markdown")
     }
 }
 
@@ -179,27 +180,12 @@ fn tree(name: &str, value: &Value, indent: usize, rows: &mut Vec<Row>) {
 
 fn preview(ext: &str, text: &str) -> Vec<Row> {
     let mut rows = Vec::new();
-    if matches!(ext, "json" | "ipynb") {
+    if ext == "json" {
         let data = match serde_json::from_str::<Value>(text) {
             Ok(data) => data,
             Err(e) => return vec![Row::text(&e.to_string())],
         };
-        if ext == "ipynb" {
-            for (i, cell) in data["cells"].as_array().into_iter().flatten().enumerate().take(2000) {
-                let source = |v: &Value| v.as_str().map(str::to_owned).unwrap_or_else(|| v.as_array().into_iter()
-                    .flatten().filter_map(Value::as_str).collect());
-                let raw = source(&cell["source"]);
-                if cell["cell_type"] == "markdown" { markdown(&raw, &mut rows); }
-                else {
-                    rows.push(Row { heading: true, ..Row::text(&tf("Cell {}", &[&(i + 1).to_string()])) });
-                    rows.extend(raw.lines().map(|s| Row { code: true, ..Row::text(s) }));
-                    for output in cell["outputs"].as_array().into_iter().flatten() {
-                        let out = output.get("text").unwrap_or(&output["data"]["text/plain"]);
-                        rows.extend(source(out).lines().map(Row::text));
-                    }
-                }
-            }
-        } else { tree("$", &data, 0, &mut rows); }
+        tree("$", &data, 0, &mut rows);
     } else { markdown(text, &mut rows); }
     rows
 }
@@ -240,7 +226,9 @@ fn code_rows(src: &str, folds: &[(usize, usize, String)], mode: Mode) -> Vec<Row
 impl App {
     pub(super) fn reader_body(&mut self, ui: &mut Ui, project: ProjectId, body: Rect) -> bool {
         let Some(f) = self.editors.get(&project).and_then(|e| e.file()) else { return false };
-        if self.reader.current.as_ref().is_some_and(|v| v.path != f.path || v.rev != f.rev) { self.reader.current = None; }
+        if self.reader.current.as_ref().is_some_and(|v| v.path != f.path || v.rev != f.rev) {
+            self.reader.current = None;
+        }
         if self.reader.database_closed.as_ref().is_some_and(|p| *p != f.path) {
             self.reader.database_closed = None;
         }
@@ -262,7 +250,10 @@ impl App {
             v.initialized = true;
             let file = f.path.clone();
             let table = v.table.clone();
-            let text = if mode == Mode::History { versions.get(v.selected).map(|s| s.text.clone()).unwrap_or_default() } else { f.text.clone() };
+            let text = match mode {
+                Mode::History => versions.get(v.selected).map(|s| s.text.clone()).unwrap_or_default(),
+                _ => f.text.clone(),
+            };
             let folds = self.lsp.outline.get(&file).filter(|(r, _)| *r == f.rev).map(|(_, s)| s.iter()
                 .map(|s| (s.start as usize, s.end as usize, s.name.clone())).collect::<Vec<_>>()).unwrap_or_default();
             v.request = Some(background(self, move || match mode {
@@ -426,6 +417,15 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notebook_is_a_dedicated_editor_and_other_previews_stay_opt_in() {
+        assert!(!Mode::Preview.available(Path::new("Example.IPYNB")));
+        for ext in ["md", "json"] {
+            assert!(Mode::Preview.available(&PathBuf::from(format!("example.{ext}"))));
+            assert!(!preview(ext, r#"{"key":1}"#).is_empty());
+        }
+    }
 
     #[test]
     fn history_survives_restart_without_unsaved_drafts() {

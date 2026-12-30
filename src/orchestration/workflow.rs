@@ -223,17 +223,23 @@ impl Team {
         self.workers.get(&id).is_some_and(|w| w.job.exhausted)
     }
 
-    pub(crate) fn job_details(&self, id: PaneId) -> Vec<String> {
+    pub(crate) fn job_details(&self, id: PaneId, displayed_effort: Option<&str>) -> Vec<String> {
         let Some(w) = self.workers.get(&id) else { return Vec::new() };
         let j = &w.job;
         let mut lines = Vec::new();
-        if let Some(request) = &w.link.effort {
-            lines.push(tf("Requested effort · {}", &[request]));
-        }
-        if let Some(effort) = &w.session_effort {
-            lines.push(tf("Session effort · {}", &[effort]));
-        } else if w.link.effort.is_some() {
-            lines.push(t("Session effort unavailable").into());
+        // The inspector already includes the selected effort beside the model.
+        // Preserve the evidence whenever the reported effort differs or is unknown.
+        if displayed_effort.is_none() || w.session_effort.as_deref() != displayed_effort
+            || w.link.effort.as_ref().is_some_and(|e| Some(e.as_str()) != displayed_effort)
+        {
+            if let Some(request) = &w.link.effort {
+                lines.push(tf("Requested effort · {}", &[request]));
+            }
+            if let Some(effort) = &w.session_effort {
+                lines.push(tf("Session effort · {}", &[effort]));
+            } else if w.link.effort.is_some() {
+                lines.push(t("Session effort unavailable").into());
+            }
         }
         if !guard::driver_controls(w.link.provider) {
             lines.push(t("Monitoring only. The provider may start nested work before reporting it.").into());

@@ -1132,18 +1132,6 @@ impl App {
         }
     }
 
-    pub(crate) fn open_worker_tab(&mut self, parent: PaneId, child: PaneId) {
-        if !self.team.owns(parent, child) { return; }
-        if self.team.inline(child) {
-            let Some(project) = self.panes.get(&child).map(|p| p.project) else { return };
-            let Some(pr) = self.project_mut(project) else { return };
-            pr.tabs.push(Tab { layout: Layout::Pane(child), focused: child, title: None, zoomed: None });
-            self.team.workers.get_mut(&child).unwrap().inline = false;
-            self.mark_dirty();
-        }
-        self.actions.push(Action::FocusPane(child));
-    }
-
     // Native chat has no PTY. Its authenticated driver must still be present.
     fn active_team_client(&self, id: PaneId, token: &str) -> Option<&Pane> {
         self.panes.get(&id).filter(|p| {

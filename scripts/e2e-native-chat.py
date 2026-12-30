@@ -225,8 +225,11 @@ for line in sys.stdin:
                 question = team("agent_ask", question_id=question["question_id"], wait_seconds=5)
             assert question["answer"] == "Sidebar"
             team("agent_report", state="done", message="Reviewed layout")
-            emit(type="assistant", message=dict(content=[dict(type="text", text="TREE-WORKER")]))
-            emit(type="result", subtype="success", result="TREE-WORKER", is_error=False)
+            result = "TREE-WORKER"
+            if os.environ.get("TC_LONG_TRANSCRIPT"):
+                result += "\n\n" + "\n".join(f"- Reviewed row {n}" for n in range(26))
+            emit(type="assistant", message=dict(content=[dict(type="text", text=result)]))
+            emit(type="result", subtype="success", result=result, is_error=False)
     elif provider in ("agy", "opencode"):
         if method == "initialize":
             emit(jsonrpc="2.0", id=rid, result=dict(protocolVersion=1, agentCapabilities=dict(loadSession=True)))

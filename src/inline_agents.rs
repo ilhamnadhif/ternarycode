@@ -8,8 +8,6 @@ use tc_core::{PaneId, agent::AgentKind};
 #[derive(Default)]
 pub(crate) struct AgentView {
     pub selected: Option<String>,
-    pub open_child: Option<PaneId>,
-    pub compare: Option<PaneId>,
     pub folded: std::collections::HashMap<Option<u64>, bool>,
     archived: Vec<Task>,
     pending: Vec<Note>,
@@ -34,8 +32,6 @@ pub(crate) struct Task {
     pub child: Option<PaneId>,
     #[serde(skip)]
     pub details: Vec<String>,
-    #[serde(skip)]
-    pub dependencies: Vec<PaneId>,
     pub title: String,
     #[serde(rename = "provider")]
     pub agent: AgentKind,
@@ -260,7 +256,7 @@ impl App {
         let brief = current.next_if(|(parent, _)| *parent).map(|v| v.1).unwrap_or_default();
         let response = current.map(|v| v.1).collect::<Vec<_>>().join("\n\n");
         let report = clipped(self.team.report(id).or(c.last_error.as_deref()).unwrap_or_default(), 16000);
-        let mut details = self.team.job_details(id);
+        let mut details = self.team.job_details(id, c.effort.as_deref());
         if !c.subagents.is_empty() {
             details.push(tf("Nested tasks reported · {}. Check for provider background work.", &[&c.subagents.len().to_string()]));
         }
@@ -268,7 +264,7 @@ impl App {
             workspace: self.worker_workspace_info(id),
             anchor: self.team.anchor(id),
             key: format!("worker-{id}"), native: false, workflow: false, parent_key: None, depth: None, tokens: None,
-            child: Some(id), details, dependencies: self.team.dependencies(id),
+            child: Some(id), details,
             title: clipped(self.panes.get(&id)?.title.as_deref().unwrap_or(c.agent.label()), 180),
             agent: c.agent, position: None, state: state.into(),
             model: [model, c.effort.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" · "),
@@ -314,7 +310,6 @@ impl App {
                 saved.child = Some(id);
                 saved.workspace.clone_from(&live.workspace);
                 saved.details.clone_from(&live.details);
-                saved.dependencies.clone_from(&live.dependencies);
                 let keep_result = saved.finished() && self.team.restored_worker(id);
                 if !keep_result && !matches!(live.state.as_str(), "restored" | "ready") {
                     *saved = Task { anchor: live.anchor.or(saved.anchor), position: saved.position.clone(), ..live };
@@ -342,7 +337,7 @@ impl App {
             let mut row = Task {
                 anchor: a.anchor.or_else(|| previous.as_ref()?.anchor), seconds: a.seconds(),
                 workflow: a.workflow, parent_key, depth: a.depth, tokens: a.tokens,
-                key, native: true, workspace: None, child: None, details: vec![], dependencies: vec![], history: vec![], response: String::new(),
+                key, native: true, workspace: None, child: None, details: vec![], history: vec![], response: String::new(),
                 title: clipped(a.task.as_deref().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| if a.workflow { t("Workflow") } else { t("Subagent") }), 180),
                 agent: c.agent, position: previous.and_then(|t| t.position), state: a.status.clone().unwrap_or_default(),
                 model: clipped(a.model.as_deref().unwrap_or_default(), 100),

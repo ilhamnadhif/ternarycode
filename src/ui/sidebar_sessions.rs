@@ -135,7 +135,7 @@ pub(super) fn fold_button(ui: &Ui, rect: Rect, id: egui::Id, open: bool, selecte
         .on_hover_text(if open { t("Collapse sessions") } else { t("Expand sessions") })
 }
 
-fn clipped(painter: &egui::Painter, left: f32, right: f32, cy: f32, text: &str,
+pub(super) fn clipped(painter: &egui::Painter, left: f32, right: f32, cy: f32, text: &str,
     font: egui::FontId, color: egui::Color32)
 {
     if right <= left { return; }
@@ -203,54 +203,53 @@ pub(super) fn paint_session_row(ui: &Ui, body: Rect, s: &SessionRow, hover: bool
         right -= mark.paint(&painter, body, right - x, cols, p);
     }
     let terminal = s.role == Role::Terminal;
-    if terminal {
-        if let Some(st) = s.status {
-            status::paint_glyph(&painter, pos2(right-6.0, cy), st, p, 12.0);
-            right -= 17.0;
-        }
-    } else if s.status.is_some() || s.limited {
-        // Leave the provider mark intact. Keep the corner indicator inside compact rows.
-        let at = pos2(av.right() + 1.0, (av.bottom() + 1.0).min(body.bottom() - 5.5));
-        let glyph = |icon: &str, color| {
-            painter.text(at, Align2::CENTER_CENTER, icon, style::icon_font(11.0), color);
-        };
-        match s.status {
-            _ if s.limited => glyph(icons::HOURGLASS_MEDIUM, p.rate_limited),
-            Some(st @ (Status::NeedsInput | Status::Failed(_))) => glyph(icons::WARNING, status::color(st, p)),
-            Some(Status::Done | Status::CommandDone) => {
-                let tick = vec![at + vec2(-3.8, -0.2), at + vec2(-1.4, 2.2), at + vec2(3.8, -3.0)];
-                painter.add(egui::Shape::line(tick, Stroke::new(1.6, p.ok)));
-            }
-            Some(st) => {
-                let color = if st == Status::Running { p.ok } else { status::color(st, p) };
-                painter.circle_filled(at, 3.0, color);
-            }
-            None => {}
-        }
-    }
-
-    let meta = match s.compact_notice {
-        Some(short) if !detail => short,
-        Some(_) => &s.meta,
-        None if terminal => &s.meta,
-        None => s.account.as_deref().unwrap_or(&s.meta),
-    };
-    let ink = if s.limited { p.rate_limited }
-        else if s.compact_notice.is_some() && matches!(s.status, Some(Status::NeedsInput | Status::Failed(_))) { p.warn }
-        else if s.meta.starts_with(':') && terminal { p.ok } else if s.on { p.text_muted } else { p.text_faint };
+    let signal = s.status.and_then(Signal::from_status);
+    let notice = s.compact_notice.map(|short| if detail { s.meta.as_str() } else { short });
+    let label = notice.or_else(|| signal.map(Signal::label));
+    let accent = if s.limited { p.rate_limited } else { signal.map_or(p.text_muted, |kind| kind.color(p)) };
+    let meta = if terminal { s.meta.as_str() }
+        else { s.account.as_deref().unwrap_or(if notice.is_some() { "" } else { &s.meta }) };
+    let ink = if meta.starts_with(':') && terminal { p.ok }
+        else if s.on || detail { p.text_muted } else { p.text_faint };
     let mut title_y = cy;
-    if !meta.is_empty() {
-        if detail {
-            let dy = (cols.title + 3.0) * 0.5;
-            title_y -= dy;
-            clipped(&painter, x, right, cy+dy, meta, style::mono(cols.data), ink);
-        } else if terminal || cols.wide || s.compact_notice.is_some() {
+    if detail && (!meta.is_empty() || label.is_some()) {
+        let dy = (cols.title + 3.0) * 0.5;
+        title_y -= dy;
+        let at = cy + dy;
+        let font = style::mono(cols.data);
+        if let Some(label) = label {
+            // Reserve the status before truncating a long account. No badge over the logo.
+            let tag = style::medium(cols.data + 0.5);
+            let w = painter.layout_no_wrap(label.into(), tag.clone(), accent).size().x;
+            let mut start = x;
+            if !meta.is_empty() && right - x >= w + 39.0 {
+                let available = (right - x - w - 15.0).max(0.0);
+                let name = painter.layout_no_wrap(meta.into(), font.clone(), ink);
+                let end = x + name.size().x.min(available);
+                clipped(&painter, x, end, at, meta, font, ink);
+                painter.circle_filled(pos2(end+7.0, at), 1.1, p.text_faint);
+                start = end + 15.0;
+            }
+            clipped(&painter, start, right, at, label, tag, accent);
+        } else {
+            clipped(&painter, x, right, at, meta, font, ink);
+        }
+    } else {
+        // Compact mode and terminals retain a single line, with a separate
+        // status slot when there isn't enough room for the label.
+        if let Some(kind) = signal {
+            kind.paint(&painter, pos2(right-7.0, cy), p, 14.0);
+            right -= 20.0;
+        }
+        let text = notice.unwrap_or(meta);
+        if !text.is_empty() && (terminal || cols.wide || notice.is_some()) {
             let font = style::mono(cols.data);
             let available = right-x;
             let max = (available*0.4).min(available-62.0);
             if max >= 29.0 {
-                let w = painter.layout_no_wrap(meta.to_owned(), font.clone(), ink).size().x.min(max);
-                clipped(&painter, right-w, right, cy, meta, font, ink);
+                let color = if notice.is_some() { accent } else { ink };
+                let w = painter.layout_no_wrap(text.to_owned(), font.clone(), color).size().x.min(max);
+                clipped(&painter, right-w, right, cy, text, font, color);
                 right -= w+6.0;
             }
         }

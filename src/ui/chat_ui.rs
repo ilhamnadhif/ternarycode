@@ -212,9 +212,6 @@ impl App {
         let rect = if let Some(chat) = self.chats.get_mut(&pane_id) {
             agents::inspector(ui, rect, chat, &tasks, is_focused, self.settings.chat_font_size, &mut link)
         } else { rect };
-        if let Some(child) = self.chats.get_mut(&pane_id).and_then(|chat| chat.agents.open_child.take()) {
-            self.open_worker_tab(pane_id, child);
-        }
         if let Some((origin, url)) = link { self.open_chat_link(ui, origin.unwrap_or(pane_id), url); }
         if rect.width() < 1.0 { return; }
 
@@ -229,7 +226,7 @@ impl App {
             if let Some(w) = self.team.link(pane_id) {
                 let label = self.team.state(pane_id).unwrap_or("starting");
                 let mut title = format!("#{}  ·  {}  ·  {}", pane_id, w.provider.label(), super::session_tree::worker_status(label));
-                for line in self.team.job_details(pane_id) { title.push_str(&format!("  ·  {line}")); }
+                for line in self.team.job_details(pane_id, None) { title.push_str(&format!("  ·  {line}")); }
                 let mut job = egui::text::LayoutJob::simple_singleline(title.clone(), style::medium(13.0), style::pal(ui).text_muted);
                 job.wrap = egui::text::TextWrapping::truncate_at_width(width);
                 let g = ui.painter().layout_job(job);

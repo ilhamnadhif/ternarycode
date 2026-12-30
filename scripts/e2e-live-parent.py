@@ -57,19 +57,18 @@ steps = ["sleep 1100", f"action add-project-shell {project}", "sleep 1400", "act
          "expect-shown session-pane:3", "expect-hidden session-pane:5", "expect-hidden worker-row:5",
          "expect-hidden sidebar-worktree:4", "shot main", "click chat-subsessions",
          "wait-shown subsession:worker-5", "click subsession:worker-5", "wait-shown workspace-path:5", "sleep 900", "shot detail",
-         "click open-worker:5", "wait-shown worker-read-only:5", "expect-hidden worker-control:5",
-         "expect-hidden chat-composer", "shot read-only", "click worker-parent:5",
-         "sleep 800", "quit"]
+         "expect-hidden open-worker:5", "expect-hidden workflow-node:5", "expect-hidden worker-control:5",
+         "remember-rects chat-agent-header", "scroll chat-agent-body -800", "sleep 500", "expect-same-rects chat-agent-header",
+         "shot read-only", "click chat-agent-close", "wait-hidden chat-agent-header", "wait-shown chat-composer", "quit"]
 if bypass:
     at = steps.index("click chat-composer")
     steps[at:at] = ["chat-set-mode never", "sleep 500"]
 if workflow:
     steps[-1:-1] = ["action settings", "sleep 500", "click settings:Analytics", "wait-shown analytics-summary",
                     "sleep 700", "shot analytics", "key esc", "sleep 300"]
-    at = steps.index("click open-worker:5")
-    steps[at:at] = ["wait-shown workflow-node:6", "click workflow-node:6", "wait-shown workspace-path:6", "sleep 500", "shot dag",
-                    "click workflow-compare:5", "wait-shown agent-compare-back", "sleep 700", "shot comparison",
-                    "click agent-compare-back", "wait-shown workflow-node:5", "click workflow-node:5", "sleep 500"]
+    at = steps.index("click chat-agent-close")
+    steps[at:at] = ["click chat-agent-next", "wait-shown workspace-path:6", "sleep 500", "shot next-agent",
+                    "click chat-agent-prev", "wait-shown workspace-path:5", "sleep 500"]
 env = {k:v for k,v in os.environ.items() if not k.startswith(("TERNARYCODE_", "CODEX_"))}
 env.update(TERNARYCODE_DATA_DIR=str(data), TERNARYCODE_SHOT_DIR=str(work),
            TERNARYCODE_DEV_SCRIPT=";; ".join(steps), TERNARYCODE_DEV_WAIT="90", TERNARYCODE_DEV_FAIL_FAST="1",

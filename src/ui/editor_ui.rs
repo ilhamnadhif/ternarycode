@@ -144,7 +144,9 @@ impl App {
         let text = Rect::from_min_max(pos2(side.left(), header.bottom()), pos2(side.right(), side.bottom() - STATUS_H));
         ui.scope_builder(egui::UiBuilder::new().max_rect(text), |ui| {
             ui.set_clip_rect(text);
-            self.editor_text(ui, project, Some((other, duplicate)));
+            if !self.notebook_body(ui, project, text, Some(other)) {
+                self.editor_text(ui, project, Some((other, duplicate)));
+            }
         });
         self.editor_body_in(ui, project, &root, main);
     }
@@ -177,7 +179,7 @@ impl App {
                 ui.data_mut(|d| d.insert_temp(shown_id, shown));
             }
         }
-        if self.reader_body(ui, project, body) { return; }
+        if self.notebook_body(ui, project, body, None) || self.reader_body(ui, project, body) { return; }
         if self.editors.get(&project).and_then(|e| e.file()).is_some_and(|f| f.doc.is_some()) {
             self.doc_panel(ui, project, body);
             return;

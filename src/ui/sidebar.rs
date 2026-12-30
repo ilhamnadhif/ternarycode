@@ -79,8 +79,8 @@ fn active_linger() -> std::time::Duration {
 
 /// A line of the project list.
 enum Line {
-    /// A group's collapsible header (`true` = Active, `false` = Idle).
-    Group(bool),
+    /// The Active header stays above the scroll area.
+    Idle,
     /// A root project row.
     Project {
         idx: usize,
@@ -352,7 +352,7 @@ impl App {
                 }
             }
         }
-        let list = Rect::from_min_max(pos2(area.left(), head.bottom() + 2.0), area.max);
+        let mut list = Rect::from_min_max(pos2(area.left(), head.bottom() + 2.0), area.max);
         if total == 0 {
             self.no_projects_card(ui, Rect::from_min_size(pos2(area.left() + PAD, list.top() + 2.0), vec2(area.width() - 2.0 * PAD, 150.0)));
             self.project_filter_rows.clear();
@@ -364,13 +364,13 @@ impl App {
         // nothing moves between groups so rows never jump under the cursor.
         let query = self.project_filter.trim().to_string();
         let filtering = !query.is_empty();
-        let hold = ui.rect_contains_pointer(list) || typing;
+        let reveal_pane = ui.data_mut(|d| d.remove_temp::<PaneId>(activity_nav::reveal_id()));
+        let hold = reveal_pane.is_none() && (ui.rect_contains_pointer(list) || typing);
         let active_ids = self.sidebar_active(hold);
         let now = std::time::Instant::now();
         let in_focus = !filtering && self.view == View::Focus;
         let mut lines: Vec<Line> = Vec::new();
         let mut counts = (0usize, 0usize);
-        let mut summary = [0usize; 4];
         if filtering {
             let matches = self.project_matches();
             for (pos, &(i, dim)) in matches.iter().enumerate() {
@@ -416,7 +416,7 @@ impl App {
                 .collect();
             counts = (active_roots.len(), idle_roots.len());
             if !active_roots.is_empty() {
-                summary = self.group_summary(&active_ids);
+                list.min.y = self.active_header(ui, list.shrink2(vec2(PAD, 0.0)), counts.0, sc, &p).min(list.bottom());
             }
             let is_live_pane = |pane_id: tc_core::PaneId| -> bool {
                 self.panes.get(&pane_id).is_some_and(|x| {
@@ -536,16 +536,13 @@ impl App {
                     }
                 }
             };
-            if !active_roots.is_empty() {
-                lines.push(Line::Group(true));
-                if !self.sidebar_folded.contains("active") {
-                    for i in active_roots {
-                        push_project(&mut lines, i, true);
-                    }
+            if !self.sidebar_folded.contains("active") {
+                for i in active_roots {
+                    push_project(&mut lines, i, true);
                 }
             }
             if !idle_roots.is_empty() {
-                lines.push(Line::Group(false));
+                lines.push(Line::Idle);
                 if !self.sidebar_folded.contains("idle") {
                     for i in idle_roots {
                         push_project(&mut lines, i, false);
@@ -574,12 +571,11 @@ impl App {
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let mut found = 0usize;
-                    let mut groups_seen = 0usize;
                     let cols = Columns::new(ui.available_width(), sc);
                     for line in &lines {
                         match line {
-                            Line::Group(is_active) => {
-                                if groups_seen > 0 {
+                            Line::Idle => {
+                                if counts.0 > 0 {
                                     let (sep_r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
                                     if ui.is_rect_visible(sep_r) {
                                         ui.painter().hline(
@@ -589,29 +585,13 @@ impl App {
                                         );
                                     }
                                 }
-                                groups_seen += 1;
-                                let key = if *is_active { "active" } else { "idle" };
-                                let folded = self.sidebar_folded.contains(key);
                                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), sc.group_h), Sense::click());
                                 if ui.is_rect_visible(rect) {
                                     #[cfg(debug_assertions)]
-                                    crate::devtest::record(format!("sidebar-group:{key}"), rect.intersect(ui.clip_rect()));
-                                    let (label, count) = if *is_active { (t("Active"), counts.0) } else { (t("Idle"), counts.1) };
-                                    let group_sum: &[(Status, usize)] = if *is_active {
-                                        &[(Status::Running, summary[0]), (Status::NeedsInput, summary[3]), (Status::Done, summary[1]), (Status::Failed(1), summary[2])]
-                                    } else {
-                                        &[]
-                                    };
-                                    paint_group_head(ui, rect, label, count, folded, resp.hovered(), *is_active, group_sum, dark, sc, &p);
+                                    crate::devtest::record("sidebar-group:idle", rect.intersect(ui.clip_rect()));
+                                    paint_group_head(ui, rect, t("Idle"), counts.1, self.sidebar_folded.contains("idle"), resp.hovered(), false, sc, &p);
                                 }
-                                let resp = if *is_active {
-                                    resp.on_hover_text(t("Only projects where something runs or waits, or an agent can be resumed"))
-                                } else {
-                                    resp
-                                };
-                                if resp.clicked() {
-                                    toggle_group = Some(key);
-                                }
+                                if resp.clicked() { toggle_group = Some("idle"); }
                             }
                             Line::Project { idx, marks, dim, is_active, expandable, parent_of_selected } => {
                                 let pr = &self.projects[*idx];
@@ -697,7 +677,7 @@ impl App {
                                 } else { false };
                                 let row_hovered = resp.hovered() || chosen;
                                 let selected = in_focus && self.active == Some(id);
-                                let st = self.project_status(pr).map(|(s, _)| s).filter(|s| shows_status(*s));
+                                let st = pr.panes().into_iter().filter_map(|id| self.sidebar_status(id)).min_by_key(|s| activity_nav::rank(*s));
                                 let asks = pr
                                     .panes()
                                     .iter()
@@ -740,6 +720,7 @@ impl App {
                                 let detail = !self.settings.compact_sessions && !terminal;
                                 let row_h = if detail { (sc.session_h + sc.data).max(32.0) } else if terminal { sc.session_h } else { sc.session_h + 2.0 };
                                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                                if reveal_pane == Some(*pane) { ui.scroll_to_rect(rect, None); }
                                 if !ui.is_rect_visible(rect) {
                                     continue;
                                 }
@@ -858,10 +839,7 @@ impl App {
         });
         self.project_filter_rows = order;
         if let Some(key) = toggle_group {
-            if !self.sidebar_folded.remove(key) {
-                self.sidebar_folded.insert(key.to_string());
-            }
-            self.mark_dirty();
+            self.toggle_sidebar_group(key);
         }
         if let Some(id) = toggle_session {
             let key = format!("session:{id}");
@@ -921,32 +899,9 @@ impl App {
         }
     }
 
-    /// How many Active projects are, at their most pressing: running, done, failed, waiting
-    /// for the user (in that order). Quiet/lingering projects contribute nothing.
-    fn group_summary(&self, ids: &std::collections::HashSet<tc_core::ProjectId>) -> [usize; 4] {
-        let mut out = [0; 4];
-        for &id in ids {
-            let mut rank: Option<usize> = None;
-            for pid in std::iter::once(id).chain(self.worktrees_of(id)) {
-                let Some(pr) = self.project(pid) else { continue };
-                for pane in pr.panes().iter().filter(|id| !self.native_chat_child(**id)).filter_map(|x| self.panes.get(x)) {
-                    let cand = match pane.tracker.status {
-                        Status::NeedsInput => Some(3),
-                        Status::Failed(_) if pane.tracker.wants_attention() => Some(2),
-                        Status::Done | Status::CommandDone if pane.tracker.wants_attention() => Some(1),
-                        Status::Running => Some(0),
-                        _ => None,
-                    };
-                    if let Some(r) = cand {
-                        rank = Some(rank.map_or(r, |cur| cur.max(r)));
-                    }
-                }
-            }
-            if let Some(r) = rank {
-                out[r] += 1;
-            }
-        }
-        out
+    fn toggle_sidebar_group(&mut self, key: &str) {
+        if !self.sidebar_folded.remove(key) { self.sidebar_folded.insert(key.to_owned()); }
+        self.mark_dirty();
     }
 
     /// A pane inside a project's tab as a sidebar session row: who works there, its title/task,
@@ -983,19 +938,10 @@ impl App {
             pane.map(pane_title).unwrap_or_else(|| self.leaf_label(pane_id))
         };
         let link = self.team.link(pane_id);
-        let mut status = pane.map(|x| x.tracker.status).filter(|s| shows_status(*s));
+        let status = self.sidebar_status(pane_id);
         let state = self.team.state(pane_id);
         let limited = state == Some("rate_limited")
             || pane.is_some_and(|p| p.rate_limit.as_ref().is_some_and(|b| b.auto_switched_to.is_none()));
-        if let Some(state) = state {
-            status = match state {
-                "blocked" | "needs_input" | "rate_limited" | "asking_parent" | "unreported" => Some(Status::NeedsInput),
-                "failed" => Some(Status::Failed(1)),
-                "done" => Some(Status::Done),
-                "working" | "starting" | "verifying" => Some(Status::Running),
-                _ => status,
-            };
-        }
         let server = pane.and_then(|p| p.live_servers().min_by_key(|s| s.port).map(|s| s.url.as_str()));
         let n = self.team.children(pane_id).filter(|&id| !self.native_chat_child(id)).count();
         // Keep the full notice in Detail and the tooltip, even on a narrow sidebar.
@@ -1008,7 +954,6 @@ impl App {
             Some("unreported") => Some((t("No report"), t("No report"))),
             Some("asking_parent") => Some((t("Asking parent"), t("Asking"))),
             _ if self.team.model_mismatch(pane_id) => {
-                status = Some(Status::NeedsInput);
                 Some((t("Model mismatch"), t("Mismatch")))
             }
             _ => None,
@@ -1286,6 +1231,7 @@ pub struct ProjectRow {
     pub name: String,
     /// What happens there (none when every shell idles).
     pub status: Option<Status>,
+    completed: Option<std::time::Instant>,
     /// Panes with something not seen yet.
     pub waiting: usize,
     /// Panes whose agent asks the user something (the count the row shows).
@@ -1372,8 +1318,7 @@ fn count_pill(painter: &egui::Painter, right_center: egui::Pos2, n: usize, p: &s
     w
 }
 
-/// A group's collapsible header line (`Active` / `Idle`): caret, name, count, and (for Active)
-/// clean tinted status pills on the right (`● 1 running`, `● 1 waiting`, …).
+/// Caret, name and project count. Activity shortcuts have separate hit targets.
 #[allow(clippy::too_many_arguments)]
 fn paint_group_head(
     ui: &Ui,
@@ -1383,8 +1328,6 @@ fn paint_group_head(
     folded: bool,
     hovered: bool,
     is_active: bool,
-    summary: &[(Status, usize)],
-    dark: bool,
     sc: SidebarScale,
     p: &style::Palette,
 ) {
@@ -1401,40 +1344,10 @@ fn paint_group_head(
     let gw = g.size().x;
     painter.galley(pos2(rect.left() + 20.0, cy - g.size().y / 2.0), g, label_c);
     let count_g = painter.layout_no_wrap(count.to_string(), style::mono(sc.data), p.text_ghost);
-    let left_end = rect.left() + 20.0 + gw + 6.0 + count_g.size().x + 8.0;
-    painter.galley(pos2(rect.left() + 20.0 + gw + 6.0, cy - count_g.size().y / 2.0), count_g, p.text_ghost);
-
-    let mut x = rect.right() - 6.0;
-    let pill_font = style::mono((sc.data - 0.5).max(9.5));
-    for (s, n) in summary.iter().rev().filter(|s| s.1 > 0) {
-        let color = status::color(*s, p);
-        let text = match *s {
-            Status::Running => tf("{} running", &[&n.to_string()]),
-            Status::NeedsInput => tf("{} waiting", &[&n.to_string()]),
-            Status::Done | Status::CommandDone => tf("{} finished", &[&n.to_string()]),
-            Status::Failed(_) => format!("{n} {}", t("failed")),
-            _ => n.to_string(),
-        };
-        let tg = painter.layout_no_wrap(text, pill_font.clone(), color);
-        let pw = 7.0 + 5.5 + 5.0 + tg.size().x + 7.0;
-        if x - pw < left_end {
-            break;
-        }
-        let pill = Rect::from_min_size(pos2(x - pw, cy - 9.0), vec2(pw, 18.0));
-        painter.rect_filled(pill, CornerRadius::same(9), style::tint(color, dark));
-        let dot_c = pos2(pill.left() + 9.5, cy);
-        if *s == Status::Running {
-            painter.circle_filled(dot_c, 4.2, style::soft(color, 0.22));
-        }
-        painter.circle_filled(dot_c, 2.5, color);
-        painter.galley(pos2(pill.left() + 17.0, cy - tg.size().y / 2.0), tg, color);
-        x -= pw + 5.0;
-    }
+    painter.galley(pos2(rect.left() + 20.0 + gw + 6.0, cy - count_g.size().y / 2.0), count_g, p.text_muted);
 }
 
-/// A project's row (Conductor × macOS): frameless sculpted metallic folder aligned on the nav-icon
-/// grid, micro-dot status on the folder corner, hover/selected branch hint pill, subtle worktree
-/// count badge, and live status (suppressed on expanded headers to avoid duplicate spinners).
+/// Keep the folder in place. When folded, summarize the hidden sessions on the right.
 #[allow(clippy::too_many_arguments)]
 fn paint_project_row(
     ui: &Ui,
@@ -1457,6 +1370,12 @@ fn paint_project_row(
         selected_row(painter, rect, style::RADIUS_ROW, p, dark);
     } else if hovered {
         painter.rect_filled(rect, CornerRadius::same(style::RADIUS_ROW), p.hover);
+    } else if !dim && let Some(finish) = row.completed {
+        let fade = 1.0 - finish.elapsed().as_secs_f32() / 2.2;
+        if fade > 0.0 {
+            painter.rect_filled(rect, style::RADIUS_ROW, style::soft(p.ok, 0.12 * fade));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+        }
     }
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1495,9 +1414,9 @@ fn paint_project_row(
     } else if !dim {
         // Expanded sessions already show their own status.
         if !expanded {
-            if let Some(s) = row.status.filter(|s| shows_status(*s)) {
-                let gs = (sc.icon - 2.0).max(12.0);
-                status::paint_glyph(painter, pos2(right - gs / 2.0, cy), s, p, gs);
+            if let Some(signal) = row.status.and_then(Signal::from_status) {
+                let gs = sc.icon.clamp(15.0, 19.0);
+                signal.paint(painter, pos2(right - gs / 2.0, cy), p, gs);
                 right -= gs + 8.0;
             } else if row.asleep {
                 painter.circle_filled(pos2(right - 3.0, cy), 2.5, p.text_ghost);
@@ -1529,8 +1448,8 @@ fn paint_project_row(
             right -= pw + 6.0;
         }
     }
-    let ink = if dim { p.text_faint } else if selected || parent_of_selected || hovered { p.text } else { p.text_muted };
-    let font = if selected || expanded { style::semibold(sc.body) } else { egui::FontId::proportional(sc.body) };
+    let ink = if dim { p.text_faint } else if is_active || selected || parent_of_selected || hovered { p.text } else { p.text_muted };
+    let font = if is_active || selected || expanded { style::semibold(sc.body) } else { egui::FontId::proportional(sc.body) };
     let mut job = name_job(&row.name, marks, font, ink, p);
     job.wrap = egui::text::TextWrapping::truncate_at_width((right - x).max(16.0));
     let g = painter.layout_job(job);
@@ -1605,9 +1524,9 @@ fn paint_worktree_row(ui: &Ui, body: Rect, cols: Columns, w: &WorktreeRowInfo<'_
 
     // When collapsed (folded or idle), show status glyph, asks count, and folded session count.
     if !w.children_expanded {
-        if let Some(s) = w.status {
-            status::paint_glyph(painter, pos2(right - 6.0, cy), s, p, 12.0);
-            right -= 12.0 + 6.0;
+        if let Some(signal) = w.status.and_then(Signal::from_status) {
+            signal.paint(painter, pos2(right - 8.0, cy), p, 16.0);
+            right -= 16.0 + 6.0;
         }
         if w.asks > 0 {
             right -= count_pill(painter, pos2(right, cy), w.asks, p, dark) + 6.0;
@@ -1668,6 +1587,10 @@ fn paint_worktree_row(ui: &Ui, body: Rect, cols: Columns, w: &WorktreeRowInfo<'_
     painter.galley(pos2(x, cy - g.size().y / 2.0), g, ink);
 }
 
+#[path = "sidebar_activity.rs"]
+mod activity_nav;
+use activity_nav::Signal;
+
 #[path = "sidebar_sessions.rs"]
 mod sessions;
 use sessions::{CheckoutMark, Columns, TreePath, fold_button, paint_session_row};
@@ -1708,8 +1631,18 @@ impl App {
         let mut waiting = 0usize;
         let mut asks = 0usize;
         let mut asleep = true;
+        let mut completed = None;
+        let mut status = None;
         for id in &panes {
             if let Some(pane) = self.panes.get(id) {
+                if let Some(st) = self.sidebar_status(*id) {
+                    if Signal::from_status(st) == Some(Signal::Unread) {
+                        completed = completed.max(Some(pane.tracker.since));
+                    }
+                    if status.is_none_or(|old| activity_nav::rank(st) < activity_nav::rank(old)) {
+                        status = Some(st);
+                    }
+                }
                 if pane.tracker.wants_attention() {
                     waiting += 1;
                 }
@@ -1721,11 +1654,10 @@ impl App {
                 }
             }
         }
-        let status = self.project_status(pr).map(|(s, _)| s);
         let worktrees: Vec<&crate::project::Project> = self.projects.iter().filter(|x| x.parent == Some(pr.id)).collect();
         let mut row = ProjectRow {
             name: pr.name.clone(),
-            status,
+            status, completed,
             waiting,
             asks,
             asleep,
@@ -1739,12 +1671,13 @@ impl App {
         if !worktrees.is_empty() && !expanded {
             for w in worktrees {
                 let kid = self.project_row(w, p);
+                row.completed = row.completed.max(kid.completed);
                 row.waiting += kid.waiting;
                 row.asks += kid.asks;
                 if !kid.asleep {
                     row.asleep = false;
                 }
-                let rank = |s: Option<Status>| s.and_then(Status::priority).unwrap_or(u8::MAX);
+                let rank = |s: Option<Status>| s.map_or(u8::MAX, activity_nav::rank);
                 if rank(kid.status) < rank(row.status) {
                     row.status = kid.status;
                 }

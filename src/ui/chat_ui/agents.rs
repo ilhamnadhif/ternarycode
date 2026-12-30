@@ -1,4 +1,4 @@
-//! Parent feed, live dependency map and task inspector.
+//! Parent feed and read-only task inspector.
 use super::*;
 use crate::inline_agents::{AgentView, Task};
 use crate::i18n::tf;
@@ -142,12 +142,13 @@ fn workspace_info(ui: &mut Ui, task: &Task, p: &style::Palette) {
     };
     ui.horizontal(|ui| {
         ui.label(RichText::new(icon).font(style::icon_font(14.0)).color(p.accent_text));
-        ui.add(egui::Label::new(RichText::new(&label).font(style::medium(12.0))).wrap());
+        ui.add(egui::Label::new(RichText::new(&label).font(style::medium(12.0))).truncate()).on_hover_text(&label);
     });
-    ui.label(RichText::new(&ws.context).size(11.5).color(p.text_muted));
+    ui.add(egui::Label::new(RichText::new(&ws.context).size(11.5).color(p.text_muted)).truncate())
+        .on_hover_text(&ws.context);
     ui.horizontal(|ui| {
         let path = ws.path.to_string_lossy();
-        let copy = kit::icon_button_ex(ui, icons::LINK_SIMPLE, t("Copy Path"), false, 22.0);
+        let copy = kit::icon_button_ex(ui, icons::COPY, t("Copy Path"), false, 22.0);
         #[cfg(debug_assertions)]
         if let Some(id) = task.child { crate::devtest::record(format!("workspace-path:{id}"),copy.rect); }
         if copy.clicked() { ui.ctx().copy_text(path.to_string()); }
@@ -286,6 +287,77 @@ pub(super) fn group(ui: &mut Ui, view: &mut AgentView, tasks: &[Task], p: &style
     }
 }
 
+/// Reserve the lower part for the transcript. Tall metadata stays accessible
+/// from the title on small panels without introducing a second scrolling pane.
+fn inspector_header(ui: &mut Ui, task: &Task, tasks: &[Task], view: &mut AgentView, p: &style::Palette) {
+    let parent = task.parent_key.as_ref().and_then(|k| tasks.iter().find(|t| &t.key == k));
+    let mut notes = Vec::new();
+    if parent.is_none() && task.depth.is_some_and(|n| n > 1) {
+        notes.push(t("Nested agent · parent not reported").to_owned());
+    }
+    if task.workflow {
+        let count = tasks.iter().filter(|t| t.parent_key.as_ref() == Some(&task.key)).count();
+        notes.push(if count == 0 { t("Only the workflow was reported. Individual agents may not be visible.").to_owned() }
+            else { tf("Reported child tasks · {}", &[&count.to_string()]) });
+    }
+    if let Some(tokens) = task.tokens {
+        notes.push(tf("Reported tokens · {}", &[&tokens.to_string()]));
+    }
+    let lines = notes.len() + task.details.len();
+    let workspace_h = if task.workspace.is_some() { 72.0 } else { 0.0 };
+    let budget = (ui.available_height() * 0.46 - 78.0).max(0.0);
+    let show_workspace = workspace_h <= budget;
+    let show_notes = workspace_h + lines as f32 * 21.0 <= budget;
+    let metadata = |ui: &mut Ui, popup: bool| {
+        if show_workspace != popup { workspace_info(ui, task, p); }
+        if show_notes != popup {
+            for line in notes.iter().chain(&task.details) {
+                let text = egui::Label::new(RichText::new(line).size(12.0).color(p.text_muted));
+                if popup { ui.add(text.wrap()); } else { ui.add(text.truncate()).on_hover_text(line); }
+            }
+        }
+    };
+    ui.horizontal(|ui| {
+        let overflow = !show_workspace || !show_notes;
+        let width = (ui.available_width() - if overflow { 24.0 + ui.spacing().item_spacing.x } else { 0.0 }).max(1.0);
+        ui.allocate_ui(vec2(width, 24.0), |ui| {
+            ui.add(egui::Label::new(RichText::new(&task.title).font(style::semibold(18.0))).truncate())
+                .on_hover_text(&task.title);
+        });
+        if overflow {
+            let more = kit::icon_button_ex(ui, icons::INFO, t("Agent details"), false, 24.0);
+            egui::Popup::from_toggle_button_response(&more).id(ui.id().with(("agent-info", &task.key)))
+                .frame(popover_frame(p)).show(|ui| {
+                    ui.set_width(320.0_f32.min(ui.ctx().content_rect().width() - 44.0));
+                    ScrollArea::vertical().max_height(250.0).show(ui, |ui| metadata(ui, true));
+                });
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.label(RichText::new(status_icon(task)).font(style::icon_font(15.0)).color(color(task,p)));
+        ui.label(RichText::new(task.label()).font(style::medium(12.0)).color(p.text));
+        let mut fields = vec![task.kind().to_owned()];
+        if !task.model.is_empty() { fields.push(task.model.clone()); }
+        if let Some(s) = task.seconds { fields.push(format!("{}:{:02}", s/60, s%60)); }
+        let full = fields.join(" · ");
+        let summary = if ui.available_width() < 245.0 && fields.len() > 1 { fields[1..].join(" · ") } else { full.clone() };
+        ui.add(egui::Label::new(RichText::new(format!("· {summary}")).size(12.0).color(p.text_muted)).truncate())
+            .on_hover_text(full);
+    });
+    if let Some(parent) = parent {
+        let title = tf("Parent · {}", &[&parent.title]);
+        if ui.add(egui::Label::new(RichText::new(&title).color(p.accent_text)).truncate().sense(Sense::click()))
+            .on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&title).clicked() {
+            view.selected = Some(parent.key.clone());
+        }
+    }
+    if task.state == "unconfirmed" {
+        ui.colored_label(p.warn, t("Connection lost. Background work may still be running."));
+    }
+    metadata(ui, false);
+}
+
 pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: &[Task],
     focused: bool, font: f32, link: &mut Option<(Option<PaneId>, String)>) -> Rect {
     let view = &mut chat.agents;
@@ -293,9 +365,8 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: 
     let Some(key) = &view.selected else { return rect };
     let Some(index) = tasks.iter().position(|a| &a.key == key) else { view.selected = None; return rect };
     let task = &tasks[index];
-    let peer = view.compare.and_then(|id| tasks.iter().find(|other| other.child == Some(id) && other.key != task.key));
     let mut detail = rect;
-    if peer.is_none() && rect.width() >= 870.0 { detail.min.x = rect.right() - (rect.width()*0.40).clamp(390.0,560.0); }
+    if rect.width() >= 870.0 { detail.min.x = rect.right() - (rect.width()*0.40).clamp(390.0,560.0); }
     let p = style::pal(ui);
     let panel = ui.painter_at(detail);
     panel.rect_filled(detail,0,style::over(p.canvas,p.surface,0.55));
@@ -345,100 +416,26 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: 
         }
     });
     let body = Rect::from_min_max(top.left_bottom(),detail.max);
-    if let Some(other) = peer {
-        ui.scope_builder(UiBuilder::new().max_rect(body.shrink(12.0)).layout(Layout::top_down(Align::LEFT)), |ui| {
-            ui.set_clip_rect(body.intersect(ui.clip_rect()));
-            let back = kit::secondary(ui,Some(icons::ARROW_U_UP_LEFT),t("Back to details"));
-            #[cfg(debug_assertions)]
-            crate::devtest::record("agent-compare-back",back.rect);
-            if back.clicked() { view.compare = None; }
-            let wide = ui.available_width() >= 630.0;
-            let area = ui.available_rect_before_wrap().shrink(5.0);
-            for (i,item) in [task,other].into_iter().enumerate() {
-                let mut col = area;
-                if wide {
-                    if i == 0 { col.max.x = area.center().x-6.0; } else { col.min.x = area.center().x+6.0; }
-                } else if i == 0 { col.max.y = area.center().y-6.0; } else { col.min.y = area.center().y+6.0; }
-                ui.painter().rect_filled(col,10,p.surface);
-                ui.scope_builder(UiBuilder::new().max_rect(col.shrink(12.0)).id_salt(&item.key), |ui| {
-                    ui.set_clip_rect(col.intersect(ui.clip_rect()));
-                    ScrollArea::vertical().auto_shrink([false,false]).show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(&item.title).font(style::semibold(17.0))).wrap());
-                        ui.colored_label(color(item,&p),item.label());
-                        ui.label(RichText::new(&item.model).size(12.0).color(p.text_muted));
-                        workspace_info(ui,item,&p);
-                        if let Some(id) = item.child && kit::secondary(ui,Some(icons::CHAT_CENTERED_TEXT),t("View child chat")).clicked() {
-                            view.open_child = Some(id);
-                        }
-                        for line in &item.details { ui.label(line); }
-                        ui.separator();
-                        for step in item.activity.iter().rev().take(4).rev() {
-                            ui.colored_label(if step.failed { p.warn } else { p.text_muted },&step.label);
-                        }
-                        let summary = [(item.child, &item.report), (item.child, &item.response), (None, &item.brief)];
-                        if let Some((origin, text)) = summary.into_iter().find(|(_,s)| !s.is_empty()) {
-                            let mut clicked = None;
-                            render_markdown_prose(ui,ui.id().value(),text,font,&p,&mut chat.copied_code_key,&mut clicked);
-                            if let Some(url) = clicked { *link = Some((origin, url)); }
-                        }
-                    });
-                });
-            }
-        });
-        if close { view.compare = None; }
-        return Rect::from_min_max(rect.min,pos2(rect.left(),rect.bottom()));
-    }
-    view.compare = None;
     ui.scope_builder(UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::LEFT)), |ui| {
         ui.set_clip_rect(ui.clip_rect().intersect(body));
+        let pad = if detail.width() < 310.0 { 12 } else { 18 };
+        let header = egui::Frame::NONE.inner_margin(Margin::symmetric(pad, 12)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            inspector_header(ui, task, tasks, view, &p);
+        }).response.rect;
+        panel.hline(body.x_range(), header.bottom(), Stroke::new(1.0, p.border));
+        #[cfg(debug_assertions)]
+        {
+            crate::devtest::record("chat-agent-header", header);
+            crate::devtest::record("chat-agent-body", ui.available_rect_before_wrap());
+        }
+        if ui.available_height() < 1.0 { return; }
         ScrollArea::vertical().id_salt(("agent-detail",&task.key)).auto_shrink([false,false]).show(ui, |ui| {
-            let pad = if detail.width() < 310.0 { 14 } else { 22 };
-            egui::Frame::NONE.inner_margin(Margin::symmetric(pad,20)).show(ui, |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(Rect::from_min_max(header.left_bottom(), body.max)));
+            egui::Frame::NONE.inner_margin(Margin::symmetric(pad, 8)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 6.0;
-                ui.add(egui::Label::new(RichText::new(&task.title).font(style::semibold(19.0))).wrap());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(RichText::new(status_icon(task)).font(style::icon_font(15.0)).color(color(task,&p)));
-                    ui.label(RichText::new(task.label()).font(style::medium(12.0)).color(p.text));
-                    ui.label(RichText::new("·").color(p.text_faint));
-                    ui.label(RichText::new(task.kind()).size(12.0).color(p.text_muted));
-                    let duration = task.seconds.map(|s| format!("{}:{:02}", s/60, s%60));
-                    for field in [Some(task.model.as_str()),duration.as_deref()].into_iter().flatten().filter(|s| !s.is_empty()) {
-                        ui.label(RichText::new("·").color(p.text_faint));
-                        ui.label(RichText::new(field).size(12.0).color(p.text_muted));
-                    }
-                });
-                if let Some(parent) = task.parent_key.as_ref().and_then(|k| tasks.iter().find(|t| &t.key == k)) {
-                    if ui.link(tf("Parent · {}", &[&parent.title])).clicked() { view.selected = Some(parent.key.clone()); }
-                } else if task.depth.is_some_and(|n| n > 1) {
-                    ui.colored_label(p.text_muted, t("Nested agent · parent not reported"));
-                }
-                if task.workflow {
-                    let count = tasks.iter().filter(|t| t.parent_key.as_ref() == Some(&task.key)).count();
-                    let label = if count == 0 { t("Only the workflow was reported. Individual agents may not be visible.").to_owned() }
-                        else { tf("Reported child tasks · {}", &[&count.to_string()]) };
-                    ui.add(egui::Label::new(RichText::new(label).size(12.0).color(p.text_muted)).wrap());
-                }
-                if task.state == "unconfirmed" {
-                    ui.colored_label(p.warn, t("Connection lost. Background work may still be running."));
-                }
-                if let Some(tokens) = task.tokens {
-                    ui.colored_label(p.text_muted, tf("Reported tokens · {}", &[&tokens.to_string()]));
-                }
-                workspace_info(ui,task,&p);
-                for line in &task.details {
-                    ui.add(egui::Label::new(RichText::new(line).size(12.0).color(p.text_muted)).wrap());
-                }
-                if let Some(child) = task.child {
-                    let open = kit::secondary(ui, Some(icons::CHAT_CENTERED_TEXT), t("View child chat"));
-                    #[cfg(debug_assertions)]
-                    crate::devtest::record(format!("open-worker:{child}"),open.rect);
-                    if open.clicked() { view.open_child = Some(child); }
-                    dependency_map(ui,tasks,child,view,&p);
-                }
-                ui.add_space(7.0);
-                ui.separator();
                 let mut last_logo = None;
                 let mut message = |ui: &mut Ui, from_parent: bool, text: &str, key: u64| {
                     if text.is_empty() { return; }
@@ -507,7 +504,9 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: 
                             let copy = kit::icon_button_ex(ui,if copied { icons::CHECK } else { icons::COPY },
                                 t("Copy report"),false,24.0);
                             #[cfg(debug_assertions)]
-                            crate::devtest::record("chat-agent-report-copy",copy.rect);
+                            if ui.is_rect_visible(copy.rect) {
+                                crate::devtest::record("chat-agent-report-copy",copy.rect);
+                            }
                             if copy.clicked() { ui.ctx().copy_text(task.report.clone()); }
                             if copy.clicked() || (copied && !copy.hovered()) {
                                 ui.ctx().data_mut(|d| d.insert_temp(id,copy.clicked()));
@@ -525,72 +524,6 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: 
     });
     if close { view.selected = None; }
     Rect::from_min_max(rect.min,pos2(detail.left(),rect.bottom()))
-}
-
-/// Topological creation order puts every prerequisite above its consumers.
-/// Each source gets a vertical lane, so fan-out shares a single stroke.
-fn dependency_map(ui: &mut Ui, tasks: &[Task], current: PaneId, view: &mut AgentView, p: &style::Palette) {
-    let mut rows: Vec<_> = tasks.iter().filter_map(|t| t.child.map(|id| (id,t))).collect();
-    if rows.len() < 2 { return; }
-    rows.sort_by_key(|(id,_)| *id);
-    let sources: Vec<_> = rows.iter().filter(|(id,_)| rows.iter().any(|(_,t)| t.dependencies.contains(id)))
-        .map(|(id,_)| *id).collect();
-    ui.add_space(5.0);
-    let count = rows.iter().filter(|(_,t)| t.finished()).count();
-    let title = tf("Workflow · {} of {} reports ready", &[&count.to_string(),&rows.len().to_string()]);
-    ui.label(RichText::new(title).font(style::semibold(12.0)).color(p.text_muted));
-    let h = 36.0;
-    let (area,_) = ui.allocate_exact_size(vec2(ui.available_width(),h*rows.len() as f32),Sense::hover());
-    let paint = ui.painter_at(area);
-    let x = area.left()+10.0+sources.len() as f32*8.0;
-    let mid = |i: usize| area.top()+(i as f32+0.5)*h;
-    for (i,(id,task)) in rows.iter().enumerate() {
-        for source in &task.dependencies {
-            let Some(lane) = sources.iter().position(|s| s == source) else { continue };
-            let Some((prev,(_,from))) = rows.iter().enumerate().find(|(_,r)| r.0 == *source) else { continue };
-            let left = area.left()+3.0+8.0*lane as f32;
-            let ink = if *source == current || *id == current { color(from,p) } else { p.border_strong };
-            paint.add(egui::Shape::line(vec![pos2(x,mid(prev)),pos2(left,mid(prev)),pos2(left,mid(i)),pos2(x,mid(i))],Stroke::new(1.3,ink)));
-            paint.add(egui::Shape::line(vec![pos2(x-10.0,mid(i)-3.0),pos2(x-6.0,mid(i)),pos2(x-10.0,mid(i)+3.0)],Stroke::new(1.2,ink)));
-        }
-    }
-    for (i,(id,item)) in rows.iter().enumerate() {
-        let center = pos2(x,mid(i));
-        paint.circle_filled(center,6.0,p.surface);
-        paint.circle_filled(center,4.0,color(item,p));
-        let r = Rect::from_min_max(pos2(x+10.0,mid(i)-16.0),pos2(area.right(),mid(i)+16.0));
-        let compare = *id != current && r.width() > 130.0;
-        let mut row = r;
-        if compare { row.max.x -= 32.0; }
-        let response = ui.interact(row,ui.id().with(("agent-row",id)),Sense::click());
-        #[cfg(debug_assertions)]
-        crate::devtest::record(format!("workflow-node:{id}"),row);
-        if response.hovered() || *id == current {
-            paint.rect_filled(r,7,if *id == current { p.accent_tint } else { p.hover });
-        }
-        let mut right = row.right()-5.0;
-        if row.width() > 210.0 {
-            right = paint.text(pos2(right,mid(i)),Align2::RIGHT_CENTER,item.label(),style::medium(11.0),color(item,p)).left()-9.0;
-        }
-        truncated_label(&paint,row.left_center()+vec2(7.0,0.0),(right-row.left()-7.0).max(1.0),
-            &format!("#{id}  {}",item.title),style::medium(12.0),p.text);
-        if response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&item.title).clicked() {
-            view.selected = Some(item.key.clone());
-        }
-        if compare {
-            let button = Rect::from_center_size(r.right_center()-vec2(15.0,0.0),vec2(28.0,28.0));
-            let resp = ui.interact(button,ui.id().with(("compare",id)),Sense::click());
-            #[cfg(debug_assertions)]
-            crate::devtest::record(format!("workflow-compare:{id}"),button);
-            if resp.hovered() { paint.rect_filled(button,6,p.hover); }
-            let b = button.shrink(7.0);
-            paint.rect_stroke(b,2,Stroke::new(1.2,p.text_muted),StrokeKind::Inside);
-            paint.vline(b.center().x,b.y_range(),Stroke::new(1.2,p.text_muted));
-            if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(t("Compare side by side")).clicked() {
-                view.compare = Some(*id);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
