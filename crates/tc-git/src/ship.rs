@@ -425,7 +425,9 @@ fn gh(gh: &Path, root: &Path, path: Option<&OsStr>) -> Command {
 
 fn gh_error(out: String) -> GhError {
     let l = out.to_lowercase();
-    if l.contains("gh auth login") || l.contains("not logged in") || l.contains("authentication required") || l.contains("bad credentials") {
+    if l.contains("gh auth login") || l.contains("not logged in") || l.contains("authentication required") || l.contains("bad credentials")
+        || l.contains("http 401") || l.contains("401 unauthorized")
+    {
         GhError::SignedOut(out)
     } else {
         GhError::Failed(out)
@@ -583,6 +585,7 @@ fn glab_error(out: String) -> GhError {
         || l.contains("not logged in")
         || l.contains("no token found")
         || l.contains("401 unauthorized")
+        || l.contains("http 401")
         || l.contains("status code 401")
         || l.contains("token is expired")
         || l.contains("token has expired")
@@ -594,6 +597,35 @@ fn glab_error(out: String) -> GhError {
     } else {
         GhError::Failed(out)
     }
+}
+
+// A private project can return 404 to an anonymous CLI even when SSH works.
+// Only check ambiguous denials. Never expose account details or turn a
+// timeout on the identity endpoint into a sign-in prompt.
+fn history_error(cli: &Path, root: &Path, web: &Web, path: Option<&OsStr>, msg: String) -> GhError {
+    let classify = match web.forge {
+        Forge::GitHub => gh_error,
+        Forge::GitLab => glab_error,
+    };
+    classify_project_error(classify(msg), || {
+        let mut cmd = match web.forge {
+            Forge::GitHub => gh(cli, root, path),
+            Forge::GitLab => glab(cli, root, web, path),
+        };
+        cmd.args(["api", "--hostname", &web.host, "user", "--silent"]);
+        output_of(&mut cmd, None, Some(Duration::from_secs(6))).map(|_| ()).map_err(classify)
+    })
+}
+
+fn classify_project_error(error: GhError, probe: impl FnOnce() -> Result<(), GhError>) -> GhError {
+    if let GhError::Failed(ref text) = error
+        && !text.to_ascii_lowercase().contains("rate limit")
+        && text.split(|c: char| !c.is_ascii_digit()).any(|n| matches!(n, "403" | "404"))
+        && matches!(probe(), Err(GhError::SignedOut(_)))
+    {
+        return GhError::SignedOut("API authentication required.".into());
+    }
+    error
 }
 
 /// Maps GitLab pipeline status strings (`success`, `failed`, `running`, `pending`, …) to [`Checks`].
@@ -738,7 +770,7 @@ pub fn list_requests(
             ]);
             match output_of(&mut cmd, None, Some(NETWORK_TIMEOUT)) {
                 Ok(out) => Ok(parse_gh_pr_list(&out)),
-                Err(out) => Err(gh_error(out)),
+                Err(out) => Err(history_error(cli_bin, root, web, path, out)),
             }
         }
         Forge::GitLab => {
@@ -746,7 +778,7 @@ pub fn list_requests(
             cmd.args(["mr", "list", "-R", &web.glab_repo(), "--per-page", &lim, "-F", "json"]);
             match output_of(&mut cmd, None, Some(NETWORK_TIMEOUT)) {
                 Ok(out) => Ok(parse_glab_mr_list_json(&out)),
-                Err(out) => Err(glab_error(out)),
+                Err(out) => Err(history_error(cli_bin, root, web, path, out)),
             }
         }
     }
@@ -884,7 +916,7 @@ pub fn list_issues(
             ]);
             match output_of(&mut cmd, None, Some(NETWORK_TIMEOUT)) {
                 Ok(out) => Ok(parse_gh_issues_json(&out)),
-                Err(out) => Err(gh_error(out)),
+                Err(out) => Err(history_error(cli_bin, root, web, path, out)),
             }
         }
         Forge::GitLab => {
@@ -892,7 +924,7 @@ pub fn list_issues(
             cmd.args(["issue", "list", "-R", &web.glab_repo(), "--per-page", &lim, "-F", "json"]);
             match output_of(&mut cmd, None, Some(NETWORK_TIMEOUT)) {
                 Ok(out) => Ok(parse_glab_issues_json(&out)),
-                Err(out) => Err(glab_error(out)),
+                Err(out) => Err(history_error(cli_bin, root, web, path, out)),
             }
         }
     }
@@ -1899,6 +1931,21 @@ pub fn path_or_env(path: Option<&OsString>) -> Option<OsString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_project_needs_a_confirmed_login_failure() {
+        for msg in ["glab: 404 Project Not Found (HTTP 404)", "403 Forbidden"] {
+            let denied = classify_project_error(glab_error(msg.into()), || Err(glab_error("glab: Unauthorized (HTTP 401)".into())));
+            assert!(matches!(denied, GhError::SignedOut(_)));
+            for response in [Ok(()), Err(GhError::Failed("timeout".into())), Err(glab_error("403 Forbidden".into()))] {
+                assert_eq!(classify_project_error(glab_error(msg.into()), || response), GhError::Failed(msg.into()));
+            }
+        }
+        assert!(matches!(gh_error("gh: Requires authentication (HTTP 401)".into()), GhError::SignedOut(_)));
+        for msg in ["HTTP 429", "HTTP 403 rate limit exceeded", "timeout", "project 40442", "401 Unauthorized", "Run glab auth login"] {
+            assert_eq!(classify_project_error(glab_error(msg.into()), || panic!("unexpected probe")), glab_error(msg.into()));
+        }
+    }
 
     #[test]
     fn remote_addresses() {

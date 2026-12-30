@@ -831,8 +831,9 @@ impl App {
         painter.galley(pos2(repo.left() + 25.0, repo.center().y - g.size().y * 0.5), g, ink);
 
         let (Some(web), Some(ship), Some(facts)) = (web, ship, facts) else { return row.bottom() };
-        let has_cli = crate::ship::cli_for(Some(web), &ship.gh, &ship.glab).is_some();
-        let setup = h.tab == HistoryTab::Commits && (h.prs_signed_out || !has_cli);
+        let cli = crate::ship::cli_for(Some(web), &ship.gh, &ship.glab);
+        let setup = h.tab == HistoryTab::Commits && (h.prs_signed_out || h.issues_signed_out
+            || (h.ci.remote.as_ref() == Some(web) && h.ci.signed_out) || cli.is_none());
         let (ahead, behind) = (facts.unpushed, facts.behind);
         if ahead == 0 && behind == 0 && ship.pr.is_none() && !setup { return row.bottom(); }
         let sub = row.translate(vec2(0.0, 28.0));
@@ -847,9 +848,18 @@ impl App {
                     asks.open_url = Some(pr.url.clone());
                 }
             } else if setup {
-                let label = tf("Set up {}", &[web.forge.cli_name()]);
-                if kit::button_ex(ui, kit::Kind::Secondary, Some(icons::GEAR_SIX), &label, true).clicked() {
-                    asks.switch_tab = Some(HistoryTab::PullRequests);
+                if let Some(binary) = cli {
+                    let (label, icon) = if h.setup_terminal.is_some() { (t("Show terminal").to_owned(), icons::TERMINAL) }
+                        else { (tf("Sign in to {}", &[&web.host]), icons::KEY) };
+                    if kit::button_ex(ui, kit::Kind::Secondary, Some(icon), &label, true).clicked() {
+                        asks.run_in_term = setup::login_command(web, binary);
+                        if asks.run_in_term.is_none() { asks.switch_tab = Some(HistoryTab::PullRequests); }
+                    }
+                } else {
+                    let label = tf("Set up {}", &[web.forge.cli_name()]);
+                    if kit::button_ex(ui, kit::Kind::Secondary, Some(icons::GEAR_SIX), &label, true).clicked() {
+                        asks.switch_tab = Some(HistoryTab::PullRequests);
+                    }
                 }
             }
         });
@@ -1222,8 +1232,15 @@ impl App {
         if let Some(url) = a.open_url {
             self.actions.push(Action::OpenWeb(url));
         }
-        if let Some(cmd) = a.run_in_term {
-            self.actions.push(Action::TypeInTerminal(cmd));
+        if let Some(cmd) = a.run_in_term && let Some(h) = self.history.as_ref() {
+            if let Some((id, _)) = h.setup_terminal {
+                self.ensure_terminals_visible();
+                self.actions.push(Action::FocusPane(id));
+            } else if let Some(id) = self.ship_in_terminal(&self.ctx.clone(), h.project, vec![cmd])
+                && let Some(h) = self.history.as_mut()
+            {
+                h.setup_terminal = Some((id, std::time::Instant::now()));
+            }
         }
         if let Some(path) = a.open_file {
             if path.is_file() {

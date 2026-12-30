@@ -1187,25 +1187,27 @@ impl App {
 
     /// The commands of a run's remaining steps typed in a new tab of its project (Run in
     /// Terminal, and the ways on after a failure).
-    pub fn ship_in_terminal(&mut self, ctx: &egui::Context, project: ProjectId, commands: Vec<String>) {
+    pub fn ship_in_terminal(&mut self, ctx: &egui::Context, project: ProjectId, commands: Vec<String>) -> Option<PaneId> {
         if commands.is_empty() {
-            return;
+            return None;
         }
         let Some(root) = self.ship.get(&project).and_then(|s| s.root.clone()).filter(|r| r.is_dir()) else {
             self.toast_err(t("Repository folder unavailable. Refresh Changes.").into());
-            return;
+            return None;
         };
-        if self.project(project).is_none() { return; }
+        self.project(project)?;
         self.dispatch(ctx, Action::SelectProject(project));
-        if self.command_project() != Some(project) { return; }
+        if self.command_project() != Some(project) { return None; }
         self.ensure_terminals_visible();
         if let Some(pane) = self.new_tab_in(ctx, Some(root.clone()))
             && let Some(p) = self.panes.get_mut(&pane)
             && p.project == project && p.cwd == root
         {
             p.type_command(chain(&commands));
+            Some(pane)
         } else {
             self.toast_err(t("Could not open a terminal in the repository.").into());
+            None
         }
     }
 

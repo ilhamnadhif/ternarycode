@@ -1026,7 +1026,13 @@ if selected history-setup; then
     TERNARYCODE_GLAB="$WORK/bin/missing-glab" run history-setup-missing 50 "$start_setup;; $missing;; $links;; click history-tab:prs;; wait-shown forge-$setup_kind-false;; click history-tab:issues;; wait-shown forge-$setup_kind-false;; quit"
     cat > "$WORK/bin/auth-glab" <<'GLAB'
 #!/bin/sh
-if [ ! -f "$0.ready" ]; then echo 'Run glab auth login' >&2; exit 1; fi
+if [ ! -f "$0.ready" ]; then
+    case "$*" in
+        "api --hostname gitlab.example.com user --silent") echo 'glab: 401 Unauthorized (HTTP 401)' >&2 ;;
+        *) echo 'glab: 404 Project Not Found (HTTP 404)' >&2 ;;
+    esac
+    exit 1
+fi
 case "$1 $2 $3 $4" in
     "api --hostname gitlab.example.com projects/group%2Fproject/pipelines?per_page=30")
         echo '[{"id":73,"ref":"main","status":"success"}]' ;;
@@ -1035,6 +1041,35 @@ esac
 GLAB
     chmod +x "$WORK/bin/auth-glab"
     TERNARYCODE_GLAB="$WORK/bin/auth-glab" run history-setup-login 50 "$start_setup;; wait-shown forge-connection;; wait-shown forge-login-false;; wait-shown forge-retry-false;; shot setup-login;; write-file $WORK/bin/auth-glab.ready yes;; click forge-retry-false;; wait-shown history-run:73;; expect-hidden forge-login-false;; quit"
+    # Exercise the real button, shell and automatic reload, never the user's CLIs.
+    for host in github.com gitlab.com; do
+        git -C "$HS" remote set-url origin "https://$host/group/project.git"
+        fake="$WORK/bin/test-$host"
+        cat > "$fake" <<'LOGIN'
+#!/bin/sh
+host=${0##*/test-}
+if [ "$*" = "auth login --hostname $host --web" ]; then
+    sleep 1
+    touch "$0.ready"
+    exit 0
+fi
+if [ ! -f "$0.ready" ]; then
+    if [ "$*" = "api --hostname $host user --silent" ]; then echo "HTTP 401" >&2
+    else echo "HTTP 404" >&2; fi
+    exit 1
+fi
+case "$*" in
+    "api --hostname github.com repos/group/project/actions/runs?per_page=30")
+        echo '{"workflow_runs":[{"id":74,"head_branch":"main","conclusion":"success"}]}' ;;
+    "api --hostname gitlab.com projects/group%2Fproject/pipelines?per_page=30")
+        echo '[{"id":74,"ref":"main","status":"success"}]' ;;
+    "api --hostname github.com "*jobs*) echo '{"jobs":[]}' ;;
+    *) echo '[]' ;;
+esac
+LOGIN
+        chmod +x "$fake"
+        TERNARYCODE_GH="$fake" TERNARYCODE_GLAB="$fake" TERNARYCODE_DEV_WAIT=14 run "history-setup-${host%.com}" 50 "$start_setup;; wait-shown forge-login-false;; click forge-login-false;; wait-shown history-run:74;; expect-hidden forge-login-true;; quit"
+    done
 fi
 if selected history-gitlab-ci; then
     HR="$WORK/gitlab"

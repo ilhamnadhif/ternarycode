@@ -52,6 +52,7 @@ pub struct History {
     issue_query: String,
     ci_query: String,
     pub(crate) ci: ci::Monitor,
+    pub(crate) setup_terminal: Option<(tc_core::PaneId, Instant)>,
     /// Query that was sent to `git log` (empty = full branch history).
     pub active_query: String,
     pub selected: usize,
@@ -134,6 +135,7 @@ impl History {
             issue_query: String::new(),
             ci_query: String::new(),
             ci: Default::default(),
+            setup_terminal: None,
             active_query: String::new(),
             selected: 0,
             files_loading: false,
@@ -258,6 +260,27 @@ impl App {
         }
     }
 
+    // Watch the dedicated shell, never its text (login may contain secrets).
+    // Shells without OSC 133 marks fall back to foreground process detection.
+    fn history_setup_tick(&mut self) {
+        let Some(h) = self.history.as_mut() else { return };
+        let Some((id, started)) = h.setup_terminal else { return };
+        if let Some(pane) = self.panes.get(&id).filter(|p| p.project == h.project && p.alive()) {
+            let elapsed = started.elapsed();
+            let finished = !pane.has_pending_command() && (pane.cmd_done_seq != pane.typed_cmd_seq
+                || (!pane.tracker.shell_marks && elapsed >= Duration::from_secs(3)
+                    && matches!(pane.tracker.fg, tc_core::status::Foreground::Shell)));
+            if !finished && elapsed < Duration::from_secs(600) {
+                self.ctx.request_repaint_after(Duration::from_secs(1));
+                return;
+            }
+        }
+        h.setup_terminal = None;
+        let pid = h.project;
+        if h.ci.signed_out { h.ci = Default::default(); }
+        self.ship_probe(pid, true);
+    }
+
     /// Keeps Commit History synced with the active project: follows automatically when switching
     /// projects while the History right rail is open, or reloads when returning to a project
     /// whose right rail / Center Stage History tab wants History.
@@ -267,6 +290,7 @@ impl App {
             return;
         };
         if self.history.as_ref().is_some_and(|h| h.project == pid) {
+            self.history_setup_tick();
             return;
         }
         let prev_rail_history = self
@@ -727,6 +751,7 @@ impl App {
                         return;
                     }
                     h.prs_loading = false;
+                    h.prs_signed_out = matches!(result, Err(GhError::SignedOut(_)));
                     if !matches!(result, Err(GhError::Failed(_))) {
                         h.pr_detail_load = 0;
                         h.pr_detail = None;
@@ -738,14 +763,12 @@ impl App {
                             let old = h.open_prs.get(h.selected_pr).map(|v| v.number);
                             h.selected_pr = prs.iter().position(|v| Some(v.number) == old).unwrap_or(0);
                             h.open_prs = prs;
-                            h.prs_signed_out = false;
                             if h.tab == HistoryTab::PullRequests && !h.open_prs.is_empty() && h.pr_detail.is_none() {
                                 auto_select_pr = true;
                             }
                         }
                         Err(GhError::SignedOut(_)) => {
                             h.open_prs.clear();
-                            h.prs_signed_out = true;
                         }
                         Err(GhError::Failed(e)) => self.toast_err(tf("PR refresh failed: {}", &[&crate::ship::last_lines(&e, 2)])),
                     }
@@ -780,6 +803,7 @@ impl App {
                         return;
                     }
                     h.issues_loading = false;
+                    h.issues_signed_out = matches!(result, Err(GhError::SignedOut(_)));
                     if !matches!(result, Err(GhError::Failed(_))) {
                         h.issue_detail_load = 0;
                         h.issue_detail = None;
@@ -791,14 +815,12 @@ impl App {
                             let old = h.open_issues.get(h.selected_issue).map(|v| v.number);
                             h.selected_issue = issues.iter().position(|v| Some(v.number) == old).unwrap_or(0);
                             h.open_issues = issues;
-                            h.issues_signed_out = false;
                             if h.tab == HistoryTab::Issues && !h.open_issues.is_empty() && h.issue_detail.is_none() {
                                 auto_select_issue = true;
                             }
                         }
                         Err(GhError::SignedOut(_)) => {
                             h.open_issues.clear();
-                            h.issues_signed_out = true;
                         }
                         Err(GhError::Failed(e)) => self.toast_err(tf("Issue refresh failed: {}", &[&crate::ship::last_lines(&e, 2)])),
                     }

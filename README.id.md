@@ -132,7 +132,7 @@ Pilih **Edit** pada prompt dalam antrean untuk mengubah teks, gambar atau berkas
 
 ### Review dan statistik
 
-Buka **History → CI/CD** untuk memantau GitHub Actions atau pipeline GitLab. Di macOS dengan Homebrew, pilih **Install gh** atau **Install glab** jika diperlukan. Di sistem lain, buka panduan instalasi. Pilih **Check again**, lalu **Sign in** dan selesaikan login di terminal. Pilih **Check again** untuk memuat data. Pilih salah satu dari 30 eksekusi terbaru untuk melihat hingga 500 job dan membuka log job di situs penyedia. Panel hanya baca ini diperbarui setiap 12 detik selama ada pekerjaan aktif dan setiap menit saat idle, selama panel terlihat.
+Buka **History → CI/CD** untuk memantau GitHub Actions atau pipeline GitLab. Di macOS dengan Homebrew, pilih **Install gh** atau **Install glab** jika diperlukan. Di sistem lain, buka panduan instalasi. Pilih **Sign in to GitHub** atau **Sign in to GitLab** sesuai repositori. Ikuti petunjuk di terminal baru dan setujui login di layanan terkait. History memuat ulang data saat perintah selesai. Gunakan **Check again** jika Anda login di tempat lain. Pilih salah satu dari 30 eksekusi terbaru untuk melihat hingga 500 job dan membuka log job di situs penyedia. Panel hanya baca ini diperbarui setiap 12 detik selama ada pekerjaan aktif dan setiap menit saat idle, selama panel terlihat.
 
 Tandai file yang sudah diperiksa dengan ikon centang di bagian atas diff. Tanda berlaku untuk perbandingan saat ini dan dihapus saat data dimuat ulang. Klik baris untuk berkomentar. Salin semua komentar beserta file, nomor baris, dan cuplikan kode, atau kirim ke agen aktif. PR yang memiliki komentar menyediakan **Copy review prompt**.
 

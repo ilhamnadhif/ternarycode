@@ -122,7 +122,7 @@ Select **Edit** on a queued prompt to change text, images or files in the main c
 
 ### Review and usage
 
-Open **History → CI/CD** to monitor GitHub Actions or GitLab pipelines. On macOS with Homebrew, choose **Install gh** or **Install glab** if needed. Other setups offer an installation guide. Choose **Check again**, then **Sign in** and complete authentication in the terminal. Choose **Check again** to load runs. Select one of the 30 latest runs to inspect up to 500 jobs and open a job log on the forge. The view is read-only. While visible it refreshes every 12 seconds during active work and every minute otherwise.
+Open **History → CI/CD** to monitor GitHub Actions or GitLab pipelines. On macOS with Homebrew, choose **Install gh** or **Install glab** if needed. Other setups offer an installation guide. Choose **Sign in to GitHub** or **Sign in to GitLab** for your repository host. Complete the CLI prompts in the new terminal and approve the login with your provider. History refreshes when the command finishes. Use **Check again** if you signed in elsewhere. Select one of the 30 latest runs to inspect up to 500 jobs and open a job log on the forge. The view is read-only. While visible it refreshes every 12 seconds during active work and every minute otherwise.
 
 Mark the current file reviewed with the check-circle in the diff header. Marks belong to the current comparison and reset on reload. Click a line to add a note. Copy all notes with their file names, line numbers and snippets, or send them to an active agent. An open PR with comments also offers **Copy review prompt**.
 

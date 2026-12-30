@@ -61,10 +61,8 @@ fn request(cli: &Path, root: &Path, web: &Web, path: Option<&OsStr>, suffix: &st
         Forge::GitLab => (glab(cli, root, web, path), format!("projects/{}/pipelines{suffix}", repo.replace('/', "%2F"))),
     };
     cmd.args(["api", "--hostname", &web.host, &endpoint]);
-    let output = output_of(&mut cmd, None, Some(Duration::from_secs(15))).map_err(|msg| match web.forge {
-        Forge::GitHub => gh_error(msg),
-        Forge::GitLab => glab_error(msg),
-    })?;
+    let output = output_of(&mut cmd, None, Some(Duration::from_secs(15)))
+        .map_err(|msg| history_error(cli, root, web, path, msg))?;
     parse_json(&output).ok_or_else(invalid)
 }
 
