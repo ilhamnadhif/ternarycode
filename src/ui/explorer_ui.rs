@@ -121,7 +121,7 @@ impl App {
             painter.galley(pos2(foot.left(), cy - g.size().y / 2.0), g, p.text_faint);
         }
         let buttons: [(&str, String, bool); 2] = [
-            (icons::PLUS, t("New File…").to_string(), true),
+            (icons::FILE_PLUS, t("New File…").to_string(), true),
             (icons::FOLDER_SIMPLE_PLUS, t("New Folder…").to_string(), false),
         ];
         let mut x = foot.right() - buttons_w;
@@ -407,7 +407,7 @@ impl App {
             // Where the rows end on screen (the blank below them has the folder's menu).
             let mut rows_end = None;
             if count == 0 {
-                let new_file = kit::empty_state_at(ui, tree, icons::FOLDER_SIMPLE, t("This folder is empty"), t("Create a file, or let an agent."), Some((Some(icons::PLUS), t("New file"), None)));
+                let new_file = kit::empty_state_at(ui, tree, icons::FOLDER_SIMPLE, t("This folder is empty"), t("Create a file, or let an agent."), Some((Some(icons::FILE_PLUS), t("New file"), None)));
                 if new_file.is_some_and(|r| r.clicked()) {
                     menu_actions.push(Action::NewFileIn(root.clone()));
                 }
@@ -866,11 +866,11 @@ fn reveal_label() -> &'static str {
 }
 
 fn new_items_menu(ui: &mut Ui, dir: &Path, out: &mut Vec<Action>) {
-    if kit::menu_item(ui, Some(icons::PLUS), t("New File…"), None, false).clicked() {
+    if kit::menu_item(ui, Some(icons::FILE_PLUS), t("New File…"), None, false).clicked() {
         out.push(Action::NewFileIn(dir.to_path_buf()));
         ui.close();
     }
-    if kit::menu_item(ui, Some(icons::FOLDER_PLUS), t("New Folder…"), None, false).clicked() {
+    if kit::menu_item(ui, Some(icons::FOLDER_SIMPLE_PLUS), t("New Folder…"), None, false).clicked() {
         out.push(Action::NewFolderIn(dir.to_path_buf()));
         ui.close();
     }
@@ -890,8 +890,8 @@ fn tree_menu(ui: &mut Ui, entry: &Entry, root: &Path, out: &mut Vec<Action>) {
         entry.path.parent().map(Path::to_path_buf).unwrap_or_else(|| root.to_path_buf())
     };
     if entry.is_dir {
-        item_keys(ui, Some(icons::PLUS), t("New File…"), None, Action::NewFileIn(dir.clone()), false);
-        item_keys(ui, Some(icons::FOLDER_PLUS), t("New Folder…"), None, Action::NewFolderIn(dir.clone()), false);
+        item_keys(ui, Some(icons::FILE_PLUS), t("New File…"), None, Action::NewFileIn(dir.clone()), false);
+        item_keys(ui, Some(icons::FOLDER_SIMPLE_PLUS), t("New Folder…"), None, Action::NewFolderIn(dir.clone()), false);
         item_keys(ui, Some(icons::TERMINAL_WINDOW), t("Open in Terminal"), None, Action::NewTabAt(dir.clone()), false);
     } else {
         item_keys(ui, Some(icons::CODE), t("Open in Editor"), None, Action::OpenFile(entry.path.clone(), None), false);
@@ -899,8 +899,8 @@ fn tree_menu(ui: &mut Ui, entry: &Entry, root: &Path, out: &mut Vec<Action>) {
             item_keys(ui, Some(icons::GLOBE), t("Open in Browser"), None, Action::OpenInBrowser(entry.path.clone()), false);
             item_keys(ui, Some(icons::ARROW_SQUARE_OUT), t("Open in Default Browser"), None, Action::OpenInDefaultBrowser(entry.path.clone()), false);
         }
-        item_keys(ui, Some(icons::PLUS), t("New File…"), None, Action::NewFileIn(dir.clone()), false);
-        item_keys(ui, Some(icons::FOLDER_PLUS), t("New Folder…"), None, Action::NewFolderIn(dir.clone()), false);
+        item_keys(ui, Some(icons::FILE_PLUS), t("New File…"), None, Action::NewFileIn(dir.clone()), false);
+        item_keys(ui, Some(icons::FOLDER_SIMPLE_PLUS), t("New Folder…"), None, Action::NewFolderIn(dir.clone()), false);
     }
     item_keys(ui, Some(icons::TERMINAL), t("Insert Path in Active Pane"), None, Action::InsertPath(entry.path.clone()), false);
     kit::menu_sep(ui);
@@ -911,11 +911,11 @@ fn tree_menu(ui: &mut Ui, entry: &Entry, root: &Path, out: &mut Vec<Action>) {
     });
     item_keys(ui, Some(icons::PENCIL_SIMPLE), t("Rename…"), None, Action::RenamePath(entry.path.clone()), false);
     if !entry.is_dir {
-        item_keys(ui, Some(icons::COPY), t("Duplicate"), None, Action::DuplicatePath(entry.path.clone()), false);
+        item_keys(ui, Some(icons::FILES), t("Duplicate"), None, Action::DuplicatePath(entry.path.clone()), false);
     }
     item_keys(ui, Some(icons::TRASH), t("Move to Trash"), None, Action::TrashPath(entry.path.clone()), true);
     kit::menu_sep(ui);
-    if kit::menu_item(ui, Some(icons::COPY), t("Copy Path"), None, false).clicked() {
+    if kit::menu_item(ui, Some(icons::LINK_SIMPLE), t("Copy Path"), None, false).clicked() {
         ui.ctx().copy_text(entry.path.to_string_lossy().into_owned());
         ui.close();
     }

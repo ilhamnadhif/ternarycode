@@ -767,7 +767,7 @@ impl App {
                     } else {
                         t("The folder is not deleted. Programs still running are stopped.")
                     };
-                    if header(ui, icons::TRASH, p.err, &tf("Remove {} from the workspace?", &[&name]), Some(sub)) {
+                    if header(ui, icons::FOLDER_MINUS, p.err, &tf("Remove {} from the workspace?", &[&name]), Some(sub)) {
                         keep = false;
                     }
                     body(ui, |ui| busy_list(ui, busy));
@@ -2256,24 +2256,7 @@ impl App {
         let found = self.presets().into_iter().find(|x| x.id == preset);
         let name = found.as_ref().map_or_else(|| program.to_string(), |x| x.name.clone());
         let install = found.as_ref().and_then(|x| x.agent).and_then(tc_core::agent::install_command);
-        let brew = if cfg!(target_os = "macos") {
-            let brew_id = egui::Id::new("missing-tool-brew");
-            let cached = ui.data(|d| {
-                d.get_temp::<(std::time::Instant, bool)>(brew_id)
-                    .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(5))
-                    .map(|(_, ok)| ok)
-            });
-            match cached {
-                Some(ok) => ok,
-                None => {
-                    let ok = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].iter().any(|b| std::path::Path::new(b).exists());
-                    ui.data_mut(|d| d.insert_temp(brew_id, (std::time::Instant::now(), ok)));
-                    ok
-                }
-            }
-        } else {
-            false
-        };
+        let brew = homebrew(ui).is_some();
         let node = if npm { tc_core::agent::node_install_command(brew) } else { None };
         // What Install in terminal types: Node.js first when npm is missing, else the agent.
         let now = if npm { node } else { install };
@@ -2343,8 +2326,24 @@ impl App {
     }
 }
 
+/// Cache the same Homebrew lookup for agent and repository setup.
+pub(super) fn homebrew(ui: &Ui) -> Option<&'static str> {
+    if !cfg!(target_os = "macos") { return None; }
+    type Probe = (std::time::Instant, Option<&'static str>);
+    let id = egui::Id::new("missing-tool-brew");
+    if let Some((_, brew)) = ui.data(|d| d.get_temp::<Probe>(id))
+        .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(5))
+    {
+        return brew;
+    }
+    let brew = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].into_iter()
+        .find(|b| std::path::Path::new(b).is_file());
+    ui.data_mut(|d| d.insert_temp(id, (std::time::Instant::now(), brew)));
+    brew
+}
+
 /// A command in an inset box with a copy button; true when it is clicked (to copy it).
-fn command_box(ui: &mut Ui, command: &str) -> bool {
+pub(super) fn command_box(ui: &mut Ui, command: &str) -> bool {
     let p = style::pal(ui);
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
     let resp = resp.on_hover_text(t("Copy"));

@@ -212,7 +212,7 @@ function taskDetail(p,m){
   const nav=task&&n>1?'<small class="mono">'+(index+1)+' / '+n+'</small>'+
     icon("agent-detail","CARET_LEFT","Previous task","",tasks[(index+n-1)%n].key)+
     icon("agent-detail","CARET_RIGHT","Next task","",tasks[(index+1)%n].key):"";
-  const bar=icon("close-settings","CARET_LEFT","Back to chat")+i("LOCK_SIMPLE")+g("Read only")+nav;
+  const bar=icon("close-settings","X","Back to chat")+i("LOCK_SIMPLE")+g("Read only")+nav;
   let body="";
   if(task){
     const provider=providers[task.provider]||task.provider;

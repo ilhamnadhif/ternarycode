@@ -89,7 +89,7 @@ Tombol **Agents** di samping pencarian menampilkan jumlah agen yang berjalan. Ji
 | **Branch Session** | Setelah giliran chat utama selesai, pilih **New branch session**. Cabang hanya satu tingkat. Pesan pertama membawa cuplikan konteks tanpa draf. Percakapan berjalan sendiri di folder yang sama. |
 | **Worktree** | Pilih **New worktree…** pada proyek Git untuk bekerja di folder terpisah. Sesi di dalamnya dikelompokkan menurut folder. |
 
-Secara bawaan TernaryCode mengelola delegasi. Untuk memakai workflow Claude Code seperti Ultracode, aktifkan **Settings → General → Delegated agents → Provider subagents**, lalu buka chat utama Claude yang baru. Delegasi TernaryCode dinonaktifkan pada koneksi itu. Panel **Agents** menampilkan workflow dan tugas yang dilaporkan Claude. Jika Claude hanya mengirim ringkasan, jumlah agen di dalamnya tidak diketahui. [Cara kerja dan batas pemantauan](docs/skenario-subagen.md)
+Chat utama bisa langsung memakai workflow bawaan seperti Ultracode di Claude Code jika CLI dan akun mendukungnya. Selama tugas bawaan berjalan, agen utama perlu menunggu sebelum membuat penugasan TernaryCode baru. Panel **Agents** menampilkan workflow dan tugas yang dilaporkan Claude. Jika Claude hanya mengirim ringkasan, jumlah agen di dalamnya tidak diketahui. [Cara kerja dan batas pemantauan](docs/skenario-subagen.md)
 
 Di desktop, buka detail tugas untuk melihat progres atau membuka chat anak. Minta agen utama menjeda atau melanjutkan antrean. Di Companion, detail tugas hanya bisa dibaca. Sesi utama menjawab pertanyaan berdasarkan konteks dan meminta keputusan Anda di chat utama jika diperlukan. Anda tetap meninjau permintaan izin dari sesi utama. Menutup atau membersihkan chat utama dengan `/clear` juga menutup tugas yang terikat padanya. Anda bisa menghentikan atau melanjutkan branch dari tabnya. Klik kanan sesi dan pilih **New branch session** untuk membuka cabang secara manual. Hanya Anda yang dapat mengelola cabang dan mengirim pesan ke sana. Draf, lampiran, dan antrean Anda tetap terlindungi.
 
@@ -132,7 +132,7 @@ Pilih **Edit** pada prompt dalam antrean untuk mengubah teks, gambar atau berkas
 
 ### Review dan statistik
 
-Buka **History → CI/CD** untuk memantau GitHub Actions atau pipeline GitLab. Masuk ke host repositori melalui `gh auth login` atau `glab auth login`. Pilih salah satu dari 30 eksekusi terbaru untuk melihat hingga 500 job dan membuka log job di situs penyedia. Panel hanya baca ini diperbarui setiap 12 detik selama ada pekerjaan aktif dan setiap menit saat idle, selama panel terlihat.
+Buka **History → CI/CD** untuk memantau GitHub Actions atau pipeline GitLab. Di macOS dengan Homebrew, pilih **Install gh** atau **Install glab** jika diperlukan. Di sistem lain, buka panduan instalasi. Pilih **Check again**, lalu **Sign in** dan selesaikan login di terminal. Pilih **Check again** untuk memuat data. Pilih salah satu dari 30 eksekusi terbaru untuk melihat hingga 500 job dan membuka log job di situs penyedia. Panel hanya baca ini diperbarui setiap 12 detik selama ada pekerjaan aktif dan setiap menit saat idle, selama panel terlihat.
 
 Tandai file yang sudah diperiksa dengan ikon centang di bagian atas diff. Tanda berlaku untuk perbandingan saat ini dan dihapus saat data dimuat ulang. Klik baris untuk berkomentar. Salin semua komentar beserta file, nomor baris, dan cuplikan kode, atau kirim ke agen aktif. PR yang memiliki komentar menyediakan **Copy review prompt**.
 

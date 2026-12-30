@@ -78,7 +78,7 @@ impl App {
             return;
         }
 
-        let new_btn = kit::button_ex(ui, kit::Kind::Primary, Some(icons::PLUS), t("New automation"), false);
+        let new_btn = kit::button_ex(ui, kit::Kind::Primary, Some(icons::PLUS_CIRCLE), t("New automation"), false);
         #[cfg(debug_assertions)]
         crate::devtest::record("auto-new", new_btn.rect);
         if new_btn.on_hover_text(t("Create a scheduled background automation (N)")).clicked() {
@@ -422,7 +422,7 @@ impl App {
                                             let b1 = kit::button_ex(
                                                 ui,
                                                 kit::Kind::Primary,
-                                                Some(icons::PLUS),
+                                                Some(icons::PLUS_CIRCLE),
                                                 t("New automation"),
                                                 false,
                                             );

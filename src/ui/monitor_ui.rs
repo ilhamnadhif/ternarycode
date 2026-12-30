@@ -413,7 +413,7 @@ impl App {
                         divider(ui);
                         ui.horizontal(|ui| {
                             let (r, _) = ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover());
-                            ui.painter().text(r.center(), Align2::CENTER_CENTER, icons::LIGHTNING, style::icon_font(14.0), p.text_muted);
+                            ui.painter().text(r.center(), Align2::CENTER_CENTER, icons::USER_SWITCH, style::icon_font(14.0), p.text_muted);
                             ui.label(egui::RichText::new(t("Auto-switch on limit")).font(style::medium(style::SMALL)).color(p.text_muted))
                                 .on_hover_text(t("Claude and Codex can switch accounts. Antigravity and Devin use the device login. See Accounts → Switching for cross-provider handoffs."));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

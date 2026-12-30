@@ -167,17 +167,28 @@ for line in sys.stdin:
         elif req.get("type") == "user" and "workflow fixture" in line:
             assert req.get("origin") == {"kind":"human"}
             assert "--disallowedTools" not in sys.argv
+            assert not team("agent_status")["workers"]
+            emit(type="assistant", message=dict(content=[dict(type="tool_use", name="Workflow",
+                id="wf", input=dict(name="Review project"))]))
+            emit(type="system", subtype="task_started", task_id="workflow-1", task_type="local_workflow",
+                 tool_use_id="wf", workflow_name="Review project", run_id="wf-run")
+            emit(type="user", message=dict(content=[dict(type="tool_result", tool_use_id="wf", content="launched")]))
+            # Wait for the app to observe the launch before probing the inherited channel.
+            for _ in range(30):
+                try:
+                    team("agent_status")
+                except RuntimeError as err:
+                    assert "provider subagents" in str(err)
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError("Workflow did not take ownership")
             try:
                 team("agent_spawn", provider="claude", tasks=[dict(title="Not allowed")])
             except RuntimeError as err:
                 assert "provider subagents" in str(err)
             else:
                 raise AssertionError("Native sessions cannot create managed workers")
-            emit(type="assistant", message=dict(content=[dict(type="tool_use", name="Workflow",
-                id="wf", input=dict(name="Review project"))]))
-            emit(type="system", subtype="task_started", task_id="workflow-1", task_type="local_workflow",
-                 tool_use_id="wf", workflow_name="Review project", run_id="wf-run")
-            emit(type="user", message=dict(content=[dict(type="tool_result", tool_use_id="wf", content="launched")]))
             emit(type="system", subtype="task_started", task_id="check", task_type="local_agent",
                  description="Audit layout", parent_task_id="workflow-1", spawn_depth=2)
             emit(type="system", subtype="task_progress", task_id="check", last_tool_name="Read",
@@ -186,6 +197,15 @@ for line in sys.stdin:
             emit(type="system", subtype="task_notification", task_id="check", status="completed", summary="Layout reviewed")
             emit(type="system", subtype="task_notification", task_id="workflow-1", run_id="wf-run",
                  status="completed", summary="Review ready")
+            for _ in range(30):
+                try:
+                    assert not team("agent_status")["workers"]
+                    break
+                except RuntimeError as err:
+                    assert "provider subagents" in str(err)
+                    time.sleep(0.05)
+            else:
+                raise AssertionError("Completed workflow still blocks managed work")
             emit(type="assistant", message=dict(content=[dict(type="text",text="Parent response")]))
             emit(type="result", subtype="success", result="Parent response", is_error=False)
         elif req.get("type") == "user" and "hold managed child" in line:
@@ -604,7 +624,7 @@ const note = "<img src=x onerror=alert(1)>"; // literal
             assert not row["can_send"] and not row["job"]["pending"] and not row["job"]["resume"]
             emit(method="item/agentMessage/delta", params=dict(delta="Interruption confirmed"))
         if "delegation guard fixture" in line:
-            assert "features.multi_agent=false" in sys.argv
+            assert "features.multi_agent=false" not in sys.argv
             team("agent_providers", provider="claude")
             team("agent_models", provider="claude", query="sonnet")
             child = team("agent_spawn", provider="claude", model="sonnet",

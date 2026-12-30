@@ -751,7 +751,7 @@ impl App {
                     })
                     .unwrap_or_else(|| t("History").to_string());
                 (
-                    icons::CLOCK_COUNTER_CLOCKWISE,
+                    self.history.as_ref().filter(|h| h.project == pid).map_or(icons::CLOCK_COUNTER_CLOCKWISE, |h| h.tab.icon()),
                     p.text_muted,
                     label.clone(),
                     label,
@@ -1738,7 +1738,7 @@ impl App {
                         ui,
                         rect.width(),
                         kit::Tone::Info,
-                        Some(icons::LIGHTNING),
+                        Some(icons::USER_SWITCH),
                         &title,
                         Some(if profiles.iter().any(|p| p.id == *to && p.agent != banner.agent) {
                             if pending { t("Passing context to the new provider") } else { t("Handoff file sent") }
@@ -1886,7 +1886,7 @@ impl App {
                 self.actions.push(Action::SplitDown);
                 ui.close();
             }
-            if kit::menu_item(ui, Some(icons::ARROWS_OUT_SIMPLE), t("Move to New Tab"), None, false).clicked() {
+            if kit::menu_item(ui, Some(icons::TABS), t("Move to New Tab"), None, false).clicked() {
                 self.actions.push(Action::PaneToTab(pane_id));
                 ui.close();
             }

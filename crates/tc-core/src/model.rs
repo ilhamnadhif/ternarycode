@@ -1072,9 +1072,6 @@ impl WorkerMetrics {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DelegationSettings {
-    pub native_subagents: bool,
-    pub limit_effort: bool,
-    pub allow_monitored_workers: bool,
     pub parallel: usize,
     pub daily_usd: f64,
     pub usd_per_million: f64,
@@ -1085,8 +1082,7 @@ pub struct DelegationSettings {
 
 impl Default for DelegationSettings {
     fn default() -> Self {
-        Self { native_subagents: false, limit_effort: true, allow_monitored_workers: false,
-            parallel: 8, daily_usd: 0.0, usd_per_million: 0.0,
+        Self { parallel: 8, daily_usd: 0.0, usd_per_million: 0.0,
             recover: false, templates: BTreeMap::new() }
     }
 }

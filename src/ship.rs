@@ -738,9 +738,13 @@ impl App {
 
     /// Reads the branch's facts (and its pull request, with gh) again, off the UI thread.
     pub fn ship_load(&mut self, project: ProjectId) {
+        self.ship_probe(project, false);
+    }
+
+    pub(crate) fn ship_probe(&mut self, project: ProjectId, refresh_path: bool) {
         let Some(p) = self.project(project) else { return };
         let folder = p.path.clone();
-        let path = self.lsp.path_env.clone();
+        let path = if refresh_path { None } else { self.lsp.path_env.clone() };
         let load = next_work();
         let s = self.ship_mut(project);
         s.loading = true;
@@ -752,10 +756,15 @@ impl App {
             let facts = tc_git::ship::facts(&root);
             let path = path.or_else(|| Some(tc_lsp::servers::user_path()));
             // The end-to-end tests give stand-in `gh` / `glab` binaries (no network reached).
-            let gh_stand_in = std::env::var_os("TERNARYCODE_GH").filter(|_| cfg!(debug_assertions)).map(PathBuf::from);
-            let gh = gh_stand_in.or_else(|| path.as_ref().and_then(|p| tc_lsp::servers::resolve("gh", p)));
-            let glab_stand_in = std::env::var_os("TERNARYCODE_GLAB").filter(|_| cfg!(debug_assertions)).map(PathBuf::from);
-            let glab = glab_stand_in.or_else(|| path.as_ref().and_then(|p| tc_lsp::servers::resolve("glab", p)));
+            let find = |name: &str, key: &str| {
+                if cfg!(debug_assertions) && let Some(bin) = std::env::var_os(key) {
+                    // A fixture can simulate a missing tool even on a machine with it installed.
+                    return Some(PathBuf::from(bin)).filter(|p| p.is_file());
+                }
+                path.as_ref().and_then(|p| tc_lsp::servers::resolve(name, p))
+            };
+            let gh = find("gh", "TERNARYCODE_GH");
+            let glab = find("glab", "TERNARYCODE_GLAB");
             let web = facts.remote.as_ref().and_then(|r| r.web.as_ref());
             let pr = match (cli_for(web, &gh, &glab), web, &facts.branch) {
                 (Some(cli), Some(web), Some(branch))

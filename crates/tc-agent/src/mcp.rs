@@ -17,8 +17,8 @@ use crate::{ENV_PANE, ENV_SOCK, ENV_TOKEN};
 /// is one of these, else in the newest.
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-pub const TEAM_GUIDE: &str = "When Provider subagents is enabled, use native orchestration only and never call TernaryCode delegation tools. \
-In managed mode, use TernaryCode tools for user-requested sessions. Only the main agent may delegate. Workers must ask their parent for help. \
+pub const TEAM_GUIDE: &str = "Only the main chat can run provider workflows. Never duplicate a native task through TernaryCode or delegate from a native child. \
+Use TernaryCode tools for user-requested sessions. Only the main agent may delegate. Workers must ask their parent for help. \
 Branches are manual only. For branch requests explain how to use New branch session in the session menu. Never substitute a worker. \
 If the tools are deferred, discover the exact names ending in __agent_providers, __agent_models, __agent_spawn and __agent_status before concluding they are missing. \
 Before each sub-session batch call agent_providers to inspect installation, profile and configuration, then agent_models for that CLI and account. \

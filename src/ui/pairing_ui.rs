@@ -178,7 +178,7 @@ impl App {
                                     let (r, _) = ui.allocate_exact_size(vec2(g.size().x + 24.0, 30.0), Sense::hover());
                                     ui.painter().rect_filled(r, CornerRadius::same(7), p.inset);
                                     ui.painter().galley(r.center() - g.size() / 2.0, g, p.text);
-                                    if kit::button_ex(ui, kit::Kind::Secondary, Some(icons::COPY), t("Copy link"), true).clicked() {
+                                    if kit::button_ex(ui, kit::Kind::Secondary, Some(icons::LINK_SIMPLE), t("Copy link"), true).clicked() {
                                         ui.ctx().copy_text(pair_url.clone());
                                         self.toast_ok(t("Pairing link copied.").into());
                                     }

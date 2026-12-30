@@ -7,16 +7,16 @@ fn status(value: &str, p: &style::Palette) -> (&'static str, Color32, &'static s
     match value {
         "success" => (icons::CHECK_CIRCLE, p.ok, t("Passed")),
         "failed" | "failure" | "startup_failure" => (icons::X_CIRCLE, p.err, t("Failed")),
-        "timed_out" => (icons::CLOCK, p.err, t("Timed out")),
+        "timed_out" => (icons::TIMER, p.err, t("Timed out")),
         "running" | "in_progress" => (icons::CIRCLE_NOTCH, p.accent_text, t("Running")),
         "manual" | "action_required" => (icons::WARNING_CIRCLE, p.warn, t("Action required")),
-        "skipped" => (icons::CIRCLE, p.text_faint, t("Skipped")),
-        "canceled" | "cancelled" => (icons::X_CIRCLE, p.text_muted, t("Canceled")),
-        "neutral" => (icons::CIRCLE, p.text_muted, t("Neutral")),
-        "scheduled" => (icons::CLOCK, p.text_muted, t("Scheduled")),
-        "completed" => (icons::CIRCLE, p.text_muted, t("Completed")),
+        "skipped" => (icons::SKIP_FORWARD, p.text_faint, t("Skipped")),
+        "canceled" | "cancelled" => (icons::PROHIBIT, p.text_muted, t("Canceled")),
+        "neutral" => (icons::MINUS_CIRCLE, p.text_muted, t("Neutral")),
+        "scheduled" => (icons::CALENDAR, p.text_muted, t("Scheduled")),
+        "completed" => (icons::CHECK, p.text_muted, t("Completed")),
         v if ci::active(v) => (icons::CLOCK, p.warn, t("Pending")),
-        _ => (icons::CIRCLE, p.text_muted, t("Unknown")),
+        _ => (icons::QUESTION, p.text_muted, t("Unknown")),
     }
 }
 
@@ -56,21 +56,15 @@ impl App {
         let monitor = &h.ci;
         let ship = self.ship.get(&h.project);
         let web = ship.and_then(|s| s.facts.as_ref()?.remote.as_ref()?.web.as_ref());
-        let has_cli = ship.is_some_and(|s| crate::ship::cli_for(web,&s.gh,&s.glab).is_some());
         let p = style::pal(ui);
-        let sources = match web {
-            None => Some(t("Connect a GitHub or GitLab remote to see runs.").to_owned()),
-            Some(web) if !has_cli => Some(tf("Install {} and sign in to view this project.", &[web.forge.cli_name()])),
-            _ => None,
-        };
-        if let Some(reason) = sources {
+        let Some(web) = web else {
             for r in [list,detail].into_iter().flatten() {
-                kit::empty_state_at(ui,r,icons::LIGHTNING,t("CI/CD"),&reason,None);
+                kit::empty_state_at(ui,r,icons::FLOW_ARROW,t("CI/CD"),t("Connect a GitHub or GitLab remote to see runs."),None);
             }
             return;
-        }
-        if web != monitor.remote.as_ref() { return; }
-        let forge = web.unwrap().forge;
+        };
+        if Some(web) != monitor.remote.as_ref() { return; }
+        let forge = web.forge;
         if let Some(area) = list {
             place(ui,area,|ui| {
                 ui.set_clip_rect(area.intersect(ui.clip_rect()));

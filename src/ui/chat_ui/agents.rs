@@ -147,7 +147,7 @@ fn workspace_info(ui: &mut Ui, task: &Task, p: &style::Palette) {
     ui.label(RichText::new(&ws.context).size(11.5).color(p.text_muted));
     ui.horizontal(|ui| {
         let path = ws.path.to_string_lossy();
-        let copy = kit::icon_button_ex(ui, icons::COPY, t("Copy Path"), false, 22.0);
+        let copy = kit::icon_button_ex(ui, icons::LINK_SIMPLE, t("Copy Path"), false, 22.0);
         #[cfg(debug_assertions)]
         if let Some(id) = task.child { crate::devtest::record(format!("workspace-path:{id}"),copy.rect); }
         if copy.clicked() { ui.ctx().copy_text(path.to_string()); }
@@ -348,7 +348,7 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: 
     if let Some(other) = peer {
         ui.scope_builder(UiBuilder::new().max_rect(body.shrink(12.0)).layout(Layout::top_down(Align::LEFT)), |ui| {
             ui.set_clip_rect(body.intersect(ui.clip_rect()));
-            let back = kit::secondary(ui,Some(icons::ARROW_LEFT),t("Back to details"));
+            let back = kit::secondary(ui,Some(icons::ARROW_U_UP_LEFT),t("Back to details"));
             #[cfg(debug_assertions)]
             crate::devtest::record("agent-compare-back",back.rect);
             if back.clicked() { view.compare = None; }
@@ -367,7 +367,7 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: 
                         ui.colored_label(color(item,&p),item.label());
                         ui.label(RichText::new(&item.model).size(12.0).color(p.text_muted));
                         workspace_info(ui,item,&p);
-                        if let Some(id) = item.child && kit::secondary(ui,None,t("View child chat")).clicked() {
+                        if let Some(id) = item.child && kit::secondary(ui,Some(icons::CHAT_CENTERED_TEXT),t("View child chat")).clicked() {
                             view.open_child = Some(id);
                         }
                         for line in &item.details { ui.label(line); }
@@ -431,7 +431,7 @@ pub(super) fn inspector(ui: &mut Ui, rect: Rect, chat: &mut ChatSession, tasks: 
                     ui.add(egui::Label::new(RichText::new(line).size(12.0).color(p.text_muted)).wrap());
                 }
                 if let Some(child) = task.child {
-                    let open = kit::secondary(ui, Some(icons::ARROW_RIGHT), t("View child chat"));
+                    let open = kit::secondary(ui, Some(icons::CHAT_CENTERED_TEXT), t("View child chat"));
                     #[cfg(debug_assertions)]
                     crate::devtest::record(format!("open-worker:{child}"),open.rect);
                     if open.clicked() { view.open_child = Some(child); }

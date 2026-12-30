@@ -26,7 +26,7 @@ impl Entry<'_> {
                 let (icon, col, _) = status(pr.checks, &p).unwrap_or((icons::GIT_PULL_REQUEST, p.text_muted, ""));
                 (pr.number, &pr.title, &pr.author, *prefix, if draft { t("Draft") } else { "" }, icon, col)
             }
-            Self::Issue(iss) => (iss.number, &iss.title, &iss.author, "#", iss.labels.first().map_or("", String::as_str), icons::CIRCLE, p.ok),
+            Self::Issue(iss) => (iss.number, &iss.title, &iss.author, "#", iss.labels.first().map_or("", String::as_str), icons::RADIO_BUTTON, p.ok),
         };
         let width = ui.available_width();
         let mut job = egui::text::LayoutJob::simple_singleline(title.clone(), style::medium(style::BODY), p.text);

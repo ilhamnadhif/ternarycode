@@ -15,6 +15,21 @@ use crate::i18n::{t, tf};
 mod ci;
 mod markup;
 mod remote;
+mod setup;
+
+impl HistoryTab {
+    pub(super) fn icon(self) -> &'static str {
+        match self {
+            Self::Commits => icons::GIT_COMMIT,
+            Self::PullRequests => icons::GIT_PULL_REQUEST,
+            Self::Issues => icons::RADIO_BUTTON,
+            Self::Ci => icons::FLOW_ARROW,
+        }
+    }
+}
+
+const FETCH_ICON: &str = icons::CLOUD_ARROW_DOWN;
+const LINKS_ICON: &str = icons::ARROW_SQUARE_OUT;
 
 /// A commit's row in the list.
 const COMMIT_ROW_H: f32 = 56.0;
@@ -51,6 +66,7 @@ struct Asks {
     select_issue: Option<usize>,
     ci_select: Option<u64>,
     ci_refresh: bool,
+    recheck_cli: bool,
     switch_tab: Option<HistoryTab>,
     fix_in_worktree: Option<(String, Option<String>, String)>,
     fix_pr_ci: Option<(u64, String, String, String)>,
@@ -95,6 +111,15 @@ impl App {
         asks.switch_tab = self.history_tabs(ui, tab_rect);
         focus_detail |= asks.switch_tab.is_some();
 
+        let slot = Rect::from_min_max(pos2(x0, tab_rect.bottom() + 8.0), body.max - vec2(pad, 4.0));
+        let stage = self.project(pid).is_some_and(|p| p.stage_view == crate::project::StageView::HistoryDetail);
+        if self.history_setup(ui, Some(slot), None, stage, &mut asks) {
+            self.apply_history_asks(asks);
+            if focus_detail && let Some(proj) = self.project_mut(pid) {
+                proj.open_stage_tool(crate::project::StageTool::HistoryDetail);
+            }
+            return;
+        }
         let filter_rect = Rect::from_min_size(pos2(x0, tab_rect.bottom() + 8.0), vec2(w, 28.0));
         let filter_hint = match tab {
             HistoryTab::Commits => t("Filter commits"),
@@ -304,6 +329,10 @@ impl App {
         let has_commit = h.commits.get(selected).is_some();
         let mut asks = Asks::default();
 
+        if self.history_setup(ui, None, Some(body), false, &mut asks) {
+            self.apply_history_asks(asks);
+            return;
+        }
         match tab {
             HistoryTab::PullRequests => {
                 self.history_prs_tab(ui, None, Some(body), "", &mut asks);
@@ -349,10 +378,10 @@ impl App {
             ui.painter().rect_filled(bar, CornerRadius::ZERO, p.hover);
             ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, p.border));
             let (icon, label) = match tab {
-                HistoryTab::Ci => (icons::LIGHTNING, t("CI/CD").to_owned()),
-                HistoryTab::Commits => (icons::GIT_COMMIT, crate::i18n::count(h.commits.len(), t("1 commit"), t("{} commits"))),
-                HistoryTab::PullRequests => (icons::GIT_PULL_REQUEST, crate::i18n::count(h.open_prs.len(), t("1 pull request"), t("{} pull requests"))),
-                HistoryTab::Issues => (icons::BUG, crate::i18n::count(h.open_issues.len(), t("1 issue"), t("{} issues"))),
+                HistoryTab::Ci => (tab.icon(), t("CI/CD").to_owned()),
+                HistoryTab::Commits => (tab.icon(), crate::i18n::count(h.commits.len(), t("1 commit"), t("{} commits"))),
+                HistoryTab::PullRequests => (tab.icon(), crate::i18n::count(h.open_prs.len(), t("1 pull request"), t("{} pull requests"))),
+                HistoryTab::Issues => (tab.icon(), crate::i18n::count(h.open_issues.len(), t("1 issue"), t("{} issues"))),
             };
             let bar_resp = ui.interact(bar, egui::Id::new(("history-restore-list-bar", pid)), Sense::click());
             let inner = Rect::from_min_max(pos2(bar.left() + 10.0, bar.top()), pos2(bar.right() - 8.0, bar.bottom()));
@@ -522,7 +551,9 @@ impl App {
         let q_trim = q.trim().to_string();
         let q_low = q_trim.to_ascii_lowercase();
 
-        if tab == HistoryTab::PullRequests {
+        if self.history_setup(ui, list_rect, detail, false, &mut asks) {
+            // The splitter below remains available during setup.
+        } else if tab == HistoryTab::PullRequests {
             self.history_prs_tab(ui, list_rect, detail, &q_low, &mut asks);
         } else if tab == HistoryTab::Issues {
             self.history_issues_tab(ui, list_rect, detail, &q_low, &mut asks);
@@ -705,10 +736,10 @@ impl App {
         let prs = counted(if gitlab { t("MRs") } else { t("PRs") }, h.open_prs.len());
         let issues = counted(t("Issues"), h.open_issues.len());
         let mut opts = [
-            kit::Seg::new(t("Commits"), t("Git commit history")).icon(icons::GIT_COMMIT),
-            kit::Seg::new(&prs, if gitlab { t("Open merge requests") } else { t("Open pull requests") }).icon(icons::GIT_PULL_REQUEST),
-            kit::Seg::new(&issues, t("Open issues")).icon(icons::BUG),
-            kit::Seg::new(t("CI/CD"), t("Workflow runs and jobs")).icon(icons::LIGHTNING),
+            kit::Seg::new(t("Commits"), t("Git commit history")).icon(HistoryTab::Commits.icon()),
+            kit::Seg::new(&prs, if gitlab { t("Open merge requests") } else { t("Open pull requests") }).icon(HistoryTab::PullRequests.icon()),
+            kit::Seg::new(&issues, t("Open issues")).icon(HistoryTab::Issues.icon()),
+            kit::Seg::new(t("CI/CD"), t("Workflow runs and jobs")).icon(HistoryTab::Ci.icon()),
         ];
         if kit::segmented_width(ui, &opts) > rect.width() {
             let icons = opts.each_ref().map(|opt| opt.icon);
@@ -746,26 +777,41 @@ impl App {
             let fetch = Rect::from_min_size(pos2(right, row.top()), vec2(24.0, 24.0));
             if h.fetching {
                 super::status::paint_spinner(ui.painter(), fetch.center(), 14.0, p.info);
-            } else if place(ui, fetch, |ui| kit::icon_button_ex(ui, icons::ARROWS_CLOCKWISE, t("Fetch from remote"), false, 24.0)).clicked() {
+            } else if place(ui, fetch, |ui| kit::icon_button_ex(ui, FETCH_ICON, t("Fetch from remote"), false, 24.0)).clicked() {
                 asks.fetch = true;
             }
         }
         if let Some(web) = web {
-            let (requests, ci) = match web.forge {
-                Forge::GitLab => (t("Open merge requests on GitLab"), t("Open pipelines on GitLab")),
-                Forge::GitHub => (t("Open pull requests on GitHub"), t("Open Actions on GitHub")),
-            };
-            for (icon, tip, url) in [(icons::LIGHTNING, ci, web.actions_url()), (icons::GIT_PULL_REQUEST, requests, web.prs_url())] {
-                right -= 26.0;
-                let rect = Rect::from_min_size(pos2(right, row.top()), vec2(24.0, 24.0));
-                if place(ui, rect, |ui| kit::icon_button_ex(ui, icon, tip, false, 24.0)).clicked() {
-                    asks.open_url = Some(url);
+            right -= 26.0;
+            let rect = Rect::from_min_size(pos2(right, row.top()), vec2(24.0, 24.0));
+            let tip = tf("Open on {}", &[web.forge.label()]);
+            let links = place(ui, rect, |ui| kit::icon_button_ex(ui, LINKS_ICON, &tip, false, 24.0));
+            #[cfg(debug_assertions)]
+            crate::devtest::record("history-links", rect);
+            egui::Popup::menu(&links).align(egui::RectAlign::BOTTOM_END).width(210.0).show(|ui| {
+                kit::menu_body(ui);
+                kit::menu_header(ui, &tip);
+                let (requests, issues, ci) = match web.forge {
+                    Forge::GitLab => (t("Merge requests"), "/-/issues", t("Pipelines")),
+                    Forge::GitHub => (t("Pull requests"), "/issues", t("Actions")),
+                };
+                for (label, url) in [
+                    (t("Repository"), web.url()), (requests, web.prs_url()),
+                    (t("Issues"), format!("{}{issues}", web.url())), (ci, web.actions_url()),
+                ] {
+                    let item = kit::menu_item(ui, None, label, None, false);
+                    #[cfg(debug_assertions)]
+                    crate::devtest::record(format!("history-web:{label}"), item.rect);
+                    if item.clicked() {
+                        asks.open_url = Some(url);
+                        ui.close();
+                    }
                 }
-            }
+            });
         }
         let icon = match web.map(|w| w.forge) {
             Some(Forge::GitHub) => icons::GITHUB_LOGO,
-            Some(Forge::GitLab) => icons::GIT_FORK,
+            Some(Forge::GitLab) => icons::GITLAB_LOGO,
             None => icons::GIT_BRANCH,
         };
         let label = web.map(|w| w.repo.as_str()).or_else(|| remote.map(|r| r.name.as_str())).unwrap_or(t("Local repository"));
@@ -797,18 +843,13 @@ impl App {
             }
             if let Some(pr) = &ship.pr {
                 let label = format!("{}{}", web.forge.request_prefix(), pr.number);
-                if kit::button_ex(ui, kit::Kind::Ghost, Some(icons::GIT_PULL_REQUEST), &label, true).clicked() {
+                if kit::button_ex(ui, kit::Kind::Ghost, Some(icons::ARROW_UP_RIGHT), &label, true).clicked() {
                     asks.open_url = Some(pr.url.clone());
                 }
             } else if setup {
-                let cli = web.forge.cli_name();
-                if h.prs_signed_out {
-                    let cmd = forge_auth_login_cmd(web);
-                    if kit::button_ex(ui, kit::Kind::Secondary, Some(icons::KEY), &tf("Sign in ({})", &[cli]), true).on_hover_text(&cmd).clicked() {
-                        asks.run_in_term = Some(cmd);
-                    }
-                } else {
-                    ui.add(egui::Label::new(RichText::new(tf("Install {} CLI for live list", &[cli])).size(style::SMALL).color(p.text_faint)).truncate());
+                let label = tf("Set up {}", &[web.forge.cli_name()]);
+                if kit::button_ex(ui, kit::Kind::Secondary, Some(icons::GEAR_SIX), &label, true).clicked() {
+                    asks.switch_tab = Some(HistoryTab::PullRequests);
                 }
             }
         });
@@ -960,7 +1001,7 @@ impl App {
                     }
                     if let Some(f) = selected_f
                         && f.kind != ChangeKind::Deleted
-                        && kit::button_ex(ui, kit::Kind::Secondary, Some(icons::ARROW_SQUARE_OUT), t("Open in editor"), true).on_hover_text(t("Open selected file in editor")).clicked()
+                        && kit::button_ex(ui, kit::Kind::Secondary, Some(icons::CODE), t("Open in editor"), true).on_hover_text(t("Open selected file in editor")).clicked()
                     {
                         asks.open_file = Some(h.root.join(&f.path));
                     }
@@ -1160,6 +1201,9 @@ impl App {
                 h.split = s;
             }
         }
+        if a.recheck_cli && let Some(h) = &self.history {
+            self.ship_probe(h.project, true);
+        }
         if a.fetch {
             self.history_fetch();
         }
@@ -1322,31 +1366,6 @@ impl App {
                         t("Add a GitHub or GitLab origin to browse Pull Requests and review comments."),
                         None,
                     );
-                } else if h.prs_signed_out {
-                    let cli = web.as_ref().map_or("gh", |w| w.forge.cli_name());
-                    let cmd = web.as_ref().map(forge_auth_login_cmd).unwrap_or_else(|| format!("{cli} auth login"));
-                    if kit::empty_state_at(
-                        ui,
-                        list_rect,
-                        icons::KEY,
-                        &tf("Sign in to {} CLI", &[cli]),
-                        t("Authenticate once to inspect PR review comments and fix them in a worktree."),
-                        Some((Some(icons::KEY), &tf("Run {} auth login", &[cli]), None)),
-                    )
-                    .is_some_and(|r| r.clicked())
-                    {
-                        asks.run_in_term = Some(cmd);
-                    }
-                } else if !has_cli {
-                    let cli = web.as_ref().map_or("gh", |w| w.forge.cli_name());
-                    kit::empty_state_at(
-                        ui,
-                        list_rect,
-                        icons::GIT_PULL_REQUEST,
-                        &tf("Install {} CLI", &[cli]),
-                        t("TernaryCode uses your local gh / glab CLI to fetch PRs and review comments."),
-                        None,
-                    );
                 } else if h.prs_loading && h.open_prs.is_empty() {
                     centered(ui.painter(), list_rect, t("Loading open pull requests…"), p.text_muted);
                 } else if visible.is_empty() && !q_low.is_empty() {
@@ -1394,7 +1413,6 @@ impl App {
         let Some(h) = self.history.as_ref() else { return };
         let pid = h.project;
         let web = self.ship.get(&pid).and_then(|s| s.facts.as_ref()).and_then(|f| f.remote.as_ref()).and_then(|r| r.web.clone());
-        let has_cli = self.ship.get(&pid).is_some_and(|s| crate::ship::cli_for(web.as_ref(), &s.gh, &s.glab).is_some());
 
         let visible: Vec<usize> = h
             .open_issues
@@ -1417,34 +1435,9 @@ impl App {
                     kit::empty_state_at(
                         ui,
                         list_rect,
-                        icons::BUG,
+                        icons::RADIO_BUTTON,
                         t("No GitHub or GitLab remote"),
                         t("Add a GitHub or GitLab origin to browse Issues and launch Fix in worktree."),
-                        None,
-                    );
-                } else if h.issues_signed_out {
-                    let cli = web.as_ref().map_or("gh", |w| w.forge.cli_name());
-                    let cmd = web.as_ref().map(forge_auth_login_cmd).unwrap_or_else(|| format!("{cli} auth login"));
-                    if kit::empty_state_at(
-                        ui,
-                        list_rect,
-                        icons::KEY,
-                        &tf("Sign in to {} CLI", &[cli]),
-                        t("Authenticate once to load issues and fix them in an isolated worktree."),
-                        Some((Some(icons::KEY), &tf("Run {} auth login", &[cli]), None)),
-                    )
-                    .is_some_and(|r| r.clicked())
-                    {
-                        asks.run_in_term = Some(cmd);
-                    }
-                } else if !has_cli {
-                    let cli = web.as_ref().map_or("gh", |w| w.forge.cli_name());
-                    kit::empty_state_at(
-                        ui,
-                        list_rect,
-                        icons::BUG,
-                        &tf("Install {} CLI", &[cli]),
-                        t("TernaryCode uses your local gh / glab CLI to fetch repository issues."),
                         None,
                     );
                 } else if h.issues_loading && h.open_issues.is_empty() {
@@ -1584,18 +1577,6 @@ fn place<R>(ui: &mut Ui, rect: Rect, add: impl FnOnce(&mut Ui) -> R) -> R {
     add(&mut child)
 }
 
-fn forge_auth_login_cmd(web: &tc_git::ship::Web) -> String {
-    let is_gitlab = web.forge == Forge::GitLab;
-    let cli = web.forge.cli_name();
-    if is_gitlab && web.host != "gitlab.com" {
-        format!("glab auth login --hostname {}", crate::ship::quote(&web.host))
-    } else if !is_gitlab && web.host != "github.com" {
-        format!("gh auth login --hostname {}", crate::ship::quote(&web.host))
-    } else {
-        format!("{cli} auth login")
-    }
-}
-
 /// "45s", "9m", "2h", "3d" since a Unix time: the short age of the commit list.
 fn short_age(t: i64) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
@@ -1688,6 +1669,16 @@ fn stacked_split_h(body_h: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{stacked_split_h, stacked_split_h_with};
+
+    #[test]
+    fn history_toolbar_and_tabs_have_distinct_glyphs() {
+        use super::{icons, HistoryTab, FETCH_ICON, LINKS_ICON};
+        let icons = [FETCH_ICON, LINKS_ICON, HistoryTab::Commits.icon(), HistoryTab::PullRequests.icon(),
+            HistoryTab::Issues.icon(), HistoryTab::Ci.icon(), icons::ARROWS_CLOCKWISE];
+        for (i, icon) in icons.iter().enumerate() {
+            assert!(!icons[..i].contains(icon));
+        }
+    }
 
     #[test]
     fn stacked_split_never_panics_across_heights() {

@@ -1,7 +1,6 @@
 //! Delegation controls are scoped to one driver. Never rewrite user / project
 //! configuration, and never treat a reasoning tier as a delegation permission.
 use super::*;
-use tc_core::model::DelegationSettings;
 
 pub(crate) fn driver_controls(agent: AgentKind) -> bool {
     matches!(agent, AgentKind::Codex | AgentKind::Claude)
@@ -57,14 +56,11 @@ pub(super) fn check_effort(cap: Option<&str>, selected: Option<&str>, ready: boo
     }
 }
 
-pub(super) fn check_provider(settings: &DelegationSettings, agent: AgentKind) -> Result<(), &'static str> {
-    if !driver_controls(agent) && !settings.allow_monitored_workers {
-        return Err("This provider cannot disable native delegation at launch. Review monitored workers in Settings before delegating.");
-    }
-    Ok(())
-}
-
 impl App {
+    pub(crate) fn is_delegation_root(&self, id: PaneId) -> bool {
+        !self.team.read_only(id) && self.panes.get(&id).is_some_and(|p| p.branch.is_none())
+    }
+
     pub(crate) fn stop_child_assignments(&mut self, parent: PaneId) {
         self.team.pending.retain(|p| p.call.pane != parent);
         self.team.checkouts.retain(|p| p.call.pane != parent);
@@ -114,14 +110,12 @@ impl App {
     }
 
     pub(super) fn effort_limit(&self, parent: PaneId) -> Option<&str> {
-        if !self.settings.delegation.limit_effort { return None; }
         let chat = self.chats.get(&parent)?;
         model_catalog::chat_selection(chat.agent, chat.model.as_deref(), chat.effort.as_deref()).1
     }
 
     pub(crate) fn check_worker_turn(&self, id: PaneId) -> Result<(), &'static str> {
         let Some(link) = self.team.link(id) else { return Ok(()) };
-        check_provider(&self.settings.delegation, link.provider)?;
         let chat = self.chats.get(&id).ok_or("Child session closed.")?;
         if !chat.matches_selection(link.provider, link.model.as_deref(), link.effort.as_deref()) {
             return Err("The child model or effort no longer matches the assignment.");
@@ -147,6 +141,11 @@ mod tests {
         assert_eq!(cfg.extra_args, ["--verbose", "--disallowedTools", "Agent,Task,Workflow,TeamCreate,Bash,Write,Edit"]);
         assert_eq!(cfg.env["CLAUDE_CODE_DISABLE_WORKFLOWS"], "1");
         assert!(!cfg.bypass_permissions);
+
+        cfg.agent = AgentKind::Codex;
+        cfg.extra_args = vec!["--verbose".into()];
+        restrict_driver(&mut cfg);
+        assert_eq!(cfg.extra_args, ["--verbose", "-c", "agents.enabled=false", "-c", "features.multi_agent=false"]);
     }
 
     #[test]
@@ -163,12 +162,23 @@ mod tests {
     }
 
     #[test]
-    fn legacy_settings_use_managed_delegation_and_fail_closed_on_unsupported_workers() {
-        let mut settings: DelegationSettings = serde_json::from_value(json!({"parallel":2})).unwrap();
-        assert!(!settings.native_subagents && settings.limit_effort);
-        for provider in [AgentKind::Claude, AgentKind::Codex] { assert!(check_provider(&settings,provider).is_ok()); }
-        assert!(check_provider(&settings,AgentKind::Antigravity).is_err());
-        settings.allow_monitored_workers = true;
-        assert!(check_provider(&settings,AgentKind::Antigravity).is_ok());
+    fn retired_switches_are_ignored_without_losing_existing_limits() {
+        let saved = json!({"parallel":2,"native_subagents":false,"limit_effort":false,
+            "allow_monitored_workers":false,"daily_usd":12.5,"recover":true});
+        let settings: tc_core::model::DelegationSettings = serde_json::from_value(saved).unwrap();
+        assert_eq!(settings.parallel, 2);
+        assert_eq!(settings.daily_usd, 12.5);
+        assert!(settings.recover);
+        let written = serde_json::to_value(settings).unwrap();
+        for key in ["native_subagents", "limit_effort", "allow_monitored_workers"] {
+            assert!(written.get(key).is_none());
+        }
+    }
+
+    #[test]
+    fn worker_guard_tracks_the_actual_driver() {
+        assert!(driver_controls(AgentKind::Claude));
+        assert!(driver_controls(AgentKind::Codex));
+        assert!(!driver_controls(AgentKind::Antigravity));
     }
 }

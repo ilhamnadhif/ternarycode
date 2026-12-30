@@ -47,7 +47,7 @@ fn profile_pill(state: ProfileState, enabled: bool, auth: AuthStatus, exhausted:
     }
     match state {
         ProfileState::RateLimited => Pill::Icon(icons::HOURGLASS_MEDIUM, t("Limited"), p.rate_limited),
-        ProfileState::Cooldown => Pill::Icon(icons::HOURGLASS_MEDIUM, t("Cooling down"), p.cooldown),
+        ProfileState::Cooldown => Pill::Icon(icons::TIMER, t("Cooling down"), p.cooldown),
         ProfileState::Error => Pill::State(Status::Failed(1), t("Error")),
         _ if exhausted => Pill::Icon(icons::HOURGLASS_MEDIUM, t("Limited"), p.rate_limited),
         ProfileState::Running => Pill::State(Status::Running, t("Running")),

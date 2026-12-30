@@ -881,7 +881,7 @@ impl App {
             } else if (!narrow && feed_rect.height() >= 140.0) || stacked {
                 let choices = [
                     (icons::LIST,t("Plan a fix"),t("Plan a fix for "),112.0),
-                    (icons::GIT_BRANCH,t("Review changes"),t("Review my changes and flag any risks."),152.0),
+                    (icons::GIT_DIFF,t("Review changes"),t("Review my changes and flag any risks."),152.0),
                     (icons::MAGNIFYING_GLASS,t("Explore codebase"),t("Explain how this codebase is organized."),164.0),
                 ];
                 if feed_rect.bottom() - y > if stacked { 180.0 } else { 104.0 } && feed_rect.width() >= 290.0 {

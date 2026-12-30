@@ -6,15 +6,11 @@
 
 Untuk menguji Ultracode atau Ultra, cocokkan ID workflow, ID anak, status, dan hasil dengan peristiwa dari provider. Nama mode atau tingkat effort saja tidak membuktikan ada agen yang berjalan. Jika provider hanya mengirim ringkasan, tampilkan ringkasannya tanpa menebak anggota.
 
-## Pengaturan yang tersedia
+## Delegasi otomatis
 
-Di **Settings → General → Delegated agents**, pilih cara delegasi sebelum membuka chat utama baru. Mode melekat pada koneksi. Sesi anak, branch, dan induk yang masih memiliki anak terkelola tidak dapat beralih ke mode native lewat pengaturan ini.
+Chat utama bisa langsung memakai workflow bawaan seperti Ultracode jika CLI dan akun mendukungnya. TernaryCode mendeteksi aktivitas dari peristiwa yang dilaporkan provider. Selama tugas bawaan berjalan, permintaan untuk membuat kelompok pekerja baru ditolak dan bisa dicoba lagi setelah tugas selesai. Riwayat tugas yang selesai tidak menghalangi delegasi.
 
-| Pengaturan | Bawaan | Dampak |
-| --- | --- | --- |
-| Provider subagents | Mati | TernaryCode mengatur pekerja. Aktifkan untuk menjalankan workflow dari chat utama Claude baru. Pada koneksi native, layanan menolak panggilan delegasi TernaryCode. |
-| Effort limit | Aktif | Jika level induk diketahui, periksa permintaan dan konfigurasi anak sebelum mengirim. Induk High tidak dapat menugaskan xhigh. Jika level anak belum jelas, pengiriman ditahan. |
-| Monitored workers | Mati | Izinkan pekerja seperti Antigravity yang hanya dapat dipantau. Pekerjaan bertingkat mungkin telanjur berjalan saat terdeteksi. |
+Jika effort induk diketahui, batas tersebut berlaku untuk pekerja yang dikelola TernaryCode. Induk High bisa menugaskan High atau lebih rendah. TernaryCode menahan pengiriman jika effort anak melampaui batas atau belum dapat dipastikan. Provider mengatur sendiri effort agen di dalam workflow bawaannya.
 
 **Agents** menampilkan workflow dan anak yang dilaporkan, termasuk aktivitas, token, durasi dan hasil jika tersedia. Hubungan mengikuti ID dari provider. Ketiadaan daftar anak tidak berarti jumlahnya nol. Konfirmasi peluncuran asinkron belum menyelesaikan tugas. Panel dan Companion bersifat hanya baca untuk percakapan anak. Perubahan berkas tetap mengikuti sandbox tugas.
 
@@ -47,9 +43,9 @@ Jika Claude adalah anak TernaryCode dan menjalankan workflow yang memulai agen l
 
 **Satu agen utama memegang kendali.** Secara bawaan, setiap anak mengerjakan tugasnya sendiri. Jika butuh bantuan, anak menyampaikan alasan, lingkup dan hasil yang dibutuhkan ke induk. Induk boleh mengerjakan sendiri atau membuat agen pendamping sejajar jika sudah diizinkan pengguna. Pertanyaan yang bisa dijawab dari konteks diselesaikan di induk. Keputusan baru dan kebutuhan akses tambahan disampaikan di chat utama.
 
-**Pisahkan dua cara menjalankan tugas.** Dalam mode terkelola, TernaryCode menjadwalkan semua anak dan menonaktifkan mekanisme delegasi lain yang bisa membuat agen tambahan. Jika pengguna memilih orkestrasi native, seperti Ultracode, jalankan dari sesi utama yang mendukungnya. Jangan sekaligus menjalankan delegasi TernaryCode untuk lingkup yang sama. Tampilkan batas pemantauan yang berlaku sebelum menjalankan tugas. Jangan mengganti provider, menaikkan effort atau memindahkan pekerjaan ke sesi baru secara diam-diam.
+**Hindari penugasan ganda.** Jalankan workflow bawaan dari chat utama. Jangan menugaskan pekerjaan yang sama ke pekerja TernaryCode. Jangan mengganti provider atau menaikkan effort secara diam-diam.
 
-**Pisahkan tindakan yang bisa dicegah dari yang hanya bisa terdeteksi.** Dalam mode ketat, jika driver tidak dapat memastikan pembatasan sebelum pengiriman, tahan penugasan dan jelaskan alasannya pada induk. Untuk provider yang hanya mengirim notifikasi setelah kejadian, tampilkan keadaan terakhir dan jangan mengklaim batas kedalaman terjamin. Prompt instruksi saja tidak cukup untuk menegakkan batas.
+**Cegah delegasi bertingkat jika driver mendukungnya.** TernaryCode meminta Codex dan Claude memblokir alat delegasi saat pekerja dimulai. Untuk Antigravity, pemantauan berjalan otomatis. Pekerjaan bertingkat mungkin sudah berjalan ketika provider melaporkannya.
 
 ### Titik penerapan per provider
 
@@ -65,10 +61,10 @@ Jika Claude adalah anak TernaryCode dan menjalankan workflow yang memulai agen l
 | ID | Kondisi | Hasil yang perlu diuji |
 | --- | --- | --- |
 | A1 | Induk High, anak High, tanpa workflow | Satu penugasan. Tidak ada delegasi tambahan akibat level effort. |
-| A2 | Induk High, anak meminta xhigh atau max | Jika melampaui batas yang diizinkan, tahan sebelum kirim. Bila pengguna sudah menyetujui kombinasi itu, validasi dukungan model dan anggaran. |
+| A2 | Induk High, anak meminta xhigh atau max | Tahan sebelum kirim dan beri tahu induk jika melampaui batas. |
 | A3 | Effort anak kosong, model atau provider berbeda | Tampilkan default atau belum diketahui. Jangan menganggap High diwariskan. Tahan jika batas wajib tidak dapat diverifikasi. |
 | A4 | Tugas berisi `effort: "ultracode"` | Jelaskan perbedaan mode dan effort. Jangan menggantinya menjadi ultra atau xhigh. |
-| A5 | Ultracode aktif melalui pengaturan, prompt, skill atau teks laporan | Dalam mode terkelola, blokir alat workflow sebelum eksekusi. Kutipan dan laporan tetap dapat dibaca sebagai data. |
+| A5 | Ultracode aktif melalui pengaturan, prompt, skill atau teks laporan | Blokir alat workflow pada pekerja Claude. Kutipan dan laporan tetap dapat dibaca sebagai data. |
 | A6 | Pengguna sengaja meminta Ultracode | Tawarkan eksekusi dari induk Claude yang kompatibel. Jika induknya berbeda, jelaskan pilihan dan dampak perpindahan sesi. |
 | A7 | Model berubah setelah antrean atau akun berganti | Periksa lagi model, effort, batas dan kredensial. Tunda bila pilihan efektif tidak cocok. |
 | A8 | Provider tidak melaporkan effort aktual | Pisahkan nilai diminta, nilai konfigurasi dan nilai terkonfirmasi. Jangan menandai pilihan sebagai terverifikasi. |
@@ -78,7 +74,7 @@ Jika Claude adalah anak TernaryCode dan menjalankan workflow yang memulai agen l
 | ID | Kondisi | Hasil yang perlu diuji |
 | --- | --- | --- |
 | B1 | Anak TernaryCode memanggil agent_spawn melalui MCP atau CLI | Tolak di layanan, tanpa membuat pane, worktree atau beban baru. |
-| B2 | Anak TernaryCode memanggil Agent, Workflow, spawn_agent atau Task native | Cegah di driver sebelum eksekusi. Jika tidak tersedia, jangan jalankan penugasan ketat. |
+| B2 | Anak TernaryCode memanggil Agent, Workflow, spawn_agent atau Task native | Cegah di driver sebelum eksekusi. Jika hanya tersedia pemantauan, hentikan pekerja saat terdeteksi dan beri tahu induk. |
 | B3 | Subagen native mewarisi alat MCP dari induk | Batasi alat di sumber dan validasi identitas pemanggil. Jika asalnya tidak bisa dibedakan, jangan gabungkan kedua jalur orkestrasi. |
 | B4 | Subagen menjalankan CLI lain melalui shell | Batasi peluncuran proses dan akses kredensial sesuai sandbox. Tandai batas sebagai tidak terjamin jika shell tidak dibatasi. |
 | B5 | Anak butuh peninjau kedua | Anak meminta bantuan ke induk. Induk membuat saudara sejajar bila diizinkan dan memasang dependensi yang tidak melingkar. |

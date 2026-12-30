@@ -11,6 +11,7 @@ pub(crate) struct Monitor {
     pub jobs: Jobs,
     pub loading: Option<u64>,
     pub error: Option<String>,
+    pub signed_out: bool,
     pub updated: Option<Instant>,
     retry_at: Option<Instant>,
     jobs_due: bool,
@@ -42,6 +43,7 @@ impl Monitor {
         if id.is_some() && id != self.selected { return; }
         let now = Instant::now();
         self.error = None;
+        self.signed_out = false;
         match result {
             Ok(Response::List(runs)) => {
                 let previous = self.current().map(|r| (r.attempt, r.status.clone()));
@@ -63,6 +65,7 @@ impl Monitor {
             Ok(Response::Jobs(jobs)) => self.jobs = jobs,
             Err(error) => {
                 self.jobs_due = false;
+                self.signed_out = matches!(error, GhError::SignedOut(_));
                 self.backoff = matches!(&error, GhError::Failed(msg) if msg.contains("429") || msg.contains("rate limit"));
                 self.error = Some(match error {
                     GhError::SignedOut(_) => t("Sign in to the forge CLI to read CI jobs."),
@@ -132,6 +135,19 @@ mod tests {
         m.jobs_due = true;
         m.receive(2,None,Err(GhError::Failed("HTTP 429".into())));
         assert!(m.backoff && !m.jobs_due && m.error.is_some());
+    }
+
+    #[test]
+    fn sign_in_prompt_clears_after_retry_and_does_not_mask_denied_access() {
+        let mut m = Monitor { loading: Some(1), ..Default::default() };
+        m.receive(1, None, Err(GhError::SignedOut("login".into())));
+        assert!(m.signed_out && !m.backoff);
+        m.loading = Some(2);
+        m.receive(2, None, Ok(Response::List(vec![])));
+        assert!(!m.signed_out && m.error.is_none());
+        m.loading = Some(3);
+        m.receive(3, None, Err(GhError::Failed("403".into())));
+        assert!(!m.signed_out && m.error.is_some());
     }
 
     #[test]

@@ -284,7 +284,6 @@ pub struct ChatSession {
     pub items: Vec<ChatItem>,
     pub(crate) agents: crate::inline_agents::AgentView,
     pub(crate) subagents: BTreeMap<String, Subagent>,
-    pub(crate) native_delegation: bool,
     /// Per-tab return choices only. Session IDs and grants never cross providers.
     pub(crate) provider_choices: HashMap<AgentKind, (String, SessionSettings)>,
     pub next_item_id: u64,
@@ -436,7 +435,6 @@ impl ChatSession {
             provider_spans: Vec::new(),
             items: Vec::new(), agents,
             subagents: BTreeMap::new(),
-            native_delegation: false,
             provider_choices: HashMap::new(),
             pending_approval: None,
             pending_question: None,
@@ -784,6 +782,22 @@ impl ChatSession {
         self.active_turn_id = None;
         self.stop_requested = false;
         self.finish_steer(false);
+    }
+
+    /// Provider events, not prompt keywords or reasoning levels, identify live native work.
+    pub(crate) fn live_provider_tasks(&self) -> impl Iterator<Item = &Subagent> {
+        self.subagents.values().filter(|a| a.started.is_some() && a.elapsed.is_none())
+    }
+
+    // Completed history must not crowd a new launch out of the activity guard.
+    fn track_provider_task(&mut self, id: &str) -> bool {
+        if id.is_empty() { return false; }
+        if self.subagents.len() < 128 || self.subagents.contains_key(id) { return true; }
+        let oldest = self.subagents.iter().filter(|(_, a)| a.elapsed.is_some())
+            .min_by_key(|(_, a)| a.started).map(|(key, _)| key.clone());
+        let Some(key) = oldest else { return false; };
+        self.subagents.remove(&key);
+        true
     }
 
     fn interrupt_subagents(&mut self) {
@@ -1293,7 +1307,7 @@ impl ChatSession {
             }
             ChatEvent::SubagentRun { thread, previous, restart, workflow, task_id, parent, depth, background, tokens, duration_ms } => {
                 let old = previous.and_then(|id| self.subagents.remove(&id));
-                if !thread.is_empty() && (self.subagents.len() < 128 || self.subagents.contains_key(&thread)) {
+                if self.track_provider_task(&thread) {
                     let anchor = self.task_anchor();
                     let a = self.subagents.entry(thread).or_insert_with(|| Subagent { anchor, ..Default::default() });
                     if restart {
@@ -1317,7 +1331,7 @@ impl ChatSession {
                 }
             }
             ChatEvent::Subagent { thread, task, status, message } => {
-                if !thread.is_empty() && (self.subagents.len() < 128 || self.subagents.contains_key(&thread)) {
+                if self.track_provider_task(&thread) {
                     let anchor = self.task_anchor();
                     let agent = self.subagents.entry(thread).or_insert_with(|| Subagent { anchor, ..Default::default() });
                     if let Some(task) = task.filter(|s| !s.trim().is_empty()) { agent.task = Some(task); }
@@ -1352,8 +1366,7 @@ impl ChatSession {
             } => {
                 // Claude and ACP identify the delegated task by tool call. Codex reports
                 // receiver IDs separately, so its wait/send/close operations don't add rows.
-                if self.agent != AgentKind::Codex && kind == tc_chat::ToolKind::Subagent && !call_id.is_empty()
-                    && (self.subagents.len() < 128 || self.subagents.contains_key(&call_id))
+                if self.agent != AgentKind::Codex && kind == tc_chat::ToolKind::Subagent && self.track_provider_task(&call_id)
                 {
                     let anchor = self.task_anchor();
                     let a = self.subagents.entry(call_id.clone()).or_insert_with(|| Subagent { anchor, ..Default::default() });
@@ -2267,12 +2280,10 @@ impl App {
         }
         self.load_chat_history(pane_id);
         let mut cfg = self.build_chat_config(pane_id, agent, model, effort, mode, sid);
-        // Pin the orchestration mode to this connection. A settings change cannot
-        // grant an active child (or an inherited MCP client) parent privileges.
-        let native = self.settings.delegation.native_subagents && !self.team.read_only(pane_id)
-            && self.panes.get(&pane_id).is_some_and(|p| p.branch.is_none())
-            && self.team.children(pane_id).next().is_none();
-        if !native { crate::orchestration::guard::restrict_driver(&mut cfg); }
+        // Only a main chat may use provider workflows. Finished children never change its role.
+        if !self.is_delegation_root(pane_id) {
+            crate::orchestration::guard::restrict_driver(&mut cfg);
+        }
         if self.team.link(pane_id).is_some() && let Some((key, val)) = crate::orchestration::update_env(agent) {
             cfg.env.insert(key.into(), val.into());
         }
@@ -2288,7 +2299,6 @@ impl App {
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return;
         };
-        chat.native_delegation = native;
         chat.driver_gen = chat.driver_gen.wrapping_add(1);
         let generation = chat.driver_gen;
         if set_connecting {
@@ -2853,6 +2863,7 @@ impl App {
         if self.team.detached_worker(pane_id) || self.check_worker_turn(pane_id).is_err() { return false; }
         self.ensure_chat_driver(pane_id);
         let managed = self.team.read_only(pane_id);
+        let direct = self.is_delegation_root(pane_id) && clear_composer && !coordination;
         let child_mode = self.chats.get(&pane_id).and_then(|chat| self.team.child_mode(pane_id, chat.agent, &self.chats));
         let Some(chat) = self.chats.get_mut(&pane_id) else {
             return false;
@@ -2913,7 +2924,7 @@ impl App {
         let cmd = ChatCommand::SendPrompt {
             // Keep the stricter trusted-command policy. If an operation needs
             // escalation its request is stopped at the event boundary below.
-            human_input: chat.native_delegation && !managed && clear_composer && !coordination
+            human_input: direct
                 && chat.pending_handoff.is_none() && display_text == wire_text,
             no_approval: managed && chat.agent == AgentKind::Codex && chat.mode.as_deref() != Some("untrusted"),
             text: wire_text.clone(),
@@ -5369,6 +5380,21 @@ mod handoff_merge_tests {
     }
 
     #[test]
+    fn full_provider_history_still_tracks_new_launches_and_preserves_live_tasks() {
+        let mut chat = ChatSession::new(AgentKind::Codex, None, None);
+        let event = |i, status: &str| ChatEvent::Subagent {
+            thread: format!("agent-{i}"), task: None, status: Some(status.into()), message: None,
+        };
+        chat.apply_event(event(0, "running"));
+        for i in 1..128 { chat.apply_event(event(i, "completed")); }
+        chat.apply_event(event(128, "running"));
+        assert_eq!(chat.subagents.len(), 128);
+        assert_eq!(chat.live_provider_tasks().count(), 2);
+        for i in [0, 128] { chat.apply_event(event(i, "completed")); }
+        assert!(chat.live_provider_tasks().next().is_none());
+    }
+
+    #[test]
     fn launch_ack_and_late_snapshot_do_not_replace_workflow_results() {
         let mut chat = ChatSession::new(AgentKind::Claude, None, None);
         chat.apply_event(ChatEvent::ToolStarted {
@@ -5384,6 +5410,7 @@ mod handoff_merge_tests {
         };
         chat.apply_event(run(false, 32));
         chat.apply_event(ack());
+        assert!(chat.live_provider_tasks().any(|a| a.workflow));
         let task = &chat.subagents["wf"];
         assert_eq!(task.status.as_deref(), Some("background"));
         assert!(task.message.is_none() && task.elapsed.is_none());
@@ -5396,6 +5423,7 @@ mod handoff_merge_tests {
             thread: "wf".into(), task: None, status: Some("running".into()), message: None,
         });
         chat.apply_event(ack());
+        assert!(chat.live_provider_tasks().next().is_none());
         let task = &chat.subagents["wf"];
         assert_eq!(task.status.as_deref(), Some("completed"));
         assert_eq!(task.message.as_deref(), Some("ready"));

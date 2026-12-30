@@ -75,7 +75,7 @@ const NAV: [Option<(SettingsPage, &str, &str)>; 14] = [
 /// accounts and presets, is matched by `App::page_matches`).
 fn page_rows(page: SettingsPage) -> &'static [&'static str] {
     match page {
-        SettingsPage::General => &["Delegated agents", "Provider subagents", "Effort limit", "Monitored workers", "Daily cost limit", "Parallel tasks", "Recovery", "Estimated USD per million tokens", "Command line", "Data folder", "Worktrees", "Where new worktrees go", "Branch names start with", "When a branch is merged"],
+        SettingsPage::General => &["Delegated agents", "Daily cost limit", "Parallel tasks", "Recovery", "Estimated USD per million tokens", "Command line", "Data folder", "Worktrees", "Where new worktrees go", "Branch names start with", "When a branch is merged"],
         SettingsPage::Appearance => &[
             "Theme",
             "Surface palette",
@@ -815,15 +815,9 @@ impl App {
             (t("Recovery"),t("Resume opted-in work after restart. Retrying can repeat tools.")),
             (t("Daily cost limit"),t("USD at reported usage. Zero disables the limit.")),
             (t("Estimated USD per million tokens"),price_note),
-            (t("Provider subagents"),t("Use native tools such as Claude workflows instead of TernaryCode delegation in new main chats.")),
-            (t("Effort limit"),t("Keep delegated effort at or below the main chat’s selected level when available.")),
-            (t("Monitored workers"),t("Allow workers such as Antigravity without launch controls. Nested work may start before detection.")),
         ];
         let limits = &mut self.settings.delegation;
         section(ui, search, Some(t("Delegated agents")), Some(&spent), &labels, |c| {
-            c.row(labels[4].0, labels[4].1, |ui| { kit::switch(ui, &mut limits.native_subagents); });
-            c.row(labels[5].0, labels[5].1, |ui| { kit::switch(ui, &mut limits.limit_effort); });
-            c.row(labels[6].0, labels[6].1, |ui| { kit::switch(ui, &mut limits.allow_monitored_workers); });
             c.row(labels[0].0, labels[0].1, |ui| {
                 ui.add(egui::DragValue::new(&mut limits.parallel).range(1..=32));
             });
@@ -1108,7 +1102,7 @@ impl App {
                     let pct = format!("{}%", (self.settings.backdrop_opacity * 100.0).round() as i32);
                     text(ui, &pct, style::mono(style::DATA), p.text_muted, 16.0, false);
                     if (self.settings.backdrop_opacity - 0.82).abs() > 0.005
-                        && kit::icon_button_ex(ui, icons::ARROWS_CLOCKWISE, t("Reset opacity to 82%"), false, 22.0).clicked()
+                        && kit::icon_button_ex(ui, icons::ARROW_COUNTER_CLOCKWISE, t("Reset opacity to 82%"), false, 22.0).clicked()
                     {
                         self.settings.backdrop_opacity = 0.82;
                     }
@@ -2187,7 +2181,7 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
                             let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                            ui.painter().text(ir.center(), Align2::CENTER_CENTER, icons::LIGHTNING, style::icon_font(16.0), p.accent_text);
+                            ui.painter().text(ir.center(), Align2::CENTER_CENTER, icons::INFO, style::icon_font(16.0), p.accent_text);
                             text(ui, promise, FontId::proportional(style::SMALL), p.text, 16.0, true);
                         });
                     });

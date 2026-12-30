@@ -315,7 +315,7 @@ impl App {
         let parent_name = parent.and_then(|x| self.project(x)).map(|x| x.name.clone()).unwrap_or_default();
         kit::menu_header(ui, &tf("Worktree · {}", &[&wt.branch]));
         if missing {
-            if kit::menu_item(ui, Some(icons::TRASH), t("Remove from List"), None, true).clicked() {
+            if kit::menu_item(ui, Some(icons::MINUS_CIRCLE), t("Remove from List"), None, true).clicked() {
                 self.actions.push(Action::RemoveWorktreeNow(id, false));
                 ui.close();
             }
@@ -326,7 +326,7 @@ impl App {
             ui.close();
         }
         kit::menu_sep(ui);
-        if kit::menu_item(ui, Some(icons::COPY), t("Copy Path"), None, false).clicked() {
+        if kit::menu_item(ui, Some(icons::LINK_SIMPLE), t("Copy Path"), None, false).clicked() {
             if let Some(path) = self.project(id).map(|x| x.path.to_string_lossy().into_owned()) {
                 ui.ctx().copy_text(path);
             }

@@ -192,7 +192,7 @@ pub(super) fn toolbar(ui: &Ui, pane: PaneId, c: &ChatSession, bar: Rect, tr: &mu
             }
             let col = if disabled { p.text_muted } else if !can_send { p.text_faint } else if secondary { p.text } else { Color32::WHITE };
             if w < 48.0 {
-                pt.text(r.center(),Align2::CENTER_CENTER,if secondary { icons::LIGHTNING } else { icons::LIST },style::icon_font(16.0),col);
+                pt.text(r.center(),Align2::CENTER_CENTER,if secondary { icons::ARROW_ELBOW_LEFT_UP } else { icons::QUEUE },style::icon_font(16.0),col);
             } else {
                 pt.text(r.left_center()+vec2(10.0,0.0),Align2::LEFT_CENTER,label,style::medium(size),col);
             }

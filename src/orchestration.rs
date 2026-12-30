@@ -1430,13 +1430,20 @@ impl App {
             return send(reply, Err("Only a live TernaryCode session can use session tools.".into()));
         }
         let pane = &self.panes[&id];
-        let native_only = self.chats.get(&id).is_some_and(|c| c.native_delegation);
+        // Newly connected native helpers may inherit the parent's MCP environment.
+        let main = self.chats.get(&id).filter(|_| self.is_delegation_root(id));
+        let native_only = main.is_some_and(|c| c.live_provider_tasks().next().is_some());
         if call.call == "agent_role" {
             let _ = reply.send(json!({"worker":self.team.read_only(id), "native_only":native_only}));
             return;
         }
-        if native_only {
-            return send(reply, Err("This session uses provider subagents. TernaryCode delegation is disabled.".into()));
+        // Cached clients can still call hidden tools. A workflow owns the
+        // channel until completion, even when there is managed history.
+        if native_only && (main.is_some_and(|c| c.live_provider_tasks().any(|a| a.workflow))
+            || self.team.children(id).next().is_none()
+            || !matches!(call.call.as_str(), "agent_status" | "agent_answer" | "agent_send"))
+        {
+            return send(reply, Err("Wait for active provider subagents to finish before managing TernaryCode tasks.".into()));
         }
         if self.team.read_only(id) && !matches!(call.call.as_str(), "agent_report" | "agent_ask") {
             return send(reply, Err("Only the main session can manage delegation. Ask your parent for help.".into()));
@@ -1615,8 +1622,9 @@ impl App {
     }
 
     fn worker_batch(&self, parent: PaneId, args: &Value) -> Result<(Batch, WorkerLink), String> {
-        if self.chats.get(&parent).is_some_and(|c| c.native_delegation) {
-            return Err("This session uses provider subagents. TernaryCode delegation is disabled.".into());
+        // Recheck even after async discovery. Keep existing workers reachable for reports and questions.
+        if self.chats.get(&parent).is_some_and(|c| c.live_provider_tasks().next().is_some()) {
+            return Err("Wait for active provider subagents to finish before starting a managed batch.".into());
         }
         if self.chats.get(&parent).is_some_and(|c| c.stop_requested) {
             return Err("Parent is stopping. No new assignments accepted.".into());
@@ -1675,9 +1683,6 @@ impl App {
                 selected.model = Some(model);
                 selected.effort = level;
                 validate_options(&selected)?;
-            }
-            if tc_chat::supported(selected.provider) {
-                guard::check_provider(&self.settings.delegation, selected.provider)?;
             }
             let (_, effort) = model_catalog::chat_selection(selected.provider, selected.model.as_deref(), selected.effort.as_deref());
             guard::check_effort(effort_limit.as_deref(), effort, false)?;

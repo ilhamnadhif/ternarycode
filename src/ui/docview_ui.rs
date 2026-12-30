@@ -230,7 +230,7 @@ fn toolbar(ui: &mut Ui, view: &mut DocView, rect: Rect, root: &std::path::Path, 
         ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| kit::icon_button_ex(ui, icon, tip, false, ICON_S)).inner.clicked()
     };
     if matches!(view.state, State::Failed(_)) {
-        if button(ui, icons::COPY, t("Copy Path")) {
+        if button(ui, icons::LINK_SIMPLE, t("Copy Path")) {
             ui.ctx().copy_text(view.path.display().to_string());
         }
     } else {
@@ -382,7 +382,7 @@ fn fit_controls(ui: &mut Ui, view: &mut DocView, mut right: f32, cy: f32, compac
     };
     match &view.state {
         State::Ready(Content::Pdf | Content::Slides(_)) => {
-            option(Fit::Width, t("Fit width"), icons::ARROWS_OUT, t("Fit width"));
+            option(Fit::Width, t("Fit width"), icons::ARROWS_HORIZONTAL, t("Fit width"));
             let label = if view.pdf.is_some() { t("Fit page") } else { t("Fit slide") };
             option(Fit::Page, label, icons::ARROWS_IN, label);
         }
@@ -390,10 +390,10 @@ fn fit_controls(ui: &mut Ui, view: &mut DocView, mut right: f32, cy: f32, compac
             option(Fit::Width, t("Fit columns"), icons::COLUMNS, t("Fit columns down to 67% to keep cells readable"));
         }
         State::Ready(Content::Text(_)) => {
-            option(Fit::Width, t("Full width"), icons::ARROWS_OUT, t("Use the full reading width"));
+            option(Fit::Width, t("Full width"), icons::ARROWS_HORIZONTAL, t("Use the full reading width"));
         }
         State::Ready(Content::Image) => {
-            option(Fit::Manual, t("1:1"), icons::ARROWS_OUT, t("Actual pixels"));
+            option(Fit::Manual, t("1:1"), icons::SCAN, t("Actual pixels"));
             option(Fit::Page, t("Fit image"), icons::ARROWS_IN, t("Fit image"));
         }
         _ => {}
@@ -422,8 +422,8 @@ pub(super) fn zoom_controls(ui: &mut Ui, zoom: &mut f32, right: f32, cy: f32, mi
         }).inner.clicked();
         if clicked && let Some(z) = value { *zoom = z; }
     };
-    button(ui, minus, icons::MINUS, t("Zoom out"), ZOOMS.iter().rev().copied().find(|z| *z >= min && *z < before - 0.001));
-    button(ui, plus, icons::PLUS, t("Zoom in"), ZOOMS.iter().copied().find(|z| *z <= max && *z > before + 0.001));
+    button(ui, minus, icons::MAGNIFYING_GLASS_MINUS, t("Zoom out"), ZOOMS.iter().rev().copied().find(|z| *z >= min && *z < before - 0.001));
+    button(ui, plus, icons::MAGNIFYING_GLASS_PLUS, t("Zoom in"), ZOOMS.iter().copied().find(|z| *z <= max && *z > before + 0.001));
     let resp = ui.interact(mid, ui.id().with("reset-zoom"), Sense::click());
     #[cfg(debug_assertions)]
     {

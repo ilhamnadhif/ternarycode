@@ -91,8 +91,6 @@ if [ -z "$ONLY" ] || [[ "native-chat native-chat-switch native-chat-compact-card
         mkdir -p "$WORK/data-$scenario"
         window=''
         if [ "$scenario" = native-chat-child-approval ]; then window='"window":[40,60,1180,760],'; fi
-        if [ "$scenario" = native-chat-workflow ]; then window='"delegation":{"native_subagents":true},'; fi
-        if [ "$scenario" = native-chat-agy ]; then window='"delegation":{"allow_monitored_workers":true},'; fi
         if [ "$scenario" = native-chat-compact-card ]; then window='"window":[40,60,960,640],'; fi
         cat > "$WORK/data-$scenario/settings.json" <<JSON
 {${window}"presets":[
@@ -414,7 +412,7 @@ if [ -z "$ONLY" ] || [[ "team team-restart team-manual team-devin team-manage te
     TERNARYCODE_AGENT_HOME="$TEAM" run team-devin 40 "sleep 1000;; action add-project $P1;; sleep 1500;; keys python3 $ROOT/scripts/e2e-team.py devin-parent\\r;; wait-screen DEVIN-OK;; wait-tabs 0:2;; expect-hidden session-pane:3;; quit"
     mkdir -p "$WORK/data-team-manage" "$WORK/data-team-picker"
     cat > "$WORK/data-team-manage/settings.json" <<JSON
-{"worker_full_access":false,"delegation":{"allow_monitored_workers":true},"presets":[
+{"worker_full_access":false,"presets":[
  {"id":"devin","name":"Devin","agent":"devin","command":"$TEAM/bin/devin"},
  {"id":"claude","name":"Claude","agent":"claude","command":"$TEAM/bin/claude"},
  {"id":"codex","name":"Codex","agent":"codex","command":"$TEAM/bin/codex -m old -c model_reasoning_effort=low"},
@@ -1016,6 +1014,28 @@ F="$WORK/files"; mkdir -p "$F"; printf 'x\n' > "$F/a.txt"
 run explorer-filter-esc 40 "sleep 1000;; action add-project $T;; sleep 1500;; action editor;; sleep 600;; wait-tree edit.txt;; click files-filter;; sleep 300;; keys zzz;; sleep 500;; expect-hidden tree:edit.txt;; key esc;; sleep 500;; expect-shown tree:edit.txt;; quit"
 run files-actions 50 "sleep 1000;; action add-project $F;; sleep 1500;; action editor;; sleep 600;; wait-tree a.txt;; sleep 300;; click files-button:0;; sleep 400;; keys hello.txt\\r;; wait-open hello.txt;; wait-tree hello.txt;; action rename hello.txt;; sleep 400;; keys renamed\\r;; wait-tree renamed.txt;; wait-open renamed.txt;; click files-button:1;; sleep 400;; keys docs/api\\r;; wait-tree docs;; shot e2e-files;; quit"
 run ctrl-d 40 "sleep 1000;; action add-project $P1;; sleep 1200;; action split-right;; sleep 2600;; wait-tabs 0:2,3;; key ctrl+d;; wait-tabs 0:2;; sleep 300;; key ctrl+d;; wait-tabs 0:4;; sleep 600;; key ctrl+d;; wait-tabs 0:5;; quit"
+if selected history-setup; then
+    HS="$WORK/forge-setup"
+    git clone -q "$R" "$HS"
+    git -C "$HS" remote set-url origin https://gitlab.example.com/group/project.git
+    start_setup="sleep 1000;; action add-project $HS;; sleep 1500;; hook 2 claude SessionStart;; sleep 300;; wait-snapshot;; action history;; wait-shown history-tab:ci;; click history-tab:ci"
+    setup_kind=guide
+    if [[ -f /opt/homebrew/bin/brew || -f /usr/local/bin/brew ]]; then setup_kind=install; fi
+    missing="wait-shown forge-connection;; expect-hidden forge-$setup_kind-true;; wait-shown forge-$setup_kind-false;; wait-shown forge-retry-false;; shot setup-missing;; click forge-retry-false;; sleep 850;; wait-shown forge-retry-false"
+    links="click history-links;; wait-shown history-web:Pipelines;; expect-shown history-web:Issues;; shot history-links;; key esc;; sleep 300"
+    TERNARYCODE_GLAB="$WORK/bin/missing-glab" run history-setup-missing 50 "$start_setup;; $missing;; $links;; click history-tab:prs;; wait-shown forge-$setup_kind-false;; click history-tab:issues;; wait-shown forge-$setup_kind-false;; quit"
+    cat > "$WORK/bin/auth-glab" <<'GLAB'
+#!/bin/sh
+if [ ! -f "$0.ready" ]; then echo 'Run glab auth login' >&2; exit 1; fi
+case "$1 $2 $3 $4" in
+    "api --hostname gitlab.example.com projects/group%2Fproject/pipelines?per_page=30")
+        echo '[{"id":73,"ref":"main","status":"success"}]' ;;
+    *) echo '[]' ;;
+esac
+GLAB
+    chmod +x "$WORK/bin/auth-glab"
+    TERNARYCODE_GLAB="$WORK/bin/auth-glab" run history-setup-login 50 "$start_setup;; wait-shown forge-connection;; wait-shown forge-login-false;; wait-shown forge-retry-false;; shot setup-login;; write-file $WORK/bin/auth-glab.ready yes;; click forge-retry-false;; wait-shown history-run:73;; expect-hidden forge-login-false;; quit"
+fi
 if selected history-gitlab-ci; then
     HR="$WORK/gitlab"
     git clone -q "$R" "$HR"

@@ -394,7 +394,7 @@ pub fn overlay(
                 }
             }
         });
-        if kit::menu_item(ui, Some(icons::CODE), t("Split Editor"), None, false).clicked() {
+        if kit::menu_item(ui, Some(icons::COLUMNS), t("Split Editor"), None, false).clicked() {
             cmds.push(IdeCmd::SplitEditor);
             ui.close();
         }
@@ -407,17 +407,17 @@ pub fn overlay(
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
             ui.close();
         }
-        if kit::menu_item(ui, Some(icons::SELECTION), t("Select All"), kit::keys(&crate::actions::Action::SelectAll), false).clicked() {
+        if kit::menu_item(ui, Some(icons::SELECTION_ALL), t("Select All"), kit::keys(&crate::actions::Action::SelectAll), false).clicked() {
             let len = file.text.chars().count();
             kit::select_text(&ctx, resp.id, 0, len);
             ui.close();
         }
-        if kit::menu_item(ui, Some(icons::SELECTION), t("Edit All Occurrences"), Some("Alt+Shift+L"), false).clicked() {
+        if kit::menu_item(ui, Some(icons::CURSOR_TEXT), t("Edit All Occurrences"), Some("Alt+Shift+L"), false).clicked() {
             cmds.push(IdeCmd::EditOccurrences);
             ui.close();
         }
         if !lsp_on {
-            if kit::menu_item(ui, Some(icons::LIST), t("Find Text Matches"), Some("Shift+F12"), false).clicked() {
+            if kit::menu_item(ui, Some(icons::MAGNIFYING_GLASS), t("Find Text Matches"), Some("Shift+F12"), false).clicked() {
                 cmds.push(IdeCmd::References);
                 ui.close();
             }
@@ -431,19 +431,19 @@ pub fn overlay(
                 ui.close();
             }
         };
-        item(ui, icons::ARROW_SQUARE_OUT, t("Go to Definition"), IdeCmd::Goto(Goto::Definition));
-        item(ui, icons::ARROW_SQUARE_OUT, t("Go to Type Definition"), IdeCmd::Goto(Goto::TypeDefinition));
-        item(ui, icons::ARROW_SQUARE_OUT, t("Go to Implementation"), IdeCmd::Goto(Goto::Implementation));
-        item(ui, icons::LIST, t("Find References"), IdeCmd::References);
-        item(ui, icons::CODE, t("Peek Definition"), IdeCmd::Peek);
-        item(ui, icons::ARROW_LEFT, t("Incoming Calls"), IdeCmd::Calls(true));
-        item(ui, icons::ARROW_RIGHT, t("Outgoing Calls"), IdeCmd::Calls(false));
+        item(ui, icons::ARROW_BEND_DOWN_RIGHT, t("Go to Definition"), IdeCmd::Goto(Goto::Definition));
+        item(ui, icons::BRACKETS_CURLY, t("Go to Type Definition"), IdeCmd::Goto(Goto::TypeDefinition));
+        item(ui, icons::CODE_BLOCK, t("Go to Implementation"), IdeCmd::Goto(Goto::Implementation));
+        item(ui, icons::LINK_SIMPLE, t("Find References"), IdeCmd::References);
+        item(ui, icons::EYE, t("Peek Definition"), IdeCmd::Peek);
+        item(ui, icons::ARROW_DOWN_LEFT, t("Incoming Calls"), IdeCmd::Calls(true));
+        item(ui, icons::ARROW_UP_RIGHT, t("Outgoing Calls"), IdeCmd::Calls(false));
         kit::menu_sep(ui);
         item(ui, icons::PENCIL_SIMPLE, t("Rename Symbol"), IdeCmd::Rename);
-        item(ui, icons::LIGHTNING, t("Code Actions…"), IdeCmd::CodeActions);
-        item(ui, icons::TEXT_AA, t("Format Document"), IdeCmd::Format);
+        item(ui, icons::LIGHTBULB, t("Code Actions…"), IdeCmd::CodeActions);
+        item(ui, icons::TEXT_INDENT, t("Format Document"), IdeCmd::Format);
         kit::menu_sep(ui);
-        item(ui, icons::LIST, t("Go to Symbol in File…"), IdeCmd::Symbols);
+        item(ui, icons::FUNCTION, t("Go to Symbol in File…"), IdeCmd::Symbols);
         item(ui, icons::WARNING, t("Problems"), IdeCmd::Problems);
         item(ui, icons::ARROW_LEFT, t("Back"), IdeCmd::Back);
         item(ui, icons::ARROW_RIGHT, t("Forward"), IdeCmd::Forward);
@@ -898,7 +898,7 @@ impl App {
                                 lt::CodeActionOrCommand::Command(c) => (c.title.clone(), false),
                                 lt::CodeActionOrCommand::CodeAction(a) => (a.title.clone(), a.disabled.is_some()),
                             };
-                            let icon = if k == 0 { icons::LIGHTNING } else { icons::PENCIL_SIMPLE };
+                            let icon = [icons::LIGHTBULB, icons::PENCIL_SIMPLE, icons::WRENCH][k];
                             let r = ui.add_enabled_ui(!disabled, |ui| {
                                 if i == menu.selected {
                                     let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 28.0));

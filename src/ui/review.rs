@@ -1481,9 +1481,9 @@ impl App {
                 ui.spacing_mut().item_spacing.x = if wide { 10.0 } else { 8.0 };
                 if !deleted {
                     let open = if wide {
-                        kit::button_ex(ui, kit::Kind::Secondary, Some(icons::ARROW_SQUARE_OUT), t("Open in editor"), true)
+                        kit::button_ex(ui, kit::Kind::Secondary, Some(icons::CODE), t("Open in editor"), true)
                     } else {
-                        kit::button_ex(ui, kit::Kind::Ghost, Some(icons::ARROW_SQUARE_OUT), t("Open"), true)
+                        kit::button_ex(ui, kit::Kind::Ghost, Some(icons::CODE), t("Open"), true)
                     };
                     #[cfg(debug_assertions)]
                     crate::devtest::record("review-open", open.rect);

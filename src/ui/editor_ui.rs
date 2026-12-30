@@ -1585,7 +1585,7 @@ impl App {
                         ui.add_space(12.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                            if kit::button_keys(ui, kit::Kind::Primary, Some(icons::MAGNIFYING_GLASS), t("Open File…"), kit::keys(&Action::QuickOpen), false).clicked() {
+                            if kit::button_keys(ui, kit::Kind::Primary, Some(icons::FILE), t("Open File…"), kit::keys(&Action::QuickOpen), false).clicked() {
                                 self.actions.push(Action::QuickOpen);
                             }
                             if !changed.is_empty()

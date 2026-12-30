@@ -612,7 +612,7 @@ impl App {
                                                         _ => "gh auth login".to_string(),
                                                     };
                                                     let login_lbl = if run_gitlab { "glab auth login" } else { "gh auth login" };
-                                                    btns.push((Act::new(kit::Kind::Ghost, Some(icons::TERMINAL_WINDOW), login_lbl, "ship-act-login"), Ask::Terminal(vec![login_cmd])));
+                                                    btns.push((Act::new(kit::Kind::Ghost, Some(icons::KEY), login_lbl, "ship-act-login"), Ask::Terminal(vec![login_cmd])));
                                                 }
                                                 Failure::Output(out) => {
                                                     let commit = run.steps.get(i).is_some_and(|s| s.kind == StepKind::Commit);
@@ -628,12 +628,12 @@ impl App {
                                         None => {
                                             close = (t("Done"), "ship-act-done");
                                             if let Some(pr) = &run.pr {
-                                                let mut open = Act::new(kit::Kind::Primary, Some(icons::GLOBE_SIMPLE), t("Open"), "ship-act-open");
+                                                let mut open = Act::new(kit::Kind::Primary, Some(icons::ARROW_SQUARE_OUT), t("Open"), "ship-act-open");
                                                 open.keys = Some("↵");
                                                 btns.push((open, Ask::OpenPr(pr.url.clone())));
-                                                btns.push((Act::new(kit::Kind::Secondary, Some(icons::COPY), t("Copy link"), "ship-act-copy"), Ask::Copy(pr.url.clone())));
+                                                btns.push((Act::new(kit::Kind::Secondary, Some(icons::LINK_SIMPLE), t("Copy link"), "ship-act-copy"), Ask::Copy(pr.url.clone())));
                                             } else if let Some(url) = &run.form {
-                                                btns.push((Act::new(kit::Kind::Secondary, Some(icons::GLOBE_SIMPLE), t("Open again"), "ship-act-form"), Ask::OpenPr(url.clone())));
+                                                btns.push((Act::new(kit::Kind::Secondary, Some(icons::ARROW_SQUARE_OUT), t("Open again"), "ship-act-form"), Ask::OpenPr(url.clone())));
                                             }
                                         }
                                     }

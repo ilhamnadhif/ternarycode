@@ -41,7 +41,7 @@ impl App {
                 let card_w = if stacked { w } else { (w-12.0)*0.5 };
                 let (cards, _) = ui.allocate_exact_size(vec2(w, if stacked { 144.0 } else { 68.0 }), Sense::hover());
                 for (second, tag, icon, title, hint, action) in [
-                    (false, "home-agent", icons::SPARKLE, t("Run agent"), t("Start a new chat"), Action::PickPreset),
+                    (false, "home-agent", icons::PLAY, t("Run agent"), t("Start a new chat"), Action::PickPreset),
                     (true, "home-terminal", icons::TERMINAL_WINDOW, t("Open terminal"), t("Run shell commands"), Action::NewTab),
                 ] {
                     let at = if !second { cards.min } else if stacked { cards.min+vec2(0.0,76.0) } else { cards.min+vec2(card_w+12.0,0.0) };

@@ -1226,7 +1226,7 @@ impl App {
             self.actions.push(Action::RevealProject(id));
             ui.close();
         }
-        if kit::menu_item(ui, Some(icons::COPY), t("Copy Path"), None, false).clicked() {
+        if kit::menu_item(ui, Some(icons::LINK_SIMPLE), t("Copy Path"), None, false).clicked() {
             if let Some(path) = self.project(id).map(|x| x.path.to_string_lossy().into_owned()) {
                 ui.ctx().copy_text(path);
             }
@@ -1247,7 +1247,7 @@ impl App {
             ui.close();
         }
         kit::menu_sep(ui);
-        if kit::menu_item(ui, Some(icons::TRASH), t("Remove from Workspace"), None, true).clicked() {
+        if kit::menu_item(ui, Some(icons::FOLDER_MINUS), t("Remove from Workspace"), None, true).clicked() {
             self.actions.push(Action::RemoveProject(id));
             ui.close();
         }

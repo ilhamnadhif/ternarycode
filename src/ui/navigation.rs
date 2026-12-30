@@ -169,7 +169,7 @@ fn call_rows(ui: &mut Ui, root: &Path, nodes: &mut [CallNode], route: &mut Vec<u
                         }
                     }
                 }
-                let split = kit::icon_button_ex(ui, icons::ARROW_SQUARE_OUT, t("Open to Side"), false, 20.0).clicked();
+                let split = kit::icon_button_ex(ui, icons::SQUARE_SPLIT_HORIZONTAL, t("Open to Side"), false, 20.0).clicked();
                 let response = ui.add(egui::Label::new(&label).truncate().sense(egui::Sense::click()));
                 #[cfg(debug_assertions)]
                 crate::devtest::record(format!("usage:{}", node.pos.line + 1), response.rect);

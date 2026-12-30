@@ -952,7 +952,7 @@ fn promise(ui: &mut egui::Ui, running_count: usize, running: &[String]) {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                ui.label(RichText::new(icons::LIGHTNING).font(style::icon_font(16.0)).color(p.accent_text));
+                ui.label(RichText::new(icons::INFO).font(style::icon_font(16.0)).color(p.accent_text));
                 let mut text = String::new();
                 if running_count > 0 && in_place {
                     let list = match running {

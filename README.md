@@ -89,7 +89,7 @@ Check `agent_providers` for installed CLIs, profile scope and worker settings. B
 
 Ask your main agent: **“Use TernaryCode `agent_spawn` to make three videos in three Claude Code sessions, Sonnet with high effort. Give each its own output folder. Watch for limits and report the results.”**
 
-TernaryCode manages delegation by default. To run Claude Code workflows, including Ultracode, turn on **Settings → General → Delegated agents → Provider subagents** and open a new main Claude chat. This disables TernaryCode delegation for that connection. **Agents** shows the workflow and the individual tasks Claude reports. A workflow summary alone gives no reliable count of agents. [Delegation settings and limits](docs/terminal-agents.md#who-manages-delegation)
+Main chats can use provider workflows automatically when the CLI and account support them, including Ultracode in Claude Code. While provider tasks are active, new TernaryCode assignments must wait. **Agents** shows the workflow and the individual tasks Claude reports. A workflow summary alone gives no reliable count of agents. [Delegation settings and limits](docs/terminal-agents.md#who-manages-delegation)
 
 In native chats, delegated work and reported provider subagents appear alongside the request in the main conversation. Open a delegated task to inspect progress on desktop or mobile. Ask the main agent to pause or resume queued work. The parent handles questions it can answer from the conversation and asks you for missing decisions. Managed native tasks run without their own approval cards. If a provider requires extra permission, the parent receives a failure report. Use **Agents → View child chat** to access the worktree and review its changes.
 
@@ -122,7 +122,7 @@ Select **Edit** on a queued prompt to change text, images or files in the main c
 
 ### Review and usage
 
-Open **History → CI/CD** to monitor GitHub Actions or GitLab pipelines. Sign in with `gh auth login` or `glab auth login` for your repository host. Select one of the 30 latest runs to inspect up to 500 jobs and open a job log on the forge. The view is read-only. While visible it refreshes every 12 seconds during active work and every minute otherwise.
+Open **History → CI/CD** to monitor GitHub Actions or GitLab pipelines. On macOS with Homebrew, choose **Install gh** or **Install glab** if needed. Other setups offer an installation guide. Choose **Check again**, then **Sign in** and complete authentication in the terminal. Choose **Check again** to load runs. Select one of the 30 latest runs to inspect up to 500 jobs and open a job log on the forge. The view is read-only. While visible it refreshes every 12 seconds during active work and every minute otherwise.
 
 Mark the current file reviewed with the check-circle in the diff header. Marks belong to the current comparison and reset on reload. Click a line to add a note. Copy all notes with their file names, line numbers and snippets, or send them to an active agent. An open PR with comments also offers **Copy review prompt**.
 

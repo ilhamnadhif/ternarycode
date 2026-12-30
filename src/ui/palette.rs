@@ -499,13 +499,13 @@ impl App {
             add(icons::BOOK_OPEN, t("Prompt Library…"), Action::OpenPrompts);
             if has_open_file {
                 add(icons::SPARKLE, t("Ask Agent about Selection…"), Action::AskAgentSelection);
-                add(icons::SELECTION, t("Edit All Occurrences"), Action::Ide(IdeCmd::EditOccurrences));
-                add(icons::CODE, t("Split Editor"), Action::Ide(IdeCmd::SplitEditor));
-                add(icons::LIST, t("Find References"), Action::Ide(IdeCmd::References));
+                add(icons::CURSOR_TEXT, t("Edit All Occurrences"), Action::Ide(IdeCmd::EditOccurrences));
+                add(icons::COLUMNS, t("Split Editor"), Action::Ide(IdeCmd::SplitEditor));
+                add(icons::LINK_SIMPLE, t("Find References"), Action::Ide(IdeCmd::References));
             }
             add(icons::GIT_DIFF, t("Review Changes…"), Action::Review);
             add(icons::CLOCK_COUNTER_CLOCKWISE, t("Commit History"), Action::History);
-            add(icons::GIT_PULL_REQUEST, t("Commit…"), Action::Commit);
+            add(icons::GIT_COMMIT, t("Commit…"), Action::Commit);
             // The branch's pull / merge request, once it is known.
             if let Some(s) = self.active.and_then(|id| self.ship.get(&id))
                 && let Some(pr) = &s.pr
@@ -530,28 +530,28 @@ impl App {
             }
             add(icons::TERMINAL_WINDOW, t("Focus View"), Action::SetView(tc_core::model::View::Focus));
             add(icons::BELL, t("Go to Next Waiting Agent"), Action::NextAttention);
-            add(icons::ARROW_LEFT, t("Back to Where I Was"), Action::BackAttention);
+            add(icons::ARROW_BEND_UP_LEFT, t("Back to Where I Was"), Action::BackAttention);
             add(icons::CLOCK, t("Automations"), Action::ToggleAutomations);
             add(icons::PLUS_CIRCLE, t("New Automation…"), Action::NewAutomation(None));
             add(icons::PLAY, t("Run Agent…"), Action::PickPreset);
             add(icons::TERMINAL, t("Run agent in terminal…"), Action::TerminalPreset);
             add(icons::FOLDER_PLUS, t("Add Project…"), Action::AddProject);
             add(icons::MAGNIFYING_GLASS, t("Find in Pane…"), Action::Find);
-            add(icons::MAGNIFYING_GLASS, t("Find in All Panes…"), Action::FindAll);
+            add(icons::LIST_MAGNIFYING_GLASS, t("Find in All Panes…"), Action::FindAll);
             add(icons::FILE, t("Open File…"), Action::QuickOpen);
-            add(icons::FUNCTION, t("Show References Panel"), Action::ReferencesPanel);
+            add(icons::LIST, t("Show References Panel"), Action::ReferencesPanel);
             add(icons::CODE, t("Show/Hide Code"), Action::ToggleEditor);
             add(icons::ROWS, t("Show/Hide Panel"), Action::ToggleDrawer);
             add(icons::USER, t("Accounts & Usage…"), Action::OpenProfiles);
             add(icons::DEVICE_MOBILE, t("Phone…"), Action::OpenPhonePairing);
-            add(icons::SIDEBAR_SIMPLE, t("Show/Hide Files"), Action::ToggleFiles);
+            add(icons::FOLDER_SIMPLE, t("Show/Hide Files"), Action::ToggleFiles);
             add(icons::PLUS, t("New Tab"), Action::NewTab);
-            add(icons::GLOBE, t("Browser"), Action::ShowBrowser);
-            add(icons::GLOBE, t("New Browser Page"), Action::NewBrowserTab);
+            add(icons::GLOBE_SIMPLE, t("Browser"), Action::ShowBrowser);
+            add(icons::BROWSERS, t("New Browser Page"), Action::NewBrowserTab);
             if self.active.and_then(|p| self.panel_page(p)).is_some() {
                 add(icons::SELECTION, t("Pick Browser Element for Agent"), Action::BrowserPickElement);
             }
-            add(icons::CLOCK_COUNTER_CLOCKWISE, t("Reopen Closed Page"), Action::ReopenClosedPage);
+            add(icons::ARROW_COUNTER_CLOCKWISE, t("Reopen Closed Page"), Action::ReopenClosedPage);
             // The browser profile of the project in view (a worktree: its project's).
             if crate::browser::profiles_supported()
                 && let Some((pid, pname)) = self.active_project().map(|x| x.parent.and_then(|pp| self.project(pp)).unwrap_or(x)).map(|x| (x.id, x.name.clone()))
@@ -568,17 +568,17 @@ impl App {
                     add(icons::GLOBE, &tf("Browser Profile: Use Global for {}", &[&pname]), Action::SetWebProfile(pid, None));
                 }
                 add(icons::USER_PLUS, t("New Browser Profile…"), Action::NewWebProfile(Some(pid)));
-                add(icons::GEAR_SIX, t("Browser Profiles…"), Action::ManageWebProfiles);
+                add(icons::USER_GEAR, t("Browser Profiles…"), Action::ManageWebProfiles);
             }
             add(icons::SQUARE_SPLIT_HORIZONTAL, t("Split Right"), Action::SplitRight);
             add(icons::SQUARE_SPLIT_VERTICAL, t("Split Down"), Action::SplitDown);
             add(icons::X, t("Close Pane"), Action::ClosePane);
-            add(icons::ARROW_RIGHT, t("Show Next Tab"), Action::NextTab);
-            add(icons::ARROW_LEFT, t("Show Previous Tab"), Action::PrevTab);
-            add(icons::ARROW_RIGHT, t("Next Pane"), Action::NextPane);
-            add(icons::ARROW_LEFT, t("Previous Pane"), Action::PrevPane);
-            add(icons::TEXT_AA, t("Bigger Text"), Action::FontBigger);
-            add(icons::TEXT_AA, t("Smaller Text"), Action::FontSmaller);
+            add(icons::CARET_RIGHT, t("Show Next Tab"), Action::NextTab);
+            add(icons::CARET_LEFT, t("Show Previous Tab"), Action::PrevTab);
+            add(icons::ARROW_LINE_RIGHT, t("Next Pane"), Action::NextPane);
+            add(icons::ARROW_LINE_LEFT, t("Previous Pane"), Action::PrevPane);
+            add(icons::MAGNIFYING_GLASS_PLUS, t("Bigger Text"), Action::FontBigger);
+            add(icons::MAGNIFYING_GLASS_MINUS, t("Smaller Text"), Action::FontSmaller);
             add(icons::TEXT_AA, t("Actual Size"), Action::FontReset);
             add(icons::BROOM, t("Clear Scrollback"), Action::ClearScrollback);
             add(icons::SIDEBAR_SIMPLE, t("Show/Hide Sidebar"), Action::ToggleSidebar);
@@ -587,24 +587,24 @@ impl App {
             add(icons::GEAR_SIX, t("Settings…"), Action::Settings);
             add(icons::ARROW_CIRCLE_UP, t("Check for Updates…"), Action::CheckForUpdates);
             if code {
-                add(icons::ARROW_SQUARE_OUT, t("Go to Definition"), Action::Ide(IdeCmd::Goto(Goto::Definition)));
-                add(icons::ARROW_SQUARE_OUT, t("Go to Type Definition"), Action::Ide(IdeCmd::Goto(Goto::TypeDefinition)));
-                add(icons::ARROW_SQUARE_OUT, t("Go to Implementation"), Action::Ide(IdeCmd::Goto(Goto::Implementation)));
-                add(icons::CODE, t("Peek Definition"), Action::Ide(IdeCmd::Peek));
-                add(icons::ARROW_LEFT, t("Incoming Calls"), Action::Ide(IdeCmd::Calls(true)));
-                add(icons::ARROW_RIGHT, t("Outgoing Calls"), Action::Ide(IdeCmd::Calls(false)));
+                add(icons::ARROW_BEND_DOWN_RIGHT, t("Go to Definition"), Action::Ide(IdeCmd::Goto(Goto::Definition)));
+                add(icons::BRACKETS_CURLY, t("Go to Type Definition"), Action::Ide(IdeCmd::Goto(Goto::TypeDefinition)));
+                add(icons::CODE_BLOCK, t("Go to Implementation"), Action::Ide(IdeCmd::Goto(Goto::Implementation)));
+                add(icons::EYE, t("Peek Definition"), Action::Ide(IdeCmd::Peek));
+                add(icons::ARROW_DOWN_LEFT, t("Incoming Calls"), Action::Ide(IdeCmd::Calls(true)));
+                add(icons::ARROW_UP_RIGHT, t("Outgoing Calls"), Action::Ide(IdeCmd::Calls(false)));
                 add(icons::PENCIL_SIMPLE, t("Rename Symbol"), Action::Ide(IdeCmd::Rename));
-                add(icons::LIGHTNING, t("Code Actions…"), Action::Ide(IdeCmd::CodeActions));
-                add(icons::TEXT_AA, t("Format Document"), Action::Ide(IdeCmd::Format));
-                add(icons::LIST, t("Go to Symbol in File…"), Action::Ide(IdeCmd::Symbols));
-                add(icons::MAGNIFYING_GLASS, t("Go to Symbol in Project…"), Action::Ide(IdeCmd::WorkspaceSymbols));
+                add(icons::LIGHTBULB, t("Code Actions…"), Action::Ide(IdeCmd::CodeActions));
+                add(icons::TEXT_INDENT, t("Format Document"), Action::Ide(IdeCmd::Format));
+                add(icons::FUNCTION, t("Go to Symbol in File…"), Action::Ide(IdeCmd::Symbols));
+                add(icons::FILE_SEARCH, t("Go to Symbol in Project…"), Action::Ide(IdeCmd::WorkspaceSymbols));
                 add(icons::WARNING, t("Problems"), Action::Ide(IdeCmd::Problems));
                 add(icons::ARROW_LEFT, t("Back"), Action::Ide(IdeCmd::Back));
                 add(icons::ARROW_RIGHT, t("Forward"), Action::Ide(IdeCmd::Forward));
                 add(icons::ARROWS_CLOCKWISE, t("Restart Language Server"), Action::Ide(IdeCmd::RestartServer));
             }
             if undo {
-                add(icons::CLOCK_COUNTER_CLOCKWISE, t("Undo Refactor"), Action::Ide(crate::lsp::IdeCmd::UndoRefactor));
+                add(icons::ARROW_U_UP_LEFT, t("Undo Refactor"), Action::Ide(crate::lsp::IdeCmd::UndoRefactor));
             }
         }
         items
