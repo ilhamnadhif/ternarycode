@@ -6,6 +6,8 @@ use super::*;
 pub struct Run {
     pub id: u64,
     pub title: String,
+    pub number: u64,
+    pub author: String,
     pub workflow: String,
     pub branch: String,
     pub sha: String,
@@ -77,7 +79,29 @@ fn rows<'a>(v: &'a JsonVal, web: &Web, key: &str) -> Result<&'a [JsonVal], GhErr
 
 pub fn runs(cli: &Path, root: &Path, web: &Web, path: Option<&OsStr>) -> Result<Vec<Run>, GhError> {
     let v = request(cli, root, web, path, "?per_page=30")?;
-    parse_runs(&v, web)
+    let mut rows = parse_runs(&v, web)?;
+    if web.forge == Forge::GitLab { add_commit_titles(root, &mut rows); }
+    Ok(rows)
+}
+
+// GitLab's pipeline list doesn't include commit subjects. Resolve known objects
+// in one local, read-only invocation. Missing commits keep the forge title.
+fn add_commit_titles(root: &Path, rows: &mut [Run]) {
+    let ids: Vec<_> = rows.iter().map(|r| &r.sha).filter(|s|
+        matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+    if ids.is_empty() { return; }
+    let mut cmd = git(root);
+    cmd.env("GIT_NO_LAZY_FETCH", "1").args(["log", "--no-walk", "--ignore-missing", "-z",
+        "--format=%H%x09%an%x09%s"]).args(ids).arg("--");
+    let Ok(out) = output_of(&mut cmd,None,Some(Duration::from_secs(3))) else { return };
+    for record in out.split('\0') {
+        let mut parts = record.splitn(3, '\t');
+        let (Some(sha), Some(author), Some(title)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        for row in rows.iter_mut().filter(|r| r.sha == sha) {
+            row.author = author.chars().filter(|c| !c.is_control()).take(80).collect();
+            if !title.trim().is_empty() { row.title = title.chars().filter(|c| !c.is_control()).take(320).collect(); }
+        }
+    }
 }
 
 fn parse_runs(v: &JsonVal, web: &Web) -> Result<Vec<Run>, GhError> {
@@ -89,7 +113,9 @@ fn parse_runs(v: &JsonVal, web: &Web) -> Result<Vec<Run>, GhError> {
         let mut title = field(item, "display_title");
         if title.is_empty() { title = if workflow.is_empty() { branch.clone() } else { workflow.clone() }; }
         let route = if github { "actions/runs" } else { "-/pipelines" };
-        Ok(Run { id, title, branch, workflow, status: state(item), attempt: item.u64_field("run_attempt"),
+        let number = item.u64_field(if github { "run_number" } else { "iid" }).unwrap_or(id);
+        let author = item.field("actor").map(|a| field(a, "login")).unwrap_or_default();
+        Ok(Run { id, number, author, title, branch, workflow, status: state(item), attempt: item.u64_field("run_attempt"),
             sha: field(item, if github { "head_sha" } else { "sha" }),
             event: field(item, if github { "event" } else { "source" }),
             created: field(item, "created_at"), url: format!("{}/{route}/{id}", web.url()) })
@@ -143,9 +169,28 @@ mod tests {
     }
 
     #[test]
+    fn gitlab_commit_subjects_are_local_and_missing_objects_do_not_hide_other_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run(git(root).args(["init", "-b", "main"])).unwrap();
+        run(git(root).args(["-c", "user.name=Dana", "-c", "user.email=d@example.com", "-c", "commit.gpgsign=false",
+            "commit", "--allow-empty", "-m", "Fix mobile layout"])).unwrap();
+        let head = crate::rev_parse(root, "HEAD").unwrap();
+        let web = parse_remote_url("git@gitlab.com:team/sub/project.git").unwrap();
+        let mut rows = parse_runs(&parse_json(r#"[{"id":10,"ref":"main"},{"id":11,"ref":"dev"}]"#).unwrap(), &web).unwrap();
+        rows[0].sha = head;
+        rows[1].sha = "a".repeat(40);
+        add_commit_titles(root, &mut rows);
+        assert_eq!(rows[0].title, "Fix mobile layout");
+        assert_eq!(rows[0].author, "Dana");
+        assert_eq!(rows[1].title, "dev");
+    }
+
+    #[test]
     fn nested_gitlab_groups_use_pipeline_ids_and_stage_names() {
         let web = parse_remote_url("git@gitlab.com:team/sub/project.git").unwrap();
         let run = parse_runs(&parse_json(r#"[{"id":123,"iid":9,"ref":"dev","status":"pending"}]"#).unwrap(),&web).unwrap().remove(0);
+        assert_eq!(run.number,9);
         assert!(active(&run.status));
         assert!(run.url.ends_with("/team/sub/project/-/pipelines/123"));
         let job = parse_job(&parse_json(r#"{"id":54,"stage":"build","status":"failed"}"#).unwrap(),&web,123).unwrap();

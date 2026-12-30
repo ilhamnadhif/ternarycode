@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use tc_chat::{ChatItem, PlanStepStatus, ToolStatus, TurnState};
 use tc_core::PaneId;
 
-fn clipped(text: &str, limit: usize, secrets: &[String]) -> String {
+pub(super) fn clipped(text: &str, limit: usize, secrets: &[String]) -> String {
     let clean = redact_secrets(text, secrets);
     if clean.len() <= limit { return clean; }
     let end = clean.floor_char_boundary(limit);

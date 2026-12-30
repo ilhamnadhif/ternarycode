@@ -240,8 +240,8 @@ pub(super) fn toolbar(ui: &Ui, pane: PaneId, c: &ChatSession, bar: Rect, tr: &mu
     let short = effort_short_label(effort);
     let label_w = pt.layout_no_wrap(short.into(),style::medium(size),fg).size().x;
     let effort_btn = c.capabilities.supports_effort && !c.efforts.is_empty() && available >= (if queue { 188.0 } else { 61.0 });
-    let bars = if c.efforts.len() >= 5 { 5 } else { 4 };
-    let bars_w = if bars==5 { 20.5 } else { 16.0 };
+    let bars = tc_chat::effort_meter_size(&c.efforts);
+    let bars_w = (4.5 * bars as f32).min(28.0) - 1.0;
     let show_level = available >= label_w+85.0;
     let show_bars = bar.width() > 359.0 || !show_level;
     let ew = if effort_btn {
@@ -459,7 +459,7 @@ impl App {
                             let (r,_) = ui.allocate_exact_size(vec2(ui.available_width(),37.0),Sense::hover());
                             let resp = button(ui,pane,&format!("chat-effort-{effort}"),r,selected);
                             paint_effort_bars(ui.painter(),r.left_center()+vec2(10.0,7.0),effort_meter_level(&c.efforts,effort),
-                                if c.efforts.len()>=5 {5} else {4},vec2(3.0,2.0),p.text_muted,p.border_strong);
+                                tc_chat::effort_meter_size(&c.efforts),vec2(3.0,2.0),if selected { p.accent_text } else { p.text },p.border_strong);
                             ui.painter().text(r.left_center()+vec2(44.0,0.0),Align2::LEFT_CENTER,effort_full_label(effort),style::medium(13.0),p.text);
                             if selected { ui.painter().text(r.right_center()-vec2(17.0,0.0),Align2::CENTER_CENTER,icons::CHECK,style::icon_font(16.0),p.accent_text); }
                             if resp.on_hover_text(t(effort_description(effort))).clicked() {

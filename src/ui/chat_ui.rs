@@ -6500,17 +6500,16 @@ fn paint_effort_bars(
     active_col: Color32,
     inactive_col: Color32,
 ) {
-    let step = width_and_gap.x + width_and_gap.y;
-    let n = total_bars.clamp(1, 5) as usize;
-    let heights_5 = [4.0f32, 6.0, 8.0, 10.0, 12.2];
-    let heights_4 = [5.0f32, 8.0, 11.0, 14.0];
+    let n = total_bars.clamp(2, 10) as usize;
+    let step = (width_and_gap.x + width_and_gap.y).min(28.0 / n as f32);
+    let width = width_and_gap.x.min(step - 1.0);
     for idx in 0..n {
-        let h = if n == 5 { heights_5[idx] } else { heights_4[idx] };
+        let h = 5.0 + 9.0 * idx as f32 / (n - 1) as f32;
         let active = (idx as u8) < level;
         let x0 = origin_bottom_left.x + idx as f32 * step;
         let bar = Rect::from_min_max(
             pos2(x0, origin_bottom_left.y - h),
-            pos2(x0 + width_and_gap.x, origin_bottom_left.y),
+            pos2(x0 + width, origin_bottom_left.y),
         );
         painter.rect_filled(bar, CornerRadius::same(1), if active { active_col } else { inactive_col });
     }

@@ -2638,6 +2638,7 @@ impl App {
                     chat: self.chats.get(&p.id).filter(|_| p.mode == tc_core::model::PaneMode::Chat)
                         .map(|chat| {
                             let mut v = crate::companion::native::snapshot(chat, &secrets, !self.team.read_only(p.id));
+                            v["repository"] = proj.is_some_and(|pr| pr.git.is_some()).into();
                             v["branch_source"] = (p.branch.is_none() && !self.team.read_only(p.id)).into();
                             let tasks = self.project_tasks(p.id, Some(&secrets));
                             if !tasks.is_empty() {

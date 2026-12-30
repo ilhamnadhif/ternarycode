@@ -21,7 +21,7 @@ pub use model::{
     PlanStep, PlanStepStatus, ProviderCapabilities, QuestionItem, QuestionOption,
     QuestionSubmitMode, SessionSettings, SlashCommand, ToolKind, ToolStatus, TurnMetrics,
     TurnState, bypass_mode_id, classify_tool, default_program, detect_mime_type,
-    diff_line_counts, effort_full_label, effort_meter_level, effort_short_label, encode_base64,
+    diff_line_counts, effort_full_label, effort_meter_level, effort_meter_size, effort_short_label, encode_base64,
     ensure_bypass_mode_option, fallback_models, fallback_modes, format_cost_usd,
     format_duration_ms, format_tokens, is_bypass_mode, parse_markdown_questions,
     parse_plan_steps_json, parse_questions_json, read_attachment_base64, resolve_effort,

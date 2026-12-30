@@ -1153,19 +1153,24 @@ pub fn read_attachment_base64(path: &std::path::Path) -> Option<String> {
     Some(encode_base64(&bytes))
 }
 
-/// 1..=max_bars level for rendering the minimalist hairline effort meter (supports 4 or 5 levels
-/// cleanly so every distinct effort level has a unique visual height).
+/// One step per advertised tier. Keep short lists legible and bound unknown catalogs.
+pub fn effort_meter_size(efforts: &[String]) -> u8 {
+    efforts.len().clamp(4, 10) as u8
+}
+
+#[test]
+fn seven_effort_levels_have_distinct_steps() {
+    let levels = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"].map(str::to_owned);
+    assert_eq!(effort_meter_size(&levels), 7);
+    assert_eq!(levels.each_ref().map(|e| effort_meter_level(&levels, e)), [1,2,3,4,5,6,7]);
+}
+
 pub fn effort_meter_level(efforts: &[String], current: &str) -> u8 {
-    if efforts.is_empty() {
-        return 0;
-    }
-    let bars = if efforts.len() >= 5 { 5usize } else { 4usize };
+    if efforts.is_empty() { return 0; }
+    let bars = usize::from(effort_meter_size(efforts));
     if let Some(idx) = efforts.iter().position(|e| e.eq_ignore_ascii_case(current)) {
-        if efforts.len() == bars {
-            return (idx + 1) as u8;
-        }
-        let ratio = (idx + 1) as f32 / efforts.len() as f32;
-        return (ratio * bars as f32).round().clamp(1.0, bars as f32) as u8;
+        if efforts.len() == 1 { return bars as u8; }
+        return (1 + (idx * (bars - 1) + (efforts.len() - 1) / 2) / (efforts.len() - 1)) as u8;
     }
     match current.to_ascii_lowercase().as_str() {
         "low" | "minimal" => 1,

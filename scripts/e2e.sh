@@ -1082,14 +1082,17 @@ if selected history-gitlab-ci; then
 #!/bin/sh
 case "$1 $2 $3 $4" in
     "api --hostname gitlab.com projects/example%2Fsub%2Fforge/pipelines?per_page=30")
-        echo '[{"id":53,"iid":9,"ref":"main","name":"Release pipeline","status":"running","source":"push"}]' ;;
+        printf '[{"id":53,"iid":9,"ref":"main","name":"Release pipeline","status":"running","source":"push","sha":"%s"},' "$(git rev-parse HEAD)"
+        echo '{"id":52,"iid":8,"ref":"main","sha":"a3fedb91","status":"success","source":"push"},
+              {"id":51,"iid":7,"ref":"main","sha":"c172212e","status":"failed","source":"web"},
+              {"id":50,"iid":6,"ref":"main","sha":"f99d1053","status":"success","source":"push"}]' ;;
     "api --hostname gitlab.com projects/example%2Fsub%2Fforge/pipelines/53/jobs?per_page=100&page=1")
         echo '[{"id":67,"stage":"test","name":"Unit tests","status":"success"},{"id":68,"stage":"deploy","name":"Deploy to staging","status":"running"}]' ;;
     *) echo '[]' ;;
 esac
 GLAB
     chmod +x "$WORK/bin/glab"
-    TERNARYCODE_GLAB="$WORK/bin/glab" run history-gitlab-ci 55 "sleep 1000;; action add-project $HR;; sleep 1500;; hook 2 claude SessionStart;; sleep 300;; wait-snapshot;; action history;; wait-shown history-tab:ci;; click history-tab:ci;; wait-shown history-run:53;; wait-shown ci-job:67;; wait-shown ci-job:68;; sleep 300;; shot history-gitlab-ci;; quit"
+    TERNARYCODE_GLAB="$WORK/bin/glab" run history-gitlab-ci 55 "sleep 1000;; action add-project $HR;; sleep 1500;; hook 2 claude SessionStart;; sleep 300;; wait-snapshot;; action history;; wait-shown history-tab:ci;; click history-tab:ci;; wait-shown history-run:53;; wait-shown history-run:52;; wait-shown ci-job:67;; wait-shown ci-job:68;; sleep 300;; shot history-gitlab-ci;; quit"
 fi
 # Remote history responds with mixed Markdown/HTML without a real account or network.
 if selected history-forge; then

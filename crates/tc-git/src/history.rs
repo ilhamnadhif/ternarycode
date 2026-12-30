@@ -34,6 +34,16 @@ pub struct LogPage {
     pub branch: Option<String>,
 }
 
+/// Index/worktree status and paths without writing a temporary tree or touching
+/// the user's index. Rename pairs are displayed as deletion and addition.
+pub fn changed_paths(root: &Path, limit: usize) -> Result<Vec<(String, String)>, String> {
+    let data = run(git(root).args(["-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z",
+        "--no-renames", "--untracked-files=normal", "--ignore-submodules=all"]))?;
+    Ok(data.split(|b| *b == 0).filter(|r| r.len() > 3 && r[2] == b' ').take(limit)
+        .map(|r| (String::from_utf8_lossy(&r[..2]).trim().to_owned(),
+            String::from_utf8_lossy(&r[3..]).into_owned())).collect())
+}
+
 /// Reads up to `limit` commits starting at `skip` (newest first).
 /// When `query` is non-empty, searches commit messages (and falls back to author search on page 1),
 /// and prepends an exact commit hash match when `query` looks like a 7..=64 hex SHA prefix.
@@ -303,6 +313,11 @@ mod tests {
         assert_eq!(page.commits[0].subject, "Greet world");
         assert_eq!(page.commits[0].body, "Second paragraph.");
         assert_eq!(page.commits[1].subject, "Initial commit");
+
+        assert!(changed_paths(root, 30).unwrap().is_empty());
+        std::fs::write(root.join("a b.txt"), "test").unwrap();
+        assert_eq!(changed_paths(root, 1).unwrap(), [("??".to_owned(), "a b.txt".to_owned())]);
+        std::fs::remove_file(root.join("a b.txt")).unwrap();
 
         // Root commit files & diff work cleanly against empty tree.
         let (from, to, files) = commit_files(root, &page.commits[1].hash).unwrap();

@@ -25,6 +25,7 @@ use crate::app::AppMsg;
 
 pub(crate) mod native;
 mod files;
+mod repository;
 
 // One response over the relay, with no asset requests or external scripts.
 static WEB_HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -1235,6 +1236,7 @@ pub(crate) async fn dispatch_http_request(
     }));
 
     match (method, path) {
+        ("POST", "/api/project/history") => repository::dispatch(state, body).await,
         ("POST", "/api/download" | "/api/upload" | "/api/draft" | "/api/chat/history") =>
             files::dispatch(state, path, body, &dev_id).await,
         ("GET", "/api/state") => {
