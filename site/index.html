@@ -1,491 +1,323 @@
 <!doctype html>
-<html lang="en" class="no-js" data-theme="dark">
+<html lang="en" data-theme="light" class="no-js">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>TernaryCode — The native workspace for every coding agent</title>
-<meta name="description" content="Run Claude Code, Codex, Antigravity CLI, Gemini CLI, and OpenCode in parallel worktrees with real hook status, built-in browser, and 1-click ship. Pure Rust, zero Electron. Free and MIT open source for macOS, Windows, and Linux.">
-<meta name="color-scheme" content="dark light">
-<meta name="theme-color" content="#09090b">
-<link rel="canonical" href="https://ilhamnadhif.github.io/ternarycode/">
-<meta property="og:type" content="website">
-<meta property="og:site_name" content="TernaryCode">
-<meta property="og:title" content="TernaryCode — The native workspace for every coding agent">
-<meta property="og:description" content="Run Claude Code, Codex, Antigravity CLI, Gemini CLI, and OpenCode in parallel worktrees. Pure Rust. Zero Electron. MIT open source.">
-<meta property="og:url" content="https://ilhamnadhif.github.io/ternarycode/">
-<meta property="og:image" content="https://ilhamnadhif.github.io/ternarycode/assets/img/og.png">
-<meta property="og:image:width" content="1200">
-<meta property="og:image:height" content="630">
-<meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:image" content="https://ilhamnadhif.github.io/ternarycode/assets/img/og.png">
-<link rel="icon" href="assets/img/icon.svg" type="image/svg+xml">
-<link rel="icon" href="assets/img/favicon-64.png" type="image/png" sizes="64x64">
-<link rel="apple-touch-icon" href="assets/img/icon-180.png">
-<link rel="preload" href="assets/fonts/inter-600.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="assets/fonts/inter-400.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="assets/fonts/jbm-400.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="assets/app.css">
-<link rel="stylesheet" href="assets/site.css">
-<script>
-(function () {
-  document.documentElement.classList.replace('no-js', 'js');
-  try {
-    var saved = localStorage.getItem('tc-theme');
-    if (saved === 'light' || saved === 'dark') {
-      document.documentElement.dataset.theme = saved;
-    }
-  } catch (e) {}
-})();
-</script>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TernaryCode — Open-source workspace for AI coding agents</title>
+  <meta name="description" content="Run Codex, Claude Code and other AI agents across projects. Review Git changes, monitor CI and reply from Android. Free for macOS, Windows and Linux.">
+  <link rel="canonical" href="https://ilhamnadhif.github.io/ternarycode/">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#fafaf9">
+  <meta name="robots" content="max-image-preview:large">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="TernaryCode">
+  <meta property="og:title" content="TernaryCode — One workspace for AI coding agents">
+  <meta property="og:description" content="Run agents across projects, review Git changes and follow the same chats on Android. Free and open source.">
+  <meta property="og:url" content="https://ilhamnadhif.github.io/ternarycode/">
+  <meta property="og:image" content="https://ilhamnadhif.github.io/ternarycode/assets/img/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="TernaryCode showing delegated tasks and changed files on desktop, with a pipeline discussion on Android">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="TernaryCode — One workspace for AI coding agents">
+  <meta name="twitter:description" content="Run Codex and Claude Code in parallel. Review changes on desktop and answer from Android.">
+  <meta name="twitter:image" content="https://ilhamnadhif.github.io/ternarycode/assets/img/og.png">
+  <meta name="twitter:image:alt" content="TernaryCode desktop workspace and Android chat">
+  <link rel="icon" href="assets/img/icon.svg" type="image/svg+xml">
+  <link rel="icon" href="assets/img/favicon-64.png" type="image/png" sizes="64x64">
+  <link rel="apple-touch-icon" href="assets/img/icon-180.png">
+  <link rel="preload" href="assets/fonts/inter-600.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/fonts/inter-400.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="assets/site.css">
+  <script>
+    try {
+      if (localStorage.getItem('tc-theme') === 'dark') document.documentElement.dataset.theme = 'dark';
+    } catch {}
+  </script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "@id": "https://ilhamnadhif.github.io/ternarycode/#workspace",
+        "name": "TernaryCode",
+        "description": "Native Rust workspace for AI coding agents, terminals, Git reviews, CI monitoring and Jupyter notebooks.",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "macOS, Windows, Linux",
+        "url": "https://ilhamnadhif.github.io/ternarycode/",
+        "downloadUrl": "https://github.com/ilhamnadhif/ternarycode/releases/latest",
+        "license": "https://github.com/ilhamnadhif/ternarycode/blob/main/LICENSE",
+        "image": "https://ilhamnadhif.github.io/ternarycode/assets/img/icon-180.png",
+        "screenshot": [
+          "https://ilhamnadhif.github.io/ternarycode/assets/img/desktop/chat.webp",
+          "https://ilhamnadhif.github.io/ternarycode/assets/img/desktop/pipelines.webp",
+          "https://ilhamnadhif.github.io/ternarycode/assets/img/desktop/notebook.webp"
+        ],
+        "offers": {"@type": "Offer", "price": 0, "priceCurrency": "USD"}
+      },
+      {
+        "@type": "MobileApplication",
+        "@id": "https://ilhamnadhif.github.io/ternarycode/#mobile",
+        "name": "TernaryCode Mobile",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Android",
+        "description": "Pair with a running TernaryCode desktop to follow chats, answer requests and view CI jobs.",
+        "url": "https://ilhamnadhif.github.io/ternarycode/#mobile",
+        "downloadUrl": "https://github.com/ilhamnadhif/ternarycode-mobile/releases/latest",
+        "screenshot": "https://ilhamnadhif.github.io/ternarycode/assets/img/mobile/chat.webp",
+        "offers": {"@type": "Offer", "price": 0, "priceCurrency": "USD"}
+      }
+    ]
+  }
+  </script>
+  <script defer src="assets/icons.js"></script>
+  <script defer src="assets/site.js"></script>
 </head>
-<body>
-
-<header class="nav" id="nav">
-  <div class="wrap nav-in">
-    <a class="brand" href="#top" aria-label="TernaryCode, back to top">
-      <img src="assets/img/icon.svg" alt="" width="24" height="24">
-      <span>TernaryCode</span>
-    </a>
-    <nav class="nav-links" aria-label="Sections">
-      <a href="#workspace">Workspace</a>
-      <a href="#highlights">Features</a>
-      <a href="#native">Why native</a>
-      <a href="#install">Install</a>
-    </nav>
-    <div class="nav-r">
-      <button class="icon-btn" id="theme-toggle" type="button" aria-label="Toggle light and dark theme" title="Switch theme">
-        <svg class="ic-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
-        <svg class="ic-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
-      </button>
-      <a class="nav-gh" href="https://github.com/ilhamnadhif/ternarycode" target="_blank" rel="noopener noreferrer">
-        <i class="ic" data-i="github-logo"></i>
-        <span>GitHub</span>
-        <span class="gh-stars" id="gh-stars" hidden></span>
-      </a>
-      <a class="pb pb-pri pb-sm" href="#install" data-dl-nav>Download</a>
-    </div>
+<body id="top">
+<a href="#workspace" class="skip">Skip to the desktop demo</a>
+<header class="wrap masthead">
+  <a class="brand" href="#top"><img src="assets/img/icon.svg" alt="" width="34" height="34">TernaryCode</a>
+  <nav aria-label="Main">
+    <a href="#workspace">Desktop</a>
+    <a href="#mobile">Mobile</a>
+    <a href="#install">Install</a>
+    <a href="https://github.com/ilhamnadhif/ternarycode#quick-start">Docs <i data-i="arrow-up-right"></i></a>
+  </nav>
+  <div class="tools">
+    <a href="https://github.com/ilhamnadhif/ternarycode/releases/latest" class="release"><span data-version>Releases</span> <i data-i="arrow-up-right"></i></a>
+    <button type="button" id="theme" aria-label="Switch to dark theme" title="Switch theme">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+        <path class="moon" d="M20.9 13.35A9.15 9.15 0 0 1 10.65 3.1a9.1 9.1 0 1 0 10.25 10.25Z"/>
+        <g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></g>
+      </svg>
+    </button>
   </div>
 </header>
 
-<main id="top">
-
-<!-- ============================================================ 1. HERO + LIVE WINDOW -->
-<section class="hero">
-  <div class="hero-glow" aria-hidden="true"></div>
-  <div class="field" id="field-hero" aria-hidden="true"></div>
-
-  <div class="wrap hero-in">
-    <a class="announce" href="https://github.com/ilhamnadhif/ternarycode/releases/latest" data-release-link>
-      <span class="lat run" aria-hidden="true"><b></b><b></b><b></b><b></b><b></b><b></b><b></b><b></b><b></b></span>
-      <span><b data-version>Latest release</b></span>
-      <span class="sep"></span>
-      <span>Release notes</span>
-      <i class="ic" data-i="arrow-right"></i>
-    </a>
-
-    <h1>The native workspace<br><span class="h1-dim">for every coding agent.</span></h1>
-
-    <p class="lede">Run <b>Claude Code</b>, <b>Codex</b>, <b>Antigravity</b>, <b>Gemini CLI</b>, and <b>OpenCode</b> in parallel worktrees — with real hook status, built-in browser, and 1-click ship. Pure Rust. Zero Electron.</p>
-
-    <div class="cta">
-      <a class="pb pb-pri" href="#install" id="cta-main">
-        <i class="ic" id="cta-os-ic" data-i="apple-logo"></i>
-        <span>Download for macOS</span>
-      </a>
-      <a class="pb pb-sec" href="https://github.com/ilhamnadhif/ternarycode" target="_blank" rel="noopener noreferrer">
-        <i class="ic" data-i="github-logo"></i>
-        <span>View on GitHub</span>
-      </a>
+<main>
+  <section class="wrap hero">
+    <h1>Run AI coding agents in parallel.</h1>
+    <p>A native workspace for Codex, Claude&nbsp;Code and more.<br> Review Git changes on desktop or reply from your phone.</p>
+    <div class="actions">
+      <a class="button primary" id="download" href="#install"><i data-i="download-simple"></i><span>Download TernaryCode</span></a>
+      <a class="button" href="https://github.com/ilhamnadhif/ternarycode"><i data-i="github-logo"></i>GitHub</a>
     </div>
-    <p class="cta-note" id="cta-note">Free &amp; MIT open source · macOS, <a href="#install" data-os-link="win">Windows</a> &amp; <a href="#install" data-os-link="linux">Linux</a> · Bring your own subscriptions</p>
+  </section>
 
-    <div class="agent-strip" aria-label="Supported agents">
-      <span class="ag-pill"><span class="lg" data-logo="CC"></span>Claude Code</span>
-      <span class="ag-pill"><span class="lg" data-logo="Cx"></span>Codex</span>
-      <span class="ag-pill"><span class="lg" data-logo="AG"></span>Antigravity CLI</span>
-      <span class="ag-pill"><span class="lg" data-logo="GM"></span>Gemini CLI</span>
-      <span class="ag-pill"><span class="lg" data-logo="OC"></span>OpenCode</span>
-      <span class="ag-pill any"><span class="lg">&gt;_</span>Any CLI</span>
+  <section class="wrap desktop" id="workspace" aria-label="TernaryCode desktop demo" data-gallery>
+    <div class="tour">
+      <div class="choices" role="group" aria-label="Desktop views">
+        <a href="assets/img/desktop/chat.webp" data-shot="chat" aria-current="true"
+           data-alt="Codex reports two completed tasks beside six project sessions and four changed files."
+           data-caption="Follow delegated tasks in the main chat."><i data-i="chat-circle-dots"></i><span>Chat</span></a>
+        <a href="assets/img/desktop/waiting.webp" data-shot="waiting"
+           data-alt="Codex requests permission to run migration tests in the warehouse project."
+           data-caption="Review a command before it runs. This demo uses sample data."><i data-i="lock-simple"></i><span>Approvals</span></a>
+        <a href="assets/img/desktop/changes.webp" data-shot="changes"
+           data-alt="Git diff of a Rust filter with individual files selected for commit."
+           data-caption="Review diffs, leave line comments and choose the files to commit."><i data-i="git-diff"></i><span>Changes</span></a>
+        <a href="assets/img/desktop/pipelines.webp" data-shot="pipelines"
+           data-alt="GitHub Actions history with three completed jobs and a desktop build in progress."
+           data-caption="Inspect jobs as they run in GitHub Actions or GitLab CI/CD."><i data-i="git-branch"></i><span>CI/CD</span></a>
+        <a href="assets/img/desktop/notebook.webp" data-shot="notebook"
+           data-alt="A Jupyter notebook in TernaryCode with editable Python cells and a weekly orders chart."
+           data-caption="Edit Jupyter notebooks and run trusted Python cells locally with Shift + Enter."><i data-i="file-text"></i><span>Notebooks</span></a>
+        <a href="assets/img/desktop/usage.webp" data-shot="usage"
+           data-alt="Accounts and usage menu showing five-hour and weekly quotas for two Codex profiles."
+           data-caption="Check when your quotas reset or resume a conversation on another account."><i data-i="gauge"></i><span>Accounts</span></a>
+      </div>
+      <button type="button" class="expand" data-zoom aria-label="Enlarge desktop demo"><i data-i="resize"></i></button>
     </div>
+    <figure>
+      <div id="demo" class="screen" data-active="chat">
+        <a href="assets/img/desktop/chat.webp" data-image data-zoom aria-label="Enlarge desktop preview">
+          <img src="assets/img/desktop/chat.webp" width="2432" height="1560" fetchpriority="high" alt="Codex reports two completed tasks beside six project sessions and four changed files.">
+        </a>
+        <button class="spot needs" data-go="waiting" aria-label="Open the waiting session in the demo" title="Jump to the waiting session"></button>
+        <button class="spot history" data-go="pipelines" aria-label="View CI history in the demo" title="View CI/CD"></button>
+        <button class="spot account" data-go="usage" aria-label="Check account usage in the demo" title="Check usage"></button>
+        <button class="spot diff" data-go="changes" aria-label="Review the diff in the demo" title="Review the diff"></button>
+        <button class="spot cell" data-go="notebook" aria-label="Preview orders.ipynb in the demo" title="Preview orders.ipynb"></button>
+        <button class="spot approve" data-go="allowed" aria-label="Simulate allowing migration tests once" title="Simulate Allow once"></button>
+      </div>
+      <figcaption aria-live="polite"><span data-caption-text>Follow delegated tasks in the main chat.</span> <button type="button" class="inline" data-next data-go="waiting">Try an approval →</button></figcaption>
+    </figure>
+  </section>
+
+  <div class="wrap providers" role="group" aria-label="Supported chat providers">
+    <span><i class="logo codex"></i>Codex</span>
+    <span><i class="logo claude"></i>Claude Code</span>
+    <span><img src="assets/img/agents/antigravity.png" width="23" height="23" alt="">Antigravity</span>
+    <span><svg width="17" height="21" viewBox="0 0 240 300" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M180 60H60V240H180V60ZM240 300H0V0H240V300Z"/><path fill="currentColor" opacity=".28" d="M180 240H60V120H180V240Z"/></svg>OpenCode</span>
+    <span><i data-i="github-logo"></i>GitHub Copilot</span>
   </div>
 
-  <div class="demo" id="demo" role="region" aria-label="Live interactive preview of TernaryCode">
-    <div class="demo-bar">
-      <span class="live"><b></b>Interactive preview</span>
-      <span class="hint">· click projects, press <kbd>J</kbd> to jump or Approve</span>
-      <span class="sp"></span>
-      <button type="button" id="demo-replay"><i class="ic" data-i="arrow-counter-clockwise"></i>Replay</button>
-    </div>
-    <div class="demo-frame">
-      <div class="scaler"><div class="scaled" id="demo-win" aria-hidden="true"></div></div>
-      <noscript><img src="assets/img/focus.webp" alt="TernaryCode workspace with parallel coding agents" width="1600" height="1000"></noscript>
-    </div>
-    <div class="coach" id="coach" aria-live="polite"></div>
-  </div>
-</section>
-
-<!-- ============================================================ 2. INTERACTIVE WORKSPACE SHOWCASE -->
-<section class="sec" id="workspace">
-  <div class="wrap">
-    <div class="sec-head rv">
-      <div class="eyebrow"><i class="ic" data-i="squares-four"></i>Workspace</div>
-      <h2>Everything around the terminal, <span class="q">one panel away.</span></h2>
-      <p class="sub">Stop juggling ten terminal windows, browser tabs, and git tools. Switch views in a click or stay on the keyboard.</p>
-    </div>
-
-    <div class="showcase rv" id="showcase">
-      <div class="sc-tabs" role="tablist" aria-label="Workspace views">
-        <button type="button" role="tab" aria-selected="true" data-sc="changes"><i class="ic" data-i="git-diff"></i><span>Changes &amp; CI</span></button>
-        <button type="button" role="tab" aria-selected="false" data-sc="files"><i class="ic" data-i="code"></i><span>Code &amp; Ask</span></button>
-        <button type="button" role="tab" aria-selected="false" data-sc="palette"><i class="ic" data-i="sparkle"></i><span>Prompts</span></button>
+  <section class="mobile" id="mobile" data-gallery aria-labelledby="mobile-title">
+    <div class="wrap mobile-grid">
+      <div class="mobile-lead">
+        <h2 id="mobile-title">Continue on Android.</h2>
+        <p>Pair TernaryCode Mobile with the QR code in <strong>Settings → Phone</strong>. Your agents keep running on your computer.</p>
       </div>
-
-      <div class="sc-stage">
-        <div class="sc-media">
-          <img id="sc-img" src="assets/img/changes.webp" alt="Changes panel with modified files and an inline diff" width="1600" height="1000" loading="lazy" decoding="async">
-        </div>
-        <div class="sc-foot">
-          <div class="sc-copy">
-            <h3 id="sc-title">Review diffs, fix failing CI, and resolve conflicts.</h3>
-            <p id="sc-desc">Inspect changed files beside the agent, commit your work and open a pull request.</p>
-          </div>
-          <div class="sc-pills" id="sc-pills">
-            <span>1-click Commit &amp; PR</span>
-            <span>Fix failing CI logs</span>
-            <span>AI conflict resolver</span>
-          </div>
-        </div>
+      <div class="choices" role="group" aria-label="Android views">
+        <a href="assets/img/mobile/chat.webp" data-shot="chat" aria-current="true" data-alt="Android chat with the pipeline history response, queued message and composer."><i data-i="chat-circle-dots"></i><span>Continue a chat<small>Read replies, attach files and edit queued prompts.</small></span></a>
+        <a href="assets/img/mobile/needs-you.webp" data-shot="needs-you" data-alt="Needs you filter showing an approval, a rate limit and a failed task."><i data-i="check-circle"></i><span>Answer requests<small>Find sessions waiting for your approval.</small></span></a>
+        <a href="assets/img/mobile/pipelines.webp" data-shot="pipelines" data-alt="Read-only GitLab pipeline list in the Android companion."><i data-i="git-branch"></i><span>Check a build<small>Browse commits, pull requests and CI jobs.</small></span></a>
+        <a href="assets/img/mobile/account-quotas.webp" data-shot="account-quotas" data-alt="Quota bars and reset times for Claude Code and Codex accounts on Android."><i data-i="gauge"></i><span>Switch accounts<small>See limits and reset times for each profile.</small></span></a>
+      </div>
+      <div class="phone-stage">
+        <a class="phone" href="assets/img/mobile/chat.webp" data-image data-zoom aria-label="Enlarge Android demo">
+          <img src="assets/img/mobile/chat.webp" alt="Android chat with the pipeline history response, queued message and composer." width="780" height="1688" loading="lazy" decoding="async">
+        </a>
+      </div>
+      <div class="mobile-links">
+        <a class="button primary" href="https://github.com/ilhamnadhif/ternarycode-mobile/releases/latest" data-apk><i data-i="download-simple"></i>Download APK</a>
+        <a class="inline" href="https://github.com/ilhamnadhif/ternarycode-mobile#native-workspace">Mobile guide <i data-i="arrow-up-right"></i></a>
       </div>
     </div>
-  </div>
-</section>
+  </section>
 
-<!-- ============================================================ 3. HIGHLIGHTS BENTO (WHAT BEATS THE REST) -->
-<section class="sec" id="highlights">
-  <div class="wrap">
-    <div class="sec-head rv">
-      <div class="eyebrow"><i class="ic" data-i="sparkle"></i>Built to ship</div>
-      <h2>The details other workspaces <span class="q">leave out.</span></h2>
+  <section id="highlights" class="wrap features">
+    <h2>Inside the desktop app</h2>
+    <div class="feature-list">
+      <article><i data-i="git-fork"></i><h3>Parallel sessions</h3>
+        <p>Give agents separate Git worktrees. Read their reports in the main chat and jump to sessions that need you.</p></article>
+      <article><i data-i="terminal-window"></i><h3>Editor and terminal</h3>
+        <p>Ask about selected lines of code. Open a shell, edit a Jupyter notebook or preview a PDF beside your chat.</p></article>
+      <article><i data-i="git-pull-request"></i><h3>Git and CI/CD</h3>
+        <p>Send review notes to an agent, open a pull request and track jobs in GitHub Actions or GitLab CI.</p></article>
+      <article><i data-i="browser"></i><h3>Built-in browser</h3>
+        <p>Watch an agent test your app and take over when needed. Browser profiles keep project logins separate.</p></article>
+      <article><i data-i="clock"></i><h3>Scheduled runs</h3>
+        <p>Save a prompt, pick a project and schedule recurring work like a nightly test run or a morning code review.</p></article>
+      <article><i data-i="gauge"></i><h3>Account failover</h3>
+        <p>Track five-hour and weekly usage. Choose which account Codex or Claude Code uses next if you hit a limit.</p></article>
     </div>
+  </section>
 
-    <div class="bento">
-      <!-- 1. Native chat -->
-      <article class="tile rv">
-        <div class="vis">
-          <div class="mc-stack">
-            <div class="mc-row">
-              <span class="mc-dot ok"></span>
-              <span class="mono mc-k">Codex</span>
-              <span class="sp"></span>
-              <span class="mc-tag">Agent</span>
+  <section class="install" id="install">
+    <div class="wrap narrow">
+      <h2>Download TernaryCode</h2>
+      <p>Free and open source under the MIT license. Use your own agent accounts.</p>
+      <div class="inst">
+        <div class="tabs-os" role="tablist" aria-label="Operating system">
+          <button type="button" role="tab" id="tab-mac" aria-controls="os-mac" aria-selected="true"><i data-i="apple-logo"></i>macOS</button>
+          <button type="button" role="tab" id="tab-win" aria-controls="os-win" aria-selected="false"><i data-i="windows-logo"></i>Windows</button>
+          <button type="button" role="tab" id="tab-linux" aria-controls="os-linux" aria-selected="false"><i data-i="linux-logo"></i>Linux</button>
+          <button type="button" role="tab" id="tab-android" aria-controls="os-android" aria-selected="false"><i data-i="device-mobile"></i>Android</button>
+        </div>
+
+        <div class="pane-os" role="tabpanel" id="os-mac" aria-labelledby="tab-mac">
+          <div class="step">
+            <h3>Install from Terminal <span>Apple Silicon &amp; Intel</span></h3>
+            <p>Verifies SHA-256 and installs directly into <b>/Applications</b> (macOS 12+).</p>
+            <div class="cmd"><span class="ps">$</span><code id="cmd-mac">curl -fsSL https://raw.githubusercontent.com/ilhamnadhif/ternarycode/main/scripts/install.sh | bash</code><button class="copy" type="button" data-copy="cmd-mac"><i data-i="copy"></i><span>Copy</span></button></div>
+          </div>
+          <div class="step">
+            <h3>Universal disk image</h3>
+            <div class="dls"><a class="dl-b" data-asset="dmg" href="https://github.com/ilhamnadhif/ternarycode/releases/latest"><i data-i="download-simple"></i><span class="t"><b>TernaryCode.dmg</b><span data-size>Universal (Apple Silicon + Intel)</span></span></a></div>
+            <p class="note-sm"><i data-i="warning"></i>The Mac build is not notarized. If macOS blocks the app, review it in <b>System Settings → Privacy &amp; Security</b>.</p>
+          </div>
+        </div>
+
+        <div class="pane-os" role="tabpanel" id="os-win" aria-labelledby="tab-win">
+          <div class="step">
+            <h3>Download for Windows <span>x64 · Windows 10 (1809) or later</span></h3>
+            <div class="dls">
+              <a class="dl-b hi" data-asset="win-setup" href="https://github.com/ilhamnadhif/ternarycode/releases/latest"><i data-i="download-simple"></i><span class="t"><b>Installer (.exe)</b><span data-size>x64</span></span></a>
+              <a class="dl-b" data-asset="win-zip" href="https://github.com/ilhamnadhif/ternarycode/releases/latest"><i data-i="file-zip"></i><span class="t"><b>Portable (.zip)</b><span data-size>x64</span></span></a>
             </div>
-            <div class="mc-row">
-              <span class="mc-dot run"></span>
-              <span class="mono mc-k">Claude Code</span>
-              <span class="sp"></span>
-              <span class="mc-tag hi">Plan</span>
+            <p class="note-sm"><i data-i="warning"></i>Windows SmartScreen may ask you to confirm the unsigned installer.</p>
+          </div>
+        </div>
+
+        <div class="pane-os" role="tabpanel" id="os-linux" aria-labelledby="tab-linux">
+          <div class="step">
+            <h3>Pick your package <span>glibc 2.28+ · WebKitGTK 4.1 for Browser panel</span></h3>
+            <div class="linux">
+              <div class="lx"><div class="w"><b>.deb</b><span>Debian, Ubuntu, Mint</span></div><div class="arch"><a data-asset="deb-x64" href="https://github.com/ilhamnadhif/ternarycode/releases/latest">x86_64</a><a data-asset="deb-arm" href="https://github.com/ilhamnadhif/ternarycode/releases/latest">ARM64</a></div></div>
+              <div class="lx"><div class="w"><b>.rpm</b><span>Fedora, RHEL, openSUSE</span></div><div class="arch"><a data-asset="rpm-x64" href="https://github.com/ilhamnadhif/ternarycode/releases/latest">x86_64</a><a data-asset="rpm-arm" href="https://github.com/ilhamnadhif/ternarycode/releases/latest">ARM64</a></div></div>
+              <div class="lx"><div class="w"><b>AppImage</b><span>Any distribution</span></div><div class="arch"><a data-asset="appimage-x64" href="https://github.com/ilhamnadhif/ternarycode/releases/latest">x86_64</a><a data-asset="appimage-arm" href="https://github.com/ilhamnadhif/ternarycode/releases/latest">ARM64</a></div></div>
+              <div class="lx"><div class="w"><b>.tar.gz</b><span>Portable archive</span></div><div class="arch"><a data-asset="tar-x64" href="https://github.com/ilhamnadhif/ternarycode/releases/latest">x86_64</a><a data-asset="tar-arm" href="https://github.com/ilhamnadhif/ternarycode/releases/latest">ARM64</a></div></div>
             </div>
           </div>
         </div>
-        <h3>Native chat</h3>
-        <p>Choose a model and account, set permissions, and add project files directly from the composer. Your draft stays in place when you switch providers.</p>
-      </article>
 
-      <!-- 2. Fix Failing CI & Conflicts -->
-      <article class="tile rv">
-        <div class="vis">
-          <div class="mc-stack">
-            <div class="mc-row">
-              <i class="icf c-fail" data-i="x-circle"></i>
-              <span class="mc-k">PR #128 · CI failed</span>
-              <span class="sp"></span>
-              <span class="mc-btn pri"><i class="ic" data-i="sparkle"></i>Fix CI</span>
-            </div>
-            <div class="mc-row">
-              <i class="ic c-wait" data-i="git-fork"></i>
-              <span class="mc-k">Merge conflict · 2 files</span>
-              <span class="sp"></span>
-              <span class="mc-btn"><i class="ic" data-i="sparkle"></i>Resolve</span>
-            </div>
-          </div>
-        </div>
-        <h3>1-click Fix CI &amp; conflicts</h3>
-        <p>Pull failed GitHub Actions or GitLab CI job logs and exact git merge conflict hunks directly into your active agent with a single click.</p>
-      </article>
-
-      <!-- 3. Editor Ask-Agent & Prompt Library -->
-      <article class="tile rv">
-        <div class="vis">
-          <div class="mc-stack">
-            <div class="mc-row code">
-              <span class="mono mc-ln">14–22</span>
-              <span class="mono mc-code">safeReturnTo(session)</span>
-              <span class="sp"></span>
-              <span class="mc-btn pri"><i class="ic" data-i="sparkle"></i>Ask Agent</span>
-            </div>
-            <div class="mc-row">
-              <span class="mc-kbd">/</span>
-              <span class="mc-k">Review uncommitted changes</span>
-              <span class="sp"></span>
-              <span class="mc-tag">Prompt</span>
-            </div>
-          </div>
-        </div>
-        <h3>Ask Agent &amp; prompt library</h3>
-        <p>Select code in the editor to ask your agent inline with exact file and line context, or run reusable templates from <span data-k="palette"><kbd>⌘K</kbd></span> and <code class="mono">[[prompts]]</code>.</p>
-      </article>
-
-      <!-- 4. Resizable, Collapsible & Maximizable -->
-      <article class="tile rv">
-        <div class="vis">
-          <div class="mc-layout" aria-hidden="true">
-            <div class="mc-pane side"><span class="mc-bar"></span><span class="mc-bar s"></span></div>
-            <div class="mc-grip"></div>
-            <div class="mc-pane mid">
-              <div class="mc-tabs-mini"><span class="on"></span><span></span></div>
-              <div class="mc-lines"><span></span><span class="w"></span></div>
-            </div>
-            <div class="mc-grip active"></div>
-            <div class="mc-pane side r"><span class="mc-bar a"></span><span class="mc-bar"></span></div>
-          </div>
-        </div>
-        <h3>Every pane bends to you</h3>
-        <p>Drag to resize, minimize, or maximize every split, diff, console, and drawer. Reorder tabs freely, or press <span data-k="zen"><kbd>⌥⌘Z</kbd></span> for pure Zen mode.</p>
-      </article>
-
-      <!-- 5. Automations & Phone Companion -->
-      <article class="tile rv">
-        <div class="vis">
-          <div class="mc-stack">
-            <div class="mc-row">
-              <i class="ic c-run" data-i="clock"></i>
-              <span class="mc-k">Nightly test sweep</span>
-              <span class="sp"></span>
-              <span class="mc-badge ok">02:00 · clean</span>
-            </div>
-            <div class="mc-row">
-              <i class="ic c-wait" data-i="device-mobile"></i>
-              <span class="mc-k">Phone companion</span>
-              <span class="sp"></span>
-              <span class="mc-tag">LAN · Tunnel</span>
-            </div>
-          </div>
-        </div>
-        <h3>Automations &amp; phone control</h3>
-        <p>Schedule background agent runs in isolated worktrees, and watch output or approve permissions from your phone over Wi-Fi, Tailscale, or Cloudflare.</p>
-      </article>
-
-      <!-- 6. Multi-Account Failover & Hot Updates -->
-      <article class="tile rv">
-        <div class="vis">
-          <div class="mc-stack">
-            <div class="mc-row">
-              <i class="icf c-done" data-i="check-circle"></i>
-              <span class="mc-k">Updated to <span class="mono" data-version>latest</span></span>
-              <span class="sp"></span>
-              <span class="mc-dim">4 agents kept</span>
-            </div>
-            <div class="mc-row">
-              <i class="icf c-wait" data-i="hourglass-medium"></i>
-              <span class="mc-k">claude1 limited</span>
-              <span class="sp"></span>
-              <span class="mc-btn pri">Resume claude2</span>
-            </div>
-          </div>
-        </div>
-        <h3>Failover &amp; hot restarts</h3>
-        <p>Stack multiple accounts with automatic limit failover that resumes the exact same conversation. Updates on macOS restart in place without killing panes.</p>
-      </article>
-    </div>
-  </div>
-</section>
-
-<!-- ============================================================ 4. NATIVE RUST + PRIVACY -->
-<section class="sec" id="native">
-  <div class="wrap">
-    <div class="sec-head rv">
-      <div class="eyebrow"><i class="ic" data-i="lightning"></i>Pure Rust, GPU-rendered</div>
-      <h2>Native speed. <span class="q">Not a browser in disguise.</span></h2>
-      <p class="sub">No Electron runtime, no React shell eating gigabytes of RAM. TernaryCode opens instantaneously and draws zero frames when idle.</p>
-    </div>
-
-    <div class="stats rv">
-      <div class="stat"><div class="n">0.2<small>s</small></div><div class="l">Cold launch with every project and split restored</div></div>
-      <div class="stat"><div class="n">0<small>%</small></div><div class="l">CPU when nothing changes — zero idle repaints</div></div>
-      <div class="stat"><div class="n">~70<small>MB</small></div><div class="l">Memory for ten live GPU terminal panes</div></div>
-      <div class="stat"><div class="n">0</div><div class="l">Accounts, cloud proxies, or telemetry</div></div>
-    </div>
-
-    <div class="trio rv">
-      <div>
-        <h3><i class="ic" data-i="user-circle-dashed"></i>Bring your own logins</h3>
-        <p>No sign-in, no token markup, no subscription gate. Your agents use the exact plans and CLIs already on your machine.</p>
-      </div>
-      <div>
-        <h3><i class="ic" data-i="lock-simple"></i>Private &amp; local-first</h3>
-        <p>Zero telemetry. Git, <code class="mono">gh</code>, and <code class="mono">glab</code> run locally; hooks and browser tools speak over a token-scoped local socket.</p>
-      </div>
-      <div>
-        <h3><i class="ic" data-i="code"></i>MIT open source</h3>
-        <p>Built in the open with Rust, <a class="ul" href="https://github.com/emilk/egui" target="_blank" rel="noopener noreferrer">egui</a>, alacritty_terminal, and wry (WebKit, WebView2, WebKitGTK).</p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<!-- ============================================================ 5. INSTALL + COMPACT SHORTCUTS & FAQ -->
-<section class="sec" id="install">
-  <div class="wrap">
-    <div class="sec-head rv">
-      <div class="eyebrow"><i class="ic" data-i="download-simple"></i>Install</div>
-      <h2>Ready in <span class="q">under a minute.</span></h2>
-      <p class="sub">Automatic updates for the macOS app, Windows installer and Linux AppImage. Update the portable Windows ZIP, .deb and .rpm manually. Bring <code class="mono">claude</code>, <code class="mono">codex</code>, <code class="mono">agy</code>, <code class="mono">gemini</code>, or <code class="mono">opencode</code>.</p>
-    </div>
-
-    <div class="inst rv">
-      <div class="tabs-os" role="tablist" aria-label="Operating system">
-        <button type="button" role="tab" id="tab-mac" aria-controls="os-mac" aria-selected="true"><i class="ic" data-i="apple-logo"></i>macOS</button>
-        <button type="button" role="tab" id="tab-win" aria-controls="os-win" aria-selected="false"><i class="ic" data-i="windows-logo"></i>Windows</button>
-        <button type="button" role="tab" id="tab-linux" aria-controls="os-linux" aria-selected="false"><i class="ic" data-i="linux-logo"></i>Linux</button>
-        <span class="ver" data-version>Latest</span>
-      </div>
-
-      <div class="pane-os" role="tabpanel" id="os-mac" aria-labelledby="tab-mac">
-        <div class="step"><span class="no">1</span><div>
-          <h3>One-line install <span>recommended · Apple Silicon &amp; Intel</span></h3>
-          <p>Verifies SHA-256 and installs directly into <b>/Applications</b> (macOS 12+).</p>
-          <div class="cmd"><span class="ps">$</span><code id="cmd-mac">curl -fsSL https://raw.githubusercontent.com/ilhamnadhif/ternarycode/main/scripts/install.sh | bash</code><button class="copy" type="button" data-copy="cmd-mac"><i class="ic" data-i="copy"></i><span>Copy</span></button></div>
-        </div></div>
-        <div class="step"><span class="no">2</span><div>
-          <h3>Or download the universal .dmg</h3>
-          <div class="dls"><a class="dl-b" data-asset="dmg" href="https://github.com/ilhamnadhif/ternarycode/releases/latest"><i class="ic" data-i="download-simple"></i><span class="t"><b>TernaryCode.dmg</b><span data-size>Universal (Apple Silicon + Intel)</span></span></a></div>
-          <p class="note-sm"><i class="icf" data-i="warning"></i>Builds are ad-hoc signed; for the .dmg use <b>Privacy &amp; Security → Open Anyway</b>, or use the command above.</p>
-        </div></div>
-      </div>
-
-      <div class="pane-os" role="tabpanel" id="os-win" aria-labelledby="tab-win" hidden>
-        <div class="step"><span class="no">1</span><div>
-          <h3>Download for Windows <span>x64 · Windows 10/11</span></h3>
+        <div class="pane-os" role="tabpanel" id="os-android" aria-labelledby="tab-android">
+          <h3>TernaryCode Mobile <span>Android companion</span></h3>
+          <p>Keep the desktop app running. Pair over the same Wi-Fi or your own tunnel from <b>Settings → Phone</b>.</p>
           <div class="dls">
-            <a class="dl-b hi" data-asset="win-setup" href="https://github.com/ilhamnadhif/ternarycode/releases/latest"><i class="ic" data-i="download-simple"></i><span class="t"><b>Installer (.exe)</b><span data-size>x64</span></span></a>
-            <a class="dl-b" data-asset="win-zip" href="https://github.com/ilhamnadhif/ternarycode/releases/latest"><i class="ic" data-i="file-zip"></i><span class="t"><b>Portable (.zip)</b><span data-size>x64</span></span></a>
-          </div>
-          <p class="note-sm"><i class="icf" data-i="warning"></i>SmartScreen may prompt once on unsigned builds: choose <b>More info → Run anyway</b>.</p>
-        </div></div>
-      </div>
-
-      <div class="pane-os" role="tabpanel" id="os-linux" aria-labelledby="tab-linux" hidden>
-        <div class="step"><span class="no">1</span><div>
-          <h3>Pick your package <span>glibc 2.28+ · WebKitGTK 4.1 for Browser panel</span></h3>
-          <div class="linux">
-            <div class="lx"><div class="w"><b>.deb</b><span>Debian, Ubuntu, Mint</span></div><div class="arch"><a data-asset="deb-x64" href="https://github.com/ilhamnadhif/ternarycode/releases/latest">x86_64</a><a data-asset="deb-arm" href="https://github.com/ilhamnadhif/ternarycode/releases/latest">ARM64</a></div></div>
-            <div class="lx"><div class="w"><b>.rpm</b><span>Fedora, RHEL, openSUSE</span></div><div class="arch"><a data-asset="rpm-x64" href="https://github.com/ilhamnadhif/ternarycode/releases/latest">x86_64</a><a data-asset="rpm-arm" href="https://github.com/ilhamnadhif/ternarycode/releases/latest">ARM64</a></div></div>
-            <div class="lx"><div class="w"><b>AppImage</b><span>Any distribution</span></div><div class="arch"><a data-asset="appimage-x64" href="https://github.com/ilhamnadhif/ternarycode/releases/latest">x86_64</a><a data-asset="appimage-arm" href="https://github.com/ilhamnadhif/ternarycode/releases/latest">ARM64</a></div></div>
-            <div class="lx"><div class="w"><b>.tar.gz</b><span>Portable archive</span></div><div class="arch"><a data-asset="tar-x64" href="https://github.com/ilhamnadhif/ternarycode/releases/latest">x86_64</a><a data-asset="tar-arm" href="https://github.com/ilhamnadhif/ternarycode/releases/latest">ARM64</a></div></div>
-          </div>
-        </div></div>
-      </div>
-
-      <div class="inst-f">
-        <span>Open any folder with <code class="mono">ternarycode .</code> or drag it onto the window.</span>
-        <span class="sp"></span>
-        <a href="https://github.com/ilhamnadhif/ternarycode/releases" data-release-link>Release notes</a>
-        <a href="https://github.com/ilhamnadhif/ternarycode#build-from-source" target="_blank" rel="noopener noreferrer">Build from source</a>
-      </div>
-    </div>
-
-    <!-- Compact collapsible extras (zero scroll bloat unless opened) -->
-    <div class="extras rv">
-      <details class="extra-box">
-        <summary>
-          <span class="ex-l"><i class="ic" data-i="keyboard"></i><span>Keyboard shortcuts</span><small>Every command is also in ⌘K</small></span>
-          <i class="ic ex-plus" data-i="plus"></i>
-        </summary>
-        <div class="extra-body">
-          <div class="keys-bar">
-            <div class="seg-os" role="group" aria-label="Keyboard layout">
-              <button type="button" data-keys="mac" aria-pressed="true">macOS</button>
-              <button type="button" data-keys="pc" aria-pressed="false">Windows &amp; Linux</button>
-            </div>
-            <span class="keys-note" id="keys-note"></span>
-          </div>
-          <div class="keygrid" id="keygrid"></div>
-        </div>
-      </details>
-
-      <details class="extra-box">
-        <summary>
-          <span class="ex-l"><i class="ic" data-i="question"></i><span>Quick FAQ</span><small>Pricing, privacy, agent configs &amp; accounts</small></span>
-          <i class="ic ex-plus" data-i="plus"></i>
-        </summary>
-        <div class="extra-body faq-compact">
-          <div>
-            <h4>Is TernaryCode completely free?</h4>
-            <p>Yes — MIT licensed with no paid tier, no login, and no telemetry. You only use the agent subscriptions you already pay for.</p>
-          </div>
-          <div>
-            <h4>Will it touch my existing agent settings?</h4>
-            <p>No. Hooks are injected per launch and extra accounts live in isolated <code class="mono">0o700</code> folders. Optional global hook installs in <b>Settings → Agents</b> show an exact preview and clean uninstall.</p>
-          </div>
-          <div>
-            <h4>How does dictation work?</h4>
-            <p>On macOS, you can review a transcript before adding it to your draft. Speech recognition runs on your device when available. Otherwise Apple may process the audio. On Windows, the microphone opens Windows voice typing.</p>
-          </div>
-          <div>
-            <h4>Does any code leave my machine?</h4>
-            <p>Never through TernaryCode. It only checks GitHub for updates (toggleable). Git, CI logs, and your agents talk straight to the providers you already trust.</p>
+            <a class="dl-b" href="https://github.com/ilhamnadhif/ternarycode-mobile/releases/latest" data-apk><i data-i="download-simple"></i><span><b>Universal APK</b><span data-size>Android</span></span></a>
+            <a class="inline" href="https://github.com/ilhamnadhif/ternarycode-mobile/releases/latest" data-all-builds hidden>All Android builds <i data-i="arrow-up-right"></i></a>
           </div>
         </div>
-      </details>
-    </div>
-  </div>
-</section>
+        <div class="inst-f">
+          <span>Desktop <span data-version></span></span>
+          <a href="https://github.com/ilhamnadhif/ternarycode/releases">Release notes</a>
+          <a href="https://github.com/ilhamnadhif/ternarycode#build-from-source">Build from source</a>
+        </div>
+        <div class="inst-f android">
+          <span>Android <span data-mobile-version></span></span>
+          <a href="https://github.com/ilhamnadhif/ternarycode-mobile/releases">Release notes</a>
+          <a href="https://github.com/ilhamnadhif/ternarycode-mobile">Source code</a>
+        </div>
+      </div>
 
-<!-- ============================================================ 6. FINAL CTA -->
-<section class="final">
-  <div class="field" id="field-final" aria-hidden="true"></div>
-  <div class="wrap rv">
-    <img class="final-icon" src="assets/img/icon.svg" alt="" width="64" height="64">
-    <h2>Your agents work in parallel.<br><span class="q">Now your workspace does too.</span></h2>
-    <div class="cta">
-      <a class="pb pb-pri" href="#install" data-cta-main><i class="ic" data-os-ic data-i="apple-logo"></i><span>Download for macOS</span></a>
-      <a class="pb pb-sec" href="https://github.com/ilhamnadhif/ternarycode" target="_blank" rel="noopener noreferrer"><i class="ic" data-i="github-logo"></i><span>Star on GitHub</span></a>
+      <div class="faq" id="native">
+        <details>
+          <summary>Which agents can I use?</summary>
+          <p>Open a native chat with Codex, Claude Code, Antigravity, OpenCode or GitHub Copilot. Sign in with the corresponding CLI. You can also run other command-line tools in a terminal tab.</p>
+        </details>
+        <details>
+          <summary>Where does my code go?</summary>
+          <p>TernaryCode is a native Rust app. It stores workspace settings locally and needs no TernaryCode account. Agents send prompts and relevant context to the providers you choose. Git and CI requests use your own GitHub or GitLab login.</p>
+        </details>
+        <details>
+          <summary>Can I use my phone without the Android app?</summary>
+          <p>Yes. Open the web companion from the pairing QR code on a trusted phone. Leave TernaryCode running on your computer and stay on the same Wi-Fi or use your own tunnel. Paired devices can see and edit unsent chat text. You can revoke access from the desktop.</p>
+        </details>
+        <details>
+          <summary>How do I start my first session?</summary>
+          <p>Drag a project folder onto the window, select <strong>Run agent</strong> and choose a provider. Type your request or attach files. Use the <a class="inline" href="https://github.com/ilhamnadhif/ternarycode#keyboard-shortcuts">keyboard shortcuts</a> to switch projects or jump to a waiting agent.</p>
+        </details>
+        <details>
+          <summary>Which keyboard shortcuts should I know?</summary>
+          <table class="keys">
+            <thead><tr><th>Action</th><th>macOS</th><th>Windows / Linux</th></tr></thead>
+            <tbody>
+              <tr><td>Command palette</td><td><kbd>⌘ K</kbd></td><td><kbd>Ctrl + Shift + K</kbd></td></tr>
+              <tr><td>Switch project</td><td><kbd>⌘ P</kbd></td><td><kbd>Ctrl + Shift + P</kbd></td></tr>
+              <tr><td>Next waiting agent</td><td><kbd>⌘ J</kbd></td><td><kbd>Ctrl + Shift + J</kbd></td></tr>
+              <tr><td>Run an agent</td><td><kbd>⇧ ⌘ A</kbd></td><td><kbd>Ctrl + Shift + A</kbd></td></tr>
+              <tr><td>Show changes</td><td><kbd>⇧ ⌘ R</kbd></td><td><kbd>Ctrl + Shift + R</kbd></td></tr>
+              <tr><td>Split right</td><td><kbd>⌘ D</kbd></td><td><kbd>Ctrl + Shift + D</kbd></td></tr>
+              <tr><td>Split down</td><td><kbd>⇧ ⌘ D</kbd></td><td><kbd>Ctrl + Shift + E</kbd></td></tr>
+            </tbody>
+          </table>
+        </details>
+      </div>
     </div>
-    <p class="cta-note">MIT open source · <span data-version>Latest release</span></p>
-  </div>
-</section>
-
+  </section>
 </main>
 
-<footer class="foot-site">
-  <div class="wrap foot-g">
-    <div>
-      <div class="brand"><img src="assets/img/icon.svg" alt="" width="20" height="20"><span>TernaryCode</span></div>
-      <p>Native Rust workspace for AI coding agents. Built with egui, alacritty_terminal, and wry. MIT licensed.</p>
-    </div>
-    <div>
-      <h4>Project</h4>
-      <ul>
-        <li><a href="https://github.com/ilhamnadhif/ternarycode" target="_blank" rel="noopener noreferrer">Source</a></li>
-        <li><a href="https://github.com/ilhamnadhif/ternarycode/releases" data-release-link>Releases</a></li>
-        <li><a href="https://github.com/ilhamnadhif/ternarycode/issues" target="_blank" rel="noopener noreferrer">Issues</a></li>
-        <li><a href="https://github.com/ilhamnadhif/ternarycode/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a></li>
-      </ul>
-    </div>
-    <div class="fam">
-      <h4>The Ternary family</h4>
-      <ul>
-        <li><a href="https://github.com/ilhamnadhif/ternarygrid" target="_blank" rel="noopener noreferrer">TernaryGrid <span>· SQL</span></a></li>
-        <li><a href="https://github.com/ilhamnadhif/ternarywire" target="_blank" rel="noopener noreferrer">TernaryWire <span>· API</span></a></li>
-        <li><a href="https://github.com/ilhamnadhif/ternaryshell" target="_blank" rel="noopener noreferrer">TernaryShell <span>· SSH</span></a></li>
-      </ul>
-    </div>
-  </div>
+<footer class="wrap">
+  <a class="brand" href="#top"><img src="assets/img/icon.svg" alt="" width="28" height="28">TernaryCode</a>
+  <nav aria-label="Project">
+    <a href="https://github.com/ilhamnadhif/ternarycode#quick-start">Documentation</a>
+    <a href="https://github.com/ilhamnadhif/ternarycode/blob/main/README.id.md" lang="id">Bahasa Indonesia</a>
+    <a href="https://github.com/ilhamnadhif/ternarycode/issues">Issues</a>
+    <a href="https://github.com/ilhamnadhif/ternarycode/blob/main/LICENSE">MIT License</a>
+  </nav>
 </footer>
 
-<script src="assets/icons.js"></script>
-<script src="assets/app.js"></script>
-<script src="assets/site.js"></script>
-<script src="assets/demo.js"></script>
+<dialog id="viewer" aria-label="Screenshot viewer">
+  <div class="viewer-tools">
+    <span aria-live="polite"></span>
+    <button type="button" id="previous" aria-label="Previous screenshot"><i data-i="arrow-right"></i></button>
+    <button type="button" id="next" aria-label="Next screenshot"><i data-i="arrow-right"></i></button>
+    <button type="button" id="close" aria-label="Close viewer" autofocus><i data-i="x"></i></button>
+  </div>
+  <div class="viewer-scroll"><button type="button" id="magnify" aria-label="Zoom in" aria-pressed="false"><img alt="" src="assets/img/icon.svg"></button></div>
+</dialog>
 </body>
 </html>
