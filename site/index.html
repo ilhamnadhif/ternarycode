@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>TernaryCode — Open-source workspace for AI coding agents</title>
-  <meta name="description" content="Run Codex, Claude Code and other AI agents across projects. Review Git changes, monitor CI and reply from Android. Free for macOS, Windows and Linux.">
+  <meta name="description" content="Run Codex and Claude Code in parallel, track subagents, review Git changes and monitor CI. Free for macOS, Windows and Linux with an Android companion.">
   <link rel="canonical" href="https://ilhamnadhif.github.io/ternarycode/">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#fafaf9">
@@ -42,7 +42,7 @@
         "@type": "SoftwareApplication",
         "@id": "https://ilhamnadhif.github.io/ternarycode/#workspace",
         "name": "TernaryCode",
-        "description": "Native Rust workspace for AI coding agents, terminals, Git reviews, CI monitoring and Jupyter notebooks.",
+        "description": "Native workspace for parallel AI coding agents, subagent reports, terminals, Git reviews, CI monitoring and Jupyter notebooks.",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "macOS, Windows, Linux",
         "url": "https://ilhamnadhif.github.io/ternarycode/",
@@ -50,6 +50,8 @@
         "license": "https://github.com/ilhamnadhif/ternarycode/blob/main/LICENSE",
         "image": "https://ilhamnadhif.github.io/ternarycode/assets/img/icon-180.png",
         "screenshot": [
+          "https://ilhamnadhif.github.io/ternarycode/assets/img/desktop/agents.webp",
+          "https://ilhamnadhif.github.io/ternarycode/assets/img/desktop/agent-report.webp",
           "https://ilhamnadhif.github.io/ternarycode/assets/img/desktop/chat.webp",
           "https://ilhamnadhif.github.io/ternarycode/assets/img/desktop/pipelines.webp",
           "https://ilhamnadhif.github.io/ternarycode/assets/img/desktop/notebook.webp"
@@ -108,9 +110,12 @@
   <section class="wrap desktop" id="workspace" aria-label="TernaryCode desktop demo" data-gallery>
     <div class="tour">
       <div class="choices" role="group" aria-label="Desktop views">
-        <a href="assets/img/desktop/chat.webp" data-shot="chat" aria-current="true"
+        <a href="assets/img/desktop/agents.webp" data-shot="agents" aria-current="true"
+           data-alt="Codex splits a pipeline review across three subagents. GitHub Actions tests are complete, while GitLab and search checks are running."
+           data-caption="One review, three subagents. Follow each task in the main chat."><i data-i="git-fork"></i><span>Multi-agent</span></a>
+        <a href="assets/img/desktop/chat.webp" data-shot="chat"
            data-alt="Codex reports two completed tasks beside six project sessions and four changed files."
-           data-caption="Follow delegated tasks in the main chat."><i data-i="chat-circle-dots"></i><span>Chat</span></a>
+           data-caption="Switch between projects and jump to chats that need your input."><i data-i="chat-circle-dots"></i><span>Chat</span></a>
         <a href="assets/img/desktop/waiting.webp" data-shot="waiting"
            data-alt="Codex requests permission to run migration tests in the warehouse project."
            data-caption="Review a command before it runs. This demo uses sample data."><i data-i="lock-simple"></i><span>Approvals</span></a>
@@ -130,10 +135,22 @@
       <button type="button" class="expand" data-zoom aria-label="Enlarge desktop demo"><i data-i="resize"></i></button>
     </div>
     <figure>
-      <div id="demo" class="screen" data-active="chat">
-        <a href="assets/img/desktop/chat.webp" data-image data-zoom aria-label="Enlarge desktop preview">
-          <img src="assets/img/desktop/chat.webp" width="2432" height="1560" fetchpriority="high" alt="Codex reports two completed tasks beside six project sessions and four changed files.">
+      <div id="demo" class="screen" data-active="agents">
+        <a href="assets/img/desktop/agents.webp" data-image data-zoom aria-label="Enlarge desktop preview">
+          <picture>
+            <source media="(max-width: 660px)" srcset="assets/img/desktop/agent-report.webp">
+            <img src="assets/img/desktop/agents.webp" width="2432" height="1560" fetchpriority="high" alt="Codex splits a pipeline review across three subagents. GitHub Actions tests are complete, while GitLab and search checks are running.">
+          </picture>
         </a>
+        <button class="spot agent-menu" data-go="agent-menu" aria-label="Show active agents and history"></button>
+        <button class="spot agent-dismiss" data-go="agents" aria-label="Close agent menu"></button>
+        <button class="spot task" data-go="agent-report" aria-label="Read the GitHub Actions test report"></button>
+        <button class="spot task" data-go="agent-gitlab" aria-label="Check the GitLab subagent’s progress"></button>
+        <button class="spot task" data-go="agent-search" aria-label="Check the search subagent’s progress"></button>
+        <button class="spot agent-prev" aria-label="Previous subagent" data-go="agent-search"></button>
+        <button class="spot agent-next" aria-label="Next subagent" data-go="agent-gitlab"></button>
+        <button class="spot agent-close" data-go="agents" aria-label="Close subagent details"></button>
+        <button class="spot delegated" data-go="agents" aria-label="Show the multi-agent demo"></button>
         <button class="spot needs" data-go="waiting" aria-label="Open the waiting session in the demo" title="Jump to the waiting session"></button>
         <button class="spot history" data-go="pipelines" aria-label="View CI history in the demo" title="View CI/CD"></button>
         <button class="spot account" data-go="usage" aria-label="Check account usage in the demo" title="Check usage"></button>
@@ -141,7 +158,7 @@
         <button class="spot cell" data-go="notebook" aria-label="Preview orders.ipynb in the demo" title="Preview orders.ipynb"></button>
         <button class="spot approve" data-go="allowed" aria-label="Simulate allowing migration tests once" title="Simulate Allow once"></button>
       </div>
-      <figcaption aria-live="polite"><span data-caption-text>Follow delegated tasks in the main chat.</span> <button type="button" class="inline" data-next data-go="waiting">Try an approval →</button></figcaption>
+      <figcaption aria-live="polite"><span data-caption-text>One review, three subagents. Follow each task in the main chat.</span> <button type="button" class="inline" data-next data-go="agent-report">Read a report →</button></figcaption>
     </figure>
   </section>
 
@@ -180,8 +197,8 @@
   <section id="highlights" class="wrap features">
     <h2>Inside the desktop app</h2>
     <div class="feature-list">
-      <article><i data-i="git-fork"></i><h3>Parallel sessions</h3>
-        <p>Give agents separate Git worktrees. Read their reports in the main chat and jump to sessions that need you.</p></article>
+      <article><i data-i="git-fork"></i><h3>Parallel agents</h3>
+        <p>Delegate up to eight tasks at once. Give agents separate Git worktrees and review their reports in the main chat.</p></article>
       <article><i data-i="terminal-window"></i><h3>Editor and terminal</h3>
         <p>Ask about selected lines of code. Open a shell, edit a Jupyter notebook or preview a PDF beside your chat.</p></article>
       <article><i data-i="git-pull-request"></i><h3>Git and CI/CD</h3>

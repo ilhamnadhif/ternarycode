@@ -113,7 +113,7 @@ h1 { font-size: clamp(43px, 5.08vw, 68px); }
   border-radius: 16px;
   box-shadow: var(--shadow), 0 0 0 1px var(--line);
 }
-.screen a, .screen img { border-radius: inherit; display: block; width: 100%; height: auto; cursor: zoom-in; }
+.screen a, .screen picture, .screen img { border-radius: inherit; display: block; width: 100%; height: auto; cursor: zoom-in; }
 .screen a:after {
   content: "";
   position: absolute;
@@ -127,9 +127,29 @@ h1 { font-size: clamp(43px, 5.08vw, 68px); }
   font-size: min(.92vw, 11.4px);
 }
 .spot { display: none; position: absolute; border-radius: 5px; }
+.no-js #demo .spot { display: none; }
 .spot:is(:hover,:focus-visible) { background: #498fff24; box-shadow: inset 0 0 0 1.5px #76afff; }
-.screen[data-active="chat"] :is(.needs,.account,.history,.diff,.cell),
+.screen[data-active="chat"] :is(.needs,.account,.history,.diff,.cell,.delegated),
+.screen[data-active="agents"] :is(.agent-menu,.task,.needs,.account,.history),
+.screen[data-active="agent-menu"] :is(.agent-dismiss,.task),
+.screen.inspecting :is(.task,.agent-menu,.agent-prev,.agent-next,.agent-close),
 .screen[data-active="waiting"] .approve { display: block; }
+.agent-menu, .agent-dismiss { left: 84.7%; top: 11.9%; width: 13.5%; height: 3.6%; }
+.task { left: 26.3%; width: 67.8%; height: 6.4%; }
+.task[data-go="agent-report"] { top: 32.6%; }
+.task[data-go="agent-gitlab"] { top: 40%; }
+.task[data-go="agent-search"] { top: 47.4%; }
+.screen[data-active="agent-menu"] .task { left: 68.5%; width: 29%; }
+.screen[data-active="agent-menu"] .task[data-go="agent-search"] { top: 20.6%; }
+.screen[data-active="agent-menu"] .task[data-go="agent-gitlab"] { top: 27.3%; }
+.screen[data-active="agent-menu"] .task[data-go="agent-report"] { top: 38.6%; }
+.inspecting .agent-menu { left: 52.6%; }
+.inspecting .task { left: 22.4%; width: 43.5%; margin-top: .55%; }
+.agent-prev, .agent-next, .agent-close { top: 11.9%; width: 2.3%; height: 3.6%; }
+.agent-prev { left: 89.9%; }
+.agent-next { left: 92.2%; }
+.agent-close { left: 95.7%; }
+.delegated { left: 23.5%; top: 23%; width: 49%; height: 5%; }
 .needs { top: 63%; left: 3%; width: 17.8%; height: 6.6%; }
 .account { top: .8%; left: 56%; width: 19.5%; height: 4%; }
 .history { top: .8%; left: 94%; width: 2.4%; height: 4%; }
@@ -245,9 +265,12 @@ html:has(dialog[open]) { overflow: hidden; }
   #viewer[data-device="workspace"] #magnify[aria-pressed="false"] img { max-width: 177vw; max-height: none; }
 }
 
-@media (max-width: 900px) {
+@media (max-width: 1000px) {
   .tour { justify-content: space-between; }
+  .expand { position: static; flex: none; }
   .desktop .choices a { font-size: 13px; padding-inline: 10px; gap: 5px; }
+}
+@media (max-width: 900px) {
   .mobile-grid { column-gap: 4%; grid-template-columns: 1fr 42%; }
   .mobile-links { font-size: 14px; gap: 14px; }
   .mobile .choices { margin-left: -8px; }
@@ -257,14 +280,15 @@ html:has(dialog[open]) { overflow: hidden; }
   .feature-list { grid-template-columns: repeat(2, 1fr); }
   .linux { grid-template-columns: 1fr; }
 }
+@media (max-width: 850px) {
+  .desktop .choices i { display: none; }
+}
 @media (max-width: 760px) {
   .tools .release { display: none; }
   .masthead { grid-template-columns: 1fr auto auto; min-height: 66px; }
   .tools { margin-left: 14px; }
   .desktop .choices { gap: 1px; }
   .desktop .choices a { padding-inline: 9px; }
-  .desktop .choices i { display: none; }
-  .expand { position: static; flex: none; }
   .mobile-grid { padding-block: 56px; }
   .mobile-links .button { padding-inline: 12px; }
   .tabs-os button { padding-inline: 13px; }
@@ -280,12 +304,33 @@ html:has(dialog[open]) { overflow: hidden; }
   .hero p { font-size: 16px; margin-block: 18px 24px; max-width: 39ch; }
   .hero br { display: none; }
   .button { font-size: 14px; padding: 0 13px; gap: 7px; }
-  .tour { margin-bottom: 8px; }
-  .desktop .choices { display: grid; grid-template-columns: repeat(3, 1fr); width: 100%; gap: 2px; }
+  .tour { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px; margin-bottom: 8px; }
+  .desktop .choices { display: contents; }
   .desktop .choices a { justify-content: center; min-height: 42px; padding: 8px 0; font-size: 13px; }
-  .expand { margin-left: 5px; background: var(--wash); }
+  .expand { justify-self: center; width: 100%; }
   .screen { border-radius: 8px; }
-  .screen[data-active] .spot { display: none; }
+  .screen[data-active] :is(.needs,.account,.history,.diff,.cell,.approve,.delegated,.agent-dismiss),
+  .screen.inspecting :is(.task,.agent-menu) { display: none; }
+  /* Frame the relevant panel of each 1216 × 780 capture. Zoom still opens the full workspace. */
+  .screen[data-active^="agent"] a { position: relative; overflow: hidden; aspect-ratio: 390 / 430; }
+  .screen[data-active^="agent"] a:after { display: none; }
+  .screen[data-active^="agent"] img { position: absolute; border-radius: 0; width: 311.8%; left: -209.5%; top: -19.8%; }
+  .screen[data-active="agents"] a { background: #121315; }
+  .screen[data-active="agents"] img { width: 217.2%; left: -45.7%; top: -13.8%; clip-path: inset(0 0 19%); }
+  .agent-menu { left: 68%; top: 0; width: 30%; height: 7%; }
+  .task { left: 3%; width: 94%; height: 9%; }
+  .task[data-go="agent-report"] { top: 28%; }
+  .task[data-go="agent-gitlab"] { top: 37.4%; }
+  .task[data-go="agent-search"] { top: 46.8%; }
+  .agent-prev, .agent-next, .agent-close { top: 0; width: 8%; height: 10%; }
+  .agent-prev { left: 70.5%; }
+  .agent-next { left: 78.5%; }
+  .agent-close { left: 88%; width: 12%; }
+  .screen[data-active="agent-menu"] img { width: 328.6%; left: -223%; top: -10%; clip-path: inset(16.4% 0 53.8%); }
+  .screen[data-active="agent-menu"] .task { left: 3%; width: 94%; height: 12%; }
+  .screen[data-active="agent-menu"] .task[data-go="agent-search"] { top: 30%; }
+  .screen[data-active="agent-menu"] .task[data-go="agent-gitlab"] { top: 43%; }
+  .screen[data-active="agent-menu"] .task[data-go="agent-report"] { top: 64%; }
   figcaption { font-size: 13px; margin-top: 12px; }
   figcaption button { padding-block: 6px; }
   .providers { gap: 14px 23px; margin: 32px auto 46px; }

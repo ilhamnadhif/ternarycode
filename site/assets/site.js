@@ -26,6 +26,45 @@
   // Native screenshots are links even if scripts, the viewer or GitHub are unavailable.
   const viewer = $('#viewer');
   const magnify = $('#magnify');
+  // A detail view keeps its parent tab selected so the gallery arrows still visit features.
+  const details = {
+    'agent-report': {
+      tab: 'agents', src: 'assets/img/desktop/agent-report.webp',
+      alt: 'The GitHub Actions subagent reports 12 passing tests in a read-only pane beside the main chat.',
+      caption: 'Read the test report while the other two subagents keep working.'
+    },
+    'agent-gitlab': {
+      tab: 'agents', src: 'assets/img/desktop/agent-gitlab.webp',
+      alt: 'The GitLab subagent has checked eight jobs and is comparing retry timestamps for the last one.',
+      caption: 'The GitLab subagent is checking the last of nine jobs.'
+    },
+    'agent-search': {
+      tab: 'agents', src: 'assets/img/desktop/agent-search.webp',
+      alt: 'The search subagent is testing mixed-case branch names and short commit hashes.',
+      caption: 'The third subagent tests how the filters handle unusual searches.'
+    },
+    'agent-menu': {
+      tab: 'agents', src: 'assets/img/desktop/agent-menu.webp',
+      alt: 'The Agents menu lists two running tasks under Active and the finished GitHub Actions check under History.',
+      caption: 'Open Agents to find running tasks and past reports.'
+    },
+    allowed: {
+      tab: 'waiting', src: 'assets/img/desktop/allowed.webp',
+      alt: 'Codex reports that all eight migration tests passed.',
+      caption: 'The agent reports the test results back in the same chat.'
+    }
+  };
+  const tasks = ['agent-report', 'agent-gitlab', 'agent-search'];
+  const steps = {
+    agents: ['Read a report →', 'agent-report'],
+    'agent-report': ['Check progress →', 'agent-gitlab'],
+    'agent-gitlab': ['Next subagent →', 'agent-search'],
+    'agent-search': ['See all agents →', 'agent-menu'],
+    'agent-menu': ['Back to tasks', 'agents'],
+    chat: ['Try an approval →', 'waiting'],
+    waiting: ['Allow once', 'allowed'],
+    allowed: ['Replay', 'waiting']
+  };
   let gallery;
   function zoom(on) {
     magnify.setAttribute('aria-pressed', String(on));
@@ -44,7 +83,8 @@
     if (gallery.id === 'workspace' && innerWidth < 690) {
       // Fit the selected panel on phones. The rest of the capture is available by panning.
       const key = $('#demo').dataset.active;
-      const center = { waiting: .64, allowed: .55, pipelines: .71, notebook: .48 }[key] || .49;
+      const center = key.startsWith('agent-') ? .83
+        : { agents: .56, waiting: .64, allowed: .55, pipelines: .71, notebook: .48 }[key] || .49;
       const src = img.src;
       preview.decode().then(() => {
         if (viewer.open && preview.src === src) setZoom(false, center, .5);
@@ -52,23 +92,31 @@
     }
   }
   function select(root, key) {
-    const allowed = key === 'allowed';
-    const link = $('.choices [data-shot="' + (allowed ? 'waiting' : key) + '"]', root);
+    const detail = root.id === 'workspace' && details[key];
+    const link = $('.choices [data-shot="' + (detail?.tab || key) + '"]', root);
     const image = $('[data-image]', root);
     $('.choices [aria-current]', root).removeAttribute('aria-current');
     link.setAttribute('aria-current', 'true');
-    image.href = allowed ? 'assets/img/desktop/allowed.webp' : link.href;
+    image.href = detail?.src || link.href;
+    // On phones the split view has a narrower chat column that fits the task list.
+    const compact = $('source', image);
+    if (compact) compact.srcset = key === 'agents' ? details['agent-report'].src : '';
     const img = $('img', image);
-    img.alt = allowed ? 'Codex reports that all eight migration tests passed.' : link.dataset.alt;
+    img.alt = detail?.alt || link.dataset.alt;
     img.src = image.href;
     if (root.id === 'workspace') {
-      $('#demo').dataset.active = key;
-      $('[data-caption-text]', root).textContent = allowed
-        ? 'The agent reports the test results back in the same chat.' : link.dataset.caption;
+      const demo = $('#demo');
+      demo.dataset.active = key;
+      const index = tasks.indexOf(key);
+      demo.classList.toggle('inspecting', index !== -1);
+      if (index !== -1) {
+        $('.agent-prev', demo).dataset.go = tasks[(index + tasks.length - 1) % tasks.length];
+        $('.agent-next', demo).dataset.go = tasks[(index + 1) % tasks.length];
+      }
+      $('[data-caption-text]', root).textContent = detail?.caption || link.dataset.caption;
       const next = $('[data-next]', root);
-      next.hidden = !['chat', 'waiting', 'allowed'].includes(key);
-      next.textContent = allowed ? 'Replay' : key === 'waiting' ? 'Allow once' : 'Try an approval →';
-      next.dataset.go = key === 'waiting' ? 'allowed' : 'waiting';
+      next.hidden = !steps[key];
+      if (steps[key]) [next.textContent, next.dataset.go] = steps[key];
     }
     if (viewer.open) updateViewer();
   }
@@ -89,6 +137,10 @@
     }
     root.onkeydown = event => {
       if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (root.id === 'workspace' && event.key === 'Escape' && $('#demo').dataset.active.startsWith('agent-')) {
+        select(root, 'agents');
+        $('[data-shot="agents"]', root).focus({ preventScroll: true });
+      }
       if (root.id === 'workspace' && event.key === 'j') {
         select(root, 'waiting');
         $('[data-next]', root).focus();
