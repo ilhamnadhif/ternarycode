@@ -295,6 +295,8 @@ pub struct ChatSession {
     pub handoff: HandoffGuard,
     pub interrupt_deadline: Option<Instant>,
     pub remote_draft: crate::companion::native::DraftVersion,
+    /// Some providers assign the first ID only after the user sends a prompt.
+    remote_initial_session: Option<(u64, String)>,
     pub composer_text: String,
     pub(crate) dictation: Option<crate::dictation::Dictation>,
     pub attachments: Vec<ChatAttachment>,
@@ -442,6 +444,7 @@ impl ChatSession {
             handoff: HandoffGuard::default(),
             interrupt_deadline: None,
             remote_draft: Default::default(),
+            remote_initial_session: None,
             composer_text: saved.map(|s| s.draft.clone()).unwrap_or_default(),
             attachments: Vec::new(),
             prompt_history: Vec::new(),
@@ -1096,6 +1099,22 @@ impl ChatSession {
         self.plan_dismissed = false;
     }
 
+    fn accept_provider_session(&mut self, id: String) {
+        if self.session_id.is_none() {
+            self.remote_initial_session = Some((self.driver_gen, id.clone()));
+        } else if self.session_id.as_ref() != Some(&id) {
+            self.remote_initial_session = None;
+        }
+        self.session_id = Some(id);
+    }
+
+    /// Keep the phone's draft, queue and history cursors valid when the current
+    /// driver names a new chat. Resuming a chat or switching IDs still invalidates them.
+    pub(crate) fn remote_session_key(&self) -> Option<&str> {
+        self.session_id.as_deref().filter(|id| !self.remote_initial_session.as_ref()
+            .is_some_and(|(generation, first)| *generation == self.driver_gen && first == id))
+    }
+
     pub fn apply_event(&mut self, event: ChatEvent) {
         match event {
             ChatEvent::Ready {
@@ -1113,7 +1132,7 @@ impl ChatSession {
                 self.sdk_syncing = false;
                 self.last_error = None;
                 if let Some(sid) = session_id {
-                    self.session_id = Some(sid);
+                    self.accept_provider_session(sid);
                 }
                 if !models.is_empty() {
                     self.models = models;
@@ -1157,7 +1176,7 @@ impl ChatSession {
                 }
             }
             ChatEvent::SessionId(sid) => {
-                self.session_id = Some(sid);
+                self.accept_provider_session(sid);
             }
             ChatEvent::Title(_) => {}
             ChatEvent::CommandsUpdated(cmds) => {

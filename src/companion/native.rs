@@ -5,6 +5,9 @@ use serde_json::{Value, json};
 use tc_chat::{ChatItem, PlanStepStatus, ToolStatus, TurnState};
 use tc_core::PaneId;
 
+mod queue;
+pub use queue::QueueRequest;
+
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct ProviderRequest {
     pane: PaneId,
@@ -83,9 +86,10 @@ pub(crate) fn question_id(generation: u64, request: &str, step: usize) -> String
 }
 
 // A revision changes on local edits as well as remote writes, including a send
-// which starts and ends empty. Do not derive the revision from text alone (ABA).
+// which starts and ends empty. A slow upload must also conflict if the user
+// switched conversations while both composers were empty.
 #[derive(Default)]
-pub struct DraftVersion(parking_lot::Mutex<(u64, String)>);
+pub struct DraftVersion(parking_lot::Mutex<(u64, String, String)>);
 
 impl DraftVersion {
     pub fn changed(&self, c: &ChatSession) -> bool {
@@ -93,13 +97,14 @@ impl DraftVersion {
         last.0 != 0 && last.1 != c.composer_text
     }
 
-    fn observe(&self, text: &str, force: bool) -> u64 {
-        let mut last = self.0.lock();
-        if force || last.0 == 0 || last.1 != text {
-            last.0 = (last.0 + 1).max(chrono::Utc::now().timestamp_micros() as u64);
-            text.clone_into(&mut last.1);
+    fn observe(&self, text: &str, thread: String, force: bool) -> u64 {
+        let (revision, previous, session) = &mut *self.0.lock();
+        if force || *revision == 0 || previous != text || *session != thread {
+            *revision = (*revision + 1).max(chrono::Utc::now().timestamp_micros() as u64);
+            text.clone_into(previous);
+            *session = thread;
         }
-        last.0
+        *revision
     }
 }
 
@@ -111,7 +116,7 @@ fn shareable(text: &str, secrets: &[String]) -> bool {
 fn draft(c: &ChatSession, secrets: &[String], force: bool) -> Value {
     if c.queue_edit.is_some() { return Value::Null; }
     let text = &c.composer_text;
-    let revision = c.remote_draft.observe(text, force);
+    let revision = c.remote_draft.observe(text, thread_id(c), force);
     // Never send a clipped or redacted value back as an editable replacement.
     if !shareable(text, secrets) {
         return Value::Null;
@@ -119,8 +124,9 @@ fn draft(c: &ChatSession, secrets: &[String], force: bool) -> Value {
     json!({"version":revision,"text":text,"local_files":c.attachments.len()})
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Query {
+    QueueImage(usize, String),
     Before(u64),
     Message(u64),
 }
@@ -140,19 +146,19 @@ fn handle(value: impl std::hash::Hash) -> String {
 }
 
 fn thread_id(chat: &ChatSession) -> String {
-    handle((chat.driver_gen, &chat.session_id))
+    handle((chat.driver_gen, chat.remote_session_key()))
 }
 
 // Cursor IDs belong to one native session. Reject stale requests when the pane
 // switches sessions or is cleared while the phone is reading a previous page.
 pub(crate) fn read(chat: &ChatSession, secrets: &[String], thread: &str, query: Query) -> Option<Page> {
     if thread != thread_id(chat) { return None; }
-    let (Query::Before(id) | Query::Message(id)) = query;
-    let cursor = chat.items.iter().rposition(|item| item.id() == id)?;
-    let slice = match query {
-        Query::Before(_) => &chat.items[..cursor],
-        Query::Message(_) => &chat.items[cursor..=cursor],
+    let id = match &query {
+        Query::QueueImage(i, key) => return queue::images(chat, secrets, *i, key),
+        Query::Before(id) | Query::Message(id) => *id,
     };
+    let cursor = chat.items.iter().rposition(|item| item.id() == id)?;
+    let slice = if matches!(query, Query::Before(_)) { &chat.items[..cursor] } else { &chat.items[cursor..=cursor] };
     Some(page(slice, secrets, 96 * 1024))
 }
 
@@ -186,13 +192,16 @@ fn page(items: &[ChatItem], secrets: &[String], budget: usize) -> Page {
             ChatItem::UsageCard { title, subtitle, .. } => json!({"role":"note", "text":clean(&format!("{title} · {subtitle}"))}),
         };
         row["id"] = json!(item.id());
-        // Only sent, visible images get a stable, process-local handle. Never publish a
+        // Only visible images and managed uploads get a process-local handle. Never publish a
         // path, include draft images, or put image bytes in the live event stream.
-        if let ChatItem::User { attachments, .. } = item {
-            for (i, file) in attachments.iter().take(16).enumerate().filter(|(_, f)| f.is_image) {
+        if let ChatItem::User { attachments, .. } | ChatItem::Steer { attachments, .. } = item {
+            for (i, file) in attachments.iter().take(16).enumerate() {
+                let kind = if file.is_image { "images" }
+                    else if super::files::uploaded(&file.path, &file.display_name) { "uploads" }
+                    else { continue };
                 let id = handle(&file.path);
                 images.insert(id.clone(), file.path.clone());
-                row["images"][i.to_string()] = json!(id);
+                row[kind][i.to_string()] = json!(id);
             }
         }
         if row["role"] == "assistant" {
@@ -211,7 +220,7 @@ fn page(items: &[ChatItem], secrets: &[String], budget: usize) -> Page {
 // Bind a paired device's Resume action to the same session and queue head
 // it saw. Never expose attachment paths or use the clipped label as an ID.
 fn resume_token(chat: &ChatSession) -> Option<String> {
-    if chat.turn_state != TurnState::Idle || chat.queue_edit.is_some() || chat.steering_row().is_some() { return None; }
+    if chat.turn_state != TurnState::Idle || chat.pending_approval.is_some() || chat.queue_edit.is_some() || chat.steering_row().is_some() { return None; }
     let first = chat.queued_prompts.front()?;
     let paths: Vec<_> = first.attachments.iter().map(|file| &file.path).collect();
     Some(handle((thread_id(chat), chat.queued_prompts.len(), &first.text, paths)))
@@ -236,6 +245,9 @@ pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String], writable: bool) -
         })).collect();
     let queue: Vec<_> = chat.queued_prompts.iter().take(10).map(|q| clipped(&q.text, 256, secrets)).collect();
     json!({
+        "queue_rows":writable.then(|| queue::page(chat, secrets, 0)),
+        "steer_turn":writable.then(|| queue::turn_key(chat)),
+        "steer_files":writable, "steer_images":writable && chat.capabilities.supports_images,
         "queue_keys":(0..queue.len()).map(|i| queue_key(chat,i)).collect::<Vec<_>>(),
         "draft":writable.then(|| draft(chat, secrets, false)), "provider_picker":writable,
         "driver":chat.driver_gen, "context":{
@@ -328,7 +340,7 @@ impl App {
     }
 
     pub(crate) fn edit_companion_draft(&mut self, pane: PaneId, version: u64, text: String,
-        operation: &str, files: Vec<tc_chat::ChatAttachment>) -> Value
+        operation: &str, files: Vec<tc_chat::ChatAttachment>, turn: Option<&str>) -> Value
     {
         let unavailable = json!({"error":"Draft unavailable. Check the desktop composer."});
         if self.team.read_only(pane) { return unavailable; }
@@ -387,8 +399,15 @@ impl App {
                 }
                 self.chats.get_mut(&pane).unwrap().composer_text.clear();
             }
-            "steer" if c.attachments.is_empty() && c.steer_unavailable().is_none() && !text.trim().is_empty() && files.is_empty() => {
-                if !self.chat_steer(pane, text) { return unavailable; }
+            "steer" if c.attachments.is_empty() && turn.is_none_or(|key| key == queue::turn_key(c)) => {
+                if let Some(reason) = c.steer_prompt_blocker(&text, &files) {
+                    return json!({"error":reason});
+                }
+                c.attachments = files;
+                if !self.chat_steer(pane, text) {
+                    self.chats.get_mut(&pane).unwrap().attachments.clear();
+                    return unavailable;
+                }
             }
             _ => return json!({"error":"This action is no longer available."}),
         }
@@ -478,6 +497,24 @@ impl App {
 mod tests {
     use super::*;
     use tc_core::agent::AgentKind;
+
+    #[test]
+    fn first_provider_id_keeps_the_phone_thread_until_a_real_switch() {
+        let mut chat = ChatSession::new(AgentKind::Codex, None, None);
+        let initial = thread_id(&chat);
+        let empty = draft(&chat, &[], false);
+        for _ in 0..2 {
+            chat.apply_event(tc_chat::ChatEvent::SessionId("first".into()));
+            assert_eq!(thread_id(&chat), initial);
+            assert_eq!(draft(&chat, &[], false), empty);
+        }
+        chat.apply_event(tc_chat::ChatEvent::SessionId("other".into()));
+        let switched = thread_id(&chat);
+        assert_ne!(switched, initial);
+        assert_ne!(draft(&chat, &[], false), empty);
+        chat.driver_gen += 1;
+        assert_ne!(thread_id(&chat), switched);
+    }
 
     #[test]
     fn context_usage_separates_current_window_from_session_totals() {

@@ -67,7 +67,8 @@ pub enum CompanionCmd {
     SendInput { pane: PaneId, text: String, enter: bool },
     ReadChat { pane: PaneId, thread: String, query: native::Query, reply: watch::Sender<Option<native::Page>> },
     ChatProviders { request: native::ProviderRequest, reply: watch::Sender<serde_json::Value> },
-    EditDraft { pane: PaneId, version: u64, text: String, operation: String,
+    Queue { request: native::QueueRequest, files: Vec<tc_chat::ChatAttachment>, reply: watch::Sender<serde_json::Value> },
+    EditDraft { pane: PaneId, turn: Option<String>, version: u64, text: String, operation: String,
         files: Vec<tc_chat::ChatAttachment>, reply: watch::Sender<serde_json::Value> },
     ChatAction { pane: PaneId, action: String, value: String },
     MarkSeen(PaneId),
@@ -1250,7 +1251,7 @@ pub(crate) async fn dispatch_http_request(
             json(200, rx.borrow().to_string())
         }
         ("POST", "/api/project/history") => repository::dispatch(state, body).await,
-        ("POST", "/api/download" | "/api/upload" | "/api/draft" | "/api/chat/history") =>
+        ("POST", "/api/download" | "/api/upload" | "/api/draft" | "/api/chat/history" | "/api/chat/queue") =>
             files::dispatch(state, path, body, &dev_id).await,
         ("GET", "/api/state") => {
             state.ensure_fresh_snapshot().await;

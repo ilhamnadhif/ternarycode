@@ -2270,15 +2270,28 @@ impl App {
                 }
             }
             CompanionCmd::ReadChat { pane, thread, query, reply } => {
-                if !self.team.inline(pane) && self.panes.get(&pane).is_some_and(|p| p.is_companion_active() && p.mode == tc_core::model::PaneMode::Chat)
+                if !self.team.inline(pane)
+                    && (!matches!(query, crate::companion::native::Query::QueueImage(..)) || !self.team.read_only(pane))
+                    && self.panes.get(&pane).is_some_and(|p| p.is_companion_active() && p.mode == tc_core::model::PaneMode::Chat)
                     && let Some(chat) = self.chats.get(&pane)
                 {
                     let page = crate::companion::native::read(chat, &self.known_profile_secrets(), &thread, query);
                     let _ = reply.send(page);
                 }
             }
-            CompanionCmd::EditDraft { pane, version, text, operation, files, reply } => {
-                let result = self.edit_companion_draft(pane, version, text, &operation, files.clone());
+            CompanionCmd::Queue { request, files, reply } => {
+                let result = if reply.is_closed() { serde_json::Value::Null } else {
+                    self.companion_queue(request, files.clone())
+                };
+                if result["ok"] != true {
+                    for file in files { let _ = std::fs::remove_file(file.path); }
+                }
+                let _ = reply.send(result);
+            }
+            CompanionCmd::EditDraft { pane, turn, version, text, operation, files, reply } => {
+                let result = if reply.is_closed() { serde_json::Value::Null } else {
+                    self.edit_companion_draft(pane, version, text, &operation, files.clone(), turn.as_deref())
+                };
                 if result.get("draft").is_none() {
                     for file in files { let _ = std::fs::remove_file(file.path); }
                 }

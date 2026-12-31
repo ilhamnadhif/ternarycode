@@ -1,5 +1,5 @@
 //! Bounded, authenticated Companion transfers. A download names a published
-//! assistant link or sent image, never a path supplied by the HTTP client.
+//! project link, visible image or Companion upload, never a client-supplied path.
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -22,6 +22,8 @@ pub(super) struct Upload {
 struct Request {
     pane: PaneId,
     version: u64,
+    turn: Option<String>,
+    queue_key: Option<String>,
     text: String,
     operation: String,
     files: Vec<String>,
@@ -41,6 +43,17 @@ fn allowed(name: &str) -> bool {
         && matches!(name.rsplit_once('.').map(|(_, x)| x.to_ascii_lowercase()).as_deref(),
             Some("png"|"jpg"|"jpeg"|"gif"|"webp"|"pdf"|"csv"|"tsv"|"txt"|"md"|"json"|"zip"|
                 "doc"|"docx"|"xlsx"|"xls"|"pptx"|"mp3"|"mp4"|"wav"|"mov"|"html"|"svg"))
+}
+
+// Non-image attachments may point anywhere on the desktop. Only offer files
+// staged by Companion itself, with the exact original name, never draft paths.
+pub(super) fn uploaded(path: &Path, name: &str) -> bool {
+    path.parent().is_some_and(|p| p == crate::paths::data_dir().join("chat-attachments"))
+        && allowed(name) && path.file_name().and_then(|n| n.to_str())
+            .and_then(|file| file.strip_suffix(name)).is_some_and(|prefix| {
+                prefix.len() == 25 && prefix.as_bytes().as_chunks::<5>().0.iter().all(|chunk|
+                    chunk[4] == b'-' && chunk[..4].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
+            })
 }
 
 pub(super) fn links(text: &str) -> Vec<Value> {
@@ -159,7 +172,7 @@ impl Drop for StagedFiles {
 }
 
 fn save_files(state: &ServerState, req: &Request, device: &str) -> Option<StagedFiles> {
-    if req.files.len() > 8 || req.operation != "send" { return None; }
+    if req.files.len() > 8 { return None; }
     let dir = crate::paths::data_dir().join("chat-attachments");
     std::fs::create_dir_all(&dir).ok()?;
     let mut total = 0;
@@ -188,7 +201,9 @@ async fn route(state: &Arc<ServerState>, path: &str, body: &[u8], device: &str) 
     if matches!(path, "/api/download" | "/api/chat/history") {
         let root = state.history.read().roots.get(&req.pane)?.clone();
         let history = path == "/api/chat/history";
-        let query = if history { native::Query::Before(req.message) } else { native::Query::Message(req.message) };
+        let query = if history { native::Query::Before(req.message) }
+            else if let Some(key) = req.queue_key { native::Query::QueueImage(req.message.try_into().ok()?, key) }
+            else { native::Query::Message(req.message) };
         let (reply, mut rx) = watch::channel(None);
         state.tx.send(AppMsg::Companion(CompanionCmd::ReadChat { pane:req.pane, thread:req.thread, query, reply })).ok()?;
         state.ctx.request_repaint();
@@ -200,13 +215,17 @@ async fn route(state: &Arc<ServerState>, path: &str, body: &[u8], device: &str) 
         static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
         let permit = if req.thumbnail { Some(DECODERS.acquire().await.ok()?) } else { None };
         if msg["role"] == "user" {
-            let id = msg["images"][req.index.to_string()].as_str()?;
+            let n = req.index.to_string();
+            let image = msg["images"][&n].as_str();
+            let id = image.or_else(|| msg["uploads"][&n].as_str())?;
             if id != req.id { return None; }
             let path = page.images.get(id)?.clone();
             let name = msg["files"][req.index].as_str()?.to_owned();
+            let is_image = image.is_some();
+            if !is_image && (req.thumbnail || !uploaded(&path, &name)) { return None; }
             return tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                transfer(&path, &name, req.offset, &req.checksum, req.thumbnail, true)
+                transfer(&path, &name, req.offset, &req.checksum, req.thumbnail, is_image)
             }).await.ok()?;
         }
         let url = msg["outputs"][req.index]["url"].as_str()?.to_owned();
@@ -214,6 +233,10 @@ async fn route(state: &Arc<ServerState>, path: &str, body: &[u8], device: &str) 
             let _permit = permit;
             read_chunk(&root, &url, req.offset, &req.checksum, req.thumbnail)
         }).await.ok()?;
+    }
+    let queue = path == "/api/chat/queue";
+    if !req.files.is_empty() && !matches!((queue, req.operation.as_str()), (true, "save") | (false, "send" | "steer")) {
+        return None;
     }
     let (req, mut staged) = if req.files.is_empty() { (req, StagedFiles::default()) } else {
         let server = state.clone();
@@ -224,14 +247,19 @@ async fn route(state: &Arc<ServerState>, path: &str, body: &[u8], device: &str) 
         }).await.ok()??
     };
     let (reply, mut rx) = watch::channel(Value::Null);
-    state.tx.send(AppMsg::Companion(CompanionCmd::EditDraft {
-        pane:req.pane, version:req.version, text:req.text, operation:req.operation, files:staged.0.clone(), reply
-    })).ok()?;
+    let command = if queue {
+        CompanionCmd::Queue { request:serde_json::from_slice(body).ok()?, files:staged.0.clone(), reply }
+    } else {
+        CompanionCmd::EditDraft {
+            pane:req.pane, turn:req.turn, version:req.version, text:req.text, operation:req.operation, files:staged.0.clone(), reply
+        }
+    };
+    state.tx.send(AppMsg::Companion(command)).ok()?;
     staged.0.clear();
     state.ctx.request_repaint();
     tokio::time::timeout(Duration::from_secs(8), rx.changed()).await.ok()?.ok()?;
     let result = rx.borrow().clone();
-    if result.get("draft").is_some() {
+    if result.get("draft").is_some() || (queue && result["ok"] == true) {
         let mut uploads = state.uploads.lock();
         for id in req.files { uploads.remove(&id); }
     }
@@ -260,6 +288,18 @@ mod tests {
         std::fs::write(&path, vec![b'B'; CHUNK + 8192]).unwrap();
         assert!(read_chunk(root, "report.txt", CHUNK, checksum, false).is_none());
         assert!(read_chunk(root, "report.txt", CHUNK, "", false).is_none());
+    }
+
+    #[test]
+    fn document_handles_only_cover_original_companion_uploads() {
+        let name = "notes.txt";
+        let dir = crate::paths::data_dir().join("chat-attachments");
+        let file = format!("{}-{name}", random_token(20));
+        assert!(uploaded(&dir.join(&file), name));
+        assert!(!uploaded(&dir.join(&file), "other.txt"));
+        assert!(!uploaded(&dir.join(name), name));
+        assert!(!uploaded(&dir.join("nested").join(&file), name));
+        assert!(!uploaded(&dir.join(format!("{}-.env", random_token(20))), ".env"));
     }
 
     #[test]
