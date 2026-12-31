@@ -2263,6 +2263,12 @@ impl App {
     /// Handles a remote command sent from a paired smartphone via the Mobile Companion API.
     pub fn handle_companion_cmd(&mut self, ctx: &egui::Context, cmd: CompanionCmd) {
         match cmd {
+            CompanionCmd::ChatProviders { request, reply } => {
+                if !reply.is_closed() {
+                    let result = self.companion_chat_providers(ctx, request);
+                    let _ = reply.send(result);
+                }
+            }
             CompanionCmd::ReadChat { pane, thread, query, reply } => {
                 if !self.team.inline(pane) && self.panes.get(&pane).is_some_and(|p| p.is_companion_active() && p.mode == tc_core::model::PaneMode::Chat)
                     && let Some(chat) = self.chats.get(&pane)

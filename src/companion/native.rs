@@ -5,6 +5,21 @@ use serde_json::{Value, json};
 use tc_chat::{ChatItem, PlanStepStatus, ToolStatus, TurnState};
 use tc_core::PaneId;
 
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct ProviderRequest {
+    pane: PaneId,
+    thread: String,
+    select: ProviderSelection,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+struct ProviderSelection {
+    provider: tc_core::agent::AgentKind,
+    profile: Option<String>,
+    model: Option<String>,
+    version: u64,
+}
+
 pub(super) fn clipped(text: &str, limit: usize, secrets: &[String]) -> String {
     let clean = redact_secrets(text, secrets);
     if clean.len() <= limit { return clean; }
@@ -222,8 +237,14 @@ pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String], writable: bool) -
     let queue: Vec<_> = chat.queued_prompts.iter().take(10).map(|q| clipped(&q.text, 256, secrets)).collect();
     json!({
         "queue_keys":(0..queue.len()).map(|i| queue_key(chat,i)).collect::<Vec<_>>(),
-        "draft":writable.then(|| draft(chat, secrets, false)),
-        "driver":chat.driver_gen, "context":{"used":chat.context_usage.used_tokens,"window":chat.context_usage.window_tokens,"total":chat.context_usage.session_total_tokens}, "has_turns":chat.has_turns,
+        "draft":writable.then(|| draft(chat, secrets, false)), "provider_picker":writable,
+        "driver":chat.driver_gen, "context":{
+            "used":chat.context_usage.used_tokens, "window":chat.context_usage.window_tokens,
+            "total":chat.context_usage.session_total_tokens, "input":chat.context_usage.session_input_tokens,
+            "output":chat.context_usage.session_output_tokens, "cached":chat.context_usage.session_cached_tokens,
+            "cost":chat.context_usage.session_cost_usd.map(tc_chat::format_cost_usd),
+            "protocol":chat.capabilities.protocol_label,
+        }, "has_turns":chat.has_turns,
         "editable_queue":chat.queued_prompts.iter().take(10)
             .map(|q| chat.queue_edit.is_none() && chat.steering_row().is_none() && q.attachments.is_empty() && q.text.len()<=256 && shareable(&q.text,secrets)).collect::<Vec<_>>(),
         "commands":chat.commands, "queue":queue, "bypass":tc_chat::is_bypass_mode(chat.agent, chat.mode.as_deref()),
@@ -244,7 +265,68 @@ pub(crate) fn snapshot(chat: &ChatSession, secrets: &[String], writable: bool) -
     })
 }
 
+impl ProviderSelection {
+    fn valid_target(&self) -> bool {
+        tc_chat::interactive(self.provider)
+            && crate::profiles::supports_profile(self.provider) == self.profile.is_some()
+            && self.profile.as_ref().is_none_or(|id| !id.is_empty())
+            && self.model.as_ref().is_none_or(|id| self.profile.is_some() && !id.is_empty())
+    }
+}
+
 impl App {
+    // Browsing uses the profile catalogs already in the snapshot. A selection
+    // is rechecked on the UI thread before the original driver is stopped.
+    pub(crate) fn companion_chat_providers(&mut self, ctx: &eframe::egui::Context, request: ProviderRequest) -> Value {
+        let ProviderRequest { pane, thread, select: pick } = request;
+        let changed = json!({"error":t("Session changed. Reopen the model picker.")});
+        let Some(source) = self.panes.get(&pane) else { return changed };
+        let Some(chat) = self.chats.get(&pane) else { return changed };
+        if self.team.read_only(pane) || self.team.inline(pane) || !source.is_companion_active()
+            || source.mode != tc_core::model::PaneMode::Chat || thread_id(chat) != thread
+            || chat.turn_state != TurnState::Idle || (!chat.driver_ready && source.rate_limit.is_none())
+            || !pick.valid_target()
+            || draft(chat, &self.known_profile_secrets(), false)["version"].as_u64() != Some(pick.version)
+        {
+            return changed;
+        }
+        let profiles = self.effective_profiles();
+        if chat.agent == pick.provider && self.resolved_pane_profile_id(source, chat.agent, &profiles) == pick.profile {
+            return changed;
+        }
+        if let Some((program, _)) = self.missing_agent(&self.preset_for_agent(pick.provider)) {
+            return json!({"error":tf("Install {} from Run agent first.", &[&program])});
+        }
+        if let Some(id) = &pick.profile {
+            let Some(profile) = profiles.iter().find(|pr| pr.agent == pick.provider && pr.id == *id && pr.enabled)
+                else { return changed };
+            if self.profiles_rt.get(id).is_some_and(|rt| !rt.is_ready(profile, std::time::Instant::now()))
+                || !self.launch_account_available(pick.provider, Some(id)) { return changed; }
+            if let Some(model) = &pick.model
+                && !self.chat_catalog_for_profile(pick.provider, id).is_some_and(|c| c.models.iter().any(|m| &m.id == model))
+            {
+                return json!({"error":t("Model unavailable for this account")});
+            }
+            self.switch_pane_profile_and_resume(ctx, pane, id, false);
+        } else {
+            self.switch_cli_chat(ctx, pane, pick.provider);
+        }
+        let Some(target) = self.chats.get(&pane) else { return changed };
+        if target.agent != pick.provider || self.panes.get(&pane)
+            .and_then(|p| self.resolved_pane_profile_id(p, target.agent, &profiles)) != pick.profile
+        {
+            return json!({"error":t("Could not switch account. Check the desktop session.")});
+        }
+        if let Some(model) = pick.model {
+            if !target.models.iter().any(|m| m.id == model) {
+                return json!({"error":t("Model unavailable for this account")});
+            }
+            self.chat_select_model(pane, model);
+        }
+        self.push_companion_now();
+        json!({"ok":true})
+    }
+
     pub(crate) fn edit_companion_draft(&mut self, pane: PaneId, version: u64, text: String,
         operation: &str, files: Vec<tc_chat::ChatAttachment>) -> Value
     {
@@ -396,6 +478,45 @@ impl App {
 mod tests {
     use super::*;
     use tc_core::agent::AgentKind;
+
+    #[test]
+    fn context_usage_separates_current_window_from_session_totals() {
+        let mut chat = ChatSession::new(AgentKind::Codex, None, None);
+        assert!(snapshot(&chat, &[], true)["context"]["cost"].is_null());
+        let usage = &mut chat.context_usage;
+        usage.used_tokens = 12;
+        usage.window_tokens = 50;
+        usage.session_input_tokens = 120;
+        usage.session_cached_tokens = 80;
+        usage.session_output_tokens = 9;
+        usage.session_total_tokens = 129;
+        usage.session_cost_usd = Some(0.012);
+        assert_eq!(snapshot(&chat, &[], true)["context"], json!({
+            "used":12, "window":50, "input":120, "cached":80, "output":9, "total":129,
+            "cost":"$0.012", "protocol":chat.capabilities.protocol_label
+        }));
+    }
+
+    #[test]
+    fn provider_selection_requires_a_matching_login_type_and_a_writable_chat() {
+        let mut pick = ProviderSelection { provider:AgentKind::Claude, profile:Some("work".into()),
+            model:Some("sonnet".into()), version:12 };
+        assert!(pick.valid_target());
+        pick.profile = None;
+        assert!(!pick.valid_target());
+        pick.provider = AgentKind::OpenCode;
+        assert!(!pick.valid_target());
+        pick.model = None;
+        assert!(pick.valid_target());
+        pick.provider = AgentKind::Custom;
+        assert!(!pick.valid_target());
+        pick.provider = AgentKind::Copilot;
+        pick.profile = Some("work".into());
+        assert!(!pick.valid_target());
+        let chat = ChatSession::new(AgentKind::Codex, None, None);
+        assert_eq!(snapshot(&chat, &[], false)["provider_picker"], false);
+        assert_eq!(snapshot(&chat, &[], true)["provider_picker"], true);
+    }
 
     #[test]
     fn paired_resume_rejects_stale_or_busy_queue_heads() {

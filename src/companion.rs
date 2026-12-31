@@ -66,6 +66,7 @@ pub enum QuickRemoteAction {
 pub enum CompanionCmd {
     SendInput { pane: PaneId, text: String, enter: bool },
     ReadChat { pane: PaneId, thread: String, query: native::Query, reply: watch::Sender<Option<native::Page>> },
+    ChatProviders { request: native::ProviderRequest, reply: watch::Sender<serde_json::Value> },
     EditDraft { pane: PaneId, version: u64, text: String, operation: String,
         files: Vec<tc_chat::ChatAttachment>, reply: watch::Sender<serde_json::Value> },
     ChatAction { pane: PaneId, action: String, value: String },
@@ -1236,6 +1237,18 @@ pub(crate) async fn dispatch_http_request(
     }));
 
     match (method, path) {
+        ("POST", "/api/chat/providers") => {
+            let Ok(request) = serde_json::from_slice::<native::ProviderRequest>(body) else {
+                return json(400, r#"{"error":"Invalid provider request."}"#.into());
+            };
+            let (reply, mut rx) = watch::channel(serde_json::Value::Null);
+            let _ = state.tx.send(AppMsg::Companion(CompanionCmd::ChatProviders { request, reply }));
+            state.ctx.request_repaint();
+            if !matches!(tokio::time::timeout(Duration::from_secs(8), rx.changed()).await, Ok(Ok(()))) {
+                return json(504, r#"{"error":"Check the current session before retrying."}"#.into());
+            }
+            json(200, rx.borrow().to_string())
+        }
         ("POST", "/api/project/history") => repository::dispatch(state, body).await,
         ("POST", "/api/download" | "/api/upload" | "/api/draft" | "/api/chat/history") =>
             files::dispatch(state, path, body, &dev_id).await,
