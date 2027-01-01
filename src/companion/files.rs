@@ -42,7 +42,8 @@ fn allowed(name: &str) -> bool {
         && !name.contains(['/', '\\', ':']) && !name.contains(char::is_control)
         && matches!(name.rsplit_once('.').map(|(_, x)| x.to_ascii_lowercase()).as_deref(),
             Some("png"|"jpg"|"jpeg"|"gif"|"webp"|"pdf"|"csv"|"tsv"|"txt"|"md"|"json"|"zip"|
-                "doc"|"docx"|"xlsx"|"xls"|"pptx"|"mp3"|"mp4"|"wav"|"mov"|"html"|"svg"))
+                "doc"|"docx"|"xlsx"|"xls"|"pptx"|"mp3"|"mp4"|"wav"|"mov"|"html"|"svg"|
+                "ipynb"|"rtf"|"odt"|"ods"|"odp"|"ppt"|"xml"|"webm"|"ogg"|"flac"|"tar"|"gz"))
 }
 
 // Non-image attachments may point anywhere on the desktop. Only offer files
@@ -201,7 +202,8 @@ async fn route(state: &Arc<ServerState>, path: &str, body: &[u8], device: &str) 
     if matches!(path, "/api/download" | "/api/chat/history") {
         let root = state.history.read().roots.get(&req.pane)?.clone();
         let history = path == "/api/chat/history";
-        let query = if history { native::Query::Before(req.message) }
+        let query = if history && req.operation == "message" { native::Query::Message(req.message) }
+            else if history { native::Query::Before(req.message) }
             else if let Some(key) = req.queue_key { native::Query::QueueImage(req.message.try_into().ok()?, key) }
             else { native::Query::Message(req.message) };
         let (reply, mut rx) = watch::channel(None);
@@ -300,6 +302,18 @@ mod tests {
         assert!(!uploaded(&dir.join(name), name));
         assert!(!uploaded(&dir.join("nested").join(&file), name));
         assert!(!uploaded(&dir.join(format!("{}-.env", random_token(20))), ".env"));
+    }
+
+    #[test]
+    fn web_and_desktop_agree_on_transfer_formats() {
+        let js = include_str!("web_files.js");
+        let formats = js.split_once("const extensions=\"").unwrap().1.split_once('"').unwrap().0;
+        for ext in formats.split_whitespace() {
+            assert!(allowed(&format!("file.{ext}")), "missing extension {ext}");
+        }
+        for name in [".env", "a.exe", "private.key", "dir/notes.txt", "test.js"] {
+            assert!(!allowed(name));
+        }
     }
 
     #[test]

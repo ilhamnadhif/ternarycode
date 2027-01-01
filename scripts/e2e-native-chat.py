@@ -454,7 +454,13 @@ print("你好，世界！ 🌏")
 ```"""))
             emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
             continue
+        if "long-export-case" in line:
+            emit(method="item/agentMessage/delta", params=dict(
+                delta="Audit log\n" + "策略 ".join(["OK"] * 3200) + "\nExport ready [Data](export.csv)"))
+            emit(method="turn/completed", params=dict(turn=dict(id="t1", status="completed")))
+            continue
         if "rich-case" in line:
+            emit(method="item/agentMessage/delta", params=dict(delta="Checking the build"))
             for n in range(65):
                 item = dict(type="commandExecution", id=f"cmd{n}", command=f"echo {n}", status="completed", exitCode=0)
                 emit(method="item/started", params=dict(item=item))

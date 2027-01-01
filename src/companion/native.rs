@@ -35,7 +35,12 @@ pub(super) fn clipped(text: &str, limit: usize, secrets: &[String]) -> String {
 pub(crate) fn agent_rows(tasks: Vec<crate::inline_agents::Task>, secrets: &[String]) -> Value {
     let mut budget = 96 * 1024usize;
     let parents = tasks.iter().filter_map(|task| task.parent_key.clone()).collect::<std::collections::HashSet<_>>();
-    Value::Array(tasks.into_iter().map(|mut task| {
+    // A long history must not crowd out the current turn. Allocate detail to
+    // active agents first, then recent history, preserving the timeline order.
+    let mut rows = vec![Value::Null; tasks.len()];
+    let mut priority: Vec<_> = tasks.into_iter().enumerate().rev().collect();
+    priority.sort_by_key(|(_, task)| !task.in_progress());
+    for (index, mut task) in priority {
         for value in [&mut task.title, &mut task.model, &mut task.brief, &mut task.question,
             &mut task.answer, &mut task.report, &mut task.response].into_iter()
             .chain(task.history.iter_mut().map(|(_, text)| text))
@@ -70,10 +75,12 @@ pub(crate) fn agent_rows(tasks: Vec<crate::inline_agents::Task>, secrets: &[Stri
             row["brief"] = json!("");
             row["report"] = json!(clipped(&task.report, 240, secrets));
             row["partial"] = json!(true);
+        } else {
+            budget -= size;
         }
-        budget = budget.saturating_sub(size);
-        row
-    }).collect())
+        rows[index] = row;
+    }
+    Value::Array(rows)
 }
 
 // A newly connected driver may reuse request IDs from a previous account.
@@ -177,11 +184,24 @@ fn page(items: &[ChatItem], secrets: &[String], budget: usize) -> Page {
                 "role":"user", "text":clean(text),
                 "files":attachments.iter().take(16).map(|f| clipped(&f.display_name, 180, secrets)).collect::<Vec<_>>()
             }),
-            ChatItem::Assistant { text, metrics, .. } => json!({
-                "role":"assistant", "text":clean(text), "tokens":metrics.as_ref().map(|m| m.total_tokens),
-                "ms":metrics.as_ref().and_then(|m| m.duration_ms),
-                "model":metrics.as_ref().and_then(|m| m.model_label.as_deref())
-            }),
+            ChatItem::Assistant { text, metrics, done, .. } => {
+                // A long reply can finish with the only link to a generated file.
+                // Keep the live stream small, but use the same link list as the
+                // authenticated, single-message download route.
+                let mut body = clipped(text, 96 * 1024, secrets);
+                let outputs = super::files::links(&body);
+                let partial = body.len() > budget && budget < 96 * 1024;
+                if partial {
+                    body.truncate(body.floor_char_boundary(budget));
+                    body.push('…');
+                }
+                json!({
+                    "role":"assistant", "text":body, "done":done, "tokens":metrics.as_ref().map(|m| m.total_tokens),
+                    "outputs":outputs, "expandable":partial && *done,
+                    "ms":metrics.as_ref().and_then(|m| m.duration_ms),
+                    "model":metrics.as_ref().and_then(|m| m.model_label.as_deref())
+                })
+            }
             ChatItem::ToolCall { title, target, status, diff, .. } => json!({
                 "diff":diff.as_deref().map(|d| clipped(d, 4096, secrets)),
                 "role":"tool", "text":clipped(title, 160, secrets), "target":clipped(target, 360, secrets),
@@ -203,9 +223,6 @@ fn page(items: &[ChatItem], secrets: &[String], budget: usize) -> Page {
                 images.insert(id.clone(), file.path.clone());
                 row[kind][i.to_string()] = json!(id);
             }
-        }
-        if row["role"] == "assistant" {
-            row["outputs"] = json!(super::files::links(row["text"].as_str().unwrap_or_default()));
         }
         // Push a boundary message to the next page instead of silently cutting it in half.
         let cost = row.to_string().len();
@@ -499,6 +516,21 @@ mod tests {
     use tc_core::agent::AgentKind;
 
     #[test]
+    fn active_agent_keeps_detail_when_history_exceeds_the_companion_budget() {
+        let tasks = (0..10).map(|i| serde_json::from_value(json!({
+            "key":format!("worker-{i}"), "provider":"codex", "native":false,
+            "title":"Check", "model":"", "brief":"", "question":"", "answer":"",
+            "report":"a".repeat(15000), "activity":[], "state":if i == 8 {"working"} else {"completed"}
+        })).unwrap()).collect();
+        let rows = agent_rows(tasks, &[]);
+        assert_eq!(rows[0]["partial"], true);
+        assert_eq!(rows[8]["key"], "worker-8");
+        assert_eq!(rows[8]["tone"], "live");
+        assert_eq!(rows[8]["report"].as_str().unwrap().len(), 15000);
+        assert_eq!(rows[9]["report"].as_str().unwrap().len(), 15000);
+    }
+
+    #[test]
     fn first_provider_id_keeps_the_phone_thread_until_a_real_switch() {
         let mut chat = ChatSession::new(AgentKind::Codex, None, None);
         let initial = thread_id(&chat);
@@ -623,6 +655,21 @@ mod tests {
         assert!(read(&c, &secrets, thread, Query::Before(404)).is_none());
         c.session_id = Some("other".into());
         assert!(read(&c, &secrets, thread, Query::Message(1)).is_none());
+    }
+
+    #[test]
+    fn long_reply_publishes_the_same_files_as_the_download_route() {
+        let mut c = ChatSession::new(AgentKind::Codex, None, None);
+        c.items.push(ChatItem::Assistant { id:7, done:true, metrics:None,
+            text:format!("{} secret-value [Report](reports/final.pdf)", "海".repeat(10_000)) });
+        let secrets = ["secret-value".into()];
+        let tail = page(&c.items, &secrets, 24 * 1024);
+        let detail = read(&c, &secrets, &thread_id(&c), Query::Message(7)).unwrap();
+        assert_eq!(tail.items[0]["expandable"], true);
+        assert_eq!(tail.items[0]["outputs"][0]["name"], "final.pdf");
+        assert_eq!(tail.items[0]["outputs"], detail.items[0]["outputs"]);
+        assert!(!detail.items[0].to_string().contains("secret-value"));
+        assert!(detail.items[0]["text"].as_str().unwrap().contains("[Report]"));
     }
 
     #[test]

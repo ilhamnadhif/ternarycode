@@ -51,7 +51,7 @@ def main():
     fill = (ROOT / "scripts/build-fonts.py").read_text().split('FILL = """')[1].split('"""')[0].split()
     check_font(FONTS / "PhosphorFill.ttf", {k: codes[k] for k in fill}, fill)
 
-    js = (ROOT / "src/companion/web.js").read_text()
+    js = "\n".join(path.read_text() for path in (ROOT / "src/companion").glob("web*.js"))
     icons, _ = json.JSONDecoder().raw_decode(js.split("const icons=", 1)[1])
     refs = re.findall(r'(?:\bi\(|\b(?:icon|item)\("[^"]+",)"([A-Z_0-9]+)"', js)
     check_font(ROOT / "src/companion/icons.woff2", {k: ord(v) for k, v in icons.items()}, refs)

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
-<meta name="theme-color" content="#09090B" id="meta-theme-color">
+<meta name="theme-color" content="#0D0D0F" id="meta-theme-color">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>TernaryCode Companion</title>
@@ -62,13 +62,13 @@ function loadPrefs() {
   try {
     const raw = JSON.parse(localStorage.getItem(PREF_KEY) || "{}");
     return {
-      theme: raw.theme === "light" ? "light" : "dark",
+      theme: ["light","system"].includes(raw.theme) ? raw.theme : "dark",
       wrap: raw.wrap !== false,
       fontSize: typeof raw.fontSize === "number" && raw.fontSize >= 9 && raw.fontSize <= 22 ? raw.fontSize : 13,
-      chatSize: Math.min(22, Math.max(12, Number(raw.chatSize) || 15)),
+      chatSize: Math.min(22, Math.max(12, Number(raw.chatSize) || 16)),
     };
   } catch {
-    return { theme: "dark", wrap: true, fontSize: 13, chatSize: 15 };
+    return { theme: "dark", wrap: true, fontSize: 13, chatSize: 16 };
   }
 }
 const prefs = loadPrefs();
@@ -76,12 +76,15 @@ function savePrefs() {
   try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch {}
   applyPrefs();
 }
+const lightScheme = matchMedia("(prefers-color-scheme: light)");
+lightScheme.addEventListener?.("change", applyPrefs);
 function applyPrefs() {
-  document.documentElement.setAttribute("data-theme", prefs.theme);
+  const theme = prefs.theme === "system" ? (lightScheme.matches ? "light" : "dark") : prefs.theme;
+  document.documentElement.setAttribute("data-theme", theme);
   document.documentElement.style.setProperty("--term-size", prefs.fontSize + "px");
   document.documentElement.style.setProperty("--text", prefs.chatSize + "px");
   const meta = document.getElementById("meta-theme-color");
-  if (meta) meta.setAttribute("content", prefs.theme === "light" ? "#EDEDEF" : "#09090B");
+  if (meta) meta.setAttribute("content", theme === "light" ? "#E5E6E1" : "#0D0D0F");
 }
 applyPrefs();
 
@@ -94,7 +97,7 @@ let draftName = /iPhone|iPad/.test(navigator.userAgent) ? "iPhone" : /Android/.t
 
 // ── Reactive Application State ──
 let state = null;
-let tab = "projects"; // "projects" | "accounts"
+let tab = "projects";
 let selectedPaneId = null;
 let connected = false;
 let reconnecting = false;
@@ -132,7 +135,8 @@ function normalizeAgent(raw) {
   if (v.includes("devin")) return "devin";
   if (v.includes("claude")) return "claude";
   if (v.includes("codex") || v.includes("chatgpt") || v.includes("openai")) return "codex";
-  if (v.includes("opencode")) return "opencode";
+  if (v.includes("copilot")) return "copilot";
+  if (v.includes("opencode") || v.includes("open_code")) return "opencode";
   if (v.includes("antigravity") || v.includes("agy")) return "antigravity";
   if (v.includes("gemini")) return "gemini";
   return "shell";
@@ -147,6 +151,7 @@ function agentTile(agent, size) {
   if (k === "claude") inner = AG_CLAUDE_SVG;
   else if (k === "codex") inner = AG_CODEX_SVG;
   else if (k === "devin") inner = `<svg viewBox="45 45 336 336" fill="currentColor"><path d="M70 159.333V91.3471C70 88.3592 71.594 85.5983 74.1816 84.1044L133.043 50.1205C135.631 48.6265 138.819 48.6265 141.407 50.1205L200.269 84.1044C202.856 85.5983 204.45 88.3592 204.45 91.3471V126.068C204.708 137.606 210.806 148.734 221.531 154.926C232.256 161.117 244.942 160.834 255.063 155.289L285.132 137.929C287.719 136.435 290.907 136.435 293.495 137.929L352.357 171.913C354.944 173.406 356.538 176.167 356.538 179.155V247.123C356.538 250.111 354.944 252.872 352.357 254.366L293.495 288.35C290.907 289.844 287.719 289.844 285.132 288.35L255.306 271.13C245.146 265.456 232.344 265.117 221.534 271.358C210.809 277.55 204.711 288.678 204.453 300.215V334.926C204.453 337.914 202.859 340.675 200.271 342.169L141.41 376.153C138.822 377.647 135.634 377.647 133.046 376.153L74.1845 342.169C71.5969 340.675 70.0028 337.914 70.0028 334.926V266.959C70.0029 263.971 71.5969 261.21 74.1845 259.716L133.046 225.732C135.634 224.238 138.822 224.238 141.41 225.732L171.547 243.132C181.656 248.638 194.306 248.906 205.005 242.729C215.815 236.488 221.922 225.231 222.088 213.595C221.83 202.057 215.732 189.737 205.008 183.545C194.283 177.353 181.597 177.636 171.476 183.181L141.269 200.72C138.67 202.229 135.461 202.228 132.864 200.716L74.1576 166.562C71.5835 165.065 70 162.311 70 159.333Z"/></svg>`;
+  else if (k === "copilot") inner = i("GITHUB_LOGO");
   else if (k === "opencode") inner = AG_OPENCODE_SVG;
   else if (k === "antigravity") inner = `<img src="${AG_ANTIGRAVITY_URI}" alt="">`;
   else if (k === "gemini") inner = `<span class="c-accent">${ic("sparkle", "s12")}</span>`;
@@ -428,8 +433,8 @@ function renderTerminalHtml(raw, wrap) {
 // ── Network / API / Real-Time Stream (Cloudflare WS Hibernation + LAN SSE) ──
 function closeStreams() {
   if (wsPingTimer) { clearInterval(wsPingTimer); wsPingTimer = null; }
-  if (ws) { try { ws.onclose = null; ws.onerror = null; ws.close(); } catch {} ws = null; }
-  if (es) { try { es.close(); } catch {} es = null; }
+  if (ws) { try { ws.onopen = ws.onclose = null; ws.onerror = null; ws.close(); } catch {} ws = null; }
+  if (es) { try { es.onopen = es.onmessage = es.onerror = null; es.close(); } catch {} es = null; }
   if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
 }
 function clearAuth(isRevoked) {
@@ -447,13 +452,16 @@ function clearAuth(isRevoked) {
 async function api(subPath, opts = {}, quiet = false) {
   const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
   if (token) headers["Authorization"] = "Bearer " + token;
+  const auth = token;
   const res = await fetch(BASE + subPath, Object.assign({}, opts, { headers }));
+  if (auth !== token) throw Error("Device changed");
   if (res.status === 401) {
     clearAuth(true);
     throw new Error("Device token revoked");
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
+  if (auth !== token) throw Error("Device changed");
+  if (!res.ok || data.error) {
     const err = data.error || `HTTP ${res.status}`;
     if (!quiet) showToast(err);
     throw new Error(err);
@@ -497,17 +505,19 @@ async function doPair(code, deviceName) {
     render();
   }
 }
+let liveGeneration = 0;
 async function startLive() {
+  const generation = ++liveGeneration;
   if (!token) return;
   reconnecting = Boolean(state);
   try {
     const auth = token;
     const next = await api("/api/state");
-    if (!token || token !== auth) return;
+    if (!token || token !== auth || generation !== liveGeneration) return;
     applySnapshot(next);
     connectStream();
   } catch (e) {
-    if (!token) return;
+    if (!token || generation !== liveGeneration) return;
     connected = false;
     reconnecting = true;
     render();
@@ -524,7 +534,7 @@ function scheduleReconnect() {
 }
 function applySnapshot(nextSnap) {
   if (!nextSnap || typeof nextSnap !== "object") return;
-  state = nextSnap;
+  state = forNavigation(nextSnap);
   if(tab==="live" && !byId(selectedPaneId)){tab="projects";modal=null;full=false;}
   connected = true;
   receiveDrafts();
@@ -553,6 +563,7 @@ function connectStream() {
       render();
     };
     sock.onmessage = (ev) => {
+      if (ws !== sock) return;
       if (ev.data === "pong") return;
       try {
         const msg = JSON.parse(ev.data);
@@ -589,6 +600,7 @@ function connectStream() {
     }
   };
   es.onmessage = (ev) => {
+    if (es !== ev.target) return;
     try { applySnapshot(JSON.parse(ev.data)); } catch {}
   };
 }
@@ -614,12 +626,6 @@ function currentPane() {
 }
 function accountReady(p) {
   return p.enabled && p.signed_in === true && (p.state === "idle" || p.state === "running");
-}
-function healthyProfilesFor(pane) {
-  const cross = !state || state.cross_provider !== false;
-  return ((state && state.profiles) || [])
-    .filter((p) => accountReady(p) && p.id !== pane.profile && (cross || !pane.provider || p.provider === pane.provider))
-    .sort((a, b) => ((pane.provider && a.provider === pane.provider) ? 0 : 1) - ((pane.provider && b.provider === pane.provider) ? 0 : 1));
 }
 function copyText(text, label) {
   if (navigator.clipboard && navigator.clipboard.writeText) {

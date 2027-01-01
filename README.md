@@ -166,7 +166,9 @@ Live and background runs use the saved selection. With a selected model, automat
 
 Turn on **Settings → Phone**, scan the QR code, and follow native agent chats from your phone on the same Wi-Fi (or your own tunnel): live conversation, follow-ups and account switches. Questions, permission requests and plans appear as interactive cards. TernaryCode checks that a request is still current before applying your answer. Each phone gets its own revocable token.
 
-After updating TernaryCode on your computer, reload Companion on your phone. Open **Projects** to start or resume a session within a project or worktree, or **Accounts** to check quotas. Use the chat composer to choose an account, model, effort and permissions. Linked project files of supported types can be downloaded up to 12 MiB.
+After updating TernaryCode on your computer, reload Companion on your phone. Open **Projects** to find a session by status or **Settings → Accounts** to check quotas. In **Live**, choose a provider, account, model, effort and permissions. Open **Agents** in the main chat to follow delegated work and read reports.
+
+Use **Queue** to edit a follow-up and its attachments. When the provider supports **Steer**, you can send it to the running turn instead. Tap a shared image or file to preview it, or use the download button to save it on your phone. Supported downloads are limited to 12 MiB per file.
 
 **Paired devices can see and edit unsent chat text.** Drafts sync by session, including after a reconnect. If both sides changed the text, review the two versions before choosing one. Attachments stay on the device where you picked them until you send. Shell input and read-only branches are excluded. Only pair trusted devices.
 

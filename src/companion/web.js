@@ -1,6 +1,6 @@
 // Paired Companion UI. Embedded by src/companion.rs.
-const icons={"ARROWS_CLOCKWISE": "\ue094", "ARROWS_LEFT_RIGHT": "\ue0a0", "ARROW_BEND_UP_RIGHT": "\ue026", "ARROW_CLOCKWISE": "\ue036", "ARROW_COUNTER_CLOCKWISE": "\ue038", "ARROW_RIGHT": "\ue06c", "ARROW_UP": "\ue08e", "ARROW_UP_RIGHT": "\ue092", "AT": "\ue0ac", "CARET_DOWN": "\ue136", "CARET_LEFT": "\ue138", "CARET_RIGHT": "\ue13a", "CARET_UP": "\ue13c", "CHAT_CIRCLE": "\ue168", "CHAT_CIRCLE_DOTS": "\ue16c", "CHECK": "\ue182", "CHECKS": "\ue53a", "CHECK_CIRCLE": "\ue184", "CIRCLE": "\ue18a", "CLOCK": "\ue19a", "CLOCK_COUNTER_CLOCKWISE": "\ue1a0", "COMMAND": "\ue1c4", "COPY": "\ue1ca", "CORNERS_IN": "\ue1ce", "CORNERS_OUT": "\ue1d0", "DESKTOP": "\ue560", "DOTS_THREE": "\ue1fe", "DOWNLOAD_SIMPLE": "\ue20c", "EYE": "\ue220", "FILE": "\ue230", "FILE_ARROW_DOWN": "\ue232", "FILE_PDF": "\ue702", "FOLDER": "\ue24a", "FOLDERS": "\ue260", "GIT_BRANCH": "\ue278", "GIT_DIFF": "\ue27c", "GIT_FORK": "\ue27e", "HASH": "\ue2a2", "IMAGE": "\ue2ca", "LIGHTNING": "\ue2de", "LINK": "\ue2e2", "LIST_CHECKS": "\ueadc", "LOCK_SIMPLE": "\ue308", "MAGNIFYING_GLASS": "\ue30c", "MAP_TRIFOLD": "\ue31a", "MINUS": "\ue32a", "MOON": "\ue330", "NOTE_PENCIL": "\ue34c", "PAPERCLIP": "\ue39a", "PAUSE": "\ue39e", "PENCIL_SIMPLE": "\ue3b4", "PLUG": "\ue946", "PLUS": "\ue3d4", "QUEUE": "\ue6ac", "SHIELD_CHECK": "\ue40c", "SHIELD_WARNING": "\ue412", "STOP": "\ue46c", "TABLE": "\ue476", "TERMINAL_WINDOW": "\ueae8", "TEXT_ALIGN_LEFT": "\ue484", "TRAY": "\ue4aa", "TREE_STRUCTURE": "\ue67c", "USER_CIRCLE": "\ue4c4", "WARNING": "\ue4e0", "WARNING_CIRCLE": "\ue4e2", "WIFI_SLASH": "\ue4f2", "X": "\ue4f6", "X_CIRCLE": "\ue4f8"};
-const providers = {codex:"Codex", claude:"Claude Code", antigravity:"Antigravity", shell:"Shell"};
+const icons={"ARROWS_CLOCKWISE": "\ue094", "ARROWS_LEFT_RIGHT": "\ue0a0", "ARROWS_SPLIT": "\ued3c", "ARROW_BEND_UP_RIGHT": "\ue026", "ARROW_CLOCKWISE": "\ue036", "ARROW_COUNTER_CLOCKWISE": "\ue038", "ARROW_DOWN": "\ue03e", "ARROW_RIGHT": "\ue06c", "ARROW_UP": "\ue08e", "ARROW_UP_RIGHT": "\ue092", "AT": "\ue0ac", "CARET_DOWN": "\ue136", "CARET_LEFT": "\ue138", "CARET_RIGHT": "\ue13a", "CARET_UP": "\ue13c", "CHATS": "\ue17c", "CHAT_CIRCLE": "\ue168", "CHAT_CIRCLE_DOTS": "\ue16c", "CHECK": "\ue182", "CHECKS": "\ue53a", "CHECK_CIRCLE": "\ue184", "CIRCLE": "\ue18a", "CLOCK": "\ue19a", "CLOCK_COUNTER_CLOCKWISE": "\ue1a0", "COMMAND": "\ue1c4", "COPY": "\ue1ca", "CORNERS_IN": "\ue1ce", "CORNERS_OUT": "\ue1d0", "DESKTOP": "\ue560", "DOTS_THREE": "\ue1fe", "DOWNLOAD_SIMPLE": "\ue20c", "EYE": "\ue220", "FILE": "\ue230", "FILE_ARROW_DOWN": "\ue232", "FILE_PDF": "\ue702", "FOLDER": "\ue24a", "FOLDERS": "\ue260", "GEAR_SIX": "\ue272", "GITHUB_LOGO": "\ue576", "GIT_BRANCH": "\ue278", "GIT_DIFF": "\ue27c", "GIT_FORK": "\ue27e", "HASH": "\ue2a2", "IMAGE": "\ue2ca", "LIGHTNING": "\ue2de", "LINK": "\ue2e2", "LIST_CHECKS": "\ueadc", "LOCK_SIMPLE": "\ue308", "MAGNIFYING_GLASS": "\ue30c", "MAP_TRIFOLD": "\ue31a", "MINUS": "\ue32a", "MOON": "\ue330", "NOTE_PENCIL": "\ue34c", "PAPERCLIP": "\ue39a", "PAPER_PLANE_TILT": "\ue398", "PAUSE": "\ue39e", "PENCIL_SIMPLE": "\ue3b4", "PLUG": "\ue946", "PLUS": "\ue3d4", "PLUS_CIRCLE": "\ue3d6", "QUEUE": "\ue6ac", "SHIELD_CHECK": "\ue40c", "SHIELD_WARNING": "\ue412", "STOP": "\ue46c", "TABLE": "\ue476", "TERMINAL_WINDOW": "\ueae8", "TEXT_ALIGN_LEFT": "\ue484", "TRAY": "\ue4aa", "TREE_STRUCTURE": "\ue67c", "USERS_THREE": "\ue68e", "USER_CIRCLE": "\ue4c4", "WARNING": "\ue4e0", "WARNING_CIRCLE": "\ue4e2", "WIFI_SLASH": "\ue4f2", "X": "\ue4f6", "X_CIRCLE": "\ue4f8"};
+const providers = {codex:"Codex", claude:"Claude Code", antigravity:"Antigravity", opencode:"OpenCode", copilot:"GitHub Copilot", shell:"Shell"};
 const keys = {"Esc":"\x1b","Ctrl C":"\x03","Tab":"\t","↑":"\x1b[A","↓":"\x1b[B","←":"\x1b[D","→":"\x1b[C","Enter":"\r"};
 const drafts = new Map();
 let modal=null, full=false, provider="codex", opening=null, previous="projects";
@@ -13,8 +13,7 @@ const paneName = p => p.task || p.label || "Untitled";
 const agentName = p => providers[paneAgentKey(p)] || p.provider || "Agent";
 const accountName = p => profile(p.profile)?.name || p.profile || agentName(p);
 const attn = p => p.attention ?? (isUrgentPane(p) || p.status === "done");
-const busy = p => p.activity?.working || p.status === "running";
-const canSwitch = p => p.chat && p.supports_profiles && !p.read_only && !busy(p) && !p.prompt;
+const busy = p => !!(p.chat?.steer || p.activity?.working || p.status === "running");
 const empty = (svg,title,desc="") => `<div class="empty">${ic(svg)}<h2>${esc(title)}</h2>${esc(desc)}</div>`;
 const post = (path,payload={}) => api(path,{method:"POST",body:JSON.stringify(payload)});
 const input = (pane,action,text="",enter=false) => post(`/api/pane/${pane}/input`,{action,text,enter});
@@ -22,7 +21,7 @@ const projectList = () => state.projects.flatMap(p=>[p,...(p.worktrees||[]).map(
 function resetWorkspace(){
   modal=opening=selectedPaneId=null;
   for(const d of drafts.values())clearTimeout(d.timer);
-  drafts.clear();pendingConfig.clear();filesFor.clear();folded.clear();
+  drafts.clear();filesFor.clear();folded.clear();
   full=false;tab="projects";provider="codex";
 }
 function selectOpenedPane(){
@@ -154,14 +153,28 @@ let reading;
 function mergeTail(p){
   const c=p.chat;
   if(!c){reading=null;return;}
-  if(reading?.pane===p.id&&reading.thread===c.thread&&c.older){
+  const same=reading?.pane===p.id&&reading.thread===c.thread;
+  const expanded=same?reading.expanded:new Map();
+  const previous=same?new Map(reading.items.slice(-60).map(m=>[m.id,m])):null;
+  const tail=c.items.map(m=>{
+    const detail=expanded.get(m.id);
+    if(detail&&m.expandable&&detail.text.startsWith(m.text.slice(0,-1)))return detail;
+    expanded.delete(m.id);
+    const old=previous?.get(m.id);
+    if(old&&old.role===m.role&&old.text===m.text&&renderedMessages.has(old)&&
+        JSON.stringify(old.outputs)===JSON.stringify(m.outputs)){
+      renderedMessages.set(m,renderedMessages.get(old));
+    }
+    return m;
+  });
+  if(same&&c.older){
     const start=reading.items.findIndex(m=>m.id===c.items[0]?.id);
     if(start>=0){
-      reading.items=reading.items.slice(0,start).concat(c.items);
+      reading.items=reading.items.slice(0,start).concat(tail);
       return;
     }
   }
-  reading={pane:p.id,thread:c.thread,items:c.items,older:c.older};
+  reading={pane:p.id,thread:c.thread,expanded,items:tail,older:c.older};
 }
 async function earlier(){
   const r=reading;
@@ -200,83 +213,97 @@ function agentState(task){
 function taskRows(tasks){
   const done=tasks.filter(a=>a.tone==="done").length;
   const rows=tasks.map(a=>B("agent-detail",agentTile(a.provider,19)+
-    g(clip(a.title)+'<small>'+esc(a.workspace||a.kind)+
+    g(clip(agentTitle(a))+'<small>'+esc(a.workspace||a.kind||providers[normalizeAgent(a.provider)])+
     ' · '+agentState(a)+'</small>')+i("CARET_RIGHT"),"task-row",a.key)).join("");
   if(tasks.length===1)return rows;
   return '<details class="team" data-keep="agents-'+esc(tasks[0].key)+'"'+(done===tasks.length?"":" open")+'><summary>'+
     ic("right","s14 arrow")+'Delegated tasks · '+done+' of '+tasks.length+' completed</summary>'+rows+'</details>';
 }
 function taskDetail(p,m){
-  const tasks=p.chat?.thread===m.thread?p.chat.agents||[]:[];
+  const all=p.chat?.thread===m.thread?p.chat.agents||[]:[];
+  const tasks=m.pages?.includes(m.key)?m.pages.map(k=>all.find(a=>a.key===k)).filter(Boolean):all;
   const index=tasks.findIndex(a=>a.key===m.key), task=tasks[index], n=tasks.length;
   const nav=task&&n>1?'<small class="mono">'+(index+1)+' / '+n+'</small>'+
-    icon("agent-detail","CARET_LEFT","Previous task","",tasks[(index+n-1)%n].key)+
-    icon("agent-detail","CARET_RIGHT","Next task","",tasks[(index+1)%n].key):"";
-  const bar=icon("close-settings","X","Back to chat")+i("LOCK_SIMPLE")+g("Read only")+nav;
-  let body="";
+    B("agent-detail",i("CARET_LEFT"),"ic",tasks[index-1]?.key,"Previous task",index===0)+
+    B("agent-detail",i("CARET_RIGHT"),"ic",tasks[index+1]?.key,"Next task",index===n-1):"";
+  const bar=(m.back?icon("close-settings","CARET_LEFT","Back to agents"):"")+i("LOCK_SIMPLE")+g("Read only")+nav+
+    icon(m.back?"exit-agents":"close-settings","X","Back to chat");
+  let summary="",body="";
   if(task){
-    const provider=providers[task.provider]||task.provider;
-    const time=task.seconds==null?"":Math.floor(task.seconds/60)+":"+String(task.seconds%60).padStart(2,"0");
-    const parent=tasks.find(a=>a.key===task.parent_key);
-    const meta=[task.workspace,task.branch,task.model,time,task.usage].filter(Boolean).join(" · ");
+    const provider=providers[normalizeAgent(task.provider)]||task.provider;
+    const parent=all.find(a=>a.key===task.parent_key);
+    const meta=[agentMeta(task),task.model,task.tokens!=null?fmtTokens(task.tokens)+" tokens":task.usage].filter(Boolean).join(" · ");
     const turn=(fromParent,text)=>!text?"":fromParent?
       '<div class="row by parent"><span class="small">Main session</span>'+esc(agentName(p))+agentTile(paneAgentKey(p),17)+'</div><div class="bubble user">'+markdown(text)+'</div>':
       '<article class="answer"><div class="row by">'+agentTile(task.provider,17)+esc(provider)+'</div>'+markdown(text)+'</article>';
-    body='<small>'+esc(task.kind)+'</small><h2>'+esc(task.title)+'</h2>'+
-      row(agentState(task)+(meta?'<small class="clip">'+esc(meta)+'</small>':""))+
-      (parent?B("agent-detail",i("CARET_LEFT")+esc(parent.title),"task-row",parent.key):"")+
+    summary='<div class="task-summary"><h2>'+esc(agentTitle(task))+'</h2>'+
+      row(agentState(task)+'<small>'+esc(meta)+'</small>')+'</div>';
+    body=(parent?B("agent-detail",i("CARET_LEFT")+esc(agentTitle(parent)),"task-row",parent.key):"")+
+      (task.branch?row(i("GIT_BRANCH")+clip(task.branch),"mono"):"")+
       (task.visibility?'<small>'+esc(task.visibility)+'</small>':"")+
       (task.history||[]).map(([parent,text])=>turn(parent,text)).join("")+turn(true,task.brief);
-    if(task.activity.length)body+='<details class="steps" data-keep="activity-'+esc(task.key)+'"'+(task.tone==="live"?" open":"")+'><summary>'+
+    if(task.activity?.length)body+='<details class="steps" data-keep="activity-'+esc(task.key)+'"'+(task.tone==="live"?" open":"")+'><summary>'+
       ic("right","s14 arrow")+task.activity.length+(task.activity.length===1?" step":" steps")+'</summary><ol class="task-steps">'+task.activity.map(step=>
       '<li class="'+(step.failed?"issue":step.running?"working":"")+'">'+
       i(step.failed?"WARNING":step.running?"CLOCK":"CHECK")+'<span>'+esc(step.label)+'</span></li>').join("")+'</ol></details>';
     body+=turn(false,task.question)+turn(true,task.answer)+turn(false,task.response);
     if(task.report && task.report!==task.question)body+=task.response?
       '<article class="answer"><small>Report</small>'+markdown(task.report)+'</article>':turn(false,task.report);
-    if(task.partial)body+='<small>More detail on desktop</small>';
+    if(task.partial)body+='<small>Partial report. Open the main session on desktop for more.</small>';
+    if(!body)body=sub(taskPending(task)?"Waiting for the first update…":"No report was provided.");
   }else body=sub("This task is no longer available.");
   return '<section role="dialog" aria-modal="true" aria-label="Agent activity" class="sheet task-detail">'+
-    row(bar,"task-bar")+'<div class="scroll">'+body+'</div></section>';
+    row(bar,"task-bar")+summary+'<div class="scroll">'+body+'</div></section>';
 }
-function chatBody(p){
-  const c=p.chat, items=reading.items, parts=[];
+function chatRows(p,notice){
+  const c=p.chat, items=reading.items, rows=[];
+  const intro=[notice];
   const groups=new Map();
   for(const task of c.agents||[]){
     if(!groups.has(task.anchor))groups.set(task.anchor,[]);
     groups.get(task.anchor).push(task);
   }
-  if(reading.older)parts.push(`<button id="earlier" data-act="earlier">${reading.loading?"Loading…":reading.failed?"Retry loading earlier messages":"Load earlier messages"}</button>`);
+  if(reading.older)intro.push(`<button id="earlier" data-act="earlier">${reading.loading?"Loading…":reading.failed?"Retry loading earlier messages":"Load earlier messages"}</button>`);
   // A known anchor may still be on an older page. Render it only with its message.
   const earlier=[...groups].filter(([anchor])=>anchor==null||(!reading.older&&!items.some(m=>m.id===anchor))).flatMap(([,tasks])=>tasks);
-  if(earlier.length)parts.push('<small>Earlier tasks</small>'+taskRows(earlier));
-  for(let i=0;i<items.length;i++){
-    const m=items[i];
+  if(earlier.length)intro.push('<small>Earlier tasks</small>'+taskRows(earlier));
+  if(intro.some(Boolean))rows.push(["intro",intro.join("")]);
+  for(let index=0;index<items.length;index++){
+    const m=items[index],parts=[];
     parts.push(`<span id="msg-${m.id}"></span>`);
     if(m.role==="user"){
-      parts.push(`<div class="bubble user">${messageBody(m)}${(m.files||[]).map((f,j)=>m.images?.[j]?photo(m,j,f):`<div class="small">${esc(f)}</div>`).join("")}</div>`);
+      parts.push(`<div class="bubble user">${messageBody(m)}${messageFiles(m)}</div>`);
       if(groups.has(m.id)){parts.push(taskRows(groups.get(m.id)));groups.delete(m.id);}
     }else if(m.role==="assistant"){
       const stats=[m.model,m.ms?Math.round(m.ms/100)/10+"s":"",m.tokens?fmtTokens(m.tokens)+" tok":""].filter(Boolean).join(" · ");
-      parts.push(`<article class="answer"><div class="byline row by">${agentTile(paneAgentKey(p))}${esc(agentName(p))}<span class="small clip">${esc(stats)}</span>
-        <button class="ic copy" data-act="copy" data-id="${m.id}" aria-label="Copy response">${ic("copy")}</button></div>${messageBody(m)}${outputs(m)}</article>`);
+      // Only the turn's last reply gets metrics. Restored transcripts can lack
+      // metrics, so also recognize a completed reply at a turn boundary.
+      const final=m.done&&(m.tokens!=null||items[index+1]?.role==="user"||
+        (index===items.length-1&&!busy(p)&&!c.error));
+      parts.push('<article class="answer'+(final?' final':'')+'">'+messageBody(m)+
+        (m.expandable?B("expand-reply","Read more"+i("CARET_DOWN"),"chip blue",m.id):"")+messageFiles(m)+
+        row(g(sub(stats||agentName(p)))+icon("copy","COPY","Copy response","copy",m.id),"byline")+'</article>');
     }else if(m.role==="tool"){
       const tools=[m];
-      while(items[i+1]?.role==="tool")tools.push(items[++i]);
+      while(items[index+1]?.role==="tool")tools.push(items[++index]);
       const last=tools.at(-1), errors=tools.filter(x=>x.state==="failed").length;
       parts.push(`<details class="steps" data-keep="tools-${m.id}"><summary>${ic("right","s14 arrow")}${errors?`<span class="warn">${errors} failed · </span>`:""}${tools.length} step${tools.length===1?"":"s"} · <span class="clip">${esc(last.text)}</span></summary>
         ${tools.map(t=>`<div class="tool"><span class="${stInfo(t.state)[1]}">${esc(t.text)}</span> <span class="mono">${esc(t.target)}</span>${t.diff?diffView(t.diff):""}</div>`).join("")}</details>`);
     }else parts.push(`<div class="note ${m.role==="error"?"error":""}">${esc(m.text)}</div>`);
+    rows.push([m.id,parts.join("")]);
   }
+  const parts=[];
   if(c.plan.length||c.proposal){
-    parts.push(`<details class="box" data-keep="plan" open><summary>${ic("right","s14 arrow")}<b>Plan</b>${c.plan.length?`<span class="muted">${c.plan.filter(s=>s.status==="done").length} / ${c.plan.length}</span>`:""}</summary>
+    parts.push(`<details class="box" id="plan" data-keep="plan" open><summary>${ic("right","s14 arrow")}<b>Plan</b>${c.plan.length?`<span class="muted">${c.plan.filter(s=>s.status==="done").length} / ${c.plan.length}</span>`:""}</summary>
       ${markdown(c.proposal)}${c.plan.map(s=>`<div class="row">${ic(stInfo(s.status)[0],"s14 "+stInfo(s.status)[1])}${esc(s.label)}</div>`).join("")}
       ${c.can_implement&&!p.read_only?'<button class="btn" data-act="implement">Implement plan</button>':""}</details>`);
   }
   if(c.error&&items.at(-1)?.text!==c.error)parts.push(`<div class="note error">${esc(c.error)}</div>`);
-  if(busy(p))parts.push(`<div class="row small">${ic("notch","s14 spin running")} Working…</div>`);
-  if(!parts.length)parts.push(`<div class="empty">${agentTile(paneAgentKey(p))}<h2>${esc(agentName(p))}</h2>${esc(p.activity?.label||p.project_name)}</div>`);
-  return parts.join("");
+  if(busy(p))parts.push(`<div class="row small"><span class="spin"></span>Working…</div>`);
+  if(!rows.length&&!parts.length)parts.push(`<div class="empty">${agentTile(paneAgentKey(p))}<h2>${esc(agentName(p))}</h2>${esc(p.activity?.label||p.project_name)}</div>`);
+  if(c.error&&!busy(p)&&!p.read_only)parts.push(btn("retry","Retry"));
+  if(parts.length)rows.push(["footer",parts.join("")]);
+  return rows;
 }
 
 function questionCard(q,native){
@@ -296,7 +323,7 @@ function openSpawn(target){
   const all=projectList(), pr=all.find(t=>t.id===Number(target));
   if(!pr)return;
   const agent=paneAgentKey(currentPane()||{});
-  modal={type:"spawn",target:pr.id,agent:providers[agent]&&agent!=="shell"?agent:"codex",account:""};
+  modal={type:"spawn",target:pr.id,agent:types.includes(agent)?agent:"codex",account:""};
   refreshSessions(pr);
 }
 function refreshSessions(pr){
@@ -304,18 +331,37 @@ function refreshSessions(pr){
 }
 function settingsSheet(){
   const size=(key,title)=>`<div class="spread">${title}<div class="row"><button class="btn" data-act="smaller" data-id="${key}" aria-label="Decrease ${title}">−</button><span class="mono">${prefs[key]}px</span><button class="btn" data-act="larger" data-id="${key}" aria-label="Increase ${title}">+</button></div></div>`;
-  return `<div class="stack"><div class="row small">${ic("monitor")}${esc(hostTitle())}<span class="grow"></span>${connected?"Connected":"Reconnecting…"}</div>
-    <div class="spread">Appearance<button class="btn" data-act="toggle-theme">${ic("moon")} ${prefs.theme==="dark"?"Dark":"Light"}</button></div>
+  return `<div class="stack">
     ${size("chatSize","Chat text")}${size("fontSize","Terminal text")}
     <div class="spread">Wrap terminal lines<button class="btn" data-act="toggle-wrap">${prefs.wrap?"On":"Off"}</button></div>
-    <button class="btn danger" data-act="disconnect">Disconnect device</button></div>`;
+    </div>`;
+}
+// Refresh results and buttons around a sheet input without detaching it.
+// Refocusing a replaced input can close the phone keyboard or commit an IME
+// composition in the middle of a word.
+function patchSheetInput(el,html){
+  const input=el.querySelector("#search,#edit-text,#branch-name");
+  if(!input)return false;
+  const template=document.createElement("template");
+  template.innerHTML=html;
+  const next=template.content.querySelector("#"+input.id);
+  if(!next)return false;
+  const row=input.closest(".field")||input, replacement=next.closest(".field")||next;
+  if(!row.parentElement.matches(".scroll")||!replacement.parentElement.matches(".scroll"))return false;
+  if(input.id==="search"&&!input.composing&&input.value!==next.value)input.value=next.value;
+  input.readOnly=next.readOnly;
+  const title=template.content.querySelector(".sheet-title");
+  if(title)el.querySelector(".sheet-title").replaceWith(title);
+  while(row.nextSibling)row.nextSibling.remove();
+  while(replacement.nextSibling)row.parentElement.append(replacement.nextSibling);
+  return true;
 }
 function patch(el,html,key=""){
   if(!el||el._html===html&&el._key===key)return false;
   const keep=el._key===key;
   const details=new Map();
   const offsets=new Map();
-  if(keep&&el.id==="term-body")el.querySelectorAll(".message").forEach(msg=>{
+  if(keep&&el.classList.contains("entry"))el.querySelectorAll(".message").forEach(msg=>{
     const id=msg.parentElement.previousElementSibling?.id;
     msg.querySelectorAll(".rich-block pre,.table-scroll").forEach((block,j)=>{
       if(block.scrollLeft)offsets.set(id+"-"+j,block.scrollLeft);
@@ -323,7 +369,8 @@ function patch(el,html,key=""){
   });
   if(keep)el.querySelectorAll("details[data-keep]").forEach(d=>details.set(d.dataset.keep,d.open));
   const y=keep?el.scrollTop:0, x=keep?el.scrollLeft:0;
-  el.innerHTML=html;el._html=html;el._key=key;
+  if(el.id!=="overlay"||!keep||!patchSheetInput(el,html))el.innerHTML=html;
+  el._html=html;el._key=key;
   el.querySelectorAll("details[data-keep]").forEach(d=>{if(details.has(d.dataset.keep))d.open=details.get(d.dataset.keep);});
   if(offsets.size)el.querySelectorAll(".message").forEach(msg=>{
     const id=msg.parentElement.previousElementSibling?.id;
@@ -334,17 +381,39 @@ function patch(el,html,key=""){
   el.scrollTop=y;el.scrollLeft=x;
   return true;
 }
+// Keep older messages (including decoded images and scrolled code blocks)
+// mounted while the desktop streams a reply or updates quota.
+function patchChat(feed,rows){
+  const before=new Map([...feed.children].map(el=>[el._key,el]));
+  let cursor=feed.firstElementChild,changed=false;
+  for(const [key,part] of rows){
+    let node=before.get(key);
+    if(!node){
+      node=document.createElement("div");
+      node.className="entry";
+      feed.insertBefore(node,cursor);
+    }else if(node!==cursor)feed.insertBefore(node,cursor);
+    before.delete(key);
+    if(patch(node,part,key))changed=true;
+    cursor=node.nextElementSibling;
+  }
+  for(const node of before.values())node.remove();
+  return changed;
+}
 function scrollState(){
   const feed=$("term-body");
   if(feed&&$("latest"))$("latest").style.display=feed.scrollHeight-feed.clientHeight-feed.scrollTop>65?"flex":"none";
 }
 function fitInput(){
   const inp=$("prompt-input");
-  if(inp){inp.style.height="auto";inp.style.height=inp.scrollHeight+"px";}
+  if(!inp||inp._value===inp.value&&inp._width===inp.clientWidth)return;
+  const feed=$("term-body"),follow=feed.scrollHeight-feed.scrollTop-feed.clientHeight<65;
+  inp._value=inp.value;inp._width=inp.clientWidth;
+  inp.style.height="auto";inp.style.height=inp.scrollHeight+"px";
+  if(follow)feed.scrollTop=feed.scrollHeight;
+  scrollState();
 }
 const folder=()=>`<svg class="folder" viewBox="0 0 26 23" fill="none" aria-hidden="true"><path d="M1 5Q1 2 4 2H9L12 5H22Q25 5 25 8V17Q25 20 22 20H4Q1 20 1 17Z" fill="currentColor" opacity=".59"/><rect x="1" y="7" width="24" height="13.5" rx="2.7" fill="currentColor"/><path d="M2 8H24" stroke="#fff" opacity=".25"/></svg>`;
-const tabs=['Projects','Accounts'],navs=['FOLDERS','USER_CIRCLE'];
-
 const i=k=>`<i aria-hidden="true">${icons[k]||""}</i>`;
 const B=(act,html,cls="",id="",label="",off=false)=>`<button type="button" class="${cls}" data-act="${act}" data-id="${esc(id)}"${label?' aria-label="'+esc(label)+'"':""}${disabled(off)}>${html}</button>`;
 const icon=(act,k,label,cls="",id="")=>B(act,i(k),"ic "+cls,id,label);
@@ -354,26 +423,10 @@ const lbl=t=>`<div class="label">${esc(t)}</div>`, box=t=>`<div class="box">${t}
 const btn=(a,t,c="",id="",off=false)=>B(a,t,"btn "+c,id,"",off);
 const item=(a,k,t,id="",desc="",right=i("CARET_RIGHT"),off=false)=>B(a,(k?i(k):"")+g(esc(t)+(desc?sub(desc):""))+right,"item",id,"",off);
 const seg=(act,opts,key)=>`<div class="seg">${opts.map(([id,t])=>B(act,t,on(id===key),id)).join("")}</div>`;
-const folded=new Set(), pendingConfig=new Map(), filesFor=new Map();
+const folded=new Set(), filesFor=new Map();
+const modelProviders=Object.keys(providers).filter(k=>k!=="shell");
 const types=Object.keys(providers).slice(0,3);
 const providerTabs=(act,selected,shell=false)=>seg(act,(shell?types.concat("shell"):types).map(k=>[k,agentTile(k,20)+(k==="antigravity"?"Agy":k==="claude"?"Claude":providers[k])]),selected);
-function nav(){
-  const n=state.panes.filter(attn).length;
-  return tabs.map((t,j)=>`<button data-act="tab" data-tab="${t.toLowerCase()}" class="${on(t.toLowerCase()===tab)}"><span class="navicon">${i(navs[j])}${j===0&&n?`<span class="badge">${n>99?"99+":n}</span>`:""}</span>${t}</button>`).join("");
-}
-function topBar(){
-  const action=tab==="accounts"?icon("events","CLOCK_COUNTER_CLOCKWISE","Recent activity"):icon("search","MAGNIFYING_GLASS","Search");
-  return '<header>'+row(APP_LOGO+' TernaryCode','brand')+gap+
-    B("open-settings",`<span class="dot ${connected?'green':'amber'}"></span>`+clip(connected?state.host_os:"Reconnecting")+i("CARET_DOWN"),"host")+'</header>'+
-    row(g("<h1>"+tabs.find(t=>t.toLowerCase()===tab)+"</h1>")+action,"title");
-}
-function hit(p){
-  const a=effectivePaneStatus(p), running=busy(p)&&!p.rate_limit;
-  const stat=`<span class="stat ${stInfo(a)[1]}">${running?'<span class="spin"></span>':i(p.read_only?"LOCK_SIMPLE":attn(p)?"WARNING_CIRCLE":"CHECK_CIRCLE")}${esc(effectivePaneLabel(p))}</span>`;
-  const session=projectList().find(t=>t.id===p.project_id)?.sessions?.find(s=>s.live_pane===p.id);
-  return B("focus",agentTile(paneAgentKey(p),20)+g('<span class="clip name">'+esc(paneName(p))+'</span><small>'+stat+'<span class="sep">·</span>'+clip(p.profile?accountName(p):agentName(p))+'</small>')+
-    (p.id===selectedPaneId&&tab==="live"?i("CHECK"):`<time>${esc(session?.age==="live"?"":session?.age)}</time>`),"hit",p.id);
-}
 function tree(list){
   const seen=new Set();
   function walk(xs){
@@ -421,7 +474,7 @@ const usageSummary=a=>usageWindows(a).map(w=>w.label+" "+w.pct+"%").join(" · ")
 function accountPicker(p,m){
   const options=choices(p,m.agent).sort((a,b)=>Number(b.id===m.account)-Number(a.id===m.account));
   if(!options.length)return sub("No available accounts.");
-  return row(g("Account")+clip("Quota used"),"usage-heading")+options.map(a=>{
+  return searchBox("Find account")+row(g("Account")+clip("Quota used"),"usage-heading")+options.filter(a=>matches([a.id,a.name,a.account_hint].join(" "))).map(a=>{
     const selected=a.id===m.account, name=a.name||a.id;
     const hint=[a.account_hint,a.id].find(t=>t&&t!==name);
     const meters=usageWindows(a).map(({label,pct})=>
@@ -438,21 +491,21 @@ function meter(w){
     (pct==null?"":`<div class="rail"><div class="${pct>=90?'amber':'blue'}" style="width:${Math.max(0,Math.min(100,pct))}%"></div></div>`)+'</div>';
 }
 function accounts(){
-  return providerTabs("provider",provider)+sub("Auto-switch · "+state.failover_mode)+
-    (state.profiles.filter(a=>normalizeAgent(a.provider)===provider).map(a=>{
+  return searchBox("Find account")+providerTabs("provider",provider)+
+    (state.profiles.filter(a=>normalizeAgent(a.provider)===provider&&matches([a.id,a.name,a.account_hint].join(" "))).map(a=>{
       const [s,label]=ACCOUNT_MAP[a.state]||["idle",a.state];
       const panes=state.panes.filter(p=>p.profile===a.id);
       return '<section class="quota">'+row(agentTile(provider)+g('<b class="clip">'+esc(a.name)+'</b>')+sub(a.plan_type)+`<span class="stat ${stInfo(s)[1]}">${esc(label)}</span>`)+
         sub([a.account_hint,a.tokens_in+a.tokens_out?fmtTokens(a.tokens_in+a.tokens_out)+" tok":""].filter(Boolean).join(" · "))+
         (meter(a.window_5h)+meter(a.window_weekly)||sub(a.quota_pct!=null?usedPercent(100-a.quota_pct)+"% used":"Usage unavailable"))+
         panes.map(p=>B("focus",clip(p.project_name+" / "+paneName(p))+i("ARROW_UP_RIGHT"),"chip blue",p.id)).join("")+'</section>';
-    }).join("")||empty("user","No connected accounts","Add accounts in desktop settings."));
+    }).join("")||empty("user","No matching accounts","Add accounts in desktop settings."));
 }
 
 // One write in flight per pane. Keep edits typed during a round trip and
 // reconcile echoed snapshots only after the desktop replies with its revision.
 function draftFor(id){
-  if(!drafts.has(id))drafts.set(id,{version:0,text:"",base:"",dirty:false});
+  if(!drafts.has(id))drafts.set(id,{thread:byId(id)?.chat?.thread,version:0,text:"",base:"",dirty:false});
   return drafts.get(id);
 }
 function accept(d,remote,keep=false){
@@ -469,24 +522,28 @@ function merge(d,remote){
 function receiveDrafts(){
   for(const [id,d] of drafts){
     const pane=byId(id);
-    if(!pane){clearTimeout(d.timer);drafts.delete(id);filesFor.delete(id);pendingConfig.delete(id);continue;}
+    if(!pane||pane.chat?.thread!==d.thread){
+      clearTimeout(d.timer);drafts.delete(id);filesFor.delete(id);
+      if(pane&&(d.dirty||d.submitting))showToast("Session changed. Check your draft on desktop.");
+      continue;
+    }
     merge(d,pane.chat?.draft);
     if(d.offline&&d.dirty&&!d.conflict&&!d.flight)schedule(id,d);
   }
-  for(const [id,config] of pendingConfig)applyConfig(id,config);
+  if(modal?.thread&&byId(modal.pane)?.chat?.thread!==modal.thread)modal=null;
 }
 function schedule(id,d){
   clearTimeout(d.timer);
   d.timer=setTimeout(()=>writeDraft(id).catch(fail),100);
 }
-async function writeDraft(id,op="edit"){
+async function writeDraft(id,op="edit",turn){
   const d=draftFor(id);
   clearTimeout(d.timer);
   if(d.flight){
     if(op!=="edit"){
       const before=d.text;
       await d.flight;
-      if(d.text===before&&drafts.get(id)===d)return writeDraft(id,op);
+      if(d.text===before&&drafts.get(id)===d)return writeDraft(id,op,turn);
       showToast("Draft changed. Review before sending.");
     }
     return;
@@ -502,8 +559,13 @@ async function writeDraft(id,op="edit"){
   // Defer validation until flight is assigned, even when validation throws.
   d.flight=Promise.resolve().then(async()=>{
     try{
-      const ids=d.sending?await uploadFiles(id,files):[];
-      const body={pane:id,version,text,operation:op,files:ids};
+      const valid=()=>connected&&state&&drafts.get(id)===d&&byId(id)?.chat?.thread===d.thread;
+      const ids=d.sending?await uploadFiles(id,files,valid,n=>{
+        d.progress=n;
+        if(valid()&&selectedPaneId===id&&$("prompt-input"))updateComposer(byId(id));
+      }):[];
+      if(!valid())throw Error("Connection or session changed. Check the draft.");
+      const body={pane:id,version,text,operation:op,files:ids,turn};
       if(new Blob([JSON.stringify(body)]).size>64512)throw Error("Draft too large to sync. Shorten it before sending.");
       const data=await api("/api/draft",{method:"POST",body:JSON.stringify(body),keepalive:document.hidden});
       if(drafts.get(id)!==d)return;
@@ -525,7 +587,7 @@ async function writeDraft(id,op="edit"){
       if(d.sending&&d.offline)throw Error("Send unconfirmed. Check the chat before retrying.");
       throw error;
     }finally{
-      d.flight=null;d.sending=false;
+      d.flight=null;d.sending=false;d.progress=null;
       if(d.next){const next=d.next;d.next=null;merge(d,next);}
       if(drafts.get(id)===d){
         if(d.dirty&&!d.retry&&!d.conflict&&!d.composing)schedule(id,d);
@@ -538,7 +600,11 @@ async function writeDraft(id,op="edit"){
 function edited(el){
   const id=Number(el.dataset.pane), d=draftFor(id);
   d.text=el.value;d.dirty=d.text!==d.base;
-  if(byId(id)?.chat&&!d.composing){schedule(id,d);suggest(el);}
+  const p=byId(id);
+  if(p?.chat){
+    if(!d.composing&&!d.submitting){schedule(id,d);suggest(el);}
+    updateComposer(p);
+  }
   fitInput();
 }
 async function send(op="send"){
@@ -546,138 +612,70 @@ async function send(op="send"){
   if(!el)return;
   if(!connected){showToast("Waiting for desktop. Send when reconnected.");return;}
   const id=Number(el.dataset.pane), p=byId(id), d=draftFor(id);
-  if(!p||p.read_only||d.composing||d.submitting)return;
+  if(!p||p.read_only||d.submitting)return;
+  if(d.composing){
+    el.blur();
+    d.composing=false;edited(el);
+    if(d.next){merge(d,d.next);d.next=null;}
+  }
+  const files=filesFor.get(id)||[];
+  if(p.chat&&(!canSubmit(p,d,files)||(op==="steer"&&!canSteer(p.chat,files)))){render();return;}
   d.submitting=true;
   try{
-    if(p.chat){await writeDraft(id,op);return;}
+    if(p.chat){updateComposer(p);await writeDraft(id,op,op==="steer"?p.chat.steer_turn:undefined);return;}
     const text=el.value;
     await input(id,"",text,true);
     if(el.value===text){d.text=el.value="";fitInput();}
-  }finally{d.submitting=false;}
+  }finally{d.submitting=false;if(state&&tab==="live"&&selectedPaneId===id)render();}
 }
 
-// Keep binary data out of state and load only images in or near the visible chat.
-// Streaming replaces the message DOM, so retain requests across patches of this pane.
-function photo(m,j,name){
-  return B("preview",`<img alt="${esc(name)}" decoding="async"><span class="clip">${esc(name)}</span>`,
-    "photo",m.id+"-"+j,"View "+name);
-}
-const thumbs=new Map();
-let observing;
-function observeImages(feed,p){
-  observing?.disconnect();
-  thumbs.forEach((entry,key)=>{
-    if(!feed||entry.pane!==p.id||entry.thread!==p.chat?.thread||!feed.querySelector('.photo[data-id="'+key+'"]')){
-      entry.abort.abort();
-      if(entry.url)URL.revokeObjectURL(entry.url);
-      thumbs.delete(key);
-    }
-  });
-  if(!feed||!p.chat)return;
-  observing=new IntersectionObserver(entries=>{
-    for(const {isIntersecting,target} of entries){
-      if(!target.isConnected||!isIntersecting)continue;
-      observing.unobserve(target);
-      const key=target.dataset.id;
-      let entry=thumbs.get(key);
-      if(!entry){
-        entry={pane:p.id,thread:p.chat.thread,abort:new AbortController()};
-        thumbs.set(key,entry);
-        entry.ready=fetchFile(p,key,true,entry.abort.signal).then(({blob})=>{
-          if(!entry.abort.signal.aborted)entry.url=URL.createObjectURL(blob);
-        }).catch(()=>{ /* Missing or unsupported images retain a tappable filename. */ });
-      }
-      entry.ready.then(()=>{
-        if(!target.isConnected)return;
-        const img=target.querySelector("img");
-        if(!entry.url){target.classList.add("missing");return;}
-        img.onerror=()=>target.classList.add("missing");
-        img.onload=()=>target.classList.add("loaded");
-        img.src=entry.url;
-      });
-    }
-  },{root:feed,rootMargin:"160px"});
-  feed.querySelectorAll(".photo").forEach(el=>observing.observe(el));
-}
-function outputs(m){
-  if(!m.outputs?.length)return "";
-  return '<div class="outputs">'+m.outputs.map((file,j)=>{
-    const id=m.id+"-"+j, kind=file.name.split(".").pop().toLowerCase();
-    if(["png","jpg","jpeg","gif","webp"].includes(kind))return photo(m,j,file.name);
-    return row(B("preview",'<span class="type">'+i(kind==="pdf"?"FILE_PDF":"FILE")+'</span>'+g(clip(file.name)+sub(kind.toUpperCase())),"g",id)+
-      icon("download","DOWNLOAD_SIMPLE","Download "+file.name,"blue",id),"file");
-  }).join("")+'</div>';
-}
-function saveBlob(blob,name){
-  const a=document.createElement("a");
-  a.href=URL.createObjectURL(blob);a.download=name;a.click();
-  setTimeout(()=>URL.revokeObjectURL(a.href),60000);
-}
-async function fetchFile(p,id,thumbnail=false,signal){
-  const [message,index]=id.split("-").map(Number), chunks=[];
-  const handle=reading.items.find(m=>m.id===message)?.images?.[index];
-  let offset=0,total,name,checksums;
-  do{
-    const checksum=offset ? checksums?.[chunks.length-1] : undefined;
-    if(offset&&!checksum)throw Error("Incomplete file. Try again.");
-    const body=JSON.stringify({pane:p.id,message,index,offset,id:handle,thread:p.chat.thread,thumbnail,checksum});
-    const data=await api("/api/download",{method:"POST",body,signal},thumbnail);
-    if(total!=null&&(total!==data.size||name!==data.name))throw Error("File changed. Try again.");
-    if(!offset)checksums=data.checksums;
-    total=data.size;name=data.name;
-    const bytes=Uint8Array.from(atob(data.data),x=>x.charCodeAt(0));
-    if(offset+bytes.length>total||(!bytes.length&&offset<total))throw Error("Incomplete file");
-    chunks.push(bytes);offset+=bytes.length;
-  }while(offset<total);
-  const ext=name.split(".").pop().toLowerCase();
-  const type=({png:"image/png",jpg:"image/jpeg",jpeg:"image/jpeg",gif:"image/gif",webp:"image/webp",pdf:"application/pdf"})[ext];
-  const blob=new Blob(chunks,{type:type||"application/octet-stream"});
-  return {blob,name,type,ext};
-}
-async function download(p,id,preview){
-  const {blob,name,type,ext}=await fetchFile(p,id);
-  if(!preview)return saveBlob(blob,name);
-  if(reading?.pane!==p.id||reading.thread!==p.chat.thread)return;
-  modal={type:"preview",pane:p.id,name,blob,url:type?URL.createObjectURL(blob):"",
-    text:/^(csv|txt|tsv|md|json)$/.test(ext)?await blob.slice(0,16384).text():""};
-}
-async function uploadFiles(pane,files){
-  const ids=[];
-  for(const f of files){
-    let id="";
-    for(let offset=0;offset<f.size;offset+=40960){
-      const bytes=new Uint8Array(await f.slice(offset,offset+40960).arrayBuffer());
-      ({id}=await post("/api/upload",{id,pane,name:f.name,offset,text:btoa(String.fromCharCode(...bytes))}));
-    }
-    ids.push(id);
-  }
-  return ids;
-}
-
-function chatHead(p){
-  const a=profile(p.profile);
-  const quota=usageSummary(a), agent=paneAgentKey(p);
-  const identity=agentTile(agent)+sub(accountName(p))+gap+`<small class="mono">${esc(connected?quota:"Reconnecting…")}</small>`;
-  const picker=p.chat&&!p.read_only&&p.supports_profiles&&choices(p,agent).length;
-  return '<header class="chathead">'+icon(full?"fullscreen":"back",full?"CORNERS_IN":"CARET_LEFT","Back")+
-    g("<b>"+clip(paneName(p))+"</b>"+sub([p.project_name,p.branch,p.parent_pane?"Branch":""].filter(Boolean).join(" · ")))+
-    '<button class="ic" data-act="latest" id="latest" aria-label="Latest">'+i("CARET_DOWN")+'</button>'+
-    icon("more","DOTS_THREE","Session actions")+'</header>'+
-    (!full&&p.chat?(picker?B("open-accounts",identity+i("CARET_DOWN"),"identity"):row(identity,"identity")):"");
-}
 function compose(p){
   if(p.read_only)return row(i("LOCK_SIMPLE")+g("Read-only agent")+(byId(p.parent_pane)?B("focus","Open parent"+i("ARROW_UP_RIGHT"),"chip blue",p.parent_pane):""),"box");
   if(p.prompt)return questionCard(p.prompt,!!p.chat);
   if(p.chat&&!p.chat.draft)return box("Draft unavailable. Check the desktop composer.");
-  return (p.chat?'<div id="engine" class="row profile"></div>':'<div id="quick" class="row"></div>')+
-    `<div class="composer ${p.chat?"":"shell"}"><div id="shelf"></div><textarea rows="1" id="prompt-input" data-pane="${p.id}" aria-label="Message" placeholder="${p.chat?"Ask anything, @ files, / commands":"Enter a command…"}"></textarea><div id="suggest"></div><div class="row control" id="control"></div></div>`;
+  return (p.chat?"":'<div id="quick" class="row"></div>')+
+    '<div class="composer'+(p.chat?"":" shell")+'"><div id="shelf"></div><textarea dir="auto" rows="1" id="prompt-input" data-pane="'+p.id+
+    '" aria-label="Message" placeholder="Enter a command…"></textarea><div id="suggest"></div><div class="row control" id="control"></div></div>'+
+    (p.chat?'<div id="engine" class="row profile"></div>':"");
+}
+function canSteer(c,files){
+  return c.steer&&(!files.length||(c.steer_files&&(c.steer_images!==false||!files.some(f=>imageName(f.name)))));
+}
+function canSubmit(p,d,files){
+  return connected&&!p.read_only&&!p.prompt&&p.chat.draft&&!p.chat.draft.local_files&&d.version&&!d.conflict&&
+    !d.sending&&!d.submitting&&!d.switching&&(d.text.trim()||files.length);
+}
+function levels(c){return c.models.find(x=>x.id===c.model)?.efforts??c.efforts??[];}
+function effortLabel(t){
+  const k=t.toLowerCase().replace(/[-_]/g,"");
+  return ({minimal:"Low",balanced:"Medium",default:"Medium",med:"Medium",xhigh:"Extra High",extrahigh:"Extra High"})[k]||t.charAt(0).toUpperCase()+t.slice(1);
+}
+function bars(opts,level){
+  const count=Math.min(10,Math.max(4,opts.length));
+  const lit=opts.length===1?count:1+Math.round(Math.max(0,opts.indexOf(level))*(count-1)/(opts.length-1));
+  return '<span class="bars" aria-hidden="true">'+Array.from({length:count},(_,i)=>
+    '<span class="'+(i<lit?"lit":"")+'" style="height:'+(4+10*i/(count-1))+'px"></span>').join("")+'</span>';
+}
+function effortSheet(c){
+  const opts=levels(c);
+  return opts.map(t=>B("effort",bars(opts,t)+g(esc(effortLabel(t)))+tick(c.effort===t),"item"+on(c.effort===t),t,"",!c.ready)).join("");
+}
+function contextPercent(ctx){return ctx.window?Math.min(100,Math.round(ctx.used*100/ctx.window)):null;}
+function contextSheet(c,d){
+  const ctx=c.context,pct=contextPercent(ctx);
+  const count=n=>n==null?"—":Number(n).toLocaleString();
+  const rows=[["Current context",count(ctx.used)+" / "+count(ctx.window)],["Session tokens",count(ctx.total)],
+    ["Input",count(ctx.input)],["Output",count(ctx.output)],["Cached",count(ctx.cached)],["Cost",ctx.cost],["Protocol",ctx.protocol]];
+  return (pct==null?"":row(g('<div class="rail"><div class="blue" style="width:'+pct+'%"></div></div>')+pct+"%"))+
+    rows.filter(([,v])=>v!=null).map(([label,v])=>row(g(label)+esc(v),"detail")).join("")+
+    btn("compact","Compact context","","",!c.ready||!d||!!d.text||d.submitting||!!d.conflict||!!c.draft?.local_files||filesFor.has(modal.pane));
 }
 function updateComposer(p){
   const el=$("prompt-input");
   if(!el)return;
   const d=draftFor(p.id), c=p.chat, files=filesFor.get(p.id)||[];
   merge(d,c?.draft);
-  el.readOnly=!!d.sending;
+  el.readOnly=!!(d.submitting||d.switching);
   if(!d.composing&&el.value!==d.text){
     const start=el.selectionStart, end=el.selectionEnd, atEnd=start===end&&end===el.value.length;
     el.value=d.text;
@@ -688,25 +686,32 @@ function updateComposer(p){
     patch($("quick"),Object.keys(keys).map(k=>B("key",k,"chip",k)).join(""));
     patch($("control"),gap+icon("send-prompt","ARROW_UP","Send","act"));return;
   }
-  const ctx=c.context, pct=ctx.window?Math.min(100,Math.round(ctx.used*100/ctx.window)):null;
-  patch($("engine"),B("engine",agentTile(paneAgentKey(p))+clip(c.model_label||c.model||agentName(p))+
-    (c.effort?'<span class="muted">· '+esc(c.effort)+'</span>':"")+i("CARET_DOWN"),"engine g")+
-    B("budget",`<span class="ring" style="--pct:${pct||0}%"></span>${pct==null?fmtTokens(ctx.used):pct+"%"}`,"budget","","Context usage"));
+  const pct=contextPercent(c.context),plan=c.mode==="plan",running=busy(p),queue=running||c.queued>0;
+  const locked=!c.ready||!connected||el.readOnly, blocked=!canSubmit(p,d,files);
+  const opts=levels(c),effort=c.effort||opts[0];
+  const model=c.model_label||c.model||agentName(p);
+  el.placeholder=c.queue_paused&&c.queued?"Add to the paused queue…":queue?"Add a follow-up…":"Ask anything, @ files, / commands";
   patch($("shelf"),(d.conflict?B("conflict","Draft changed on desktop · Review","chip amber"):d.retry?B("sync","Not synced · Retry","chip amber"):"")+
-    (c.queued?B("queue",i("QUEUE")+c.queued+(c.queue_paused?" paused":" queued")+i("CARET_UP"),c.queue_paused?"chip amber":"chip blue"):"")+
-    (c.draft.local_files?sub(c.draft.local_files+" attachments on desktop"):"")+
-    (files.length?row(files.map((f,j)=>B("remove-file",i("FILE")+clip(f.name)+i("X"),"chip",j)).join(""),"attachments"):""));
-  const plan=c.mode==="plan", running=busy(p), bypass=c.bypass;
-  el.placeholder=c.queued&&c.queue_paused?"Add to the paused queue…":running?"Add a follow-up…":"Ask anything, @ files, / commands";
-  patch($("control"),icon("attach","PAPERCLIP","Attach or mention")+
-    B("mode",(plan?"Plan":"Agent")+i("CARET_DOWN"),"chip","","Mode",!c.ready||!c.modes.some(m=>m.id==="plan"))+
+    (c.draft.local_files?sub("Send or remove "+c.draft.local_files+" attachment(s) on desktop first."):"")+
+    (files.length?'<div class="attachments">'+localFiles(files)+'</div>':"")+
+    (d.progress!=null?sub("Uploading · "+d.progress+"%"):""));
+  const select=B("engine",agentTile(paneAgentKey(p))+clip(model)+i("CARET_DOWN"),"model","","Model · "+model,el.readOnly)+
+    (opts.length?B("efforts",bars(opts,effort)+clip(effortLabel(effort).replace("Extra High","XHigh"))+i("CARET_DOWN"),
+      "effort","","Reasoning effort · "+effortLabel(effort),locked):"");
+  const actions=(running?B("interrupt",'<span></span>',"ic halt","","Stop turn",!connected):"")+
+    (canSteer(c,files)?B("steer",i("ARROWS_SPLIT")+"<span>Steer</span>","steer blue","","Steer current turn",blocked):"")+
+    B("send-prompt",d.submitting?'<span class="spin"></span>':queue?i("QUEUE")+"<span>Queue</span>":i("ARROW_UP"),
+      "act "+(queue?"enqueue":"ic"),"",queue?"Queue follow-up":"Send prompt",blocked);
+  patch($("control"),B("attach",i("PLUS"),"ic","","Attach or mention",el.readOnly)+select+gap+actions);
+  patch($("engine"),B("mode",i(plan?"MAP_TRIFOLD":"PAPER_PLANE_TILT")+(plan?"Plan":"Agent")+i("CARET_DOWN"),"chip","","Mode",locked||!c.modes.some(m=>m.id==="plan"))+
     (plan?'<span class="chip soft">'+i("LOCK_SIMPLE")+"Read only</span>":
-      B("permission",i(bypass?"SHIELD_WARNING":"SHIELD_CHECK")+(bypass?"Bypass":c.mode==="untrusted"?"Strict":"Ask first"),"chip permission"+(bypass?" amber":""),"","Permissions",!c.ready))+
-    gap+(running?icon("post","QUEUE","Queue or steer","act")+icon("interrupt","STOP","Stop turn","halt"):c.queued?icon("send-prompt","QUEUE","Queue","act"):icon("send-prompt","ARROW_UP","Send","act")));
+      B("permission",i(c.bypass?"SHIELD_WARNING":"SHIELD_CHECK")+(c.bypass?"Bypass":c.mode==="untrusted"?"Strict":"Ask first")+i("CARET_DOWN"),
+        "chip"+(c.bypass?" amber":""),"","Permissions",locked))+
+    gap+B("budget",'<span class="ring" style="--pct:'+(pct||0)+'%"></span>'+clip(pct==null?(c.context.used?fmtTokens(c.context.used)+" context":""):pct+"% context"),
+      "budget","","Context usage"));
 }
-
 const tick=yes=>yes?i("CHECK"):"";
-const searchBox=hint=>`<label class="field">${i("MAGNIFYING_GLASS")}<input id="search" autocomplete="off" placeholder="${hint}" value="${esc(modal.query)}"></label>`;
+const searchBox=hint=>`<label class="field">${i("MAGNIFYING_GLASS")}<input id="search" aria-label="${esc(hint)}" autocomplete="off" placeholder="${hint}" value="${esc(modal.query)}"></label>`;
 const matches=(s,q=modal.query)=>!q||String(s).toLowerCase().includes(q.toLowerCase());
 function spawnSheet(){
   const pr=projectList().find(t=>t.id===modal.target);
@@ -717,57 +722,77 @@ function spawnSheet(){
     seg("launch-kind",[["new","New"],["resume","Resume"]],modal.kind||"new")+
     (modal.kind==="resume"?row(lbl("Recent sessions")+gap+icon("refresh","ARROWS_CLOCKWISE","Refresh"))+
       (sessions.map(s=>B("resume",agentTile(s.agent)+g(clip(s.title||s.id)+sub([s.profile,s.age].filter(Boolean).join(" · ")))+i("CARET_RIGHT"),"item",s.id)).join("")||sub("No recent sessions")):
-      Object.entries(providers).map(([k,name])=>B("choose",agentTile(k)+g(name)+tick(k===modal.agent),"item",k)).join("")+
+      Object.entries(providers).filter(([k])=>types.includes(k)||k==="shell").map(([k,name])=>B("choose",agentTile(k)+g(name)+tick(k===modal.agent),"item",k)).join("")+
       (accounts.length?lbl("Account")+`<select id="account"><option value="">Desktop default</option>${accounts.map(a=>`<option value="${esc(a.id)}" ${a.id===modal.account?"selected":""}>${esc([a.name,usageSummary(a)].filter(Boolean).join(" · "))}</option>`).join("")}</select>`:"")+
       (pr.branch&&!pr.root&&modal.agent!=="shell"?item("worktree","GIT_BRANCH","New worktree","","",i("CARET_RIGHT")):"")+
       row(btn("spawn",modal.agent==="shell"?"Open terminal":"Start "+providers[modal.agent]+" chat","act"),"actions"));
 }
 function choices(p,agent){
-  const ready=new Set(healthyProfilesFor(p));
-  return state.profiles.filter(a=>normalizeAgent(a.provider)===agent&&(a.id===p.profile||ready.has(a)));
+  return state.profiles.filter(a=>normalizeAgent(a.provider)===agent&&(a.id===p.profile||accountReady(a)));
 }
-function catalog(p,a){
-  return a===p.profile||!a?p.chat.models:profile(a)?.models?.length?profile(a).models:normalizeAgent(profile(a)?.provider)===paneAgentKey(p)?p.chat.models:[];
+function login(p,k){
+  const current=k===paneAgentKey(p),cli=k==="opencode"||k==="copilot";
+  const options=choices(p,k);
+  const account=modal.selected[k]??(current?p.profile:options[0]?.id)??null;
+  const active=current&&account===(p.profile??null);
+  return {account,active,cli,models:active?p.chat.models:profile(account)?.models||[],available:active||cli||options.some(a=>a.id===account)};
 }
 function engineSheet(p){
-  const m=modal, same=paneAgentKey(p)===m.agent, moved=p.profile!==m.account;
-  const a=profile(m.account), models=catalog(p,m.account), opts=choices(p,m.agent);
-  const model=models.find(x=>x.id===m.model), efforts=model?.efforts||[];
-  const allowed=same||!!a;
-  const list=(m.query?types:[m.agent]).map(k=>{
-    const account=m.agent===k?m.account:choices(p,k)[0]?.id;
-    if(k!==paneAgentKey(p)&&!account)return "";
-    return catalog(p,account).filter(x=>matches(providers[k]+" "+x.label+" "+x.id)).map(x=>
-      B("select-model",agentTile(k,20)+g(clip(x.label))+tick(m.agent===k&&x.id===m.model),"item",k+":"+x.id)).join("");
+  const m=modal,k=m.agent,slots=login(p,k);
+  const locked=!connected||busy(p)||!p.chat.ready&&!p.rate_limit;
+  const hint=!connected?"Reconnecting…":locked?"Switch models when this turn finishes.":"";
+  const rail=modelProviders.map(id=>B("engine-type",agentTile(id)+clip(id==="copilot"?"Copilot":providers[id]),on(k===id),id)).join("");
+  const selected=slots.cli?sub("CLI login"):B("profiles",g(clip(profile(slots.account)?.name||"Default")+sub(usageSummary(profile(slots.account))))+
+    i("CARET_DOWN"),"account","","Choose account",!choices(p,k).length);
+  const list=(m.query?modelProviders:[k]).map(id=>{
+    const {active,available,models,account,cli}=login(p,id);
+    const label=providers[id];
+    if(!available)return "";
+    if(!models.length&&!active&&matches(label+" "+id))return B("select-model",g(esc(m.query?label:cli?"Use CLI login":"Use "+account))+
+      i("CARET_RIGHT"),"item",JSON.stringify([id,account,null]),"",locked);
+    return models.filter(x=>m.query.toLowerCase().trim().split(/\s+/).every(word=>matches([label,id,x.label,x.id,x.tag].join(" "),word))).map(x=>{
+      const check=active&&x.id===p.chat.model;
+      const detail=m.query?sub([label,profile(account)?.name].filter(Boolean).join(" · ")):"";
+      return B("select-model",(m.query?agentTile(id):"")+g(esc(x.label||x.id)+detail)+
+        tick(check),"item"+on(check),JSON.stringify([id,account,x.id]),"",locked||active&&!p.chat.ready);
+    }).join("");
   }).join("");
-  return searchBox("Search across providers")+providerTabs("engine-type",m.agent)+
-    (!allowed?sub("No available account for this provider."):
-    item("profiles","USER_CIRCLE",a?.name||"Desktop default","",usageSummary(a),opts.length?i("CARET_RIGHT"):"",!opts.length)+
-    lbl("Model")+'<div id="modelset">'+(list||sub(m.query?"No matching models":"Connect this account to load its catalog."))+'</div>'+
-    (efforts.length?lbl("Reasoning effort")+seg("effort",efforts.map(t=>[t,esc(t)]),m.effort):"")+
-    (moved?'<p>'+(same?"Keeps the conversation and draft.":"Shares recent context with "+esc(providers[m.agent])+".")+'</p>':"")+
-    row(btn("apply",!same?"Hand off to "+providers[m.agent]:moved?"Resume on "+esc(a?.name):"Apply selection","act","",moved?!canSwitch(p):!p.chat.ready||!model),"actions"));
+  return searchBox("Search model or provider")+(hint?'<small class="picker-hint">'+hint+'</small>':"")+'<div class="picker"><div class="rail-left">'+
+    '<div class="provider-list">'+lbl("Provider")+rail+'</div>'+
+    '<div class="login">'+lbl("Account")+selected+'</div></div><div id="modelset">'+lbl("Model")+
+    (list||sub(m.query?"No matching models":slots.available?"Waiting for desktop catalog":"Sign in on desktop."))+'</div></div>';
 }
-async function applyConfig(id,config){
-  const p=byId(id), c=p?.chat;
-  if(!c||Date.now()>config.until){pendingConfig.delete(id);showToast("Selection expired. Check the active account.");return;}
-  if(!c.ready||p.profile!==config.account||paneAgentKey(p)!==config.agent)return;
-  pendingConfig.delete(id);
-  if(!config.model)return;
-  const model=c.models.find(x=>x.id===config.model);
-  if(!model){showToast("Model unavailable on this account");return;}
-  await input(id,"configure",JSON.stringify([c.driver,p.profile??null,model.id,model.efforts.includes(config.effort)?config.effort:null])).catch(fail);
-}
-function selectProvider(p,key){
-  const same=paneAgentKey(p)===key;
-  modal.agent=key;modal.account=same?p.profile:choices(p,key)[0]?.id;
-  modal.model=same?p.chat.model:catalog(p,modal.account)[0]?.id;
-  modal.effort=same?p.chat.effort:null;
+async function applyModel(p,m){
+  const c=p.chat,d=drafts.get(p.id),{agent,account,model}=m;
+  const valid=()=>state&&connected&&byId(p.id)?.chat?.thread===m.thread&&drafts.get(p.id)===d&&modal===m;
+  if(!valid()||!d||d.switching||d.submitting||p.read_only||p.prompt||busy(p)){
+    showToast(busy(p)?"Wait for the current turn to finish.":"The session changed. Reopen the picker.");
+    return;
+  }
+  if(agent===paneAgentKey(p)&&account===(p.profile??null)){
+    if(!c.ready)return showToast("Wait for the desktop session to be ready.");
+    const option=c.models.find(x=>x.id===model);
+    if(option&&model!==c.model)await input(p.id,"configure",JSON.stringify([c.driver,account,model,option.efforts?.includes(c.effort)?c.effort:null]));
+  }else{
+    if(!c.provider_picker||(!c.ready&&!p.rate_limit))return showToast("The session is not ready to switch.");
+    if(filesFor.has(p.id))return showToast("Send or remove phone attachments before switching.");
+    d.switching=true;render();
+    try{
+      if(d.flight)await d.flight;
+      if(valid()&&d.dirty&&!d.conflict)await writeDraft(p.id);
+      if(!valid())return;
+      if(!byId(p.id).chat.draft||d.conflict||d.dirty||d.flight)return showToast("Sync the draft before switching.");
+      await post("/api/chat/providers",{pane:p.id,thread:m.thread,select:{provider:agent,profile:account,model,version:d.version}});
+    }finally{d.switching=false;render();}
+  }
+  if(modal===m)modal=null;
 }
 function sessionMenu(p){
   const chat=p.chat;
-  return item("fullscreen",full?"CORNERS_IN":"CORNERS_OUT",full?"Exit focus":"Focus view")+
-    (chat?item("find","MAGNIFYING_GLASS","Find in chat")+item("export","FILE_ARROW_DOWN","Export visible chat", "","Markdown")+
+  return (chat&&p.supports_profiles&&!p.read_only?item("open-accounts","USER_CIRCLE",accountName(p),"",usageSummary(profile(p.profile))):"")+
+    item("fullscreen",full?"CORNERS_IN":"CORNERS_OUT",full?"Exit focus":"Focus view")+
+    (chat?.repository?item("repo","GIT_BRANCH","Repository","","Changes, history and CI/CD"):"")+
+    (chat?item("export","FILE_ARROW_DOWN","Export visible chat", "","Markdown")+
       (chat.branch_source?item("branch","GIT_FORK","New branch session","","",i("CARET_RIGHT"),!chat.has_turns||busy(p)):""):
       item("history","CLOCK_COUNTER_CLOCKWISE","Scrollback")+item("copy","COPY","Copy output")+item("toggle-wrap","TEXT_ALIGN_LEFT",prefs.wrap?"Disable wrap":"Wrap lines"))+
     (!p.read_only?item("close","X","Close session"):"");
@@ -775,12 +800,20 @@ function sessionMenu(p){
 function sheet(){
   if(!modal)return "";
   const m=modal, p=m.pane?byId(m.pane):currentPane(), c=p?.chat, d=drafts.get(m.pane);
-  const panel=(title,html)=>`<section role="dialog" aria-modal="true" aria-label="${esc(title)}" class="sheet">${row(g("<h2>"+clip(title)+"</h2>")+icon("close-settings","X","Close"))}<div class="scroll">${html}</div></section>`;
+  const panel=(title,html,end="")=>'<section role="dialog" aria-modal="true" aria-label="'+esc(title)+'" class="sheet sheet-'+m.type+'">'+
+    row(icon("close-settings",m.back||m.edit?"CARET_LEFT":"X","Close")+g("<h2>"+clip(title)+"</h2>")+end,"sheet-title")+
+    '<div class="scroll">'+html+'</div></section>';
   if(m.pane&&!p)return panel("Session closed",sub("Return to Projects."));
   switch(m.type){
     case "agent-detail":return taskDetail(p,m);
     case "spawn":return panel("Session",spawnSheet());
-    case "settings":return panel("Settings",settingsSheet());
+    case "settings":return panel("Desktop",row(i("DESKTOP")+g(clip(hostTitle()))+sub(connected?"Connected":"Offline"),"item")+btn("disconnect","Disconnect device","danger"));
+    case "accounts":return panel("Accounts",accounts());
+    case "activity":return panel(statusLabels[m.filter],state.panes.filter(x=>sessionStatus(x)===m.filter).map(hit).join("")||sub("No remaining sessions"));
+    case "sessions":return panel("Sessions",searchBox("Projects and sessions")+state.panes.filter(x=>matches(x.project_name+" "+paneName(x))).map(hit).join(""));
+    case "agents":return panel("Agents",agentsPanel(m,c));
+    case "repo":return panel(p.project_name,repoPanel(m),icon("repo-refresh","ARROW_CLOCKWISE","Refresh"));
+    case "efforts":return panel("Reasoning effort",effortSheet(c));
     case "search":return panel("Search",searchBox("Projects and sessions")+state.projects.filter(t=>matches(t.name)).map(t=>row(folder()+g(clip(t.name))+pencil(t))).join("")+state.panes.filter(x=>matches([x.project_name,paneName(x),x.branch].join(" "))).map(hit).join(""));
     case "events":return panel("Recent activity",(state.alerts||[]).slice().reverse().map(a=>box(sub(a.time+" · "+a.profile)+esc(a.message))).join("")||sub("No recent activity"));
     case "disconnect":return panel("Disconnect?",'<p>Pair again to regain access.</p>'+btn("unpair","Disconnect","danger"));
@@ -788,15 +821,14 @@ function sheet(){
     case "more":return panel("Session actions",sessionMenu(p));
     case "engine":return panel("Model & account",engineSheet(p));
     case "profiles":return panel("Choose account",accountPicker(p,m));
-    case "confirm":return panel("Change account?",'<p>'+esc(m.agent===paneAgentKey(p)?"Resume this conversation":"Share recent context")+" on "+esc(profile(m.account)?.name)+"?</p>"+btn("commit-config","Continue","act"));
+    case "confirm":return panel("Switch to "+providers[m.agent]+"?",'<p>Continue this chat with '+esc([profile(m.account)?.name||providers[m.agent],m.model].filter(Boolean).join(" · "))+'?</p>'+btn("commit-config","Switch","act","",d?.switching));
     case "mode":return panel("Mode",c.modes.filter(x=>!x.bypass&&x.id!=="untrusted").map(x=>item("set-mode",x.id==="plan"?"MAP_TRIFOLD":"LIGHTNING",x.id==="plan"?"Plan":"Agent",x.id,"",tick(x.id===c.mode))).join(""));
     case "permission":return panel("Permissions",c.modes.filter(x=>x.id!=="plan").map(x=>item(x.bypass?"bypass":"set-mode",x.bypass?"SHIELD_WARNING":"SHIELD_CHECK",x.bypass?"Bypass":x.id==="untrusted"?"Strict":"Ask first",x.id,"",tick(x.id===c.mode))).join(""));
     case "bypass":return panel("Enable bypass?",'<p>Tools can edit files and run commands on your computer without asking. Only use this in trusted projects.</p>'+btn("allow-bypass","Enable bypass","danger"));
-    case "post":return panel("Follow up",item("send-prompt","QUEUE","Queue","", "Send after this turn")+(c.steer&&!filesFor.has(p.id)?item("steer","LIGHTNING","Steer","","Guide the current turn"):""));
-    case "queue":return panel(c.queue_paused?"Queue paused":"Queue",(c.resume_queue?btn("resume-queue","Resume queue","act",c.resume_queue):"")+c.queue.map((v,j)=>row(g(esc(v||"Attachment"))+(c.editable_queue[j]?icon("edit-queue","PENCIL_SIMPLE","Edit queued prompt","",j):"")+(c.queue_keys?.[j]?icon("unqueue","X","Remove","",JSON.stringify([j,c.queue_keys[j]])):""),"item")).join("")||sub("Queue empty"));
-    case "budget":return panel("Context usage",box(row(g("Current context")+clip(fmtTokens(c.context.used)+" / "+(c.context.window?fmtTokens(c.context.window):"—")))+row(g("Session tokens")+clip(fmtTokens(c.context.total))))+btn("compact","Compact context","", "",!c.ready||!!d.text));
+    case "queue":return queueSheet(m,c,panel);
+    case "budget":return panel("Context usage",contextSheet(c,d));
     case "attach":return panel("Add context",item("pick-files","PAPERCLIP","Attach files","","Up to 8 files · 12 MB total")+item("insert","AT","Mention project file","@")+item("insert","COMMAND","Commands","/"));
-    case "preview":return panel(m.name,(m.url?(m.blob.type==="application/pdf"?`<iframe class="report" src="${m.url}" title="PDF"></iframe>`:`<img class="report" src="${m.url}" alt="${esc(m.name)}">`):m.text?"<pre>"+esc(m.text)+"</pre>":sub("Download to view this file."))+btn("save","Download","act"));
+    case "preview":return panel(m.name||"File preview",previewBody(m));
     case "history":return panel("Scrollback",'<pre class="terminal wrap">'+renderTerminalHtml(m.history||"Loading…",true)+'</pre>');
     case "conflict":return panel("Review draft",lbl("Desktop")+box(esc(d.conflict?.text))+lbl("This device")+box(esc(d.text))+btn("keep-remote","Use desktop draft","act")+btn("keep-local","Keep this device’s draft"));
     case "worktree":return panel("New worktree",'<p>Start a new session from HEAD in '+esc(projectList().find(x=>x.id===m.target)?.name||"project")+'.</p><input id="branch-name" placeholder="Branch name">'+btn("create-worktree","Create worktree","act"));
@@ -808,34 +840,38 @@ function sheet(){
 let rendered="", lastSheet=null, lookup=0;
 function render(){
   if(!state){
+    lastSheet?.controller?.abort();
     if(lastSheet?.url)URL.revokeObjectURL(lastSheet.url);
     lastSheet=null;
     rendered="";
-    reading=null;observeImages(null);
+    reading=null;clearImages();releaseFiles();
     root.innerHTML=!token?pairingScreen():empty("notch",reconnecting?"Reconnecting…":"Connecting…")+btn("unpair","Use a different pairing code");
     return;
   }
-  const p=currentPane(), live=tab==="live"&&p, key=live?"pane-"+p.id:tab, fresh=rendered!==key;
+  const p=currentPane(), live=tab==="live"&&p, key=live?"pane-"+p.id+"-"+p.chat?.thread:tab, fresh=rendered!==key;
   if(fresh){
-    if(!live){reading=null;observeImages(null);}
+    reading=null;clearImages();
     rendered=key;
-    root.innerHTML='<div id="screen">'+(live?
-      '<div id="header"></div><main id="term-body"></main><footer id="dock"></footer>':
-      '<div id="header"></div><main id="list"></main><nav class="bnav"></nav>')+'</div><div id="overlay"></div>';
+    root.innerHTML='<div id="screen"><div id="header"></div>'+(live?
+      '<div class="transcript"><main id="term-body"></main><button class="ic" data-act="latest" id="latest" aria-label="Latest">'+i("ARROW_DOWN")+'</button></div><footer id="dock"></footer>':
+      '<main id="list"></main>')+'<nav class="bnav"></nav></div><div id="overlay"></div>';
     if(live)$("term-body").onscroll=event=>{
       scrollState();
       const feed=event.currentTarget;
       if(feed.scrollTop<96&&feed.scrollHeight>feed.clientHeight+96&&!reading?.failed)earlier();
     };
   }
+  $("screen").classList.toggle("focus",full);
+  patch(root.querySelector(".bnav"),nav());
   if(live){
     mergeTail(p);
     patch($("header"),chatHead(p));
     const feed=$("term-body"), follow=fresh||feed.scrollHeight-feed.scrollTop-feed.clientHeight<65;
     feed.className=p.chat?"chat":"terminal"+(prefs.wrap?" wrap":"");
     const notice=(p.rate_limit?box(esc(p.rate_limit.reason)+(!p.read_only?B("dismiss_limit","Dismiss limit","chip blue",p.id):"")):"");
-    const content=p.chat?chatBody(p)+(p.chat.error&&!busy(p)&&!p.read_only?btn("retry","Retry"):""):renderTerminalHtml(p.output,prefs.wrap);
-    if(patch(feed,notice+content,p.chat?.thread))observeImages(feed,p);
+    if(p.chat){
+      if(patchChat(feed,chatRows(p,notice)))observeImages(feed,p);
+    }else patch(feed,notice+renderTerminalHtml(p.output,prefs.wrap));
     patch($("dock"),compose(p),p.prompt?.id||key);
     updateComposer(p);
     if(follow)feed.scrollTop=feed.scrollHeight;
@@ -845,19 +881,28 @@ function render(){
   }else{
     patch($("header"),topBar());
     $("list").className=tab==="projects"?"":"pad";
-    patch($("list"),tab==="projects"?projects():accounts());
-    patch(root.querySelector(".bnav"),nav());
+    patch($("list"),tab==="projects"?projects():settingsPage());
   }
-  if(lastSheet?.url&&lastSheet!==modal)URL.revokeObjectURL(lastSheet.url);
-  const overlay=$("overlay"), focus=document.activeElement, query=focus?.id==="search", pos=focus?.selectionStart;
+  renderSheet(p);
+}
+function renderSheet(p){
+  const overlay=$("overlay");
+  if(lastSheet&&lastSheet!==modal){
+    lastSheet.scroll=overlay.querySelector(".scroll")?.scrollTop||0;
+    lastSheet.controller?.abort();
+    if(lastSheet.url)URL.revokeObjectURL(lastSheet.url);
+  }
+  releaseFiles();
   const sy=overlay.querySelector(".scroll")?.scrollTop||0;
   $("screen").inert=!!modal;
-  const sameSheet=overlay._key===modal?.type;
-  if(patch(overlay,sheet(),modal?.type)){
-    if(lastSheet===modal&&modal&&sameSheet){
-      overlay.querySelector(".scroll").scrollTop=sy;
-      if(query&&$("search")){$("search").focus();$("search").setSelectionRange(pos,pos);}
-    }else if($("search")&&modal?.type!=="engine")$("search").focus();
+  const modalKey=modal?[modal.type,modal.key,modal.edit?.row.key,modal.start,modal.agent,modal.view].join("/"):null;
+  const same=overlay._key===modalKey&&modal===lastSheet;
+  if(patch(overlay,sheet(),modalKey)){
+    observeImages(overlay,p);
+    const scroll=overlay.querySelector(".scroll");
+    if(scroll)scroll.scrollTop=same?sy:modal?.scroll||0;
+    if(!same&&modal?.edit&&$("edit-text"))$("edit-text").value=modal.edit.text;
+    if(!same&&["find","search"].includes(modal?.type))$("search")?.focus();
   }
   lastSheet=modal;
 }
@@ -866,6 +911,7 @@ function activate(id){
   if(!byId(id))return;
   if(tab!=="live")previous=tab;
   tab="live";selectedPaneId=Number(id);modal=opening=null;full=false;
+  if(sessionStatus(byId(id))==="unread"&&connected)input(selectedPaneId,"seen").catch(fail);
 }
 function suggest(el){
   const token=++lookup, pane=Number(el.dataset.pane);
@@ -903,19 +949,46 @@ async function launch(resume){
     modal=null;previous="projects";selectOpenedPane();showToast(saved?"Resume requested":"Session requested");
   }catch(e){opening=null;throw e;}
 }
+function closePanel(){
+  if(modal?.edit){
+    if(modal.busy)return;
+    modal.edit=null;modal.error="";
+  }else modal=modal?.back||null;
+}
 async function action(button){
   const {act,id}=button.dataset;
   const p=modal?.pane?byId(modal.pane):currentPane();
   const pane=p?.id;
-  if(act==="tab"){tab=button.dataset.tab;modal=opening=null;full=false;}
+  if(modal?.type==="queue"&&modal.busy&&act!=="close-settings")return;
+  if(act==="tab"){
+    if(button.dataset.tab==="live"){
+      if(p)activate(p.id);else showToast("Open a session in Projects first.");
+    }else {tab=button.dataset.tab;modal=opening=null;full=false;}
+  }
   else if(act==="focus")activate(id);
   else if(act==="open-link"){
     await input(pane,"open_link",button.dataset.url);
     showToast("Sent to TernaryCode Browser");
   }
-  else if(act==="agent-detail"&&p?.chat?.agents?.some(a=>a.key===id))modal={type:act,pane,thread:p.chat.thread,key:id};
+  else if(act==="agent-detail"&&p?.chat?.agents?.some(a=>a.key===id)){
+    const back=modal?.type==="agents"?modal:modal?.back;
+    const positions=modal?.positions||new Map();
+    if(modal?.type==="agent-detail")positions.set(modal.key,$("overlay").querySelector(".scroll").scrollTop);
+    modal={type:act,pane,thread:p.chat.thread,key:id,back,pages:back?.pages,positions,scroll:positions.get(id)};
+  }
+  else if(act==="exit-agents")modal=null;
   else if(act==="open-settings")modal={type:"settings"};
-  else if(act==="close-settings")modal=null;
+  else if(act==="close-settings")closePanel();
+  else if(act==="activity")modal={type:act,filter:id};
+  else if(act==="repo"){
+    modal={type:act,pane,thread:p.chat.thread,serial:0};
+    await loadRepo(modal,"changes");
+  }
+  else if(act==="repo-view"||act==="repo-job"||act==="repo-refresh")await loadRepo(modal,act==="repo-job"?{jobs:Number(id)}:act==="repo-view"?id:modal.view);
+  else if(act==="plan"){
+    const el=$("plan");if(el){el.open=true;el.scrollIntoView({block:"center"});}
+    return;
+  }
   else if(act==="open-spawn")openSpawn(id||p?.project_id);
   else if(act==="refresh")refreshSessions(projectList().find(t=>t.id===modal.target));
   else if(act==="choose"){modal.agent=id;modal.account="";}
@@ -939,7 +1012,7 @@ async function action(button){
       render();
       const el=$("overlay").querySelector(".scroll");if(el)el.scrollTop=el.scrollHeight;
     }
-  }else if(act==="toggle-theme"){prefs.theme=prefs.theme==="dark"?"light":"dark";savePrefs();}
+  }else if(act==="theme"){prefs.theme=id;savePrefs();}
   else if(act==="toggle-wrap"){prefs.wrap=!prefs.wrap;savePrefs();}
   else if(act==="larger"||act==="smaller"){
     prefs[id]=Math.min(22,Math.max(id==="chatSize"?12:9,prefs[id]+(act==="larger"?1:-1)));savePrefs();
@@ -948,8 +1021,20 @@ async function action(button){
   else if(act==="key")await input(pane,"",keys[id],false);
   else if(act==="send-prompt"||act==="steer"){modal=null;render();await send(act==="steer"?"steer":"send");return;}
   else if(act==="earlier")return earlier();
+  else if(act==="expand-reply"){
+    const r=reading;
+    const data=await post("/api/chat/history",{operation:"message",pane,thread:r.thread,message:Number(id)});
+    const detail=data.items?.[0];
+    if(reading?.pane!==pane||reading.thread!==r.thread||detail?.role!=="assistant"||String(detail.id)!==id)return;
+    const index=reading.items.findIndex(m=>m.id===detail.id&&m.expandable&&detail.text.startsWith(m.text.slice(0,-1)));
+    if(index===-1)return;
+    reading.items[index]=detail;
+    reading.expanded.set(detail.id,detail);
+    const feed=$("term-body"),y=feed.scrollTop;
+    render();feed.scrollTop=y;scrollState();return;
+  }
   else if(act==="latest"){$("term-body").scrollTop=$("term-body").scrollHeight;return;}
-  else if(act==="provider")provider=id;
+  else if(act==="provider"){provider=id;modal.query="";}
   else if(act==="seen"||act==="dismiss_limit"){await input(Number(id||pane),act);modal=null;}
   else if(act==="interrupt"||act==="retry")await input(pane,act);
   else if(act==="implement")await input(pane,act,p.chat.proposal??p.chat.plan.map((s,i)=>(i+1)+". "+s.label).join("\n"));
@@ -971,33 +1056,38 @@ async function action(button){
     if(folded.has(key))folded.delete(key);else folded.add(key);
   }
   else if(act==="launch-kind")modal.kind=id;
-  else if(["events","search","find","budget","attach","permission","post","queue","conflict","mode"].includes(act))modal={type:act,pane,query:""};
-  else if(act==="engine"||act==="open-accounts"){
-    modal={type:act==="engine"?"engine":"profiles",pane,query:""};
-    selectProvider(p,paneAgentKey(p));
+  else if(["events","search","accounts","sessions","find","budget","attach","permission","queue","conflict","mode","efforts","agents"].includes(act)){
+    modal={type:act,pane,query:"",thread:p?.chat?.thread,start:0,model:p?.chat?.model};
   }
-  else if(act==="engine-type"){selectProvider(p,id);modal.query="";}
-  else if(act==="profiles")modal.type="profiles";
+  else if(act==="engine"||act==="open-accounts"){
+    modal={type:"engine",pane,thread:p.chat.thread,query:"",agent:paneAgentKey(p),selected:{}};
+    if(act==="open-accounts")modal={...modal,type:"profiles",account:p.profile,back:modal};
+  }
+  else if(act==="engine-type"){modal.agent=id;modal.query="";}
+  else if(act==="profiles")modal={...modal,type:"profiles",account:login(p,modal.agent).account,query:"",back:modal};
   else if(act==="account"){
-    modal.type="engine";modal.account=id;
-    const models=catalog(p,id);
-    if(!models.some(x=>x.id===modal.model)){modal.model=models[0]?.id;modal.effort=null;}
+    modal.selected[modal.agent]=id;
+    modal=modal.back;
+    modal.query="";
   }
   else if(act==="select-model"){
-    const k=id.slice(0,id.indexOf(":"));
-    if(k!==modal.agent)selectProvider(p,k);
-    modal.model=id.slice(k.length+1);modal.query="";
+    const [agent,account,model]=JSON.parse(id);
+    Object.assign(modal,{account,model});
+    if(agent===paneAgentKey(p)&&account===(p.profile??null))await applyModel(p,modal);
+    else modal={...modal,type:"confirm",agent,back:modal};
   }
-  else if(act==="effort")modal.effort=id;
-  else if(act==="apply"&&modal.account!==p.profile)modal.type="confirm";
-  else if(act==="apply"||act==="commit-config"){
-    const config={...modal,until:Date.now()+45000};
-    if(p.profile!==config.account)await post("/api/pane/"+pane+"/switch-profile",{profile_id:config.account});
-    pendingConfig.set(pane,config);modal=null;
-    await applyConfig(pane,config);
+  else if(act==="commit-config")await applyModel(p,modal);
+  else if(act==="effort"){
+    const c=p.chat;
+    if(c.ready&&c.model===modal.model&&levels(c).includes(id)){
+      if(c.models.some(x=>x.id===c.model&&x.efforts?.includes(id)))
+        await input(pane,"configure",JSON.stringify([c.driver,p.profile??null,c.model,id]));
+      else await input(pane,"effort",id);
+    }else showToast("The model changed. Check the current effort.");
+    modal=null;
   }
   else if(act==="set-mode"){await input(pane,"mode",id);modal=null;}
-  else if(act==="bypass")modal={type:"bypass",pane,id,driver:p.chat.driver};
+  else if(act==="bypass")modal={type:"bypass",pane,id,driver:p.chat.driver,thread:p.chat.thread};
   else if(act==="allow-bypass"){await input(pane,"confirm-bypass",JSON.stringify([modal.driver,modal.id]));modal=null;}
   else if(act==="branch"){
     opening={project:p.project_id,agent:paneAgentKey(p),before:new Set(state.panes.map(x=>x.id)),until:Date.now()+15000};
@@ -1014,36 +1104,26 @@ async function action(button){
     modal=null;render();const el=$("prompt-input");
     if(el&&!el.value){el.value="/compact";edited(el);await send();}
   }
-  else if(act==="edit-queue"){
-    const d=draftFor(pane);
-    if(d.flight)await d.flight;
-    if(d.conflict||d.dirty){showToast("Sync the current draft first");return;}
-    const data=await post("/api/draft",{pane,version:d.version,text:JSON.stringify([+id,p.chat.queue[+id]]),operation:"edit-queue"});
-    if(data.draft)merge(d,data.draft);else showToast("Queue changed. Check the desktop.");
-    modal=null;
-  }
-  else if(act==="resume-queue"){await input(pane,"resume-queue",id);modal=null;}
-  else if(act==="unqueue"){await input(pane,"unqueue",id);}
+  else if(act==="resume-queue")await queueAction(modal,p,"resume",id);
+  else if(act==="queue-add")pickFiles(p,modal.edit);
+  else if(act==="remove-kept"&&!modal.busy)modal.edit.keep=modal.edit.keep.filter(j=>j!==Number(id));
+  else if(act==="remove-added"&&!modal.busy)modal.edit.added.splice(Number(id),1);
+  else if(act==="queue-local")await previewFile(p,null,false,modal.edit.added[+id]);
+  else if(act.startsWith("queue-"))await queueAction(modal,p,act.slice(6),id);
   else if(act==="jump"){modal=null;render();$("msg-"+id)?.scrollIntoView({block:"center"});return;}
   else if(act==="export"){
     const md=reading.items.map(x=>"## "+x.role+"\n\n"+x.text).join("\n\n");
     saveBlob(new Blob([md],{type:"text/markdown"}),"chat-"+pane+".md");modal=null;
   }
-  else if(act==="download"||act==="preview")await download(p,id,act==="preview");
+  else if(act==="download"||act==="preview")await previewFile(p,id,act==="download");
+  else if(act==="local-preview")await previewFile(p,null,false,filesFor.get(pane)[+id]);
+  else if(act==="zoom"){button.classList.toggle("enlarged");return;}
   else if(act==="save")saveBlob(modal.blob,modal.name);
-  else if(act==="pick-files"){
-    if(drafts.get(pane)?.submitting)return showToast("Wait for sending to finish.");
-    const picker=document.createElement("input");picker.type="file";picker.multiple=true;
-    picker.accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.csv,.tsv,.txt,.md,.json,.zip,.doc,.docx,.xlsx,.xls,.pptx,.mp3,.mp4,.wav,.mov,.html,.svg";
-    picker.onchange=()=>{
-      if(!state||!byId(pane))return;
-      if(drafts.get(pane)?.submitting)return showToast("Wait for sending to finish.");
-      const list=[...(filesFor.get(pane)||[]),...picker.files];
-      if(list.length>8||list.some(f=>!f.size)||list.reduce((a,f)=>a+f.size,0)>12582912){showToast("Choose up to 8 non-empty files, 12 MB total.");return;}
-      filesFor.set(pane,list);render();
-    };
-    modal=null;picker.click();
+  else if(act==="share-file"){
+    try{await navigator.share({files:[modal.share]});}
+    catch(e){if(e.name!=="AbortError")showToast("Sharing unavailable. Use Download instead.");}
   }
+  else if(act==="pick-files"){modal=null;pickFiles(p);}
   else if(act==="remove-file"){
     if(drafts.get(pane)?.submitting)return showToast("Wait for sending to finish.");
     const files=filesFor.get(pane);if(!files)return;
@@ -1071,7 +1151,7 @@ root.addEventListener("submit",e=>{
   if(e.target.id==="pair-form")doPair($("p-code").value,$("p-name").value);
 });
 root.addEventListener("click",e=>{
-  if(e.target.id==="overlay"){modal=null;render();return;}
+  if(e.target.id==="overlay"){closePanel();render();return;}
   const b=e.target.closest("button[data-act]");
   if(!b||b.disabled||b.dataset.pending)return;
   b.dataset.pending="true";
@@ -1080,21 +1160,49 @@ root.addEventListener("click",e=>{
 root.addEventListener("input",e=>{
   const el=e.target;
   if(el.id==="prompt-input")edited(el);
-  if(el.id==="search"){modal.query=el.value;render();}
+  if(el.id==="search"&&!e.isComposing&&!el.composing){modal.query=el.value;renderSheet(currentPane());}
+  if(el.id==="edit-text"&&modal?.edit)modal.edit.text=el.value;
 });
 root.addEventListener("compositionstart",e=>{
+  if(e.target.id==="search")e.target.composing=true;
   if(e.target.id==="prompt-input")draftFor(+e.target.dataset.pane).composing=true;
 });
+root.addEventListener("paste",e=>{
+  if(!e.clipboardData?.files.length||!["prompt-input","edit-text"].includes(e.target.id))return;
+  const p=currentPane();
+  if(p?.chat){e.preventDefault();addFiles(p,e.clipboardData.files,modal?.edit);}
+});
 root.addEventListener("compositionend",e=>{
+  if(e.target.id==="search"&&modal){
+    e.target.composing=false;modal.query=e.target.value;renderSheet(currentPane());
+  }
   if(e.target.id==="prompt-input"){
     const el=e.target,d=draftFor(+el.dataset.pane);d.composing=false;edited(el);
     if(d.next){merge(d,d.next);d.next=null;render();}
   }
 });
 root.addEventListener("change",e=>{if(e.target.id==="account")modal.account=e.target.value;});
+// Leave table/code scrolling and browser edge gestures alone.
+let swipe;
+root.addEventListener("touchstart",e=>{
+  swipe=null;
+  if(modal?.type!=="agent-detail"||e.touches.length!==1||e.target.closest("pre,.table-scroll,button"))return;
+  const {clientX:x,clientY:y}=e.touches[0];
+  if(x>24&&x<innerWidth-24)swipe={x,y,view:modal};
+},{passive:true});
+root.addEventListener("touchend",e=>{
+  const start=swipe;swipe=null;
+  if(!start||start.view!==modal||e.touches.length||!e.changedTouches.length)return;
+  const dx=e.changedTouches[0].clientX-start.x,dy=e.changedTouches[0].clientY-start.y;
+  if(Math.abs(dx)>60&&Math.abs(dx)>2*Math.abs(dy)){
+    const label=dx<0?"Next task":"Previous task";
+    $("overlay").querySelector('.task-bar [aria-label="'+label+'"]')?.click();
+  }
+},{passive:true});
+root.addEventListener("touchcancel",()=>{swipe=null;},{passive:true});
 document.addEventListener("keydown",e=>{
-  if(e.isComposing)return;
-  if(e.key==="Escape"&&(modal||full)){if(modal)modal=null;else full=false;render();return;}
+  if(e.isComposing||e.keyCode===229)return;
+  if(e.key==="Escape"&&(modal||full)){if(modal)closePanel();else full=false;render();return;}
   if(e.key==="Enter"&&e.target.id==="prompt-input"&&!e.shiftKey&&(!matchMedia("(pointer:coarse)").matches||e.metaKey||e.ctrlKey)){
     e.preventDefault();send().catch(fail);
   }
@@ -1107,7 +1215,10 @@ document.addEventListener("visibilitychange",()=>{
 function viewport(){
   const v=window.visualViewport;
   if(!v||v.scale!==1)return;
+  const feed=$("term-body"),follow=feed&&feed.scrollHeight-feed.scrollTop-feed.clientHeight<65;
+  document.body.classList.toggle("typing",window.innerHeight-v.height>110);
   document.body.style.height=v.height+"px";document.body.style.transform="translateY("+v.offsetTop+"px)";
+  if(feed){fitInput();if(follow)feed.scrollTop=feed.scrollHeight;scrollState();}
 }
 window.visualViewport?.addEventListener("resize",viewport);
 window.visualViewport?.addEventListener("scroll",viewport);

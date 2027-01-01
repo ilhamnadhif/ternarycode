@@ -36,7 +36,9 @@ static WEB_HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         .replace(r#"<link rel="stylesheet" href="companion/web.css">"#,
             concat!("<style>", include_str!("companion/web.css"), "</style>"))
         .replace(r#"<script src="companion/web.js"></script>"#,
-            concat!("<script>", include_str!("companion/web.js"), "</script>"))
+            concat!("<script>", include_str!("companion/web_files.js"), "\n",
+                include_str!("companion/web_queue.js"), "\n", include_str!("companion/web_workspace.js"), "\n",
+                include_str!("companion/web.js"), "</script>"))
         .replace("PHOSPHOR_DATA", &STANDARD.encode(include_bytes!("companion/icons.woff2")))
         .replace("FONT_inter-400", &STANDARD.encode(include_bytes!("../site/assets/fonts/inter-400.woff2")))
         .replace("FONT_inter-500", &STANDARD.encode(include_bytes!("../site/assets/fonts/inter-500.woff2")))
