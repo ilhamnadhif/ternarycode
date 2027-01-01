@@ -196,7 +196,7 @@ fn page(items: &[ChatItem], secrets: &[String], budget: usize) -> Page {
                     body.push('…');
                 }
                 json!({
-                    "role":"assistant", "text":body, "done":done, "tokens":metrics.as_ref().map(|m| m.total_tokens),
+                    "role":"assistant", "text":body, "tokens":metrics.as_ref().map(|m| m.total_tokens),
                     "outputs":outputs, "expandable":partial && *done,
                     "ms":metrics.as_ref().and_then(|m| m.duration_ms),
                     "model":metrics.as_ref().and_then(|m| m.model_label.as_deref())

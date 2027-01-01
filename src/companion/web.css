@@ -278,8 +278,6 @@ nav .on:before{content:"";background:var(--action);width:42px;height:2px;positio
 .bubble{margin:8px 0 12px auto;background:var(--bubble);border-radius:17px 17px 4px 17px;max-width:90%;padding:7px 12px;width:fit-content;white-space:normal}
 .chat .byline{font-size:12px;min-height:35px;gap:6px;margin:3px 0 8px;color:var(--mut)}
 .byline small{font-size:12px}.byline i{font-size:16px}
-.chat .final>.message>:is(p,h2,h3,h4),.chat .final>.byline small{text-align:right}
-.chat .final>.outputs>.asset,.chat .final>[data-act=expand-reply]{margin-left:auto}
 .chat p{margin:6px 0}
 .web-link{text-decoration:underline;text-underline-offset:2px}
 #dock{display:block;flex:none;background:var(--bg);padding:2px 8px 4px;font-size:14px}
@@ -290,11 +288,12 @@ nav .on:before{content:"";background:var(--action);width:42px;height:2px;positio
 #control{gap:3px;margin-top:1px}
 .control button{height:40px;font-weight:500;white-space:nowrap;font-size:13px;border-radius:10px;gap:4px}
 .control .ic{width:38px}.control .ic i{font-size:22px}
-.control .act{min-width:40px;border-radius:22px;justify-content:center;flex:none}
+.control .act{min-width:40px;justify-content:center;flex:none}
 .control .act:disabled{background:var(--line);color:var(--mut);opacity:1}
 .control .act .spin{border-color:#ffffff66;border-top-color:white}
 .control .enqueue,.steer{padding:0 10px;flex:none}
 .control .enqueue i,.steer i{display:none}
+.control .halt{width:40px;margin-left:2px;background:var(--sel)}
 .halt span{height:12px;width:12px;background:var(--red);border-radius:2px}
 .control .model{max-width:52%;padding-inline:4px}
 .model .ag-tile{width:17px;height:17px;font-size:17px}
@@ -394,7 +393,8 @@ iframe.report{width:100%;height:60dvh}
 @container(max-width:348px){
   .control .enqueue i,.control .steer i{display:block;font-size:19px}
   .control .enqueue span:not(.spin),.control .steer span,.effort .clip{display:none}
-  .control .ic{width:34px}
+  .control .ic:not(.halt){width:34px}
+  .control .steer{min-width:38px;justify-content:center}
   .agents:has(b)>span,.seg .ag-tile{display:none}
   .task-detail .task-bar{font-size:12px;gap:4px}.task-bar .ic{width:38px}.task-bar .mono{font-size:11px}
   .profile{gap:4px}.profile .chip{font-size:11px}

@@ -276,11 +276,7 @@ function chatRows(p,notice){
       if(groups.has(m.id)){parts.push(taskRows(groups.get(m.id)));groups.delete(m.id);}
     }else if(m.role==="assistant"){
       const stats=[m.model,m.ms?Math.round(m.ms/100)/10+"s":"",m.tokens?fmtTokens(m.tokens)+" tok":""].filter(Boolean).join(" · ");
-      // Only the turn's last reply gets metrics. Restored transcripts can lack
-      // metrics, so also recognize a completed reply at a turn boundary.
-      const final=m.done&&(m.tokens!=null||items[index+1]?.role==="user"||
-        (index===items.length-1&&!busy(p)&&!c.error));
-      parts.push('<article class="answer'+(final?' final':'')+'">'+messageBody(m)+
+      parts.push('<article class="answer">'+messageBody(m)+
         (m.expandable?B("expand-reply","Read more"+i("CARET_DOWN"),"chip blue",m.id):"")+messageFiles(m)+
         row(g(sub(stats||agentName(p)))+icon("copy","COPY","Copy response","copy",m.id),"byline")+'</article>');
     }else if(m.role==="tool"){
@@ -698,10 +694,10 @@ function updateComposer(p){
   const select=B("engine",agentTile(paneAgentKey(p))+clip(model)+i("CARET_DOWN"),"model","","Model · "+model,el.readOnly)+
     (opts.length?B("efforts",bars(opts,effort)+clip(effortLabel(effort).replace("Extra High","XHigh"))+i("CARET_DOWN"),
       "effort","","Reasoning effort · "+effortLabel(effort),locked):"");
-  const actions=(running?B("interrupt",'<span></span>',"ic halt","","Stop turn",!connected):"")+
-    (canSteer(c,files)?B("steer",i("ARROWS_SPLIT")+"<span>Steer</span>","steer blue","","Steer current turn",blocked):"")+
+  const actions=(canSteer(c,files)?B("steer",i("ARROWS_SPLIT")+"<span>Steer</span>","steer blue","","Steer current turn",blocked):"")+
     B("send-prompt",d.submitting?'<span class="spin"></span>':queue?i("QUEUE")+"<span>Queue</span>":i("ARROW_UP"),
-      "act "+(queue?"enqueue":"ic"),"",queue?"Queue follow-up":"Send prompt",blocked);
+      "act "+(queue?"enqueue":"ic"),"",queue?"Queue follow-up":"Send prompt",blocked)+
+    (running?B("interrupt",'<span></span>',"ic halt","","Stop turn and pause queue",!connected):"");
   patch($("control"),B("attach",i("PLUS"),"ic","","Attach or mention",el.readOnly)+select+gap+actions);
   patch($("engine"),B("mode",i(plan?"MAP_TRIFOLD":"PAPER_PLANE_TILT")+(plan?"Plan":"Agent")+i("CARET_DOWN"),"chip","","Mode",locked||!c.modes.some(m=>m.id==="plan"))+
     (plan?'<span class="chip soft">'+i("LOCK_SIMPLE")+"Read only</span>":
